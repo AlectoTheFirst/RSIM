@@ -221,6 +221,7 @@ thread_local! {
 
 #[derive(Default)]
 struct Walk<'a> {
+    discard: bool,
     // None marks an ancestor. Completed routes retain the interfaces
     // whose next hop depends on the address used to reach the route.
     routes: BTreeMap<(&'a str, Prefix), Option<Vec<&'a str>>>,
@@ -268,6 +269,18 @@ impl Resolver {
         paths: &[Path],
         through_default: bool,
     ) -> Result<(Vec<Hop>, Vec<SourceSpan>), Unresolved> {
+        self.resolve_paths(vrf, paths, through_default, false)
+    }
+
+    /// With discard enabled, a nonempty group resolving only to Null has
+    /// no forwarding hops. A mixed group cannot be represented by one route.
+    pub(crate) fn resolve_paths(
+        &self,
+        vrf: &str,
+        paths: &[Path],
+        through_default: bool,
+        allow_discard: bool,
+    ) -> Result<(Vec<Hop>, Vec<SourceSpan>), Unresolved> {
         let mut walk = Walk::default();
         for p in paths {
             match (&p.interface, p.gateway) {
@@ -293,6 +306,13 @@ impl Resolver {
                     });
                 }
             }
+        }
+        if walk.discard && (!allow_discard || !walk.hops.is_empty()) {
+            return Err(Unresolved {
+                reason: NOT_RESOLVED.to_string(),
+                why: format!("next hop through discard route in VRF {vrf}"),
+                spans: unique(walk.spans),
+            });
         }
         walk.hops.sort();
         walk.hops.dedup();
@@ -377,7 +397,9 @@ impl Resolver {
                 Target::Paths(p) => p,
                 Target::Local => return Err(format!("{g}, local address in VRF {vrf}")),
                 Target::Null => {
-                    return Err(format!("{g} through discard route {prefix} in VRF {vrf}"));
+                    walk.discard = true;
+                    walk.routes.insert(key, Some(Vec::new()));
+                    continue;
                 }
                 Target::Unknown => {
                     return Err(format!(
@@ -757,5 +779,16 @@ mod tests {
             observed_rules(&[], &table, |_| false).other,
             ThroughDefault::NotKnown
         );
+    }
+
+    #[test]
+    fn a_recursive_discard_preserves_its_evidence_and_cannot_mask_a_forwarding_path() {
+        let mut r = Resolver::new();
+        r.add("default", p("192.0.2.250/32"), Target::Null, span(1));
+        let paths = [via(None, Some("192.0.2.250")), via(Some("eth1"), None)];
+        let (hops, spans) = r.resolve_paths("default", &paths[..1], true, true).unwrap();
+        assert!(hops.is_empty());
+        assert_eq!(spans, span(1));
+        assert!(r.resolve_paths("default", &paths, true, true).is_err());
     }
 }

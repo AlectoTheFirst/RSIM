@@ -542,7 +542,7 @@ impl NetFunction for SessionLookup {
     meta_methods!(FunctionKind::FirewallSession);
 
     fn optional_reads(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::Session]
+        vec![ContextAttr::Session, ContextAttr::IngressInterface]
     }
     fn requires(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Device, ContextAttr::Vrf]
@@ -603,6 +603,27 @@ impl NetFunction for SessionLookup {
             FirstPacket::Conntrack | FirstPacket::Netfilter => Parts::of(input),
         };
         let mut rest = parts.rest;
+        // A tuple hit cannot make an invalid flag combination established.
+        // Check before matching so no binding rewrites an invalid packet.
+        let mut bad_flags = input.empty();
+        let mut unknown_flags = input.empty();
+        if self.states.first_packet == FirstPacket::Netfilter
+            && kept.is_none()
+            && !sessions.is_empty()
+        {
+            let mut tcp = take(&mut rest, &mut unknown_flags, proto(PROTO_TCP));
+            if !tcp.is_empty() {
+                for value in [0x02, 0x22, 0x12, 0x04, 0x14, 0x11, 0x31, 0x10, 0x30] {
+                    rest = rest.union(&take(
+                        &mut tcp,
+                        &mut unknown_flags,
+                        tcp_flags(TCP_CONNTRACK_FLAGS, value),
+                    ));
+                }
+                bad_flags = take(&mut tcp, &mut unknown_flags, tcp_flags(0, 0));
+                unknown_flags = unknown_flags.union(&tcp);
+            }
+        }
         for (i, s) in sessions.iter().enumerate() {
             if s.vrf.as_ref() != ctx.vrf.known() {
                 continue;
@@ -639,7 +660,18 @@ impl NetFunction for SessionLookup {
                 } else {
                     format!("session {index}, {name}")
                 };
-                let mut matched = match self.states.established {
+                let returning_forward = self.states.first_packet == FirstPacket::Netfilter
+                    && dir == SessionDirection::Forward
+                    && s.ingress_interface
+                        .as_ref()
+                        .zip(ctx.ingress_interface.known())
+                        .is_some_and(|(created, current)| created != current);
+                let action = if returning_forward {
+                    StateAction::Continue
+                } else {
+                    self.states.established
+                };
+                let mut matched = match action {
                     StateAction::Accept => self.meta.forward(
                         split.matched,
                         &self.next,
@@ -649,7 +681,11 @@ impl NetFunction for SessionLookup {
                         state,
                     ),
                     StateAction::Continue => {
-                        detail.push_str(", no state policy action for established");
+                        detail.push_str(if returning_forward {
+                            ", forward packet on another ingress"
+                        } else {
+                            ", no state policy action for established"
+                        });
                         self.meta.forward(
                             split.matched,
                             &self.next,
@@ -717,6 +753,10 @@ impl NetFunction for SessionLookup {
             return out;
         }
         let mut first = self.states.first_packet.states(&rest);
+        first.invalid = first.invalid.union(&bad_flags);
+        if !unknown_flags.is_empty() {
+            first.unknown.push((unknown_flags, "TCP flags not known"));
+        }
         if !parts.uncertain.is_empty() {
             first
                 .unknown
@@ -1648,5 +1688,82 @@ mod tests {
         let out = l.apply(&input, &ctx(), &none);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::Drop);
+    }
+
+    #[test]
+    fn netfilter_checks_all_reply_flags_before_established_accept() {
+        let arena = SetArena::standalone();
+        let lookup = lookup(StateAction::Drop, FirstPacket::Netfilter);
+        let input = PacketSet::single(&arena, &tcp(Some(0xc2)));
+        let first = lookup.apply(&input, &ctx(), &FlowState::new()).remove(0);
+        let commit = SessionCommit {
+            meta: meta("commit"),
+            next: FunctionId::new("fw/out"),
+            keep_untranslated: true,
+        };
+        let session = commit
+            .apply(&first.packets, &first.ctx, &first.state)
+            .remove(0);
+        let reply = session.packets.reply();
+        let parts = lookup.apply(&reply, &ctx(), &session.state);
+        let dropped = parts
+            .iter()
+            .filter(|b| b.outcome == Outcome::Drop)
+            .fold(reply.empty(), |s, b| s.union(&b.packets));
+        let accepted = parts
+            .iter()
+            .filter(|b| b.reason.code == ReasonCode::SessionMatched)
+            .fold(reply.empty(), |s, b| s.union(&b.packets));
+        assert_eq!(accepted.union(&dropped), reply);
+        assert!(accepted.intersect(&dropped).is_empty());
+        for flags in 0..=u8::MAX {
+            let one = reply
+                .split(&RulePredicate::exact(tcp_flags(255, flags)))
+                .matched;
+            assert!(!one.is_empty());
+            assert_eq!(
+                one.is_subset(&accepted),
+                matches!(flags & 0x37, 2 | 34 | 18 | 4 | 20 | 17 | 49 | 16 | 48)
+            );
+        }
+    }
+
+    #[test]
+    fn a_forward_revisit_on_another_ingress_survives_established_drop() {
+        let arena = SetArena::standalone();
+        let mut lookup = lookup(StateAction::Drop, FirstPacket::Netfilter);
+        lookup.states.established = StateAction::Drop;
+        let h = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.99".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(53);
+        let input = PacketSet::single(&arena, &h);
+        let mut c = ctx();
+        c.ingress_interface = Attr::Known("eth0".into());
+        let first = lookup.apply(&input, &c, &FlowState::new()).remove(0);
+        let commit = SessionCommit {
+            meta: meta("commit"),
+            next: FunctionId::new("fw/out"),
+            keep_untranslated: true,
+        };
+        let session = commit
+            .apply(&first.packets, &first.ctx, &first.state)
+            .remove(0);
+        c.ingress_interface = Attr::Known("eth2".into());
+        assert!(matches!(
+            lookup.apply(&input, &c, &session.state)[0].ctx.session,
+            Attr::Known(SessionMatch::Forward { .. })
+        ));
+        assert_ne!(
+            lookup.apply(&input, &c, &session.state)[0].outcome,
+            Outcome::Drop
+        );
+        assert_eq!(
+            lookup.apply(&input.reply(), &c, &session.state)[0].outcome,
+            Outcome::Drop
+        );
     }
 }

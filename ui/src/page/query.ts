@@ -29,6 +29,7 @@ export function jsonValue(mode: Mode, k: QueryField, v: string): string | number
 
 /** The TCP flags of one packet: the names that + joins. */
 function flagNames(v: string): string[] {
+  if (v === "0") return [];
   return v.split("+").map((x) => x.trim());
 }
 
@@ -41,7 +42,7 @@ function commandArgs(mode: Mode, f: Fields): string[] {
   return stated(f, mode).flatMap(([k, v]) => {
     const kind = kindOf(k);
     if (kind === "boolean" && (v === "true" || v === "false")) return v === "false" ? [`--no-${k}`] : [];
-    if (kind === "flags" && mode === "path") return [`--${k}`, shellWord(flagNames(v).join(","))];
+    if (kind === "flags" && mode === "path") return [`--${k}`, shellWord(flagNames(v).join(",") || "0")];
     return [`--${k}`, shellWord(v)];
   });
 }
@@ -228,6 +229,10 @@ export function fieldsOf(echo: Record<string, unknown>): Fields {
     const v = echo[k];
     if (v === null || v === undefined) continue;
     if (k === "network.iana_number" && typeof v === "number" && echo["network.transport"] != null) continue;
+    if (k === "tcp_flags" && Array.isArray(v) && v.length === 0) {
+      out[k] = "0";
+      continue;
+    }
     out[k] = Array.isArray(v) ? v.map(String).join(kindOf(k) === "flags" ? "+" : ",") : String(v);
   }
   return out;

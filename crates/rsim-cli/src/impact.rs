@@ -377,7 +377,14 @@ pub fn report(
 
     // The BGP sessions and the OSPF adjacencies.
     let mut sessions: Vec<SessionChange> = Vec::new();
-    type Key = (String, String, String, Option<String>, Option<String>);
+    type Key = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<rsim_ingest::control::OspfProcess>,
+    );
     let bgp = |t: &Loaded| -> BTreeMap<Key, SessionSide> {
         t.control
             .sessions
@@ -389,6 +396,7 @@ pub fn report(
                         s.vrf.clone(),
                         s.peer.to_string(),
                         s.far.clone(),
+                        None,
                         None,
                     ),
                     SessionSide {
@@ -411,6 +419,7 @@ pub fn report(
                         a.neighbor.clone(),
                         None,
                         Some(a.interface.clone()),
+                        Some(a.process.clone()),
                     ),
                     SessionSide {
                         state: a.state.clone(),
@@ -438,6 +447,8 @@ pub fn report(
                 peer: k.2.clone(),
                 far: k.3.clone(),
                 interface: k.4.clone(),
+                ospf_version: k.5.as_ref().map(|p| p.version.to_string()),
+                process: k.5.as_ref().map(|p| p.name.clone()),
                 before,
                 after,
             });
@@ -939,5 +950,32 @@ mod tests {
             change(SuiteResult::Fail, SuiteResult::Pass),
         ]);
         assert_eq!(gate(&o), SuiteResult::Pass);
+    }
+
+    #[test]
+    fn losing_v3_does_not_remove_the_v2_adjacency() {
+        let v2 = Adjacency {
+            device: "r1".into(),
+            vrf: "default".into(),
+            process: "CORE".into(),
+            interface: "eth0".into(),
+            neighbor: "192.0.2.2".into(),
+            state: "FULL".into(),
+        };
+        let mut v3 = v2.clone();
+        v3.process.version = "ospfv3";
+        let both = loaded(Control {
+            adjacencies: vec![v2.clone(), v3],
+            ..Control::default()
+        });
+        let single = loaded(Control {
+            adjacencies: vec![v2],
+            ..Control::default()
+        });
+        let impact = report("ecmp", &single, &both, &[], None).unwrap();
+        assert_eq!(impact.confirmed.sessions.len(), 1);
+        let loss = &impact.confirmed.sessions[0];
+        assert_eq!(loss.ospf_version.as_deref(), Some("ospfv3"));
+        assert_eq!(loss.change, RowChange::Removed);
     }
 }

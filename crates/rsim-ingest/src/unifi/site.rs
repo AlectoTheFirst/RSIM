@@ -794,7 +794,10 @@ fn port_settings(x: &Value, profile: Option<&Value>, overrides: &[Value]) -> Opt
         cfg.get("tagged_networkconf_ids")
             .is_some_and(Value::is_array)
             .then(|| strings(cfg, "tagged_networkconf_ids")),
-        b(cfg, "isolation"),
+        // An unreadable setting may isolate this port. The isolated
+        // lookup returns Unknown only toward other potentially isolated ports.
+        cfg.get("isolation")
+            .is_some_and(|v| v.as_bool() != Some(false)),
     );
     let idx = u32::try_from(n(x, "port_idx")?).ok()?;
     let over = overrides

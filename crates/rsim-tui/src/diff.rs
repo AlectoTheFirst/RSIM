@@ -48,6 +48,7 @@ pub struct DiffView {
     /// The lines, or `None` while the difference loads.
     pub lines: Option<Vec<DiffLine>>,
     pub counts: DiffCounts,
+    pub notice: String,
     /// The result of the claim and the result of the compared twin.
     pub results: Option<(ClaimResult, ClaimResult)>,
     /// The cursor of each page after the first, for a table.
@@ -100,6 +101,7 @@ struct Read {
     columns: Vec<String>,
     lines: Vec<DiffLine>,
     counts: DiffCounts,
+    notice: String,
     results: Option<(ClaimResult, ClaimResult)>,
     next: Option<String>,
 }
@@ -140,6 +142,7 @@ fn table_read(o: TableDiffOut) -> Read {
             .flat_map(|r| lines_of(r.change, r.row, r.before))
             .collect(),
         counts: o.counts,
+        notice: String::new(),
         results: None,
         next: o.next_cursor,
     }
@@ -185,9 +188,12 @@ fn reply_texts(r: Option<&ReplyChange>) -> (String, String) {
     match r {
         Some(r) if r.ran != r.before_ran => (ran(r.ran), ran(r.before_ran)),
         Some(r)
-            if r.diff
-                .as_ref()
-                .is_some_and(|d| d.counts != DiffCounts::default()) =>
+            if r.diff.as_ref().is_some_and(|d| {
+                d.counts != DiffCounts::default()
+                    || !d.added_parts.is_empty()
+                    || !d.removed_parts.is_empty()
+                    || !d.incomplete.is_empty()
+            }) =>
         {
             ("changed".into(), String::new())
         }
@@ -196,6 +202,15 @@ fn reply_texts(r: Option<&ReplyChange>) -> (String, String) {
 }
 
 fn query_read(o: QueryDiffOut) -> Read {
+    let mut notice = String::new();
+    if !o.diff.added_parts.is_empty() || !o.diff.removed_parts.is_empty() {
+        notice.push_str("Summary changed  ");
+    }
+    if !o.diff.incomplete.is_empty() {
+        notice.push_str("Truncated ");
+        notice.push_str(&o.diff.incomplete.join(", "));
+        notice.push_str("  ");
+    }
     let lines = o
         .diff
         .branches
@@ -215,6 +230,7 @@ fn query_read(o: QueryDiffOut) -> Read {
         columns: QUERY_COLUMNS.map(String::from).to_vec(),
         lines,
         counts: o.diff.counts,
+        notice,
         results: None,
         next: None,
     }
@@ -247,6 +263,7 @@ fn claim_read(o: ClaimDiffOut) -> Read {
             })
             .collect(),
         counts: o.counts,
+        notice: String::new(),
         results: Some((o.result, o.before)),
         next: None,
     }
@@ -340,6 +357,7 @@ impl App {
             columns: Vec::new(),
             lines: None,
             counts: DiffCounts::default(),
+            notice: String::new(),
             results: None,
             cursors: Vec::new(),
             next: None,
@@ -424,6 +442,7 @@ impl App {
                 let fade = !r.lines.is_empty();
                 d.lines = Some(r.lines);
                 d.counts = r.counts;
+                d.notice = r.notice;
                 d.results = r.results;
                 d.next = r.next;
                 if fade {
@@ -482,5 +501,51 @@ impl App {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_contract::diff::AnswerDiff;
+    use rsim_contract::json::{PacketSetJson, PartJson, SummaryResultJson};
+    use rsim_contract::twin::TwinJson;
+
+    #[test]
+    fn an_empty_branch_diff_does_not_hide_summary_changes_or_cuts() {
+        let mut query = QueryDiffOut {
+            rsim_json: 2,
+            kind: "query_diff".into(),
+            topology: "ecmp".into(),
+            twin: TwinJson::snapshot(2000),
+            against: TwinJson::snapshot(1000),
+            qid: "q".into(),
+            diff: AnswerDiff {
+                added_parts: vec![],
+                removed_parts: vec![],
+                counts: DiffCounts::default(),
+                branches: vec![],
+                incomplete: vec![],
+            },
+        };
+        assert!(query_read(query.clone()).notice.is_empty());
+        query.diff.incomplete.push("after replies".into());
+        assert!(
+            query_read(query.clone())
+                .notice
+                .contains("Truncated after replies")
+        );
+        query.diff.added_parts.push(PartJson {
+            packets: PacketSetJson { members: vec![] },
+            result: SummaryResultJson {
+                kind: "mixed".into(),
+                verdict: None,
+                verdict_kind: None,
+            },
+        });
+        let read = query_read(query);
+        assert!(read.notice.contains("Summary changed"));
+        assert!(read.notice.contains("Truncated"));
+        assert!(read.lines.is_empty());
     }
 }

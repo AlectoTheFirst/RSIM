@@ -396,9 +396,9 @@ struct QueryArgs {
     /// The TPID of the inner tag, 0 to 65535. It needs network.inner.vlan.id.
     #[arg(long = "network.inner.vlan.tpid")]
     inner_vlan_tpid: Option<u16>,
-    /// A comma-separated list of fin, syn, rst, psh, ack, urg, ece, cwr.
-    #[arg(long = "tcp_flags", value_delimiter = ',')]
-    tcp_flags: Option<Vec<TcpFlag>>,
+    /// A comma-separated list of fin, syn, rst, psh, ack, urg, ece, cwr or 0 for no flags.
+    #[arg(long = "tcp_flags", value_parser = path_flags)]
+    tcp_flags: Option<List<TcpFlag>>,
     /// 0 to 255, echo-request or echo-reply.
     #[arg(long = "icmp_type")]
     icmp_type: Option<IcmpType>,
@@ -547,6 +547,17 @@ impl SetArgs {
 #[derive(Clone, Debug)]
 struct List<T>(Vec<T>);
 
+fn path_flags(value: &str) -> Result<List<TcpFlag>, String> {
+    if value == "0" {
+        return Ok(List(Vec::new()));
+    }
+    value
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map(List)
+}
+
 /// A protocol name.
 fn transport(s: &str) -> Result<Protocol, String> {
     match s.parse::<Protocol>() {
@@ -585,7 +596,7 @@ impl QueryArgs {
             inner_vlan_id: a.inner_vlan_id,
             inner_l2_priority: a.inner_l2_priority,
             inner_vlan_tpid: a.inner_vlan_tpid,
-            tcp_flags: a.tcp_flags,
+            tcp_flags: a.tcp_flags.map(|flags| flags.0),
             icmp_type: a.icmp_type,
             icmp_code: a.icmp_code,
             dscp: a.dscp,
@@ -878,7 +889,10 @@ fn impact_text(o: &ImpactOut) -> String {
             };
             t.push_str(&format!(
                 "  {} session {} vrf {} peer {}: {}, before {}\n",
-                s.protocol,
+                match (&s.ospf_version, &s.process) {
+                    (Some(version), Some(process)) => format!("{version} {process}"),
+                    _ => s.protocol.clone(),
+                },
                 s.device,
                 s.vrf,
                 s.peer,
@@ -1532,6 +1546,7 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
                 min = Some(n);
                 continue;
             }
+            "tcp_flags" if v == "0" => serde_json::Value::Array(Vec::new()),
             "tcp_flags" => serde_json::Value::from(v.split(',').collect::<Vec<_>>()),
             _ => match v.parse::<u64>() {
                 Ok(n) if !["source.ip", "destination.ip", "ingress"].contains(&flag) => {

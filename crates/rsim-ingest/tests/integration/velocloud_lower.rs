@@ -1761,3 +1761,18 @@ fn a_dead_count_covering_the_entire_inventory_proves_the_outage() {
         assert_eq!(functions(&a, 0).last().unwrap(), SELECT);
     }
 }
+
+#[test]
+fn a_direct_rule_requires_a_readable_overlay_table() {
+    let mut m = direct_sections(true);
+    m.insert("route_table".into(), json!({"subnets":"unreadable"}));
+    assert!(matches!(
+        run(&twin(&m), "198.51.100.200").verdict(),
+        Some(Verdict::Unknown(_))
+    ));
+    m.insert("route_table".into(), json!({"subnets":[]}));
+    assert!(matches!(
+        run(&twin(&m), "198.51.100.200").verdict(),
+        Some(Verdict::Exit(_))
+    ));
+}

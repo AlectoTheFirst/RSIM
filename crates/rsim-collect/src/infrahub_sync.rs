@@ -325,8 +325,16 @@ pub fn plan(
     site_sources: &BTreeMap<String, String>,
 ) -> Plan {
     let source = infrahub_site_source(device);
-    let nodes = Nodes::new(locations, devices);
+    let mut nodes = Nodes::new(locations, devices);
     let mut summary = Summary::default();
+    let mut seen = BTreeSet::new();
+    for id in items(devices).filter_map(|d| text(d, "id")) {
+        if !seen.insert(id) && nodes.by_id.remove(id).is_some() {
+            summary
+                .notes
+                .push(format!("duplicate Infrahub device ID {id}"));
+        }
+    }
     let mut changes = Vec::new();
 
     let mut named: BTreeMap<String, Vec<(&str, Site)>> = BTreeMap::new();

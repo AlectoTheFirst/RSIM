@@ -675,6 +675,7 @@ pub fn read(
         .collect();
     let overlay = p
         .root("route_table")
+        .filter(|r| r.v.get("subnets").is_some_and(|s| s.is_array()))
         .map(|r| overlay(r, &by_numeric, &segments));
     Enterprise {
         logical_id: enterprise.to_string(),

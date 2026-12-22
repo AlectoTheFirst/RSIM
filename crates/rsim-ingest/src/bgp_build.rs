@@ -1107,6 +1107,14 @@ fn transport(
         {
             Transport::Unknown(why)
         }
+        // A discard can resolve a blackhole NLRI but cannot carry TCP.
+        Resolution::Resolved { .. }
+            if now
+                .lookup(peer)
+                .is_some_and(|(_, r)| r.kind == RouteKind::Null) =>
+        {
+            Transport::Down
+        }
         Resolution::Resolved { .. }
             if outside && base.is_some_and(connected) && !connected(now) =>
         {
@@ -5934,5 +5942,25 @@ mod tests {
         let mut small = 4096;
         p.policy.prefix_lists.get_mut("BLUE").unwrap().entries[2].max_len = 128;
         assert!(import_prefixes(&p, "IN", &mut small).is_none());
+    }
+
+    #[test]
+    fn a_discard_can_resolve_a_blackhole_but_cannot_carry_bgp() {
+        let peer = ip("192.0.2.1");
+        let before = view(vec![connected("192.0.2.0/30", "eth1")], &[], &[]);
+        let after = view(
+            vec![Candidate::new(
+                Prefix::host(peer),
+                1,
+                Route::new(RouteKind::Null, vec![], vec![]),
+            )],
+            &[],
+            &[],
+        );
+        assert_eq!(after.resolve(peer), Resolution::Resolved { cost: 0 });
+        assert_eq!(
+            transport(Some(&before), Some(&after), peer, false, true),
+            Transport::Down
+        );
     }
 }

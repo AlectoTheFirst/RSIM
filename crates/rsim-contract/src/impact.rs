@@ -66,6 +66,12 @@ pub struct SessionChange {
     pub far: Option<String>,
     /// Interface of an OSPF adjacency
     pub interface: Option<String>,
+    /// OSPF version
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ospf_version: Option<String>,
+    /// OSPF process name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
     /// State of `against`
     pub before: Option<SessionSide>,
     /// State of the twin

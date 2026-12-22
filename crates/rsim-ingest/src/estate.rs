@@ -5661,11 +5661,7 @@ fn assemble_pass(
             // The clients of the site are neighbours of the router on the
             // interface of their VLAN.
             for c in &site.clients {
-                let network = if c.wired {
-                    c.network.as_ref()
-                } else {
-                    low.wireless_networks.get(&c.index)
-                };
+                let network = low.client_networks.get(&c.index);
                 let (Some(ip), Some(net)) = (&c.ip, network.and_then(|n| site.network(n))) else {
                     continue;
                 };
@@ -5789,6 +5785,7 @@ fn assemble_pass(
         let mut col = r.col;
         // A client row replaces an ARP entry with no MAC or a failed
         // state, and does not replace a usable ARP entry.
+        let mut clients = Vec::new();
         for row in extra.remove(device).unwrap_or_default() {
             let usable = |n: &collected::NeighbourRow| {
                 n.mac.is_some()
@@ -5802,8 +5799,9 @@ fn assemble_pass(
                 continue;
             }
             col.neighbours.retain(|n| !same(n));
-            col.neighbours.push(row);
+            clients.push(row);
         }
+        col.neighbours.extend(clients);
         let pass = plan.pass(device);
         let bgp_routes = bgp_vrfs.remove(device).unwrap_or_default();
         let added_neighbours = joined

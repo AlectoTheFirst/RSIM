@@ -75,7 +75,7 @@ const HSRP: &[&str] = ages![
 ];
 const TIME: &[&str] = volatile![];
 /// The age of an IPv6 neighbour is a number of seconds.
-const ND: &[&str] = ages!["~#"];
+const ND: &[&str] = ages!["^VRF: *", "~#"];
 
 /// The section of the IPv6 route tables of all VRFs.
 pub const RIB_IPV6: &str = "rib_ipv6";
@@ -180,13 +180,37 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 
 /// The numbers and the ages of a session summary: the table versions, the
 /// message counters, the queues, the prefix counts and the up and down
-/// times. The change hash covers the addresses and the state words; the AS
-/// of a neighbour and the local AS are in the running config.
-const BGP_COUNTERS: &[&str] = volatile!["~#", "~#/#", "~#:#:#", "~#d#h", "~#w#d", "~#y#w", "~#h#m"];
+/// times. The change hash covers addresses, AS numbers and state words.
+const BGP_COUNTERS: &[&str] = volatile![
+    "^VRF: *",
+    "^BGP router identifier * local AS number *",
+    // Address, version or speaker, and remote AS. IPv6 can wrap after the address.
+    "^*.* # *",
+    "^*:* # *",
+    "^# #",
+    "~#",
+    "~#/#",
+    "~#:#:#",
+    "~#d#h",
+    "~#w#d",
+    "~#y#w",
+    "~#h#m"
+];
 /// The numbers, the times and the ages of the neighbour detail, also with a
 /// fraction of a second or a final `;`.
 const BGP_NEIGHBORS: &[&str] = volatile![
-    "~#", "~#/#", "~#;", "~#.", "~#:#:#", "~#:#:#.#", "~#d#h", "~#w#d", "~#y#w", "~#h#m",
+    "^VRF: *",
+    "^BGP neighbor is * remote AS *",
+    "~#",
+    "~#/#",
+    "~#;",
+    "~#.",
+    "~#:#:#",
+    "~#:#:#.#",
+    "~#d#h",
+    "~#w#d",
+    "~#y#w",
+    "~#h#m",
 ];
 /// The table versions of a table of a neighbour.
 const BGP_ROUTES: &[&str] = volatile![

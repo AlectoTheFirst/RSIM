@@ -302,7 +302,7 @@ export function checkIn(mode: Mode, k: QueryField, value: string): string | null
       }
       return mode === "path" ? single(vs.includes(v), `one of ${names(vs)}`) : each((x) => vs.includes(x), `one of ${names(vs)}`);
     case "flags":
-      if (mode === "path") return single(flagSet(v), "flags with +");
+      if (mode === "path") return single(v === "0" || flagSet(v), "0 or flags with +");
       if (v === "any") return null;
       return each((x) => (/^[A-Za-z]/.test(x) ? flagSet(x) : isRange(x, 255)), "0 to 255, a range a-b or flags with +");
   }

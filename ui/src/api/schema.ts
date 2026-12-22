@@ -3898,8 +3898,12 @@ export interface components {
             far?: string | null;
             /** @description Interface of an OSPF adjacency */
             interface?: string | null;
+            /** @description OSPF version */
+            ospf_version?: string | null;
             /** @description Peer address, or router ID of an OSPF neighbour */
             peer: string;
+            /** @description OSPF process name */
+            process?: string | null;
             /** @description bgp or ospf */
             protocol: string;
             vrf: string;

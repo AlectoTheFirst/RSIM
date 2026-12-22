@@ -4457,3 +4457,123 @@ fn wlan_policy_conflict() {
         ));
     }
 }
+
+#[test]
+fn guest_policy_survives_duplicate_network_labels_and_native_port_inference() {
+    for reverse in [false, true] {
+        let t = estate_with(
+            |name, bytes| {
+                let mut section: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let rows = section["data"].as_array_mut().unwrap();
+                match name {
+                    "networks" => {
+                        rows[2]["name"] = "Default".into();
+                        if reverse {
+                            rows.reverse();
+                        }
+                    }
+                    "clients" => {
+                        rows[0].as_object_mut().unwrap().remove("network_id");
+                    }
+                    _ => return bytes,
+                }
+                serde_json::to_vec(&section).unwrap()
+            },
+            vec![],
+        )
+        .builder
+        .build()
+        .unwrap();
+        let ssh = run(&t, "192.0.2.70", "192.0.2.50", 22);
+        assert!(matches!(ssh.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::Denied));
+        let web = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        assert!(matches!(web.verdict(), Some(Verdict::Deliver(_))));
+        assert!(
+            web.branches()
+                .next()
+                .unwrap()
+                .steps
+                .iter()
+                .any(|s| s.function.as_str() == "r1/in/eth0.110")
+        );
+        assert!(
+            matches!(&web.replies[0].result, rsim_engine::ReplyResult::Ran(a) if matches!(a.verdict(), Some(Verdict::Deliver(_))))
+        );
+    }
+}
+
+#[test]
+fn simultaneous_wired_locations_do_not_pick_the_first_source() {
+    let a = ("s", "192.0.2.10", "00:00:5e:00:53:10", 1, "n");
+    let b = ("s", "192.0.2.10", "00:00:5e:00:53:10", 2, "n");
+    let d = ("d", "192.0.2.20", "00:00:5e:00:53:20", 2, "n");
+    for rows in [[a, b, d], [b, a, d]] {
+        let t = wired_site(&rows, false);
+        assert!(
+            matches!(wired_request(&t,d.1).verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::AmbiguousOwner)
+        );
+    }
+}
+
+#[test]
+fn routed_client_conflicts_keep_both_owners() {
+    for reverse in [false, true] {
+        let t = estate_with(
+            |name, bytes| {
+                if name != "clients" {
+                    return bytes;
+                }
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                v["data"][3]["ip"] = "192.0.2.50".into();
+                if reverse {
+                    v["data"].as_array_mut().unwrap().reverse();
+                }
+                serde_json::to_vec(&v).unwrap()
+            },
+            vec![],
+        )
+        .builder
+        .build()
+        .unwrap();
+        assert!(
+            matches!(run(&t,"192.0.2.70","192.0.2.50",8123).verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::AmbiguousOwner)
+        );
+    }
+}
+
+#[test]
+fn unreadable_isolation_blocks_certainty_only_between_isolated_ports() {
+    let t = estate_with(
+        |name, bytes| {
+            if !matches!(name, "clients" | "devices") {
+                return bytes;
+            }
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if name == "clients" {
+                v["data"][3]["ip"] = "192.0.2.52".into();
+                v["data"][3]["sw_port"] = 4.into();
+            } else {
+                let ports = &mut v["data"][0]["port_table"];
+                ports[1]["isolation"] = true.into();
+                ports[3]["up"] = true.into();
+                ports[3]["stp_state"] = "forwarding".into();
+                ports[3]["isolation"] = "true".into();
+            }
+            serde_json::to_vec(&v).unwrap()
+        },
+        vec![],
+    )
+    .builder
+    .build()
+    .unwrap();
+    for (a, b) in [("192.0.2.50", "192.0.2.52"), ("192.0.2.52", "192.0.2.50")] {
+        assert!(matches!(
+            run(&t, a, b, 443).verdict(),
+            Some(Verdict::Unknown(_))
+        ));
+    }
+    assert!(matches!(
+        run(&t, "192.0.2.50", "198.18.0.1", 443).verdict(),
+        Some(Verdict::Exit(_))
+    ));
+}

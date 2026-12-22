@@ -254,8 +254,8 @@ impl App {
             x = put(buf, x + 1, y, right, &text, style) + GAP;
         }
         let counts = format!(
-            "{} added  {} removed  {} changed",
-            d.counts.added, d.counts.removed, d.counts.changed
+            "{}{} added  {} removed  {} changed",
+            d.notice, d.counts.added, d.counts.removed, d.counts.changed
         );
         put(buf, x, y, right, &counts, muted);
         y += 1;

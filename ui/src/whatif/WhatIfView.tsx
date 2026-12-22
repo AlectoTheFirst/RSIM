@@ -610,7 +610,7 @@ export function WhatIfView(props: WhatIfProps) {
     [impact, query],
   );
   const sessions = useMemo(
-    () => filterByQuery(impact?.confirmed.sessions ?? [], query, (s) => [s.device, s.vrf, s.protocol, s.peer, s.far, s.interface, s.before?.state, s.after?.state]),
+    () => filterByQuery(impact?.confirmed.sessions ?? [], query, (s) => [s.device, s.vrf, s.protocol, s.ospf_version, s.process, s.peer, s.far, s.interface, s.before?.state, s.after?.state]),
     [impact, query],
   );
   const convergence = useMemo(
@@ -1240,6 +1240,10 @@ export function WhatIfView(props: WhatIfProps) {
   );
 }
 
+function sessionProtocol(s: SessionChange): string {
+  return [s.ospf_version ?? s.protocol, s.process].filter(Boolean).join(" ");
+}
+
 function ConfirmedTable(props: {
   category: ImpactCategory;
   routes: RouteChange[];
@@ -1312,7 +1316,7 @@ function ConfirmedTable(props: {
                   <td>
                     <Pill tone={changeTone(s.change)}>{s.change}</Pill>
                   </td>
-                  <td class="t-value">{s.protocol}</td>
+                  <td class="t-value">{sessionProtocol(s)}</td>
                   <td class="t-value">{s.device}</td>
                   <td class="t-value muted">{s.vrf}</td>
                   <td class="t-value">{s.far ? `${s.peer} (${s.far})` : s.peer}</td>
@@ -1626,7 +1630,7 @@ function DetailPanel(props: {
     const s = d.item;
     return (
       <Panel
-        title={<span class="t-value strong">{s.device} {s.protocol}</span>}
+        title={<span class="t-value strong">{s.device} {sessionProtocol(s)}</span>}
         label="Session change"
         onClose={props.onClose}
         foot={

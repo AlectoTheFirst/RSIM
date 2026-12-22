@@ -6937,9 +6937,23 @@
               "null"
             ]
           },
+          "ospf_version": {
+            "description": "OSPF version",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "peer": {
             "description": "Peer address, or router ID of an OSPF neighbour",
             "type": "string"
+          },
+          "process": {
+            "description": "OSPF process name",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "protocol": {
             "description": "bgp or ospf",
