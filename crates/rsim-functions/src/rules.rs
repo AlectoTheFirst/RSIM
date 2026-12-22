@@ -186,25 +186,36 @@ pub(crate) fn evaluate_flow<A: Clone + Eq>(
                 };
                 let expanded = part.rewrite(&ports(rsim_core::FieldValue::Unstated));
                 let restore = ports(rsim_core::FieldValue::Unknown);
-                let mut actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
-                for (members, d) in evaluate(rules, default, &expanded, scope) {
-                    if let Decision::Action { action, decided_by } = d {
-                        if let Some((_, covered, by)) =
-                            actions.iter_mut().find(|(a, ..)| a == &action)
-                        {
-                            *covered = covered.union(&members);
-                            by.extend(decided_by);
+                let decisions = evaluate(rules, default, &expanded, scope);
+                let mut actions: Vec<(A, PacketSet)> = Vec::new();
+                for (members, d) in &decisions {
+                    if let Decision::Action { action, .. } = d {
+                        if let Some((_, covered)) = actions.iter_mut().find(|(a, _)| a == action) {
+                            *covered = covered.union(members);
                         } else {
-                            actions.push((action, members, decided_by.into_iter().collect()));
+                            actions.push((action.clone(), members.clone()));
                         }
                     }
                 }
-                for (action, covered, by) in actions {
+                for (action, covered) in actions {
                     // Any other action or unresolved continuation disqualifies
                     // this packet, even when only one possible port differs.
                     let other = expanded.difference(&covered).rewrite(&restore);
                     let agreed = part.difference(&other);
                     if !agreed.is_empty() {
+                        // Keep evidence only from allocations of the surviving originals.
+                        let mut by = BTreeSet::new();
+                        for (members, d) in &decisions {
+                            if let Decision::Action {
+                                action: a,
+                                decided_by,
+                            } = d
+                                && a == &action
+                                && !members.rewrite(&restore).intersect(&agreed).is_empty()
+                            {
+                                by.extend(decided_by.iter().copied());
+                            }
+                        }
                         pending = pending.difference(&agreed);
                         result.push((
                             agreed,
@@ -856,5 +867,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_uncertain_allocation_does_not_contribute_evidence_to_a_permit() {
+        let arena = SetArena::standalone();
+        let udp = |port| {
+            PacketSet::single(
+                &arena,
+                &Header::request(
+                    "192.0.2.1".parse().unwrap(),
+                    "203.0.113.1".parse().unwrap(),
+                    PROTO_UDP,
+                )
+                .with_src_port(40000)
+                .with_dst_port(port),
+            )
+        };
+        let original = udp(53).union(&udp(54));
+        let state = rsim_core::FlowState::new()
+            .with_unknown_rebound(&original, rsim_core::HeaderField::SrcPort);
+        let rewrite = rsim_core::Rewrite {
+            src_port: Some(FieldValue::Unknown),
+            ..Default::default()
+        };
+        let rule = |name: &str, src_port, dst_port| {
+            Rule::new(
+                name,
+                RulePredicate::exact(MatchFields {
+                    src_port,
+                    dst_port,
+                    ..MatchFields::any()
+                }),
+                true,
+            )
+        };
+        let rules = [
+            rule("A", PortCond::In(vec![(0, 32767)]), PortCond::Any),
+            rule("B", PortCond::In(vec![(32768, 65535)]), PortCond::one(53)),
+            rule("C", PortCond::one(32768), PortCond::one(54)),
+        ];
+        let parts = evaluate_flow(&state, &rules, &false, &original.rewrite(&rewrite), &|_| {
+            Tri::True
+        });
+        assert!(parts.iter().any(|(s,d)| *s==udp(53).rewrite(&rewrite) && matches!(d, Decision::Action{action:true,decided_by} if decided_by.as_slice()==[RuleRef::Rule(0),RuleRef::Rule(1)])));
+        assert!(
+            parts
+                .iter()
+                .any(|(s, d)| *s == udp(54).rewrite(&rewrite)
+                    && matches!(d, Decision::Unknown { .. }))
+        );
     }
 }

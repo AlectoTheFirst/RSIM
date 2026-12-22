@@ -41,12 +41,28 @@ pub struct Session {
     pub layer: bool,
 }
 
+/// OSPF process names are local to a protocol version.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OspfProcess {
+    pub version: &'static str,
+    pub name: String,
+}
+
+impl From<&str> for OspfProcess {
+    fn from(name: &str) -> Self {
+        Self {
+            version: "ospfv2",
+            name: name.into(),
+        }
+    }
+}
+
 /// A neighbour of a computed OSPF database.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Adjacency {
     pub device: String,
     pub vrf: String,
-    pub process: String,
+    pub process: OspfProcess,
     pub interface: String,
     /// The router ID of the neighbour.
     pub neighbor: String,
@@ -175,7 +191,10 @@ pub fn adjacencies(device: &str, databases: &[rsim_routing::ospf::Database]) -> 
             out.push(Adjacency {
                 device: device.to_string(),
                 vrf: db.vrf.clone(),
-                process: db.process.clone(),
+                process: OspfProcess {
+                    version: db.version.name(),
+                    name: db.process.clone(),
+                },
                 interface: n.interface.clone().unwrap_or_default(),
                 neighbor: n.router_id.to_string(),
                 state: n.state.clone().unwrap_or_default(),

@@ -93,7 +93,7 @@ pub struct Lowered {
     pub functions: Vec<Arc<dyn NetFunction>>,
     pub endpoints: Vec<Endpoint>,
     pub attachments: Vec<AttachmentRecord>,
-    pub(crate) wireless_networks: BTreeMap<usize, String>,
+    pub(crate) client_networks: BTreeMap<usize, String>,
     /// The ingress function of the UniFi port that the router port links
     /// to, with the router interface and the facts of the UniFi port.
     pub router_peer: Option<(String, FunctionId, LinkEnd)>,
@@ -285,7 +285,13 @@ impl<'a> L<'a> {
         )
     }
     fn bd(&self, n: &Network) -> BridgeDomainId {
-        BridgeDomainId::new(format!("{}/{}", self.prefix, n.name))
+        BridgeDomainId::new(format!(
+            "{}/{}/{}/{}",
+            self.prefix,
+            n.id.len(),
+            n.id,
+            n.name
+        ))
     }
     fn membership(&self, p: &Port) -> Membership<'a> {
         membership_of(self.site, p)
@@ -1011,10 +1017,12 @@ pub fn lower(
                 continue;
             }
         }
-        if !c.wired
-            && (c.network.is_some() || c.unmapped_uuid.is_some() || proof.contains_key(&c.index))
+        if c.wired
+            || c.network.is_some()
+            || c.unmapped_uuid.is_some()
+            || proof.contains_key(&c.index)
         {
-            l.out.wireless_networks.insert(c.index, net.id.clone());
+            l.out.client_networks.insert(c.index, net.id.clone());
         }
         located.push((c, loc, net));
     }
@@ -2123,14 +2131,14 @@ pub fn lower(
             continue;
         };
         let id = client_id(c);
-        if !ids.insert(id.clone()) {
+        if ids.insert(id.clone()) {
+            l.out.endpoints.push(Endpoint {
+                id: EndpointId::new(&id),
+                addresses: vec![ip],
+            });
+        } else {
             l.out.notes.push(format!("client {id} is listed twice"));
-            continue;
         }
-        l.out.endpoints.push(Endpoint {
-            id: EndpointId::new(&id),
-            addresses: vec![ip],
-        });
         let mut provenance = vec![l.client_span(c)];
         if let Some(w) = client_wlan.get(&c.index)
             && let Some(n) = net

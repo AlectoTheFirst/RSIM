@@ -72,7 +72,7 @@ const LLDP: &[&str] = &["Time remaining"];
 const CDP: &[&str] = &["Holdtime"];
 const ROUTES: &[&str] = &AGE_WORDS;
 /// The age of an ARP entry is a number of minutes.
-const ARP: &[&str] = &["~#"];
+const ARP: &[&str] = &["^VRF: *", "~#"];
 /// The match counters of the access list entries.
 const ACLS: &[&str] = &["~(#", "~match)", "~matches)"];
 /// The counters and the times of the topology changes, the transitions and
@@ -277,9 +277,14 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 /// The numbers and the ages of a session summary: the memory, the table
 /// versions, the message counters, the queues, the prefix counts, the up
 /// and down times and the time of the most networks. The change hash covers
-/// the addresses and the state words; the AS of a neighbour and the local
-/// AS are in the running config.
+/// the addresses, AS numbers and state words.
 const BGP_COUNTERS: &[&str] = &[
+    "^VRF: *",
+    "^BGP router identifier * local AS number *",
+    // Address, version or speaker, and remote AS. IPv6 can wrap after the address.
+    "^*.* # *",
+    "^*:* # *",
+    "^# #",
     "=# networks peaked",
     "~#",
     "~#/#",
@@ -293,7 +298,19 @@ const BGP_COUNTERS: &[&str] = &[
 /// parentheses, with a final `;` or in hexadecimal, such as the TCP
 /// sequence numbers and the current time of the event timers.
 const BGP_NEIGHBORS: &[&str] = &[
-    "~#", "~#/#", "~#;", "~(#", "~#)", "~0x*", "~#:#:#", "~#d#h", "~#w#d", "~#y#w", "~#h#m",
+    "^VRF: *",
+    "^BGP neighbor is * remote AS *",
+    "~#",
+    "~#/#",
+    "~#;",
+    "~(#",
+    "~#)",
+    "~0x*",
+    "~#:#:#",
+    "~#d#h",
+    "~#w#d",
+    "~#y#w",
+    "~#h#m",
 ];
 /// The table version of a table of a neighbour.
 const BGP_ROUTES: &[&str] = &["BGP table version"];
@@ -538,5 +555,20 @@ mod tests {
     fn a_rejected_answer_of_the_vrfs_is_an_error() {
         let s = section("% Invalid input detected at '^' marker.\n");
         assert!(vrf_names(&s).is_err());
+    }
+
+    #[test]
+    fn numeric_vrf_names_survive_arp_age_removal() {
+        let canonical = |vrf, age| {
+            rsim_store::strip_volatile(
+                rsim_store::Format::Text,
+                format!("VRF: {vrf}\nInternet 192.0.2.1 {age} 0000.5e00.5301 ARPA Gi0\n")
+                    .as_bytes(),
+                ARP,
+            )
+            .unwrap()
+        };
+        assert_eq!(canonical(100, 5), canonical(100, 6));
+        assert_ne!(canonical(100, 5), canonical(200, 5));
     }
 }

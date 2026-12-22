@@ -2703,8 +2703,13 @@ fn routes(
             })
             .collect();
         let through = through_default(Origin::Collected, (to.rules)(vrf));
-        match to.resolver.resolve(vrf, &paths, through) {
+        match to.resolver.resolve_paths(vrf, &paths, through, true) {
             Ok((found, more)) => {
+                let kind = if found.is_empty() && !paths.is_empty() {
+                    RouteKind::Null
+                } else {
+                    kind
+                };
                 let hops = found
                     .iter()
                     .map(|h| hop(l, &h.interface, h.gateway))

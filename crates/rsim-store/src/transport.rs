@@ -29,7 +29,7 @@ pub struct Interface {
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub endpoint: Option<SocketAddr>,
-    /// Distinct conflicting endpoints and their one-based rows.
+    /// An explicit absence or conflicting endpoints and their one-based rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_rows: Vec<(u32, Option<SocketAddr>)>,
     pub allowed_ips: Option<Vec<String>>,

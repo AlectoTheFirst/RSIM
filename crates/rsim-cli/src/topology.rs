@@ -678,7 +678,7 @@ fn ospf_side(a: &Adjacency) -> Value {
     json!({
         "device": a.device,
         "vrf": a.vrf,
-        "process": a.process,
+        "process": a.process.name,
         "interface": a.interface,
         "neighbor": a.neighbor,
         "state": state,
@@ -719,7 +719,11 @@ fn underlay_ospf(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
         let found: Vec<usize> = all
             .iter()
             .enumerate()
-            .filter(|(_, x)| x.device == far && ports.contains(x.interface.as_str()))
+            .filter(|(_, x)| {
+                x.device == far
+                    && x.process.version == a.process.version
+                    && ports.contains(x.interface.as_str())
+            })
             .map(|(j, _)| j)
             .collect();
         let (pairing, key) = match found[..] {

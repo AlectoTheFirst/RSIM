@@ -258,10 +258,14 @@ pub fn normalize(
         })
         .collect();
 
-    let iface_ends: BTreeMap<&str, (String, Value)> = interfaces
-        .iter()
-        .filter_map(|n| Some((n.id.as_str(), (n.peer("device_ref")?, n.get("name")))))
-        .collect();
+    let mut iface_ends = BTreeMap::new();
+    for n in &interfaces {
+        let end = (n.peer("device_ref"), n.get("name"));
+        if iface_ends.get(n.id.as_str()).is_some_and(|old| old != &end) {
+            return Err(format!("conflicting interface ID {}", n.id));
+        }
+        iface_ends.insert(n.id.as_str(), end);
+    }
     let endpoint = |id: &str, kind: &str| {
         let role = plan
             .endpoint_roles
@@ -273,7 +277,7 @@ pub fn normalize(
         e.insert("id".into(), json!(id));
         match role {
             "interface" | "console" => {
-                if let Some((d, name)) = iface_ends.get(id) {
+                if let Some((Some(d), name)) = iface_ends.get(id) {
                     e.insert("device_id".into(), json!(d));
                     e.insert("interface_name".into(), name.clone());
                 }

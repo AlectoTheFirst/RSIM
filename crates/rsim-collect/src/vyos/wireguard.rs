@@ -216,7 +216,7 @@ where
         .values_mut()
         .flat_map(|iface| iface.peers.values_mut())
     {
-        if peer.endpoint_rows.len() == 1 {
+        if matches!(peer.endpoint_rows.as_slice(), [(_, Some(_))]) {
             peer.endpoint = peer.endpoint_rows.pop().and_then(|(_, ep)| ep);
         }
         if peer.allowed_rows.len() == 1 {
@@ -597,5 +597,30 @@ mod forwarding {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_absent_endpoint_keeps_its_observation_row() {
+        let config = br#"{"interfaces":{"wireguard":{"wg0":{}}}}"#;
+        let rows = collect(
+            config,
+            std::time::Duration::from_secs(1).into(),
+            true,
+            |cmd| {
+                Box::pin(async move {
+                    if cmd.ends_with(" endpoints") {
+                        Ok(format!("wg0 {KEY} (none)\n").into_bytes())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            },
+        )
+        .await;
+        let snapshot: WireguardSnapshot =
+            serde_json::from_slice(rows[0].result.as_ref().unwrap()).unwrap();
+        let peer = &snapshot.interfaces["wg0"].peers[KEY];
+        assert_eq!(peer.endpoint, None);
+        assert_eq!(peer.endpoint_rows, vec![(1, None)]);
     }
 }

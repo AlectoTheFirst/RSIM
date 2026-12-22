@@ -43,6 +43,7 @@ pub fn canonical(format: Format, bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
 /// - A plain pattern is a line prefix. A line that starts with it is
 ///   removed.
 /// - `=shape` removes a line that starts with the shape.
+/// - `^shape shape ...` protects matching leading words from word removal.
 /// - `~shape` removes each word of a line that is the shape. A word is a
 ///   run of text between spaces, without a final comma. The words that
 ///   stay are joined with one space.
@@ -70,11 +71,16 @@ pub fn strip_volatile(
                 .iter()
                 .filter_map(|p| p.strip_prefix('~'))
                 .collect();
+            let protected: Vec<Vec<&str>> = volatile
+                .iter()
+                .filter_map(|p| p.strip_prefix('^'))
+                .map(|p| p.split_whitespace().collect())
+                .collect();
             for line in s.split_inclusive('\n') {
                 let body = line.trim_start();
                 let gone = volatile.iter().any(|p| match p.strip_prefix('=') {
                     Some(shape) => starts_with_shape(shape.as_bytes(), body.as_bytes()),
-                    None => !p.starts_with('~') && body.starts_with(p),
+                    None => !p.starts_with(['~', '^']) && body.starts_with(p),
                 });
                 if gone {
                     continue;
@@ -83,14 +89,32 @@ pub fn strip_volatile(
                     out.push_str(line);
                     continue;
                 }
+                let keep = protected
+                    .iter()
+                    .filter(|pattern| {
+                        let mut fields = body.split_whitespace();
+                        pattern.iter().all(|shape| {
+                            fields
+                                .next()
+                                .is_some_and(|word| shape_is(shape.as_bytes(), word.as_bytes()))
+                        })
+                    })
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or_default();
                 let kept: Vec<&str> = body
                     .split_whitespace()
-                    .filter(|w| {
+                    .enumerate()
+                    .filter(|(index, w)| {
+                        if *index < keep {
+                            return true;
+                        }
                         let w = w.strip_suffix(',').unwrap_or(w);
                         !words
                             .iter()
                             .any(|shape| shape_is(shape.as_bytes(), w.as_bytes()))
                     })
+                    .map(|(_, word)| word)
                     .collect();
                 out.push_str(&kept.join(" "));
                 out.push('\n');

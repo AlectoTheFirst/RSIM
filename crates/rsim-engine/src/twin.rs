@@ -94,14 +94,17 @@ pub fn ingress_of(p: &Prefix, cands: &[Candidate]) -> Ingress {
                 .iter()
                 .map(|c| format!("{}/{}", c.device, c.interface))
                 .collect();
-            Ingress::NotFound(Reason::new(
-                ReasonCode::AmbiguousOwner,
-                format!(
-                    "no ingress, source {p} has {} ingress candidates: {}",
-                    names.len(),
-                    names.join(", ")
-                ),
-            ))
+            let mut detail = format!(
+                "no ingress, source {p} has {} ingress candidates: {}",
+                names.len(),
+                names.join(", ")
+            );
+            for (name, candidate) in names.iter().zip(many) {
+                for span in &candidate.spans {
+                    detail.push_str(&format!(" ({name} {}:{})", span.file, span.first_line));
+                }
+            }
+            Ingress::NotFound(Reason::new(ReasonCode::AmbiguousOwner, detail))
         }
     }
 }

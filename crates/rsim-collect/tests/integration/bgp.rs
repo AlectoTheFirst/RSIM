@@ -919,3 +919,19 @@ async fn sessions_that_are_not_json_give_no_new_blob_of_the_tables() {
     )
     .await;
 }
+
+#[test]
+fn numeric_peer_identity_survives_summary_counter_removal() {
+    for (vendor, file, asn) in [
+        (Vendor::Iosxe, "iosxe/bgp_sessions.txt", "64504"),
+        (Vendor::Iosxr, "iosxr/bgp_sessions.txt", "64501"),
+    ] {
+        check_hash(
+            vendor,
+            bgp::SESSIONS,
+            &fixture(file),
+            &[("1201", "1301")],
+            &[(asn, "64505")],
+        );
+    }
+}

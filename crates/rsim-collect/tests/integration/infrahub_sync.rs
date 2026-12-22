@@ -482,3 +482,24 @@ fn the_address_wins_over_the_name_and_a_loop_of_parents_or_of_hosts_ends() {
         }
     );
 }
+
+#[test]
+fn a_duplicate_device_id_cannot_assign_a_site() {
+    let inventory = [inventory_device("leaf", "net", "192.0.2.11")];
+    let mut rows = vec![
+        node("x", "leaf", json!({"rack_id":"rk-1"})),
+        node("x", "leaf", json!({"rack_id":"l-r1"})),
+    ];
+    for _ in 0..2 {
+        let plan =
+            infrahub_sync::plan(IH, &locations(), &json!(rows), &inventory, &BTreeMap::new());
+        assert!(plan.summary.placed.is_empty());
+        assert!(
+            plan.summary
+                .notes
+                .iter()
+                .any(|n| n.contains("duplicate Infrahub device ID x"))
+        );
+        rows.reverse();
+    }
+}

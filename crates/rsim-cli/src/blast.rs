@@ -1401,9 +1401,8 @@ pub fn sweep_with_cap(
     for group in groups {
         let (device, interface) = group[0].clone();
         let text = format!("{device}:{interface}");
-        let layer = Layer::link_down(&text).map_err(invalid)?;
         let mut row = SweepMember {
-            layer: layer.text(),
+            layer: format!("link-down {text}"),
             device,
             interface,
             far: group[1..].iter().map(|(d, i)| format!("{d}:{i}")).collect(),
@@ -1415,20 +1414,26 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = layers.with(layer, base, data).and_then(|member| {
-            let after = commands::run_set(input, &member)?;
-            let (_, changed) = changes(&answer, &after, &arena(&member))?;
-            let (changed, total) = changes_json(&changed, limit)?;
-            let paths = path_diff(&lines, &brief(&after)?);
-            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
-            Ok((
-                changed,
-                total,
-                paths,
-                symmetry(&answer, &after, limit),
-                count_changed,
-            ))
-        });
+        let run = Layer::link_down(&text)
+            .map_err(invalid)
+            .and_then(|layer| {
+                row.layer = layer.text();
+                layers.with(layer, base, data)
+            })
+            .and_then(|member| {
+                let after = commands::run_set(input, &member)?;
+                let (_, changed) = changes(&answer, &after, &arena(&member))?;
+                let (changed, total) = changes_json(&changed, limit)?;
+                let paths = path_diff(&lines, &brief(&after)?);
+                let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+                Ok((
+                    changed,
+                    total,
+                    paths,
+                    symmetry(&answer, &after, limit),
+                    count_changed,
+                ))
+            });
         match run {
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
@@ -2017,5 +2022,27 @@ mod tests {
         assert_eq!(detail, "flooded across 5 ports");
         assert_eq!(c.flow_count, 2);
         assert_eq!(c.entry_points_total, 2);
+    }
+
+    #[test]
+    fn an_unrepresentable_link_is_refused_per_member() {
+        let mut t = commands::load("ecmp").unwrap();
+        t.links = BTreeMap::from([(port("AP East", "p1"), vec![port("sw", "p2")])]);
+        let args = json!({"topology":"ecmp","source.ip":"192.0.2.1","destination.ip":"198.51.100.1","network.transport":"tcp","destination.port":"80"});
+        let input = crate::args::set_query(args.as_object().unwrap(), &[]).unwrap();
+        let result = sweep(
+            &input,
+            &t,
+            &t,
+            "",
+            &Layers::default(),
+            &Selector::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.members.len(), 1);
+        assert_eq!(result.members[0].result, "refused");
+        assert!(result.members[0].detail.is_some());
     }
 }

@@ -692,3 +692,18 @@ async fn the_token_goes_in_its_header_and_a_graphql_error_or_a_short_page_fails_
         "mutation { DcimCableDelete(data: {id: \"x\"}) { ok } }"
     ));
 }
+
+#[tokio::test]
+async fn conflicting_interface_ids_fail_in_either_order() {
+    let mut db = demo_data();
+    let mut duplicate = record(&db, "i-l1-e1").unwrap().clone();
+    duplicate["name"] = json!("Ethernet1/99");
+    db.push(duplicate);
+    for _ in 0..2 {
+        let t = Arc::new(FakeTransport::new(Duration::ZERO));
+        let inst = instance("auto");
+        serve(&t, &demo_schema(), &db, &inst);
+        assert!(error(&fetch(&t, inst).await).contains("conflicting interface ID"));
+        db.reverse();
+    }
+}
