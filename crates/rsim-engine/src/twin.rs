@@ -92,22 +92,19 @@ pub fn ingress_of(p: &Prefix, cands: &[Candidate]) -> Ingress {
         many => {
             let names: Vec<String> = many
                 .iter()
-                .map(|c| {
-                    let mut name = format!("{}/{}", c.device, c.interface);
-                    for span in &c.spans {
-                        name.push_str(&format!(" {}:{}", span.file, span.first_line));
-                    }
-                    name
-                })
+                .map(|c| format!("{}/{}", c.device, c.interface))
                 .collect();
-            Ingress::NotFound(Reason::new(
-                ReasonCode::AmbiguousOwner,
-                format!(
-                    "no ingress, source {p} has {} ingress candidates: {}",
-                    names.len(),
-                    names.join(", ")
-                ),
-            ))
+            let mut detail = format!(
+                "no ingress, source {p} has {} ingress candidates: {}",
+                names.len(),
+                names.join(", ")
+            );
+            for (name, candidate) in names.iter().zip(many) {
+                for span in &candidate.spans {
+                    detail.push_str(&format!(" ({name} {}:{})", span.file, span.first_line));
+                }
+            }
+            Ingress::NotFound(Reason::new(ReasonCode::AmbiguousOwner, detail))
         }
     }
 }

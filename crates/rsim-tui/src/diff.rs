@@ -203,7 +203,10 @@ fn reply_texts(r: Option<&ReplyChange>) -> (String, String) {
 
 fn query_read(o: QueryDiffOut) -> Read {
     let mut notice = String::new();
-    if !o.diff.added_parts.is_empty() || !o.diff.removed_parts.is_empty() {
+    // A cut or empty branch list can hide a change to the overall outcome.
+    if (o.diff.branches.is_empty() || !o.diff.incomplete.is_empty())
+        && (!o.diff.added_parts.is_empty() || !o.diff.removed_parts.is_empty())
+    {
         notice.push_str("Summary changed  ");
     }
     if !o.diff.incomplete.is_empty() {
