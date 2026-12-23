@@ -291,6 +291,19 @@ fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
         assert_eq!(m.result, "changed", "{}", m.layer);
         assert_eq!(m.changed_total, 1, "{}", m.layer);
     }
+    // Both destinations initially share a next hop, so the step reason
+    // names both routes. Once BGP is unknown, the surviving direct path
+    // names just its OSPF route. Only loss of r1-r2 moves it via r3.
+    let changes = |m: &rsim_contract::blast::SweepMember| {
+        serde_json::to_value(m).unwrap()["forwarding"].clone()
+    };
+    assert_eq!(changes(&o.members[0]), json!(["rerouted", "changed"]));
+    for member in &o.members[1..] {
+        assert_eq!(changes(member), json!(["reason_changed", "changed"]));
+    }
+    let text = rsim_cli::text::sweep(&o);
+    assert_eq!(text.matches("  rerouted\n").count(), 1);
+    assert_eq!(text.matches("  reason changed\n").count(), 2);
     stored("sweep-triangle.json", &o);
 
     // The links of a device, and a limit below the count of the links.

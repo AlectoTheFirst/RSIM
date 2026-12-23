@@ -9277,7 +9277,7 @@
             "type": "array"
           },
           "forwarding": {
-            "description": "Forwarding changes when the packet results are unchanged",
+            "description": "Forwarding changes across all compared packets",
             "items": {
               "$ref": "#/components/schemas/ImpactKind"
             },

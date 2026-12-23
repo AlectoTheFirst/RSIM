@@ -122,6 +122,23 @@ fn describe_shows_the_columns_of_the_catalog() {
 }
 
 #[test]
+fn a_missing_route_table_shows_its_reason_for_both_address_families() {
+    let dir = folder("fib-no-rib");
+    fixture_store::write_xr_without_rib(&dir);
+    let (mut a, api) = started_on(Local::with_store(&dir), false);
+    command(&mut a, &api, "fib show --columns prefix,kind,reason");
+    let grid = a.view.as_ref().unwrap().grid.as_ref().unwrap();
+    assert_eq!(grid.columns, ["prefix", "kind", "reason"]);
+    for prefix in ["0.0.0.0/0", "::/0"] {
+        let row = grid.rows.iter().find(|r| r[0] == prefix).unwrap();
+        assert_eq!(row[1], "unknown");
+        assert_eq!(row[2], "vrf route table not collected");
+    }
+    let shown = rows(&draw(&mut a, 140, 20)).join("\n");
+    assert!(shown.contains("vrf route table not collected"), "{shown}");
+}
+
+#[test]
 fn top_shows_the_values_of_an_integer_column_as_bars() {
     let (mut a, _) = started(false);
     let mut v = TableView::new(

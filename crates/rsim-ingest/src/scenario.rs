@@ -63,6 +63,7 @@ pub struct OspfScope {
     /// Prefixes from a differing area that an ABR can advertise into
     /// another area of this flooding domain.
     pub summary_prefixes: Arc<BTreeSet<Prefix>>,
+    pub costs: Arc<crate::ospf::routes::CostGuard>,
 }
 
 impl std::str::FromStr for OspfScope {
@@ -72,6 +73,7 @@ impl std::str::FromStr for OspfScope {
             process: None,
             area: Some(area.parse()?),
             summary_prefixes: Arc::default(),
+            costs: Arc::default(),
         })
     }
 }
@@ -323,6 +325,8 @@ pub struct DeviceScenario {
     /// The VRFs and areas of the database guard of the base, of each device,
     /// with an LSA that differs.
     pub ospf_differs: Arc<OspfDiffers>,
+    /// A lower cost changed the winner only under observed link metrics.
+    pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
 }
 
 impl Pass {
@@ -790,7 +794,15 @@ pub(crate) fn finish<'a>(
                     let mut doubt = ospf.in_areas(&s.ospf_differs, vrf);
                     doubt.extend(b.ospf.in_areas(&s.ospf_differs, vrf));
                     forward_with_attributes(
-                        t, b, &computed, &s.down, &s.spans, s.routing, &doubt, sides,
+                        t,
+                        b,
+                        &computed,
+                        &s.down,
+                        &s.spans,
+                        s.routing,
+                        &doubt,
+                        s.ospf_cost_conflicts.get(vrf),
+                        sides,
                     )
                 }
                 None => fallback_for(t, &s.down, &s.spans, s.routing),
@@ -1096,6 +1108,7 @@ pub fn forward(
         spans,
         routing,
         doubt,
+        None,
         &rsim_guard::Sides::default(),
     )
 }
@@ -1109,6 +1122,7 @@ fn forward_with_attributes(
     spans: &[SourceSpan],
     routing: bool,
     doubt: &BTreeSet<Prefix>,
+    cost_conflicts: Option<&BTreeSet<Prefix>>,
     sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
@@ -1177,7 +1191,9 @@ fn forward_with_attributes(
                 (base.ospf.metric(p), sides.computed.get(&p).map(|a| &a.metric)),
                 (Some(old), Some(rsim_guard::Value::One(new))) if u64::from(old) != *new
             );
-        let unchanged = !metric_changed && base.unchanged(p, b, s, sides);
+        let competing = b.is_some_and(|r| r.kind == OSPF)
+            && cost_conflicts.is_some_and(|affected| affected.contains(&p));
+        let unchanged = !competing && !metric_changed && base.unchanged(p, b, s, sides);
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
@@ -1251,7 +1267,7 @@ fn forward_with_attributes(
             _ if unchanged && known(b) && (!routing || matches(p)) => {
                 col.map(|c| kept(c, flag, down, spans))
             }
-            _ if doubt.contains(&p)
+            _ if (competing || doubt.contains(&p))
                 && !unchanged
                 && !s
                     .is_some_and(|r| matches!(r.kind, RouteKind::Connected | RouteKind::Local)) =>

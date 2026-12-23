@@ -540,3 +540,68 @@ fn impact_shows_a_reroute_when_the_assertion_still_passes() {
     );
     assert!(String::from_utf8_lossy(&rsim(&args).stdout).contains("rerouted"));
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn the_last_iosxe_trunk_withdraws_both_svi_routes_in_impact_and_breaks_delivery() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("single-iosxe-trunk");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_xe_single_trunk(&dir);
+    let topology = format!("store:{}", dir.display());
+    for end in ["r1:GigabitEthernet1/0/1", "r2:GigabitEthernet1/0/1"] {
+        let flags = ["--down", end, "--format", "json"];
+        let output = rsim(&[&["impact", topology.as_str()][..], &flags].concat());
+        let report = json_of(&output);
+        assert!(output.status.success(), "{report:#}");
+        let confirmed = &report["confirmed"];
+        for device in ["r1", "r2"] {
+            let routes = confirmed["routes"].as_array().unwrap();
+            assert!(
+                routes.iter().any(|r| r["device"] == device
+                    && r["prefix"] == "198.51.100.0/24"
+                    && r["change"] == "removed"),
+                "{report:#}"
+            );
+            let sessions = confirmed["sessions"].as_array().unwrap();
+            for protocol in ["ospf", "bgp"] {
+                assert!(
+                    sessions
+                        .iter()
+                        .any(|s| s["device"] == device && s["protocol"] == protocol),
+                    "{report:#}"
+                );
+            }
+        }
+        let output = rsim(
+            &[
+                &[
+                    "blast-radius",
+                    topology.as_str(),
+                    "--ingress",
+                    "r1/GigabitEthernet1/0/2",
+                    "--source.ip",
+                    "192.0.2.10",
+                    "--destination.ip",
+                    "198.51.100.2",
+                    "--network.transport",
+                    "tcp",
+                    "--destination.port",
+                    "443",
+                ][..],
+                &flags,
+            ]
+            .concat(),
+        );
+        let result = json_of(&output);
+        assert!(output.status.success(), "{result:#}");
+        assert_eq!(result["changed_total"], 1, "{result:#}");
+        assert_eq!(
+            result["changed"][0]["before"]["verdict_kind"], "deliver",
+            "{result:#}"
+        );
+        assert_eq!(
+            result["changed"][0]["after"]["verdict_kind"], "drop",
+            "{result:#}"
+        );
+    }
+}

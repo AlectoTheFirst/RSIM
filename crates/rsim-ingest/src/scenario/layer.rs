@@ -779,8 +779,22 @@ impl Layer {
         }
     }
 
-    /// Refuses a layer with an empty name or a control character.
+    /// Display names can be quoted. Vendor identifiers and base hashes
+    /// are tokens, never names, and cannot contain whitespace.
     pub fn check(&self) -> Result<(), String> {
+        let token = match self {
+            Layer::Source(SourcePatch::AddDevice { vendor, .. }) => Some(vendor),
+            Layer::Source(SourcePatch::ReplaceSection { base_blob_hash, .. }) => {
+                Some(base_blob_hash)
+            }
+            _ => None,
+        };
+        if token.is_some_and(|t| t.contains(char::is_whitespace)) {
+            return Err(format!(
+                "{}: whitespace in the vendor or base hash",
+                self.summary()
+            ));
+        }
         match self
             .names()
             .into_iter()

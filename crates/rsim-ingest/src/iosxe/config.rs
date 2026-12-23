@@ -79,7 +79,9 @@ pub struct Interface {
     pub second_dot1q: Option<u16>,
     /// The port-channel of a member port, from `channel-group`.
     pub channel_group: Option<(u32, Lines)>,
-    /// Configured `port-channel min-links <N>` on a port-channel interface.
+    /// LACP active or passive, independent of static or PAgP channels.
+    pub lacp: bool,
+    /// Catalyst `port-channel min-links` or IOS XE router `lacp min-bundle`.
     pub min_links: Option<u32>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
     /// `no switchport`, and `None` with neither.
@@ -718,11 +720,16 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             },
             _ => return false,
         },
-        ["channel-group", n, ..] => match n.parse() {
-            Ok(n) => i.channel_group = Some((n, lines)),
+        ["channel-group", n, options @ ..] => match n.parse() {
+            Ok(n) => {
+                i.channel_group = Some((n, lines));
+                i.lacp = options
+                    .windows(2)
+                    .any(|w| matches!(w, ["mode", "active" | "passive"]));
+            }
             Err(_) => return false,
         },
-        ["port-channel", "min-links", n] => match n.parse::<u32>() {
+        ["port-channel", "min-links", n] | ["lacp", "min-bundle", n] => match n.parse::<u32>() {
             Ok(n) if n > 0 => i.min_links = Some(n),
             _ => return false,
         },

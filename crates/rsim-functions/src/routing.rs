@@ -609,19 +609,12 @@ impl RouteLookup {
     }
 }
 
-/// The RIB guard result of a group. It is `DiffersFromCollected` if a route
-/// of the sample differs. It is `MatchesCollected` if the sample holds each
-/// route of the group and each route matches. Else it is `NotChecked`.
+/// The comparison covers all longest matches in the group, including
+/// those omitted from the bounded list of prefixes shown in the trace.
 fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
     if g.differs {
-        return RibGuardFlag::DiffersFromCollected;
-    }
-    let whole = g.exact && g.count == g.guards.len() && !g.guards.is_empty();
-    if whole
-        && g.guards
-            .iter()
-            .all(|f| *f == RibGuardFlag::MatchesCollected)
-    {
+        RibGuardFlag::DiffersFromCollected
+    } else if g.matches_collected {
         RibGuardFlag::MatchesCollected
     } else {
         RibGuardFlag::NotChecked

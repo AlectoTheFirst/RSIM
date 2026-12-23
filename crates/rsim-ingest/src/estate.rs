@@ -2572,6 +2572,7 @@ fn assemble_layers(
                     added_device: plan.added_devices.contains(d),
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
+                    ospf_cost_conflicts: Default::default(),
                 },
             )
         })
@@ -4477,6 +4478,25 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
                 };
+                if let Some((cfg, ..)) = switches.get(device)
+                    && let Some(rate) = nxos::state::surviving_rate(
+                        cfg,
+                        &vendor_states.nxos[device],
+                        &input.bandwidths,
+                        channel,
+                        &sc.devices[device].down,
+                    )
+                {
+                    // OSPF gives a configured bandwidth or cost priority
+                    // over this reconstructed operational bandwidth.
+                    input.bandwidths.insert(channel.clone(), Some(rate.kbps));
+                    if let Some(network) = &mut tree {
+                        network
+                            .reduced_rates
+                            .insert((device.clone(), channel.clone()), rate);
+                    }
+                    continue;
+                }
                 for process in &input.config.processes {
                     for iface in &process.interfaces {
                         let unknown_state = sc
@@ -6500,26 +6520,38 @@ fn assemble_pass(
             // the LSAs differ. Retain the source prefixes for the AS
             // component only, with each process's own VRF and ID.
             let mut prefixes = BTreeSet::new();
-            if area.is_none() {
-                for key in &members {
-                    let Some(areas) = differences.get(key) else {
-                        continue;
-                    };
-                    let (device, vrf, version, process) = key;
-                    let built = routers
-                        .get(device)
-                        .and_then(|r| r.col.ospf.as_ref())
-                        .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
-                        .or_else(|| ios_ospf.get(device));
-                    for o in built.into_iter().chain(collected_ospf.get(device)) {
-                        for db in o.of(*version, vrf).filter(|db| db.process == *process) {
-                            for source in areas.iter().flatten() {
-                                prefixes.extend(crate::ospf::routes::summary_sources(db, *source));
-                            }
+            let mut costs = crate::ospf::routes::CostGuard::default();
+            for key in &members {
+                let Some(areas) = differences.get(key) else {
+                    continue;
+                };
+                let (device, vrf, version, process) = key;
+                let built = routers
+                    .get(device)
+                    .and_then(|r| r.col.ospf.as_ref())
+                    .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
+                    .or_else(|| ios_ospf.get(device));
+                if let Some(area) = area {
+                    if areas.contains(&Some(area))
+                        && let Some(base) = built
+                            .and_then(|o| o.of(*version, vrf).find(|db| db.process == *process))
+                        && let Some(observed) = collected_ospf
+                            .get(device)
+                            .and_then(|o| o.of(*version, vrf).find(|db| db.process == *process))
+                    {
+                        costs.compare(area, base, observed);
+                    }
+                    continue;
+                }
+                for o in built.into_iter().chain(collected_ospf.get(device)) {
+                    for db in o.of(*version, vrf).filter(|db| db.process == *process) {
+                        for source in areas.iter().flatten() {
+                            prefixes.extend(crate::ospf::routes::summary_sources(db, *source));
                         }
                     }
                 }
             }
+            let costs = std::sync::Arc::new(costs);
             let summary_prefixes = std::sync::Arc::new(prefixes);
             for (device, vrf, version, process) in members {
                 let scopes = e.ospf_differs.entry(device).or_default();
@@ -6529,6 +6561,7 @@ fn assemble_pass(
                         process: Some((version, process)),
                         area,
                         summary_prefixes: summary_prefixes.clone(),
+                        costs: costs.clone(),
                     }),
                 ));
             }
@@ -6546,6 +6579,29 @@ fn assemble_pass(
             .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
             .or_else(|| ios_ospf.get(device));
         if let Some(b) = built {
+            if let Plan::Scenario(sc) = &mut plan
+                && let Some(s) = sc.devices.get_mut(device)
+                && let Some(input) = ospf_in.get(device)
+            {
+                for (vrf, scope) in s.ospf_differs.iter() {
+                    let Some(scope) = scope else {
+                        continue;
+                    };
+                    let (Some((version, process)), Some(area)) = (&scope.process, scope.area)
+                    else {
+                        continue;
+                    };
+                    if let Some(db) = b.of(*version, vrf).find(|db| db.process == *process) {
+                        let conflicts = scope.costs.changed_winners(db, input.platform, area);
+                        if !conflicts.is_empty() {
+                            std::sync::Arc::make_mut(&mut s.ospf_cost_conflicts)
+                                .entry(vrf.clone())
+                                .or_default()
+                                .extend(conflicts);
+                        }
+                    }
+                }
+            }
             // External LSAs reach OSPF-only devices as well. Use the
             // receiving database's VRF and flooding scope.
             if let Some(build) = &mut bgp_build {
@@ -7711,8 +7767,6 @@ fn collected_default(
         })
 }
 
-/// The prefixes whose installed BGP state differs across `states`, by
-/// `(device, vrf)`.
 /// Adds to `changed` each prefix of each device and VRF whose installed
 /// route, unknown flag or next hops differ between `prev` and `next`.
 fn add_changed(
@@ -7725,6 +7779,8 @@ fn add_changed(
     }
 }
 
+/// The prefixes whose installed BGP state differs across `states`, by
+/// `(device, vrf)`.
 fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
     states: &[S],
 ) -> BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> {
@@ -9806,8 +9862,6 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<ospf_inputs::Stati
         .collect()
 }
 
-/// The `(vrf, version)` pairs whose collected route table has a selected
-/// default route that is not from OSPF.
 /// True for a collected OSPF neighbour state FULL or 2WAY, in each form of
 /// the vendors, such as `FULL/DR`, `2-Way/DROther`, `2WAY/DROTHER`,
 /// `Twoway` and `TWOWAY`, and for a neighbour with no state.
@@ -9909,6 +9963,8 @@ fn unknown_defaults(
         .collect()
 }
 
+/// The `(vrf, version)` pairs whose collected route table has a selected
+/// default route that is not from OSPF.
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()

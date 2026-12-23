@@ -1665,24 +1665,12 @@ pub fn sweep_with_cap(
             .and_then(|member| {
                 let after = commands::run_set(input, &member)?;
                 let (_, changed) = changes(&answer, &after, &arena(&member))?;
-                let same_verdicts =
-                    changed
-                        .iter()
-                        .all(|change| match (&change.before, &change.after) {
-                            (Some(b), Some(a)) => {
-                                b.verdict_kind == a.verdict_kind
-                                    && b.verdict_kinds == a.verdict_kinds
-                            }
-                            _ => false,
-                        });
                 let (changed, total) = changes_json(&changed, limit)?;
                 let mut paths = path_diff(&lines, &brief(&after)?);
-                if same_verdicts {
-                    if let Some(changes) = forwarding(&answer, &after, &member)? {
-                        row.forwarding = changes;
-                    } else {
-                        paths.incomplete.push("forwarding causes".into());
-                    }
+                if let Some(changes) = forwarding(&answer, &after, &member)? {
+                    row.forwarding = changes;
+                } else {
+                    paths.incomplete.push("forwarding causes".into());
                 }
                 let count_changed = answer.checked_branch_count() != after.checked_branch_count();
                 Ok((
@@ -2022,6 +2010,42 @@ mod tests {
         }
         assert_eq!(targets_for(SweepUnit::Both).len(), 3);
         assert_eq!(targets_for(SweepUnit::Logical).len(), 1);
+    }
+
+    #[test]
+    fn double_sided_vpc_sweeps_count_channels_cables_and_unpaired_members() {
+        let mut links = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        let mut cables = BTreeMap::new();
+        for (i, a) in ["a1", "a2"].into_iter().enumerate() {
+            for (j, b) in ["b1", "b2"].into_iter().enumerate() {
+                let left = port(a, "po20");
+                let right = port(b, "po20");
+                links
+                    .entry(left.clone())
+                    .or_insert_with(Vec::new)
+                    .push(right.clone());
+                links.entry(right).or_insert_with(Vec::new).push(left);
+                let from = port(a, &format!("e{j}"));
+                let to = port(b, &format!("e{i}"));
+                members.insert(from.clone(), "po20".to_string());
+                members.insert(to.clone(), "po20".to_string());
+                cables.insert(from.clone(), to.clone());
+                cables.insert(to, from);
+            }
+        }
+        let count = |pairs: &BTreeMap<_, _>| {
+            [SweepUnit::Logical, SweepUnit::Physical, SweepUnit::Both]
+                .map(|unit| targets(&links, &members, pairs, unit).len())
+        };
+        assert_eq!(count(&cables), [4, 4, 8]);
+        cables.remove(&port("a1", "e0"));
+        cables.remove(&port("b1", "e0"));
+        assert_eq!(count(&cables), [4, 5, 9]);
+        let partial = targets(&links, &members, &cables, SweepUnit::Physical);
+        assert!(partial.contains(&vec![port("a1", "e0")]));
+        assert!(partial.contains(&vec![port("b1", "e0")]));
+        assert_eq!(count(&BTreeMap::new()), [4, 8, 12]);
     }
 
     #[test]

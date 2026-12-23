@@ -445,16 +445,56 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
     let mut rules = Vec::new();
     for (name, fields, port) in access_matches(e) {
         let within = RulePredicate::exact(fields.clone());
+        let agents: Vec<_> = e
+            .snmp
+            .iter()
+            .filter(|a| name == "snmp" && (a.port == port || a.port.is_none()))
+            .collect();
+        let managed = name == "snmp" && !e.snmp.is_empty();
+        // A missing Edge Access list cannot enable a disabled agent,
+        // restore a moved port, or admit a source that no agent accepts.
+        let possible = || {
+            let active = agents.iter().filter(|a| a.enabled != Some(false));
+            if !managed || active.clone().any(|a| a.any || a.incomplete) {
+                return Some(within.clone());
+            }
+            let ips: Vec<_> = active
+                .flat_map(|a| a.sources.iter().copied().map(Prefix::host))
+                .collect();
+            (!ips.is_empty()).then(|| {
+                RulePredicate::exact(MatchFields {
+                    src_ip: AddrCond::In(ips),
+                    ..fields.clone()
+                })
+            })
+        };
+        let deny = |span: &SourceSpan| {
+            let mut rule = FRule::new(
+                format!("{name} access denied"),
+                within.clone(),
+                RuleAction::Deny,
+            )
+            .with_span(span.clone());
+            if managed {
+                rule.spans.extend(e.snmp.iter().map(|a| a.span.clone()));
+            }
+            rule
+        };
         let setting = match &e.firewall {
             Policy::Read(fw) => fw.services.get(name).map(|service| (fw, service)),
             Policy::NotRead(_) => None,
         };
         let Some((fw, service)) = setting else {
-            rules.push(FRule::unhandled_within(
-                format!("{name} access not collected"),
-                within,
-                e.span.clone(),
-            ));
+            if let Some(bounds) = possible() {
+                rules.push(FRule::unhandled_within(
+                    format!("{name} access not collected"),
+                    bounds,
+                    e.span.clone(),
+                ));
+            }
+            if managed {
+                rules.push(deny(&e.span));
+            }
             continue;
         };
         let span = &service.span;
@@ -466,12 +506,6 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
             ));
             continue;
         }
-        let agents: Vec<_> = e
-            .snmp
-            .iter()
-            .filter(|a| name == "snmp" && (a.port == port || a.port.is_none()))
-            .collect();
-        let managed = name == "snmp" && !e.snmp.is_empty();
         let mut allowed = Vec::new();
         let mut undecided = Vec::new();
         if service.enabled == Some(true) {
@@ -515,19 +549,18 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
             ));
         }
         if (service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete))
-            && (!managed || agents.iter().any(|a| a.enabled != Some(false)))
+            && let Some(bounds) = possible()
         {
             rules.push(FRule::unhandled_within(
                 format!("{name} access incomplete"),
-                within,
+                bounds,
                 span.clone(),
             ));
-        } else {
-            rules.push(
-                FRule::new(format!("{name} access denied"), within, RuleAction::Deny)
-                    .with_span(span.clone()),
-            );
+            if !managed {
+                continue;
+            }
         }
+        rules.push(deny(span));
     }
     if let Policy::Read(fw) = &e.firewall
         && fw

@@ -169,7 +169,7 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 ## Blast radius and sweep
 
-Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to include unrestricted fields.
+Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to vary unspecified fields. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
 
 The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
 
@@ -179,7 +179,7 @@ The default depth is 1. Use `--depth 2` for every distinct pair of selected targ
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
-The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. When packet verdicts stay the same, a sweep member lists its `forwarding` changes separately from the result counts.
+The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
 

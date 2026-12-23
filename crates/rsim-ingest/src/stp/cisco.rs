@@ -84,6 +84,7 @@ pub(crate) struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Evidence {
+    pub(super) long_cost: bool,
     pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
     interfaces: BTreeMap<String, Vec<Setting>>,
     removed: BTreeMap<u16, BTreeMap<String, Issue>>,
@@ -531,6 +532,9 @@ pub(crate) fn read(
     let mut mst_region: Option<MstRegion> = None;
     for line in doc.root.children() {
         let lower = line.key.to_ascii_lowercase();
+        if lower == "spanning-tree pathcost method long" {
+            evidence.long_cost = true;
+        }
         if let Some(name) = line.key.strip_prefix("interface ") {
             let rows = evidence
                 .interfaces

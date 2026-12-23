@@ -613,3 +613,156 @@ pub fn write_xr_without_rib(dir: &Path) {
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();
 }
+
+/// Two IOS-XE switches with one bridge port each in VLAN 10. The
+/// access LAN of either switch is on a separate routed interface.
+#[allow(clippy::disallowed_methods)]
+pub fn write_xe_single_trunk(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut cycle = store.begin(TIME).unwrap();
+    for (n, peer, lan) in [(1, 2, "192.0.2"), (2, 1, "203.0.113")] {
+        let config = format!(
+            "hostname r{n}
+ip routing
+vtp mode transparent
+spanning-tree mode rapid-pvst
+vlan 10
+!
+interface GigabitEthernet1/0/1
+ switchport trunk allowed vlan 10
+ switchport mode trunk
+ no shutdown
+!
+interface GigabitEthernet1/0/2
+ no switchport
+ ip address {lan}.1 255.255.255.0
+ no shutdown
+!
+interface Vlan10
+ ip address 198.51.100.{n} 255.255.255.0
+ ip ospf 1 area 0
+ ip ospf cost 10
+ no shutdown
+!
+router ospf 1
+ router-id 198.51.100.{n}
+!
+router bgp 64501
+ bgp router-id 198.51.100.{n}
+ neighbor 198.51.100.{peer} remote-as 64501
+ neighbor 198.51.100.{peer} update-source Vlan10
+!
+"
+        );
+        let interfaces = [
+            ("GigabitEthernet1/0/1", 1, "Gigabit Ethernet"),
+            ("GigabitEthernet1/0/2", 2, "Gigabit Ethernet"),
+            ("Vlan10", 9, "EtherSVI"),
+        ]
+        .map(|(interface, i, hw)| {
+            format!(
+                "{interface} is up, line protocol is up (connected)
+  Hardware is {hw}, address is 0000.5e00.53{n}{i} (bia 0000.5e00.53{n}{i})
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            )
+        })
+        .join("");
+        let lldp = format!(
+            "------------------------------------------------
+Local Intf: Gi1/0/1
+Chassis id: 0000.5e00.53{peer}0
+Port id: Gi1/0/1
+System Name: r{peer}
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 108 seconds
+System Capabilities: B,R
+Enabled Capabilities: B,R
+Total entries displayed: 1
+"
+        );
+        let root = if n == 1 {
+            "This bridge is the root"
+        } else {
+            "Cost        4\n             Port        1 (GigabitEthernet1/0/1)"
+        };
+        let role = if n == 1 { "Desg" } else { "Root" };
+        let tree = format!(
+            "VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.5310
+             {root}
+  Bridge ID  Priority    32778
+             Address     0000.5e00.53{n}0
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             {role} FWD 4         128.1    P2p
+"
+        );
+        let rib = format!(
+            "Gateway of last resort is not set
+
+C        198.51.100.0/24 is directly connected, Vlan10
+L        198.51.100.{n}/32 is directly connected, Vlan10
+C        {lan}.0/24 is directly connected, GigabitEthernet1/0/2
+L        {lan}.1/32 is directly connected, GigabitEthernet1/0/2
+"
+        );
+        let arp = format!(
+            "Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  198.51.100.{peer}          1   0000.5e00.53{peer}9  ARPA   Vlan10
+"
+        );
+        let macs = format!(
+            "          Mac Address Table
+-------------------------------------------
+Vlan    Mac Address       Type        Ports
+----    -----------       --------    -----
+  10    0000.5e00.53{peer}9    DYNAMIC     Gi1/0/1
+"
+        );
+        let sections = [
+            ("config", config),
+            ("interfaces", interfaces),
+            ("lldp", lldp),
+            ("spanning_tree", tree),
+            ("rib_global", rib),
+            ("arp", arp),
+            ("mac_table", macs),
+        ]
+        .into_iter()
+        .map(|(name, data)| {
+            let hash = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            let class = if name == "config" {
+                Class::Configuration
+            } else {
+                Class::Observation
+            };
+            SectionEntry {
+                format: Format::Text,
+                ..entry(name, hash, class)
+            }
+        })
+        .collect();
+        cycle
+            .add(DeviceUpdate {
+                device: format!("r{n}"),
+                vendor: "iosxe".into(),
+                collected_at: 1,
+                sections,
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: rsim_store::HaSetting::None,
+            })
+            .unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}

@@ -1029,7 +1029,7 @@ pub struct Joined {
     /// A neighbour observation can identify an internal device without
     /// proving its port. It cannot create a link or prove an outside exit.
     pub(crate) internal_peers: BTreeMap<String, BTreeMap<String, &'static str>>,
-    /// Reciprocal member observations on confirmed logical links.
+    /// Unambiguous physical endpoints of confirmed logical links.
     pub member_links: BTreeMap<(String, String), (String, String)>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with one, each configured
@@ -1271,7 +1271,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
 
     // The far end that each switch port names.
     let mut named: BTreeMap<End, (Option<End>, Vec<SourceSpan>)> = BTreeMap::new();
-    let mut member_rows: BTreeMap<End, BTreeSet<Option<End>>> = BTreeMap::new();
+    let mut member_rows = BTreeMap::<End, BTreeMap<Option<End>, Vec<SourceSpan>>>::new();
     let mut vpc_named: BTreeMap<End, (Vec<End>, VpcProof)> = BTreeMap::new();
     // The ports with a neighbour record.
     let mut with_rows: BTreeSet<End> = BTreeSet::new();
@@ -1409,7 +1409,9 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         member_rows
                             .entry(End(d.clone(), local))
                             .or_default()
-                            .insert(member);
+                            .entry(member)
+                            .or_default()
+                            .push(n.span.clone());
                     }
                 }
                 far.entry(end).or_default().push(n.span.clone());
@@ -2119,14 +2121,35 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
 
     // Keep the cable separate from the logical forwarding edge. A match
     // between aggregates alone cannot identify the failed remote member.
+    // One fresh report can identify both member ports if the other
+    // device has no comparable table. A competing claim on either end
+    // invalidates the pairing even if the aggregate names still agree.
+    let mut claimed = BTreeMap::<&End, &End>::new();
+    let mut ambiguous = BTreeSet::new();
     for (here, rows) in &member_rows {
-        let Some(Some(far)) = rows.first().filter(|_| rows.len() == 1) else {
+        for far in rows.keys().flatten() {
+            if claimed.insert(far, here).is_some() {
+                ambiguous.insert(far);
+            }
+        }
+    }
+    for (here, rows) in &member_rows {
+        let Some((Some(far), spans)) = rows.first_key_value().filter(|_| rows.len() == 1) else {
             continue;
         };
-        let Some(back) = member_rows.get(far).filter(|r| r.len() == 1) else {
+        if ambiguous.contains(here)
+            || ambiguous.contains(far)
+            || claimed.get(here).is_some_and(|other| *other != far)
+        {
             continue;
+        }
+        let confirmed = match member_rows.get(far) {
+            Some(back) => {
+                back.len() == 1 && back.keys().next().and_then(Option::as_ref) == Some(here)
+            }
+            None => !switches[&far.0].requires_reply(&switches[&here.0], spans),
         };
-        if back.first().and_then(Option::as_ref) != Some(here) {
+        if !confirmed {
             continue;
         }
         let logical = |e: &End| End(e.0.clone(), switches[&e.0].channel[&e.1].clone());
@@ -2138,10 +2161,12 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                 !doubled.contains(e) && !differ.contains(e) && target(switches, e).is_some()
             })
         {
-            out.member_links.insert(
-                (here.0.clone(), here.1.clone()),
-                (far.0.clone(), far.1.clone()),
-            );
+            for (from, to) in [(here, far), (far, here)] {
+                out.member_links.insert(
+                    (from.0.clone(), from.1.clone()),
+                    (to.0.clone(), to.1.clone()),
+                );
+            }
         }
     }
 

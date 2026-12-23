@@ -3052,8 +3052,7 @@ fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
     }
 }
 
-#[test]
-fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far_end() {
+fn unequal_lacp_minima() -> Vec<Input> {
     let mut inputs = lag_inputs(&[1, 4]);
     for input in inputs.iter_mut().take(2) {
         let Input::Nxos {
@@ -3084,6 +3083,12 @@ fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far
             format!("{name}/bundle_members"),
         ));
     }
+    inputs
+}
+
+#[test]
+fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far_end() {
+    let inputs = unequal_lacp_minima();
     let build = |cut: &[&str]| {
         let (e, reused) = delta::held_scenario(
             inputs.clone(),
@@ -3209,6 +3214,48 @@ fn a_matching_rib_cannot_settle_a_cost_change_when_the_backup_metric_differs() {
     );
     assert_eq!(flags, [RibGuardFlag::NotChecked]);
     assert!(last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn lowering_a_losing_link_can_change_the_winner_only_in_the_observed_database() {
+    // At cost 8 the alternate is 8+10+10 in configuration but 8+1+10
+    // in the LSDB. The configured winner retains its gateway and cost 20.
+    let lower = "ospf-cost r1:Ethernet1/1 8";
+    let undo = "ospf-cost r1:Ethernet1/1 10";
+    let query = |config, observed, edits: &[&str]| {
+        let inputs = triangle_with_backup_cost(config, observed);
+        let layers = edits
+            .iter()
+            .map(|line| Layer::parse(line).unwrap())
+            .collect::<Vec<_>>();
+        let t = ospf_scenario(inputs, &layers);
+        run(&t, "203.0.113.138")
+    };
+    assert_eq!(path(&query(10, 10, &[lower])).0, ["r1", "r3"]);
+    assert_eq!(path(&query(1, 1, &[lower])).0, ["r1", "r2", "r3"]);
+    for edits in [
+        vec![],
+        vec![lower, undo],
+        vec!["ospf-cost r1:Ethernet1/1 11"],
+    ] {
+        assert_eq!(path(&query(10, 1, &edits)).0, ["r1", "r3"]);
+    }
+    for edits in [vec![lower], vec![lower, undo, lower]] {
+        let answer = query(10, 1, &edits);
+        assert_eq!(
+            path(&answer),
+            (vec!["r1".to_string()], VerdictKind::Unknown),
+            "{:?}",
+            text(&answer)
+        );
+        assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+        assert!(
+            answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.rib_guard == rsim_core::RibGuardFlag::NotChecked)
+        );
+    }
 }
 
 #[test]
@@ -3372,6 +3419,10 @@ fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() 
 // R1 (r1) reaches ABRs A and B (r2, r3) through area 1. X and Y
 // (r4, r5) are in the backbone. X advertises the destination LAN.
 fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
+    inter_area_inputs(config_cost, advertised_cost, false)
+}
+
+fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area:bool) -> Vec<Input> {
     use rsim_ingest::{nxos, route_tables::RouteTables, source::SourceFile};
     use rsim_routing::ospf::build::{RouterInput, build};
     use std::fmt::Write as _;
@@ -3394,9 +3445,9 @@ fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
         for (i, ((a, ap, ac), (b, bp, bc), area)) in [
             ((1, 1, 10), (2, 1, 10), 1),
             ((1, 2, 5), (3, 1, 5), 1),
-            ((2, 2, 10), (4, 1, 10), 0),
+            ((2, 2, if third_area {20} else {10}), (4, 1, 10), 0),
             ((3, 2, 20), (4, 2, 20), 0),
-            ((2, 4, 5), (5, 1, 5), 0),
+            ((2, 4, if third_area {15} else {5}), (5, 1, 5), 0),
             ((5, 2, config_cost), (4, 4, 6), 0),
         ]
         .into_iter()
@@ -3432,8 +3483,8 @@ fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
             ));
             rows.push(serde_json::json!({"l_port_id": format!("Eth1/{port}"), "sys_name": format!("r{far}"), "chassis_id": format!("0000.5e00.53{far}0"), "port_id":format!("Ethernet1/{fp}")}));
         }
-        if n == 1 || n == 4 {
-            let (net, area) = if n == 1 { (64, 1) } else { (0, 0) };
+        if n == 1 || n == 4 || (third_area && n == 3) {
+            let (net, area) = if n == 1 { (64, 1) } else if n == 3 { (128,2) } else { (0, 0) };
             let addr = net + 1;
             writeln!(d.config, "interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{addr}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
             d.routes.push((
@@ -3455,7 +3506,11 @@ fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
                 format!("00:00:5e:00:53:a{n}"),
             ));
         }
+        if n == 1 && third_area {
+            d.routes.push(("203.0.113.128/26".into(),"ospf-1".into(),Some("198.51.100.6".into()),Some("Ethernet1/2".into())));
+        }
         let via = match n {
+            1 if third_area => Some((6,2)),
             1 => Some((2, 1)),
             2 => Some((10, 2)),
             3 => Some((14, 2)),
@@ -3543,6 +3598,35 @@ fn an_inter_area_route_through_a_differing_area_is_unknown() {
                     .any(|s| s.rib_guard == rsim_core::RibGuardFlag::MatchesCollected)
             );
         }
+    }
+}
+
+#[test]
+fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_its_route() {
+    // Via A the backbone path costs 10+20, via B 5+20. Lowering
+    // A-to-Y from 15 to 5 makes A win only when Y-to-X costs 6.
+    let lower=Layer::parse("ospf-cost r2:Ethernet1/4 5").unwrap();
+    let undo=Layer::parse("ospf-cost r2:Ethernet1/4 15").unwrap();
+    let query=|t:&Twin, dst:&str| run_from(t,"r1","203.0.113.74",dst);
+    for (configured, observed, winner) in [(6,6,"r2"),(50,50,"r3"),(50,6,"")] {
+        let inputs=inter_area_inputs(configured, observed, true);
+        let baseline = twin(assemble(inputs.clone()));
+        assert_eq!(path(&query(&baseline,"203.0.113.10")).0,["r1","r3","r4"]);
+        let edited = ospf_scenario(inputs.clone(),std::slice::from_ref(&lower));
+        let answer=query(&edited,"203.0.113.10");
+        if winner.is_empty(){
+            assert_eq!(path(&answer), (vec!["r1".to_string()], VerdictKind::Unknown),"{:?}",text(&answer));
+            assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+        } else {
+            assert_eq!(path(&answer).0[1], winner,"{:?}",text(&answer));
+        }
+        // Area 2 attaches to B. The alternative advertisement through A
+        // still loses to B's local summary in either backbone topology.
+        let independent=query(&edited,"203.0.113.138");
+        assert_eq!(path(&independent).0,["r1","r3"],"{:?}",text(&independent));
+        assert_eq!(last_reason(&independent),LAN_EGRESS);
+        let restored=ospf_scenario(inputs,&[lower.clone(),undo.clone()]);
+        assert_eq!(path(&query(&restored,"203.0.113.10")).0,["r1","r3","r4"]);
     }
 }
 
@@ -3911,6 +3995,161 @@ fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
                     .unwrap();
             assert!(held.is_some());
             check(e, cut);
+        }
+    }
+}
+
+#[test]
+fn an_nxos_channel_with_two_observed_10g_members_recalculates_its_ospf_cost() {
+    // At 40 Gbit/s reference the aggregate costs 2. Via r3 costs 1+2.
+    // After losing a link a 10 Gbit/s member costs 4. Explicit cost
+    // remains 2, and the unrelated path directly to r3 still costs 1.
+    for automatic in [false, true] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in &mut inputs {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let cfg = String::from_utf8_lossy(config);
+            if name == "r3" {
+                *config = cfg
+                    .replacen("ip ospf cost 10", "ip ospf cost 2", 2)
+                    .into_bytes();
+                continue;
+            }
+            *config = cfg
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
+                .replace("channel-group 1\n", "channel-group 1 mode active\n")
+                .replacen(
+                    "  ip ospf cost 10\n",
+                    if automatic { "" } else { "  ip ospf cost 2\n" },
+                    1,
+                )
+                .replacen("  ip ospf cost 10\n", "  ip ospf cost 1\n", 1)
+                .into_bytes();
+            sections.insert("bundle_members".into(), (
+                b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+                format!("{name}/bundle_members"),
+            ));
+            let rows = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"port-channel1","eth_bw":20_000_000,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/1","eth_bw":10_000_000,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/4","eth_bw":10_000_000,"state":"up","admin_state":"up"}
+            ]}});
+            sections.insert(
+                "interfaces".into(),
+                (rows.to_string().into_bytes(), format!("{name}/interfaces")),
+            );
+        }
+        for loss in [
+            vec![],
+            vec!["r1:Ethernet1/4"],
+            vec!["r2:Ethernet1/4"],
+            vec![],
+        ] {
+            let e = assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&loss),
+            )
+            .unwrap();
+            let t = twin(e);
+            for (device, peer, src, dst) in [
+                ("r1", "r2", "203.0.113.10", "203.0.113.65"),
+                ("r2", "r1", "203.0.113.74", "203.0.113.1"),
+            ] {
+                let a = run_from(&t, device, src, dst);
+                let hops = if automatic && !loss.is_empty() {
+                    vec![device, "r3", peer]
+                } else {
+                    vec![device, peer]
+                };
+                assert_eq!(path(&a).0, hops, "{automatic} {loss:?} {:?}", text(&a));
+                assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+                let stub = run_from(&t, device, src, "203.0.113.129");
+                assert_eq!(path(&stub).0, [device, "r3"]);
+                assert_eq!(path(&stub).1, VerdictKind::Deliver);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unopposed_lldp_row_names_both_channel_members_when_the_far_table_is_unavailable() {
+    let member = |d: &str| (d.to_owned(), "Ethernet1/4".to_owned());
+    let mut inputs = unequal_lacp_minima();
+    let Input::Nxos { sections, .. } = &mut inputs[1] else {
+        unreachable!()
+    };
+    sections.remove("lldp");
+    let e = assemble(inputs.clone());
+    assert_eq!(
+        e.member_links.get(&member("r1")),
+        Some(&member("r2")),
+        "{:?}",
+        e.notes
+    );
+    assert_eq!(e.member_links.get(&member("r2")), Some(&member("r1")));
+    for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+        let t = twin(
+            assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[end]),
+            )
+            .unwrap(),
+        );
+        let a = run(&t, "203.0.113.65");
+        assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:?}", text(&a));
+        assert_eq!(path(&a).1, VerdictKind::Deliver);
+    }
+    let mut empty = inputs.clone();
+    let Input::Nxos { sections, .. } = &mut empty[1] else {
+        unreachable!()
+    };
+    sections.insert(
+        "lldp".into(),
+        (
+            br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[]}}"#.to_vec(),
+            "r2/lldp".into(),
+        ),
+    );
+    assert!(!assemble(empty).member_links.contains_key(&member("r1")));
+
+    for target in ["port-channel1", "Ethernet1/1"] {
+        let mut bad = inputs.clone();
+        let Input::Nxos { sections, .. } = &mut bad[0] else {
+            unreachable!()
+        };
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        *lldp = String::from_utf8_lossy(lldp)
+            .replace(
+                "\"port_id\":\"Ethernet1/4\"",
+                &format!("\"port_id\":\"{target}\""),
+            )
+            .into_bytes();
+        let e = assemble(bad);
+        assert!(
+            !e.member_links.contains_key(&member("r1")),
+            "{target} {:?}",
+            e.member_links
+        );
+        if target == "Ethernet1/1" {
+            assert!(
+                !e.member_links
+                    .contains_key(&("r1".into(), "Ethernet1/1".into()))
+            );
         }
     }
 }

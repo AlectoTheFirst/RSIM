@@ -964,7 +964,12 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
 
     for order in permutations(3) {
         let [a, b, c] = [0, 1, 2].map(|i| ["a", "b", "c"][order[i]]);
-        for aware in [None, Some(false), Some(true)] {
+        // The non-draining path of preference 300 wins either order.
+        // At 150 a received 200 can win before lowering its preference.
+        for (aware, normal) in [None, Some(false), Some(true)]
+            .into_iter()
+            .flat_map(|aware| [(aware, 300), (aware, 150)])
+        {
             let mut lab = Lab::default();
             lab.router(a, Platform::Nxos, 65001, "192.0.2.1")
                 .options
@@ -974,7 +979,11 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
             lab.peer(a, "192.0.2.1", b, "192.0.2.2");
             lab.peer(a, "192.0.2.1", c, "192.0.2.3");
             lab.seed(a, "192.0.2.4", 65004, SPP_PREFIX, &[65004], None);
-            for (addr, lp) in [("192.0.2.2", 200), ("192.0.2.3", 100), ("192.0.2.4", 300)] {
+            for (addr, lp) in [
+                ("192.0.2.2", 200),
+                ("192.0.2.3", 100),
+                ("192.0.2.4", normal),
+            ] {
                 let mut clause = Clause::new(10, true);
                 clause.sets.push(SetAction::LocalPref(lp));
                 if lp == 200 {
@@ -1016,7 +1025,8 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
                         });
                     }
                     let r = case.run();
-                    if mask == 3 && aware != Some(false) {
+                    let competing = normal == 150 && mask & 1 != 0;
+                    if competing && aware != Some(false) {
                         assert!(
                             matches!(only_group(&r), Convergence::Unknown { reason } if reason.to_string().contains("graceful shutdown")),
                             "{order:?} {r:?}"
@@ -1050,7 +1060,7 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
                     } else {
                         assert_eq!(
                             best(&r, a, SPP_PREFIX).unwrap().best.next_hop,
-                            Some(ip("192.0.2.4"))
+                            Some(ip(if competing { "192.0.2.2" } else { "192.0.2.4" }))
                         );
                     }
                 }
@@ -1543,7 +1553,12 @@ fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
         Route::new(ospf, vec![via], vec![]),
     ));
     let fib = install(candidates, false);
-    let (_, route) = fib.lookup(ip("203.0.113.42")).unwrap();
+    let (prefix, group) = fib.lookup(ip("203.0.113.42")).unwrap();
+    assert_eq!(prefix, pfx(SPP_PREFIX));
+    assert!(group.unknown.is_none());
+    // Forwarding groups are shared across protocols. The prefix entry
+    // retains the actual route source.
+    let route = fib.get(&prefix).unwrap();
     assert_eq!(route.kind, ospf);
     assert!(route.unknown.is_none());
 }

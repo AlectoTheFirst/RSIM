@@ -2509,3 +2509,58 @@ fn an_unhandled_key_of_a_wan_link_affects_only_its_tunnels() {
         }
     }
 }
+
+#[test]
+fn an_unknown_snmp_access_list_cannot_open_an_inactive_agent_or_unlisted_source() {
+    for enabled in [false, true] {
+        let mut m = direct_sections(true);
+        branch_module(&mut m, 0)["snmp"] = json!({
+            "snmpv3":{"enabled":enabled,"port":1161,"allowAnyIp":false,"allowedIps":["198.51.100.201"]}
+        });
+        m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["services"] = json!({});
+        sync_state(&mut m);
+        let t = twin(&m);
+        for (src, port, expected) in [
+            (
+                "198.51.100.201",
+                1161,
+                if enabled {
+                    VerdictKind::Unknown
+                } else {
+                    VerdictKind::Drop
+                },
+            ),
+            ("198.51.100.200", 1161, VerdictKind::Drop),
+            ("198.51.100.201", 161, VerdictKind::Drop),
+        ] {
+            let a = wan_service(&t, src, rsim_core::PROTO_UDP, port);
+            assert_eq!(
+                a.verdict().map(Verdict::kind),
+                Some(expected),
+                "{enabled} {src} {port} {:?}",
+                functions(&a, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_controller_connectivity_change_is_reported_on_its_edge() {
+    let mut m = base();
+    let hub = m
+        .get_mut("edge_state")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["logicalId"] == "e-hub")
+        .unwrap();
+    hub["edgeState"] = json!("OFFLINE");
+    let e = estate(&m);
+    assert!(e.notes[HUB].iter().any(|n| n == "edge state OFFLINE"));
+    assert!(
+        !e.notes
+            .get(BR)
+            .is_some_and(|notes| notes.iter().any(|n| n == "edge state OFFLINE"))
+    );
+}

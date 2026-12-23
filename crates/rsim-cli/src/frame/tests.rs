@@ -586,9 +586,20 @@ fn filters_sort_and_pages_select_rows() {
     };
     let page1 = show(def, &f, &sel).unwrap();
     assert_eq!(
-        (page1.columns.len(), page1.rows.len(), page1.total),
-        (7, 2, 4)
+        page1.columns,
+        [
+            "device",
+            "vrf",
+            "prefix",
+            "kind",
+            "function",
+            "next_hops",
+            "provenance",
+            "reason"
+        ]
     );
+    assert_eq!((page1.rows.len(), page1.total), (2, 4));
+    assert!(page1.rows.iter().all(|row| row[7].is_null()));
     assert_eq!(page1.rows[0][2], json!("192.0.2.0/24"));
     let sel2 = Selection {
         cursor: page1.next.clone(),

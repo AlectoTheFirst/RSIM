@@ -681,6 +681,85 @@ pub fn interface_bandwidths(
         .collect()
 }
 
+/// A recomputed operational bandwidth of a surviving NX-OS channel.
+/// Nexus 9000 NX-OS 9.3(x), Configuring Port Channels, bases channel
+/// bandwidth on the active links and STP cost on their aggregate.
+pub(crate) struct ChannelRate {
+    pub(crate) kbps: u64,
+    pub(crate) spans: Vec<SourceSpan>,
+}
+
+impl ChannelRate {
+    /// Rapid PVST+, Default Port Cost, table 10 of the 9.3(x) Layer 2
+    /// guide. Do not interpolate unlisted short-method speeds.
+    pub(crate) fn path_cost(&self, long: bool) -> Option<u32> {
+        if long {
+            return Some((20_000_000_000 / self.kbps).clamp(1, 200_000_000) as u32);
+        }
+        match self.kbps {
+            10_000 => Some(100),
+            100_000 => Some(19),
+            1_000_000 => Some(4),
+            10_000_000 => Some(2),
+            40_000_000 | 100_000_000 | 400_000_000 => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// Require a complete bundled set whose measured rates explain the
+/// observed aggregate. A standby could replace a lost member, and a
+/// one-ended link observation need not identify the remote member.
+pub(crate) fn surviving_rate(
+    cfg: &super::Config,
+    state: &State,
+    rates: &BTreeMap<String, Option<u64>>,
+    channel: &str,
+    down: &std::collections::BTreeSet<String>,
+) -> Option<ChannelRate> {
+    let members = state.bundles.as_ref()?.as_ref().ok()?;
+    let configured = super::layer2::config_channel(cfg);
+    let belongs = |port: &String| configured.get(port).is_some_and(|group| group == channel);
+    if members
+        .iter()
+        .any(|(port, member)| member.aggregate.eq_ignore_ascii_case(channel) && !belongs(port))
+    {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut remaining = 0u64;
+    let mut spans = Vec::new();
+    for port in configured.keys().filter(|p| belongs(p)) {
+        let member = members.get(port)?;
+        if !member.aggregate.eq_ignore_ascii_case(channel) {
+            return None;
+        }
+        if member.bundled != Some(true) {
+            if member.bundled == Some(false) && matches!(member.status.as_str(), "s" | "D") {
+                continue;
+            }
+            return None;
+        }
+        let status = state.interfaces.get(port)?;
+        if status.oper_up != Some(true) || status.admin_up == Some(false) {
+            return None;
+        }
+        spans.extend(status.span.iter().cloned());
+        let rate = rates.get(port).copied().flatten()?;
+        total = total.checked_add(rate)?;
+        if !down.contains(port) {
+            remaining = remaining.checked_add(rate)?;
+        }
+    }
+    if remaining == 0 || remaining == total || rates.get(channel).copied().flatten()? != total {
+        return None;
+    }
+    Some(ChannelRate {
+        kbps: remaining,
+        spans,
+    })
+}
+
 /// Reads the sections. `sections` maps a section name to its bytes and its
 /// file name. A section that is not JSON reads as absent, except the
 /// sections `vlans` and `trunks`, which then give an error.

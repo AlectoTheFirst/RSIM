@@ -610,3 +610,54 @@ fn candidate_and_regression_are_independent_over_http_and_mcp() {
         assert_eq!(http["forwarding"][0]["changes"], json!([class]));
     }
 }
+
+#[test]
+fn an_acl_group_edit_changes_the_unknown_reason_in_blast_and_impact() {
+    let dir = root("unknown-reason");
+    fixture_store::write_triangle_unread(&dir.join("data"));
+    let dst = "203.0.113.65";
+    let tcp = query(dst);
+    suite(
+        &dir,
+        "probe",
+        json!([
+            {"name":"same-path", "claim":"reachable", "query":tcp}
+        ]),
+    );
+    let s = state(&dir, true);
+    let base = snapshot(&s);
+    let post =
+        |path: &str, body: Value, status| expect(send(&s, "POST", path, Some(&body), &[]), status);
+    post("/v1/scenarios", json!({"name":"edit"}), 201);
+    let edit = snippet(
+        "r1",
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup SALES any\n",
+    );
+    let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}), 201);
+    let changed = v["twin"]["id"].as_str().unwrap();
+    let report = expect(get(&s, &format!("/v1/twins/{changed}/impact")), 200);
+    assert_eq!(report["candidate"], "unknown");
+    assert_eq!(report["regression"], "unknown");
+    assert_eq!(
+        report["forwarding"][0]["changes"],
+        json!(["reason_changed"]),
+        "{report}"
+    );
+    for (before, after, prior, next) in [
+        (base.as_str(), changed, "OFFICE", "SALES"),
+        (changed, base.as_str(), "SALES", "OFFICE"),
+    ] {
+        let path = format!("/v1/twins/{after}/blast-radius?against={before}");
+        let result = post(&path, tcp.clone(), 200);
+        let cause = &result["causes"][0];
+        assert_eq!(cause["impact"], "reason_changed", "{result}");
+        assert_eq!(cause["before"], "unknown");
+        assert_eq!(cause["after"], "unknown");
+        assert!(cause["before_detail"].as_str().unwrap().contains(prior));
+        assert!(cause["after_detail"].as_str().unwrap().contains(next));
+        let mut udp = tcp.clone();
+        udp["network.transport"] = json!("udp");
+        let control = post(&path, udp, 200);
+        assert_eq!(control["changed_total"], 0);
+    }
+}

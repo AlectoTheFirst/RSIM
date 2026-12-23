@@ -52,6 +52,8 @@ fn base() -> BTreeMap<String, Value> {
         .iter()
         .map(|s| (s.to_string(), fixture(s)))
         .collect();
+    // Tunnel and MTU checks need a current module at both ends.
+    m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
     let edges = m.get_mut("edges").unwrap();
     edges[0]["configuration"]["enterprise"]["modules"][3]["edgeSpecificData"]["segments"][0]["outbound"] = json!([
         {"name": "allow-all", "ruleLogicalId": "fw-all", "match": {},
@@ -190,6 +192,17 @@ fn router() -> Input {
             ..Collected::default()
         },
     }
+}
+
+#[test]
+fn stale_hub_settings_cannot_supply_a_live_tunnel_and_recovery_restores_the_rows() {
+    let mut m = base();
+    let fresh = states(&m);
+    assert!(!fresh.is_empty());
+    m.insert("edge_modules".into(), fixture("edge_modules"));
+    assert!(states(&m).is_empty());
+    m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
+    assert_eq!(states(&m), fresh);
 }
 
 #[test]

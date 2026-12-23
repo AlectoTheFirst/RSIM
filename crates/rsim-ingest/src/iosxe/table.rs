@@ -129,6 +129,7 @@ const FORWARDING: &[Entry] = &[
     e("interface */encapsulation dot1Q ..", Handled, Subtree),
     e("interface */channel-group ..", Handled, Subtree),
     e("interface */port-channel min-links *", Handled, Subtree),
+    e("interface */lacp min-bundle *", Handled, Subtree),
     e("interface */switchport", Handled, Subtree),
     e("interface */no switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),

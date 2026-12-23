@@ -9,7 +9,7 @@
 │             guests              │││ function    text    function     ╱╱╱ not available  functions.function  Route lookup function        │
 │             interfaces          │││ next_hops   list    next_hop     ╱╱╱ not available  ╱╱╱ not available   Next hops                    │
 │ Forwarding  functions           │││ provenance  list    source_span  ╱╱╱ not available  ╱╱╱ not available   Source spans                 │
-│             fib                 │││                                                                                                      │
+│             fib                 │││ reason      text    reason       ╱╱╱ not available  ╱╱╱ not available   Why the route cannot be reso │
 │             routes              │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
@@ -26,7 +26,7 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppaccccc
 glllllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glmmmmmmmmmmllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 qrrrrrqssssqqqrrrrrqsssqqqrrrqssssqqqrqssssssqqqrqssssqqqrqsssssssssqqqrqsssssssssssssqqqrqssssssqqqrrrqssssqqqrqsssssssqqqrqssssqqqrqssssqq

@@ -3872,9 +3872,25 @@ pub(crate) fn build_round(
     }
     // Only an active transport needs a TTL proof. Collected state, session
     // edits and transport checks can each change the configured shutdown.
+    // A proven failure in either direction precludes TCP. Do not turn
+    // that withdrawal back into a gap for lack of a successful TTL proof.
+    let down_ends: BTreeSet<_> = changed
+        .iter()
+        .filter(|change| change.state == crate::control::SessionState::Down)
+        .map(|change| {
+            (
+                change.end.device.as_str(),
+                change.end.vrf.as_str(),
+                change.end.neighbor,
+            )
+        })
+        .collect();
     let before_multihop = gaps.len();
     for (i, peer, ttl, observed) in multihop_gaps {
         let p = &processes[i];
+        if down_ends.contains(&(p.device.as_str(), p.vrf.as_str(), peer)) {
+            continue;
+        }
         if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {
             // A surviving managed session has passed both directional
             // path checks, including the configured eBGP hop limit.

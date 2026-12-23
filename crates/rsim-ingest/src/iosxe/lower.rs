@@ -464,8 +464,18 @@ pub fn lower_state(
             sum.arp.push((Some(v), a.ip, a.mac, a.span.clone()));
         }
     }
+    // Catalyst 9300 and ASR 1000 use different LACP minimum
+    // commands. Neither defines an activation threshold for PAgP.
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| i.channel_group.map(|(n, _)| channel(n)))
+        .collect();
     for i in &cfg.interfaces {
-        if let Some(m) = i.min_links {
+        if let Some(m) = i.min_links
+            && lacp.contains(&i.name)
+        {
             sum.min_links.insert(i.name.clone(), m);
         }
         if let Some((text, lines)) = &i.description

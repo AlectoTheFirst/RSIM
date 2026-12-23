@@ -1801,9 +1801,14 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
     assert!(v4.iter().all(|r| !r.prefix.text().contains(':')));
     let twin = commands::load_store(folder).unwrap();
     let frame = tables::frame(&twin, tables::def("routes").unwrap()).unwrap();
-    assert_eq!(frame.len(), 4);
-    assert!((0..4).any(|i| frame.value(i, 2) == "0.0.0.0/0" && frame.integer(i, 6) == Some(5)));
-    assert!((0..4).any(|i| frame.value(i, 2) == "2001:db8:1::/64"));
+    // The operator's current routes follow the twin. The raw store above
+    // still has the fourth row for historical inspection.
+    assert_eq!(frame.len(), v4.len());
+    assert!(
+        (0..frame.len())
+            .any(|i| frame.value(i, 2) == "0.0.0.0/0" && frame.integer(i, 6) == Some(5))
+    );
+    assert!((0..frame.len()).all(|i| frame.value(i, 2) != "2001:db8:1::/64"));
 
     set(&t, &d, "routes_ipv6", br#"{"default":{}}"#.to_vec());
     tokio::time::advance(MINUTE).await;

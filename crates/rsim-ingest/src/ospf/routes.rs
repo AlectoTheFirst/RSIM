@@ -131,6 +131,132 @@ fn db_prefixes(
     prefixes_matching(db, reach, gap_area, false)
 }
 
+/// Cost evidence for a single flooding area. The key distinguishes parallel
+/// links of one advertiser, including OSPFv3 interface IDs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MetricKey {
+    lsa: rsim_routing::ospf::LsaKey,
+    kind: LinkKind,
+    id: std::net::Ipv4Addr,
+    data: Option<std::net::Ipv4Addr>,
+    interface: Option<u32>,
+    neighbor: Option<u32>,
+}
+
+impl MetricKey {
+    fn new(lsa: rsim_routing::ospf::LsaKey, link: &rsim_routing::ospf::RouterLink) -> Self {
+        Self {
+            lsa,
+            kind: link.kind,
+            id: link.id,
+            data: link.data,
+            interface: link.interface_id,
+            neighbor: link.neighbor_interface_id,
+        }
+    }
+}
+
+type Metrics = BTreeMap<MetricKey, u32>;
+
+fn metrics(db: &Database, area: rsim_routing::ospf::AreaId) -> Metrics {
+    let mut out = Metrics::new();
+    for lsa in db
+        .iter_lsas()
+        .filter(|l| !l.expired() && l.area == Some(area))
+    {
+        if let Body::Router { links } = &lsa.body {
+            for link in links {
+                out.insert(MetricKey::new(lsa.key(), link), link.metric);
+            }
+        }
+    }
+    out
+}
+
+/// Each distinct collected set of conflicting metrics is a separate
+/// hypothesis. Never compose conflicting observations into a third graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CostGuard {
+    base: Metrics,
+    alternatives: BTreeSet<Metrics>,
+}
+
+impl CostGuard {
+    pub(crate) fn compare(
+        &mut self,
+        area: rsim_routing::ospf::AreaId,
+        configured: &Database,
+        observed: &Database,
+    ) {
+        let base = metrics(configured, area);
+        let mut delta = metrics(observed, area);
+        delta.retain(|key, cost| base.get(key).is_some_and(|old| *old != *cost));
+        if !delta.is_empty() {
+            self.base = base;
+            self.alternatives.insert(delta);
+        }
+    }
+
+    /// The selected metric can stay constant when a cheaper alternate
+    /// crosses the winner only under an observed cost. Run SPF on a private
+    /// copy of the scenario with just the discrepancies on unedited links.
+    /// This can invalidate a result but cannot install a route.
+    pub(crate) fn changed_winners(
+        &self,
+        db: &Database,
+        platform: Platform,
+        area: rsim_routing::ospf::AreaId,
+    ) -> BTreeSet<Prefix> {
+        let mut affected = BTreeSet::new();
+        let Some(root) = db.router_id else {
+            return affected;
+        };
+        if self.alternatives.is_empty()
+            || !metrics(db, area)
+                .iter()
+                .any(|(key, value)| self.base.get(key).is_some_and(|cost| value < cost))
+        {
+            return affected;
+        }
+        let profile = OspfProfile::of(platform);
+        let primary = compute(db, root, &profile);
+        for delta in &self.alternatives {
+            let mut probe = db.clone();
+            probe.materialize_lsas();
+            let mut changed = false;
+            for (lsa, record) in &mut probe.lsas {
+                if let Body::Router { links } = &mut record.body {
+                    for link in links {
+                        let key = MetricKey::new(*lsa, link);
+                        if let Some(cost) = delta.get(&key)
+                            && self.base.get(&key) == Some(&link.metric)
+                        {
+                            link.metric = *cost;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                continue;
+            }
+            let alternate = compute(&probe, root, &profile);
+            let by_prefix: BTreeMap<_, _> =
+                alternate.routes.iter().map(|r| (r.prefix, r)).collect();
+            for route in &primary.routes {
+                if by_prefix.get(&route.prefix).is_none_or(|other| {
+                    other.next_hops != route.next_hops
+                        || other.path_type != route.path_type
+                        || other.unknown != route.unknown
+                }) {
+                    affected.insert(route.prefix);
+                }
+            }
+        }
+        affected
+    }
+}
+
 /// A non-backbone area contributes its own networks to summary routes.
 /// The backbone also carries summaries received from other areas.
 pub(crate) fn summary_sources(

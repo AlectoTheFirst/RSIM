@@ -2597,6 +2597,7 @@ mod reply_tests {
         };
         for (flags, explicit, reply) in [
             ("syn", false, 18),
+            ("syn+ack", false, 16),
             ("rst,syn", false, 18),
             ("rst", true, 16),
         ] {

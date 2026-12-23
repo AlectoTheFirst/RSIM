@@ -1154,8 +1154,7 @@ fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
     );
 }
 
-#[test]
-fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
+fn double_sided_vpc() -> Vec<Input> {
     let o = Opts {
         hsrp: false,
         ..Opts::default()
@@ -1190,8 +1189,13 @@ fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
             ),
         });
     }
+    inputs
+}
+
+#[test]
+fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
     let ch = |name: &str| (name.to_string(), "port-channel20".to_string());
-    let e = assemble(inputs);
+    let e = assemble(double_sided_vpc());
     for (local, far) in [(["a1", "a2"], ["b1", "b2"]), (["b1", "b2"], ["a1", "a2"])] {
         for name in local {
             assert_eq!(
@@ -1201,5 +1205,174 @@ fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
                 e.notes
             );
         }
+    }
+}
+
+/// Two standalone switches joined by a 20 Gbit/s channel and a separate
+/// trunk. A root cost of 1,500 separates 20 and 10 Gbit/s in long mode.
+fn parallel_nxos_trunks(explicit: bool) -> Vec<Input> {
+    [("vpca","vpcb",1),("vpcb","vpca",2)].into_iter().map(|(name,peer,id)| {
+        let explicit = if explicit {"  spanning-tree vlan 10 cost 1000\n"} else {""};
+        let config = format!("hostname {name}
+feature interface-vlan
+feature lldp
+feature lacp
+spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
+vlan 10
+interface Vlan10
+  ip address 192.0.2.{id}/26
+  no shutdown
+interface port-channel1
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+{explicit}  no shutdown
+interface Ethernet1/1
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  channel-group 1 mode active
+  no shutdown
+interface Ethernet1/4
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  channel-group 1 mode active
+  no shutdown
+interface Ethernet1/2
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  spanning-tree vlan 10 cost 1500
+  no shutdown
+");
+        let (root, po, other) = if id==1 {("This bridge is the root","Desg FWD","Desg FWD")}
+            else {("Cost        1000\n             Port        4096 (port-channel1)","Root FWD","Altn BLK")};
+        let tree = format!("VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.5310
+             {root}
+  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)
+             Address     0000.5e00.53{id}0
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Po1                 {po} 1000      128.4096   P2p
+Eth1/2              {other} 1500      128.2      P2p
+");
+        let members = "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(SU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n";
+        let mut sec=sections(name,&[("Eth1/1",peer,"Ethernet1/1"),("Eth1/2",peer,"Ethernet1/2"),("Eth1/4",peer,"Ethernet1/4")],
+            &["Vlan10","port-channel1","Ethernet1/1","Ethernet1/2","Ethernet1/4"],
+            &[("spanning_tree", &tree),("bundle_members",members)]);
+        let interfaces=&mut sec.get_mut("interfaces").unwrap().0;
+        let mut rows:serde_json::Value=serde_json::from_slice(interfaces).unwrap();
+        for row in rows["TABLE_interface"]["ROW_interface"].as_array_mut().unwrap() {
+            let kbps=if row["interface"]=="port-channel1"{20_000_000}else{10_000_000};
+            row["eth_bw"]=kbps.into();
+        }
+        *interfaces=serde_json::to_vec(&rows).unwrap();
+        Input::Nxos { name:name.into(), config:config.into_bytes(), file:format!("{name}/config"),
+            collected:Collected {
+                routes:vec![route(name)], links:vec![link(name,"Vlan10",&format!("00:00:5e:00:53:{id}0"))],
+                neighbours:vec![arp(name,"Vlan10","192.0.2.43", LOOPED, 0)],
+                ..Collected::default()
+            }, sections:sec }
+    }).collect()
+}
+
+#[test]
+fn a_single_10g_member_moves_the_nxos_root_port_only_for_automatic_cost() {
+    for explicit in [false, true] {
+        for edits in [
+            vec![],
+            vec!["link-down vpca:Ethernet1/4"],
+            vec!["link-down vpcb:Ethernet1/4"],
+        ] {
+            let e = cut_vpc(parallel_nxos_trunks(explicit), &edits);
+            let changed = !explicit && !edits.is_empty();
+            if changed {
+                assert_eq!(
+                    e.spanning_tree.calculated, 1,
+                    "{:?} {:?}",
+                    e.spanning_tree, e.notes
+                );
+            }
+            let t = e.builder.build().unwrap();
+            let steps: Vec<_> = routed_by_b(&t, "192.0.2.43")
+                .into_iter()
+                .flat_map(|b| b.1)
+                .collect();
+            assert_eq!(
+                has(&steps, "vpcb/port/port-channel1/out"),
+                !changed,
+                "{steps:?}"
+            );
+            assert_eq!(
+                has(&steps, "vpcb/port/Ethernet1/2/out"),
+                changed,
+                "{steps:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_two_ends_of_a_double_sided_vpc_cable_remove_the_same_leg() {
+    let po = |d: &str| (d.to_owned(), "port-channel20".to_owned());
+    let member = |d: &str, n: u8| (d.to_owned(), format!("Ethernet1/{n}"));
+    let inputs = double_sided_vpc();
+    let base = assemble(inputs.clone());
+    for d in ["a1", "a2", "b1", "b2"] {
+        for p in [20, 21] {
+            assert!(
+                base.member_links.contains_key(&member(d, p)),
+                "{:?}",
+                base.notes
+            );
+        }
+    }
+    for endpoint in ["a1", "b1"] {
+        let edit = format!("link-down {endpoint}:Ethernet1/20");
+        let e = cut_vpc(inputs.clone(), &[&edit]);
+        for (local, far) in [("a1", "b2"), ("b1", "a2")] {
+            assert_eq!(e.links[&po(local)], [po(far)], "{:?}", e.notes);
+            assert!(!e.channels.contains_key(&member(local, 20)));
+            assert_eq!(e.channels[&member(local, 21)], "port-channel20");
+        }
+        assert_eq!(e.links[&po("b2")].len(), 2);
+        assert_eq!(e.links[&po("a2")].len(), 2);
+    }
+    // A logical LLDP port ID still proves the aggregate adjacency, but
+    // cannot identify the physical member at the far end of this cable.
+    let mut partial = inputs;
+    for input in &mut partial {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        if name != "a1" && name != "b1" {
+            continue;
+        }
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        *lldp = String::from_utf8_lossy(lldp)
+            .replacen(
+                "\"port_id\":\"Ethernet1/20\"",
+                "\"port_id\":\"port-channel20\"",
+                1,
+            )
+            .into_bytes();
+    }
+    let e = assemble(partial);
+    for d in ["a1", "b1"] {
+        assert!(!e.member_links.contains_key(&member(d, 20)));
+        assert!(e.member_links.contains_key(&member(d, 21)));
+        assert_eq!(e.links[&po(d)].len(), 2);
+        assert!(
+            e.notes[d]
+                .iter()
+                .any(|n| n.contains("member Ethernet1/20 has no confirmed far member")),
+            "{:?}",
+            e.notes
+        );
     }
 }

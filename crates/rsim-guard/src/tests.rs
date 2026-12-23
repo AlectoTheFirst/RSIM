@@ -563,3 +563,52 @@ fn a_computed_only_prefix_flags_its_destinations_even_without_a_default() {
         );
     }
 }
+
+#[test]
+fn the_guard_compares_selected_discard_alongside_forwarding() {
+    let dst = p("198.51.100.0/24");
+    let other = p("203.0.113.0/24");
+    let fib = |discard| -> Fib {
+        [
+            (
+                dst,
+                route(RouteKind::Static, vec![hop("eth0", Some("192.0.2.1"))], 1)
+                    .with_discard(discard),
+            ),
+            (
+                other,
+                route(RouteKind::Connected, vec![hop("eth1", None)], 2),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let routes = BTreeMap::from([(dst, compared("static")), (other, compared("connected"))]);
+    for (model, observed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut collected = fib(observed);
+        let rows = compare("blue", &fib(model), &collected, &routes);
+        assert_eq!(rows.len(), 2);
+        let row = &rows[0];
+        assert_eq!(row.prefix, dst);
+        for (view, mixed) in [(&row.computed, model), (&row.collected, observed)] {
+            let hops = &view.as_ref().unwrap().next_hops;
+            assert_eq!(hops[0], "192.0.2.1@eth0");
+            assert_eq!(hops.get(1).map(String::as_str), mixed.then_some("discard"));
+        }
+        let expected = if model == observed {
+            assert_eq!(row.category, Category::Match);
+            assert!(row.fields.is_empty());
+            RibGuardFlag::MatchesCollected
+        } else {
+            assert_eq!(row.category, Category::Differ);
+            assert_eq!(row.fields, ["next_hops"]);
+            RibGuardFlag::DiffersFromCollected
+        };
+        mark(&mut collected, &rows);
+        assert_eq!(collected.guard(&dst), Some(expected));
+        assert_eq!(
+            collected.guard(&other),
+            Some(RibGuardFlag::MatchesCollected)
+        );
+    }
+}

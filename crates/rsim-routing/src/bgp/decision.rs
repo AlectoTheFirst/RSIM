@@ -427,10 +427,20 @@ pub(super) fn confed_group(profile: &BgpProfile, p: &BgpPath) -> Option<Neighbou
 /// `Set` compare their MED. A path with only confederation segments is in
 /// `Local` under [`ConfedMed::Local`]. Under [`ConfedMed::Knob`] it is in
 /// `Confed` of AS 0, which RFC 7607 reserves, with `med_confed`, and else in
-/// `Set`.
+/// `Set`. XR and NX-OS treat a leading AS_SET as internal. A
+/// leading confederation sequence or AS_CONFED_SET is a distinct case.
 pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> NeighbourAs {
     match (p.as_path.neighbour_as(), profile.confed_med) {
-        (NeighbourAs::Set, _) if profile.internal_set_med() => NeighbourAs::Local,
+        (NeighbourAs::Set, _)
+            if profile.internal_set_med()
+                && p.as_path
+                    .segments
+                    .iter()
+                    .find(|s| !s.asns.is_empty())
+                    .is_some_and(|s| s.kind == super::SegmentKind::Set) =>
+        {
+            NeighbourAs::Local
+        }
         (NeighbourAs::Confed(_), ConfedMed::Local) => NeighbourAs::Local,
         (NeighbourAs::Confed(_), ConfedMed::Knob) if med_confed => {
             NeighbourAs::Confed(super::Asn(0))

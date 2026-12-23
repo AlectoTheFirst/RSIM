@@ -83,6 +83,7 @@ struct Node {
 
 #[derive(Default)]
 pub(crate) struct Network {
+    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::nxos::state::ChannelRate>,
     observations: BTreeMap<String, Arc<Evidence>>,
     nodes: BTreeMap<Key, Node>,
     islands: BTreeMap<Key, String>,
@@ -508,7 +509,7 @@ impl Network {
             }
             bridges.insert(device.clone(), obs.bridge);
             for (name, (far, link)) in &node.links {
-                let row = self.observations[device].port(*vlan, name)?;
+                let mut row = self.observations[device].port(*vlan, name)?;
                 if row.edge || (!row.observed && scenario.is_none()) {
                     return Err(gap(
                         Kind::Missing,
@@ -520,11 +521,19 @@ impl Network {
                     && change.stp.reduced(name)
                     && !row.configured_cost
                 {
-                    return Err(gap(
-                        Kind::Missing,
-                        "port channel eligibility or cost is unknown",
-                        &row.spans,
-                    ));
+                    let measured = self.reduced_rates.get(&(device.clone(), name.clone()));
+                    let Some((rate, cost)) = measured.and_then(|rate| {
+                        let cost = rate.path_cost(self.observations[device].long_cost)?;
+                        (obs.mode == Mode::RapidPvst).then_some((rate, cost))
+                    }) else {
+                        return Err(gap(
+                            Kind::Missing,
+                            "port channel eligibility or cost is unknown",
+                            &row.spans,
+                        ));
+                    };
+                    row.cost = cost;
+                    row.spans.extend_from_slice(&rate.spans);
                 }
                 let mut spans = obs.spans.clone();
                 spans.extend(row.spans);

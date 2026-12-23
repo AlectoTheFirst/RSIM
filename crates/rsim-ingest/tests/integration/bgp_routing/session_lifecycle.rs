@@ -335,18 +335,28 @@ fn a_bfd_filter_applies_to_the_xr_neighbour_inheriting_fast_detect() {
 }
 
 fn nxos_ebgp_loopbacks(transport: &str) -> Vec<Input> {
+    nxos_ebgp_path([transport; 2], false)
+}
+
+fn nxos_ebgp_path(transports: [&str; 2], transit: bool) -> Vec<Input> {
     let node = |i: usize| {
         let other = 3 - i;
+        let transport = transports[i - 1];
+        let (network, local, gateway) = if transit && i == 2 {
+            (4, 6, 5)
+        } else {
+            (0, i, other)
+        };
         let config = format!(
             "hostname n{i}
 feature bgp
 interface Ethernet1/1
   no switchport
-  ip address 198.51.100.{i}/30
+  ip address 198.51.100.{local}/30
   no shutdown
 interface loopback0
   ip address 192.0.2.{i}/32
-ip route 192.0.2.{other}/32 198.51.100.{other}
+ip route 192.0.2.{other}/32 198.51.100.{gateway}
 ip route 203.0.113.{i}/32 Null0
 router bgp 6450{i}
   router-id 192.0.2.{i}
@@ -359,13 +369,23 @@ router bgp 6450{i}
 "
         );
         let routes = [
-            ("198.51.100.0/30".to_string(), "direct", None, "Ethernet1/1"),
-            (format!("198.51.100.{i}/32"), "local", None, "Ethernet1/1"),
+            (
+                format!("198.51.100.{network}/30"),
+                "direct",
+                None,
+                "Ethernet1/1",
+            ),
+            (
+                format!("198.51.100.{local}/32"),
+                "local",
+                None,
+                "Ethernet1/1",
+            ),
             (format!("192.0.2.{i}/32"), "local", None, "loopback0"),
             (
                 format!("192.0.2.{other}/32"),
                 "static",
-                Some(format!("198.51.100.{other}")),
+                Some(format!("198.51.100.{gateway}")),
                 "Ethernet1/1",
             ),
             (format!("203.0.113.{i}/32"), "static", None, "Null0"),
@@ -397,7 +417,66 @@ router bgp 6450{i}
             },
         }
     };
-    vec![node(1), node(2)]
+    let mut inputs = vec![node(1), node(2)];
+    if transit {
+        let routes = [
+            ("198.51.100.0/30", "direct", None, "Ethernet1/1"),
+            ("198.51.100.2/32", "local", None, "Ethernet1/1"),
+            ("198.51.100.4/30", "direct", None, "Ethernet1/2"),
+            ("198.51.100.5/32", "local", None, "Ethernet1/2"),
+            (
+                "192.0.2.1/32",
+                "static",
+                Some("198.51.100.1"),
+                "Ethernet1/1",
+            ),
+            (
+                "192.0.2.2/32",
+                "static",
+                Some("198.51.100.6"),
+                "Ethernet1/2",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (prefix, protocol, gateway, port))| RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: gateway.map(Into::into),
+            interface: Some(port.into()),
+            kind: None,
+            active: None,
+            span: row_span("transit", "routes", "b1", i as u64),
+            distance: None,
+            metric: None,
+        })
+        .collect();
+        inputs.push(Input::Nxos {
+            name: "transit".into(),
+            file: "transit/config".into(),
+            sections: BTreeMap::new(),
+            config: b"hostname transit
+interface Ethernet1/1
+  no switchport
+  ip address 198.51.100.2/30
+  no shutdown
+interface Ethernet1/2
+  no switchport
+  ip address 198.51.100.5/30
+  no shutdown
+ip route 192.0.2.1/32 198.51.100.1
+ip route 192.0.2.2/32 198.51.100.6
+"
+            .to_vec(),
+            collected: Collected {
+                routes,
+                ..Default::default()
+            },
+        });
+    }
+    inputs
 }
 
 #[test]
@@ -441,4 +520,57 @@ fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
             .any(|x| x.cause.contains("connected reachability"))
     );
     assert!(installed(&e, "n2").is_empty());
+}
+
+#[test]
+fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
+    // n1 and n2 peer on their loopbacks via a non-BGP transit router.
+    // The connected check override leaves the default eBGP TTL of one.
+    let one = "    disable-connected-check\n";
+    let two = "    ebgp-multihop 2\n";
+    for (limits, up) in [
+        ([one, one], false),
+        ([one, two], false),
+        ([two, one], false),
+        ([two, two], true),
+    ] {
+        let inputs = nxos_ebgp_path(limits, true);
+        let verify = |e: &Estate| {
+            let b = e.bgp_routing.as_ref().unwrap();
+            assert!(b.igp.contains_key(&pair("transit", "default")));
+            assert_eq!(
+                sessions(e).contains(&pair("n1", "n2")),
+                up,
+                "{limits:?} {:?} {:?}",
+                b.changed,
+                gaps(e)
+            );
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                assert_eq!(
+                    installed(e, device).contains(&remote.to_string()),
+                    up,
+                    "{limits:?} {device} {:?}",
+                    gaps(e)
+                );
+                if !up {
+                    assert!(
+                        b.changed
+                            .iter()
+                            .any(|c| c.end.device == device && c.state.name() == "down"),
+                        "{:?}",
+                        b.changed
+                    );
+                }
+            }
+            assert!(
+                !gaps(e)
+                    .iter()
+                    .any(|g| g.contains("transport hop count not known")),
+                "{limits:?} {:?}",
+                gaps(e)
+            );
+        };
+        verify(&assemble(inputs.clone()));
+        verify(&scenario_of(inputs, &BTreeMap::new(), &[]).unwrap());
+    }
 }

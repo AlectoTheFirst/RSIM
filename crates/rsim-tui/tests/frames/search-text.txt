@@ -29,12 +29,12 @@
 │   leaf1   eth9       10.1.0.0/24                                                                                                        ││
 │ fib  8 rows                                                                                                                             ││
 │   device = leaf1  8 rows                                                                                                                ││
-│   device  vrf      prefix        kind       function     next_hops                         provenance                                   ││
-│   leaf1   default  192.0.2.1/32  local      leaf1/route                                    leaf1.conf:12-12                             ││
-│   leaf1   default  192.0.2.2/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14-14                             ││
-│   leaf1   default  192.0.2.3/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16                             ││
-│   leaf1   default  192.0.2.4/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18                             ││
-│   leaf1   tenant   10.1.0.0/24   connected  leaf1/route  eth9                              leaf1.conf:11-11                             ││
+│   device  vrf      prefix        kind       function     next_hops                         provenance        reason                     ││
+│   leaf1   default  192.0.2.1/32  local      leaf1/route                                    leaf1.conf:12-12  ╱╱╱ not available          ││
+│   leaf1   default  192.0.2.2/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14-14  ╱╱╱ not available          ││
+│   leaf1   default  192.0.2.3/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16  ╱╱╱ not available          ││
+│   leaf1   default  192.0.2.4/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18  ╱╱╱ not available          ││
+│   leaf1   tenant   10.1.0.0/24   connected  leaf1/route  eth9                              leaf1.conf:11-11  ╱╱╱ not available          ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Esc back   : command   ? keys   q quit                                                                                        
                                                                                                                                             
@@ -70,12 +70,12 @@ giiihhhhhhiihhhhhhhhhiihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
 gihhhiikkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
 giiinnnnnnikijjjjjiikkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiihhhhhhiihhhiiiiiihhhhhhiiiiiiiihhhhiiiiiiihhhhhhhhiiiiihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiog
+giiihhhhhhiihhhiiiiiihhhhhhiiiiiiiihhhhiiiiiiihhhhhhhhiiiiihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhhhhiiiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiog
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmikkkkkkkkkkkkkiiiiiiiiiiog
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmikkkkkkkkkkkkkiiiiiiiiiiog
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmikkkkkkkkkkkkkiiiiiiiiiiog
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmikkkkkkkkkkkkkiiiiiiiiiiog
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmikkkkkkkkkkkkkiiiiiiiiiiog
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 pqqqqqprrrrpppqqqprrrrpppqprrrrrrrpppqprrrrpppqprrrrpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
 pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp

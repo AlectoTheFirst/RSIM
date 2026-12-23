@@ -371,6 +371,32 @@ mod tests {
     use super::*;
     use rsim_core::AddrField;
     use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface};
+
+    #[test]
+    fn unstated_all_leaves_a_path_unfragmented_and_a_set_open_to_each_fragment() {
+        let twin = rsim_topologies::leaf_spine().build().unwrap();
+        let input = serde_json::json!({
+            "topology":"leaf-spine", "source.ip":"10.1.0.10",
+            "destination.ip":"10.2.0.10", "network.transport":"tcp", "unstated":"all"
+        });
+        let path = crate::args::query(input.as_object().unwrap(), &[]).unwrap();
+        let set = crate::args::set_query(input.as_object().unwrap(), &[]).unwrap();
+        let allows = |q: &Query, fragment| {
+            let spec = SetSpec {
+                fragment: Some(vec![fragment]),
+                ..SetSpec::default()
+            };
+            let packets = PacketSet::from_spec(q.packets.arena(), &spec);
+            !q.packets.intersect(&packets).is_empty()
+        };
+        let all = set.to_query(&twin).unwrap();
+        let one = path.to_query(&twin).unwrap();
+        for fragment in [Fragment::Unfragmented, Fragment::First, Fragment::Later] {
+            assert!(allows(&all, fragment));
+            assert_eq!(allows(&one, fragment), fragment == Fragment::Unfragmented);
+        }
+    }
+
     #[test]
     fn ingress_sources_prefer_hosts_then_networks_and_require_a_transit_source() {
         let input = SetInput {

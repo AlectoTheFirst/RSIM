@@ -4640,3 +4640,106 @@ fn a_standby_attachment_and_two_active_routers_keep_the_gateway_internal() {
         }
     }
 }
+
+/// IOS XE 17.x routers use 'lacp min-bundle'. A Catalyst uses
+/// 'port-channel min-links'. Both count active bundled links only.
+#[test]
+fn the_iosxe_lacp_minimum_withdraws_a_routed_channel_after_a_cable_loss() {
+    for (mode, minimum, failed) in [
+        ("active", " lacp min-bundle 2\n", true),
+        ("passive", " lacp min-bundle 2\n", true),
+        ("active", " port-channel min-links 2\n", true),
+        ("active", " lacp min-bundle 1\n", false),
+        ("on", "", false),
+    ] {
+        let config = format!(
+            "hostname edge
+ip routing
+interface Port-channel1
+{minimum} ip address 198.51.100.1 255.255.255.252
+ no shutdown
+!
+interface GigabitEthernet0/0/0
+ channel-group 1 mode {mode}
+ no shutdown
+!
+interface GigabitEthernet0/0/1
+ channel-group 1 mode {mode}
+ no shutdown
+!
+interface GigabitEthernet0/0/2
+ ip address 192.0.2.1 255.255.255.0
+ no shutdown
+!
+"
+        );
+        let interfaces = [
+            ("Port-channel1", 3),
+            ("GigabitEthernet0/0/0", 0),
+            ("GigabitEthernet0/0/1", 1),
+            ("GigabitEthernet0/0/2", 2),
+        ]
+        .map(|(name, n)| {
+            format!(
+                "{name} is up, line protocol is up (connected)
+  Hardware is Gigabit Ethernet, address is 0000.5e00.531{n} (bia 0000.5e00.531{n})
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            )
+        })
+        .join("");
+        let protocol = if mode == "on" { "-" } else { "LACP" };
+        let members = format!(
+            "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(RU)         {protocol}      Gi0/0/0(P)     Gi0/0/1(P)\n"
+        );
+        let rib = "Gateway of last resort is not set\n\nC        198.51.100.0/30 is directly connected, Port-channel1\nL        198.51.100.1/32 is directly connected, Port-channel1\nC        192.0.2.0/24 is directly connected, GigabitEthernet0/0/2\nL        192.0.2.1/32 is directly connected, GigabitEthernet0/0/2\n";
+        let input = xe(
+            "edge",
+            config.as_bytes(),
+            text_sections(
+                "edge",
+                &[
+                    ("interfaces", &interfaces),
+                    ("bundle_members", &members),
+                    ("rib_global", rib),
+                ],
+            ),
+        );
+        for loss in [false, true] {
+            let layers = if loss {
+                vec![Layer::link_down("edge:GigabitEthernet0/0/0").unwrap()]
+            } else {
+                vec![]
+            };
+            let e = assemble_scenario(
+                vec![input.clone()],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            assert_eq!(
+                e.channel_min_links
+                    .get(&("edge".into(), "Port-channel1".into()))
+                    .copied()
+                    .unwrap_or(1),
+                if failed { 2 } else { 1 },
+                "{mode} {minimum}"
+            );
+            let t = twin_of(e);
+            let ask = |dst| only(&query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst));
+            let (verdict, steps) = ask("198.51.100.1");
+            assert_eq!(
+                verdict,
+                if loss && failed {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Deliver
+                },
+                "{mode} {minimum} {steps:?}"
+            );
+            assert_eq!(ask("192.0.2.1").0, VerdictKind::Deliver);
+        }
+    }
+}

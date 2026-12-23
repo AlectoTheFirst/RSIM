@@ -4556,7 +4556,7 @@ export interface components {
             device: string;
             /** @description Other ports of the link, each as `<device>:<interface>` */
             far: string[];
-            /** @description Forwarding changes when the packet results are unchanged */
+            /** @description Forwarding changes across all compared packets */
             forwarding?: components["schemas"]["ImpactKind"][];
             /** @description Evidence missing from the comparison */
             incomplete?: string[];
