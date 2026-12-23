@@ -1162,7 +1162,17 @@ fn forward_with_attributes(
     for p in prefixes {
         let col = mine.get(&p);
         let (b, s) = (was.get(&p), now.get(&p));
-        let unchanged = base.unchanged(p, b, s, sides);
+        // A cost edit can change the winner without changing the model's
+        // next hop when a competing path has a different advertised cost.
+        // Compare metrics before reusing the guard of the snapshot.
+        let metric_changed = routing
+            && b.is_some_and(|r| r.kind == OSPF)
+            && s.is_some_and(|r| r.kind == OSPF)
+            && matches!(
+                (base.ospf.metric(p), sides.computed.get(&p).map(|a| &a.metric)),
+                (Some(old), Some(rsim_guard::Value::One(new))) if u64::from(old) != *new
+            );
+        let unchanged = !metric_changed && base.unchanged(p, b, s, sides);
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {

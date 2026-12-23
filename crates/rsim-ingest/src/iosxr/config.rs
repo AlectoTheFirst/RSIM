@@ -53,6 +53,8 @@ pub struct Interface {
     pub bundle: Option<(u32, Lines)>,
     /// Configured `bundle minimum-active links <N>` on a bundle interface.
     pub min_links: Option<u32>,
+    /// Minimum total bandwidth of locally active members, in kbps.
+    pub min_bandwidth: Option<u64>,
     /// The layer 2 MTU of the `mtu` line.
     pub mtu: Option<(u32, Lines)>,
     /// The IPv4 MTU of the `ipv4 mtu` line.
@@ -550,6 +552,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 match n.parse() {
                     Ok(n) => i.bundle = Some((n, lines)),
                     Err(_) => unreadable = true,
+                }
+                true
+            }
+            ["bundle", "minimum-active", "bandwidth", n] => {
+                match n.parse::<u64>() {
+                    Ok(n) if n > 0 => i.min_bandwidth = Some(n),
+                    _ => unreadable = true,
                 }
                 true
             }

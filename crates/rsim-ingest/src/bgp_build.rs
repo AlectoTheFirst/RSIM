@@ -942,9 +942,15 @@ enum Transport {
 
 type BridgeInterfaces = BTreeMap<(String, String, IpAddr), Option<BridgeInterface>>;
 
+pub(crate) type GatewayPaths = BTreeMap<(Node, IpAddr), Node>;
+pub(crate) type GatewayOwners = BTreeMap<(String, IpAddr), Option<Node>>;
+
 /// Cable and bridge evidence for TCP between two managed BGP speakers.
 pub(crate) struct TransportPaths<'a> {
     pub links: &'a BTreeMap<Node, Vec<Node>>,
+    pub reciprocal: &'a GatewayPaths,
+    pub attachments: &'a crate::estate::BridgeEnds,
+    pub owners: &'a GatewayOwners,
     pub interfaces: &'a BTreeMap<String, crate::bgp_peers::InterfaceAddresses>,
     pub bridges: &'a BridgeInterfaces,
 }
@@ -968,17 +974,26 @@ impl TransportPaths<'_> {
         if route.kind != RouteKind::Static && prefix.len() != 0 {
             return Transport::Up;
         }
-        let mut pending = vec![start];
+        let mut pending = vec![(start, false)];
+        let mut active = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut reached = false;
         let mut failed = false;
-        while let Some(node) = pending.pop() {
-            if !visited.insert(node.clone()) {
-                return Transport::Unknown(format!(
-                    "repeated transport hop at {} for {address}",
-                    node.0
-                ));
+        while let Some((node, returning)) = pending.pop() {
+            if returning {
+                active.remove(&node);
+                visited.insert(node);
+                continue;
             }
+            if visited.contains(&node) {
+                // Equal-cost alternatives can reconverge downstream.
+                continue;
+            }
+            if !active.insert(node.clone()) {
+                failed = true;
+                continue;
+            }
+            pending.push((node.clone(), true));
             let Some(table) = igp.get(&node) else {
                 return Transport::Unknown(format!("no routing table at {} for {address}", node.0));
             };
@@ -1009,7 +1024,39 @@ impl TransportPaths<'_> {
             for hop in route.next_hops() {
                 let key = (node.0.clone(), hop.interface.as_str().to_owned());
                 let gateway = hop.gateway.unwrap_or(address);
-                let Some([far]) = self.links.get(&key).map(Vec::as_slice) else {
+                let far = if let Some(here) = self.attachments.get(&key) {
+                    // The physical neighbour is the switch. The routed
+                    // next hop is the gateway across its forwarding tree.
+                    let Some(far) = self
+                        .owners
+                        .get(&(node.1.clone(), gateway))
+                        .and_then(Option::as_ref)
+                    else {
+                        return Transport::Unknown(format!(
+                            "no unique bridge endpoint for {gateway}"
+                        ));
+                    };
+                    let Some((here, there)) = here
+                        .as_ref()
+                        .zip(self.attachments.get(far).and_then(Option::as_ref))
+                    else {
+                        return Transport::Unknown(format!(
+                            "bridge path to {gateway} not established"
+                        ));
+                    };
+                    if here != there {
+                        failed = true;
+                        continue;
+                    }
+                    Some(far)
+                } else {
+                    match self.links.get(&key).map(Vec::as_slice) {
+                        Some([far]) => Some(far),
+                        None => self.reciprocal.get(&(key.clone(), gateway)),
+                        _ => None,
+                    }
+                };
+                let Some(far) = far else {
                     return Transport::Unknown(format!(
                         "no proven path to {gateway} on {} {}",
                         key.0, key.1
@@ -1026,7 +1073,7 @@ impl TransportPaths<'_> {
                         far.0, far.1
                     ));
                 };
-                pending.push((far.0.clone(), vrf.clone()));
+                pending.push(((far.0.clone(), vrf.clone()), false));
             }
         }
         match (reached, failed) {

@@ -2828,16 +2828,25 @@ impl L<'_> {
             problems.push("outbound-interface".into());
         }
         if let Some(ty) = &m.icmp_type_name {
-            if family == Some(Family::V4)
-                && let Some(n) = super::profile::icmp_type(ty)
-            {
-                if matches!(m.protocol.as_deref(), None | Some("all")) {
-                    upper.protocol = ValueCond::one(rsim_core::PROTO_ICMP);
-                }
+            // Both the IPv4 and IPv6 nftables type expressions restrict
+            // the protocol even when the rule has no explicit protocol.
+            let (key, protocol, number) = if family == Some(Family::V6) {
+                (
+                    "icmpv6",
+                    rsim_core::PROTO_ICMPV6,
+                    super::profile::icmpv6_type(ty),
+                )
+            } else {
+                ("icmp", rsim_core::PROTO_ICMP, super::profile::icmp_type(ty))
+            };
+            if matches!(m.protocol.as_deref(), None | Some("all")) {
+                upper.protocol = ValueCond::one(protocol);
+            }
+            if let Some(n) = number {
                 upper.icmp_type = ValueCond::one(n);
             } else {
                 unsupported = true;
-                problems.push(format!("icmp type-name {ty}"));
+                problems.push(format!("{key} type-name {ty}"));
             }
         }
         if !m.state.is_empty() {

@@ -244,7 +244,7 @@ pub struct ZoneFrom {
 pub struct Zone {
     pub name: String,
     pub members: Vec<String>,
-    /// The VRFs of `member vrf`.
+    /// VRFs specified by `member vrf` or through the older `interface` leaf.
     pub member_vrfs: Vec<String>,
     pub local: bool,
     pub default_action: Option<Action>,
@@ -555,10 +555,10 @@ pub fn read(doc: &Document) -> Config {
     }
     if let Some(nat) = r.at(root, &["nat"]) {
         if let Some(src) = r.at(nat, &["source", "rule"]) {
-            c.source_nat = read_rules(&mut r, src, false);
+            c.source_nat = read_rules(&mut r, src, RuleKind::Nat);
         }
         if let Some(dst) = r.at(nat, &["destination", "rule"]) {
-            c.destination_nat = read_rules(&mut r, dst, false);
+            c.destination_nat = read_rules(&mut r, dst, RuleKind::Nat);
         }
     }
     if let Some(policy) = root.get("policy") {
@@ -573,7 +573,7 @@ pub fn read(doc: &Document) -> Config {
                 r.mark(p);
                 let rules = r
                     .at(p, &["rule"])
-                    .map(|x| read_rules(&mut r, x, true))
+                    .map(|x| read_rules(&mut r, x, RuleKind::Policy))
                     .unwrap_or_default();
                 c.policy_routes.push(PolicyRoute {
                     family,
@@ -889,7 +889,7 @@ fn read_base_filter(
         });
         let rules = r
             .at(filter, &["rule"])
-            .map(|x| read_rules(r, x, false))
+            .map(|x| read_rules(r, x, RuleKind::Firewall(f)))
             .unwrap_or_default();
         filters.push(RuleSet {
             family: f,
@@ -985,7 +985,7 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
             r.mark(n);
             let rules = r
                 .at(n, &["rule"])
-                .map(|x| read_rules(r, x, false))
+                .map(|x| read_rules(r, x, RuleKind::Firewall(family)))
                 .unwrap_or_default();
             c.rule_sets.push(RuleSet {
                 family,
@@ -1020,13 +1020,23 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
                     });
                 }
             }
-            let (members_of, member_vrfs) = z
+            let (mut members_of, mut member_vrfs) = z
                 .get("member")
                 .map(|m| {
                     r.mark(m);
                     (r.texts(m, "interface"), r.texts(m, "vrf"))
                 })
                 .unwrap_or_default();
+            // VyOS 1.4 and 1.5 use a direct interface leaf. The firewall
+            // 17-to-18 migration moves VRF names from that leaf to member
+            // vrf. Keep that uncertainty on interfaces of the named VRF.
+            for name in r.texts(z, "interface") {
+                if c.interfaces.iter().any(|i| i.vrf.as_ref() == Some(&name)) {
+                    member_vrfs.push(name);
+                } else {
+                    members_of.push(name);
+                }
+            }
             let intra = z.get("intra-zone-filtering").map(|i| {
                 r.mark_all(i);
                 i.get("action")
@@ -1058,7 +1068,6 @@ const RULE_KEYS: &[&str] = &[
     "destination",
     "inbound-interface",
     "outbound-interface",
-    "icmp",
     "translation",
     "set",
 ];
@@ -1148,15 +1157,28 @@ fn read_groups(g: &Stanza, field: &str) -> Groups {
     out
 }
 
-/// The rules of `rules`. Only a policy route rule (`reads_table`) reads
-/// `set table`.
-fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
+#[derive(Clone, Copy)]
+enum RuleKind {
+    Nat,
+    Policy,
+    Firewall(Family),
+}
+
+/// Only a policy route rule reads `set table`. NAT has no ICMP type selector.
+fn read_rules(r: &mut Reader, rules: &Stanza, kind: RuleKind) -> Vec<Rule> {
+    let reads_table = matches!(kind, RuleKind::Policy);
+    let icmp_key = match kind {
+        RuleKind::Nat => None,
+        RuleKind::Firewall(Family::V6) => Some("icmpv6"),
+        RuleKind::Firewall(Family::V4) | RuleKind::Policy => Some("icmp"),
+    };
     let mut out = Vec::new();
     for x in members(rules) {
         r.mark(x);
         let mut unhandled = Vec::new();
         for opt in members(x) {
             if !RULE_KEYS.contains(&opt.key.as_str())
+                && Some(opt.key.as_str()) != icmp_key
                 && opt.key != "description"
                 && opt.key != "log"
             {
@@ -1224,10 +1246,15 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
             iface(r, "inbound-interface", &mut unhandled).unwrap_or_default();
         let (outbound_interface, outbound_group) =
             iface(r, "outbound-interface", &mut unhandled).unwrap_or_default();
-        let icmp_type_name = x.get("icmp").and_then(|s| {
+        let icmp_type_name = icmp_key.and_then(|key| {
+            let s = x.get(key)?;
             r.mark(s);
-            unhandled.extend(others(s, "icmp", &["type-name"]));
-            r.text(s, "type-name")
+            unhandled.extend(others(s, key, &["type-name"]));
+            let name = r.text(s, "type-name");
+            if name.is_none() && (s.get("type-name").is_some() || members(s).is_empty()) {
+                unhandled.push(format!("{key} type-name"));
+            }
+            name
         });
         let (translation_address, translation_port) = match x.get("translation") {
             Some(t) => {

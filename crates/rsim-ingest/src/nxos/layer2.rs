@@ -1224,7 +1224,12 @@ impl L<'_> {
                                     spans,
                                 },
                             );
-                            if matches!(state, Some((Some(_), _))) {
+                            // A scenario can identify an unsupported tree
+                            // even without a per-VLAN snapshot row. Keep
+                            // that cause and its source spans on floods.
+                            if tree.is_some_and(Result::is_err)
+                                || matches!(state, Some((Some(_), _)))
+                            {
                                 stale.push((v, row.clone()));
                             } else {
                                 copies.push((v, false));

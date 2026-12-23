@@ -225,6 +225,7 @@ fn assemble(
                         GapReach::Prefixes(affected) => {
                             let spans: Vec<_> = db
                                 .iter_lsas()
+                                .chain(db.beyond.iter().flat_map(|store| store.lsas().values()))
                                 .filter(|l| {
                                     l.lsa_type == LsaType::Router && l.adv_router == gap.lsid
                                 })
@@ -495,6 +496,20 @@ impl OspfRoutes {
             }
         }
         out
+    }
+
+    /// The selected metric when a single process computes the route.
+    pub(crate) fn metric(&self, prefix: Prefix) -> Option<u32> {
+        let version = if prefix.is_ipv4() {
+            Version::V2
+        } else {
+            Version::V3
+        };
+        let [(calc, index)] = self.0.by_prefix.get(&version)?.get(&prefix)?.as_slice() else {
+            return None;
+        };
+        let route = &self.0.by_version.get(&version)?.as_ref().ok()?[*calc].routes[*index];
+        route.unknown.is_none().then_some(route.metric)
     }
 
     /// The metric of each computed route of each version that is computed,

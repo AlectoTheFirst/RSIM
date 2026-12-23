@@ -25,7 +25,8 @@
 //!   highest router ID that the NSSA calculation of each other router of the
 //!   NSSA reaches (RFC 3101 3.1). It translates the NSSA LSAs of its routes
 //!   with the P bit into AS-external LSAs with the same forwarding address,
-//!   except the default route (RFC 3101 3.2). A left-out border router, a
+//!   except the default route outside the FRR OSPFv2 profile.
+//!   A left-out border router, a
 //!   border router that a gap hides, or an NSSA with no reached border
 //!   router gives a gap of the AS-external LSAs of the AS.
 //! - `redistribute bgp` gives the external LSAs of the installed BGP routes
@@ -340,6 +341,8 @@ struct If<'a> {
     /// order of the interfaces of the process.
     id: u32,
     cost: u32,
+    /// A positive minimum used only to bound an uncertain adjacency.
+    cost_bound: bool,
     /// The address of the family of the version. OSPFv3 takes the global
     /// address.
     addr: Option<IpAddr>,
@@ -393,11 +396,25 @@ impl Proc<'_> {
         self.rid.is_some() && !self.left_out
     }
 
+    // FRR counts an up OSPFv2 interface even when we cannot compute
+    // its cost. Passive interfaces without bandwidth are absent from ifs.
+    fn frr_attachments(&self) -> impl Iterator<Item = AreaId> + '_ {
+        self.cfg
+            .interfaces
+            .iter()
+            .filter(|f| f.up && matches!(f.address, Some((IpAddr::V4(_), 0..=32))))
+            .map(|f| f.area)
+    }
+
     fn areas(&self) -> BTreeSet<AreaId> {
         if self.rid.is_none() {
             return BTreeSet::new();
         }
-        self.ifs.iter().map(|f| f.cfg.area).collect()
+        let mut areas: BTreeSet<_> = self.ifs.iter().map(|f| f.cfg.area).collect();
+        if self.profile.frr_ospfd(self.version()) && !self.unknown_stubs.is_empty() {
+            areas.extend(self.frr_attachments());
+        }
+        areas
     }
 
     fn area(&self, area: AreaId) -> Option<&Area> {
@@ -430,18 +447,21 @@ impl Proc<'_> {
     /// A border router can originate intra-area summaries without a
     /// full backbone adjacency.
     fn abr(&self) -> bool {
-        // FRR 9.1 counts an up passive interface or loopback in
-        // area->act_ints for ospf_check_abr_status.
-        let stub_counts = self.profile.frr_ospfd(self.version());
-        self.originates()
-            && self.ifs.iter().any(|f| {
-                f.cfg.area == BACKBONE
-                    && ((stub_counts && f.addr.is_some())
-                        || (!f.cfg.passive
-                            && !f.cfg.loopback
-                            && f.cfg.network != NetworkType::Loopback))
-            })
-            && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
+        if !self.originates() {
+            return false;
+        }
+        // FRR 9.1 ospf_check_abr_status counts loopbacks and passive
+        // interfaces toward area->act_ints even without a Full neighbour.
+        if self.profile.frr_ospfd(self.version()) {
+            return self.frr_attachments().any(|a| a == BACKBONE)
+                && self.frr_attachments().any(|a| a != BACKBONE);
+        }
+        self.ifs.iter().any(|f| {
+            f.cfg.area == BACKBONE
+                && !f.cfg.passive
+                && !f.cfg.loopback
+                && f.cfg.network != NetworkType::Loopback
+        }) && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
     }
 }
 
@@ -884,13 +904,21 @@ impl<'a> Builder<'a> {
                 continue;
             }
             for (area, prefix, detail) in self.procs[pi].unknown_stubs.clone() {
-                self.spread_gap(
-                    pi,
-                    area,
-                    LsaType::Router,
-                    GapReach::Prefixes(vec![prefix]),
-                    detail,
-                );
+                let reach = GapReach::Prefixes(vec![prefix]);
+                let p = &self.procs[pi];
+                if p.profile.frr_ospfd(p.version())
+                    && p.cfg
+                        .interfaces
+                        .iter()
+                        .filter(|f| f.up && f.area == area)
+                        .all(|f| f.passive)
+                {
+                    // A purely passive attachment cannot flood into a
+                    // disconnected instance with the same area number.
+                    self.area_gap(pi, area, LsaType::Router, reach, detail);
+                } else {
+                    self.spread_gap(pi, area, LsaType::Router, reach, detail);
+                }
             }
         }
     }
@@ -1123,6 +1151,7 @@ impl<'a> Builder<'a> {
                     Some(None) => profile.unknown_speed_kbps,
                     None => None,
                 });
+            let mut cost_bound = false;
             let cost = if loopback || f.loopback {
                 let collected = collected.and_then(|c| c.costs.get(&f.name)).copied();
                 match OspfProfile::of(input.platform).loopback_cost(version, f.cost, collected) {
@@ -1172,6 +1201,27 @@ impl<'a> Builder<'a> {
                 }
                 uncosted.push(f);
                 continue;
+            } else if version == Version::V2
+                && f.network == NetworkType::PointToPoint
+                && !f.unnumbered
+                && input
+                    .undecided
+                    .get(&(version, f.name.clone()))
+                    .is_some_and(|v| !v.is_empty())
+            {
+                // A reduced bundle has no known automatic cost. The
+                // unresolved adjacency is absent in the normal SPF. In
+                // the alternate SPF, give it the cheapest legal metric.
+                // A path that wins in both is independent of the cost.
+                for net in prefix.into_iter().chain(secondary_prefixes(version, f)) {
+                    unknown_stubs.push((
+                        f.area,
+                        net,
+                        format!("cost of the point-to-point interface {} is unknown", f.name),
+                    ));
+                }
+                cost_bound = true;
+                1
             } else {
                 no_cost.push(f.name.clone());
                 super::MAX_LINK_COST
@@ -1180,6 +1230,7 @@ impl<'a> Builder<'a> {
                 cfg: f,
                 id: i as u32 + 1,
                 cost,
+                cost_bound,
                 addr,
                 prefix,
                 link: Link::Stub,
@@ -1954,7 +2005,7 @@ impl<'a> Builder<'a> {
         let mut lsas = Vec::new();
         let mut missing_link_local = Vec::new();
         for (ii, f) in p.ifs.iter().enumerate() {
-            if f.cfg.area != area {
+            if f.cfg.area != area || f.cost_bound {
                 continue;
             }
             let own = f.addr.and_then(v4);
@@ -3237,7 +3288,7 @@ impl<'a> Builder<'a> {
                 prefixes,
                 extra_addresses,
                 interface_id: (version == Version::V3 || f.cfg.unnumbered).then_some(f.id),
-                cost: Some(f.cost),
+                cost: (!f.cost_bound).then_some(f.cost),
                 span: f.cfg.span.clone(),
             });
             if p.rid.is_none() {
@@ -3415,7 +3466,7 @@ impl<'a> Builder<'a> {
                 }
                 intra.insert(r.prefix, r.metric);
             }
-            for f in p.ifs.iter().filter(|f| f.cfg.area == area) {
+            for f in p.ifs.iter().filter(|f| f.cfg.area == area && !f.cost_bound) {
                 for prefix in f
                     .prefix
                     .into_iter()

@@ -1013,7 +1013,8 @@ fn changed(a: &BTreeMap<Prefix, NetEntry>, b: &BTreeMap<Prefix, NetEntry>) -> BT
 /// adjacency to each other end at the cost of the first end. Of 2 or more
 /// adjacencies, each gap also gets each prefix that differs only with the
 /// links of all adjacencies. With a gap of `Database::beyond_gaps` that is
-/// not one of these adjacencies, a gap of an adjacency gets the reach
+/// neither one of these adjacencies nor an external prefix gap, a gap
+/// of an adjacency gets the reach
 /// `FromCost` with the least cost of an end in `routers` plus the cost of
 /// its link, and it is `None` with no end in `routers`. A gap of an
 /// adjacency in an area that is not attached is `None`.
@@ -1035,6 +1036,9 @@ fn adjacency_reach(
     }
     let foreign = db.beyond_gaps.iter().any(|g| match (&g.reach, g.area) {
         (GapReach::Adjacency(ends), Some(area)) => !groups.contains_key(&(area, ends.clone())),
+        // A missing external prefix cannot change the path to its ASBR.
+        // Keep its cause on that prefix even if the adjacency is uncertain.
+        (GapReach::Prefixes(_), _) if g.lsa_type == LsaType::External => false,
         _ => true,
     });
     if foreign {
@@ -2270,6 +2274,18 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         }
     }
     let mut gaps = out.gap_list();
+    if db.gaps.iter().any(|g| {
+        matches!(g.reach, GapReach::Adjacency(_)) && g.area.is_some_and(|a| attached.contains(&a))
+    }) {
+        gaps.extend(
+            db.beyond_gaps
+                .iter()
+                .filter(|g| {
+                    g.lsa_type == LsaType::External && matches!(g.reach, GapReach::Prefixes(_))
+                })
+                .cloned(),
+        );
+    }
     gaps.extend(db_gaps.into_iter().flatten());
     let all = gaps.iter().find(|g| g.reach == GapReach::All);
     let bound = gaps

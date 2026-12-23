@@ -311,6 +311,121 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
     }
 }
 
+/// IOS XR ASR 9000 show bundle reports the local active bandwidth
+/// in kbps. A configured interface bandwidth is not a member speed.
+#[derive(Clone)]
+pub(crate) struct BundleCapacity {
+    minimum: u64,
+    speeds: Option<BTreeMap<String, u64>>,
+}
+
+impl BundleCapacity {
+    pub(crate) fn survives(&self, down: &BTreeSet<String>) -> Option<bool> {
+        let speeds = self.speeds.as_ref()?;
+        if !speeds.keys().any(|port| down.contains(port)) {
+            return None;
+        }
+        let remaining = speeds
+            .iter()
+            .filter(|(port, _)| !down.contains(*port))
+            .try_fold(0_u64, |sum, (_, kbps)| sum.checked_add(*kbps))?;
+        Some(remaining >= self.minimum)
+    }
+}
+
+/// A standby member can replace a failed member. An inferred local sum
+/// is insufficient for those bundles or a partner-selected threshold.
+pub(crate) fn bundle_capacities(
+    cfg: &super::Config,
+    state: &State,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, BundleCapacity> {
+    let mut out: BTreeMap<_, _> = cfg
+        .interfaces
+        .iter()
+        .filter_map(|i| {
+            Some((
+                i.name.clone(),
+                BundleCapacity {
+                    minimum: i.min_bandwidth?,
+                    speeds: None,
+                },
+            ))
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let (Some(Ok(members)), Some((bytes, _))) = (&state.bundles, sections.get("bundle_members"))
+    else {
+        return out;
+    };
+    let names = super::names(cfg);
+    let mut rates = BTreeMap::new();
+    let mut disputed = BTreeSet::new();
+    let mut current = String::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Bundle-Ether") {
+            current = format!("Bundle-Ether{}", id.trim());
+        } else if line.starts_with("Minimum active links / bandwidth:") {
+            if let Some(limit) = out.get(&current) {
+                let words: Vec<_> = line.split_whitespace().collect();
+                let confirmed = matches!(words.as_slice(), [.., "/", n, "kbps"]
+                    if n.parse().ok() == Some(limit.minimum));
+                if !confirmed {
+                    disputed.insert(current.clone());
+                }
+            }
+        } else {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if let [port, "Local", "Active", _, _, kbps] = words.as_slice() {
+                let rate = kbps.parse::<u64>().ok().filter(|x| *x > 0);
+                rates
+                    .entry(names.resolve(port))
+                    .and_modify(|prior| {
+                        if *prior != rate {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(rate);
+            }
+        }
+    }
+    let mut configured = BTreeMap::<_, BTreeSet<_>>::new();
+    for i in &cfg.interfaces {
+        if let Some((id, _)) = i.bundle {
+            configured
+                .entry(format!("Bundle-Ether{id}"))
+                .or_default()
+                .insert(i.name.clone());
+        }
+    }
+    for (name, cap) in &mut out {
+        let Some(ports) = configured.get(name) else {
+            continue;
+        };
+        if disputed.contains(name)
+            || members
+                .iter()
+                .any(|(port, m)| m.aggregate == *name && !ports.contains(port))
+        {
+            continue;
+        }
+        cap.speeds = ports
+            .iter()
+            .map(|port| {
+                let m = members.get(port)?;
+                if m.aggregate != *name || m.bundled != Some(true) {
+                    return None;
+                }
+                Some((port.clone(), rates.get(port).copied().flatten()?))
+            })
+            .collect();
+    }
+    out
+}
+
 /// The members of the section `bundle_members` by the rules `rules`.
 pub(crate) fn bundles(
     sections: &BTreeMap<String, (Vec<u8>, String)>,

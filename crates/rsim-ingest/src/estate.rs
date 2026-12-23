@@ -86,6 +86,7 @@ pub struct Estate {
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
     member_links: BTreeMap<SwitchPort, SwitchPort>,
+    capacities: BTreeMap<SwitchPort, iosxr::state::BundleCapacity>,
     /// Configured `min-links` threshold of each port channel, by device and
     /// channel name (default 1 when absent).
     pub channel_min_links: BTreeMap<(String, String), u32>,
@@ -1503,6 +1504,7 @@ struct BaseParts {
     access_ports: BTreeMap<SwitchPort, Membership>,
     channels: BTreeMap<(String, String), String>,
     member_links: BTreeMap<SwitchPort, SwitchPort>,
+    capacities: BTreeMap<SwitchPort, iosxr::state::BundleCapacity>,
     channel_min_links: BTreeMap<(String, String), u32>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     unifi_routers: BTreeMap<String, unifi::RouterFacts>,
@@ -1564,6 +1566,7 @@ impl BaseParts {
             access_ports: e.access_ports,
             channels: e.channels,
             member_links: e.member_links,
+            capacities: e.capacities,
             channel_min_links: e.channel_min_links,
             endpoints: e.endpoints,
             unifi_routers: e.unifi_routers,
@@ -2009,12 +2012,29 @@ fn assemble_layers(
             span: spans[n].clone(),
         });
     }
+    let mut loss = layer_downs(&topo, &base.channels, &base.channel_min_links, &flat, at)?;
+    let mut uncertain = BTreeSet::new();
+    let mut failed = Vec::new();
+    for (port, &n) in &loss.partial {
+        let Some(cap) = base.capacities.get(port) else {
+            continue;
+        };
+        match loss.downs.get(&port.0).and_then(|down| cap.survives(down)) {
+            Some(true) => {}
+            Some(false) => failed.push((port.clone(), n)),
+            None => {
+                uncertain.insert(port.clone());
+                uncertain.extend(far_ends(&topo, port));
+            }
+        }
+    }
+    loss.take_channels_down(&topo, failed);
     let Downs {
         downs,
         derived: far,
         partial,
         first,
-    } = layer_downs(&topo, &base.channels, &base.channel_min_links, &flat, at)?;
+    } = loss;
     at.set(None);
     let disabled: BTreeMap<_, _> = flat
         .iter()
@@ -2394,6 +2414,11 @@ fn assemble_layers(
         })
         .collect();
     for (device, port) in partial.keys() {
+        if uncertain.contains(&(device.clone(), port.clone()))
+            && let Some(change) = plan.devices.get_mut(device)
+        {
+            change.uncertain.insert(port.clone());
+        }
         if let Some(change) = plan.devices.get_mut(device)
             && base
                 .bridge_ports
@@ -2943,27 +2968,85 @@ fn layer_downs(
             }
         }
     }
-    for (key, n) in gone {
-        for (d, port) in far_of(&key) {
-            first.entry((d.clone(), port.clone())).or_insert(n);
-            downs.entry(d).or_default().insert(port);
-        }
-        first.entry(key.clone()).or_insert(n);
-        downs.entry(key.0).or_default().insert(key.1);
-    }
-    partial
-        .retain(|(device, name), _| !downs.get(device).is_some_and(|ports| ports.contains(name)));
-    Ok(Downs {
+    let mut loss = Downs {
         first,
         downs,
         derived,
         partial,
-    })
+    };
+    loss.take_channels_down(base, gone);
+    Ok(loss)
+}
+
+impl Downs {
+    fn take_channels_down(&mut self, base: &Topology, gone: Vec<(SwitchPort, usize)>) {
+        for (key, n) in gone {
+            let mut lost = far_ends(base, &key);
+            lost.retain(|f| base.links.get(f).is_none_or(|ends| ends.len() <= 1));
+            lost.insert(key);
+            for (d, port) in lost {
+                self.first.entry((d.clone(), port.clone())).or_insert(n);
+                self.downs.entry(d).or_default().insert(port);
+            }
+        }
+        self.partial.retain(|(device, name), _| {
+            !self
+                .downs
+                .get(device)
+                .is_some_and(|ports| ports.contains(name))
+        });
+    }
 }
 
 /// A missing entry is a routed interface with no known bridge. A mapped
 /// interface with no island has an unproven bridge path.
-type BridgeEnds = BTreeMap<SwitchPort, Option<(u16, String)>>;
+pub(crate) type BridgeEnds = BTreeMap<SwitchPort, Option<(u16, String)>>;
+
+/// Two routers can be collected without discovery. Each must actually
+/// select a gateway owned by the opposite interface in this VRF. This
+/// establishes a routed next hop, never a cable or a shared VLAN.
+fn reciprocal_gateways(
+    interfaces: &BTreeMap<String, InterfaceAddresses>,
+    owners: &crate::bgp_build::GatewayOwners,
+    selected: &BTreeSet<(String, String, String, IpAddr)>,
+    summaries: &BTreeMap<String, Summary>,
+    links: &BTreeMap<SwitchPort, Vec<SwitchPort>>,
+    bridges: &BridgeEnds,
+) -> crate::bgp_build::GatewayPaths {
+    let mut discovered = BTreeSet::new();
+    for (device, summary) in summaries {
+        for row in &summary.neighbours {
+            let port = summary.names.resolve(&row.port);
+            let name = summary.channel.get(&port).unwrap_or(&port);
+            discovered.insert((device.clone(), name.clone()));
+        }
+    }
+    let unmapped =
+        |key| !links.contains_key(key) && !bridges.contains_key(key) && !discovered.contains(key);
+    let mut paths = crate::bgp_build::GatewayPaths::new();
+    for (device, vrf, port, gateway) in selected {
+        let here = (device.clone(), port.clone());
+        let Some(Some(far)) = owners.get(&(vrf.clone(), *gateway)) else {
+            continue;
+        };
+        if far.0 == *device || !unmapped(&here) || !unmapped(far) {
+            continue;
+        }
+        let Some((local_vrf, addresses)) = interfaces.get(device).and_then(|i| i.get(port)) else {
+            continue;
+        };
+        if vrf == local_vrf
+            && addresses.iter().any(|&a| {
+                a.is_ipv4() == gateway.is_ipv4()
+                    && owners.get(&(vrf.clone(), a)).and_then(Option::as_ref) == Some(&here)
+                    && selected.contains(&(far.0.clone(), vrf.clone(), far.1.clone(), a))
+            })
+        {
+            paths.insert((here, *gateway), far.clone());
+        }
+    }
+    paths
+}
 
 fn bridge_attachments(
     plan: &Plan,
@@ -3338,6 +3421,7 @@ fn assemble_pass(
         access_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
         member_links: BTreeMap::new(),
+        capacities: BTreeMap::new(),
         channel_min_links: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         unifi_routers: BTreeMap::new(),
@@ -4071,9 +4155,13 @@ fn assemble_pass(
                 };
                 for process in &input.config.processes {
                     for iface in &process.interfaces {
+                        let unknown_state = sc
+                            .devices
+                            .get(device)
+                            .is_some_and(|change| change.uncertain.contains(channel));
+                        let automatic = iface.cost.is_none() && iface.bandwidth_kbps.is_none();
                         if !iface.up
-                            || iface.cost.is_some()
-                            || iface.bandwidth_kbps.is_some()
+                            || !(automatic || unknown_state)
                             || !(iface.name == *channel
                                 || iface
                                     .name
@@ -4082,7 +4170,9 @@ fn assemble_pass(
                         {
                             continue;
                         }
-                        input.bandwidths.remove(&iface.name);
+                        if automatic {
+                            input.bandwidths.remove(&iface.name);
+                        }
                         if let Some(change) = sc.devices.get_mut(device) {
                             change.uncertain.insert(iface.name.clone());
                         }
@@ -4391,7 +4481,14 @@ fn assemble_pass(
     }
     // The first lowering of each IOS-XR router gives its summary.
     let xr_profile = iosxr::profile();
-    for (d, (cfg, file, _)) in &xr {
+    for (d, (cfg, file, sections)) in &xr {
+        if matches!(plan, Plan::Base(_)) {
+            for (name, cap) in
+                iosxr::state::bundle_capacities(cfg, &vendor_states.iosxr[d], sections)
+            {
+                e.capacities.insert((d.clone(), name), cap);
+            }
+        }
         if let Some((sum, _)) = held_summary(d) {
             summaries.insert(d.clone(), sum);
             continue;
@@ -5333,7 +5430,12 @@ fn assemble_pass(
     }
     let bridges = bridge_attachments(&plan, &e.tree_base, &summaries, &joined, &svis);
     let mut bridge_ends = BTreeMap::new();
+    let mut owners = crate::bgp_build::GatewayOwners::new();
     for (key, interface) in peer_addresses {
+        owners
+            .entry((key.1.clone(), key.2))
+            .and_modify(|owner| *owner = None)
+            .or_insert(Some((key.0.clone(), interface.clone())));
         if let Some(island) = bridges.get(&(key.0.clone(), interface.clone())) {
             bridge_ends
                 .entry(key)
@@ -5597,6 +5699,7 @@ fn assemble_pass(
         }
     }
     let mut observed = OspfPeers::new();
+    let mut selected = BTreeSet::new();
     for (device, ospf) in &collected_ospf {
         for database in &ospf.databases {
             if !ospf.neighbor_tables.contains(&(
@@ -5630,10 +5733,25 @@ fn assemble_pass(
             for r in &rib.paths {
                 if !r.backup
                     && r.other_vrf.is_none()
-                    && r.protocol.split_whitespace().next() == Some("O")
                     && let (Some(interface), Some(gateway)) = (&r.interface, r.gateway)
                 {
-                    observed.insert((device.clone(), r.vrf.clone(), interface.clone(), gateway));
+                    let protocol = r.protocol.split_whitespace().next();
+                    if protocol == Some("O") {
+                        observed.insert((
+                            device.clone(),
+                            r.vrf.clone(),
+                            interface.clone(),
+                            gateway,
+                        ));
+                    }
+                    if check_paths && matches!(protocol, Some("O" | "S" | "S*")) {
+                        selected.insert((
+                            device.clone(),
+                            r.vrf.clone(),
+                            interface.clone(),
+                            gateway,
+                        ));
+                    }
                 }
             }
         }
@@ -5646,18 +5764,40 @@ fn assemble_pass(
         for r in &data.routes {
             if r.selected
                 && r.active != Some(false)
-                && r.protocol.as_str().starts_with("ospf")
                 && let (Some(interface), Some(gateway)) =
                     (&r.interface, r.next_hop.as_ref().and_then(Typed::value))
             {
-                observed.insert((
-                    device.clone(),
-                    r.vrf.to_string(),
-                    interface.to_string(),
-                    gateway,
-                ));
+                let protocol = r.protocol.as_str();
+                if protocol.starts_with("ospf") {
+                    observed.insert((
+                        device.clone(),
+                        r.vrf.to_string(),
+                        interface.to_string(),
+                        gateway,
+                    ));
+                }
+                if check_paths && (protocol.starts_with("ospf") || protocol == "static") {
+                    selected.insert((
+                        device.clone(),
+                        r.vrf.to_string(),
+                        interface.to_string(),
+                        gateway,
+                    ));
+                }
             }
         }
+    }
+    let reciprocal = reciprocal_gateways(
+        &transport_interfaces,
+        &owners,
+        &selected,
+        &summaries,
+        &e.links,
+        &bridges,
+    );
+    for ((device, port), gateway) in reciprocal.keys() {
+        let (vrf, _) = &transport_interfaces[device][port];
+        observed.insert((device.clone(), vrf.clone(), port.clone(), *gateway));
     }
     check_bridge_adjacencies(&bridges, &observed, &joined, &mut ospf_in);
     let mut ospf_calls = OspfCalls {
@@ -5691,6 +5831,9 @@ fn assemble_pass(
     let mut calls = BgpCalls {
         paths: crate::bgp_build::TransportPaths {
             links: &e.links,
+            reciprocal: &reciprocal,
+            attachments: &bridges,
+            owners: &owners,
             interfaces: &transport_interfaces,
             bridges: &bridge_ends,
         },

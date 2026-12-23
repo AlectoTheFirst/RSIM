@@ -2312,39 +2312,28 @@ impl L<'_> {
         }
     }
 
-    /// The rules of an IPv4 ACL, without its implicit rules. An ACL that the
-    /// config does not have or that has no entry, or a line that the handler
-    /// cannot read, gives an unhandled rule. With no `deny` action, each deny
-    /// entry is an unhandled rule.
-    fn acl_rules<A: Clone>(
+    /// An ACL selects the packets to translate. An unresolved target affects
+    /// only its permits. A trailing deny in an intermediate list is equivalent
+    /// to the implicit deny, so the packet reaches the next ACL or NAT rule.
+    /// An earlier deny can exclude a later permit of this same list.
+    fn nat_acl_rules(
         &mut self,
         name: &str,
         bind: Lines,
-        permit: A,
-        deny: Option<A>,
-    ) -> Vec<FRule<A>> {
-        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, None)
-    }
-
-    /// The rules of [`L::acl_rules`] for an ACL of the route map of a NAT
-    /// rule. With no `deny` action, the deny entries after the last permit
-    /// entry give no rule, because their packets go on to the next ACL or
-    /// the next NAT rule. A deny entry with a word that the lowering does
-    /// not read keeps its unhandled rule.
-    fn route_map_acl_rules<A: Clone>(
-        &mut self,
-        name: &str,
-        bind: Lines,
-        permit: A,
-        deny: Option<A>,
-    ) -> Vec<FRule<A>> {
+        permit: Option<NatAction>,
+        deny: Option<NatAction>,
+    ) -> Vec<FRule<NatAction>> {
         let tail = if deny.is_none() {
-            self.cfg.acls.get(name).map(|acl| {
-                acl.entries
-                    .iter()
-                    .rposition(|e| e.action == AclAction::Permit || !e.other.is_empty())
-                    .map_or(0, |i| i + 1)
-            })
+            self.cfg
+                .acls
+                .get(name)
+                .filter(|acl| !matches!(acl.fragment_default, Some((AclAction::Permit, _))))
+                .map(|acl| {
+                    acl.entries
+                        .iter()
+                        .rposition(|e| e.action == AclAction::Permit || !e.other.is_empty())
+                        .map_or(0, |i| i + 1)
+                })
         } else {
             None
         };
@@ -2356,7 +2345,7 @@ impl L<'_> {
         &mut self,
         name: &str,
         bind: Lines,
-        permit: A,
+        permit: Option<A>,
         deny: Option<A>,
         usage: AclUse,
         tail: Option<usize>,
@@ -2404,7 +2393,9 @@ impl L<'_> {
                 Err(format!("{rname}: {} not lowered", e.other.join(" ")))
             } else {
                 match (e.action, &deny) {
-                    (AclAction::Permit, _) => Ok(&permit),
+                    (AclAction::Permit, _) => permit
+                        .as_ref()
+                        .ok_or_else(|| format!("{rname}: translation target not known")),
                     (AclAction::Deny, Some(d)) => Ok(d),
                     (AclAction::Deny, None) => Err(format!(
                         "{rname}: a deny of a NAT ACL before another NAT rule"
@@ -2431,14 +2422,16 @@ impl L<'_> {
             });
             let span = self.span(lines);
             let name = format!("{name}/fragments");
-            out.push(match (action, deny) {
-                (AclAction::Permit, _) => FRule::new(name, p, permit).with_span(span),
-                (AclAction::Deny, Some(d)) => FRule::new(name, p, d).with_span(span),
-                (AclAction::Deny, None) => FRule::unhandled_within(
-                    format!("{name}: a deny of a NAT ACL before another NAT rule"),
+            out.push(match (action, permit, deny) {
+                (AclAction::Permit, Some(a), _) | (AclAction::Deny, _, Some(a)) => {
+                    FRule::new(name, p, a).with_span(span)
+                }
+                (AclAction::Permit, None, _) => FRule::unhandled_within(
+                    format!("{name}: translation target not known"),
                     p,
                     span,
                 ),
+                (AclAction::Deny, _, None) => return out,
             });
         }
         out
@@ -2514,7 +2507,7 @@ impl L<'_> {
             rules.extend(self.acl_rules_in(
                 name,
                 *lines,
-                RuleAction::Permit,
+                Some(RuleAction::Permit),
                 Some(RuleAction::Deny),
                 AclUse::Ipv4,
                 None,
@@ -2547,7 +2540,7 @@ impl L<'_> {
             rules.extend(self.acl_rules_in(
                 name,
                 *lines,
-                RuleAction::Permit,
+                Some(RuleAction::Permit),
                 Some(RuleAction::Deny),
                 AclUse::Ipv6,
                 None,
@@ -2949,13 +2942,9 @@ impl L<'_> {
                     overload,
                 } => {
                     let name = nat_name(&r.kind);
-                    let Some(translate) = self.list_translation(&name, active, target, *overload)
-                    else {
-                        out.push((scope, FRule::unhandled(name, span)));
-                        continue;
-                    };
+                    let translate = self.list_translation(&name, active, target, *overload);
                     let deny = last_list[index].then_some(NatAction::NoTranslate);
-                    for mut rule in self.acl_rules(acl, r.lines, translate, deny) {
+                    for mut rule in self.nat_acl_rules(acl, r.lines, translate, deny) {
                         rule = rule.with_span(span.clone());
                         out.push((scope.clone(), rule));
                     }
@@ -2986,15 +2975,11 @@ impl L<'_> {
                             continue;
                         }
                     };
-                    let Some(translate) = self.list_translation(&name, active, target, *overload)
-                    else {
-                        out.push((scope, with_map(FRule::unhandled(name, span.clone()))));
-                        continue;
-                    };
+                    let translate = self.list_translation(&name, active, target, *overload);
                     for (k, acl) in acls.iter().enumerate() {
                         let deny = (last_list[index] && k + 1 == acls.len())
                             .then_some(NatAction::NoTranslate);
-                        for rule in self.route_map_acl_rules(acl, r.lines, translate, deny) {
+                        for rule in self.nat_acl_rules(acl, r.lines, translate, deny) {
                             out.push((scope.clone(), with_map(rule.with_span(span.clone()))));
                         }
                     }

@@ -338,6 +338,21 @@ fn prefix_lists(policy: &Stanza, set: &mut PolicySet) {
                 }
             }
             if ok {
+                // Sagitta emits a description even without a rule. The FRR
+                // 9.1 CLI creates that list and prefix_list_apply_ext permits
+                // every prefix when the list exists and its count is zero.
+                if entries.is_empty()
+                    && let [description] = list.children()
+                    && description.key == "description"
+                    && description.text().is_some_and(|s| !s.trim().is_empty())
+                {
+                    let any = if v6 {
+                        Prefix::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0)
+                    } else {
+                        Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+                    };
+                    entries.push(PrefixListEntry::new(0, true, any, Some(0), None, None));
+                }
                 let name = if v6 { "ipv6" } else { "ip" };
                 set.prefix_lists
                     .insert(format!("{name} {}", list.key), PrefixList::new(entries));
@@ -366,8 +381,42 @@ fn regex_rule(rule: &Stanza) -> Option<(u32, bool, String)> {
     Some((seq, permit, rule.get("regex")?.text()?.to_string()))
 }
 
-/// The community lists, which FRR holds as expanded lists, and the AS-path
-/// lists. A rule that is not read is an unhandled line.
+/// The words of a standard community list or a community set action.
+/// Reject an unread array member instead of applying only part of a set.
+fn communities(node: &Stanza) -> Option<Vec<Community>> {
+    let texts = node.texts();
+    if texts.is_empty() || (node.text().is_none() && texts.len() != node.children().len()) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for text in texts {
+        if text.trim().is_empty() {
+            return None;
+        }
+        for word in text.split_whitespace() {
+            values.push(word.parse().ok()?);
+        }
+    }
+    Some(values)
+}
+
+/// Sagitta emits a numbered list without a type and other lists as
+/// expanded. FRR 9.1 bgp_vty.c selects the style by number.
+fn community_rule(name: &str, rule: &Stanza) -> Option<CommunityLine> {
+    let (seq, permit, text) = regex_rule(rule)?;
+    match name.parse::<u32>() {
+        Ok(1..=99) => Some(CommunityLine {
+            seq,
+            permit,
+            term: rsim_routing::bgp::CommunityTerm::All(communities(rule.get("regex")?)?),
+        }),
+        Ok(501..) => None,
+        _ => Some(CommunityLine::frr_expanded(seq, permit, &text)),
+    }
+}
+
+/// The community lists and AS-path lists. A rule that is not read is an
+/// unhandled line.
 fn regex_lists(policy: &Stanza, set: &mut PolicySet) {
     for list in policy
         .get("community-list")
@@ -376,8 +425,8 @@ fn regex_lists(policy: &Stanza, set: &mut PolicySet) {
     {
         let mut out = Vec::new();
         for rule in list.get("rule").map(Stanza::children).unwrap_or_default() {
-            out.push(match regex_rule(rule) {
-                Some((seq, permit, re)) => CommunityLine::frr_expanded(seq, permit, &re),
+            out.push(match community_rule(&list.key, rule) {
+                Some(line) => line,
                 None => CommunityLine {
                     seq: rule.key.parse().unwrap_or(0),
                     permit: false,
@@ -475,9 +524,6 @@ fn match_terms(m: &Stanza, rule: &str) -> Vec<MatchTerm> {
 fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
     let mut out = Vec::new();
     let unhandled = |what: &str| SetAction::Unhandled(format!("{rule} set {what}"));
-    let communities = |t: &str| -> Option<Vec<Community>> {
-        t.split_whitespace().map(|c| c.parse().ok()).collect()
-    };
     for c in s.children() {
         let t = c.text();
         let action = match c.key.as_str() {
@@ -497,11 +543,8 @@ fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
             "community" => match c.children() {
                 [x] => match x.key.as_str() {
                     "none" => Some(SetAction::CommunityReplace(Vec::new())),
-                    "add" => x.text().and_then(communities).map(SetAction::CommunityAdd),
-                    "replace" => x
-                        .text()
-                        .and_then(communities)
-                        .map(SetAction::CommunityReplace),
+                    "add" => communities(x).map(SetAction::CommunityAdd),
+                    "replace" => communities(x).map(SetAction::CommunityReplace),
                     _ => None,
                 },
                 _ => None,

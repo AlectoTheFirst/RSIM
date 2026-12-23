@@ -1249,6 +1249,12 @@ pub fn lower(
         // and the flood `flood/isolated`, which give `Unknown` toward the
         // other isolated ports of the device.
         let mut isolated = BTreeSet::new();
+        let mac_gap = site
+            .missing_sections
+            .iter()
+            .copied()
+            .filter(|s| matches!(*s, "networks" | "clients"))
+            .collect::<Vec<_>>();
         let mut regular_ingress = false;
         for p in dports {
             let (native, tagged) = l.membership(p);
@@ -1635,7 +1641,11 @@ pub fn lower(
                 l.id(d, &f)
             };
             let in_next = gate("in", mac_next);
-            egress.insert(pid.clone(), gate("out", out_id));
+            // With a terminal MAC lookup there is no bridge domain for
+            // an egress gate, a flood or a port egress.
+            if mac_gap.is_empty() {
+                egress.insert(pid.clone(), gate("out", out_id));
+            }
             let meta = l.meta(d, &tagged_in, evidence.clone());
             l.out.functions.push(Arc::new(PortIngress {
                 tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
@@ -1648,6 +1658,9 @@ pub fn lower(
                     .collect(),
                 next: in_next,
             }));
+            if !mac_gap.is_empty() {
+                continue;
+            }
             let meta = l.meta(d, &out_name, evidence.clone());
             l.out.functions.push(Arc::new(PortEgress {
                 stacked: Default::default(),
@@ -1726,7 +1739,10 @@ pub fn lower(
             // A flood of each network of the SSID reaches the SSID, where
             // the frame is unknown.
             let port_name = format!("wlan/{ssid}");
-            if (!regular_ingress && isolated.is_empty()) || l.is_port_down(d, &port_name) {
+            if !mac_gap.is_empty()
+                || (!regular_ingress && isolated.is_empty())
+                || l.is_port_down(d, &port_name)
+            {
                 continue;
             }
             let pid = PortId::new(&port_name);
@@ -1773,6 +1789,9 @@ pub fn lower(
                 bridge_domain: l.bd(n),
                 next: l.id(d, "mac"),
             }));
+            if !mac_gap.is_empty() {
+                continue;
+            }
             let hosts_on: BTreeMap<Mac, EndpointId> = located
                 .iter()
                 .filter(|(c, _, _)| !is_router(c))
@@ -1979,12 +1998,6 @@ pub fn lower(
                 blocked.insert(pid, macs);
             }
         }
-        let mac_gap = site
-            .missing_sections
-            .iter()
-            .copied()
-            .filter(|s| matches!(*s, "networks" | "clients"))
-            .collect::<Vec<_>>();
         if !isolated.is_empty() {
             let meta = l.meta(d, "mac/isolated", vec![l.dev_span(d)]);
             if !mac_gap.is_empty() {

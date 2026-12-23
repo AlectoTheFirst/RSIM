@@ -10,9 +10,9 @@ use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterfac
 /// `Unknown` for, with the segments of [`crate::coverage::Entry`]. An entry
 /// covers the stanza at its path and each stanza below it.
 ///
-/// - The global `forward filter` and `input filter` make the packets of
-///   their family unknown at `policy` and `policy-local`, and the global
-///   `output` filters the packets of the router.
+/// - The global filters apply to forwarded packets, packets to the router
+///   and packets from the router respectively. Unsupported children of a
+///   hook gate its family at that hook.
 /// - An option of a firewall, NAT or policy route rule makes the rule
 ///   unhandled (`Rule::unhandled`), and `policy route6` gives `Unknown` for
 ///   the IPv6 packets of its interfaces.
@@ -253,6 +253,32 @@ pub(super) fn icmp_type(name: &str) -> Option<u8> {
         "info-reply" => 16,
         "address-mask-request" => 17,
         "address-mask-reply" => 18,
+        _ => return None,
+    })
+}
+
+/// The IPv6 firewall emits the type name as an nftables ICMPv6 type.
+/// See vyos-1x circinus python/vyos/firewall.py and nft(8), table 21.
+pub(super) fn icmpv6_type(name: &str) -> Option<u8> {
+    Some(match name {
+        "destination-unreachable" => 1,
+        "packet-too-big" => 2,
+        "time-exceeded" => 3,
+        "parameter-problem" => 4,
+        "echo-request" => 128,
+        "echo-reply" => 129,
+        "mld-listener-query" => 130,
+        "mld-listener-report" => 131,
+        "mld-listener-done" | "mld-listener-reduction" => 132,
+        "nd-router-solicit" => 133,
+        "nd-router-advert" => 134,
+        "nd-neighbor-solicit" => 135,
+        "nd-neighbor-advert" => 136,
+        "nd-redirect" => 137,
+        "router-renumbering" => 138,
+        "ind-neighbor-solicit" => 141,
+        "ind-neighbor-advert" => 142,
+        "mld2-listener-report" => 143,
         _ => return None,
     })
 }

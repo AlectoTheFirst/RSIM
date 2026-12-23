@@ -944,6 +944,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
         l.push(m.ingress(meta, pid.clone(), l.id("mac")));
+        // Without guest inventory the MAC lookup is terminal. It cannot
+        // supply the bridge domain to an uplink egress.
+        if l.cluster.resources_gap.is_some() {
+            continue;
+        }
         let peers: Vec<PortPeer> = if up_down {
             Vec::new()
         } else {
