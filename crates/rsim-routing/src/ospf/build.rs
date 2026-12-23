@@ -412,21 +412,34 @@ impl Proc<'_> {
         self.area(area).is_some_and(|a| a.no_summary)
     }
 
+    /// FRR 9.1 ospf_abr_announce_stub_defaults includes every NSSA.
+    fn default_summary(&self, area: AreaId) -> bool {
+        match self.area_type(area) {
+            AreaType::Stub => true,
+            AreaType::Nssa => self.no_summary(area) || self.profile.frr_ospfd(self.version()),
+            AreaType::Normal => false,
+        }
+    }
+
     fn active_backbone(&self) -> bool {
         self.ifs
             .iter()
             .any(|f| f.cfg.area == BACKBONE && !matches!(f.link, Link::Stub))
     }
 
-    /// A backbone interface must be able to form an adjacency, even
-    /// when it has no fully adjacent neighbour.
+    /// A border router can originate intra-area summaries without a
+    /// full backbone adjacency.
     fn abr(&self) -> bool {
+        // FRR 9.1 counts an up passive interface or loopback in
+        // area->act_ints for ospf_check_abr_status.
+        let stub_counts = self.profile.frr_ospfd(self.version());
         self.originates()
             && self.ifs.iter().any(|f| {
                 f.cfg.area == BACKBONE
-                    && !f.cfg.passive
-                    && !f.cfg.loopback
-                    && f.cfg.network != NetworkType::Loopback
+                    && ((stub_counts && f.addr.is_some())
+                        || (!f.cfg.passive
+                            && !f.cfg.loopback
+                            && f.cfg.network != NetworkType::Loopback))
             })
             && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
     }
@@ -1514,6 +1527,48 @@ impl<'a> Builder<'a> {
                     .entry((p.cfg.vrf.clone(), p.version(), prefix, segment))
                     .or_default()
                     .push((pi, ii));
+            }
+        }
+        // An unplaced interface might share any of the validated islands.
+        // Keep adjacencies within each island and record the missing edges
+        // across the whole affected segment.
+        let mut mixed = BTreeMap::<_, Vec<Ref>>::new();
+        for ((vrf, version, prefix, segment), members) in &segments {
+            if matches!(segment, Segment::Island(..)) {
+                mixed
+                    .entry((vrf.clone(), *version, *prefix))
+                    .or_default()
+                    .extend(members);
+            }
+        }
+        for ((vrf, version, prefix), mut placed) in mixed {
+            let Some(unplaced) = segments.remove(&(vrf, version, prefix, Segment::Subnet)) else {
+                continue;
+            };
+            placed.extend(&unplaced);
+            let mut possible = BTreeMap::new();
+            for r in placed {
+                let f = self.iface(r);
+                let key = (
+                    f.cfg.area,
+                    f.cfg.network,
+                    self.procs[r.0].area_type(f.cfg.area),
+                );
+                possible.entry(key).or_insert_with(Vec::new).push(r);
+            }
+            for ((area, _, _), refs) in possible {
+                if refs.len() > 1 && refs.iter().any(|r| unplaced.contains(r)) {
+                    self.unsettled.push(Unsettled {
+                        ends: refs
+                            .into_iter()
+                            .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(r).cost)))
+                            .collect(),
+                        area,
+                        detail: format!(
+                            "no proven bridge path for an unmapped interface in {prefix}"
+                        ),
+                    });
+                }
             }
         }
         let mut next_seg = 0usize;
@@ -2673,6 +2728,7 @@ impl<'a> Builder<'a> {
             let p = &self.procs[pi];
             let rid = p.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
             let version = p.version();
+            let frr_ospfd = p.profile.frr_ospfd(version);
             let areas = p.areas();
             let normal = areas.iter().any(|a| p.area_type(*a) == AreaType::Normal);
             let nssas: Vec<AreaId> = areas
@@ -2799,7 +2855,9 @@ impl<'a> Builder<'a> {
                 let mut gateway_fa = Vec::new();
                 for &(prefix, e) in &ordered_exts {
                     let is_default = prefix.len() == 0;
-                    let (fa, pb) = if is_default {
+                    // FRR 9.1 ospf_install_flood_nssa also sets the P bit
+                    // and forwarding address on an internal ASBR's default.
+                    let (fa, pb) = if is_default && !frr_ospfd {
                         (None, false)
                     } else {
                         (forwarding, p_bit)
@@ -2868,7 +2926,8 @@ impl<'a> Builder<'a> {
     /// RFC 3101 3.1 and 3.2: the translator of each NSSA is the NSSA border
     /// router with the highest router ID that the NSSA calculation of each
     /// other originating router of the NSSA reaches. It translates the NSSA
-    /// LSAs of its routes with the P bit, except the default route, into
+    /// LSAs of its routes with the P bit, including the default on FRR
+    /// OSPFv2 (ospf_abr_translate_nssa), into
     /// AS-external LSAs. It does not translate a prefix that an ASBR also
     /// originates in an AS-external LSA, and that prefix is a gap. The gaps
     /// of the NSSA in the calculation of the translator are gaps of the AS.
@@ -3010,7 +3069,7 @@ impl<'a> Builder<'a> {
             for r in &calc.routes {
                 if r.lsa_type != Some(LsaType::NssaExternal)
                     || r.unknown.is_some()
-                    || r.prefix.len() == 0
+                    || (r.prefix.len() == 0 && !self.procs[pi].profile.frr_ospfd(version))
                 {
                     continue;
                 }
@@ -3489,7 +3548,7 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                if kind == AreaType::Stub || (kind == AreaType::Nssa && p.no_summary(b)) {
+                if p.default_summary(b) {
                     let area = p.area(b);
                     prefixes.insert(
                         default_prefix(p.version()),
@@ -3635,7 +3694,7 @@ impl<'a> Builder<'a> {
             gap_areas.push(b);
             let mut lsas: Vec<Lsa> = routes
                 .iter()
-                .filter(|(prefix, _)| !(kind == AreaType::Stub && prefix.len() == 0))
+                .filter(|(prefix, _)| !(p.default_summary(b) && prefix.len() == 0))
                 .map(|(prefix, c)| self.summary(pi, b, *prefix, *c, span.clone()))
                 .collect();
             if kind == AreaType::Normal {

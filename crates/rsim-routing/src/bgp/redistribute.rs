@@ -19,7 +19,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
 
-use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
+use super::policy::{Direction, PolicyContext, PolicyResult, evaluate_with, policy_reads};
 use super::process::{BgpProcess, OspfRouteType, RedistSource, Redistribution};
 use super::session::Offer;
 use super::stage::{ObjectRef, RoutingStage};
@@ -171,7 +171,7 @@ pub fn redistribute_offer(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    match evaluate(policy, key, &path, &ctx) {
+    match evaluate_with(policy, key, &path, &ctx, Some(&profile)).0 {
         PolicyResult::Permit(p) => Offer::Path(p),
         PolicyResult::Deny => Offer::None,
         PolicyResult::Unknown(u) => Offer::Unknown(u),

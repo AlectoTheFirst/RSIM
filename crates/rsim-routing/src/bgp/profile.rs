@@ -195,9 +195,9 @@
 //!   redistribute-internal`. FRR offers the iBGP routes. These rules are
 //!   not confirmed against a device.
 
-use super::SessionKind;
 use super::decision::DecisionStep;
 use super::process::BgpOptions;
+use super::{Community, SessionKind};
 use crate::platform::{Origin, Platform};
 
 /// The result of a neighbour policy name that no policy defines.
@@ -468,7 +468,37 @@ pub struct BgpProfile {
     pub ebgp_med: EbgpMed,
 }
 
+/// FRR 9.1 bgp_community.h and set_community_string in bgp_community.c.
+pub(super) fn frr_community_name(c: Community) -> Option<&'static str> {
+    Some(match c {
+        Community::GRACEFUL_SHUTDOWN => "graceful-shutdown",
+        Community(0xFFFF_0001) => "accept-own",
+        Community(0xFFFF_0002) => "route-filter-translated-v4",
+        Community(0xFFFF_0003) => "route-filter-v4",
+        Community(0xFFFF_0004) => "route-filter-translated-v6",
+        Community(0xFFFF_0005) => "route-filter-v6",
+        Community(0xFFFF_0006) => "llgr-stale",
+        Community(0xFFFF_0007) => "no-llgr",
+        Community(0xFFFF_0008) => "accept-own-nexthop",
+        Community(0xFFFF_029A) => "blackhole",
+        Community::NO_EXPORT => "no-export",
+        Community::NO_ADVERTISE => "no-advertise",
+        Community::NO_EXPORT_SUBCONFED => "local-AS",
+        Community(0xFFFF_FF04) => "no-peer",
+        _ => return None,
+    })
+}
+
 impl BgpProfile {
+    /// FRR 9.1 route_map_apply_ext clears a pending permit on a miss.
+    /// route_set_aspath_prepend reads only a leading AS_SEQUENCE.
+    pub(super) fn frr_route_map(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on a session of `kind`.
     pub fn send_community(&self, kind: SessionKind) -> (bool, bool) {

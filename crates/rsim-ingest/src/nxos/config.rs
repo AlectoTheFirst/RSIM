@@ -83,6 +83,8 @@ pub struct Interface {
     pub vlan_mapping_enabled: bool,
     /// The port channel of a member port.
     pub channel_group: Option<u32>,
+    /// An active or passive LACP member. NX-OS defaults to static mode.
+    pub lacp: bool,
     /// Configured `lacp min-links <N>` on a port-channel interface.
     pub min_links: Option<u32>,
     /// The HSRP and VRRP groups.
@@ -292,6 +294,9 @@ pub enum OptionArgs {
 #[derive(Clone, Copy, Debug)]
 pub struct AceWords {
     pub permit_later: bool,
+    /// Multiple bare TCP flags match if any one is set. Otherwise their
+    /// union is only an upper bound until the profile settles the syntax.
+    pub bare_flags_any: bool,
     /// The options that narrow the match set of the entry.
     pub narrow: &'static [(&'static str, OptionArgs)],
     /// The options that change neither the match set nor the action.
@@ -382,6 +387,7 @@ fn flag_options(words: &[&str]) -> Option<Vec<rsim_core::FlagsCond>> {
 pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWords) {
     e.permit_later = known.permit_later;
     let tcp = e.protocol == "tcp" || e.protocol == "6";
+    let mut signed_flags = false;
     while let Some(word) = w.get(i) {
         if *word == "established" && tcp {
             e.established = true;
@@ -404,11 +410,13 @@ pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWord
                 && let Some(n) = option.get(1).and_then(|value| dscp_value(value))
             {
                 e.dscp = Some(n);
-            } else if tcp
-                && e.tcp_flags.is_empty()
-                && let Some(flags) = flag_options(option)
-            {
-                e.tcp_flags = flags;
+            } else if tcp && let Some(flags) = flag_options(option) {
+                let signed = matches!(*word, "match-all" | "match-any");
+                if !e.tcp_flags.is_empty() && (!known.bare_flags_any || signed_flags || signed) {
+                    e.unhandled.extend(option.iter().map(|x| (*x).to_string()));
+                }
+                signed_flags |= signed;
+                e.tcp_flags.extend(flags);
             } else {
                 e.unhandled.extend(option.iter().map(|x| (*x).to_string()));
             }
@@ -1030,10 +1038,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
-            ["channel-group", n, ..] => {
-                match n.parse() {
-                    Ok(n) => i.channel_group = Some(n),
-                    Err(_) => i.unhandled.push(r.table.report_key(&c.key)),
+            ["channel-group", n, options @ ..] => {
+                let mode = options.strip_prefix(&["force"]).unwrap_or(options);
+                match (n.parse(), mode) {
+                    (Ok(group), [] | ["mode", "on" | "active" | "passive"]) => {
+                        i.channel_group = Some(group);
+                        i.lacp = matches!(mode, ["mode", "active" | "passive"]);
+                    }
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true
             }

@@ -80,6 +80,7 @@ struct Node {
 pub(crate) struct Network {
     observations: BTreeMap<String, Arc<Evidence>>,
     nodes: BTreeMap<Key, Node>,
+    islands: BTreeMap<Key, String>,
 }
 
 fn gap(kind: Kind, detail: &'static str, spans: &[SourceSpan]) -> Issue {
@@ -465,9 +466,15 @@ impl Network {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
         let mut mode = None;
-        let mut mst_region: Option<&Option<cisco::MstRegion>> = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
+            if obs.mode == Mode::Mst {
+                return Err(gap(
+                    Kind::Unsupported,
+                    "MST instance calculation",
+                    &obs.spans,
+                ));
+            }
             let node = self
                 .nodes
                 .get(key)
@@ -481,13 +488,6 @@ impl Network {
                     "mixed spanning tree modes",
                     &obs.spans,
                 ));
-            }
-            if obs.mode == Mode::Mst
-                && mst_region
-                    .replace(&obs.mst_region)
-                    .is_some_and(|prev| *prev != obs.mst_region)
-            {
-                return Err(gap(Kind::Unsupported, "different MST regions", &obs.spans));
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
@@ -611,6 +611,35 @@ impl Network {
             }
         }
         Ok(tree)
+    }
+
+    /// Validate only components that can carry routed adjacencies. Retain
+    /// the first bridge name as their identity across unchanged layers.
+    pub(crate) fn validate_islands(&mut self, svis: &BTreeSet<Key>) {
+        let mut seen = BTreeSet::new();
+        for (seed, node) in &self.nodes {
+            if seen.contains(seed) || (node.routed.is_empty() && !svis.contains(seed)) {
+                continue;
+            }
+            let keys = self.component(seed.clone(), &mut seen);
+            if let Ok(tree) = self.calculate(&keys, None)
+                && let Some(first) = tree.costs.keys().next()
+            {
+                for key in keys {
+                    self.islands.insert(key, first.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn island(&self, device: &str, vlan: u16, port: Option<&str>) -> Option<Key> {
+        let key = (vlan, device.to_owned());
+        if let Some(port) = port
+            && !self.nodes.get(&key)?.routed.contains_key(port)
+        {
+            return None;
+        }
+        Some((vlan, self.islands.get(&key)?.clone()))
     }
 
     /// Validate each old component once. A split inherits its parent's

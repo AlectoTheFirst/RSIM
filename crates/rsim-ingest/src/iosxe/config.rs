@@ -882,7 +882,10 @@ fn sequence(acl: &Acl, explicit: Option<&str>) -> Option<String> {
         Some(e) => e.seq.parse::<u64>().ok()?,
         None => 0,
     };
-    Some(last.checked_add(10)?.to_string())
+    Some(
+        last.checked_add(super::profile::ACL_SEQUENCE_STEP)?
+            .to_string(),
+    )
 }
 
 /// Reads an entry with its action and its words after the action, and adds

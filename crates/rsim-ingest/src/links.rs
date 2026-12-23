@@ -1013,6 +1013,8 @@ impl VpcProof {
 #[derive(Clone, Default)]
 pub struct Joined {
     pub devices: BTreeMap<String, External>,
+    /// Reciprocal member observations on confirmed logical links.
+    pub member_links: BTreeMap<(String, String), (String, String)>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with one, each configured
     /// neighbour with a peer address with its far end.
@@ -1264,6 +1266,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
 
     // The far end that each switch port names.
     let mut named: BTreeMap<End, (Option<End>, Vec<SourceSpan>)> = BTreeMap::new();
+    let mut member_rows: BTreeMap<End, BTreeSet<Option<End>>> = BTreeMap::new();
     let mut vpc_named: BTreeMap<End, (Vec<End>, VpcProof)> = BTreeMap::new();
     // The ports with a neighbour record.
     let mut with_rows: BTreeSet<End> = BTreeSet::new();
@@ -1352,6 +1355,21 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         protocol,
                         span: n.span.clone(),
                     });
+                }
+                if !s.channel.is_empty() {
+                    let local = s.names.resolve(&n.port);
+                    if s.channel.contains_key(&local) {
+                        let member = end.as_ref().and_then(|End(device, aggregate)| {
+                            let remote = &switches[device];
+                            let name = remote.names.resolve(n.remote_port.as_deref()?);
+                            (remote.channel.get(&name) == Some(aggregate))
+                                .then(|| End(device.clone(), name))
+                        });
+                        member_rows
+                            .entry(End(d.clone(), local))
+                            .or_default()
+                            .insert(member);
+                    }
                 }
                 far.entry(end).or_default().push(n.span.clone());
             }
@@ -2019,6 +2037,36 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         &doubled,
         &mut out.notes,
     );
+
+    // Keep the cable separate from the logical forwarding edge. A match
+    // between aggregates alone cannot identify the failed remote member.
+    for (here, rows) in &member_rows {
+        let Some(Some(far)) = rows.first().filter(|_| rows.len() == 1) else {
+            continue;
+        };
+        let Some(back) = member_rows.get(far).filter(|r| r.len() == 1) else {
+            continue;
+        };
+        if back.first().and_then(Option::as_ref) != Some(here) {
+            continue;
+        }
+        let logical = |e: &End| End(e.0.clone(), switches[&e.0].channel[&e.1].clone());
+        let (a, b) = (logical(here), logical(far));
+        if far_of.get(&a) == Some(&b)
+            && far_of.get(&b) == Some(&a)
+            && [&a, &b].into_iter().all(|e| {
+                !doubled.contains(e)
+                    && !differ.contains(e)
+                    && !vpc_ends.contains(e)
+                    && target(switches, e).is_some()
+            })
+        {
+            out.member_links.insert(
+                (here.0.clone(), here.1.clone()),
+                (far.0.clone(), far.1.clone()),
+            );
+        }
+    }
 
     let mut l2_far: L2Far = BTreeMap::new();
     let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };

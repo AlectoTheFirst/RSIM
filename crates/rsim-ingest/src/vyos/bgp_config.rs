@@ -377,7 +377,7 @@ fn regex_lists(policy: &Stanza, set: &mut PolicySet) {
         let mut out = Vec::new();
         for rule in list.get("rule").map(Stanza::children).unwrap_or_default() {
             out.push(match regex_rule(rule) {
-                Some((seq, permit, re)) => CommunityLine::expanded(seq, permit, &re),
+                Some((seq, permit, re)) => CommunityLine::frr_expanded(seq, permit, &re),
                 None => CommunityLine {
                     seq: rule.key.parse().unwrap_or(0),
                     permit: false,

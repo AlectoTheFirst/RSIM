@@ -940,33 +940,119 @@ enum Transport {
     Unknown(String),
 }
 
-/// TCP requires both directions. A single direction that must use an
-/// isolated VLAN breaks the session. A routed alternative has its own
-/// transport check, independent of the source address.
-fn bridge_transport(
-    sc: &Scenario<'_>,
-    session: &Session,
-    igp: &BTreeMap<(String, String), IgpTable>,
-) -> Transport {
-    if sc.bridge_ends.is_empty() {
-        return Transport::Up;
+type BridgeInterfaces = BTreeMap<(String, String, IpAddr), Option<BridgeInterface>>;
+
+/// Cable and bridge evidence for TCP between two managed BGP speakers.
+pub(crate) struct TransportPaths<'a> {
+    pub links: &'a BTreeMap<Node, Vec<Node>>,
+    pub interfaces: &'a BTreeMap<String, crate::bgp_peers::InterfaceAddresses>,
+    pub bridges: &'a BridgeInterfaces,
+}
+
+impl TransportPaths<'_> {
+    /// Follow a covering route to its destination. A route on the first
+    /// router alone cannot prove transport between loopbacks.
+    fn routed(
+        &self,
+        source: &SessionEnd,
+        target: &SessionEnd,
+        igp: &BTreeMap<Node, IgpTable>,
+    ) -> Transport {
+        let address = source.neighbor;
+        let start = (source.device.clone(), source.vrf.clone());
+        let Some((prefix, route)) = igp.get(&start).and_then(|table| table.lookup(address)) else {
+            return Transport::Up;
+        };
+        // Connected routes use the bridge check. A computed OSPF route
+        // already requires adjacencies across its transit networks.
+        if route.kind != RouteKind::Static && prefix.len() != 0 {
+            return Transport::Up;
+        }
+        let mut pending = vec![start];
+        let mut visited = BTreeSet::new();
+        let mut reached = false;
+        let mut failed = false;
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node.clone()) {
+                return Transport::Unknown(format!(
+                    "repeated transport hop at {} for {address}",
+                    node.0
+                ));
+            }
+            let Some(table) = igp.get(&node) else {
+                return Transport::Unknown(format!("no routing table at {} for {address}", node.0));
+            };
+            if node.0 == target.device && node.1 == target.vrf && table.owns(address) {
+                reached = true;
+                continue;
+            }
+            if table.no_route(address) {
+                failed = true;
+                continue;
+            }
+            let Some((_, route)) = table.lookup(address) else {
+                return Transport::Unknown(format!("route to {address} not known at {}", node.0));
+            };
+            if route.kind == RouteKind::Null {
+                failed = true;
+                continue;
+            }
+            if route.has_discard()
+                || unknown_route(route)
+                || !matches!(
+                    table.resolve_from(address, rsim_routing::ThroughDefault::Resolves),
+                    Resolution::Resolved { .. }
+                )
+            {
+                return Transport::Unknown(format!("route to {address} not proven at {}", node.0));
+            }
+            for hop in route.next_hops() {
+                let key = (node.0.clone(), hop.interface.as_str().to_owned());
+                let gateway = hop.gateway.unwrap_or(address);
+                let Some([far]) = self.links.get(&key).map(Vec::as_slice) else {
+                    return Transport::Unknown(format!(
+                        "no proven path to {gateway} on {} {}",
+                        key.0, key.1
+                    ));
+                };
+                let Some((vrf, _)) = self
+                    .interfaces
+                    .get(&far.0)
+                    .and_then(|all| all.get(&far.1))
+                    .filter(|(_, addresses)| addresses.contains(&gateway))
+                else {
+                    return Transport::Unknown(format!(
+                        "gateway {gateway} not confirmed on {} {}",
+                        far.0, far.1
+                    ));
+                };
+                pending.push((far.0.clone(), vrf.clone()));
+            }
+        }
+        match (reached, failed) {
+            (true, false) => Transport::Up,
+            (false, true) => Transport::Down,
+            _ => Transport::Unknown(format!("transport alternatives to {address} not resolved")),
+        }
     }
+}
+
+/// A connected transport through a bridge requires both attachments.
+fn bridge_transport(
+    bridges: &BridgeInterfaces,
+    session: &Session,
+    igp: &BTreeMap<Node, IgpTable>,
+) -> Transport {
     let (a, b) = (&session.a, &session.b);
     let lookup = |near: &SessionEnd, far: &SessionEnd| {
-        sc.bridge_ends
-            .get(&(near.device.clone(), near.vrf.clone(), far.neighbor))
+        bridges.get(&(near.device.clone(), near.vrf.clone(), far.neighbor))
     };
-    let (Some(left), Some(right)) = (lookup(a, b), lookup(b, a)) else {
-        return Transport::Up;
-    };
-    let (Some(left), Some(right)) = (left, right) else {
-        return Transport::Unknown("ambiguous bridge endpoint address".into());
-    };
-    if left.island.is_some() && left.island == right.island {
+    let (left, right) = (lookup(a, b), lookup(b, a));
+    if left.is_none() && right.is_none() {
         return Transport::Up;
     }
     let mut uncertain = false;
-    for (end, source) in [(a, left), (b, right)] {
+    for (end, source, far) in [(a, left, right), (b, right, left)] {
         let route = igp
             .get(&(end.device.clone(), end.vrf.clone()))
             .and_then(|table| table.lookup(end.neighbor));
@@ -977,28 +1063,61 @@ fn bridge_transport(
         if route.kind != RouteKind::Connected {
             continue;
         }
+        let Some(Some(source)) = source else {
+            uncertain = true;
+            continue;
+        };
         let uses_bridge = |hop: &rsim_functions::RouteNextHop| {
             hop.interface.as_str() == source.interface && hop.gateway.is_none()
         };
         if !route.next_hops().iter().any(uses_bridge) {
             continue;
         }
-        if left.island.is_some()
-            && right.island.is_some()
-            && route.next_hops().iter().all(uses_bridge)
-        {
-            return Transport::Down;
+        let Some((here, there)) = source
+            .island
+            .as_ref()
+            .zip(far.and_then(Option::as_ref).and_then(|x| x.island.as_ref()))
+        else {
+            uncertain = true;
+            continue;
+        };
+        if here != there {
+            if route.next_hops().iter().all(uses_bridge) {
+                return Transport::Down;
+            }
+            uncertain = true;
         }
-        uncertain = true;
     }
     if uncertain {
         Transport::Unknown(format!(
-            "bridge path between {} {} and {} {} not established",
-            a.device, left.interface, b.device, right.interface
+            "bridge path between {} and {} not established",
+            a.device, b.device
         ))
     } else {
         Transport::Up
     }
+}
+
+fn path_transport(
+    paths: Option<&TransportPaths<'_>>,
+    bridges: &BridgeInterfaces,
+    session: &Session,
+    igp: &BTreeMap<Node, IgpTable>,
+) -> (Transport, &'static str) {
+    let mut status = bridge_transport(bridges, session, igp);
+    if status == Transport::Down {
+        return (status, "interfaces in separate bridge components");
+    }
+    if let Some(paths) = paths {
+        for (src, dst) in [(&session.a, &session.b), (&session.b, &session.a)] {
+            match paths.routed(src, dst, igp) {
+                Transport::Down => return (Transport::Down, "no forwarding path to the peer"),
+                Transport::Up => {}
+                unknown => status = unknown,
+            }
+        }
+    }
+    (status, "")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1719,10 +1838,12 @@ pub fn build(
         before.is_empty(),
         scenario,
         held,
+        None,
         &mut Default::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_round(
     devices: &BTreeMap<String, DeviceInput>,
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
@@ -1730,6 +1851,7 @@ pub(crate) fn build_round(
     initial: bool,
     scenario: Option<&Scenario<'_>>,
     held: Option<&Read>,
+    paths: Option<&TransportPaths<'_>>,
     budget: &mut rsim_routing::bgp::RoundBudget,
 ) -> BgpBuild {
     let mut refused: Vec<(usize, String)> = Vec::new();
@@ -2853,6 +2975,62 @@ pub(crate) fn build_round(
             });
         }
     }
+    if scenario.is_none()
+        && let Some(paths) = paths
+    {
+        sessions.retain(|session| {
+            let ends = [&session.a, &session.b];
+            if ends.iter().any(|end| {
+                index
+                    .get(&(end.device.clone(), end.vrf.clone()))
+                    .and_then(|&i| processes[i].neighbors.get(&end.neighbor))
+                    .is_none_or(|n| n.shutdown)
+            }) {
+                return true;
+            }
+            match path_transport(Some(paths), paths.bridges, session, &igp) {
+                (Transport::Up, _) => true,
+                (Transport::Down, cause) => {
+                    mark(
+                        &mut changed,
+                        &ends,
+                        crate::control::SessionState::Down,
+                        cause,
+                    );
+                    false
+                }
+                (Transport::Unknown(why), _) => {
+                    let cause = format!("session transport not known: {why}");
+                    mark(
+                        &mut changed,
+                        &ends,
+                        crate::control::SessionState::Unknown,
+                        &cause,
+                    );
+                    for end in ends {
+                        let p = &processes[index[&(end.device.clone(), end.vrf.clone())]];
+                        let n = &p.neighbors[&end.neighbor];
+                        gaps.push((
+                            end.device.clone(),
+                            Gap {
+                                vrf: end.vrf.clone(),
+                                families: crate::bgp_config::transport_families(p, n)
+                                    .iter()
+                                    .copied()
+                                    .collect(),
+                                text: format!("neighbor {}: {cause}", end.neighbor),
+                                spans: n.spans.clone(),
+                            },
+                        ));
+                    }
+                    false
+                }
+            }
+        });
+        if !changed.is_empty() {
+            comps = Components::new(index.keys().cloned(), &edges, &gaps);
+        }
+    }
     if let Some(sc) = scenario {
         let dead = |d: &str, vrf: &str, a: IpAddr| {
             sc.down_addresses
@@ -2929,6 +3107,7 @@ pub(crate) fn build_round(
         };
         // The ends whose session is down.
         let mut down: Vec<SessionEnd> = Vec::new();
+        let mut unproven = BTreeSet::new();
         for s in &sessions {
             if shut(&processes, &s.a) || shut(&processes, &s.b) {
                 continue;
@@ -3069,13 +3248,14 @@ pub(crate) fn build_round(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            match bridge_transport(sc, s, &igp) {
+            let (path, reason) = path_transport(paths, sc.bridge_ends, s, &igp);
+            match path {
                 Transport::Down => {
                     mark(
                         &mut changed,
                         &[&s.a, &s.b],
                         crate::control::SessionState::Down,
-                        "interfaces in separate bridge components",
+                        reason,
                     );
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;
@@ -3090,6 +3270,10 @@ pub(crate) fn build_round(
                     for x in [&s.a, &s.b] {
                         gaps.push(unknown(x, &why));
                     }
+                    // Report the uncertainty without a synthetic shutdown
+                    // or a definite export across the missing path.
+                    unproven.insert(s.clone());
+                    continue;
                 }
                 Transport::Up => {}
             }
@@ -3266,8 +3450,10 @@ pub(crate) fn build_round(
             .iter()
             .map(|x| (x.device.as_str(), x.vrf.as_str(), x.neighbor))
             .collect();
-        sessions
-            .retain(|s| !inactive.contains(&(s.a.device.as_str(), s.a.vrf.as_str(), s.a.neighbor)));
+        sessions.retain(|s| {
+            !unproven.contains(s)
+                && !inactive.contains(&(s.a.device.as_str(), s.a.vrf.as_str(), s.a.neighbor))
+        });
         seeds.retain(|s| !inactive.contains(&(s.device.as_str(), s.vrf.as_str(), s.neighbor)));
         if let Some(base) = sc.base {
             let present: BTreeSet<_> = seeds

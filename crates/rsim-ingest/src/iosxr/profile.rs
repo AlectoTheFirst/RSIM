@@ -55,6 +55,7 @@ pub fn profile() -> VendorProfile {
 /// word, for example `nexthop1` of ACL-based forwarding, makes the entry an
 /// unhandled rule for its packets. Not confirmed against a device.
 pub const ACE_WORDS: AceWords = AceWords {
+    bare_flags_any: false,
     // Cisco 8000 IOS XR 7.6, Implementing Access Lists, IP Extended Access Lists with Fragment Control.
     permit_later: true,
     narrow: &[

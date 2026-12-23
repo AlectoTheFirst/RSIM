@@ -272,9 +272,13 @@ pub enum CommunityTerm {
     /// An expanded line: the pattern matches the communities of the route
     /// in ascending order, joined by a space, in `high:low` new-format.
     Expanded(Pattern),
+    /// FRR uses names for well-known communities in the expanded subject.
+    FrrExpanded(Pattern),
     /// An expanded line evaluated in legacy 32-bit decimal community format
     /// (IOS-XE without `ip bgp-community new-format`).
     ExpandedDecimal(Pattern),
+    /// IOS-XR `ios-regex` matches one community at a time in high:low form.
+    Individual(Pattern),
     /// An IOS-XR wildcard: one community of the route matches both halves.
     Wildcard(Half, Half),
     /// A line with an unhandled construct, with its text.
@@ -295,6 +299,15 @@ impl CommunityLine {
     pub fn expanded(seq: u32, permit: bool, text: &str) -> CommunityLine {
         let term = match Pattern::parse(text) {
             Ok(p) => CommunityTerm::Expanded(p),
+            Err(_) => CommunityTerm::Unhandled(text.to_string()),
+        };
+        CommunityLine { seq, permit, term }
+    }
+
+    /// A named expanded community list on FRR.
+    pub fn frr_expanded(seq: u32, permit: bool, text: &str) -> CommunityLine {
+        let term = match Pattern::parse_frr_community(text) {
+            Ok(p) => CommunityTerm::FrrExpanded(p),
             Err(_) => CommunityTerm::Unhandled(text.to_string()),
         };
         CommunityLine { seq, permit, term }
@@ -329,15 +342,31 @@ impl CommunityLine {
                 Some(!wanted.is_empty() && wanted.iter().all(|c| held.contains(c)))
             }
             CommunityTerm::Internet => Some(true),
-            CommunityTerm::Expanded(p) => Some(work.pattern(p, |text| {
-                for (i, c) in held.iter().enumerate() {
-                    if i != 0 {
-                        text.write_char(' ')?;
+            CommunityTerm::Individual(p) => {
+                for c in held {
+                    if work.pattern(p, |text| write!(text, "{c}"))? {
+                        return Ok(Some(true));
                     }
-                    write!(text, "{c}")?;
                 }
-                Ok(())
-            })?),
+                Some(false)
+            }
+            CommunityTerm::Expanded(p) | CommunityTerm::FrrExpanded(p) => {
+                Some(work.pattern(p, |text| {
+                    for (i, c) in held.iter().enumerate() {
+                        if i != 0 {
+                            text.write_char(' ')?;
+                        }
+                        if matches!(self.term, CommunityTerm::FrrExpanded(_))
+                            && let Some(name) = super::profile::frr_community_name(*c)
+                        {
+                            text.write_str(name)?;
+                        } else {
+                            write!(text, "{c}")?;
+                        }
+                    }
+                    Ok(())
+                })?)
+            }
             CommunityTerm::ExpandedDecimal(p) => Some(work.pattern(p, |text| {
                 for (i, c) in held.iter().enumerate() {
                     if i != 0 {
@@ -358,7 +387,7 @@ impl CommunityLine {
         })
     }
 
-    // A standard or wildcard match survives adding any missing members.
+    // A standard, wildcard or individual match survives adding missing members.
     // An expanded pattern reads the whole ordered string, so even a
     // positive match on a subset is inconclusive.
     fn on_members(
@@ -371,7 +400,9 @@ impl CommunityLine {
             return self.matches_with(held, work);
         }
         match &self.term {
-            CommunityTerm::Expanded(_) | CommunityTerm::ExpandedDecimal(_) => {
+            CommunityTerm::Expanded(_)
+            | CommunityTerm::ExpandedDecimal(_)
+            | CommunityTerm::FrrExpanded(_) => {
                 work.charge(1)?;
                 Ok(None)
             }
@@ -566,6 +597,12 @@ impl AsPathLine {
                 )?;
             }
         }
+        // IOS XR 6.7.x RPL ignores adjacent repeats in the non-exact
+        // position operators. An ASN appearing again later starts a new run.
+        let runs = || {
+            let mut last = None;
+            move |asn: &&Asn| last.replace(**asn) != Some(**asn)
+        };
         let flat = || path.segments.iter().flat_map(|s| &s.asns);
         Ok(match &self.term {
             AsPathTerm::Pattern(p) => Some(work.pattern(p, |text| write!(text, "{path}"))?),
@@ -575,11 +612,16 @@ impl AsPathLine {
                     .iter()
                     .filter(|s| matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set))
                     .flat_map(|s| &s.asns);
-                Some(!asns.is_empty() && external.take(asns.len()).eq(asns))
+                Some(!asns.is_empty() && external.filter(runs()).take(asns.len()).eq(asns))
             }
-            AsPathTerm::OriginatesFrom(asns) => {
-                Some(!asns.is_empty() && flat().rev().take(asns.len()).eq(asns.iter().rev()))
-            }
+            AsPathTerm::OriginatesFrom(asns) => Some(
+                !asns.is_empty()
+                    && flat()
+                        .rev()
+                        .filter(runs())
+                        .take(asns.len())
+                        .eq(asns.iter().rev()),
+            ),
             AsPathTerm::PassesThrough(asns) => {
                 // The work charge above bounds both the sum and the window comparisons.
                 let count = path.segments.iter().map(|s| s.asns.len()).sum::<usize>();
@@ -588,7 +630,7 @@ impl AsPathLine {
                 }
                 let mut sequence = Vec::new();
                 sequence.try_reserve_exact(count).map_err(|_| ListLimit)?;
-                sequence.extend(flat().copied());
+                sequence.extend(flat().filter(runs()).copied());
                 Some(sequence.windows(asns.len()).any(|window| window == asns))
             }
             AsPathTerm::Length(cmp, n) => Some(cmp.holds(path.len(), *n)),

@@ -834,8 +834,22 @@ pub fn lower_state(
             .insert(i.name.clone(), (port.to_string(), tag));
         sum.fhrp.insert((port.to_string(), tag), facts);
     }
+    // NX-OS accepts the command on a static aggregate but only enforces
+    // it on an LACP channel.
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| i.channel_group)
+        .collect();
     for i in &cfg.interfaces {
-        if let Some(m) = i.min_links {
+        if let Some(m) = i.min_links
+            && i.name
+                .to_ascii_lowercase()
+                .strip_prefix("port-channel")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|group| lacp.contains(&group))
+        {
             sum.min_links.insert(i.name.clone(), m);
         }
         if let Some((text, lines)) = &i.description
@@ -2249,24 +2263,24 @@ impl L<'_> {
                 None => problems.push(format!("icmp {t}")),
             }
         }
-        let flags = if e.established {
-            if !e.tcp_flags.is_empty() {
+        let mut flags = e.tcp_flags.clone();
+        if e.established {
+            if !flags.is_empty() {
                 problems.push("established with other TCP flags".into());
             }
             // An established packet has ACK or RST set (Cisco IOS XE 17,
             // Creating an IP Access List and Applying It to an Interface).
-            vec![
+            flags.extend([
                 FlagsCond::Bits {
                     mask: 16,
                     value: 16,
                 },
                 FlagsCond::Bits { mask: 4, value: 4 },
-            ]
-        } else if e.tcp_flags.is_empty() {
-            vec![FlagsCond::Any]
-        } else {
-            e.tcp_flags.clone()
-        };
+            ]);
+        }
+        if flags.is_empty() {
+            flags.push(FlagsCond::Any);
+        }
         let unsupported = !e.unhandled.is_empty() || (e.established && !e.tcp_flags.is_empty());
         for flag in flags {
             upper.tcp_flags = flag;
@@ -2685,20 +2699,23 @@ impl L<'_> {
                                 ));
                                 FRule::unhandled(name, span)
                             }
-                            Ok((m, addr, port)) => FRule::new(
-                                name.clone(),
-                                self.static_predicate(
-                                    &name,
-                                    uncertain,
-                                    MatchFields {
-                                        dst_ip: m.0,
-                                        dst_port: m.1,
-                                        ..m.2
-                                    },
-                                ),
-                                NatAction::Translate { addr, port },
-                            )
-                            .with_span(span),
+                            Ok((m, addr, port)) => {
+                                let fields = MatchFields {
+                                    dst_ip: m.0,
+                                    dst_port: m.1,
+                                    ..m.2
+                                };
+                                if let Some(gap) = self.static_fragment_gap(&name, &fields, &span) {
+                                    rules.push(gap);
+                                    scopes.push(scope.clone());
+                                }
+                                FRule::new(
+                                    name.clone(),
+                                    self.static_predicate(&name, uncertain, fields),
+                                    NatAction::Translate { addr, port },
+                                )
+                                .with_span(span)
+                            }
                             Err(x) => {
                                 self.note(format!("{name}: {x}"));
                                 FRule::unhandled(name, span)
@@ -2766,6 +2783,33 @@ impl L<'_> {
             (AddrCond::In(vec![Prefix::host(from_ip)]), pc, base),
             to_ip,
             pt,
+        ))
+    }
+
+    /// IOS XE 17.x, Virtual Fragmentation Reassembly. NAT enables virtual
+    /// reassembly on both sides. A later fragment alone does not tell us
+    /// which port of this protocol the first fragment carried.
+    fn static_fragment_gap(
+        &self,
+        name: &str,
+        fields: &MatchFields,
+        span: &SourceSpan,
+    ) -> Option<FRule<NatAction>> {
+        if self.profile.name != "iosxe"
+            || (fields.src_port == PortCond::Any && fields.dst_port == PortCond::Any)
+        {
+            return None;
+        }
+        let later = MatchFields {
+            src_port: PortCond::Any,
+            dst_port: PortCond::Any,
+            fragment: rsim_core::FragmentCond::In(BTreeSet::from([rsim_core::Fragment::Later])),
+            ..fields.clone()
+        };
+        Some(FRule::unhandled_within(
+            format!("{name}: later fragment without the port of the first fragment"),
+            RulePredicate::exact(later),
+            span.clone(),
         ))
     }
 
@@ -2876,20 +2920,22 @@ impl L<'_> {
                     let name = nat_name(&r.kind);
                     let rule =
                         match self.static_parts(protocol, local, local_port, global, global_port) {
-                            Ok((m, addr, port)) => FRule::new(
-                                name.clone(),
-                                self.static_predicate(
-                                    &name,
-                                    uncertain,
-                                    MatchFields {
-                                        src_ip: m.0,
-                                        src_port: m.1,
-                                        ..m.2
-                                    },
-                                ),
-                                NatAction::Translate { addr, port },
-                            )
-                            .with_span(span),
+                            Ok((m, addr, port)) => {
+                                let fields = MatchFields {
+                                    src_ip: m.0,
+                                    src_port: m.1,
+                                    ..m.2
+                                };
+                                if let Some(gap) = self.static_fragment_gap(&name, &fields, &span) {
+                                    out.push((scope.clone(), gap));
+                                }
+                                FRule::new(
+                                    name.clone(),
+                                    self.static_predicate(&name, uncertain, fields),
+                                    NatAction::Translate { addr, port },
+                                )
+                                .with_span(span)
+                            }
                             Err(x) => {
                                 self.note(format!("{name}: {x}"));
                                 FRule::unhandled(name, span)

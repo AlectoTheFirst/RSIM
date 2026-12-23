@@ -34,6 +34,15 @@ pub const DEFAULT_VRF: &str = "default";
 /// (<https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/ip-routing/b-ip-routing/m_irg-bgp4.html>).
 pub const BGP_DEFAULT_IPV4_UNICAST: bool = true;
 
+/// IOS XE Everest 16.6, "Peer Policy Templates". Direct settings take
+/// priority. Both readers fill missing settings from higher sequences first.
+pub(super) fn peer_policy_order(sequence: u32) -> u32 {
+    match sequence {
+        0 => 0,
+        n => u32::MAX - n,
+    }
+}
+
 /// Cisco IOS-XE on a router.
 ///
 /// - `acl_default`: a packet that matches no entry of an IPv4 access list
@@ -82,6 +91,9 @@ pub const PLATFORM: &str = "cisco_ios";
 /// match set nor the action. Each other word makes the entry an unhandled
 /// rule for its packets. Not confirmed against a device.
 pub const ACE_WORDS: AceWords = AceWords {
+    // Cisco IOS XE 17.x, Creating an IP Access List and Applying It
+    // to an Interface, "Filtering Packets Based on TCP Flags".
+    bare_flags_any: true,
     // Cisco IOS XE 17, ACLs Configuration Guide, Access Control Lists, IP fragments.
     permit_later: true,
     narrow: &[
@@ -329,6 +341,10 @@ pub fn other_rule(config: ThroughDefault, observed: ThroughDefault) -> ThroughDe
 /// confirmed against a device.
 pub const MTU_ENCAPSULATIONS: &[&str] = &["ARPA", "802.1Q Virtual LAN"];
 
+/// IOS XE 16, IP Access List Entry Sequence Numbering, "Sequence
+/// Numbering Behavior". Named IPv4 lists start at 10 and advance by 10.
+pub(crate) const ACL_SEQUENCE_STEP: u64 = 10;
+
 /// The merge rules of an IOS-XE running config for a `merge-snippet` layer.
 ///
 /// - A running config holds the lines of `kept_negations` as lines. It
@@ -396,12 +412,18 @@ pub const MERGE: MergeRules = MergeRules {
             "interface */switchport trunk allowed vlan ..",
             LineRule::Group(4),
         ),
+        (
+            "ip access-list ../permit ..",
+            LineRule::Implicit(ACL_SEQUENCE_STEP),
+        ),
+        (
+            "ip access-list ../deny ..",
+            LineRule::Implicit(ACL_SEQUENCE_STEP),
+        ),
+        ("ip access-list ../remark ..", LineRule::Add),
         ("ip access-list ../* permit ..", LineRule::Ordered),
         ("ip access-list ../* deny ..", LineRule::Ordered),
         ("ip access-list ../* remark ..", LineRule::Ordered),
-        ("ip access-list ../permit ..", LineRule::Add),
-        ("ip access-list ../deny ..", LineRule::Add),
-        ("ip access-list ../remark ..", LineRule::Add),
         ("interface */ipv6 traffic-filter * in", LineRule::Same),
         ("interface */ipv6 traffic-filter * out", LineRule::Same),
         (

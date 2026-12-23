@@ -9,7 +9,7 @@
 //! the default VRF come from its own `neighbor <peer> <keyword>` lines of
 //! the address family, and for IPv4 unicast of the default VRF also of the
 //! global part, then from the `template peer-policy` stanzas that it
-//! inherits in the order of their sequence numbers, then from its peer
+//! inherits in descending sequence order, then from its peer
 //! group. A VRF takes the router ID of its `bgp router-id` line, else the
 //! one of the global part. A line of a process, a neighbour, a peer group
 //! or a template that the reader does not lower, other than a line with no
@@ -539,7 +539,7 @@ impl Reader<'_> {
         let mut own = t.settings.clone();
         gaps.extend(t.gaps.iter().cloned());
         let mut more = t.policies.clone();
-        more.sort();
+        more.sort_by_key(|(seq, _)| super::profile::peer_policy_order(*seq));
         for (_, n) in &more {
             let p = self.policy_template(n, path, gaps);
             own.fill(&p);
@@ -571,7 +571,7 @@ impl Reader<'_> {
         let mut own = e.settings;
         gaps.extend(e.gaps);
         let mut policies = e.policies;
-        policies.sort();
+        policies.sort_by_key(|(seq, _)| super::profile::peer_policy_order(*seq));
         for (_, p) in &policies {
             let x = self.policy_template(p, &mut Vec::new(), gaps);
             own.fill(&x);

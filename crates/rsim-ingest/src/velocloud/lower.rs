@@ -818,9 +818,9 @@ impl<'a> L<'a> {
             meta,
             tables,
             fallback: None,
-            local: Some(self.id("local")),
+            local: Some(self.id("edge-access")),
         });
-        self.local_access(&lan);
+        self.local_access();
         let meta = self.meta("deliver", self.span());
         self.add(DeviceDelivery { meta });
 
@@ -2013,7 +2013,8 @@ impl<'a> L<'a> {
                     });
                     let name = format!("outbound/{}", r.id);
                     let outside = outside_host(r).filter(|_| {
-                        segment.is_some()
+                        r.matches.bounds.is_empty()
+                            && segment.is_some()
                             && fw.unknown_tail.is_none()
                             && a.outbound == Some(true)
                             && !a.invalid_scope
@@ -2153,23 +2154,10 @@ impl<'a> L<'a> {
         )
     }
 
-    /// Only LAN ingress uses Edge Access at the segment's local route.
-    /// The WAN side checks plain packets before committing a session.
-    fn local_access(&mut self, lan: &[(&Interface, &EdgeSegment)]) {
-        let access = self.id("edge-access");
+    /// Local routes after LAN ingress or overlay decapsulation use the
+    /// same service settings as plain WAN traffic.
+    fn local_access(&mut self) {
         let object = ObjectId::new(format!("{}:firewall:services", self.e.device));
-        let lan_ports = lan.iter().map(|(i, _)| InterfaceId::new(&i.name)).collect();
-        let routes = vec![(
-            Some(lan_ports),
-            FRule::new("LAN ingress", RulePredicate::exact(Match::any()), access)
-                .with_span(self.e.span.clone()),
-        )];
-        self.add(PolicyRoute::new(
-            self.meta("local", self.span()),
-            object.clone(),
-            routes,
-            self.id("deliver"),
-        ));
         self.add(AclMatch {
             meta: self.meta("edge-access", self.span()),
             acl: object,
@@ -2191,9 +2179,10 @@ impl<'a> L<'a> {
             && fw.enabled != Some(false)
         {
             for r in fw.inbound.iter().chain(&fw.inbound_v6) {
-                if matches!(r.action.kind, Word::Known(InboundKind::OneToOneNat))
-                    && let Some(addr) = outside_host(r)
-                    && r.action.interface.is_some()
+                if matches!(
+                    r.action.kind,
+                    Word::Known(InboundKind::OneToOneNat | InboundKind::PortForwarding)
+                ) && let Some(addr) = outside_host(r)
                     && wan
                         .iter()
                         .any(|link| applies_to_wan(&r.action, &wan_iface(link)))
@@ -2377,7 +2366,10 @@ impl<'a> L<'a> {
                 for r in fw.inbound.iter().chain(&fw.inbound_v6) {
                     let action = &r.action;
                     let mut eligible = inbound_action(action);
-                    if action.invalid_scope || action.segment.is_some_and(|id| id != global.id) {
+                    if action.invalid_scope
+                        || action.segment.is_some_and(|id| id != global.id)
+                        || (action.interface.is_none() && outside_host(r).is_some())
+                    {
                         eligible = None;
                     }
                     let mut iface = action.interface.clone();
@@ -2514,8 +2506,7 @@ fn outside_host(r: &Rule<Inbound>) -> Option<IpAddr> {
     let [AddrEntry::Prefix(p)] = entries.as_slice() else {
         return None;
     };
-    (r.matches.bounds.is_empty() && *p == Prefix::host(p.addr()) && p.is_ipv4() == inside.is_ipv4())
-        .then_some(p.addr())
+    (*p == Prefix::host(p.addr()) && p.is_ipv4() == inside.is_ipv4()).then_some(p.addr())
 }
 
 /// The translation of an inbound rule: port forwarding to the LAN address

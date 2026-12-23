@@ -179,6 +179,7 @@ pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
 /// NX-OS Security Configuration Guide, Release 10.4(x)), makes the entry an
 /// unhandled rule for its packets.
 pub const ACE_WORDS: AceWords = AceWords {
+    bare_flags_any: false,
     // The default match of a transport condition depends on the chassis.
     permit_later: false,
     narrow: &[

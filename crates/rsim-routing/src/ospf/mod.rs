@@ -613,6 +613,16 @@ pub enum ForwardingRule {
 }
 
 impl OspfProfile {
+    /// The OSPFv2 daemon of FRR. Its ABR and NSSA rules are independent
+    /// of the OSPFv3 daemon.
+    pub(super) fn frr_ospfd(&self, version: Version) -> bool {
+        version == Version::V2
+            && matches!(
+                self.platform,
+                Platform::FrrTraditional | Platform::FrrDatacenter
+            )
+    }
+
     /// The OSPF defaults of a platform.
     pub fn of(platform: Platform) -> OspfProfile {
         let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds, forwarding_address) =

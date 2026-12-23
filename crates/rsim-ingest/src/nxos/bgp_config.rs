@@ -214,6 +214,9 @@ pub fn policies_with_format(
     let mut prefixes: BTreeMap<String, (Vec<PrefixListEntry>, bool)> = BTreeMap::new();
     let mut communities: BTreeMap<String, Vec<CommunityLine>> = BTreeMap::new();
     let mut paths: BTreeMap<String, Vec<AsPathLine>> = BTreeMap::new();
+    // Keep only an ordinal and the masked text in the policy. Borrow the
+    // input while reading to recognise a repeated unsupported predicate.
+    let mut predicates = BTreeMap::<&str, usize>::new();
     for s in doc.root.children() {
         let w = words(s);
         match w.as_slice() {
@@ -231,7 +234,10 @@ pub fn policies_with_format(
                 c.spans.push(span(file, lines(s)));
                 for l in s.children() {
                     read.insert(l.first_line);
-                    clause_line(&mut c, &words(l), &mask(&l.key));
+                    clause_line(&mut c, &words(l), &mask(&l.key), || {
+                        let next = predicates.len();
+                        *predicates.entry(&l.key).or_insert(next)
+                    });
                 }
                 clauses.entry((*name).to_string()).or_default().push(c);
             }
@@ -349,7 +355,7 @@ fn reconcile_clauses(list: &mut Vec<Clause>) {
 }
 
 /// Reads one line of a route map clause into the clause.
-fn clause_line(c: &mut Clause, w: &[&str], text: &str) {
+fn clause_line(c: &mut Clause, w: &[&str], text: &str, predicate: impl FnOnce() -> usize) {
     match w {
         ["description", ..] => {}
         ["continue"] => c.continue_to = Some(Continue::Next),
@@ -357,9 +363,13 @@ fn clause_line(c: &mut Clause, w: &[&str], text: &str) {
             Ok(n) => c.continue_to = Some(Continue::Seq(n)),
             Err(_) => c.sets.push(SetAction::Unhandled(text.to_string())),
         },
-        ["match", rest @ ..] => c
-            .matches
-            .push(match_term(rest).unwrap_or_else(|| MatchTerm::Unhandled(text.to_string()))),
+        ["match", rest @ ..] => {
+            c.matches
+                .push(match_term(rest).unwrap_or_else(|| MatchTerm::Opaque {
+                    id: predicate(),
+                    text: text.to_string(),
+                }))
+        }
         ["set", rest @ ..] => c
             .sets
             .push(set_action(rest).unwrap_or_else(|| SetAction::Unhandled(text.to_string()))),

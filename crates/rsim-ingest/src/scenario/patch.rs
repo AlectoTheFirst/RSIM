@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use crate::coverage::matches as words_match;
-use crate::stanza::{Document, Stanza};
+use crate::stanza::{Body, Document, Stanza};
 
 /// The reader of an indented config of a vendor.
 pub type Reader = fn(&[u8]) -> Document;
@@ -24,6 +24,9 @@ pub enum LineRule {
     Group(usize),
     /// The line is the last child.
     Add,
+    /// Append the entry with an implicit sequence number. The first
+    /// number and the step are both the value of the rule.
+    Implicit(u64),
     /// The first word is a sequence number. The line takes the place of the
     /// sibling with the same number, else it goes before the first sibling
     /// with a larger number.
@@ -67,6 +70,67 @@ impl MergeRules {
 
     fn keeps(&self, line: &str) -> bool {
         self.kept_negations.iter().any(|p| words_match(p, line))
+    }
+
+    /// The implicit numbers of entries under a top-level ordered list,
+    /// indexed by child position. Refuse an ambiguous list on an ordered edit.
+    fn implicit_numbers(&self, parent: &Stanza) -> Result<Vec<(usize, u64)>, &'static str> {
+        let mut implicit = Vec::new();
+        if !self.lines.iter().any(|(path, rule)| {
+            matches!(rule, LineRule::Implicit(_))
+                && path
+                    .rsplit_once('/')
+                    .is_some_and(|(p, _)| words_match(p, &parent.key))
+        }) {
+            return Ok(implicit);
+        }
+        let path = [Step::new(parent.key.clone())];
+        let mut last = 0u64;
+        let mut unnumbered_note = false;
+        for (i, entry) in parent.children().iter().enumerate() {
+            let next = match self.rule(&path, &entry.key).map(|(_, r)| r) {
+                Some(LineRule::Implicit(step)) => {
+                    let n = last.checked_add(step).ok_or("sequence number overflow")?;
+                    implicit.push((i, n));
+                    n
+                }
+                Some(LineRule::Ordered) => entry
+                    .key
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("the entry has no sequence number")?,
+                Some(LineRule::Add) => {
+                    unnumbered_note = true;
+                    continue;
+                }
+                _ => return Err("the sequence of an entry is not known"),
+            };
+            if next <= last || !entry.children().is_empty() {
+                return Err("the entries have no unique increasing sequence");
+            }
+            last = next;
+        }
+        if unnumbered_note && !implicit.is_empty() {
+            return Err("the sequence of an entry is not known");
+        }
+        Ok(implicit)
+    }
+
+    /// The same entry has the same comparison key before and after a merge
+    /// spells out its number. The original source lines stay unchanged.
+    pub(crate) fn comparison_keys(&self, doc: &mut Document) {
+        if let Body::Object(stanzas) = &mut doc.root.body {
+            for parent in stanzas {
+                if let Ok(numbers) = self.implicit_numbers(parent)
+                    && let Body::Object(entries) = &mut parent.body
+                {
+                    for (i, number) in numbers {
+                        entries[i].key = format!("{number} {}", entries[i].key);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -239,6 +303,21 @@ fn merge_stanza(
 ) -> Result<(), String> {
     let at = s.first_line;
     let err = |what: &str| format!("line {at} of the snippet: {what}");
+    if matches!(rules.rule(path, &s.key), Some((_, LineRule::Ordered))) {
+        let parent = text.at(path).map_err(|e| err(&e))?;
+        let numbers = rules.implicit_numbers(parent).map_err(err)?;
+        if !numbers.is_empty() {
+            let lines: Vec<_> = numbers
+                .into_iter()
+                .map(|(i, n)| (parent.children()[i].first_line, n))
+                .collect();
+            for (line, number) in lines {
+                let entry = &mut text.lines[line as usize - 1];
+                entry.insert_str(indent_of(entry), &format!("{number} "));
+            }
+            text.again(read);
+        }
+    }
     let parent = text.at(path).map_err(|e| err(&e))?;
     let same: Vec<&Stanza> = parent
         .children()
@@ -410,7 +489,7 @@ fn merge_stanza(
                 },
             }
         }
-        Some(LineRule::Add) => (None, end),
+        Some(LineRule::Add | LineRule::Implicit(_)) => (None, end),
         Some(LineRule::Single(n)) => {
             let id = first_words(&s.key, n);
             if siblings().any(|c| first_words(&c.key, n) == id) {

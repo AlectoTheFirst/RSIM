@@ -27,7 +27,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::decision::{Decision, decide, multipath_for, order_winners};
 use super::leak::{LeakKind, evpn_export, evpn_import, vrf_leak};
-use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
+use super::policy::{Direction, PolicyContext, PolicyResult, evaluate_with, policy_reads};
 use super::process::{Aggregate, BgpProcess, MacIp, Network};
 use super::profile::{BgpProfile, UndefinedPolicy};
 use super::redistribute::{IgpRoute, redistribute_offer};
@@ -369,7 +369,7 @@ pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> 
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    match evaluate(policy, &n.key, &path, &ctx) {
+    match evaluate_with(policy, &n.key, &path, &ctx, Some(&profile)).0 {
         PolicyResult::Permit(p) => Offer::Path(p),
         PolicyResult::Deny => Offer::None,
         PolicyResult::Unknown(u) => Offer::Unknown(u),

@@ -286,9 +286,9 @@ fn community_element(e: &[String], seq: u32, text: &str) -> CommunityLine {
     };
     let unhandled = || line(CommunityTerm::Unhandled(text.to_string()));
     match e {
-        [kind, q] if kind == "ios-regex" => match unquote(q) {
-            Some(p) => CommunityLine::expanded(seq, true, p),
-            None => unhandled(),
+        [kind, q] if kind == "ios-regex" => match unquote(q).map(Pattern::parse) {
+            Some(Ok(p)) => line(CommunityTerm::Individual(p)),
+            _ => unhandled(),
         },
         [v] => {
             if let Ok(c) = v.parse::<Community>() {
@@ -372,6 +372,8 @@ struct Policies<'a> {
     set: PolicySet,
     mask: &'a dyn Fn(&str) -> String,
     inline: usize,
+    // Local to the reader. Only the ordinal enters the policy set.
+    predicates: BTreeMap<String, usize>,
 }
 
 /// The parser of the statements of one policy.
@@ -578,11 +580,16 @@ impl Policies<'_> {
     fn guard(&mut self, line: &str) -> Guard {
         let text = (self.mask)(line);
         let t = tokens(line);
+        let opaque = |p: &mut Self, text| {
+            let next = p.predicates.len();
+            let id = *p.predicates.entry(line.to_string()).or_insert(next);
+            Guard::Term(MatchTerm::Opaque { id, text })
+        };
         let body = match t.as_slice() {
             [first, rest @ .., last] if (first == "if" || first == "elseif") && last == "then" => {
                 rest
             }
-            _ => return Guard::Term(MatchTerm::Unhandled(text)),
+            _ => return opaque(self, text),
         };
         let mut i = 0;
         // Parentheses and unary negation recurse before a term is read.
@@ -592,11 +599,11 @@ impl Policies<'_> {
             .count()
             > 64
         {
-            return Guard::Term(MatchTerm::Unhandled(text));
+            return opaque(self, text);
         }
         match self.or(body, &mut i, &text) {
             Some(g) if i == body.len() => g,
-            _ => Guard::Term(MatchTerm::Unhandled(text)),
+            _ => opaque(self, text),
         }
     }
 
@@ -759,6 +766,7 @@ pub fn policies(
         set: PolicySet::default(),
         mask,
         inline: 0,
+        predicates: BTreeMap::new(),
     };
     let mut bodies = Vec::new();
     for s in doc.root.children() {

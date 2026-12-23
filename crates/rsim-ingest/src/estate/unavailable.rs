@@ -8,6 +8,8 @@ use rsim_engine::TwinBuilder;
 use rsim_functions::{Meta, forwarding::UnavailableIngress};
 use rsim_store::{DeviceManifest, SectionStatus, Store, StoreError};
 
+use crate::{equinix, pve, unifi, velocloud};
+
 use super::{CONFIG, RouteTables, Summary, iosxe, iosxr, nxos, read_json, short, vyos};
 
 /// A failed read retains the device and its known interface names. Historical
@@ -72,6 +74,141 @@ impl Unavailable {
         Ok(Some(device))
     }
 
+    /// Reconstruct only terminal identities when the source has no current
+    /// inventory. A fresh empty inventory removes the children.
+    pub(super) fn children(
+        store: &Store,
+        manifest: &DeviceManifest,
+    ) -> Result<Vec<Self>, StoreError> {
+        let vendor = manifest.vendor.as_str();
+        let inventory: &[&str] = match vendor {
+            "velocloud" => &["edges", "edges_v2"],
+            "unifi" => &["devices"],
+            "pve" => &["cluster_status", "network"],
+            "equinix" => &["edge_devices"],
+            _ => return Ok(Vec::new()),
+        };
+        let current = inventory.iter().filter_map(|s| manifest.section(s));
+        if current
+            .clone()
+            .any(|e| matches!(e.status, SectionStatus::Fresh))
+            || !current
+                .clone()
+                .any(|e| matches!(e.status, SectionStatus::Old { .. }))
+        {
+            return Ok(Vec::new());
+        }
+        let source = &manifest.device;
+        let mut sections = BTreeMap::new();
+        for entry in &manifest.sections {
+            if !matches!(
+                entry.status,
+                SectionStatus::Old { .. } | SectionStatus::Fresh
+            ) {
+                continue;
+            }
+            let relevant = match vendor {
+                "velocloud" => matches!(
+                    entry.name.as_str(),
+                    "edges" | "edges_v2" | "edge_modules" | "profiles" | "aggregates"
+                ),
+                "equinix" => matches!(entry.name.as_str(), "edge_devices" | "bindings"),
+                _ => inventory.contains(&entry.name.as_str()),
+            };
+            if relevant && let Some(blob) = entry.blob {
+                let file = format!("{source}/{}@{}", entry.name, short(&blob));
+                sections.insert(entry.name.clone(), (store.read_blob(&blob)?, file));
+            }
+        }
+        let child = |name: String| Self {
+            detail: format!("{name}: inventory of {source} is stale"),
+            name,
+            vendor: vendor.to_string(),
+            addresses: BTreeSet::new(),
+            host_name: None,
+            ports: BTreeMap::new(),
+        };
+        let parsed = velocloud::Parsed::new(&sections);
+        let mut out = Vec::new();
+        match vendor {
+            "velocloud" => {
+                let enterprise = velocloud::read(
+                    source,
+                    &velocloud::enterprise_of(source, &parsed),
+                    &parsed,
+                    &[],
+                );
+                for edge in enterprise.edges {
+                    let mut device = child(edge.device.clone());
+                    for name in velocloud::port_names(&edge) {
+                        device.port(&name, edge.span.clone());
+                    }
+                    device.addresses.extend(
+                        edge.interfaces
+                            .iter()
+                            .filter_map(|i| i.address.map(|(a, _)| a)),
+                    );
+                    device.addresses.extend(
+                        edge.links
+                            .iter()
+                            .flat_map(|l| [l.local, l.address])
+                            .flatten(),
+                    );
+                    out.push(device);
+                }
+            }
+            "unifi" => {
+                let Some(rows) = parsed.root("devices") else {
+                    return Ok(out);
+                };
+                let empty = serde_json::Value::Null;
+                let site = unifi::read(&empty, &empty, rows.v, &empty, &empty);
+                let records = rows.get("data").unwrap_or(rows).elems();
+                for d in &site.devices {
+                    let mut device = child(d.name.clone());
+                    let row = records.get(d.index).copied().unwrap_or(rows);
+                    for name in unifi::port_names(&site, d) {
+                        device.port(&name, row.span());
+                    }
+                    if let Some(ip) = row.str("ip") {
+                        device.address(ip);
+                    }
+                    out.push(device);
+                }
+            }
+            "pve" => {
+                for node in pve::read(source, &parsed).nodes {
+                    let mut device = child(pve::device_name(source, &node.name));
+                    if let Ok(interfaces) = node.interfaces {
+                        for i in interfaces {
+                            device.port(&i.name, i.span);
+                            device
+                                .addresses
+                                .extend(i.addresses.into_iter().map(|(a, _)| a));
+                        }
+                    }
+                    out.push(device);
+                }
+            }
+            "equinix" => {
+                let account = equinix::read(source, &parsed);
+                let (bound, _) = equinix::edge::bound(&account);
+                for edge in &account.edge_devices {
+                    if bound.contains_key(&edge.uuid) {
+                        continue;
+                    }
+                    let mut device = child(equinix::edge::twin_device(source, edge));
+                    for iface in &edge.interfaces {
+                        device.port(&iface.name, edge.span.clone());
+                    }
+                    out.push(device);
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(out)
+    }
+
     fn identify(&mut self, bytes: &[u8], file: &str) {
         // Each Cisco reader has its own interface type.
         macro_rules! cisco {
@@ -120,6 +257,10 @@ impl Unavailable {
     /// contributes no links, learned MACs, routes or adjacencies to the join.
     pub(super) fn lower(self, builder: &mut TwinBuilder) -> Summary {
         let profile = match self.vendor.as_str() {
+            "velocloud" => velocloud::profile(),
+            "unifi" => super::unifi_profile(),
+            "pve" => pve::profile(),
+            "equinix" => equinix::profile(),
             "vyos" => vyos::profile(),
             "nxos" => nxos::profile(),
             "iosxe" => iosxe::profile(),

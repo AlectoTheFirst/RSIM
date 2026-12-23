@@ -6,7 +6,7 @@
 //! A line of the global part belongs to the default VRF, and a line of
 //! `address-family <family> vrf <name>` to that VRF. A peer group belongs to
 //! the VRF of its lines. A neighbour takes each setting that it does not
-//! state from its `inherit` templates in their order, then from the peer
+//! state from its peer policies in descending sequence order, then from the peer
 //! group of its VRF. A peer-policy that an address family other than IPv4
 //! unicast inherits gives no policy. A neighbour of the default VRF is
 //! active in IPv4 unicast by the default of the profile, unless `no bgp
@@ -239,7 +239,11 @@ fn inherit(kind: &str, name: &str, seq: &[&str]) -> Option<Parent> {
     let order = seq.first().and_then(|x| x.parse().ok()).unwrap_or(0);
     match kind {
         "peer-session" => Some(Parent::new(SESSION_TEMPLATE, name, order)),
-        "peer-policy" => Some(Parent::new(POLICY_TEMPLATE, name, order)),
+        "peer-policy" => Some(Parent::new(
+            POLICY_TEMPLATE,
+            name,
+            super::profile::peer_policy_order(order),
+        )),
         _ => None,
     }
 }

@@ -8,8 +8,8 @@
 //! clause denies the route. A matching permit clause applies its set
 //! actions and permits the route, or with `continue` goes on to the target
 //! clause, or to the next clause with no target. A route that no clause
-//! matches is denied. A route that a permit clause with `continue` matched
-//! is permitted when no later clause matches.
+//! matches is denied. A jump past the end keeps the permit. On FRR, an
+//! evaluated clause that misses clears the permit until another match.
 //!
 //! An RPL policy runs its statements in order. A set action or `pass`
 //! marks the route as passed. `drop` denies the route and `done` permits
@@ -33,8 +33,8 @@ use super::process::{BgpProcess, Neighbor, PolicySet};
 use super::profile::{BgpProfile, MatchReads, UndefinedPolicy};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
-    AdminValue, Asn, BgpOrigin, BgpPath, Community, ExtCommunity, Reason, RouteKey, SessionKind,
-    Unknown,
+    AdminValue, Asn, BgpOrigin, BgpPath, Community, ExtCommunity, Reason, RouteKey, SegmentKind,
+    SessionKind, Unknown,
 };
 
 /// The direction of a policy: a neighbour policy, or the route-map of a
@@ -95,6 +95,12 @@ pub enum MatchTerm {
     Origin(BgpOrigin),
     /// The decision length of the AS path compares to the value.
     AsPathLength(Cmp, u32),
+    /// An unread predicate identified within the policy set by its reader.
+    /// The text is safe to report and need not uniquely identify the line.
+    Opaque {
+        id: usize,
+        text: String,
+    },
     /// A term with an unhandled construct, with its text.
     Unhandled(String),
 }
@@ -263,6 +269,20 @@ enum Outcome {
     Deny,
 }
 
+/// The mutable inputs of an unread predicate. Source spans alone never
+/// change its answer. Arithmetic and deletes can change unread attributes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PredicateInput {
+    attributes: std::sync::Arc<super::BgpAttr>,
+    evidence: super::ScalarEvidence,
+    next_hop: Option<IpAddr>,
+    tag: Option<u32>,
+    tag_evidence: super::AttributeEvidence,
+    communities_known: bool,
+    med_changes: usize,
+    deletes: usize,
+}
+
 /// Key for an unknown match decision in policy exploration.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ChoiceKey {
@@ -270,6 +290,8 @@ enum ChoiceKey {
     PrefixList(Vec<String>),
     CommunityList(Vec<String>, bool, BTreeSet<Community>, usize),
     AsPathList(Vec<String>, super::AsPath),
+    AsPathLength(Cmp, u32, super::AsPath),
+    Opaque(usize, Box<PredicateInput>),
     NextHop(Vec<String>, Option<IpAddr>),
     RouteType(RouteTypeMatch),
     Tag(Vec<u32>),
@@ -294,6 +316,7 @@ enum Flow {
 // The same budget applies across both branches of an uncertain match.
 #[derive(Default)]
 struct PolicyWork {
+    frr_route_map: bool,
     lists: ListWork,
     steps: usize,
     statements: usize,
@@ -446,7 +469,7 @@ impl<'a> Run<'a> {
             MatchTerm::Med(cmp, v) => Some(cmp.holds(path.med.unwrap_or(0), *v)),
             MatchTerm::Origin(o) => Some(path.origin == *o),
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
-            MatchTerm::Unhandled(_) => None,
+            MatchTerm::Unhandled(_) | MatchTerm::Opaque { .. } => None,
         };
         self.work.unread_attribute |= unread && value.is_none();
         // An input guard keeps reading the same value. A continued
@@ -467,15 +490,32 @@ impl<'a> Run<'a> {
             MatchTerm::AsPathList(names) => {
                 ChoiceKey::AsPathList(names.clone(), path.as_path.clone())
             }
+            MatchTerm::AsPathLength(c, v) => ChoiceKey::AsPathLength(*c, *v, path.as_path.clone()),
             MatchTerm::NextHop(NextHopMatch::PrefixList(names)) => {
                 ChoiceKey::NextHop(names.clone(), path.next_hop)
             }
             MatchTerm::RouteType(rt) => ChoiceKey::RouteType(*rt),
             MatchTerm::Tag(tags) => ChoiceKey::Tag(tags.clone()),
-            MatchTerm::Unhandled(s) => ChoiceKey::Unhandled(s.clone()),
+            MatchTerm::Opaque { id, .. } => ChoiceKey::Opaque(
+                *id,
+                Box::new(PredicateInput {
+                    attributes: path.attr.clone(),
+                    evidence: fields,
+                    next_hop: path.next_hop,
+                    tag: path.tag,
+                    tag_evidence: path.tag_evidence,
+                    communities_known: path.communities_known,
+                    med_changes,
+                    deletes,
+                }),
+            ),
+            MatchTerm::Unhandled(s) => ChoiceKey::Unhandled(format!("{at}: {s}")),
             _ => ChoiceKey::Unhandled(format!("{t:?}")),
         };
-        self.decide(value, choice_key, || format!("{at}: {t:?}"))
+        self.decide(value, choice_key, || match t {
+            MatchTerm::Opaque { text, .. } => format!("{at}: {text}"),
+            _ => format!("{at}: {t:?}"),
+        })
     }
 
     fn set(&mut self, a: &SetAction, out: &mut BgpPath, at: &str) -> Result<(), Stop> {
@@ -529,10 +569,28 @@ impl<'a> Run<'a> {
                 out.as_path = out.as_path.prepend(asns);
             }
             SetAction::AsPathPrependLastAs(n) => {
-                self.work.prepend(usize::from(*n))?;
-                let Some(&last) = out.as_path.without_confed().flat().first() else {
-                    return Err(unhandled("prepend last-as on an empty AS path"));
+                let last = if self.work.frr_route_map {
+                    if !out.as_path_known {
+                        return Err(unhandled("prepend last-as on an unread AS path"));
+                    }
+                    let Some(&asn) = out
+                        .as_path
+                        .segments
+                        .first()
+                        .filter(|s| s.kind == SegmentKind::Sequence)
+                        .and_then(|s| s.asns.first())
+                        .filter(|a| a.0 != 0)
+                    else {
+                        return Ok(());
+                    };
+                    asn
+                } else {
+                    let Some(&asn) = out.as_path.without_confed().flat().first() else {
+                        return Err(unhandled("prepend last-as on an empty AS path"));
+                    };
+                    asn
                 };
+                self.work.prepend(usize::from(*n))?;
                 out.as_path = out.as_path.prepend(&vec![last; usize::from(*n)]);
             }
             SetAction::NextHop(NextHopSet::Unchanged) => {
@@ -580,7 +638,7 @@ impl<'a> Run<'a> {
         let mut order: Vec<&Clause> = clauses.iter().collect();
         order.sort_by_key(|c| c.seq);
         let mut out = self.input.clone();
-        let mut matched = false;
+        let mut permit = false;
         let mut i = 0;
         'clauses: while i < order.len() {
             self.work.statement()?;
@@ -589,6 +647,9 @@ impl<'a> Run<'a> {
             for t in &c.matches {
                 let read = self.read(&out);
                 if !self.term(t, read, &at)? {
+                    if self.work.frr_route_map {
+                        permit = false;
+                    }
                     i += 1;
                     continue 'clauses;
                 }
@@ -604,7 +665,7 @@ impl<'a> Run<'a> {
                     out.spans.push(span.clone());
                 }
             }
-            matched = true;
+            permit = true;
             match c.continue_to {
                 None => return Ok(Outcome::Permit(Box::new(out), self.effects)),
                 Some(Continue::Next) => i += 1,
@@ -616,7 +677,7 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        Ok(if matched {
+        Ok(if permit {
             Outcome::Permit(Box::new(out), self.effects)
         } else {
             Outcome::Deny
@@ -816,25 +877,30 @@ fn explore(
     }
 }
 
-/// The result of `policy` on the route `key` with the path `path`.
+/// Evaluate a standalone policy. A continued permit survives a later
+/// miss in this context. Process policies use the platform profile.
 pub fn evaluate(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
 ) -> PolicyResult {
-    evaluate_with(policy, key, path, ctx).0
+    evaluate_with(policy, key, path, ctx, None).0
 }
 
-/// The result of [`evaluate`], and the side effects of a permit.
-fn evaluate_with(
+/// The policy result and the side effects of a permit.
+pub(super) fn evaluate_with(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
+    profile: Option<&BgpProfile>,
 ) -> (PolicyResult, PolicyEffects) {
     let mut details = BTreeSet::new();
-    let mut work = PolicyWork::default();
+    let mut work = PolicyWork {
+        frr_route_map: profile.is_some_and(BgpProfile::frr_route_map),
+        ..PolicyWork::default()
+    };
     match explore(
         policy,
         key,
@@ -952,7 +1018,7 @@ pub(crate) fn neighbor_policy_next_hop(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    evaluate_with(policy, key, path, &ctx)
+    evaluate_with(policy, key, path, &ctx, Some(profile))
 }
 
 /// The import or the export policy stage of one neighbour.
