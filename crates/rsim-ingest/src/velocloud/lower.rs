@@ -21,6 +21,7 @@ use rsim_core::{
     AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NetFunction, NextHop,
     ObjectId, PortCond, Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
+use rsim_core::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib, Ingress, Link,
@@ -404,6 +405,88 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
     RulePredicate::bounded(definite, upper)
 }
 
+/// The management traffic subject to Edge Access. Echo replies and ICMP
+/// errors have separate session semantics.
+fn access_matches(e: &Edge) -> [(&'static str, MatchFields); 5] {
+    use super::profile::{LOCAL_UI_PORT, SNMP_PORT, SSH_PORT};
+    let web = match &e.firewall {
+        Policy::Read(fw) => fw.local_ui_port,
+        Policy::NotRead(_) => Some(LOCAL_UI_PORT),
+    };
+    let service = |protocol, port: Option<u16>| MatchFields {
+        protocol: ValueCond::one(protocol),
+        dst_port: port.map_or(PortCond::Any, PortCond::one),
+        ..MatchFields::any()
+    };
+    let echo = |protocol, kind| MatchFields {
+        protocol: ValueCond::one(protocol),
+        icmp_type: ValueCond::one(kind),
+        ..MatchFields::any()
+    };
+    [
+        ("localUi", service(PROTO_TCP, web)),
+        ("ssh", service(PROTO_TCP, Some(SSH_PORT))),
+        ("snmp", service(PROTO_UDP, Some(SNMP_PORT))),
+        ("icmp", echo(PROTO_ICMP, 8)),
+        ("icmp", echo(PROTO_ICMPV6, 128)),
+    ]
+}
+
+fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
+    let mut rules = Vec::new();
+    for (name, fields) in access_matches(e) {
+        let within = RulePredicate::exact(fields.clone());
+        let setting = match &e.firewall {
+            Policy::Read(fw) => fw.services.get(name).map(|service| (fw, service)),
+            Policy::NotRead(_) => None,
+        };
+        let Some((fw, service)) = setting else {
+            rules.push(FRule::unhandled_within(
+                format!("{name} access not collected"),
+                within,
+                e.span.clone(),
+            ));
+            continue;
+        };
+        let span = &service.span;
+        if name == "localUi" && matches!(fw.local_ui_port, None | Some(super::profile::SSH_PORT)) {
+            rules.push(FRule::unhandled_within(
+                "web UI port invalid or shared with SSH",
+                within,
+                span.clone(),
+            ));
+            continue;
+        }
+        if service.enabled == Some(true) && !service.allowed.is_empty() {
+            let from = MatchFields {
+                src_ip: AddrCond::In(service.allowed.iter().copied().map(Prefix::host).collect()),
+                ..fields
+            };
+            rules.push(
+                FRule::new(
+                    format!("{name} allowed source"),
+                    RulePredicate::exact(from),
+                    RuleAction::Permit,
+                )
+                .with_span(span.clone()),
+            );
+        }
+        if service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete) {
+            rules.push(FRule::unhandled_within(
+                format!("{name} access incomplete"),
+                within,
+                span.clone(),
+            ));
+        } else {
+            rules.push(
+                FRule::new(format!("{name} access denied"), within, RuleAction::Deny)
+                    .with_span(span.clone()),
+            );
+        }
+    }
+    rules
+}
+
 /// A scenario can rule out a tunnel but cannot establish which of the
 /// original pairs carried the live paths of a peer.
 struct TunnelLinks {
@@ -735,8 +818,9 @@ impl<'a> L<'a> {
             meta,
             tables,
             fallback: None,
-            local: Some(self.id("deliver")),
+            local: Some(self.id("local")),
         });
+        self.local_access(&lan);
         let meta = self.meta("deliver", self.span());
         self.add(DeviceDelivery { meta });
 
@@ -2058,6 +2142,44 @@ impl<'a> L<'a> {
         }
     }
 
+    fn wan_addresses(&self) -> AddrCond {
+        AddrCond::In(
+            self.wan
+                .iter()
+                .flat_map(|l| [l.address, l.local])
+                .flatten()
+                .map(Prefix::host)
+                .collect(),
+        )
+    }
+
+    /// Only LAN ingress uses Edge Access at the segment's local route.
+    /// The WAN side checks plain packets before committing a session.
+    fn local_access(&mut self, lan: &[(&Interface, &EdgeSegment)]) {
+        let access = self.id("edge-access");
+        let object = ObjectId::new(format!("{}:firewall:services", self.e.device));
+        let lan_ports = lan.iter().map(|(i, _)| InterfaceId::new(&i.name)).collect();
+        let routes = vec![(
+            Some(lan_ports),
+            FRule::new("LAN ingress", RulePredicate::exact(Match::any()), access)
+                .with_span(self.e.span.clone()),
+        )];
+        self.add(PolicyRoute::new(
+            self.meta("local", self.span()),
+            object.clone(),
+            routes,
+            self.id("deliver"),
+        ));
+        self.add(AclMatch {
+            meta: self.meta("edge-access", self.span()),
+            acl: object,
+            rules: access_rules(self.e),
+            default: super::profile::OTHER_LOCAL,
+            next: self.id("deliver"),
+            skips_local: false,
+        });
+    }
+
     /// The WAN side: the ingress, the route lookup of the underlay, the
     /// decapsulation, the inbound rules, the next hop and the egress of each
     /// WAN link.
@@ -2198,7 +2320,7 @@ impl<'a> L<'a> {
             egress,
             point_to_point: p2p,
         });
-        let mut plain = self.inbound();
+        let mut plain = self.inbound().unwrap_or_else(|| self.id("edge-access"));
         let mut segments = BTreeMap::new();
         let mut lookups = BTreeMap::new();
         let mut modes = BTreeSet::new();
@@ -2225,22 +2347,22 @@ impl<'a> L<'a> {
                 meta: self.meta("wan/return", self.span()),
                 commit: self.id("commit"),
                 lookups,
-                fallback: plain.unwrap_or_else(|| self.id("deliver")),
+                fallback: plain,
             });
-            plain = Some(self.id("wan/return"));
+            plain = self.id("wan/return");
         }
         let meta = self.meta("vcmp/decap", self.span());
         self.add(VcmpDecap {
             meta,
             segments,
-            plain,
+            plain: Some(plain),
         });
     }
 
     /// The inbound rules of the firewall: port forwarding and 1:1 NAT of
     /// the packets with no VCMP encapsulation, into the Global Segment. With
-    /// no inbound rule, the packets are for the edge. An enabled firewall
-    /// denies a new packet that misses every configured inbound rule.
+    /// no inbound rule, the packets go to Edge Access. An enabled firewall
+    /// denies other new packets that miss every configured inbound rule.
     fn inbound(&mut self) -> Option<FunctionId> {
         let e = self.e;
         let global = e.segments.iter().find(|s| s.global)?;
@@ -2299,6 +2421,20 @@ impl<'a> L<'a> {
             return None;
         }
         if matches!(&e.firewall, Policy::Read(fw) if fw.enabled != Some(false)) {
+            // The configured translations have priority. Only a service
+            // on an address of the edge can pass the inbound default.
+            for (name, mut fields) in access_matches(e) {
+                fields.dst_ip = self.wan_addresses();
+                rules.push(
+                    FRule::new(
+                        format!("local {name}"),
+                        RulePredicate::exact(fields),
+                        NatAction::NoTranslate,
+                    )
+                    .with_span(e.span.clone()),
+                );
+                scopes.push(None);
+            }
             rules.push(
                 FRule::new(
                     "inbound default",
@@ -2328,8 +2464,24 @@ impl<'a> L<'a> {
             table: ObjectId::new(format!("{}:firewall:inbound", e.device)),
             rules,
             ingress: scopes,
-            next: self.id("inbound/commit"),
+            next: self.id("inbound/local"),
         });
+        let local = MatchFields {
+            dst_ip: self.wan_addresses(),
+            ..MatchFields::any()
+        };
+        let wan = FRule::new(
+            "WAN address",
+            RulePredicate::exact(local),
+            self.id("edge-access"),
+        )
+        .with_span(e.span.clone());
+        self.add(PolicyRoute::new(
+            self.meta("inbound/local", self.span()),
+            ObjectId::new(format!("{}:firewall:services", e.device)),
+            vec![(None, wan)],
+            self.id("inbound/commit"),
+        ));
         let meta = self.meta("inbound/commit", self.span());
         self.add(SessionCommit {
             meta,

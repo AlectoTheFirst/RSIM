@@ -173,6 +173,7 @@ type Forwarding<'a> = (RouteKind, &'a NextHopGroup);
 fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
         && a.selection == b.selection
+        && a.discard == b.discard
         && a.unknown.as_ref().map(|(_, text)| text) == b.unknown.as_ref().map(|(_, text)| text)
         && a.next_hops
             .iter()
@@ -199,6 +200,7 @@ fn side((kind, group): Forwarding<'_>) -> RouteSide {
                 Some(g) => format!("{g}@{}", h.interface),
                 None => h.interface.to_string(),
             })
+            .chain(group.discard.then(|| "discard".to_string()))
             .collect(),
         selection: group.selection.clone(),
         unknown: group.unknown.as_ref().map(|(_, text)| text.clone()),
@@ -674,6 +676,7 @@ mod tests {
         let group = NextHopGroup {
             kind: RouteKind::Static,
             next_hops: vec![],
+            discard: false,
             unknown: None,
             selection: None,
         };

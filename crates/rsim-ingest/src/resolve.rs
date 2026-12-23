@@ -32,6 +32,8 @@ pub struct Path {
 pub enum Target {
     /// The paths of a route that forwards.
     Paths(Vec<Path>),
+    /// A forwarding group with an additional discard choice.
+    Mixed(Vec<Path>),
     /// An address of the device itself.
     Local,
     /// A discard route.
@@ -273,7 +275,7 @@ impl Resolver {
     }
 
     /// With discard enabled, a nonempty group resolving only to Null has
-    /// no forwarding hops. A mixed group cannot be represented by one route.
+    /// no forwarding hops. Callers requiring forwarding hops alone reject mixed results.
     pub(crate) fn resolve_paths(
         &self,
         vrf: &str,
@@ -281,6 +283,24 @@ impl Resolver {
         through_default: bool,
         allow_discard: bool,
     ) -> Result<(Vec<Hop>, Vec<SourceSpan>), Unresolved> {
+        let (hops, spans, discard) = self.resolve_choices(vrf, paths, through_default)?;
+        if discard && (!allow_discard || !hops.is_empty()) {
+            return Err(Unresolved {
+                reason: NOT_RESOLVED.to_string(),
+                why: format!("next hop through discard route in VRF {vrf}"),
+                spans,
+            });
+        }
+        Ok((hops, spans))
+    }
+
+    /// The last value records whether any path resolves to a discard.
+    pub(crate) fn resolve_choices(
+        &self,
+        vrf: &str,
+        paths: &[Path],
+        through_default: bool,
+    ) -> Result<(Vec<Hop>, Vec<SourceSpan>, bool), Unresolved> {
         let mut walk = Walk::default();
         for p in paths {
             match (&p.interface, p.gateway) {
@@ -307,16 +327,9 @@ impl Resolver {
                 }
             }
         }
-        if walk.discard && (!allow_discard || !walk.hops.is_empty()) {
-            return Err(Unresolved {
-                reason: NOT_RESOLVED.to_string(),
-                why: format!("next hop through discard route in VRF {vrf}"),
-                spans: unique(walk.spans),
-            });
-        }
         walk.hops.sort();
         walk.hops.dedup();
-        Ok((walk.hops, unique(walk.spans)))
+        Ok((walk.hops, unique(walk.spans), walk.discard))
     }
 
     /// Evaluate one depth-first walk for the whole set of gateways. A
@@ -395,6 +408,10 @@ impl Resolver {
                     return Err(format!("{g} through {prefix} in VRF {vrf}, no path"));
                 }
                 Target::Paths(p) => p,
+                Target::Mixed(p) => {
+                    walk.discard = true;
+                    p
+                }
                 Target::Local => return Err(format!("{g}, local address in VRF {vrf}")),
                 Target::Null => {
                     walk.discard = true;

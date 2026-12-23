@@ -2114,6 +2114,43 @@ mod twin {
     }
 
     #[test]
+    fn an_active_blackhole_is_an_alternative_to_a_selected_gateway() {
+        use rsim_core::VerdictKind;
+        let config = br#"{"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.193/27"]},"eth1":{"address":["203.0.113.129/25"]}}}}"#;
+        for reverse in [false, true] {
+            let mut col = default_via_eth1();
+            let target = "198.51.100.1/32";
+            let via = RouteRow {
+                prefix: target.into(),
+                active: Some(true),
+                span: row_span("r1", "routes", "b1", 20),
+                ..col.routes[0].clone()
+            };
+            let null = RouteRow {
+                interface: None,
+                kind: Some("blackhole".into()),
+                active: Some(true),
+                span: row_span("r1", "routes", "b1", 21),
+                ..route(target, "static", "")
+            };
+            col.routes
+                .extend(if reverse { [null, via] } else { [via, null] });
+            let (t, _) = build_with(config, &col);
+            let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.1", 443));
+            assert_eq!(
+                a.single_summary(),
+                Some(&Summary::DependsOnPath(BTreeSet::from([
+                    VerdictKind::Exit,
+                    VerdictKind::Drop
+                ])))
+            );
+            let paths: Vec<_> = a.branches().map(|b| b.verdict.clone()).collect();
+            assert_eq!(paths[0], exit("eth1"));
+            assert_eq!(code(&paths[1]), Some(ReasonCode::NullRoute));
+        }
+    }
+
+    #[test]
     fn conflicting_selected_rows_are_order_independent() {
         let config=br#"{"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.193/27"]},"eth1":{"address":["203.0.113.129/25"]}}}}"#;
         for reverse in [false, true] {

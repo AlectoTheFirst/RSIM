@@ -4566,6 +4566,51 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
 }
 
 #[test]
+fn only_an_active_null0_path_at_the_selected_distance_can_drop_a_copy() {
+    for (selected, active, distance, mixed) in [
+        (true, true, 1, true),
+        (true, false, 1, false),
+        (false, true, 1, false),
+        (true, true, 200, false),
+    ] {
+        let mut col = collected();
+        col.routes[0].distance = Some(1);
+        let mut null = route("default", "0.0.0.0/0", "static", "Null0", None);
+        null.selected = selected;
+        null.active = Some(active);
+        null.distance = Some(distance);
+        null.span = row_span("leaf1", "routes", "b1", 88);
+        col.routes.insert(0, null.clone());
+        let estate = estate_of(&config_without_input_acls(), col);
+        let row = estate.guard["leaf1"]
+            .iter()
+            .find(|r| r.vrf == "default" && r.prefix.to_string() == "0.0.0.0/0")
+            .unwrap();
+        assert_eq!(
+            row.collected
+                .as_ref()
+                .unwrap()
+                .next_hops
+                .iter()
+                .any(|h| h == "discard"),
+            mixed
+        );
+        let t = estate.builder.build().unwrap();
+        let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.200", PROTO_TCP, 443);
+        let paths = show(&a);
+        assert_eq!(paths.len(), if mixed { 2 } else { 1 }, "{paths:#?}");
+        assert_eq!(paths[0].0, VerdictKind::Exit);
+        if mixed {
+            assert_eq!(paths[1].0, VerdictKind::Drop);
+            let dropped = a.branches().nth(1).unwrap();
+            let step = dropped.steps.last().unwrap();
+            assert!(step.provenance.contains(&null.span));
+            assert_eq!(step.reason.code, rsim_core::ReasonCode::NullRoute);
+        }
+    }
+}
+
+#[test]
 fn an_unread_prefix_container_affects_only_its_family() {
     let mut col = collected();
     col.routes

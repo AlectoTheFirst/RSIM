@@ -892,7 +892,7 @@ pub struct GracefulEdit {
 
 /// A session endpoint on a VLAN affected by a spanning tree calculation.
 #[derive(Clone, Debug)]
-pub struct Svi {
+pub struct BridgeInterface {
     pub interface: String,
     /// The validated VLAN and first bridge, if known.
     pub island: Option<(u16, String)>,
@@ -912,7 +912,7 @@ pub struct Scenario<'a> {
     /// scenario does not know ([`crate::scenario::DeviceScenario::uncertain`]).
     pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
     /// By device, VRF and local address. None denotes ambiguous ownership.
-    pub svi: &'a BTreeMap<(String, String, IpAddr), Option<Svi>>,
+    pub bridge_ends: &'a BTreeMap<(String, String, IpAddr), Option<BridgeInterface>>,
     pub sessions: &'a [SessionEdit],
     pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
@@ -941,26 +941,26 @@ enum Transport {
 }
 
 /// TCP requires both directions. A single direction that must use an
-/// isolated SVI breaks the session. A routed alternative has its own
+/// isolated VLAN breaks the session. A routed alternative has its own
 /// transport check, independent of the source address.
-fn svi_transport(
+fn bridge_transport(
     sc: &Scenario<'_>,
     session: &Session,
     igp: &BTreeMap<(String, String), IgpTable>,
 ) -> Transport {
-    if sc.svi.is_empty() {
+    if sc.bridge_ends.is_empty() {
         return Transport::Up;
     }
     let (a, b) = (&session.a, &session.b);
     let lookup = |near: &SessionEnd, far: &SessionEnd| {
-        sc.svi
+        sc.bridge_ends
             .get(&(near.device.clone(), near.vrf.clone(), far.neighbor))
     };
     let (Some(left), Some(right)) = (lookup(a, b), lookup(b, a)) else {
         return Transport::Up;
     };
     let (Some(left), Some(right)) = (left, right) else {
-        return Transport::Unknown("ambiguous SVI address".into());
+        return Transport::Unknown("ambiguous bridge endpoint address".into());
     };
     if left.island.is_some() && left.island == right.island {
         return Transport::Up;
@@ -977,13 +977,15 @@ fn svi_transport(
         if route.kind != RouteKind::Connected {
             continue;
         }
-        let uses_svi = |hop: &rsim_functions::RouteNextHop| {
+        let uses_bridge = |hop: &rsim_functions::RouteNextHop| {
             hop.interface.as_str() == source.interface && hop.gateway.is_none()
         };
-        if !route.next_hops().iter().any(uses_svi) {
+        if !route.next_hops().iter().any(uses_bridge) {
             continue;
         }
-        if left.island.is_some() && right.island.is_some() && route.next_hops().iter().all(uses_svi)
+        if left.island.is_some()
+            && right.island.is_some()
+            && route.next_hops().iter().all(uses_bridge)
         {
             return Transport::Down;
         }
@@ -1163,6 +1165,9 @@ fn transport(
         } else {
             Transport::Down
         };
+    }
+    if now.lookup(peer).is_some_and(|(_, r)| r.has_discard()) {
+        return Transport::Unknown("peer route has forwarding and discard paths".into());
     }
     let connected = |t: &IgpTable| {
         t.lookup(peer)
@@ -3064,13 +3069,13 @@ pub(crate) fn build_round(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            match svi_transport(sc, s, &igp) {
+            match bridge_transport(sc, s, &igp) {
                 Transport::Down => {
                     mark(
                         &mut changed,
                         &[&s.a, &s.b],
                         crate::control::SessionState::Down,
-                        "SVIs in separate bridge components",
+                        "interfaces in separate bridge components",
                     );
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;

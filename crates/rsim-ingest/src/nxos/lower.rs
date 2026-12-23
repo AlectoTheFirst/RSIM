@@ -3176,18 +3176,41 @@ impl L<'_> {
                 }
             }
         }
+        let mut selected_rows = Vec::new();
         if unread.is_empty() && (collected || v6) {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
             for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
                 by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
-            for (prefix, rows) in by_prefix {
+            for (prefix, mut rows) in by_prefix {
                 // `Collected::unread_routes_of` holds each selected row whose
                 // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
                     continue;
                 };
                 let mut spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
+                let fallback = rows[0];
+                active_paths(&mut rows);
+                // Keep a guard row for an unknown prefix with no active path.
+                if rows.is_empty() {
+                    selected_rows.push(fallback);
+                } else {
+                    selected_rows.extend(rows.iter().copied());
+                }
+                if rows.is_empty() {
+                    t.insert(
+                        p,
+                        Route::unknown(RouteKind::Static, "no active next hop", spans),
+                    );
+                    continue;
+                }
+                let count = rows.len();
+                rows.retain(|r| !null_path(r) || r.protocol == RouteProtocol::Local);
+                if rows.is_empty() {
+                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                    continue;
+                }
+                let discard = count != rows.len();
                 let protocol = &rows[0].protocol;
                 let kind = match protocol {
                     RouteProtocol::Direct => RouteKind::Connected,
@@ -3200,14 +3223,6 @@ impl L<'_> {
                 };
                 if kind == RouteKind::Local {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
-                    continue;
-                }
-                if rows.iter().any(|r| {
-                    r.interface
-                        .as_deref()
-                        .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-                }) {
-                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
                     continue;
                 }
                 // An active virtual address is a local route below.
@@ -3288,7 +3303,7 @@ impl L<'_> {
                         hops.extend(found.iter().map(|h| hop(self, &h.interface, h.gateway)));
                         let mut all = spans;
                         all.extend(more);
-                        t.insert(p, Route::new(kind, hops, all));
+                        t.insert(p, Route::new(kind, hops, all).with_discard(discard));
                     }
                     Err(u) => {
                         self.note(format!("route {prefix} in VRF {vrf}, {}", u.why));
@@ -3337,7 +3352,17 @@ impl L<'_> {
         // duplicate guard rows or IGP inputs.
         if (collected || v6) && unread.is_empty() {
             self.guard(
-                &mut t, locals, vrf, active, col, names, next, vx, guard, collected,
+                &mut t,
+                locals,
+                vrf,
+                active,
+                col,
+                &selected_rows,
+                names,
+                next,
+                vx,
+                guard,
+                collected,
             );
         } else {
             for (p, r) in locals {
@@ -3520,6 +3545,7 @@ impl L<'_> {
         vrf: &str,
         active: &[Interface],
         col: &Collected,
+        selected_rows: &[&crate::collected::RouteRow],
         names: &Names,
         next: &str,
         vx: &Vx<'_>,
@@ -3624,7 +3650,7 @@ impl L<'_> {
                 })
         };
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
+        for &r in selected_rows {
             let Some(p) = r.prefix.value() else {
                 continue;
             };
@@ -3666,23 +3692,20 @@ impl L<'_> {
         }
         crate::guard::set_distances(
             &mut routes,
-            col.routes
+            selected_rows
                 .iter()
-                .filter(|r| r.selected && *r.vrf == *vrf)
+                .copied()
                 .filter_map(|r| Some((r.prefix.value()?, r.distance))),
         );
         let recursive_seeded = crate::guard::recursive_seeded(
             &routes,
-            col.routes
-                .iter()
-                .filter(|r| r.selected && *r.vrf == *vrf)
-                .filter_map(|r| {
-                    Some((
-                        r.prefix.value()?,
-                        r.interface.is_some(),
-                        r.next_hop.is_some(),
-                    ))
-                }),
+            selected_rows.iter().copied().filter_map(|r| {
+                Some((
+                    r.prefix.value()?,
+                    r.interface.is_some(),
+                    r.next_hop.is_some(),
+                ))
+            }),
         );
         if record {
             let mut input = crate::guard::igp(igp, &routes, t, PLATFORM, vx.rules);
@@ -3699,13 +3722,10 @@ impl L<'_> {
             let sides = crate::guard::sides(
                 cands,
                 &computed,
-                col.routes
-                    .iter()
-                    .filter(|r| r.selected && *r.vrf == *vrf)
-                    .filter_map(|r| {
-                        let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
-                        Some((r.prefix.value()?, d, m))
-                    }),
+                selected_rows.iter().copied().filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
             );
             (computed, sides)
         };
@@ -3787,6 +3807,21 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
     }
 }
 
+fn active_paths(rows: &mut Vec<&crate::collected::RouteRow>) {
+    rows.retain(|r| r.active != Some(false));
+    if rows.iter().any(|r| null_path(r)) && rows.iter().any(|r| !null_path(r)) {
+        let best = rows.iter().filter_map(|r| r.distance).min();
+        rows.retain(|r| r.distance.is_none() || r.distance == best);
+        rows.sort_by_key(|r| null_path(r));
+    }
+}
+
+fn null_path(r: &crate::collected::RouteRow) -> bool {
+    r.interface
+        .as_deref()
+        .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
+}
+
 /// The path of a collected route row: its interface, and its next hop with
 /// the VRF of a `%vrf` suffix that names another VRF. A connected row has
 /// no next hop.
@@ -3856,7 +3891,7 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
     for (vrf, spans) in col.unread_route_vrfs() {
         out.unknown_vrf(&vrf, spans);
     }
-    for ((vrf, prefix), rows) in by {
+    for ((vrf, prefix), mut rows) in by {
         let Ok(p) = prefix.parse::<Prefix>() else {
             continue;
         };
@@ -3865,21 +3900,21 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
             continue;
         }
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
+        active_paths(&mut rows);
         let tunnelled = rows.iter().any(|r| {
             r.next_hop.as_ref().is_some_and(|g| {
                 st.vxlan_paths
                     .contains_key(&(vrf.to_string(), prefix.to_string(), g.text()))
             })
         });
-        let target = if rows[0].protocol == RouteProtocol::Local {
+        let target = if rows.is_empty() {
+            Target::Unknown
+        } else if rows[0].protocol == RouteProtocol::Local {
             Target::Local
-        } else if rows.iter().any(|r| {
-            r.interface
-                .as_deref()
-                .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-        }) {
+        } else if rows.iter().all(|r| null_path(r)) {
             Target::Null
-        } else if tunnelled
+        } else if rows.iter().any(|r| null_path(r))
+            || tunnelled
             || rows
                 .iter()
                 .any(|r| matches!(r.protocol, RouteProtocol::Hsrp | RouteProtocol::Vrrp))

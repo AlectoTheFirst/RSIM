@@ -103,6 +103,8 @@ pub struct Route {
     /// The next hops in the fixed order of the alternatives: sorted by
     /// interface, then by gateway.
     next_hops: Vec<RouteNextHop>,
+    /// An installed discard alternative alongside the forwarding hops.
+    discard: bool,
     pub spans: Vec<SourceSpan>,
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
@@ -119,6 +121,7 @@ impl Route {
         Route {
             kind,
             next_hops,
+            discard: false,
             spans,
             unknown: None,
             selection: None,
@@ -157,10 +160,23 @@ impl Route {
         Route {
             kind,
             next_hops: Vec::new(),
+            discard: false,
             spans,
             unknown: Some((code, why.into())),
             selection: None,
         }
+    }
+
+    /// Record a discard alternative in a group with forwarding hops.
+    /// A pure discard route has kind Null.
+    pub fn with_discard(mut self, discard: bool) -> Self {
+        self.discard = discard && !self.next_hops.is_empty();
+        self
+    }
+
+    /// True for a group with both forwarding and discard alternatives.
+    pub fn has_discard(&self) -> bool {
+        self.discard
     }
 
     pub fn next_hops(&self) -> &[RouteNextHop] {
@@ -478,7 +494,8 @@ impl RouteLookup {
             RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_) => {}
         }
         let hops = &g.group.next_hops;
-        let count = u32::try_from(hops.len()).expect("too many next hops");
+        let count =
+            u32::try_from(hops.len() + usize::from(g.group.discard)).expect("too many next hops");
         if count == 0 {
             let (code, detail) = match &g.group.unknown {
                 Some((code, why)) => (*code, format!("route {what} in VRF {vrf}, {why}")),
@@ -511,30 +528,12 @@ impl RouteLookup {
                 )
                 .expect("writing to a string");
             }
+            if g.group.discard {
+                key.push_str(" discard");
+            }
             key
         };
-        for (i, nh) in hops.iter().enumerate() {
-            let mut c = ctx.clone();
-            c.egress_interface = Attr::Known(nh.interface.clone());
-            c.next_hop = Attr::Known(match nh.gateway {
-                Some(gw) => NextHop::Gateway(gw),
-                None => NextHop::Connected,
-            });
-            let via = match nh.gateway {
-                Some(gw) => format!("via {gw} on {}", nh.interface),
-                None => format!("connected on {}", nh.interface),
-            };
-            let mut b = self
-                .meta
-                .forward(
-                    set.clone(),
-                    &nh.next,
-                    ReasonCode::Routed,
-                    format!("{what} in VRF {vrf} {via}"),
-                    c,
-                    state,
-                )
-                .with_spans(spans.clone());
+        let emit = |mut b: Branch, index: u32, label: String| {
             if count > 1 {
                 if let Some(why) = &g.group.selection {
                     b = b.with_assumption(why.clone());
@@ -547,12 +546,49 @@ impl RouteLookup {
                     },
                     choice: self.meta.id.clone(),
                     key: key.clone(),
-                    index: u32::try_from(i).expect("too many next hops"),
+                    index,
                     count,
-                    label: via,
+                    label,
                 });
             }
-            out.push(b);
+            b
+        };
+        for (i, nh) in hops.iter().enumerate() {
+            let mut c = ctx.clone();
+            c.egress_interface = Attr::Known(nh.interface.clone());
+            c.next_hop = Attr::Known(match nh.gateway {
+                Some(gw) => NextHop::Gateway(gw),
+                None => NextHop::Connected,
+            });
+            let via = match nh.gateway {
+                Some(gw) => format!("via {gw} on {}", nh.interface),
+                None => format!("connected on {}", nh.interface),
+            };
+            let b = self
+                .meta
+                .forward(
+                    set.clone(),
+                    &nh.next,
+                    ReasonCode::Routed,
+                    format!("{what} in VRF {vrf} {via}"),
+                    c,
+                    state,
+                )
+                .with_spans(spans.clone());
+            out.push(emit(b, u32::try_from(i).expect("too many next hops"), via));
+        }
+        if g.group.discard {
+            let b = self
+                .meta
+                .drop(
+                    set,
+                    ReasonCode::NullRoute,
+                    format!("discard route {what} in VRF {vrf}"),
+                    ctx,
+                    state,
+                )
+                .with_spans(spans);
+            out.push(emit(b, count - 1, "discard".into()));
         }
     }
 }

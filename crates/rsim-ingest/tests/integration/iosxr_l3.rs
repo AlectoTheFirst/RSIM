@@ -387,6 +387,26 @@ fn the_output_acl_denies_one_flow_and_the_qos_policies_forward() {
 }
 
 #[test]
+fn a_mixed_route_preserves_the_vrf_and_recursive_hop() {
+    let forward = "S    192.0.2.192/27 [1/0] via 192.0.2.10, 3d04h";
+    let discard = "S    192.0.2.192/27 is directly connected, 3d04h, Null0";
+    let mut s = sections();
+    let rib = RIB.replace(forward, &format!("{discard}\n{forward}"));
+    assert_ne!(rib, RIB);
+    s.get_mut("rib").unwrap().0 = rib.into_bytes();
+    let t = estate_with(s).builder.build().unwrap();
+    let a = run(&t, "Bundle-Ether20.100", "192.0.2.20", "192.0.2.200", 80);
+    let paths = show(&a);
+    assert_eq!(paths.len(), 2, "{paths:#?}");
+    assert!(has(
+        &paths[0].1,
+        "VRF RED via 192.0.2.10 on Bundle-Ether20.100"
+    ));
+    assert_eq!(paths[1].0, VerdictKind::Drop);
+    assert!(has(&paths[1].1, "discard route 192.0.2.192/27 in VRF RED"));
+}
+
+#[test]
 fn a_vrf_static_route_resolves_through_the_connected_network() {
     let t = twin();
     let (_, steps) = only(&run(

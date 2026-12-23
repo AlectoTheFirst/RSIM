@@ -988,6 +988,40 @@ fn each_stanza_is_classified_and_the_same_sections_give_the_same_result() {
 }
 
 #[test]
+fn edge_access_coverage_tracks_fields_in_profiles_and_overrides() {
+    let mut m = base();
+    let services = json!({
+        "ssh":{"enabled":true,"allowSelectedIp":["192.0.2.1","2001:db8::1"]},
+        "localUi":{"enabled":true,"allowSelectedIp":["192.0.2.1"],"portNumber":8443},
+        "snmp":{"enabled":false},
+        "icmp":{"enabled":false},
+        "other":{"enabled":true}
+    });
+    m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["services"] = services.clone();
+    m.get_mut("edges").unwrap()[0]["configuration"]["enterprise"]["modules"][3]["edgeSpecificData"]
+        ["services"] = services;
+    let e = ent(&m);
+    let fw = firewall_of(&e.edge("e-br").unwrap().firewall);
+    assert_eq!(fw.local_ui_port, Some(8443));
+    assert_eq!(
+        fw.services["ssh"].allowed,
+        [ip("192.0.2.1"), ip("2001:db8::1")]
+    );
+    assert!(!fw.services["ssh"].incomplete);
+    let cov = coverage::classify(&parsed(&m));
+    let unknown: Vec<_> = cov
+        .unhandled
+        .keys()
+        .filter(|k| k.contains("/services/"))
+        .collect();
+    assert_eq!(unknown.len(), 2, "{unknown:?}");
+    assert!(
+        unknown.iter().all(|k| k.ends_with("/services/other")),
+        "{unknown:?}"
+    );
+}
+
+#[test]
 fn a_key_of_an_unhandled_stanza_goes_through_the_mask() {
     let mut m = base();
     m.get_mut("bgp_sessions").unwrap()[0]["https://u:FAKEPW@192.0.2.5/x"] = json!(1);

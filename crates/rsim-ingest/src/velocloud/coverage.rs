@@ -168,6 +168,12 @@ const FIREWALL: Rows = &[
     ("stateful_firewall_enabled", H, N),
     ("firewall_logging_enabled", I, N),
     ("inboundLoggingEnabled", I, N),
+    ("services", H, N),
+    ("services/loggingEnabled", I, N),
+    ("services/console", I, S),
+    ("services/post", I, S),
+    ("services/usb.disabled", I, S),
+    ("services/localUi/portNumber", H, N),
     ("syslog_forwarding", I, N),
     ("segments", H, N),
     ("segments/*", H, N),
@@ -259,6 +265,18 @@ fn qos(t: &mut Table, base: &str) {
 /// The entries of the body of the `firewall` module at `base`.
 fn firewall(t: &mut Table, base: &str) {
     add(t, base, FIREWALL);
+    for name in ["ssh", "snmp", "localUi", "icmp"] {
+        add(
+            t,
+            &join(base, &format!("services/{name}")),
+            &[
+                ("", H, N),
+                ("enabled", H, N),
+                ("allowSelectedIp", H, S),
+                ("ruleLogicalId", I, N),
+            ],
+        );
+    }
     let outbound = join(base, "segments/*/outbound");
     add(t, &outbound, RULE);
     t.push(&join(&outbound, "*/action/allow_or_deny"), H, N);

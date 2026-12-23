@@ -2944,28 +2944,111 @@ fn layer_downs(
     })
 }
 
+/// The bridge port a routed interface reaches, or the local switch of an SVI.
+#[derive(Clone, PartialEq, Eq)]
+struct BridgeEnd {
+    switch: String,
+    vlan: u16,
+    island: Option<(u16, String)>,
+}
+
+/// Map a routed interface to the VLAN on the other end of its wire.
+/// An untagged frame enters the native VLAN of the switch port. For a
+/// sub-interface the wire tag comes from the collected encapsulation.
+fn routed_bridge_ends(
+    devices: &BTreeMap<String, DeviceScenario>,
+    summaries: &BTreeMap<String, Summary>,
+    joined: &crate::links::Joined,
+) -> BTreeMap<SwitchPort, BridgeEnd> {
+    let mut ends = BTreeMap::<SwitchPort, BridgeEnd>::new();
+    for (device, sum) in summaries {
+        let Some(ext) = joined.devices.get(device) else {
+            continue;
+        };
+        for a in &sum.port_addresses {
+            let Some(peers) = ext.peers.get(&a.port) else {
+                continue;
+            };
+            let Some(interface) = a.interface.as_ref() else {
+                continue;
+            };
+            for peer in peers {
+                let (switch, port) = &peer.far;
+                let Some(change) = devices.get(switch).filter(|c| !c.stp.is_empty()) else {
+                    continue;
+                };
+                let Some(Some(p)) = summaries.get(switch).and_then(|s| s.ports.get(port)) else {
+                    continue;
+                };
+                let vlan = match a.vlan {
+                    None => p.native,
+                    Some(tag) => p.tagged.contains(&tag).then_some(tag),
+                };
+                let Some(vlan) = vlan.filter(|v| change.stp.has(*v)) else {
+                    continue;
+                };
+                let mut island = change.stp.island(vlan);
+                if peers.len() != 1
+                    || !change.stp.tree(vlan).is_some_and(|t| {
+                        t.as_ref()
+                            .is_ok_and(|tree| tree.routed.contains_key(&peer.far))
+                    })
+                {
+                    island = None;
+                }
+                let end = BridgeEnd {
+                    switch: switch.clone(),
+                    vlan,
+                    island,
+                };
+                ends.entry((device.clone(), interface.clone()))
+                    .and_modify(|prior| {
+                        if *prior != end {
+                            prior.island = None;
+                        }
+                    })
+                    .or_insert(end);
+            }
+        }
+    }
+    ends
+}
+
+fn bridge_end(
+    devices: &BTreeMap<String, DeviceScenario>,
+    routed: &BTreeMap<SwitchPort, BridgeEnd>,
+    device: &str,
+    name: &str,
+) -> Option<BridgeEnd> {
+    if let Some(vlan) = nxos::layer2::svi_vlan(name) {
+        let change = devices.get(device)?;
+        change.stp.has(vlan).then(|| BridgeEnd {
+            switch: device.to_owned(),
+            vlan,
+            island: change.stp.island(vlan),
+        })
+    } else {
+        routed.get(&(device.to_owned(), name.to_owned())).cloned()
+    }
+}
+
 /// A subnet match cannot establish an adjacency across a bridge split.
 /// The first bridge of each validated component identifies the island.
-fn check_svi_adjacencies(
+fn check_bridge_adjacencies(
     devices: &BTreeMap<String, DeviceScenario>,
+    routed: &BTreeMap<SwitchPort, BridgeEnd>,
     routers: &mut BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
 ) {
     let mut segments = BTreeMap::new();
     for (device, router) in routers.iter() {
-        let Some(change) = devices.get(device) else {
-            continue;
-        };
-        if change.stp.is_empty() {
-            continue;
-        }
         for process in &router.config.processes {
             for iface in &process.interfaces {
-                let Some(vlan) = nxos::layer2::svi_vlan(&iface.name) else {
-                    continue;
-                };
-                if !iface.up || iface.passive || !change.stp.has(vlan) {
+                if !iface.up || iface.passive {
                     continue;
                 }
+                let Some(end) = bridge_end(devices, routed, device, &iface.name) else {
+                    continue;
+                };
                 let Some((addr, len)) = iface.address else {
                     continue;
                 };
@@ -2978,12 +3061,10 @@ fn check_svi_adjacencies(
                     iface.area,
                     Prefix::new(addr, len),
                 );
-                let island = change.stp.island(vlan);
                 segments.entry(key).or_insert_with(Vec::new).push((
                     device.clone(),
                     iface.name.clone(),
-                    vlan,
-                    island,
+                    end,
                 ));
             }
         }
@@ -2992,21 +3073,21 @@ fn check_svi_adjacencies(
         if ends.len() < 2 {
             continue;
         }
-        let validated = ends.iter().all(|end| end.3.is_some());
-        if validated && ends.iter().all(|end| end.3 == ends[0].3) {
+        let validated = ends.iter().all(|end| end.2.island.is_some());
+        if validated && ends.iter().all(|end| end.2.island == ends[0].2.island) {
             continue;
         }
-        for (device, name, vlan, island) in ends {
+        for (device, name, end) in ends {
             let Some(input) = routers.get_mut(&device) else {
                 continue;
             };
-            if validated && let Some(id) = island {
+            if validated && let Some(id) = end.island {
                 input.bridge_islands.insert((version, name), id);
                 continue;
             }
-            let change = &devices[&device];
+            let change = &devices[&end.switch];
             let reasons = input.undecided.entry((version, name.clone())).or_default();
-            for index in change.stp.causes(vlan) {
+            for index in change.stp.causes(end.vlan) {
                 let span = &change.spans[index];
                 reasons.push(format!(
                     "adjacency on {name}: no proven bridge path across {prefix} at {} line {}",
@@ -4686,7 +4767,7 @@ fn assemble_pass(
     // The addresses of the port channels whose state the scenario does not
     // know, by device.
     let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
-    let mut svi_addresses = Vec::new();
+    let mut peer_addresses = Vec::new();
     let mut gone = |d: &str, all: &InterfaceAddresses| {
         if let Plan::Scenario(sc) = &plan
             && !sc.stp.is_empty()
@@ -4695,14 +4776,8 @@ fn assemble_pass(
                 .is_some_and(|x| !x.bgp.processes.is_empty())
         {
             for (name, (vrf, addresses)) in all {
-                if let Some(vlan) = nxos::layer2::svi_vlan(name) {
-                    for &address in addresses {
-                        svi_addresses.push((
-                            (d.to_owned(), vrf.clone(), address),
-                            name.clone(),
-                            vlan,
-                        ));
-                    }
+                for &address in addresses {
+                    peer_addresses.push(((d.to_owned(), vrf.clone(), address), name.clone()));
                 }
             }
         }
@@ -5126,6 +5201,7 @@ fn assemble_pass(
             e.reused.joined = false;
         }
     }
+    let mut routed = BTreeMap::new();
     if let Some(mut network) = tree.take() {
         network.connect(&summaries, &joined);
         if let Plan::Scenario(sc) = &mut plan {
@@ -5135,7 +5211,8 @@ fn assemble_pass(
                 &sc.opaque_topology,
                 &mut e.spanning_tree,
             );
-            check_svi_adjacencies(&sc.devices, &mut ospf_in);
+            routed = routed_bridge_ends(&sc.devices, &summaries, &joined);
+            check_bridge_adjacencies(&sc.devices, &routed, &mut ospf_in);
         } else {
             e.tree_base = std::sync::Arc::new(network);
         }
@@ -5234,24 +5311,24 @@ fn assemble_pass(
             plan.attach_hosts(d, sum, x);
         }
     }
-    let mut svi = BTreeMap::new();
+    let mut bridge_ends = BTreeMap::new();
     if let Plan::Scenario(sc) = &plan {
-        for (key, interface, vlan) in svi_addresses {
-            let Some(change) = sc.devices.get(&key.0) else {
-                continue;
-            };
-            if change.stp.has(vlan) {
-                let island = change.stp.island(vlan);
+        for (key, interface) in peer_addresses {
+            if let Some(end) = bridge_end(&sc.devices, &routed, &key.0, &interface) {
                 // Duplicate ownership cannot prove which interface is in use.
-                svi.entry(key)
+                bridge_ends
+                    .entry(key)
                     .and_modify(|entry| *entry = None)
-                    .or_insert(Some(crate::bgp_build::Svi { interface, island }));
+                    .or_insert(Some(crate::bgp_build::BridgeInterface {
+                        interface,
+                        island: end.island,
+                    }));
             }
         }
     }
     let scenario = match &plan {
         Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
-            svi: &svi,
+            bridge_ends: &bridge_ends,
             base: sc.base_bgp.as_deref(),
             call: 0,
             down_addresses: &down_addresses,

@@ -171,18 +171,25 @@ fn unknown(r: &Route) -> bool {
 
 /// The order of the kinds within one distance, after HST `simul/rib.py`:
 /// connected, static, OSPF, BGP, then each other kind. A local route ranks
-/// with the connected routes. A discard route ranks with the static routes
-/// and after them.
+/// with the connected routes. A static discard has the rank of a static
+/// forwarding path at the same distance.
 fn rank(kind: RouteKind) -> (u8, u8) {
     match kind {
         RouteKind::Connected => (0, 0),
         RouteKind::Local => (0, 1),
-        RouteKind::Static => (1, 0),
-        RouteKind::Null => (1, 1),
+        RouteKind::Static | RouteKind::Null => (1, 0),
         RouteKind::Learned(RouteProtocol::Ospf) => (2, 0),
         RouteKind::Learned(RouteProtocol::Bgp) => (3, 0),
         RouteKind::Learned(_) => (9, 0),
     }
+}
+
+fn same_source(a: RouteKind, b: RouteKind) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (RouteKind::Static, RouteKind::Null) | (RouteKind::Null, RouteKind::Static)
+        )
 }
 
 /// The result of the resolution of one gateway.
@@ -194,6 +201,7 @@ enum Resolved<'a> {
         &'a [SourceSpan],
         BTreeSet<Prefix>,
         Option<String>,
+        bool,
     ),
     /// The resolving route is a discard route (RFC 5635 BGP RTBH).
     Null(&'a [SourceSpan], BTreeSet<Prefix>),
@@ -296,6 +304,7 @@ fn trie_longest_other<V>(
 fn hash_installed(prefix: Prefix, (route, deps): &Installed) -> u64 {
     let mut h = DefaultHasher::new();
     prefix.hash(&mut h);
+    route.has_discard().hash(&mut h);
     route.next_hops().len().hash(&mut h);
     for hop in route.next_hops() {
         hop.interface.as_str().hash(&mut h);
@@ -341,10 +350,10 @@ impl Table<'_> {
         }
         let mut next_deps = deps.clone();
         next_deps.insert(p);
+        let accepts_discard = kind == RouteKind::Learned(RouteProtocol::Bgp)
+            || (self.static_through_null && kind == RouteKind::Static);
         if r.unknown_code().is_none() && r.kind == RouteKind::Null {
-            return if kind == RouteKind::Learned(RouteProtocol::Bgp)
-                || (self.static_through_null && kind == RouteKind::Static)
-            {
+            return if accepts_discard {
                 Resolved::Null(&r.spans, next_deps)
             } else {
                 Resolved::No
@@ -379,7 +388,13 @@ impl Table<'_> {
                 next: h.next.clone(),
             })
             .collect();
-        Resolved::Hops(hops, &r.spans, next_deps, r.selection().map(str::to_string))
+        Resolved::Hops(
+            hops,
+            &r.spans,
+            next_deps,
+            r.selection().map(str::to_string),
+            r.has_discard() && accepts_discard,
+        )
     }
 }
 
@@ -404,10 +419,11 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     let mut spans = c.route.spans.clone();
     let mut deps = BTreeSet::new();
     let mut selection = c.route.selection().map(str::to_string);
-    let mut null = false;
+    let mut null = c.route.has_discard();
     for gw in &c.gateways {
         match table.resolve(*gw, c.prefix, c.route.kind) {
-            Resolved::Hops(h, s, d, sel) => {
+            Resolved::Hops(h, s, d, sel, discard) => {
+                null |= discard;
                 hops.extend(h);
                 deps.extend(d);
                 selection = selection.or(sel);
@@ -429,23 +445,12 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
             }
         }
     }
-    if null && !hops.is_empty() {
-        return State::Unknown(
-            Route::unknown_with(
-                c.route.kind,
-                ReasonCode::IncompleteTable,
-                "next hop mixes a discard route and a forward route",
-                spans,
-            ),
-            deps,
-        );
-    }
-    if null {
+    if null && hops.is_empty() {
         State::Route(Route::new(RouteKind::Null, Vec::new(), spans), deps)
     } else if hops.is_empty() {
         State::Absent
     } else {
-        let r = Route::new(c.route.kind, hops, spans);
+        let r = Route::new(c.route.kind, hops, spans).with_discard(null);
         let r = match selection {
             Some(why) => r.with_selection(why),
             None => r,
@@ -470,10 +475,12 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             .collect();
         i += level.len();
         let states: Vec<State> = level.iter().map(|c| state(c, table)).collect();
-        let best_route_rank = states.iter().find_map(|s| match s {
-            State::Route(r, _) => Some(rank(r.kind)),
-            _ => None,
-        });
+        // A recursive discard changes the forwarding action of a BGP
+        // candidate without changing its priority or protocol.
+        let best_route_rank = level
+            .iter()
+            .zip(&states)
+            .find_map(|(c, s)| matches!(s, State::Route(_, _)).then(|| rank(c.route.kind)));
         let first_unknown = states.iter().find_map(|s| match s {
             State::Unknown(r, d) => Some((r, d)),
             _ => None,
@@ -517,7 +524,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             .iter()
             .zip(&states)
             .filter_map(|(c, state)| match state {
-                State::Route(r, _) if rank(r.kind) == best_rank => Some(*c),
+                State::Route(_, _) if rank(c.route.kind) == best_rank => Some(*c),
                 _ => None,
             });
         let Some(first) = selected.next() else {
@@ -530,7 +537,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
         };
         // Different learned protocols can share a rank. The forwarding
         // route takes only the first usable kind at that rank.
-        for other in selected.filter(|c| c.route.kind == first.route.kind) {
+        for other in selected.filter(|c| same_source(c.route.kind, first.route.kind)) {
             if choice.tag != other.tag {
                 choice.tag = None;
             }
@@ -538,19 +545,18 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
                 choice.metric = None;
             }
         }
-        let routes: Vec<(Route, BTreeSet<Prefix>)> = states
-            .into_iter()
-            .filter_map(|s| match s {
-                State::Route(r, d) => Some((r, d)),
+        let same: Vec<_> = level
+            .iter()
+            .zip(&states)
+            .filter_map(|(c, s)| match s {
+                State::Route(r, d) if same_source(c.route.kind, first.route.kind) => Some((r, d)),
                 _ => None,
             })
             .collect();
-        let Some((first, _)) = routes.first() else {
-            continue;
-        };
-        let kind = first.kind;
-        let same: Vec<&(Route, BTreeSet<Prefix>)> =
-            routes.iter().filter(|(r, _)| r.kind == kind).collect();
+        let kind = same
+            .iter()
+            .find_map(|(r, _)| (r.kind != RouteKind::Null).then_some(r.kind))
+            .unwrap_or(RouteKind::Null);
         let hops = same
             .iter()
             .flat_map(|(r, _)| r.next_hops().iter().cloned())
@@ -560,7 +566,10 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             .flat_map(|(r, _)| r.spans.iter().cloned())
             .collect();
         let deps = same.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-        let route = Route::new(kind, hops, spans);
+        let route = Route::new(kind, hops, spans).with_discard(
+            same.iter()
+                .any(|(r, _)| r.kind == RouteKind::Null || r.has_discard()),
+        );
         let route = match same.iter().find_map(|(r, _)| r.selection()) {
             Some(why) => route.with_selection(why),
             None => route,
@@ -647,7 +656,9 @@ pub fn installed_attributes(
         });
         let same: Vec<&Candidate> = list
             .iter()
-            .filter(|c| c.route.kind == r.kind)
+            .filter(|c| {
+                c.route.kind == r.kind || r.has_discard() && same_source(c.route.kind, r.kind)
+            })
             .filter(|c| selected.is_none_or(|(d, _)| c.distance == d))
             .filter(|c| {
                 let absent =
@@ -1274,6 +1285,27 @@ mod tests {
         let r = get(&fib, "192.0.2.0/24").unwrap();
         assert_eq!(r.next_hops(), [hop("eth0"), hop("eth1")]);
         assert!(get(&fib, "198.51.100.0/24").unwrap().next_hops().is_empty());
+    }
+
+    #[test]
+    fn only_a_selected_discard_joins_the_forwarding_group() {
+        let p = "203.0.113.0/24";
+        for distance in [1, 2, 3] {
+            for reverse in [false, true] {
+                let mut candidates = vec![
+                    cand(p, distance, RouteKind::Null, &[]),
+                    cand(p, 2, RouteKind::Static, &["eth0"]),
+                ];
+                if reverse {
+                    candidates.reverse();
+                }
+                let fib = install(candidates, false);
+                let r = get(&fib, p).unwrap();
+                assert_eq!(r.kind == RouteKind::Null, distance == 1);
+                assert_eq!(r.has_discard(), distance == 2);
+                assert_eq!(r.next_hops().is_empty(), distance == 1);
+            }
+        }
     }
 
     #[test]

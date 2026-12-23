@@ -1813,6 +1813,159 @@ fn only_the_permitted_port_reaches_the_inbound_translation() {
     }
 }
 
+fn wan_service(t: &Twin, src: &str, protocol: u8, port: u16) -> Answer {
+    let mut h = Header::request(ip(src), ip("198.51.100.2"), protocol);
+    if protocol == rsim_core::PROTO_ICMP {
+        h.icmp_type = rsim_core::FieldValue::Known(8);
+        h.icmp_code = rsim_core::FieldValue::Known(0);
+    } else {
+        h = h.with_src_port(40000).with_dst_port(port);
+        if protocol == PROTO_TCP {
+            h = h.with_tcp_flags(2);
+        }
+    }
+    Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress(BR, "GE2").without_reply())
+        .unwrap()
+}
+
+#[test]
+fn edge_access_checks_the_service_and_source_before_local_delivery() {
+    let mut m = direct_sections(true);
+    let firewall = &mut m.get_mut("profiles").unwrap()[0]["modules"][3]["data"];
+    firewall["inbound"] = json!([]);
+    firewall["services"] = json!({
+        "localUi":{"enabled":false, "portNumber":80},
+        "ssh":{"enabled":true, "allowSelectedIp":["198.51.100.200","2001:db8::1"]},
+        "snmp":{"enabled":true, "allowSelectedIp":["198.51.100.201"]},
+        "icmp":{"enabled":false}
+    });
+    let t = twin(&m);
+    for (src, protocol, port, expected) in [
+        ("198.51.100.200", PROTO_TCP, 80, VerdictKind::Drop),
+        ("198.51.100.200", PROTO_TCP, 22, VerdictKind::Deliver),
+        ("198.51.100.201", PROTO_TCP, 22, VerdictKind::Drop),
+        (
+            "198.51.100.200",
+            rsim_core::PROTO_UDP,
+            161,
+            VerdictKind::Drop,
+        ),
+        (
+            "198.51.100.201",
+            rsim_core::PROTO_UDP,
+            161,
+            VerdictKind::Deliver,
+        ),
+        (
+            "198.51.100.200",
+            rsim_core::PROTO_ICMP,
+            0,
+            VerdictKind::Drop,
+        ),
+        (
+            "198.51.100.200",
+            rsim_core::PROTO_UDP,
+            80,
+            VerdictKind::Deliver,
+        ),
+    ] {
+        let a = wan_service(&t, src, protocol, port);
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            expected,
+            "{src} {protocol}/{port}: {:#?}",
+            b.steps
+        );
+        if protocol != rsim_core::PROTO_UDP || port != 80 {
+            let access = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str().ends_with("/edge-access"))
+                .unwrap();
+            assert!(
+                access
+                    .provenance
+                    .iter()
+                    .any(|s| s.file.contains("profiles")),
+                "{access:?}"
+            );
+        }
+    }
+    let h = Header::request(ip("10.9.9.20"), ip("10.9.9.1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(80)
+        .with_tcp_flags(2);
+    let a = Executor::new(&t)
+        .run(&Query::path(&t, &h).with_ingress(BR, "GE3").without_reply())
+        .unwrap();
+    assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Drop));
+    has(&functions(&a, 0), &format!("{BR}/edge-access"));
+}
+
+#[test]
+fn an_edge_override_limits_only_the_configured_management_port() {
+    let mut m = direct_sections(true);
+    m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["services"] =
+        json!({"localUi":{"enabled":false, "portNumber":80}});
+    branch_module(&mut m, 3)["services"] = json!({
+        "localUi":{"enabled":true, "portNumber":8443, "allowSelectedIp":["198.51.100.200","invalid"]},
+        "ssh":{"enabled":true,"allowSelectedIp":[]}
+    });
+    sync_state(&mut m);
+    let t = twin(&m);
+    for (src, port, expected) in [
+        ("198.51.100.200", 8443, VerdictKind::Deliver),
+        ("198.51.100.201", 8443, VerdictKind::Unknown),
+        ("198.51.100.201", 22, VerdictKind::Unknown),
+        ("198.51.100.200", 80, VerdictKind::Drop),
+    ] {
+        let a = wan_service(&t, src, PROTO_TCP, port);
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.verdict.kind(), expected, "{src} {port}: {:#?}", b.steps);
+        if port != 80 {
+            let access = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str().ends_with("/edge-access"))
+                .unwrap();
+            assert!(
+                access.provenance.iter().any(|s| s.file.contains("edges")),
+                "{access:?}"
+            );
+        }
+    }
+    // The profile translates TCP 443 to a LAN host on port 8443.
+    let a = wan_service(&t, "198.51.100.201", PROTO_TCP, 443);
+    let b = a.branches().next().unwrap();
+    let dnat = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str().ends_with("/inbound/dnat"))
+        .unwrap();
+    assert_eq!(
+        dnat.output.witness().unwrap().current.dst_ip,
+        rsim_core::FieldValue::Known(ip("10.10.10.20"))
+    );
+    assert!(
+        !b.steps
+            .iter()
+            .any(|s| s.function.as_str().ends_with("/edge-access"))
+    );
+}
+
+#[test]
+fn absent_edge_access_data_affects_only_management_queries() {
+    let mut m = direct_sections(true);
+    m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["inbound"] = json!([]);
+    let t = twin(&m);
+    for (port, expected) in [(80, VerdictKind::Unknown), (443, VerdictKind::Deliver)] {
+        let a = wan_service(&t, "198.51.100.201", PROTO_TCP, port);
+        assert_eq!(a.verdict().map(Verdict::kind), Some(expected));
+    }
+}
+
 #[test]
 fn a_skipped_device_blocks_only_its_known_gateway() {
     let m = direct_sections(true);
