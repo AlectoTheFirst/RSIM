@@ -1991,14 +1991,21 @@ fn a_reduced_channel_cannot_beat_a_shorter_ospf_path_for_any_positive_cost() {
             else {
                 unreachable!()
             };
+            // Two 10 Gbit/s links at a 200 Gbit/s reference give a
+            // starting cost of 10, matching the explicit control.
+            let mut cfg = std::str::from_utf8(config)
+                .unwrap()
+                .replace("feature ospf\n", "feature ospf\nfeature lldp\n")
+                .replace(
+                    "\nrouter ospf 1\n",
+                    "\nrouter ospf 1\n  auto-cost reference-bandwidth 200 Gbps\n",
+                );
             if !explicit {
-                *config = std::str::from_utf8(config)
-                    .unwrap()
-                    .replacen("  ip ospf cost 10\n", "", 1)
-                    .into_bytes();
+                cfg = cfg.replacen("  ip ospf cost 10\n", "", 1);
             }
+            *config = cfg.into_bytes();
             let row = serde_json::json!({"TABLE_interface":{"ROW_interface":[
-                {"interface":"port-channel1","svi_bw":4_000_000,"state":"up","admin_state":"up"}
+                {"interface":"port-channel1","eth_bw":20_000_000,"state":"up","admin_state":"up"}
             ]}});
             sections.insert(
                 "interfaces".into(),

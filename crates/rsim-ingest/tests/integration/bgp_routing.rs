@@ -6608,7 +6608,10 @@ fn vyos_on_match_next_filters_external_routes_on_a_held_and_fresh_twin() {
             "system-as": "64501", "parameters": {"router-id": "198.51.100.1"},
             "neighbor": {"203.0.113.2": {
                 "remote-as": "64499",
-                "address-family": {"ipv4-unicast": {"route-map": {"import": "FROM"}}}
+                "address-family": {"ipv4-unicast": {
+                    "route-map": {"import": "FROM"},
+                    "soft-reconfiguration": {"inbound": {}}
+                }}
             }}
         }}
     });
@@ -6638,9 +6641,25 @@ fn vyos_on_match_next_filters_external_routes_on_a_held_and_fresh_twin() {
             ..Collected::default()
         },
     }];
-    let tables = BTreeMap::new();
+    // Removing next broadens the import policy. The peer sends no other
+    // routes in the base, including routes the old policy would deny.
+    let data = json!({"default":{"203.0.113.2":{
+        "received-routes":{"answer":{"receivedRoutes":{},"totalPrefixCounter":0}}
+    }}});
+    let tables = BTreeMap::from([(
+        "v".into(),
+        BTreeMap::from([(
+            rsim_ingest::bgp_routes::ROUTES.into(),
+            Section::Fresh(data.to_string().into_bytes(), "v/bgp_routes".into()),
+        )]),
+    )]);
     let hashes = BTreeMap::from([(("v".into(), "config".into()), "original".into())]);
-    let snapshot = assemble(devices.clone());
+    let snapshot = assemble_with(devices.clone(), &tables);
+    assert!(snapshot.bgp_coverage["v"].commands.iter().any(|c| {
+        c.peer == ip("203.0.113.2")
+            && c.direction == rsim_ingest::bgp_routes::Direction::Received
+            && c.outcome == rsim_ingest::bgp::Outcome::CompleteEmpty
+    }));
     assert!(installed(&snapshot, "v").is_empty());
     let twin = snapshot.builder.build().unwrap();
     let base = estate::assemble_base(devices.clone(), &tables, &twin);

@@ -437,6 +437,23 @@ fn an_unread_port_group_bounds_the_deny_before_the_allow() {
     ] {
         let mut m = base();
         no_lan_bgp(&mut m);
+        // The TCP 80 control is a request to the hub's management address.
+        // Permit just this client so the branch's port group decides the test.
+        m.get_mut("profiles").unwrap()[1]["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name":"firewall","version":"1",
+                "data":{"firewall_enabled":true,"services":{
+                    "localUi":{"enabled":true,"allowSelectedIp":["10.10.10.20"]}
+                }}
+            }));
+        m.get_mut("edges").unwrap()[1]["configuration"]["enterprise"]["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name":"firewall","type":"firewall","version":"1","isEdgeSpecific":false
+            }));
         m.insert(
             "object_groups".into(),
             json!([{"logicalId":"G","type":"port","data":data}]),

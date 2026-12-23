@@ -314,6 +314,74 @@ fn vyos_nht_new_peer_needs_default_tracking_or_a_specific_route() {
 }
 
 #[test]
+fn an_established_session_proves_base_transport_across_unmapped_gateways() {
+    // Both routers use an uncollected transit router, each on a distinct
+    // /30. The two defaults alone cannot show what the transit router does.
+    let mut inputs = pair("traditional", false, None, false, false);
+    let Input::Vyos {
+        config, collected, ..
+    } = &mut inputs[1]
+    else {
+        unreachable!()
+    };
+    let mut cfg: serde_json::Value = serde_json::from_slice(config).unwrap();
+    cfg["interfaces"]["ethernet"]["eth0"]["address"] = json!(["192.0.2.6/30"]);
+    cfg["protocols"]["static"]["route"]["0.0.0.0/0"]["next-hop"] = json!({"192.0.2.5": {}});
+    *config = cfg.to_string().into_bytes();
+    collected.routes[0].prefix = "192.0.2.4/30".into();
+    collected.routes[3].next_hop = Some("192.0.2.5".into());
+    let mut tables = BTreeMap::new();
+    for (device, peer) in [("r1", "192.0.2.12"), ("r2", "192.0.2.11")] {
+        let summary =
+            json!({"ipv4Unicast":{"peers":{(peer):{"remoteAs":64500,"state":"Established"}}}});
+        tables.insert(
+            device.to_string(),
+            BTreeMap::from([(
+                bgp::SESSIONS.into(),
+                bgp::Collected::Fresh(
+                    summary.to_string().into_bytes(),
+                    format!("{device}/bgp_sessions"),
+                ),
+            )]),
+        );
+    }
+    for observed in [true, false] {
+        let sections = if observed {
+            tables.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let base = estate::assemble_with(inputs.clone(), &sections);
+        let (noop, held) = rsim_test_support::delta::held_scenario(
+            inputs.clone(),
+            &sections,
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        assert!(held.is_some());
+        for estate in [base, noop] {
+            let routing = estate.bgp_routing.as_ref().unwrap();
+            assert_eq!(
+                routing.input.sessions.len(),
+                usize::from(observed),
+                "{:?}",
+                routing.gaps
+            );
+            assert_eq!(estate.control.sessions.len(), 2);
+            for row in &estate.control.sessions {
+                if observed {
+                    assert_eq!(row.state, SessionState::Up, "{row:?}");
+                } else {
+                    assert_eq!(row.state, SessionState::Unknown, "{row:?}");
+                    assert!(row.cause.contains("transport"), "{row:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn vyos_nht_malformed_configuration_is_not_a_valid_profile_default() {
     for knob in [
         json!("bad"),

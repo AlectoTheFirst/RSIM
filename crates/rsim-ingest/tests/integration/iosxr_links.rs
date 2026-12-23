@@ -583,9 +583,24 @@ end
         sections.retain(|name, _| {
             matches!(
                 name.as_str(),
-                "rib" | "interfaces" | "arp" | "bundle_members" | "lldp"
+                "rib" | "interfaces" | "arp" | "bundle_members" | "lldp" | "cdp"
             )
         });
+        // The shared collection has LLDP on member 1 and CDP on both
+        // members. Supply matching LLDP rows on both cables so that
+        // losing member 1 leaves independent evidence for member 0.
+        let rows = &mut sections.get_mut("lldp").unwrap().0;
+        let divider = "------------------------------------------------\n";
+        let mut pieces = std::str::from_utf8(rows).unwrap().split(divider);
+        let header = pieces.next().unwrap();
+        let second = pieces.next().unwrap();
+        let first = second
+            .replace("GigabitEthernet0/0/0/1", "GigabitEthernet0/0/0/0")
+            .replace("Ethernet1/2", "Ethernet1/1")
+            .replace("to-pe1-b", "to-pe1-a")
+            .replace("53:52", "53:51");
+        *rows = format!("{header}{divider}{first}{divider}{second}Total entries displayed: 2\n")
+            .into_bytes();
         let rib = &mut sections.get_mut("rib").unwrap().0;
         let original = std::str::from_utf8(rib).unwrap();
         let mut selected = original
@@ -684,7 +699,7 @@ end
             let applied = route(&twin);
             match survives {
                 Some(true) => {
-                    assert!(joined);
+                    assert!(joined, "{minimum} {kbps} {endpoint} {steps:?}");
                     assert_eq!(applied.unwrap().next_hops(), initial.next_hops());
                     assert_eq!(verdict, VerdictKind::Deliver, "{steps:?}");
                     assert!(has(&steps, "core1/handoff/port-channel10"));

@@ -4701,6 +4701,112 @@ mod twin {
     }
 
     #[test]
+    fn a_conntrack_stanza_with_only_irrelevant_children_gates_no_packet() {
+        use rsim_ingest::estate::{Input, assemble};
+        use serde_json::json;
+        let mut config = json!({
+            "interfaces":{"ethernet":{
+                "eth0":{"address":["192.0.2.1/24"]},
+                "eth1":{"address":["198.51.100.1/24"]}
+            }},
+            "firewall":{"ipv4":{"input":{"filter":{
+                "default-action":"accept",
+                "rule":{"10":{"action":"drop","inbound-interface":{"name":"eth0"},
+                    "protocol":"udp","destination":{"port":"53"}}}
+            }}}},
+            "system":{"host-name":"r1"}
+        });
+        let build = |cfg: &serde_json::Value| {
+            assemble(vec![Input::Vyos {
+                name: "r1".into(),
+                file: "r1/config".into(),
+                config: serde_json::to_vec_pretty(cfg).unwrap(),
+                collected: Collected::default(),
+            }])
+            .builder
+            .build()
+            .unwrap()
+        };
+        let base = build(&config);
+        for settings in [
+            json!({"table-size":"262144"}),
+            json!({"table-size":"262144","hash-size":"65536","expect-table-size":"2048"}),
+        ] {
+            config["system"]["conntrack"] = settings;
+            let with_sizes = build(&config);
+            for (ingress, src, dst) in [
+                ("eth0", "192.0.2.10", "192.0.2.1"),
+                ("eth1", "198.51.100.10", "198.51.100.1"),
+            ] {
+                let header = udp(src, dst, 53);
+                let before = run(&base, ingress, header.clone());
+                let after = run(&with_sizes, ingress, header);
+                if ingress == "eth0" {
+                    assert!(matches!(before.verdict(), Some(Verdict::Drop(_))));
+                } else {
+                    assert!(matches!(before.verdict(), Some(Verdict::Deliver(_))));
+                }
+                assert_eq!(first(&after), first(&before));
+                if ingress == "eth1" {
+                    assert_eq!(first(reply_of(&after)), first(reply_of(&before)));
+                }
+            }
+        }
+        for (option, selection) in [
+            ("modules", json!({"ftp":{}})),
+            ("tcp", json!({"loose":"disable"})),
+        ] {
+            let mut changed = config.clone();
+            changed["system"]["conntrack"][option] = selection;
+            let t = build(&changed);
+            let mut h = tcp("192.0.2.10", "192.0.2.1", 21);
+            if option == "tcp" {
+                h = h.with_tcp_flags(0x10);
+            }
+            let a = run(&t, "eth0", h);
+            let (detail, _, unknown) = step(&a, "r1/in/eth0/unhandled");
+            assert!(
+                unknown && detail.contains(&format!("system/conntrack/{option}")),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_packets_of_an_interface_in_a_vrf_are_unknown_with_the_coverage_of_production() {
+        use rsim_ingest::estate::{Input, assemble};
+        use serde_json::json;
+        let config = json!({
+            "interfaces":{"ethernet":{
+                "eth0":{"address":["192.0.2.1/24"]},
+                "eth1":{"address":["198.51.100.1/24"],"vrf":"BLUE"}
+            }},
+            "vrf":{"name":{"BLUE":{"table":"1000"}}}
+        });
+        let t = assemble(vec![Input::Vyos {
+            name: "r1".into(),
+            file: "r1/config".into(),
+            config: serde_json::to_vec_pretty(&config).unwrap(),
+            collected: Collected::default(),
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let scoped = run(&t, "eth1", tcp("198.51.100.10", "192.0.2.10", 443));
+        let (detail, _, unknown) = step(&scoped, "r1/in/eth1/unhandled");
+        assert!(
+            unknown && detail.contains("interfaces/ethernet/*/vrf"),
+            "{detail}"
+        );
+        assert!(!first(&scoped).0.iter().any(|f| f == "r1/route"));
+        let independent = run(&t, "eth0", tcp("192.0.2.10", "192.0.2.1", 443));
+        assert_eq!(
+            independent.verdict(),
+            Some(&Verdict::Deliver(Destination::Device("r1".into())))
+        );
+    }
+
+    #[test]
     fn a_local_route_policy_makes_a_forwarded_packet_unknown() {
         let config = super::edited(|v| {
             super::put(
