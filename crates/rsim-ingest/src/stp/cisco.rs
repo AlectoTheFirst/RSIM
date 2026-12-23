@@ -1316,8 +1316,15 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
                 false,
             )
         };
+        let blocked = nx(&tree);
+        let port = &blocked.vlans[&10].as_ref().unwrap().ports["Ethernet1/5"];
+        assert_eq!(port.role, Role::Alternate);
+        assert!(!port.forwarding);
         assert_eq!(
-            nx(&tree).vlans[&10].as_ref().unwrap_err().kind,
+            nx(&tree.replace("Altn BLK", "Altn LRN")).vlans[&10]
+                .as_ref()
+                .unwrap_err()
+                .kind,
             Kind::Unsupported
         );
         let valid = nx(&tree.replace("Altn BLK", "Desg FWD"));

@@ -643,7 +643,9 @@ fn stp(bytes: &[u8], file: &str, names: &Names) -> Result<StpPorts, String> {
         let word = p.text(r, "STATUS").to_ascii_lowercase();
         let forwards = if STP_FORWARDING.contains(&word.as_str()) {
             Some(true)
-        } else if STP_NOT_FORWARDING.contains(&word.as_str()) {
+        } else if STP_NOT_FORWARDING.contains(&word.as_str())
+            && p.text(r, "ROLE").eq_ignore_ascii_case("altn")
+        {
             Some(false)
         } else {
             None
@@ -1324,6 +1326,9 @@ Interface        Role Sts Cost      Prio.Nbr Type
         );
         let m = stp(good.as_bytes(), "s1/spanning_tree", &names).unwrap();
         assert_eq!(m.len(), 2);
+        assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, Some(false));
+        let inconsistent = good.replace("Altn BLK", "Desg BLK");
+        let m = stp(inconsistent.as_bytes(), "s1/spanning_tree", &names).unwrap();
         assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, None);
         let vlan = format!(
             "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\

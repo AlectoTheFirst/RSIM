@@ -5426,6 +5426,120 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_external_incumbent_survives_only_with_its_peer_and_unchanged_tied_path() {
+        use rsim_routing::bgp::{Network, compute};
+        let vrf = ROUTING_DEFAULT;
+        let dest = "203.0.113.0/24";
+        let key = RouteKey::unicast(pfx(dest));
+        let peer = |address, local, asn, subnet| {
+            let mut n = Neighbor::new(ip(address), Asn(asn));
+            n.local_address = Some(ip(local));
+            n.subnet = PeerSubnet::Connected(pfx(subnet));
+            n.activated.insert(Family::Ipv4Unicast);
+            n
+        };
+        let mut edge = BgpProcess::new(
+            "edge",
+            vrf,
+            Some(Platform::Nxos),
+            Asn(65000),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let mut input = BgpInput::default();
+        let mut links = Vec::new();
+        let mut tables = BTreeMap::new();
+        for (name, id, remote, local, subnet) in [
+            ("a", 2, "10.1.0.2", "10.1.0.1", "10.1.0.0/30"),
+            ("b", 3, "10.2.0.2", "10.2.0.1", "10.2.0.0/30"),
+        ] {
+            let asn = 65000 + u32::from(id);
+            let mut sender = BgpProcess::new(
+                name,
+                vrf,
+                Some(Platform::Nxos),
+                Asn(asn),
+                Ipv4Addr::new(192, 0, 2, id),
+            );
+            sender.networks.push(Network {
+                key,
+                policy: None,
+                spans: Vec::new(),
+            });
+            sender
+                .neighbors
+                .insert(ip(local), peer(local, remote, 65000, subnet));
+            edge.neighbors
+                .insert(ip(remote), peer(remote, local, asn, subnet));
+            input
+                .sessions
+                .push(session("edge", vrf, ip(remote), name, vrf, ip(local)));
+            input.processes.push(sender);
+            links.push(connected(subnet, name));
+            tables.insert(
+                (name.into(), vrf.into()),
+                view(
+                    vec![connected(subnet, "edge"), connected(dest, "lan")],
+                    &[],
+                    &[dest],
+                ),
+            );
+        }
+        tables.insert(("edge".into(), vrf.into()), view(links, &[], &[dest]));
+        input.processes.push(edge);
+        let selected = ip("10.2.0.2");
+        let observation = Observed {
+            device: "edge".into(),
+            vrf: vrf.into(),
+            key,
+            peers: [selected].into(),
+            next_hops: [selected].into(),
+        };
+        let mut snapshot = input.clone();
+        snapshot.observed.push(observation.clone());
+        let view = Igp { tables: &tables };
+        let first = compute(&snapshot, &view).unwrap();
+        let base = Read {
+            igp: Arc::new(tables.clone()),
+            result: Some(Computed {
+                observed: snapshot.observed.clone(),
+                result: Some(Arc::new(Ok(first))),
+            }),
+            input: snapshot,
+        };
+        let probe = compute(&input, &view).unwrap();
+        assert_eq!(
+            observed::incumbents(&input, &tables, &base, &probe),
+            [observation]
+        );
+        let mut edited = input.clone();
+        edited.processes[2].options.compare_routerid = true;
+        assert!(
+            observed::incumbents(&edited, &tables, &base, &compute(&edited, &view).unwrap())
+                .is_empty()
+        );
+        let mut withdrawn = input.clone();
+        withdrawn.sessions.pop();
+        let after = compute(&withdrawn, &view).unwrap();
+        assert!(observed::incumbents(&withdrawn, &tables, &base, &after).is_empty());
+        let winner = after.routes.route("edge", vrf, &key).unwrap();
+        assert!(
+            matches!(&*winner, RouteState::Selected(s) if s.best.next_hop == Some(ip("10.1.0.2")))
+        );
+
+        // A changed origin can leave the same receiver tied with the
+        // same two addresses. The previous choice no longer proves it.
+        let mut replaced = input;
+        replaced.processes[1].asn = Asn(65123);
+        replaced.processes[2]
+            .neighbors
+            .get_mut(&selected)
+            .unwrap()
+            .remote_as = Asn(65123);
+        let changed = compute(&replaced, &view).unwrap();
+        assert!(observed::incumbents(&replaced, &tables, &base, &changed).is_empty());
+    }
+
+    #[test]
     fn installed_projection_cannot_redistribute_an_unsupported_vrf_leak() {
         let dest = "203.0.113.64/26";
         let prefix = pfx(dest);

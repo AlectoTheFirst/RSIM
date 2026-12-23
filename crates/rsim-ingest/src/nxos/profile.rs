@@ -130,11 +130,11 @@ pub(crate) const STP_PRIORITY_STEP: u16 = 32;
 /// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/layer-2-switching/cisco-nexus-9000-series-nx-os-layer-2-switching-configuration-guide-106x/m-configuring-rapid-pvst.html>).
 pub const STP_FORWARDING: &[&str] = &["fwd"];
 
-/// The port state words of `show spanning-tree` of a port that does not
-/// forward. No Cisco example output shows the word of a state that does
-/// not forward, so each word other than [`STP_FORWARDING`] is a state that
-/// is not known.
-pub const STP_NOT_FORWARDING: &[&str] = &[];
+/// Cisco documents `Altn BLK` as a blocked alternate on NX-OS. See
+/// Nexus 9000 NX-OS 9.3(x), Configuring Multi-Homing, Layer 2 Gateway
+/// STP, and the Rapid PVST+ CLI example on page 14 of
+/// <https://www.cisco.com/c/dam/en/us/products/collateral/switches/nexus-7000-series-switches/C07-572830-00_Agg_Dsgn_Config_DG.pdf>.
+pub const STP_NOT_FORWARDING: &[&str] = &["blk"];
 
 /// The start of the header of an MST instance in `show spanning-tree`, for
 /// example `MST0000`. The section does not give the VLANs of an instance.

@@ -1174,11 +1174,12 @@ fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlan_of_the_downed_port
     .expect("the twin builds");
     let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
     let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
-    // The state BLK is not known.
+    // The loss can unblock an alternate. This incomplete topology
+    // cannot determine the new tree.
     assert!(
         has(
             &all,
-            "port-channel10: spanning tree state not known in VLAN 10"
+            "port-channel10: spanning tree state not known after link down in VLAN 10"
         ),
         "{all:#?}"
     );
@@ -1190,13 +1191,8 @@ fn the_spanning_tree_state_decides_the_flood_copy_to_the_trunk() {
     assert!(!has(&fwd, "port/port-channel10/stp"), "{fwd:#?}");
     assert!(has(&fwd, "flood copy to port port-channel10"), "{fwd:#?}");
     let blk = flood_with_stp(&stp_text("Altn BLK"));
-    assert!(
-        has(
-            &blk,
-            "port-channel10: spanning tree state not known in VLAN 10"
-        ),
-        "{blk:#?}"
-    );
+    assert!(!has(&blk, "flood copy to port port-channel10"), "{blk:#?}");
+    assert!(!has(&blk, "port/port-channel10/stp"), "{blk:#?}");
     let other = flood_with_stp(&stp_text("Desg BKN*"));
     assert!(
         has(
@@ -4390,8 +4386,8 @@ fn a_transport_match_on_later_fragments_depends_on_the_nexus_chassis() {
 }
 
 #[test]
-fn a_blocking_spanning_tree_state_is_not_known() {
-    let blk = flood_with_stp(&stp_text("Altn BLK"));
+fn a_contradictory_designated_blocked_row_is_not_known() {
+    let blk = flood_with_stp(&stp_text("Desg BLK"));
     assert!(
         has(
             &blk,
