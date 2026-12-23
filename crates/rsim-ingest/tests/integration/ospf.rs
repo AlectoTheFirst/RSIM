@@ -627,6 +627,37 @@ mod estate_paths {
         ]
     }
 
+    #[test]
+    fn a_timer_line_of_an_ospf_interface_keeps_the_lsas_of_the_process() {
+        for hello in [5, 10] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |cfg, _| {
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] = json!("5");
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["retransmit-interval"] = json!("7");
+                cfg["interfaces"]["ethernet"]["eth1"] = json!({});
+                cfg["protocols"]["ospf"]["interface"]["eth1"] = json!({"area":"0","cost":"10"});
+            });
+            edit(&mut inputs[1], |cfg, _| {
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] =
+                    json!(hello.to_string());
+                cfg["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
+                cfg["protocols"]["ospf"]["interface"]["eth1"] =
+                    json!({"area":"0","cost":"3","passive":{}});
+            });
+            observe_pair(&mut inputs, None, None);
+            let e = assemble(inputs);
+            let router = e.ospf_guard["a"]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::Router)
+                .unwrap();
+            assert_eq!(
+                router.category == rsim_guard::ospf::Category::Match,
+                hello == 5,
+                "{router:?}"
+            );
+        }
+    }
+
     fn query(t: &Twin, dst: &str) -> Answer {
         let src = if dst.contains(':') {
             "2001:db8:9::2"
@@ -1333,35 +1364,4 @@ fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
             .of(Version::V2, "default")
             .all(|db| db.lsas.values().all(|l| l.lsa_type != LsaType::Router))
     );
-}
-
-#[test]
-fn a_timer_line_of_an_ospf_interface_keeps_the_lsas_of_the_process() {
-    for hello in [5, 10] {
-        let mut inputs = pair();
-        edit(&mut inputs[0], |cfg, _| {
-            cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] = json!("5");
-            cfg["protocols"]["ospf"]["interface"]["eth0"]["retransmit-interval"] = json!("7");
-            cfg["interfaces"]["ethernet"]["eth1"] = json!({});
-            cfg["protocols"]["ospf"]["interface"]["eth1"] = json!({"area":"0","cost":"10"});
-        });
-        edit(&mut inputs[1], |cfg, _| {
-            cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] =
-                json!(hello.to_string());
-            cfg["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
-            cfg["protocols"]["ospf"]["interface"]["eth1"] =
-                json!({"area":"0","cost":"3","passive":{}});
-        });
-        observe_pair(&mut inputs, None, None);
-        let e = assemble(inputs);
-        let router = e.ospf_guard["a"]
-            .iter()
-            .find(|r| r.lsa_type == LsaType::Router)
-            .unwrap();
-        assert_eq!(
-            router.category == rsim_guard::ospf::Category::Match,
-            hello == 5,
-            "{router:?}"
-        );
-    }
 }

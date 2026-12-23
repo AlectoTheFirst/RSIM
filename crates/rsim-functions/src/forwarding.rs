@@ -380,9 +380,10 @@ pub enum ExitMark {
     /// which are outside the twin. Only the packets whose next hop is one
     /// of them leave the twin.
     DefaultRoute { gateways: BTreeSet<IpAddr> },
-    /// A default whose next hops include a known but unavailable peer.
-    /// Only listed external gateways may leave the model.
+    /// Evidence for a main-table default on this interface. A policy or
+    /// another VRF can select the same IP without inheriting that evidence.
     GatewayEvidence {
+        vrf: VrfId,
         external: BTreeSet<IpAddr>,
         unavailable: BTreeMap<IpAddr, String>,
     },
@@ -516,6 +517,20 @@ impl Egress {
     /// The packets of an interface with no link: they leave the twin at an
     /// edge, else they are unknown.
     fn no_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if let Some(ExitMark::GatewayEvidence { vrf, .. }) = &self.exit
+            && ctx.vrf.known() != Some(vrf)
+        {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::NoLink,
+                format!(
+                    "no external handoff on {} outside VRF {vrf}",
+                    self.interface
+                ),
+                ctx,
+                state,
+            )];
+        }
         if let Some(ExitMark::GatewayEvidence { unavailable, .. }) = &self.exit
             && let Attr::Known(NextHop::Gateway(ip)) = &ctx.next_hop
             && let Some(detail) = unavailable.get(ip)
@@ -656,6 +671,9 @@ impl NetFunction for Egress {
             Some(ExitMark::DefaultRoute { .. } | ExitMark::GatewayEvidence { .. })
         ) {
             req.push(ContextAttr::NextHop);
+        }
+        if matches!(self.exit, Some(ExitMark::GatewayEvidence { .. })) {
+            req.push(ContextAttr::Vrf);
         }
         req
     }

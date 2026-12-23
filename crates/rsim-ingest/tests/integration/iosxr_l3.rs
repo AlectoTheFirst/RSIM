@@ -1700,3 +1700,63 @@ fn an_ipv4_route_before_the_first_vrf_line_is_a_route_of_the_default_vrf() {
     assert_eq!(rows(&parsed), rows(&base));
     assert_eq!(base.unread.len(), parsed.unread.len());
 }
+
+#[test]
+fn a_port_with_a_peer_and_no_link_gives_no_exit() {
+    for (peer, mac) in [(true, false), (true, true), (false, true)] {
+        let mut observed = sections();
+        observed.get_mut("lldp").unwrap().0 = include_str!("../fixtures/iosxr/lldp.txt")
+            .replace(
+                "Local Interface: GigabitEthernet0/0/0/1",
+                "Local Interface: GigabitEthernet0/0/0/3",
+            )
+            .into_bytes();
+        if !mac {
+            observed.get_mut("interfaces").unwrap().0 = include_str!(
+                "../fixtures/iosxr/interfaces.txt"
+            )
+            .replace(
+                "  Hardware is GigabitEthernet, address is 0000.5e00.5330 (bia 0000.5e00.5330)\n",
+                "",
+            )
+            .into_bytes();
+        }
+        let mut inputs = vec![Input::Iosxr {
+            name: "pe1".into(),
+            config: CONFIG.to_vec(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections: observed,
+        }];
+        if peer {
+            inputs.push(Input::Nxos {
+                name:"core1".into(),
+                config:b"hostname core1\nvlan 10\ninterface Ethernet1/2\n switchport\n switchport access vlan 10\n no shutdown\n".to_vec(),
+                file:"core1/config".into(),
+                collected:Collected::default(),
+                sections:BTreeMap::from([("interfaces".into(),(br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/2","admin_state":"up","state":"up"}]}}"#.to_vec(),"core1/interfaces".into()))]),
+            });
+        }
+        let e = assemble(inputs);
+        let port = ("pe1".to_string(), "GigabitEthernet0/0/0/3".to_string());
+        assert_eq!(e.links.contains_key(&port), peer, "{:?}", e.notes);
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        if peer && mac {
+            assert!(
+                a.branches().all(|b| b
+                    .steps
+                    .iter()
+                    .any(|s| s.function.as_str().starts_with("core1/"))),
+                "{:?}",
+                show(&a)
+            );
+        } else if peer {
+            let (kind, steps) = only(&a);
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "no MAC"), "{steps:?}");
+        } else {
+            assert_eq!(only(&a).0, VerdictKind::Exit);
+        }
+    }
+}

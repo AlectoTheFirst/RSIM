@@ -128,9 +128,36 @@ fn db_prefixes(
     reach: &GapReach,
     gap_area: Option<rsim_routing::ospf::AreaId>,
 ) -> Vec<(Prefix, rsim_core::SourceSpan)> {
+    prefixes_matching(db, reach, gap_area, false)
+}
+
+/// A non-backbone area contributes its own networks to summary routes.
+/// The backbone also carries summaries received from other areas.
+pub(crate) fn summary_sources(
+    db: &Database,
+    area: rsim_routing::ospf::AreaId,
+) -> impl Iterator<Item = Prefix> {
+    prefixes_matching(db, &GapReach::All, Some(area), true)
+        .into_iter()
+        .map(|(prefix, _)| prefix)
+}
+
+fn prefixes_matching(
+    db: &Database,
+    reach: &GapReach,
+    gap_area: Option<rsim_routing::ospf::AreaId>,
+    summary: bool,
+) -> Vec<(Prefix, rsim_core::SourceSpan)> {
     let mut out = Vec::new();
     for lsa in db.iter_lsas() {
         if lsa.expired() {
+            continue;
+        }
+        if summary
+            && (matches!(lsa.lsa_type, LsaType::External | LsaType::NssaExternal)
+                || (lsa.lsa_type == LsaType::Summary
+                    && !lsa.area.is_some_and(|a| a.is_unspecified())))
+        {
             continue;
         }
         let area_match = gap_area.is_none() || lsa.area.is_none() || lsa.area == gap_area;
@@ -464,7 +491,8 @@ impl OspfRoutes {
     }
 
     /// The prefixes of the computed routes of the VRF `vrf` in an area of
-    /// `differs`, and of each external route when `differs` has the VRF.
+    /// `differs`, of summaries that could cross that area, and of
+    /// each external route when `differs` has the VRF.
     pub fn in_areas(
         &self,
         differs: &crate::scenario::OspfDiffers,
@@ -485,7 +513,20 @@ impl OspfRoutes {
                     for route in &calc.routes {
                         let external =
                             matches!(route.path_type, PathType::External1 | PathType::External2);
+                        // A type 3's area is where the ABR flooded it. The
+                        // advertised cost can depend on a different area.
+                        let summary = route.path_type == PathType::InterArea
+                            && scope.as_ref().is_some_and(|s| {
+                                // Prefixes sort by address, then length. The
+                                // first at or after this summary is the first
+                                // possible covered source.
+                                s.summary_prefixes
+                                    .range(route.prefix..)
+                                    .next()
+                                    .is_some_and(|net| route.prefix.contains(net.addr()))
+                            });
                         if external
+                            || summary
                             || route.area.is_some()
                                 && route.area == scope.as_ref().and_then(|s| s.area)
                         {

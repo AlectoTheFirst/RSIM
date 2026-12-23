@@ -150,8 +150,8 @@ pub struct State {
     /// The kept field `chassis_id` of the version section, used to identify
     /// the Nexus platform family (e.g. Nexus 9000 vs Nexus 7000).
     pub chassis_id: Option<String>,
-    /// Version and chassis spans supporting an empty interface ACL permit.
-    pub empty_acl_permit: Vec<SourceSpan>,
+    /// Version and chassis spans for the Nexus 9000 ACL and NAT rules.
+    pub n9k_release: Vec<SourceSpan>,
     /// The state of the vPC domain, if the section is in the snapshot.
     pub vpc: Option<VpcState>,
     /// The members of the section `bundle_members`, if it is in the
@@ -965,16 +965,16 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             && let Some((key, release)) = ["nxos_ver_str", "sys_ver_str"]
                 .into_iter()
                 .find_map(|k| text(&v, k).map(|release| (k, release)))
-            && super::profile::permits_empty_acl(id, release)
+            && super::profile::documented_n9k(id, release)
             && let Ok(doc) = crate::read_json(&sections["version"].0)
         {
             for name in [key, "chassis_id"] {
                 if let Some(s) = doc.root.get(name) {
-                    st.empty_acl_permit
+                    st.n9k_release
                         .push(SourceSpan::new(file, s.first_line, s.last_line));
                 }
             }
-            st.empty_acl_permit.dedup();
+            st.n9k_release.dedup();
         }
     }
     st

@@ -53,6 +53,9 @@ fn base() -> BTreeMap<String, Value> {
         .map(|s| (s.to_string(), fixture(s)))
         .collect();
     m.insert("edge_state".into(), fixture("edges"));
+    // These controls model an available hub. Held modules are exercised
+    // separately with the original freshness flag.
+    m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
     m
 }
 
@@ -2342,4 +2345,167 @@ fn a_failed_enterprise_read_keeps_its_edges_and_gives_unknown() {
     }
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wan_packet_outside_the_services_has_one_result_with_and_without_inbound_rules() {
+    for enabled in [true, false] {
+        for unrelated in [true, false] {
+            let mut m = direct_sections(true);
+            let firewall = &mut m.get_mut("profiles").unwrap()[0]["modules"][3]["data"];
+            firewall["firewall_enabled"] = json!(enabled);
+            firewall["services"] = json!({"ssh":{"enabled":false}});
+            if !unrelated {
+                firewall["inbound"] = json!([]);
+            }
+            let t = twin(&m);
+            for (proto, port, expected) in [
+                (rsim_core::PROTO_UDP, 9000, VerdictKind::Deliver),
+                (PROTO_TCP, 22, VerdictKind::Drop),
+            ] {
+                let a = wan_service(&t, "198.51.100.200", proto, port);
+                assert_eq!(
+                    a.verdict().map(Verdict::kind),
+                    Some(expected),
+                    "{enabled} {unrelated} {port} {:?}",
+                    functions(&a, 0)
+                );
+                has(&functions(&a, 0), &format!("{BR}/edge-access"));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_snmp_check_uses_the_port_and_the_sources_of_the_snmp_settings() {
+    for edge in [true, false] {
+        let mut m = direct_sections(true);
+        let allowed = "198.51.100.201";
+        let agent = json!({"snmpv2c":{"enabled":true, "port":1161,"allowAnyIp":false,"allowedIps":[allowed]}});
+        m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["services"] =
+            json!({"snmp":{"enabled":true, "allowSelectedIp":[allowed,"198.51.100.200"]}});
+        if edge {
+            branch_module(&mut m, 0)["snmp"] = agent;
+        } else {
+            branch_module(&mut m, 0)
+                .as_object_mut()
+                .unwrap()
+                .remove("snmp");
+            m.get_mut("profiles").unwrap()[0]["modules"][0]["data"]["snmp"] = agent;
+        }
+        sync_state(&mut m);
+        let t = twin(&m);
+        for (src, port, expected) in [
+            (allowed, 1161, VerdictKind::Deliver),
+            ("198.51.100.200", 1161, VerdictKind::Drop),
+            ("198.51.100.202", 1161, VerdictKind::Drop),
+            (allowed, 161, VerdictKind::Drop),
+        ] {
+            let a = wan_service(&t, src, rsim_core::PROTO_UDP, port);
+            assert_eq!(
+                a.verdict().map(Verdict::kind),
+                Some(expected),
+                "{edge} {src} {port} {:?}",
+                functions(&a, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn two_static_routes_of_one_prefix_with_different_costs_do_not_share_the_load() {
+    for reverse in [true, false] {
+        for cost in [10, 0] {
+            let mut m = base();
+            open_firewall(&mut m);
+            no_lan_bgp(&mut m);
+            let rows = branch_module(&mut m, 0)["segments"][0]["routes"]["static"]
+                .as_array_mut()
+                .unwrap();
+            let mut other = rows[0].clone();
+            rows[0]["cost"] = json!(0);
+            other["gateway"] = json!("10.9.9.3");
+            other["cost"] = json!(cost);
+            rows.push(other);
+            if reverse {
+                rows.reverse();
+            }
+            sync_state(&mut m);
+            let t = twin(&m);
+            let a = run(&t, "10.50.1.1");
+            let branches: Vec<_> = a.branches().collect();
+            assert_eq!(branches.len(), if cost == 0 { 2 } else { 1 });
+            assert!(
+                branches
+                    .iter()
+                    .any(|b| b.steps.iter().any(|s| s.reason.detail.contains("10.9.9.2")))
+            );
+            assert_eq!(
+                branches
+                    .iter()
+                    .any(|b| b.steps.iter().any(|s| s.reason.detail.contains("10.9.9.3"))),
+                cost == 0
+            );
+        }
+    }
+}
+
+#[test]
+fn a_held_edge_module_cannot_supply_a_live_overlay_path() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    let mut paths = Vec::new();
+    for stale in [false, true, false] {
+        m.get_mut("edge_modules").unwrap()["e-br"]["_freshness"] =
+            json!({"modules":{"stale":stale}});
+        let t = twin(&m);
+        let a = run(&t, "10.20.20.10");
+        if stale {
+            assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Unknown));
+            assert!(
+                a.branches().flat_map(|b| b.steps).any(
+                    |s| s.reason.detail.contains("stale") && s.reason.detail.contains("module")
+                )
+            );
+            has(
+                &functions(&run(&t, "10.50.1.1"), 0),
+                &format!("{BR}/nexthop"),
+            );
+        } else {
+            paths.push(functions(&a, 0));
+        }
+    }
+    assert_eq!(paths[0], paths[1]);
+    has(&paths[0], &format!("{HUB}/vcmp/decap"));
+}
+
+#[test]
+fn an_unhandled_key_of_a_wan_link_affects_only_its_tunnels() {
+    for link in ["l-br-mpls", "l-br-dia"] {
+        let mut m = base();
+        open_firewall(&mut m);
+        no_lan_bgp(&mut m);
+        edge_rules(
+            &mut m,
+            json!([{
+                "name":"only","ruleLogicalId":"only",
+                "match":{"dip":"10.20.20.0","dsm":"255.255.255.0","proto":6},
+                "action":{"edge2EdgeRouteAction":{"linkPolicy":"fixed","wanlink":link}}
+            }]),
+        );
+        m.get_mut("edge_modules").unwrap()["e-br"]["WAN"]["data"]["links"][0]["vlanId"] =
+            json!(100);
+        let t = twin(&m);
+        let a = run(&t, "10.20.20.10");
+        if link == "l-br-mpls" {
+            let v = a.verdict().unwrap();
+            assert!(
+                matches!(v, Verdict::Unknown(_)) && detail(v).contains("attachment"),
+                "{v:?}"
+            );
+        } else {
+            has(&functions(&a, 0), &format!("{HUB}/vcmp/decap"));
+        }
+    }
 }

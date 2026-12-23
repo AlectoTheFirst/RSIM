@@ -107,8 +107,19 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked
+      - name: Lint the routing calibration workloads
+        run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
+      - name: Verify the EVPN packet path with one host per leaf
+        env:
+          RSIM_ROUTING_CASE: evpn
+          RSIM_ROUTING_EVPN_REDUNDANT: "1"
+          RSIM_ROUTING_EVPN_PACKETS: "1"
+          RSIM_ROUTING_SPEAKERS: "10"
+          RSIM_ROUTING_VRFS: "1"
+          RSIM_ROUTING_ROWS: "8"
+        run: cargo bench --profile dev -p rsim-routing --locked --bench routing --features bgp-metrics
       - name: No test helper crates in the product
         run: |
           if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then

@@ -3368,3 +3368,180 @@ fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() 
     assert!(!unhandled(&assemble(build(Some("down")))));
     assert!(unhandled(&assemble(build(None))));
 }
+
+// R1 (r1) reaches ABRs A and B (r2, r3) through area 1. X and Y
+// (r4, r5) are in the backbone. X advertises the destination LAN.
+fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
+    use rsim_ingest::{nxos, route_tables::RouteTables, source::SourceFile};
+    use rsim_routing::ospf::build::{RouterInput, build};
+    use std::fmt::Write as _;
+
+    let mut devices = Vec::new();
+    let mut observations = BTreeMap::new();
+    let target = "203.0.113.0/26";
+    for n in 1..=5 {
+        let name = format!("r{n}");
+        let mut d = triangle::Device {
+            name: name.clone(),
+            config: format!("hostname {name}\nfeature ospf\n"),
+            lldp: String::new(),
+            routes: vec![],
+            links: vec![],
+            arp: vec![],
+        };
+        let mut rows = vec![];
+        // Endpoints and costs in each direction, then the area.
+        for (i, ((a, ap, ac), (b, bp, bc), area)) in [
+            ((1, 1, 10), (2, 1, 10), 1),
+            ((1, 2, 5), (3, 1, 5), 1),
+            ((2, 2, 10), (4, 1, 10), 0),
+            ((3, 2, 20), (4, 2, 20), 0),
+            ((2, 4, 5), (5, 1, 5), 0),
+            ((5, 2, config_cost), (4, 4, 6), 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let subnet = 4 * i;
+            let (port, cost, far, fp, own, remote) = if n == a {
+                (ap, ac, b, bp, subnet + 1, subnet + 2)
+            } else if n == b {
+                (bp, bc, a, ap, subnet + 2, subnet + 1)
+            } else {
+                continue;
+            };
+            let iface = format!("Ethernet1/{port}");
+            writeln!(d.config, "interface {iface}\n  no switchport\n  ip address 198.51.100.{own}/30\n  ip ospf network point-to-point\n  ip ospf cost {cost}\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
+            d.routes.push((
+                format!("198.51.100.{subnet}/30"),
+                "direct".into(),
+                None,
+                Some(iface.clone()),
+            ));
+            d.routes.push((
+                format!("198.51.100.{own}/32"),
+                "local".into(),
+                None,
+                Some(iface.clone()),
+            ));
+            d.links.push((iface.clone(), triangle::mac(n, port)));
+            d.arp.push((
+                iface,
+                format!("198.51.100.{remote}"),
+                triangle::mac(far, fp),
+            ));
+            rows.push(serde_json::json!({"l_port_id": format!("Eth1/{port}"), "sys_name": format!("r{far}"), "chassis_id": format!("0000.5e00.53{far}0"), "port_id":format!("Ethernet1/{fp}")}));
+        }
+        if n == 1 || n == 4 {
+            let (net, area) = if n == 1 { (64, 1) } else { (0, 0) };
+            let addr = net + 1;
+            writeln!(d.config, "interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{addr}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
+            d.routes.push((
+                format!("203.0.113.{net}/26"),
+                "direct".into(),
+                None,
+                Some("Ethernet1/3".into()),
+            ));
+            d.routes.push((
+                format!("203.0.113.{addr}/32"),
+                "local".into(),
+                None,
+                Some("Ethernet1/3".into()),
+            ));
+            d.links.push(("Ethernet1/3".into(), triangle::mac(n, 3)));
+            d.arp.push((
+                "Ethernet1/3".into(),
+                format!("203.0.113.{}", net + 10),
+                format!("00:00:5e:00:53:a{n}"),
+            ));
+        }
+        let via = match n {
+            1 => Some((2, 1)),
+            2 => Some((10, 2)),
+            3 => Some((14, 2)),
+            5 if advertised_cost < 15 => Some((22, 2)),
+            5 => Some((17, 1)),
+            _ => None,
+        };
+        if let Some((hop, port)) = via {
+            d.routes.push((
+                target.into(),
+                "ospf-1".into(),
+                Some(format!("198.51.100.{hop}")),
+                Some(format!("Ethernet1/{port}")),
+            ));
+        }
+        writeln!(d.config, "router ospf 1\n  router-id 192.0.2.{n}").unwrap();
+        d.lldp = serde_json::json!({"TABLE_nbor_detail":{"ROW_nbor_detail":rows}}).to_string();
+        let doc = nxos::read_text(d.config.as_bytes());
+        let cfg = nxos::read(&doc, &nxos::table(&RouteTables::default()));
+        let mut observed = nxos::ospf_config::read(&doc, &cfg, SourceFile::new("observed"));
+        if n == 5 {
+            observed.processes[0]
+                .interfaces
+                .iter_mut()
+                .find(|f| f.name == "Ethernet1/2")
+                .unwrap()
+                .cost = Some(advertised_cost);
+        }
+        observations.insert(
+            name,
+            RouterInput::new(observed, rsim_routing::Platform::Nxos),
+        );
+        devices.push(d);
+    }
+    // Only Y's database is collected. Areas at R1 have no discrepancy.
+    let mut dbs = build(&observations).databases;
+    let mut inputs = inputs_of(devices);
+    let Input::Nxos { collected, .. } = &mut inputs[4] else {
+        unreachable!()
+    };
+    let db = dbs
+        .remove(&("r5".into(), "default".into(), Version::V2, "1".into()))
+        .unwrap();
+    collected.ospf = Some(DeviceOspf::built(vec![db]));
+    inputs
+}
+
+#[test]
+fn an_inter_area_route_through_a_differing_area_is_unknown() {
+    // Before the cut A costs 10+10 against B's 5+20. Afterwards A
+    // costs 10+5+6 or 10+5+50. The common LAN cost cancels out.
+    let cut = Layer::parse("link-down r2:Ethernet1/2").unwrap();
+    let query = |t: &Twin| run_from(t, "r1", "203.0.113.74", "203.0.113.10");
+    for (config, observed, expected) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
+        let inputs = two_area_inputs(config, observed);
+        let base = assemble(inputs.clone());
+        assert_eq!(
+            all_match(&base),
+            config == observed,
+            "{:?}",
+            base.ospf_guard
+        );
+        assert!(
+            base.guard["r1"]
+                .iter()
+                .any(|r| r.prefix.to_string() == "203.0.113.0/26"
+                    && r.category == rsim_guard::Category::Match)
+        );
+        assert_eq!(path(&query(&twin(base))).0, ["r1", "r2", "r4"]);
+        let answer = query(&ospf_scenario(inputs, std::slice::from_ref(&cut)));
+        if config == observed {
+            assert_eq!(path(&answer).0[1], expected, "{:?}", text(&answer));
+        } else {
+            assert_eq!(
+                path(&answer),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&answer)
+            );
+            assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+            assert!(
+                !answer
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .any(|s| s.rib_guard == rsim_core::RibGuardFlag::MatchesCollected)
+            );
+        }
+    }
+}

@@ -1913,6 +1913,7 @@ fn lsa_rank(e: &NetEntry) -> (u8, Reverse<u32>) {
 fn externals(
     cx: &Cx<'_>,
     out: &mut Out,
+    abr: bool,
     attached: &[AreaId],
     table: &mut BTreeMap<Prefix, NetEntry>,
     routers: &RouterTable,
@@ -1954,6 +1955,15 @@ fn externals(
             continue;
         };
         if lsa.adv_router == cx.root || lsa.expired() || *metric >= LS_INFINITY {
+            continue;
+        }
+        // RFC 3101 2.5 step 3. A border router must not learn a
+        // non-propagating default from another border router.
+        if abr
+            && lsa.lsa_type == LsaType::NssaExternal
+            && prefix.len() == 0
+            && (!*p_bit || lsa.area.is_some_and(|a| cx.db.no_summary.contains(&a)))
+        {
             continue;
         }
         if table
@@ -2193,8 +2203,77 @@ fn tables(
     for area in summary_areas {
         inter_area(cx, out, area, &mut table, &mut routers);
     }
-    externals(cx, out, attached, &mut table, &routers);
+    if abr && !cx.db.virtual_link_endpoints.is_empty() {
+        let transit = cx
+            .db
+            .virtual_link_endpoints
+            .iter()
+            .filter_map(|(a, rid)| {
+                (*a != BACKBONE && trees.get(a)?.router(*rid).is_some()).then_some(*a)
+            })
+            .collect::<BTreeSet<_>>();
+        transit_summaries(cx, &transit, &mut table, &mut routers);
+    }
+    externals(cx, out, abr, attached, &mut table, &routers);
     (table, routers, abr)
+}
+
+/// RFC 2328 16.3. A transit area can improve a route through the
+/// backbone. It cannot change the path type or introduce a destination.
+fn transit_summaries(
+    cx: &Cx<'_>,
+    transit: &BTreeSet<AreaId>,
+    table: &mut BTreeMap<Prefix, NetEntry>,
+    routers: &mut RouterTable,
+) {
+    for lsa in cx.db.iter_lsas() {
+        let Some(area) = lsa.area else { continue };
+        if !transit.contains(&area) || lsa.adv_router == cx.root || lsa.expired() {
+            continue;
+        }
+        let Some(border) = routers
+            .get(&lsa.adv_router)
+            .and_then(|paths| paths.get(&area))
+            .cloned()
+        else {
+            continue;
+        };
+        match &lsa.body {
+            Body::Summary { prefix, metric } if *metric < LS_INFINITY => {
+                let Some(path) = table.get_mut(prefix) else {
+                    continue;
+                };
+                let cost = border.cost.saturating_add(*metric);
+                if path.area != Some(BACKBONE) || cost > path.cost {
+                    continue;
+                }
+                if cost < path.cost {
+                    path.cost = cost;
+                    path.hops.clear();
+                    path.direct = false;
+                    path.advertising_router = Some(lsa.adv_router);
+                }
+                path.hops.extend(border.hops);
+                path.spans.insert(lsa.span.clone());
+            }
+            Body::AsbrSummary { router, metric } if *metric < LS_INFINITY => {
+                let Some(path) = routers
+                    .get_mut(router)
+                    .and_then(|paths| paths.get_mut(&BACKBONE))
+                else {
+                    continue;
+                };
+                let cost = border.cost.saturating_add(*metric);
+                if cost < path.cost {
+                    path.cost = cost;
+                    path.hops = border.hops;
+                } else if cost == path.cost {
+                    path.hops.extend(border.hops);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The context of the calculation of the router `router_id` over `db`.

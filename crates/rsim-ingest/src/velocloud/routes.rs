@@ -73,6 +73,8 @@ pub struct Counts {
 pub struct OverlayTable {
     pub rows: Vec<OverlayRow>,
     pub counts: Counts,
+    /// Preferred exits that cannot establish a route in their forwarding scope.
+    pub incomplete: Vec<(Prefix, Option<u32>, String, rsim_core::SourceSpan)>,
 }
 
 /// A prefix `address/length`; the host bits are cleared.
@@ -120,10 +122,24 @@ pub fn overlay(root: J<'_>, edges: &BTreeMap<u64, String>, segments: &[Segment])
         let tail = split.map(|(_, t)| t);
         for (bucket, preferred) in [("preferredExits", true), ("eligableExits", false)] {
             for e in record.list(bucket) {
-                if !e
-                    .str("exitType")
-                    .is_some_and(|x| x.eq_ignore_ascii_case("EDGE"))
-                {
+                let segment_field = e
+                    .get("segmentId")
+                    .or_else(|| route.and_then(|r| r.get("segmentId")));
+                let segment = match segment_field {
+                    Some(value) => int(value.v).and_then(|n| u32::try_from(n).ok()),
+                    None => match tail {
+                        Some(s) => s.trim().parse::<u32>().ok(),
+                        None => Some(global),
+                    },
+                };
+                let Some(kind) = e.str("exitType") else {
+                    if preferred && !withheld(e) {
+                        t.incomplete
+                            .push((p, segment, "exitType missing".into(), e.span()));
+                    }
+                    continue;
+                };
+                if !kind.eq_ignore_ascii_case("EDGE") {
                     t.counts.router += 1;
                     continue;
                 }
@@ -142,19 +158,14 @@ pub fn overlay(root: J<'_>, edges: &BTreeMap<u64, String>, segments: &[Segment])
                 if edge.is_none() {
                     t.counts.no_edge += 1;
                 }
-                let seg = |v: Option<i64>| v.and_then(|n| u32::try_from(n).ok());
-                let named = seg(e.int("segmentId"))
-                    .or_else(|| seg(route.and_then(|r| r.int("segmentId"))))
-                    .or_else(|| tail.and_then(|x| x.trim().parse().ok()));
-                let segment = match named {
-                    Some(n) => {
-                        if !segments.iter().any(|s| s.id == n) {
-                            t.counts.other_segment += 1;
-                        }
-                        n
-                    }
-                    None => global,
+                let Some(segment) = segment else {
+                    t.incomplete
+                        .push((p, None, "invalid segment".into(), e.span()));
+                    continue;
                 };
+                if !segments.iter().any(|s| s.id == segment) {
+                    t.counts.other_segment += 1;
+                }
                 let kind = match e.str("type").map(str::to_ascii_uppercase).as_deref() {
                     Some("CONNECTED") => ExitKind::Connected,
                     Some("STATIC") => ExitKind::Static,

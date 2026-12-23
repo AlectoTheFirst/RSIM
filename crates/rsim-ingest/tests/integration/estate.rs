@@ -4825,3 +4825,165 @@ fn repeated_unifi_device_labels_are_scoped_by_site_and_mac() {
         assert_eq!(guest_to_h1(e), delivered_to_h1());
     }
 }
+
+/// A fresh router with a directly connected, resolved default next hop.
+/// Only the ingress, the WAN, and an independent access route are relevant.
+fn wan_router() -> Vec<Input> {
+    let mut inputs = inputs_from(VYOS, |_, b| b, vec![], vec![]);
+    inputs.truncate(1);
+    let Input::Vyos { collected: col, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
+    col.routes[0] = RouteRow {
+        next_hop: Some("203.0.113.140".into()),
+        ..route("0.0.0.0/0", "static", "eth1")
+    };
+    col.routes.push(route("198.18.1.0/24", "static", "pppoe0"));
+    col.neighbours.push(NeighbourRow {
+        interface: "eth1".into(),
+        ip: "203.0.113.140".into(),
+        mac: Some("00:00:5e:00:53:40".into()),
+        state: Some("REACHABLE".into()),
+        span: row_span("r1", "neighbours", "b3", 1),
+    });
+    let mut wan = link("eth1", None);
+    wan.mac = Some("00:00:5e:00:53:39".into());
+    col.links.push(wan);
+    inputs
+}
+
+fn through_wan(t: &Twin, destination: &str) -> Answer {
+    let h = Header::request(ip("192.0.2.200"), ip(destination), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("r1", "eth0")
+                .without_reply(),
+        )
+        .unwrap()
+}
+
+fn failed_router(vendor: &str, old: Option<&[u8]>) -> Vec<Input> {
+    use rsim_store::{
+        Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+    };
+    use rsim_test_support::fixture_store::{Os, random};
+    let dir = std::env::temp_dir().join(format!("rsim-wan-{}", u64::from_le_bytes(random())));
+    let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
+    let mut writer = store.begin(1000).unwrap();
+    let blob = old.map(|b| store.put_blob(b, &mut Os).unwrap());
+    let error = "private device failure text".to_string();
+    writer
+        .add(DeviceUpdate {
+            device: "d".into(),
+            vendor: vendor.into(),
+            collected_at: 2,
+            sections: vec![SectionEntry {
+                name: "config".into(),
+                command: "config".into(),
+                class: Class::Configuration,
+                format: if vendor == "vyos" {
+                    Format::Json
+                } else {
+                    Format::Text
+                },
+                change_hash: blob,
+                blob,
+                status: if blob.is_some() {
+                    SectionStatus::Old { error }
+                } else {
+                    SectionStatus::Missing { error }
+                },
+                collected_at: blob.map(|_| 1),
+            }],
+            tables: BTreeMap::new(),
+            management_address: None,
+            ssh_host_key: None,
+            other_names: Vec::new(),
+            ha: HaSetting::None,
+        })
+        .unwrap();
+    writer.prepare().unwrap().unwrap().publish().unwrap();
+    let snapshot = store.latest().unwrap().unwrap();
+    let inputs = rsim_ingest::estate::inputs(&store, &snapshot).unwrap().0;
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+    inputs
+}
+
+#[test]
+fn a_virtual_address_of_a_stale_device_blocks_the_exit_to_it() {
+    for (vendor, old) in [
+        ("iosxe", b"hostname d\ninterface Vlan100\n ip address 203.0.113.141 255.255.255.128\n standby 1 ip 203.0.113.140\n!\n".as_slice()),
+        ("vyos", br#"{"interfaces":{"ethernet":{"eth0":{"address":"203.0.113.141/25"}}},"high-availability":{"vrrp":{"group":{"lab":{"address":{"203.0.113.140/25":{}},"interface":"eth0","vrid":"1"}}}}}"#.as_slice()),
+    ] {
+        let mut inputs = wan_router();
+        inputs.extend(failed_router(vendor,Some(old)));
+        let t = assemble(inputs).builder.build().unwrap();
+        let a = through_wan(&t,"198.18.0.1");
+        assert!(matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::NotCollected
+            && r.detail.contains("203.0.113.140") && r.detail.contains("d: configuration is stale")
+            && !r.detail.contains("private")), "{vendor} {:?}", a.verdict());
+        assert!(matches!(through_wan(&t,"198.18.1.1").verdict(), Some(Verdict::Exit(_))));
+    }
+    let t = assemble(wan_router()).builder.build().unwrap();
+    assert!(matches!(
+        through_wan(&t, "198.18.0.1").verdict(),
+        Some(Verdict::Exit(_))
+    ));
+}
+
+#[test]
+fn a_link_down_next_to_an_unavailable_device_builds_and_takes_down_the_port() {
+    let old = br#"{"system":{"host-name":"d"},"interfaces":{"ethernet":{"eth0":{"address":"203.0.113.140/25"}}}}"#;
+    for history in [Some(old.as_slice()), None] {
+        let mut inputs = wan_router();
+        let Input::Vyos { collected: col, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        col.lldp = Some(Ok(vec![rsim_ingest::links::Neighbour {
+            port: "eth1".into(),
+            name: Some("d".into()),
+            remote_port: Some("eth0".into()),
+            chassis: None,
+            port_mac: None,
+            span: row_span("r1", "lldp", "b5", 0),
+        }]));
+        inputs.extend(failed_router("vyos", history));
+        let base = assemble(inputs.clone());
+        assert_eq!(
+            base.links[&("r1".into(), "eth1".into())],
+            [("d".into(), "eth0".into())]
+        );
+        let t = base.builder.build().unwrap();
+        let a = through_wan(&t, "198.18.0.1");
+        assert!(
+            matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::NotCollected
+            && r.detail.contains("d: configuration")),
+            "{:?}",
+            a.verdict()
+        );
+        let build = |layer: &str| {
+            assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[Layer::parse(layer).unwrap()],
+            )
+        };
+        let e = build("link-down r1:eth1").unwrap();
+        let t = e.builder.build().unwrap();
+        assert!(t.function(&FunctionId::new("d/unavailable/eth0")).is_some());
+        let a = through_wan(&t, "198.18.0.1");
+        assert!(!matches!(a.verdict(), Some(Verdict::Exit(_))));
+        assert!(a.branches().all(|b| {
+            b.steps
+                .iter()
+                .all(|s| s.function.as_str() != "d/unavailable/eth0")
+        }));
+        assert!(build("link-down r1:eth99").is_err());
+    }
+}

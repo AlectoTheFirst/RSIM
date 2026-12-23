@@ -917,3 +917,45 @@ fn a_provider_port_takes_the_fabric_port_of_its_external_id() {
         ]
     );
 }
+
+#[test]
+fn the_cables_of_a_port_channel_to_a_fabric_port_fold_into_1_link() {
+    let provider = with(
+        device("pc-1"),
+        &[
+            ("is_provider_port", json!(true)),
+            ("external_id", json!("EQX-PORT-1")),
+        ],
+    );
+    let b = branch(
+        json!([device("rtr1"), provider]),
+        json!([]),
+        json!([
+            cable("c1", iface("rtr1", "Ethernet1/1"), iface("pc-1", "port1")),
+            cable("c2", iface("rtr1", "Ethernet1/2"), iface("pc-1", "port2")),
+        ]),
+    );
+    let account = Summary {
+        fabric_ports: vec![FabricPortName {
+            port: "port/uuid-1".into(),
+            name: "EQX-PORT-1".into(),
+            cross_connects: Vec::new(),
+        }],
+        ..Summary::default()
+    };
+    let router = switch(
+        "rtr1",
+        &[],
+        &[
+            ("Ethernet1/1", "port-channel10"),
+            ("Ethernet1/2", "port-channel10"),
+        ],
+    );
+    let s = summaries(vec![("eqx", account), ("rtr1", router)]);
+    let c = cables(&b, &s);
+    assert!(c.notes.is_empty(), "{:?}", c.notes);
+    assert_eq!(c.links.len(), 1);
+    assert_eq!(port(&c.links[0].a), ("eqx", "port/uuid-1"));
+    assert_eq!(port(&c.links[0].b[0]), ("rtr1", "port-channel10"));
+    assert_eq!(c.links[0].cables.len(), 2);
+}

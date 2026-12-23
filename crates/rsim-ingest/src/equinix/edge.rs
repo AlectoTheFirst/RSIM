@@ -495,7 +495,8 @@ pub fn groups(
             let port = PortId::new(&m.port);
             if let Some((d, i)) = m.local {
                 let gate = format!("{}/in", m.port);
-                let op_down = i.fallback_conflict.is_none()
+                let op_down = d.conflict.is_none()
+                    && i.fallback_conflict.is_none()
                     && i.operation_conflict.is_none()
                     && i.operation_status
                         .as_deref()

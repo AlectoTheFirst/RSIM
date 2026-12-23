@@ -438,6 +438,46 @@ mod ingress_names {
     use rsim_topologies::{Dev, generic_router};
 
     #[test]
+    fn long_ingress_names_only_consider_existing_device_and_interface_pairs() {
+        let mut builder = TwinBuilder::new();
+        for (device, interface) in [
+            ("Core/SW1/rack", "Ethernet1/3/4"),
+            ("site/node/host", "tap/0"),
+            ("site/edge/router", "GE/2"),
+            ("Core", "Ethernet1/1"),
+        ] {
+            let d = Dev::new(device, generic_router());
+            builder.add(d.ingress(interface, "vrf", 1));
+            builder.add(d.vrf(&[], "route", 2));
+            builder.add(d.routes("default", &[], 3));
+        }
+        let twin = builder.build().unwrap();
+        let resolve = |text: &str| crate::query::resolve_ingress(&twin, &text.parse().unwrap());
+        for (name, device, interface) in [
+            (
+                "Core/SW1/rack/Ethernet1/3/4",
+                "Core/SW1/rack",
+                "Ethernet1/3/4",
+            ),
+            (
+                "Core%2FSW1%2Frack/Ethernet1/3/4",
+                "Core/SW1/rack",
+                "Ethernet1/3/4",
+            ),
+            ("site/node/host/tap/0", "site/node/host", "tap/0"),
+            ("site/edge/router/GE/2", "site/edge/router", "GE/2"),
+            ("Core/Ethernet1/1", "Core", "Ethernet1/1"),
+        ] {
+            assert_eq!(resolve(name).unwrap(), (device.into(), interface.into()));
+        }
+        let unknown = format!("Core/SW1/{}Ethernet1/3", "rack/".repeat(16_384));
+        assert_eq!(
+            resolve(&unknown).unwrap_err().code,
+            ErrorCode::UnknownIngress
+        );
+    }
+
+    #[test]
     fn path_and_set_queries_require_one_matching_ingress_split() {
         for ambiguous in [false, true] {
             let mut builder = TwinBuilder::new();

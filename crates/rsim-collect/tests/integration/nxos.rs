@@ -1107,3 +1107,36 @@ async fn a_readable_path_count_mismatch_reports_both_counts() {
             .any(|(_, s, d)| s == "rib" && d.contains(detail))
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_version_blob_retains_the_chassis_and_release_used_for_acl_semantics() {
+    for key in ["nxos_ver_str", "sys_ver_str"] {
+        let mut e = env();
+        let reply = fixture("version.json")
+            .replace("HOST", "n1")
+            .replace("nxos_ver_str", key);
+        set(&e.t, "version", &reply);
+        e.c.run_cycle().await.unwrap();
+        assert_eq!(status(&e, "version"), SectionStatus::Fresh);
+        let version: serde_json::Value = serde_json::from_str(&blob(&e, "version")).unwrap();
+        assert_eq!(version["chassis_id"], "Nexus9000 C93180YC-EX chassis");
+        assert_eq!(version[key], "9.3(8)");
+        // The raw answer retains the timer. A timer tick alone must not
+        // hide a later release or chassis change under the change hash.
+        let tick = reply.replace("\"kern_uptm_secs\": 3", "\"kern_uptm_secs\": 4");
+        assert_ne!(tick, reply);
+        set(&e.t, "version", &tick);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+        let upgrade = tick.replace("9.3(8)", "10.4(3)F");
+        set(&e.t, "version", &upgrade);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(blob(&e, "version").contains("10.4(3)F"));
+        let replacement = upgrade.replace("Nexus9000 C93180YC-EX", "Nexus9000 C9364C");
+        set(&e.t, "version", &replacement);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(blob(&e, "version").contains("C9364C"));
+    }
+}

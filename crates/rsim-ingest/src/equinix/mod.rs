@@ -62,6 +62,9 @@ pub fn summary(account: &Account) -> Summaries {
             rsim_core::FunctionId::new(format!("{}/{port}/in", account.device)),
         );
         s.port_spans.insert(port.clone(), p.span.clone());
+        if p.lag_enabled == Some(false) || p.conflict.is_some() {
+            s.unbundled_fabric.insert(port.clone());
+        }
         s.fabric_ports.push(crate::links::FabricPortName {
             port,
             name: p.name.clone(),

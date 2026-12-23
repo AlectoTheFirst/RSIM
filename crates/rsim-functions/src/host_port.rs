@@ -20,6 +20,8 @@ pub enum PortState {
     Down(String),
     /// The host behind the port is not lowered. The text is the reason.
     NotLowered(String),
+    /// The table identifying the host or service was not collected.
+    NotCollected(String),
 }
 
 /// A frame to a host port. `Up` sends a packet to an address of the host to
@@ -139,6 +141,16 @@ impl NetFunction for HostPort {
                 &mut out,
                 self.meta
                     .drop(input.clone(), ReasonCode::Denied, text.clone(), ctx, state),
+            ),
+            PortState::NotCollected(text) => push_nonempty(
+                &mut out,
+                self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::NotCollected,
+                    text.clone(),
+                    ctx,
+                    state,
+                ),
             ),
             PortState::NotLowered(text) => push_nonempty(
                 &mut out,

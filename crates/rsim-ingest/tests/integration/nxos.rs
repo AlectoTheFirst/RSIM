@@ -5366,3 +5366,236 @@ fn a_nexus_9000_unpopulated_interface_acl_permits_only_on_known_releases() {
         }
     }
 }
+
+#[test]
+fn unsupported_nexus_fragment_translation_stops_only_on_a_matching_nat_rule() {
+    use rsim_core::Fragment;
+    let pat = "ip nat inside source static tcp 192.0.2.140 80 198.51.100.9 8080";
+    let static_ip = "ip nat inside source static 192.0.2.141 198.51.100.10";
+    let dynamic = "ip nat inside source list DYNAMIC pool WAN";
+    let config = format!(
+        "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  ip nat inside\n\
+         interface Ethernet1/2\n  no switchport\n  no shutdown\n  ip address 198.51.100.1/30\n  ip nat outside\n\
+         ip access-list DYNAMIC\n  10 permit ip host 192.0.2.142 any\n\
+         ip nat pool WAN 198.51.100.13 198.51.100.13 prefix-length 30\n{pat}\n{static_ip}\n{dynamic}\n"
+    );
+    for version in ["9.3(8)", "10.4(3)F", "10.5(1)", "10.6(1)"] {
+        let mut sections = sections();
+        let info = serde_json::json!({"nxos_ver_str":version,"chassis_id":"Nexus9000 C93180YC-EX"});
+        sections.insert(
+            "version".into(),
+            (info.to_string().into_bytes(), "leaf1/version".into()),
+        );
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        for (ingress, src, sport, dst, dport, proto, rule, translated) in [
+            (
+                "Ethernet1/2",
+                "203.0.113.200",
+                40000,
+                "198.51.100.9",
+                8080,
+                PROTO_TCP,
+                Some(pat),
+                "192.0.2.140",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.140",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                Some(pat),
+                "198.51.100.9",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.142",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                Some(dynamic),
+                "198.51.100.13",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.141",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                None,
+                "198.51.100.10",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.140",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_UDP,
+                None,
+                "192.0.2.140",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.143",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                None,
+                "192.0.2.143",
+            ),
+        ] {
+            let outside = ingress == "Ethernet1/2";
+            let hook = if outside { "leaf1/dnat" } else { "leaf1/snat" };
+            let mut first = Header::request(ip(src), ip(dst), proto)
+                .with_src_port(sport)
+                .with_dst_port(dport);
+            first.fragment = FieldValue::Known(Fragment::First);
+            let mut cases = vec![
+                (
+                    Header::request(ip(src), ip(dst), proto)
+                        .with_src_port(sport)
+                        .with_dst_port(dport),
+                    None,
+                    translated,
+                ),
+                (first.clone(), rule, translated),
+                (first.clone().as_later_fragment(), rule, translated),
+            ];
+            if outside {
+                cases.push((first.with_dst_port(8081), None, dst));
+            }
+            for (header, expected_gap, current) in cases {
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &header)
+                            .with_ingress("leaf1", ingress)
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let path = a.branches().next().unwrap();
+                let step = path
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == hook)
+                    .unwrap();
+                if let Some(binding) = expected_gap {
+                    assert_eq!(
+                        path.verdict.kind(),
+                        VerdictKind::Unknown,
+                        "{:?}",
+                        step.reason
+                    );
+                    assert!(
+                        step.reason.detail.contains("fragmented"),
+                        "{:?}",
+                        step.reason
+                    );
+                    let line = line_of(&config, binding);
+                    assert!(step.provenance.iter().any(|s| s.first_line == line));
+                    assert!(
+                        step.provenance
+                            .iter()
+                            .any(|s| s.file.as_ref() == "leaf1/version")
+                    );
+                } else {
+                    let h = step.output.witness().unwrap().current;
+                    assert_eq!(
+                        if outside { h.dst_ip } else { h.src_ip },
+                        FieldValue::Known(ip(current)),
+                        "{:?}",
+                        step.reason
+                    );
+                    assert!(!step.reason.detail.contains("fragmented"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
+    let a = "ip nat inside source list A pool ONE overload";
+    let b = "ip nat inside source list B pool TWO overload";
+    for (first, next, permitted) in [(a, b, "198.51.100.9"), (b, a, "198.51.100.10")] {
+        let t = small(
+            &[],
+            &format!(
+                "ip nat pool ONE 198.51.100.9 198.51.100.9 prefix-length 30\nip nat pool TWO 198.51.100.10 198.51.100.10 prefix-length 30\n{first}\n{next}\n"
+            ),
+        );
+        for host in ["192.0.2.130", "192.0.2.131"] {
+            let answer = run(&t, "Vlan30", host, "203.0.113.200", PROTO_TCP, 443);
+            let path = answer.branches().next().unwrap();
+            let s = path
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "leaf1/snat")
+                .unwrap();
+            if first == a && host.ends_with(".131") {
+                assert_eq!(path.verdict.kind(), VerdictKind::Unknown);
+                assert!(
+                    s.reason
+                        .detail
+                        .contains("a deny of a NAT ACL before another NAT rule")
+                );
+            } else {
+                let w = s.output.witness().unwrap();
+                assert_eq!(w.original.src_ip, FieldValue::Known(ip(host)));
+                assert_eq!(w.current.src_ip, FieldValue::Known(ip(permitted)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
+    let text = std::str::from_utf8(CONFIG).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let config = format!("{}{}", &text[..start], &text[end..]);
+    for installed in [false, true] {
+        let mut col = Collected {
+            neighbours: vec![arp("Ethernet1/2", "198.51.100.2", "00:00:5e:00:53:02", 0)],
+            ..Default::default()
+        };
+        if installed {
+            col.routes.push(route(
+                "default",
+                "0.0.0.0/0",
+                "static",
+                "Eth1/2",
+                Some("198.51.100.2"),
+            ));
+        }
+        let t = estate_of(config.as_bytes(), col).builder.build().unwrap();
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&steps, "via 198.51.100.2 on Ethernet1/2"), "{steps:?}");
+        if installed {
+            assert_eq!(kind, VerdictKind::Exit, "{steps:?}");
+        } else {
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "default route not observed"), "{steps:?}");
+        }
+    }
+}

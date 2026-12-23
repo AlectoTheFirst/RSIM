@@ -234,6 +234,15 @@ pub fn fold(
     }
 
     let fabric: BTreeSet<&TwinPort> = providers.values().collect();
+    // A provider object is one virtual Fabric port, potentially backed by
+    // multiple physical cross-connects. Only a single matching customer
+    // bundle can consume those cables.
+    let fabric_bundle = |port: &TwinPort| {
+        fabric.contains(port)
+            && summaries
+                .get(&port.0)
+                .is_some_and(|s| !s.unbundled_fabric.contains(&port.1))
+    };
     let mut done: BTreeSet<&TwinPort> = BTreeSet::new();
     for start in far.keys() {
         if done.contains(start) {
@@ -254,7 +263,7 @@ pub fn fold(
             let fars: Vec<&TwinPort> = far[*p].iter().collect();
             if bundled.contains(*p) {
                 let ok = match fars.as_slice() {
-                    [one] => bundled.contains(*one),
+                    [one] => bundled.contains(*one) || fabric_bundle(one),
                     [x, y] => {
                         bundled.contains(*x) && bundled.contains(*y) && vpc_pair(summaries, x, y)
                     }
@@ -274,7 +283,9 @@ pub fn fold(
                 .iter()
                 .map(|q| paths.get(&ordered(p, q)).map_or(0, Vec::len))
                 .sum();
-            if count > 1 {
+            if count > 1
+                && !(fabric_bundle(p) && matches!(fars.as_slice(), [one] if bundled.contains(*one)))
+            {
                 refused.push(format!(
                     "{}: {count} cables end at the port, no link",
                     text(p)

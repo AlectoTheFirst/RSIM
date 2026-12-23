@@ -1923,7 +1923,7 @@ mod tests {
             let rows = select
                 .select_targets(physical.clone(), &members, SweepUnit::Physical)
                 .unwrap();
-            assert_eq!(rows, [cable.clone()]);
+            assert_eq!(rows, std::slice::from_ref(&cable));
             assert_eq!(combination_count(rows.len(), 1).unwrap(), 1);
         }
         assert_eq!(targets_for(SweepUnit::Both).len(), 3);

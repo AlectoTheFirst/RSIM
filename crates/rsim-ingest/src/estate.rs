@@ -990,12 +990,17 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
+    for (device, manifest) in &snap.devices {
+        if let Some(identity) = Unavailable::read(store, manifest)? {
+            unavailable.insert(device.clone(), identity);
+        }
+    }
     let mut states = if snap
         .devices
         .values()
         .any(|m| matches!(m.vendor.as_str(), "vyos" | "nxos" | "iosxr" | "iosxe"))
     {
-        collected::read_all(store, snap)?
+        collected::read_for_estate(store, snap, &mut unavailable)?
     } else {
         BTreeMap::new()
     };
@@ -1018,8 +1023,7 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 ha: m.ha,
             });
         }
-        if let Some(device_state) = Unavailable::read(store, m)? {
-            unavailable.insert(device.clone(), device_state);
+        if unavailable.contains_key(device) {
             continue;
         }
         for child in Unavailable::children(store, m)? {
@@ -1252,7 +1256,6 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         }
         skipped.extend(stale);
     }
-    collected::retained_ports(store, snap, &mut unavailable)?;
     out.extend(unavailable.into_values().map(Input::Unavailable));
     Ok((out, skipped))
 }
@@ -6470,6 +6473,31 @@ fn assemble_pass(
             }) {
                 continue;
             }
+            // An ABR advertises an area's costs beyond the area where
+            // the LSAs differ. Retain the source prefixes for the AS
+            // component only, with each process's own VRF and ID.
+            let mut prefixes = BTreeSet::new();
+            if area.is_none() {
+                for key in &members {
+                    let Some(areas) = differences.get(key) else {
+                        continue;
+                    };
+                    let (device, vrf, version, process) = key;
+                    let built = routers
+                        .get(device)
+                        .and_then(|r| r.col.ospf.as_ref())
+                        .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
+                        .or_else(|| ios_ospf.get(device));
+                    for o in built.into_iter().chain(collected_ospf.get(device)) {
+                        for db in o.of(*version, vrf).filter(|db| db.process == *process) {
+                            for source in areas.iter().flatten() {
+                                prefixes.extend(crate::ospf::routes::summary_sources(db, *source));
+                            }
+                        }
+                    }
+                }
+            }
+            let summary_prefixes = std::sync::Arc::new(prefixes);
             for (device, vrf, version, process) in members {
                 let scopes = e.ospf_differs.entry(device).or_default();
                 std::sync::Arc::make_mut(scopes).insert((
@@ -6477,6 +6505,7 @@ fn assemble_pass(
                     Some(crate::scenario::OspfScope {
                         process: Some((version, process)),
                         area,
+                        summary_prefixes: summary_prefixes.clone(),
                     }),
                 ));
             }
@@ -6803,10 +6832,11 @@ fn assemble_pass(
         }
     }
     // VyOS and Cisco routers use the same address set to classify exits.
-    let same_addresses = reuse
-        .join
-        .as_deref()
-        .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
+    let same_addresses = reuse.join.as_deref().is_some_and(|h| {
+        h.gateway_causes == gateway_causes
+            && h.addresses == twin_addresses
+            && h.result.internal_peers == joined.internal_peers
+    });
     if let Some((next_hops, result)) = original {
         e.join = Some(std::sync::Arc::new(HeldJoin {
             summaries,
@@ -6887,7 +6917,7 @@ fn assemble_pass(
             &gateway_causes,
             None,
             Some(&col),
-            &pass,
+            joined.internal_peers.get(device),
         );
         let steady = low.steady;
         let added = add_lowering(&mut e, device, low);
@@ -6948,7 +6978,7 @@ fn assemble_pass(
             &gateway_causes,
             Some(&ext),
             Some(col),
-            &ext.pass,
+            joined.internal_peers.get(device),
         );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
@@ -6990,7 +7020,7 @@ fn assemble_pass(
             &gateway_causes,
             Some(&ext),
             None,
-            &ext.pass,
+            joined.internal_peers.get(device),
         );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
@@ -7032,7 +7062,7 @@ fn assemble_pass(
             &gateway_causes,
             Some(&ext),
             None,
-            &ext.pass,
+            joined.internal_peers.get(device),
         );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
@@ -8553,7 +8583,61 @@ fn add_lowering(e: &mut Estate, device: &str, low: vyos::Lowered) -> Added {
     .put(e, device)
 }
 
+/// The exact next hop of an observed, installed main-table default.
+/// For a recursive default the selected row can lack its output interface.
+/// Require the covering path to resolve to this same immediate gateway.
+fn observed_gateway(
+    col: &Collected,
+    vrf: &str,
+    prefix: Prefix,
+    table: &rsim_functions::Fib,
+    hop: &rsim_functions::RouteNextHop,
+    ip: IpAddr,
+    nxos: bool,
+) -> bool {
+    col.routes.iter().any(|r| {
+        if !r.selected
+            || r.active == Some(false)
+            || r.vrf.as_ref() != vrf
+            || r.prefix.value() != Some(prefix)
+            || r.kind.as_deref().is_some_and(|k| k != "forward")
+        {
+            return false;
+        }
+        let Some(gateway) = r.next_hop.as_ref().and_then(|n| {
+            n.value().or_else(|| {
+                let text = n.text();
+                let (addr, suffix) = text.split_once('%')?;
+                if !nxos || suffix != vrf {
+                    return None;
+                }
+                addr.parse().ok()
+            })
+        }) else {
+            return false;
+        };
+        let interface = hop.interface.as_str();
+        if let Some(port) = r.interface.as_deref()
+            && port != interface
+            && (!nxos || nxos::names::new([interface]).resolve(port) != interface)
+        {
+            return false;
+        }
+        gateway == ip
+            || (gateway.is_ipv4() == ip.is_ipv4()
+                && table.lookup(gateway).is_some_and(|(p, group)| {
+                    p.len() != 0
+                        && group
+                            .next_hops
+                            .iter()
+                            .any(|h| h.gateway == Some(ip) && h.interface == hop.interface)
+                }))
+    })
+}
+
 /// Only a gateway of the installed main default can identify an external exit.
+/// IOS-XE and IOS-XR supply the operational RIB directly. VyOS and NX-OS
+/// can also produce a configuration-only FIB, so check the observed rows.
 fn mark_gateways(
     low: &mut vyos::Lowered,
     profile: &rsim_functions::VendorProfile,
@@ -8561,7 +8645,7 @@ fn mark_gateways(
     causes: &BTreeMap<IpAddr, String>,
     ext: Option<&crate::links::External>,
     col: Option<&Collected>,
-    pass: &Pass,
+    internal_peers: Option<&BTreeSet<String>>,
 ) {
     use rsim_functions::{Egress, EgressMode, ExitMark, RouteLookup};
     let Some(vrf) = &profile.default_vrf else {
@@ -8580,8 +8664,9 @@ fn mark_gateways(
         let Some(table) = lookup.tables.get(vrf) else {
             continue;
         };
-        for prefix in ["0.0.0.0/0", "::/0"] {
-            let Some(route) = table.get(&prefix.parse::<Prefix>().expect("default prefix")) else {
+        for text in ["0.0.0.0/0", "::/0"] {
+            let prefix = text.parse::<Prefix>().expect("default prefix");
+            let Some(route) = table.get(&prefix) else {
                 continue;
             };
             for hop in route.next_hops() {
@@ -8590,28 +8675,26 @@ fn mark_gateways(
                     IpAddr::V4(a) => a.is_link_local(),
                     IpAddr::V6(a) => a.is_unicast_link_local(),
                 };
-                let installed = matches!(pass,Pass::Scenario(s) if s.routing)
-                    || col.is_none_or(|c| {
-                        c.routes.iter().any(|r| {
-                            r.selected
-                                && r.active != Some(false)
-                                && r.vrf.as_ref() == vrf.as_str()
-                                && r.prefix.value().is_some_and(|p| {
-                                    p.len() == 0 && p.addr().is_ipv4() == ip.is_ipv4()
-                                })
-                        })
-                    });
-                if let Some(cause) = causes.get(&ip) {
+                if local || prefix.addr().is_ipv4() != ip.is_ipv4() {
+                    continue;
+                }
+                let cause = if let Some(cause) = causes.get(&ip) {
+                    Some(cause.clone())
+                } else if col.is_some_and(|c| {
+                    !observed_gateway(c, vrf.as_str(), prefix, table, hop, ip, ext.is_some())
+                }) {
+                    Some(format!(
+                        "default route not observed in VRF {vrf} via this next hop"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(cause) = cause {
                     refused
                         .entry(hop.interface.clone())
                         .or_default()
-                        .insert(ip, cause.clone());
-                } else if !installed {
-                    refused
-                        .entry(hop.interface.clone())
-                        .or_default()
-                        .insert(ip, "default route not observed in the routing table".into());
-                } else if !local && !addresses.contains(&ip) {
+                        .insert(ip, cause);
+                } else if !addresses.contains(&ip) {
                     gateways
                         .entry(hop.interface.clone())
                         .or_default()
@@ -8620,40 +8703,62 @@ fn mark_gateways(
             }
         }
     }
-    if gateways.is_empty() && refused.is_empty() {
-        return;
-    }
     for f in &mut low.functions {
         let any: &dyn std::any::Any = f.as_ref();
         if let Some(out) = any.downcast_ref::<Egress>()
             && out.mode == EgressMode::Routed
             && out.links.is_empty()
             && !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
-            && (gateways.contains_key(&out.interface) || refused.contains_key(&out.interface))
+            && (out.exit.is_some()
+                || gateways.contains_key(&out.interface)
+                || refused.contains_key(&out.interface))
         {
             let mut out = out.clone();
             let mut external = gateways.get(&out.interface).cloned().unwrap_or_default();
-            if let Some(ext) = ext {
-                if ext
-                    .peers
-                    .get(out.interface.as_str())
-                    .is_some_and(|p| !p.is_empty())
-                    || ext.bridge_links.contains(out.interface.as_str())
-                {
-                    external.clear();
+            let mut unavailable = refused.get(&out.interface).cloned().unwrap_or_default();
+            let interface = out.interface.as_str();
+            let parent = interface
+                .split_once('.')
+                .map_or(interface, |(port, _)| port);
+            let internal = [interface, parent].iter().any(|port| {
+                internal_peers.is_some_and(|ports| ports.contains(*port))
+                    || ext.is_some_and(|e| {
+                        e.peers.get(*port).is_some_and(|v| !v.is_empty())
+                            || e.bridge_links.contains(*port)
+                    })
+            });
+            if internal {
+                let cause = low
+                    .notes
+                    .iter()
+                    .find(|note| {
+                        note.starts_with(&format!("{interface}: ")) && note.ends_with("no link")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        format!("{interface}: internal neighbour observed, link unresolved")
+                    });
+                for ip in std::mem::take(&mut external) {
+                    unavailable.insert(ip, cause.clone());
                 }
-            } else if let Some(ExitMark::DefaultRoute { gateways }) = &out.exit {
-                external.retain(|ip| gateways.contains(ip));
-            } else {
-                external.clear();
+            } else if ext.is_none() {
+                // Keep the VyOS reader's exclusions for local addresses,
+                // WireGuard and other interfaces without a default edge.
+                external.retain(|ip| matches!(&out.exit, Some(ExitMark::DefaultRoute { gateways }) if gateways.contains(ip)));
             }
-            out.exit = match refused.get(&out.interface) {
-                Some(gaps) => Some(ExitMark::GatewayEvidence {
+            for (ip, why) in &unavailable {
+                low.notes.push(format!(
+                    "{interface}: gateway {ip} cannot prove an external handoff, {why}"
+                ));
+            }
+            out.exit = if external.is_empty() && unavailable.is_empty() {
+                None
+            } else {
+                Some(ExitMark::GatewayEvidence {
+                    vrf: vrf.clone(),
                     external,
-                    unavailable: gaps.clone(),
-                }),
-                None if external.is_empty() => None,
-                None => Some(ExitMark::DefaultRoute { gateways: external }),
+                    unavailable,
+                })
             };
             *f = std::sync::Arc::new(out);
         }

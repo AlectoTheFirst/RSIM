@@ -253,7 +253,20 @@ impl Build {
         match to_lsa(version, lsa_type, raw) {
             Ok(lsa) => {
                 self.lsas += 1;
-                self.db(version, &raw.vrf, &raw.process).insert(lsa);
+                let db = self.db(version, &raw.vrf, &raw.process);
+                if version == Version::V2
+                    && lsa_type == LsaType::Router
+                    && let Some(area) = lsa.area
+                    && db.lsas.get(&lsa.key()).is_none_or(|held| lsa.fresher(held))
+                {
+                    let endpoint = (area, lsa.adv_router);
+                    if raw.virtual_link_endpoint && !lsa.expired() {
+                        db.virtual_link_endpoints.insert(endpoint);
+                    } else {
+                        db.virtual_link_endpoints.remove(&endpoint);
+                    }
+                }
+                db.insert(lsa);
             }
             Err(e) => self
                 .unread
@@ -377,6 +390,7 @@ pub(crate) struct RawLsa {
     pub forwarding: Option<String>,
     pub tag: Option<String>,
     pub p_bit: bool,
+    pub virtual_link_endpoint: bool,
     pub router: Option<String>,
     pub link_local: Option<String>,
     pub interface: Option<String>,
@@ -407,6 +421,7 @@ impl RawLsa {
             forwarding: None,
             tag: None,
             p_bit: false,
+            virtual_link_endpoint: false,
             router: None,
             link_local: None,
             interface: None,

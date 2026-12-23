@@ -1492,7 +1492,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                     table: Default::default(),
                     meta,
                     port,
-                    state: PortState::NotLowered(details.join(", ")),
+                    state: PortState::NotCollected(details.join(", ")),
                     addresses: Vec::new(),
                     next: None,
                 });

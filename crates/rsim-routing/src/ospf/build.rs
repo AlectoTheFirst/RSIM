@@ -3370,6 +3370,12 @@ impl<'a> Builder<'a> {
             .collect();
         db.router_id = p.rid;
         db.area_types = p.cfg.areas.iter().map(|(a, x)| (*a, x.kind)).collect();
+        db.no_summary = db
+            .area_types
+            .keys()
+            .copied()
+            .filter(|a| p.no_summary(*a))
+            .collect();
         for a in p.areas() {
             db.area_types.entry(a).or_insert(AreaType::Normal);
         }

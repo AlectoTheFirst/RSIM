@@ -71,7 +71,7 @@ pub(crate) struct L<'a> {
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
     nxos_later: Option<super::profile::LaterMatch>,
-    empty_acl_permit: Vec<SourceSpan>,
+    n9k_release: Vec<SourceSpan>,
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     pub(crate) gates: Vec<(String, SourceSpan)>,
@@ -105,7 +105,7 @@ impl<'a> L<'a> {
             cfg,
             acl6_implicit: cfg.acl6_implicit,
             nxos_later: None,
-            empty_acl_permit: Vec::new(),
+            n9k_release: Vec::new(),
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
@@ -633,7 +633,7 @@ pub fn lower_state(
             .get(*name)
             .is_none_or(|s| s.state == crate::collected::Freshness::Fresh)
     }) {
-        l.empty_acl_permit.clone_from(&st.empty_acl_permit);
+        l.n9k_release.clone_from(&st.n9k_release);
     }
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
@@ -898,7 +898,7 @@ pub fn lower_state(
         )),
         super::vxlan::Plan::None => None,
     };
-    let proved_empty = !l.empty_acl_permit.is_empty();
+    let proved_empty = !l.n9k_release.is_empty();
     let filtering = |bound: &Option<(String, Lines)>, v6: bool| {
         bound
             .as_ref()
@@ -2368,7 +2368,26 @@ impl L<'_> {
         } else {
             None
         };
-        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, tail)
+        let rules = self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, tail);
+        if self.n9k_release.is_empty() {
+            return rules;
+        }
+        let mut out = Vec::new();
+        for rule in rules {
+            if let rsim_functions::RuleBody::Handled {
+                predicate,
+                action: NatAction::Translate { .. } | NatAction::TranslatePool { .. },
+            } = &rule.body
+            {
+                out.extend(self.n9k_fragment_gaps(
+                    &rule.name,
+                    &predicate.upper().fields(),
+                    &rule.spans,
+                ));
+            }
+            out.push(rule);
+        }
+        out
     }
 
     /// The rules of an interface or NAT ACL up to the optional tail.
@@ -2396,7 +2415,7 @@ impl L<'_> {
             format!("ACL {name}")
         };
         if usage != AclUse::Nat
-            && !self.empty_acl_permit.is_empty()
+            && !self.n9k_release.is_empty()
             && empty_interface_acl(self.cfg, name, v6)
             && let Some(action) = permit.as_ref()
         {
@@ -2411,7 +2430,7 @@ impl L<'_> {
             if let Some(acl) = acl {
                 rule = rule.with_span(self.span(acl.lines));
             }
-            rule.spans.extend(self.empty_acl_permit.iter().cloned());
+            rule.spans.extend(self.n9k_release.iter().cloned());
             return vec![rule];
         }
         let Some(acl) = lists.get(name).cloned() else {
@@ -2565,7 +2584,7 @@ impl L<'_> {
         }
         if let Some((name, lines)) = bound6 {
             if dir == "out"
-                && (self.empty_acl_permit.is_empty() || !empty_interface_acl(self.cfg, name, true))
+                && (self.n9k_release.is_empty() || !empty_interface_acl(self.cfg, name, true))
                 && matches!(
                     self.nxos_later,
                     Some(super::profile::LaterMatch::PortPermit {
@@ -2749,7 +2768,12 @@ impl L<'_> {
                                     dst_port: m.1,
                                     ..m.2
                                 };
-                                if let Some(gap) = self.static_fragment_gap(&name, &fields, &span) {
+                                for gap in self.static_fragment_gaps(
+                                    &name,
+                                    &fields,
+                                    &span,
+                                    r.vrf.is_some(),
+                                ) {
                                     rules.push(gap);
                                     scopes.push(scope.clone());
                                 }
@@ -2830,19 +2854,62 @@ impl L<'_> {
         ))
     }
 
-    /// IOS XE 17.x, Virtual Fragmentation Reassembly. NAT enables virtual
-    /// reassembly on both sides. A later fragment alone does not tell us
-    /// which port of this protocol the first fragment carried.
-    fn static_fragment_gap(
+    /// Nexus 9000 Interfaces Configuration Guides, restrictions for static
+    /// PAT, VRF-aware NAT and dynamic NAT. Fragment translation is unsupported.
+    /// Keep a first fragment's transport conditions. A later fragment has
+    /// only the IP conditions and the same interface and VRF scope.
+    fn n9k_fragment_gaps(
+        &self,
+        name: &str,
+        fields: &MatchFields,
+        spans: &[SourceSpan],
+    ) -> Vec<FRule<NatAction>> {
+        use rsim_core::{FlagsCond, Fragment, FragmentCond};
+        let mut gaps = Vec::new();
+        for part in [Fragment::First, Fragment::Later] {
+            if let FragmentCond::In(allowed) = &fields.fragment
+                && !allowed.contains(&part)
+            {
+                continue;
+            }
+            let mut within = fields.clone();
+            within.fragment = FragmentCond::In(BTreeSet::from([part]));
+            if part == Fragment::Later {
+                within.src_port = PortCond::Any;
+                within.dst_port = PortCond::Any;
+                within.tcp_flags = FlagsCond::Any;
+                within.icmp_type = ValueCond::Any;
+                within.icmp_code = ValueCond::Any;
+            }
+            gaps.push(FRule {
+                name: format!(
+                    "{name}: fragmented translation is unsupported on this Nexus 9000 release"
+                ),
+                body: rsim_functions::RuleBody::UnhandledWithin {
+                    within: RulePredicate::exact(within),
+                },
+                spans: spans.iter().chain(&self.n9k_release).cloned().collect(),
+            });
+        }
+        gaps
+    }
+
+    fn static_fragment_gaps(
         &self,
         name: &str,
         fields: &MatchFields,
         span: &SourceSpan,
-    ) -> Option<FRule<NatAction>> {
-        if self.profile.name != "iosxe"
-            || (fields.src_port == PortCond::Any && fields.dst_port == PortCond::Any)
-        {
-            return None;
+        vrf_aware: bool,
+    ) -> Vec<FRule<NatAction>> {
+        let pat = fields.src_port != PortCond::Any || fields.dst_port != PortCond::Any;
+        if !self.n9k_release.is_empty() && (pat || vrf_aware) {
+            return self.n9k_fragment_gaps(name, fields, std::slice::from_ref(span));
+        }
+        // IOS XE 17.x, Virtual Fragmentation Reassembly. NAT enables virtual
+        // reassembly on both sides. A later fragment alone does not tell us
+        // which port of this protocol the first fragment carried.
+        if self.profile.name != "iosxe" || !pat {
+            return Vec::new();
         }
         let later = MatchFields {
             src_port: PortCond::Any,
@@ -2850,11 +2917,11 @@ impl L<'_> {
             fragment: rsim_core::FragmentCond::In(BTreeSet::from([rsim_core::Fragment::Later])),
             ..fields.clone()
         };
-        Some(FRule::unhandled_within(
+        vec![FRule::unhandled_within(
             format!("{name}: later fragment without the port of the first fragment"),
             RulePredicate::exact(later),
             span.clone(),
-        ))
+        )]
     }
 
     /// The predicate of a static rule: exact, or with no definite match
@@ -2970,7 +3037,12 @@ impl L<'_> {
                                     src_port: m.1,
                                     ..m.2
                                 };
-                                if let Some(gap) = self.static_fragment_gap(&name, &fields, &span) {
+                                for gap in self.static_fragment_gaps(
+                                    &name,
+                                    &fields,
+                                    &span,
+                                    r.vrf.is_some(),
+                                ) {
                                     out.push((scope.clone(), gap));
                                 }
                                 FRule::new(

@@ -60,6 +60,9 @@ pub const CHANNEL_NOT_KNOWN: &str = "port channel state not known after a member
 pub struct OspfScope {
     pub process: Option<(rsim_routing::ospf::Version, String)>,
     pub area: Option<rsim_routing::ospf::AreaId>,
+    /// Prefixes from a differing area that an ABR can advertise into
+    /// another area of this flooding domain.
+    pub summary_prefixes: Arc<BTreeSet<Prefix>>,
 }
 
 impl std::str::FromStr for OspfScope {
@@ -68,6 +71,7 @@ impl std::str::FromStr for OspfScope {
         Ok(Self {
             process: None,
             area: Some(area.parse()?),
+            summary_prefixes: Arc::default(),
         })
     }
 }

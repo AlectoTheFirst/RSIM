@@ -3080,3 +3080,76 @@ fn an_error_in_the_all_vrf_section_has_a_source_beside_a_good_global_table() {
         rib.notes
     );
 }
+
+#[test]
+fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
+    use rsim_core::FieldValue;
+    let first = "ip nat inside source list NAT-INSIDE pool PUBLIC overload";
+    let next = "ip nat inside source list 10 pool SECOND overload";
+    let config = config_with(
+        " 20 permit host 192.0.2.200\n",
+        " 15 deny host 192.0.2.201\n 20 permit 192.0.2.200 0.0.0.3\n",
+    ).replace("access-list 10 permit 192.0.2.250\n", "access-list 10 permit 192.0.2.201\naccess-list 10 permit 192.0.2.202\naccess-list 10 permit 192.0.2.207\n");
+    for reverse in [false, true] {
+        let rules = if reverse {
+            format!("{next}\n{first}")
+        } else {
+            format!("{first}\n{next}")
+        };
+        let text = config.replace(
+            &format!(
+                "{first}\nip nat inside source list 10 interface GigabitEthernet0/0/3 overload"
+            ),
+            &format!("ip nat pool SECOND 203.0.113.33 203.0.113.33 prefix-length 32\n{rules}"),
+        );
+        let t = twin_of_config(&text);
+        for (host, result) in [
+            ("192.0.2.200", Some("203.0.113.32")),
+            ("192.0.2.201", reverse.then_some("203.0.113.33")),
+            (
+                "192.0.2.202",
+                Some(if reverse {
+                    "203.0.113.33"
+                } else {
+                    "203.0.113.32"
+                }),
+            ),
+            ("192.0.2.207", Some("203.0.113.33")),
+            ("192.0.2.208", Some("192.0.2.208")),
+        ] {
+            let h = header(host, 40000, "198.51.100.77", 443);
+            let a = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("edge1", "GigabitEthernet0/0/5")
+                        .without_reply(),
+                )
+                .unwrap();
+            let b = a.branches().next().unwrap();
+            let s = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "edge1/snat")
+                .unwrap();
+            if let Some(address) = result {
+                let w = s.output.witness().unwrap();
+                assert_eq!(w.original.src_ip, FieldValue::Known(ip(host)));
+                assert_eq!(
+                    w.current.src_ip,
+                    FieldValue::Known(ip(address)),
+                    "{host} {:?}",
+                    s.reason
+                );
+            } else {
+                assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+                assert!(
+                    s.reason
+                        .detail
+                        .contains("a deny of a NAT ACL before another NAT rule")
+                );
+                let line = line_of(&text, " 15 deny host 192.0.2.201");
+                assert!(s.provenance.iter().any(|span| span.first_line == line));
+            }
+        }
+    }
+}

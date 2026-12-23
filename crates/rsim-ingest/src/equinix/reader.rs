@@ -24,6 +24,7 @@ pub struct Port {
     pub metro: Option<String>,
     pub bandwidth: Option<i64>,
     pub lag: Option<String>,
+    pub lag_enabled: Option<bool>,
     /// The cross connect ids: sorted, unique, uppercase, and cut at the
     /// first `-`, as in HST.
     pub cross_connects: Vec<String>,
@@ -222,6 +223,8 @@ pub struct Account {
     pub ports: Vec<Port>,
     /// The items of `connections`, then the items of `edge_connections`.
     pub connections: Vec<Connection>,
+    /// A valid empty connection list is affirmative evidence.
+    pub connections_read: bool,
     pub bindings: Vec<Binding>,
     pub edge_devices: Vec<EdgeDevice>,
     pub link_groups: Vec<LinkGroup>,
@@ -369,6 +372,7 @@ pub fn read(device: &str, p: &Parsed) -> Account {
             metro: loc.and_then(|l| l.text("metroCode")),
             bandwidth: x.int("bandwidth").filter(|b| *b > 0),
             lag: x.obj("lag").and_then(|l| l.text("name")),
+            lag_enabled: x.obj("lag").and_then(|l| l.bool("enabled")),
             cross_connects: cross_connects(x),
             conflict: None,
             span: x.span(),
@@ -388,6 +392,12 @@ pub fn read(device: &str, p: &Parsed) -> Account {
         "Fabric port",
         &mut a.notes,
     );
+    a.connections_read = p
+        .root("connections")
+        .is_some_and(|x| x.v.is_array() || x.v.get("data").is_some_and(|d| d.is_array()));
+    if !a.connections_read && !a.ports.is_empty() {
+        a.notes.push("Fabric connections not collected".into());
+    }
     for section in ["connections", "edge_connections"] {
         for (n, x) in p
             .root(section)

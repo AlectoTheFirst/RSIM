@@ -25,18 +25,29 @@ pub(crate) fn resolve_ingress(
     at: &IngressRef,
 ) -> Result<(DeviceId, InterfaceId), QueryError> {
     let name = format!("{}/{}", at.device, at.interface);
-    let mut found = None;
-    for (pos, _) in name.match_indices('/') {
-        if at.device.contains('/') && pos != at.device.len() {
-            continue;
-        }
-        let (device, interface) = name.split_at(pos);
-        let (d, f) = (DeviceId::new(device), InterfaceId::new(&interface[1..]));
-        if twin.ingress(&d, &f).is_some() && found.replace((d, f)).is_some() {
-            return Err(QueryError::new(
-                ErrorCode::InvalidQuery,
-                format!("The ingress {name} is ambiguous. Use %2F for a slash in the device name."),
-            ));
+    let d = DeviceId::new(&at.device);
+    let f = InterfaceId::new(&at.interface);
+    let mut found = twin.ingress(&d, &f).map(|_| (d, f));
+    if !at.device.contains('/') && at.interface.contains('/') {
+        // A raw device name can continue past the first slash. Search the
+        // twin's index once instead of copying the input for every slash.
+        let prefix = format!("{}/", at.device);
+        for pair in twin.ingress_points(&prefix) {
+            if name
+                .strip_prefix(pair.0.as_str())
+                .and_then(|tail| tail.strip_prefix('/'))
+                != Some(pair.1.as_str())
+            {
+                continue;
+            }
+            if found.replace(pair.clone()).is_some() {
+                return Err(QueryError::new(
+                    ErrorCode::InvalidQuery,
+                    format!(
+                        "The ingress {name} is ambiguous. Use %2F for a slash in the device name."
+                    ),
+                ));
+            }
         }
     }
     found.ok_or_else(|| {

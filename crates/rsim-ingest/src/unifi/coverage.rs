@@ -198,6 +198,25 @@ mod tests {
     use crate::stanza::read_json;
 
     #[test]
+    fn a_port_profile_key_that_the_reader_lowers_is_handled() {
+        let doc = read_json(
+            br#"{"data":[{
+            "port_security_enabled":true,"port_security_mac_address":["00:00:5e:00:53:50"],
+            "isolation":true,"op_mode":"aggregate","aggregate_members":[1,2],
+            "aggregate_num_ports":2,"tagged_networkconf_ids":["n-lan"]
+        }]}"#,
+        )
+        .unwrap();
+        let mut cov = Coverage::default();
+        classify(&doc, "port_profiles", &PORT_PROFILES, &mut cov);
+        assert!(cov.ranked().is_empty());
+        assert_eq!(cov.lines[&State::Handled], 7);
+        let doc = read_json(br#"{"data":[{"networkgroup":"lan"}]}"#).unwrap();
+        classify(&doc, "networks", &NETWORKS, &mut cov);
+        assert_eq!(cov.ranked()[0].0, "networks/*/networkgroup");
+    }
+
+    #[test]
     fn a_flag_is_irrelevant_when_off_and_unhandled_when_on() {
         let doc = read_json(
             br#"{"data": [

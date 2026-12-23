@@ -399,6 +399,8 @@ pub struct Summary {
     pub descriptions: BTreeMap<String, (String, SourceSpan)>,
     /// The Fabric ports of a provider device.
     pub fabric_ports: Vec<FabricPortName>,
+    /// Fabric ports whose state explicitly rules out aggregation.
+    pub unbundled_fabric: BTreeSet<String>,
     /// The addresses and the declared MACs behind each uplink port.
     pub behind: BTreeMap<String, Behind>,
     /// The MACs that the device sees on its ports.
@@ -1024,6 +1026,9 @@ impl VpcProof {
 #[derive(Clone, Default)]
 pub struct Joined {
     pub devices: BTreeMap<String, External>,
+    /// A neighbour observation can identify an internal device without
+    /// proving its port. It cannot create a link or prove an outside exit.
+    pub(crate) internal_peers: BTreeMap<String, BTreeSet<String>>,
     /// Reciprocal member observations on confirmed logical links.
     pub member_links: BTreeMap<(String, String), (String, String)>,
     pub notes: BTreeMap<String, Vec<String>>,
@@ -1353,6 +1358,17 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         }
                     }
                 };
+                if identified
+                    || ambiguous
+                    || n.name
+                        .as_deref()
+                        .is_some_and(|name| name_owners.contains_key(name))
+                {
+                    out.internal_peers
+                        .entry(d.clone())
+                        .or_default()
+                        .insert(port.clone());
+                }
                 if !identified
                     && ambiguous
                     && let Some(name) = &n.name

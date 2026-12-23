@@ -881,30 +881,21 @@ fn rows<T>(
 /// Interface identifiers and potential gateway addresses of devices whose
 /// configuration failed to refresh. Historical rows only identify where
 /// the trace must stop. No routes, status or MACs come from these rows.
-pub(crate) fn retained_ports(
-    store: &Store,
-    snapshot: &Snapshot,
-    devices: &mut BTreeMap<String, crate::estate::Unavailable>,
+fn retain_identity(
+    cols: &mut Cols,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
 ) -> Result<(), StoreError> {
-    if devices.is_empty() {
+    let Some(device) = unavailable.get_mut(cols.device) else {
         return Ok(());
-    }
-    for table in [&ADDRESSES, &LINKS] {
-        for (d, batch) in store.read_table_of(snapshot, table, |n| devices.contains_key(n))? {
-            let Some(device) = devices.get_mut(&d) else {
-                continue;
-            };
-            let mut cols = Cols::new(&batch, &d, table.name)?;
-            let ports = cols.text("interface")?;
-            let prefixes = cols.text("prefix")?;
-            for i in 0..batch.num_rows() {
-                if let Some(port) = ports.get(i) {
-                    device.port(port, cols.span(i));
-                }
-                if let Some(prefix) = prefixes.get(i) {
-                    device.address(prefix);
-                }
-            }
+    };
+    let ports = cols.text("interface")?;
+    let prefixes = cols.text("prefix")?;
+    for i in 0..cols.batch.num_rows() {
+        if let Some(port) = ports.get(i) {
+            device.port(port, cols.span(i));
+        }
+        if let Some(prefix) = prefixes.get(i) {
+            device.address(prefix);
         }
     }
     Ok(())
@@ -1107,7 +1098,7 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError
 
 /// Reads the collected state of a device at a snapshot.
 pub fn read(store: &Store, snapshot: &Snapshot, device: &str) -> Result<Collected, StoreError> {
-    let mut all = collect(store, snapshot, Some(device))?;
+    let mut all = collect(store, snapshot, Some(device), &mut BTreeMap::new())?;
     Ok(all.remove(device).unwrap_or_default())
 }
 
@@ -1117,13 +1108,24 @@ pub fn read_all(
     store: &Store,
     snapshot: &Snapshot,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
-    collect(store, snapshot, None)
+    collect(store, snapshot, None, &mut BTreeMap::new())
+}
+
+/// Share the estate's table scan with the historical identity reader.
+/// Only port names and potential addresses survive a failed configuration.
+pub(crate) fn read_for_estate(
+    store: &Store,
+    snapshot: &Snapshot,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
+) -> Result<BTreeMap<String, Collected>, StoreError> {
+    collect(store, snapshot, None, unavailable)
 }
 
 fn collect(
     store: &Store,
     snapshot: &Snapshot,
     only: Option<&str>,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
     let mut out: BTreeMap<String, Collected> = BTreeMap::new();
     let mut w = Words::default();
@@ -1153,6 +1155,7 @@ fn collect(
         }
     }
     let addresses = |c: &mut Cols<'_>, w: &mut Words| {
+        retain_identity(c, unavailable)?;
         if !c.stale.is_empty() {
             let prefixes = c.text("prefix")?;
             let col = out.entry(c.device.to_string()).or_default();
@@ -1194,7 +1197,11 @@ fn collect(
         let c = out.entry(d).or_default();
         split(v, &mut c.neighbours, &mut c.unread_rows);
     }
-    for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, link_rows)? {
+    let links = |c: &mut Cols<'_>, w: &mut Words| {
+        retain_identity(c, unavailable)?;
+        link_rows(c, w)
+    };
+    for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, links)? {
         let col = out.entry(d).or_default();
         let mut links = Vec::new();
         split(v, &mut links, &mut col.unread_rows);

@@ -54,6 +54,9 @@ fn base() -> BTreeMap<String, Value> {
         .map(|s| (s.to_string(), fixture(s)))
         .collect();
     m.insert("edge_state".into(), fixture("edges"));
+    // These controls model an available hub. Held modules are exercised
+    // separately with the original freshness flag.
+    m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
     m
 }
 
@@ -287,7 +290,9 @@ fn a_hub_name_of_more_than_one_edge_or_cluster_names_no_hub() {
 
 #[test]
 fn the_ha_facts_the_module_state_and_the_peers_of_each_edge() {
-    let e = ent(&base());
+    let mut m = base();
+    m.insert("edge_modules".into(), fixture("edge_modules"));
+    let e = ent(&m);
     let br = e.edge("e-br").unwrap();
     assert_eq!(br.state.as_deref(), Some("CONNECTED"));
     assert_eq!(br.ha.kind.as_deref(), Some("ACTIVE_STANDBY"));
@@ -973,10 +978,6 @@ fn each_stanza_is_classified_and_the_same_sections_give_the_same_result() {
     assert_eq!(
         unhandled,
         [
-            "edge_modules/*/WAN/data/links/*/interfaces",
-            "edge_modules/*/WAN/data/links/*/vlanId",
-            "edge_modules/*/WAN/data/networks",
-            "edge_modules/*/controlPlane/data/routingConfiguration",
             "edges/*/configuration/enterprise/modules/deviceSettings/edgeSpecificData/segments/*/bgp/neighbors/*/md5Password",
             "edges/*/ha/data/haMode",
         ]
@@ -1128,4 +1129,29 @@ fn overlay_reads_a_plain_prefix_and_reports_unreadable_records() {
     assert_eq!(table.rows[0].prefix, pfx("198.51.100.0/24"));
     assert_eq!(table.counts.no_prefix, 1);
     assert!(e.notes.iter().any(|n| n.contains("route_table: 1")));
+}
+
+#[test]
+fn malformed_route_keys_and_missing_exit_types_have_separate_diagnostics() {
+    let mut m = base();
+    m.get_mut("route_table").unwrap()["subnets"] = json!([
+        {"subnet":"198.51.100.0/24:broken", "preferredExits":[{"exitType":"EDGE","edgeLogicalId":"e-hub","type":"CONNECTED"}]},
+        {"subnet":"198.51.101.0/24", "preferredExits":[{"edgeLogicalId":"e-hub","type":"CONNECTED"}]},
+        {"subnet":"198.51.102.0/24:2","learnedRoute":{"segmentId":2},"preferredExits":[{"exitType":"EDGE","edgeLogicalId":"e-hub","type":"CONNECTED","segmentId":1}]}
+    ]);
+    let e = ent(&m);
+    assert!(
+        e.notes.iter().any(|n| n.contains("exitType")),
+        "{:?}",
+        e.notes
+    );
+    assert!(
+        e.notes.iter().any(|n| n.contains("segment")),
+        "{:?}",
+        e.notes
+    );
+    let t = e.overlay.unwrap();
+    assert_eq!(t.counts.router, 0);
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(t.rows[0].segment, 1);
 }

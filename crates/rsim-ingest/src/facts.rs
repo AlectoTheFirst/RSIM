@@ -426,6 +426,10 @@ pub fn of_snapshot(
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceFacts>, StoreError> {
     let mut out = BTreeMap::new();
+    // UniFi labels can also name an inventory device or another switch.
+    // Defer their insertion until every competing label is known.
+    let mut labels = BTreeMap::<String, usize>::new();
+    let mut controllers = Vec::new();
     for (name, m) in &snap.devices {
         let mut s = Sections::new();
         for section in sections(&m.vendor) {
@@ -445,13 +449,38 @@ pub fn of_snapshot(
                 s.insert((*section).to_string(), (store.read_blob(&b)?, source));
             }
         }
-        out.extend(device(
+        let records = device(
             name,
             &m.vendor,
             m.collected_at,
             m.management_address.as_deref(),
             &s,
-        ));
+        );
+        if m.vendor == "unifi"
+            && let Some((bytes, _)) = s.get("devices")
+            && let Ok(v) = serde_json::from_slice::<Value>(bytes)
+        {
+            let site = unifi::read(&Value::Null, &Value::Null, &v, &Value::Null, &Value::Null);
+            if !site.devices.is_empty() {
+                for ((label, facts), d) in records.into_iter().zip(site.devices) {
+                    *labels.entry(label.clone()).or_default() += 1;
+                    controllers.push((label, d.mac, facts));
+                }
+                continue;
+            }
+        }
+        out.extend(records);
+    }
+    for (label, mac, facts) in controllers {
+        let key = if labels[&label] > 1
+            || out.contains_key(&label)
+            || snap.devices.contains_key(&label)
+        {
+            unifi::site::scoped_name(&facts.store_device, &mac)
+        } else {
+            label
+        };
+        out.insert(key, facts);
     }
     Ok(out)
 }

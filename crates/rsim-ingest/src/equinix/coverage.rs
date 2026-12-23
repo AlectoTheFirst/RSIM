@@ -29,7 +29,7 @@ const PORTS: Rows = &[
     ("*/location/region", I, S),
     ("*/redundancy", I, S),
     ("*/lag", H, N),
-    ("*/lag/enabled", I, S),
+    ("*/lag/enabled", H, S),
     ("*/lag/name", H, S),
     ("*/physicalPorts", H, N),
     ("*/physicalPorts/*", H, N),

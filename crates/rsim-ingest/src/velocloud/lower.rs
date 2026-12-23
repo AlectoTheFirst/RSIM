@@ -407,7 +407,7 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
 
 /// The management traffic subject to Edge Access. Echo replies and ICMP
 /// errors have separate session semantics.
-fn access_matches(e: &Edge) -> [(&'static str, MatchFields); 5] {
+fn access_matches(e: &Edge) -> Vec<(&'static str, MatchFields, Option<u16>)> {
     use super::profile::{LOCAL_UI_PORT, SNMP_PORT, SSH_PORT};
     let web = match &e.firewall {
         Policy::Read(fw) => fw.local_ui_port,
@@ -423,18 +423,27 @@ fn access_matches(e: &Edge) -> [(&'static str, MatchFields); 5] {
         icmp_type: ValueCond::one(kind),
         ..MatchFields::any()
     };
-    [
-        ("localUi", service(PROTO_TCP, web)),
-        ("ssh", service(PROTO_TCP, Some(SSH_PORT))),
-        ("snmp", service(PROTO_UDP, Some(SNMP_PORT))),
-        ("icmp", echo(PROTO_ICMP, 8)),
-        ("icmp", echo(PROTO_ICMPV6, 128)),
-    ]
+    let mut matches = vec![
+        ("localUi", service(PROTO_TCP, web), web),
+        ("ssh", service(PROTO_TCP, Some(SSH_PORT)), Some(SSH_PORT)),
+        ("icmp", echo(PROTO_ICMP, 8), None),
+        ("icmp", echo(PROTO_ICMPV6, 128), None),
+    ];
+    let ports: BTreeSet<_> = e
+        .snmp
+        .iter()
+        .map(|a| a.port)
+        .chain([Some(SNMP_PORT)])
+        .collect();
+    for port in ports.into_iter().rev() {
+        matches.push(("snmp", service(PROTO_UDP, port), port));
+    }
+    matches
 }
 
 fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
     let mut rules = Vec::new();
-    for (name, fields) in access_matches(e) {
+    for (name, fields, port) in access_matches(e) {
         let within = RulePredicate::exact(fields.clone());
         let setting = match &e.firewall {
             Policy::Read(fw) => fw.services.get(name).map(|service| (fw, service)),
@@ -457,21 +466,57 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
             ));
             continue;
         }
-        if service.enabled == Some(true) && !service.allowed.is_empty() {
-            let from = MatchFields {
-                src_ip: AddrCond::In(service.allowed.iter().copied().map(Prefix::host).collect()),
-                ..fields
-            };
-            rules.push(
-                FRule::new(
-                    format!("{name} allowed source"),
-                    RulePredicate::exact(from),
-                    RuleAction::Permit,
-                )
-                .with_span(span.clone()),
-            );
+        let agents: Vec<_> = e
+            .snmp
+            .iter()
+            .filter(|a| name == "snmp" && (a.port == port || a.port.is_none()))
+            .collect();
+        let managed = name == "snmp" && !e.snmp.is_empty();
+        let mut allowed = Vec::new();
+        let mut undecided = Vec::new();
+        if service.enabled == Some(true) {
+            for &ip in &service.allowed {
+                if !managed
+                    || agents.iter().any(|a| {
+                        a.enabled == Some(true)
+                            && a.port.is_some()
+                            && (a.any || a.sources.contains(&ip))
+                    })
+                {
+                    allowed.push(Prefix::host(ip));
+                } else if agents.iter().any(|a| {
+                    a.enabled != Some(false) && (a.any || a.incomplete || a.sources.contains(&ip))
+                }) {
+                    undecided.push(Prefix::host(ip));
+                }
+            }
         }
-        if service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete) {
+        let from = |ips| {
+            RulePredicate::exact(MatchFields {
+                src_ip: AddrCond::In(ips),
+                ..fields.clone()
+            })
+        };
+        if !allowed.is_empty() {
+            let mut rule = FRule::new(
+                format!("{name} allowed source"),
+                from(allowed),
+                RuleAction::Permit,
+            )
+            .with_span(span.clone());
+            rule.spans.extend(agents.iter().map(|a| a.span.clone()));
+            rules.push(rule);
+        }
+        if !undecided.is_empty() {
+            rules.push(FRule::unhandled_within(
+                "SNMP agent access incomplete",
+                from(undecided),
+                span.clone(),
+            ));
+        }
+        if (service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete))
+            && (!managed || agents.iter().any(|a| a.enabled != Some(false)))
+        {
             rules.push(FRule::unhandled_within(
                 format!("{name} access incomplete"),
                 within,
@@ -483,6 +528,24 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
                     .with_span(span.clone()),
             );
         }
+    }
+    if let Policy::Read(fw) = &e.firewall
+        && fw
+            .local_ui_port
+            .is_some_and(|p| p != super::profile::LOCAL_UI_PORT)
+    {
+        rules.push(
+            FRule::new(
+                "web UI port moved",
+                RulePredicate::exact(MatchFields {
+                    protocol: ValueCond::one(PROTO_TCP),
+                    dst_port: PortCond::one(super::profile::LOCAL_UI_PORT),
+                    ..MatchFields::any()
+                }),
+                RuleAction::Deny,
+            )
+            .with_span(e.span.clone()),
+        );
     }
     rules
 }
@@ -560,6 +623,7 @@ type States = (
 /// A route of one prefix of a segment, with its place in the route order.
 struct Candidate {
     class: RouteClass,
+    cost: Option<i64>,
     route: Route,
 }
 
@@ -1087,6 +1151,7 @@ impl<'a> L<'a> {
                     .or_default()
                     .push(Candidate {
                         class: RouteClass::LocalConnected,
+                        cost: None,
                         route: Route::new(
                             RouteKind::Connected,
                             vec![self.nh(&i.name, None, self.lan_next(i))],
@@ -1108,11 +1173,25 @@ impl<'a> L<'a> {
             };
             cands.entry(st.prefix).or_default().push(Candidate {
                 class: st.class(),
+                cost: st.cost,
                 route,
             });
         }
         let mut own = 0;
         if let Some(t) = &ent.overlay {
+            for (p, segment, cause, span) in &t.incomplete {
+                if segment.is_none_or(|id| id == s.id) {
+                    cands.entry(*p).or_default().push(Candidate {
+                        class: RouteClass::NotKnown,
+                        cost: None,
+                        route: Route::unknown(
+                            RouteKind::Learned(RouteProtocol::Overlay),
+                            format!("preferred exit of {p}: {cause}"),
+                            vec![span.clone()],
+                        ),
+                    });
+                }
+            }
             for row in t.rows.iter().filter(|r| r.segment == s.id) {
                 if row.edge.as_deref() == Some(e.logical_id.as_str()) {
                     own += 1;
@@ -1127,6 +1206,7 @@ impl<'a> L<'a> {
                     };
                     cands.entry(row.prefix).or_default().push(Candidate {
                         class: row.class(&e.logical_id),
+                        cost: row.cost,
                         route: Route::unknown(kind, reason, spans),
                     });
                     continue;
@@ -1137,6 +1217,18 @@ impl<'a> L<'a> {
                         format!("edge {far_edge} not in the enterprise"),
                         spans,
                     ),
+                    Some(fe)
+                        if [e, fe].iter().any(|edge| {
+                            matches!(edge.modules, super::reader::Modules::Read { stale: true })
+                        }) =>
+                    {
+                        Route::unknown_with(
+                            kind,
+                            ReasonCode::NotCollected,
+                            "stale edge modules, overlay paths unavailable",
+                            spans,
+                        )
+                    }
                     Some(_) if lan => {
                         Route::unknown_with(kind, ReasonCode::NotCollected, LAN_LEARNED, spans)
                     }
@@ -1160,6 +1252,7 @@ impl<'a> L<'a> {
                 };
                 cands.entry(row.prefix).or_default().push(Candidate {
                     class: row.class(&e.logical_id),
+                    cost: row.cost,
                     route,
                 });
             }
@@ -1656,6 +1749,12 @@ impl<'a> L<'a> {
             .collect();
         let (states, paths, peer_spans) = self.states(far, &links);
         for ((l, fl, peer, transport), (state, state_reason)) in pairs.into_iter().zip(states) {
+            let (state, state_reason) =
+                if state != TunnelState::Down && (l.attachment_gap || fl.attachment_gap) {
+                    (TunnelState::NotCollected, Some(StateReason::Attachment))
+                } else {
+                    (state, state_reason)
+                };
             let far_link = format!("{far}:{}", fl.logical_id);
             let name = format!("vcmp/{}~{far_link}", l.logical_id);
             self.encaps
@@ -1705,6 +1804,11 @@ impl<'a> L<'a> {
             let links: Vec<_> = public.iter().map(|l| TunnelLinks::wan(l)).collect();
             let (states, paths, peer_spans) = self.states(&g.id, &links);
             for (l, (state, state_reason)) in public.iter().zip(states) {
+                let (state, state_reason) = if state != TunnelState::Down && (l.attachment_gap) {
+                    (TunnelState::NotCollected, Some(StateReason::Attachment))
+                } else {
+                    (state, state_reason)
+                };
                 let far_link = format!("gateway/{}", g.id);
                 let name = format!("vcmp/{}~{far_link}", l.logical_id);
                 self.encaps
@@ -2409,24 +2513,21 @@ impl<'a> L<'a> {
                 }
             }
         }
-        if rules.is_empty() {
-            return None;
-        }
         if matches!(&e.firewall, Policy::Read(fw) if fw.enabled != Some(false)) {
-            // The configured translations have priority. Only a service
-            // on an address of the edge can pass the inbound default.
-            for (name, mut fields) in access_matches(e) {
-                fields.dst_ip = self.wan_addresses();
-                rules.push(
-                    FRule::new(
-                        format!("local {name}"),
-                        RulePredicate::exact(fields),
-                        NatAction::NoTranslate,
-                    )
-                    .with_span(e.span.clone()),
-                );
-                scopes.push(None);
-            }
+            // The inbound firewall applies to transit. After explicit
+            // translations, the edge's own addresses go to Edge Access.
+            rules.push(
+                FRule::new(
+                    "local edge",
+                    RulePredicate::exact(MatchFields {
+                        dst_ip: self.wan_addresses(),
+                        ..MatchFields::any()
+                    }),
+                    NatAction::NoTranslate,
+                )
+                .with_span(e.span.clone()),
+            );
+            scopes.push(None);
             rules.push(
                 FRule::new(
                     "inbound default",
@@ -2436,6 +2537,9 @@ impl<'a> L<'a> {
                 .with_span(e.span.clone()),
             );
             scopes.push(None);
+        }
+        if rules.is_empty() {
+            return None;
         }
         let meta = self.meta("inbound/vrf", self.span());
         self.add(VrfSelection {
@@ -2536,10 +2640,23 @@ fn inbound_action(a: &Inbound) -> Option<NatAction> {
 /// candidates of the same place. A pair of candidates whose order is not
 /// known gives a route whose packets are unknown.
 fn winner(p: Prefix, cs: &[Candidate]) -> Route {
+    // Route class comes first. Within a class, compare advertised
+    // metrics before joining equal-cost next hops.
+    let compare = |a: &Candidate, b: &Candidate| {
+        let rank = order((p, a.class), (p, b.class))?;
+        if rank != Ordering::Equal || a.class != b.class {
+            return Some(rank);
+        }
+        match (a.cost, b.cost) {
+            (Some(x), Some(y)) => Some(x.cmp(&y)),
+            (None, None) => Some(Ordering::Equal),
+            _ => None,
+        }
+    };
     let beaten = |i: usize| {
         cs.iter()
             .enumerate()
-            .any(|(j, o)| j != i && order((p, o.class), (p, cs[i].class)) == Some(Ordering::Less))
+            .any(|(j, o)| j != i && compare(o, &cs[i]) == Some(Ordering::Less))
     };
     let best: Vec<&Candidate> = cs
         .iter()
@@ -2552,10 +2669,9 @@ fn winner(p: Prefix, cs: &[Candidate]) -> Route {
         return one.route.clone();
     }
     let equal = !best.is_empty()
-        && best.iter().all(|a| {
-            best.iter()
-                .all(|b| order((p, a.class), (p, b.class)) == Some(Ordering::Equal))
-        });
+        && best
+            .iter()
+            .all(|a| best.iter().all(|b| compare(a, b) == Some(Ordering::Equal)));
     if !equal {
         let spans = cs.iter().flat_map(|c| c.route.spans.clone()).collect();
         return Route::unknown(
