@@ -172,6 +172,8 @@ pub struct QueryEcho {
     pub ecn: Option<u8>,
     pub fragment: Option<FragmentName>,
     pub reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     /// Unstated fields
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unstated: Option<crate::args::Unstated>,
@@ -219,6 +221,8 @@ pub struct SetEcho {
     pub ecn: Option<String>,
     pub fragment: Option<String>,
     pub reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unstated: Option<crate::args::Unstated>,
 }

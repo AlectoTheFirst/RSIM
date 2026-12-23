@@ -597,6 +597,7 @@ fn the_query_echo_is_normalized_and_lists_each_field() {
     // `unstated` and the fields of the TPIDs and of the inner tag are in the
     // echo only when the query gives them.
     let only_given = [
+        "reply_tcp_flags",
         "unstated",
         "network.vlan.tpid",
         "network.inner.vlan.id",
@@ -1390,6 +1391,41 @@ fn unstated_defaults_give_tcp_syn_and_the_reply_syn_ack() {
     assert!(text.contains(r#""tcp_flags":{"known":18}"#), "{text}");
     let request = serde_json::to_string(&out["answer"]["summary"]).unwrap();
     assert!(request.contains(r#""tcp_flags":{"known":2}"#), "{request}");
+}
+
+#[test]
+fn an_explicit_tcp_reply_preserves_the_request_flags() {
+    let output = json_of(&rsim(&path_args(
+        "edge-dnat",
+        &[
+            "--source.ip",
+            "198.51.100.7",
+            "--destination.ip",
+            "203.0.113.10",
+            "--network.transport",
+            "tcp",
+            "--destination.port",
+            "443",
+            "--unstated",
+            "defaults",
+            "--reply_tcp_flags",
+            "rst,ack",
+        ],
+    )));
+    assert_eq!(
+        output["query"]["reply_tcp_flags"],
+        serde_json::json!(["rst", "ack"])
+    );
+    assert!(
+        output["answer"]["replies"][0]["answer"]["input"]
+            .to_string()
+            .contains(r#""tcp_flags":{"known":20}"#)
+    );
+    assert!(
+        output["answer"]["summary"]
+            .to_string()
+            .contains(r#""tcp_flags":{"known":2}"#)
+    );
 }
 
 #[test]

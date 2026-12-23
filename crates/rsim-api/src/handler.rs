@@ -1551,6 +1551,7 @@ fn twin_route(
                     limit,
                     rsim_contract::blast::SERVER_MEMBER_LIMIT,
                     rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
+                    args::sweep_options(&m).map_err(err)?,
                 )
                 .map_err(err)?,
             ))

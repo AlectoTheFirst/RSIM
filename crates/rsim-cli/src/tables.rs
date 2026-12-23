@@ -1497,6 +1497,7 @@ mod tests {
             previews: Vec::new(),
             control: Default::default(),
             links: Default::default(),
+            channels: Default::default(),
             scenario_base: Default::default(),
         }
     }

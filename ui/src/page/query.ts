@@ -21,7 +21,7 @@ export function stated(f: Fields, mode: Mode = "path"): [QueryField, string][] {
 export function jsonValue(mode: Mode, k: QueryField, v: string): string | number | boolean | string[] {
   const kind = kindOf(k);
   if (kind === "boolean" && (v === "true" || v === "false")) return v === "true";
-  if (mode === "set") return v;
+  if (mode === "set" && k !== "reply_tcp_flags") return v;
   if ((kind === "number" || kind === "icmp") && /^\d+$/.test(v)) return Number(v);
   if (kind === "flags") return flagNames(v);
   return v;
@@ -42,7 +42,7 @@ function commandArgs(mode: Mode, f: Fields): string[] {
   return stated(f, mode).flatMap(([k, v]) => {
     const kind = kindOf(k);
     if (kind === "boolean" && (v === "true" || v === "false")) return v === "false" ? [`--no-${k}`] : [];
-    if (kind === "flags" && mode === "path") return [`--${k}`, shellWord(flagNames(v).join(",") || "0")];
+    if (kind === "flags" && (mode === "path" || k === "reply_tcp_flags")) return [`--${k}`, shellWord(flagNames(v).join(",") || "0")];
     return [`--${k}`, shellWord(v)];
   });
 }
@@ -229,7 +229,7 @@ export function fieldsOf(echo: Record<string, unknown>): Fields {
     const v = echo[k];
     if (v === null || v === undefined) continue;
     if (k === "network.iana_number" && typeof v === "number" && echo["network.transport"] != null) continue;
-    if (k === "tcp_flags" && Array.isArray(v) && v.length === 0) {
+    if (kindOf(k) === "flags" && Array.isArray(v) && v.length === 0) {
       out[k] = "0";
       continue;
     }

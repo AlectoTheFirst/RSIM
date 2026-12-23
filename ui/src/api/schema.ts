@@ -2063,6 +2063,8 @@ export interface components {
             "network.vlan.tpid"?: components["schemas"]["SetArg"] | null;
             /** @description Replies */
             reply?: boolean | null;
+            /** @description Flags on the TCP reply */
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             /** @description Source addresses */
             "source.ip"?: components["schemas"]["SetArg"] | null;
             /** @description Source MACs */
@@ -2929,7 +2931,7 @@ export interface components {
          * @description Impact class of a cause
          * @enum {string}
          */
-        ImpactKind: "broken" | "unverified" | "rerouted" | "recovered" | "changed";
+        ImpactKind: "broken" | "unverified" | "rerouted" | "recovered" | "reason_changed" | "evidence_changed" | "changed";
         /**
          * ImpactOut
          * @description Impact report
@@ -2937,8 +2939,12 @@ export interface components {
         ImpactOut: {
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
+            /** @description Result of all assertions on the candidate */
+            candidate?: components["schemas"]["SuiteResult"] | null;
             confirmed: components["schemas"]["Confirmed"];
             kind: string;
+            /** @description Regression gate against the baseline */
+            regression?: components["schemas"]["SuiteResult"] | null;
             /** Format: uint32 */
             rsim_json: number;
             /** @description Suites */
@@ -3274,6 +3280,8 @@ export interface components {
             "network.vlan.tpid"?: number | null;
             /** @description Reply */
             reply?: boolean | null;
+            /** @description Flags on the TCP reply */
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             /** @description Source address */
             "source.ip": string;
             /** @description Source MAC */
@@ -3412,6 +3420,7 @@ export interface components {
             /** Format: uint16 */
             "network.vlan.tpid"?: number | null;
             reply?: boolean | null;
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             "source.ip": string;
             "source.mac"?: string | null;
             /** Format: uint16 */
@@ -3960,6 +3969,7 @@ export interface components {
             "network.vlan.id"?: string | null;
             "network.vlan.tpid"?: string | null;
             reply?: boolean | null;
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             "source.ip"?: string | null;
             "source.mac"?: string | null;
             "source.port"?: string | null;
@@ -4014,6 +4024,8 @@ export interface components {
             "network.vlan.tpid"?: components["schemas"]["SetArg"] | null;
             /** @description Replies */
             reply?: boolean | null;
+            /** @description Flags on the TCP reply */
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             /** @description Source addresses */
             "source.ip"?: components["schemas"]["SetArg"] | null;
             /** @description Source MACs */
@@ -4435,12 +4447,19 @@ export interface components {
             verdict?: components["schemas"]["VerdictJson"] | null;
             /** @description Verdict */
             verdict_kind?: string | null;
+            /** @description All outcomes for a path-dependent result */
+            verdict_kinds?: string[];
         };
         /**
          * SweepArgs
          * @description Sweep of the link failures for a set query
          */
         SweepArgs: {
+            /**
+             * Format: uint
+             * @description Simultaneous failures per scenario
+             */
+            depth?: number | null;
             /** @description Destination addresses */
             "destination.ip"?: components["schemas"]["SetArg"] | null;
             /** @description Destination MACs */
@@ -4476,7 +4495,7 @@ export interface components {
             links?: string[] | null;
             /**
              * Format: uint
-             * @description Most links
+             * @description Most scenarios
              */
             members?: number | null;
             /** @description Protocol numbers */
@@ -4491,8 +4510,12 @@ export interface components {
             "network.vlan.id"?: components["schemas"]["SetArg"] | null;
             /** @description TPIDs */
             "network.vlan.tpid"?: components["schemas"]["SetArg"] | null;
+            /** @description Count scenarios without running them */
+            preview?: boolean | null;
             /** @description Replies */
             reply?: boolean | null;
+            /** @description Flags on the TCP reply */
+            reply_tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             /** @description Source addresses */
             "source.ip"?: components["schemas"]["SetArg"] | null;
             /** @description Source MACs */
@@ -4503,6 +4526,8 @@ export interface components {
             tcp_flags?: components["schemas"]["SetArg"] | null;
             /** @description Topology */
             topology: string;
+            /** @description Failure unit */
+            unit?: components["schemas"]["SweepUnit"] | null;
             /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
@@ -4525,6 +4550,8 @@ export interface components {
             interface: string;
             /** @description Layer text */
             layer: string;
+            /** @description All layers for simultaneous failures */
+            layers?: string[];
             /** @description Counts of the changed paths */
             paths: components["schemas"]["DiffCounts"];
             /** @description same, changed, unknown or refused */
@@ -4536,6 +4563,11 @@ export interface components {
          * @description Sweep of the link failures
          */
         SweepOut: {
+            /**
+             * Format: uint
+             * @description Number of scenarios selected in a preview
+             */
+            combinations?: number | null;
             kind: string;
             /**
              * Format: uint
@@ -4550,6 +4582,11 @@ export interface components {
             /** @description Twin that each member is compared with */
             twin: components["schemas"]["TwinJson"];
         };
+        /**
+         * @description Failure unit for a link sweep
+         * @enum {string}
+         */
+        SweepUnit: "logical" | "physical" | "both";
         /** @description Changed stateful symmetry of the flow of an assertion */
         SymmetryChange: {
             /** @description State of the twin */

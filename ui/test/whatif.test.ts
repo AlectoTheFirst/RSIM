@@ -732,7 +732,8 @@ describe("blast radius summary grouping and filters", () => {
     expect(impactKindOf("deliver", "drop")).toBe("broken");
     expect(impactKindOf("exit", "none")).toBe("broken");
     expect(impactKindOf("exit", "unknown")).toBe("unverified");
-    expect(impactKindOf("deliver", "deliver")).toBe("rerouted");
+    expect(impactKindOf("deliver", "deliver")).toBe("reason_changed");
+    expect(impactKindOf("unknown", "unknown")).toBe("evidence_changed");
     expect(impactKindOf("deliver", "exit")).toBe("changed");
     expect(impactKindOf("drop", "deliver")).toBe("recovered");
     expect(impactKindOf("drop", "unknown")).toBe("changed");
@@ -778,6 +779,8 @@ describe("blast radius summary grouping and filters", () => {
       broken: 1,
       unverified: 2,
       rerouted: 1,
+      reason_changed: 0,
+      evidence_changed: 0,
       recovered: 0,
       changed: 0,
     });
