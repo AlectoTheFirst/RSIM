@@ -1,7 +1,7 @@
 ---
 paths:
   - "crates/rsim-ingest/src/iosxe/**"
-  - "crates/rsim-ingest/tests/iosxe*.rs"
+  - "crates/rsim-ingest/tests/integration/iosxe*.rs"
   - "crates/rsim-ingest/tests/fixtures/iosxe/**"
   - "crates/rsim-ingest/examples/iosxe_coverage.rs"
 ---

@@ -1,7 +1,7 @@
 ---
 paths:
   - "crates/rsim-ingest/src/vyos/**"
-  - "crates/rsim-ingest/tests/vyos*.rs"
+  - "crates/rsim-ingest/tests/integration/vyos*.rs"
   - "crates/rsim-ingest/tests/fixtures/vyos/**"
   - "crates/rsim-ingest/examples/vyos_*.rs"
 ---

@@ -1,8 +1,7 @@
 ---
 paths:
   - "crates/rsim-ingest/src/equinix/**"
-  - "crates/rsim-ingest/tests/equinix*.rs"
-  - "crates/rsim-ingest/tests/fixtures/equinix/**"
+  - "crates/rsim-ingest/tests/integration/equinix*.rs"
 ---
 
 # `rsim-ingest`, Equinix

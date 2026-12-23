@@ -1,7 +1,7 @@
 ---
 paths:
   - "crates/rsim-ingest/src/velocloud/**"
-  - "crates/rsim-ingest/tests/velocloud*.rs"
+  - "crates/rsim-ingest/tests/integration/velocloud*.rs"
   - "crates/rsim-ingest/tests/fixtures/velocloud/**"
 ---
 
