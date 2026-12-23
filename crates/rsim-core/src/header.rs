@@ -471,7 +471,7 @@ impl Header {
     ///
     /// The addresses, the ports and the MAC addresses are swapped. An ICMP or
     /// ICMPv6 echo request gives an echo reply. TCP flags with only SYN give
-    /// SYN and ACK. All other TCP flags and ICMP types are unstated in the
+    /// SYN and ACK. SYN with ACK gives ACK. Other TCP flags and ICMP types are unstated in the
     /// reply. The DSCP and the ECN are unstated, because the host that
     /// replies sets them. A field of an absent header stays absent. The
     /// reply of an encapsulated header is the reply of its outer header
@@ -493,6 +493,9 @@ impl Header {
         std::mem::swap(&mut h.src_mac, &mut h.dst_mac);
         match self.tcp_flags {
             FieldValue::Known(TCP_SYN) => h.tcp_flags = FieldValue::Known(TCP_SYN | TCP_ACK),
+            FieldValue::Known(bits) if bits == (TCP_SYN | TCP_ACK) => {
+                h.tcp_flags = FieldValue::Known(TCP_ACK)
+            }
             _ => unstated(&mut h.tcp_flags),
         }
         let echo_reply = match (self.protocol, self.icmp_type) {
@@ -712,7 +715,7 @@ mod tests {
         );
         assert_eq!(
             tcp().with_tcp_flags(0x12).reply().tcp_flags,
-            FieldValue::Unstated
+            FieldValue::Known(TCP_ACK)
         );
         assert_eq!(tcp().reply().tcp_flags, FieldValue::Unstated);
     }

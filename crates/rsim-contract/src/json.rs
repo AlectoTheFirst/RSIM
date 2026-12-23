@@ -223,6 +223,9 @@ pub struct SummaryResultJson {
     pub verdict: Option<VerdictJson>,
     /// Verdict
     pub verdict_kind: Option<String>,
+    /// All outcomes for a path-dependent result
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdict_kinds: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

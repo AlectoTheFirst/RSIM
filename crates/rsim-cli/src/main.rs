@@ -146,7 +146,7 @@ enum Command {
     },
     /// The impact of the layers of a scenario against its base. The exit
     /// code is 0, 1 if an assertion of a suite that passes on the base
-    /// fails with the layers, and 3 if one is unknown and none fails.
+    /// fails with the layers, and 3 if the regression is undecided.
     Impact {
         topology: String,
         /// A suite file. The option can repeat.
@@ -181,7 +181,16 @@ enum Command {
         /// repeat.
         #[arg(long)]
         link: Vec<String>,
-        /// The most links.
+        /// Logical links, physical members and legs, or both.
+        #[arg(long, default_value = "logical", value_parser = sweep_unit)]
+        unit: rsim_contract::blast::SweepUnit,
+        /// Simultaneous failures per scenario.
+        #[arg(long)]
+        depth: Option<usize>,
+        /// Count the scenarios without running them.
+        #[arg(long)]
+        preview: bool,
+        /// The most scenarios.
         #[arg(long)]
         members: Option<usize>,
         /// The most rows of each list of a link.
@@ -428,6 +437,9 @@ struct QueryArgs {
     /// Do not run the reply.
     #[arg(long)]
     no_reply: bool,
+    /// TCP response flags as a comma-separated list or 0.
+    #[arg(long = "reply_tcp_flags", value_parser = path_flags)]
+    reply_tcp_flags: Option<List<TcpFlag>>,
     /// Use connection defaults (defaults) or all values (all).
     #[arg(long)]
     unstated: Option<rsim_cli::query::Unstated>,
@@ -500,6 +512,9 @@ struct SetArgs {
     /// Do not run the replies.
     #[arg(long)]
     no_reply: bool,
+    /// TCP response flags as a comma-separated list or 0.
+    #[arg(long = "reply_tcp_flags", value_parser = path_flags)]
+    reply_tcp_flags: Option<List<TcpFlag>>,
     /// Use connection defaults (defaults) or all values (all).
     #[arg(long)]
     unstated: Option<rsim_cli::query::Unstated>,
@@ -551,6 +566,7 @@ impl SetArgs {
             fragment: a.fragment.map(|l| l.0),
             unstated: a.unstated,
             reply: a.no_reply.then_some(false),
+            reply_tcp_flags: a.reply_tcp_flags.map(|flags| flags.0),
         }
     }
 }
@@ -558,6 +574,11 @@ impl SetArgs {
 /// A comma list of one CLI flag.
 #[derive(Clone, Debug)]
 struct List<T>(Vec<T>);
+
+fn sweep_unit(value: &str) -> Result<rsim_contract::blast::SweepUnit, String> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|_| "unit must be logical, physical or both".to_string())
+}
 
 fn path_flags(value: &str) -> Result<List<TcpFlag>, String> {
     if value == "0" {
@@ -615,6 +636,7 @@ impl QueryArgs {
             ecn: a.ecn,
             fragment: a.fragment,
             reply: a.no_reply.then_some(false),
+            reply_tcp_flags: a.reply_tcp_flags.map(|flags| flags.0),
             unstated: a.unstated,
         }
     }
@@ -769,6 +791,9 @@ fn main() -> ExitCode {
             query,
             device,
             link,
+            unit,
+            depth,
+            preview,
             members,
             limit,
         } => {
@@ -779,7 +804,7 @@ fn main() -> ExitCode {
             };
             let r = commands::load_for_sweep(&input.topology, &query.layers()).and_then(
                 |(twin, base, data, layers)| {
-                    rsim_cli::blast::sweep(
+                    rsim_cli::blast::sweep_with_cap(
                         &input,
                         twin.as_ref().unwrap_or(&base),
                         &base,
@@ -788,6 +813,13 @@ fn main() -> ExitCode {
                         &select,
                         *members,
                         *limit,
+                        rsim_contract::blast::MEMBER_LIMIT,
+                        rsim_contract::blast::MEMBER_LIMIT_MAX,
+                        rsim_cli::blast::SweepOptions {
+                            unit: *unit,
+                            depth: *depth,
+                            preview: *preview,
+                        },
                     )
                 },
             );
@@ -979,6 +1011,14 @@ fn impact_text(o: &ImpactOut) -> String {
         o.unchanged.devices.len(),
         o.unchanged.vrfs.len()
     ));
+    if let Some(result) = o.candidate {
+        let candidate = match result {
+            SuiteResult::Pass => "pass",
+            SuiteResult::Fail => "fail",
+            SuiteResult::Unknown => "unknown",
+        };
+        t.push_str(&format!("candidate: {candidate}\n"));
+    }
     let gate = match rsim_cli::impact::gate(o) {
         SuiteResult::Pass => "pass",
         SuiteResult::Fail => "fail",
@@ -1558,8 +1598,10 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
                 min = Some(n);
                 continue;
             }
-            "tcp_flags" if v == "0" => serde_json::Value::Array(Vec::new()),
-            "tcp_flags" => serde_json::Value::from(v.split(',').collect::<Vec<_>>()),
+            "tcp_flags" | "reply_tcp_flags" if v == "0" => serde_json::Value::Array(Vec::new()),
+            "tcp_flags" | "reply_tcp_flags" => {
+                serde_json::Value::from(v.split(',').collect::<Vec<_>>())
+            }
             _ => match v.parse::<u64>() {
                 Ok(n) if !["source.ip", "destination.ip", "ingress"].contains(&flag) => {
                     serde_json::Value::from(n)

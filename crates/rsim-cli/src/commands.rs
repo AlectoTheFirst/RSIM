@@ -66,6 +66,8 @@ pub struct Loaded {
     /// The far ends of each port with a link, by device and port. A
     /// hand-built topology has none.
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// Logical port of each active channel member.
+    pub channels: BTreeMap<(String, String), String>,
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
     pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
@@ -301,6 +303,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         previews: Vec::new(),
         control: Default::default(),
         links: BTreeMap::new(),
+        channels: Default::default(),
         scenario_base: Default::default(),
     })
 }
@@ -549,6 +552,7 @@ fn loaded(
     let previews = estate.previews.clone();
     let control = estate.control.clone();
     let links = estate.links.clone();
+    let channels = estate.channels.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -589,6 +593,7 @@ fn loaded(
         previews,
         control,
         links,
+        channels,
         scenario_base: Default::default(),
     })
 }

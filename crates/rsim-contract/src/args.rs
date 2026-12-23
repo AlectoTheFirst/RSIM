@@ -147,6 +147,8 @@ pub struct PathQueryArgs {
     pub fragment: Option<FragmentName>,
     /// Reply
     pub reply: Option<bool>,
+    /// Flags on the TCP reply
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     /// Connection defaults unless all is selected
     pub unstated: Option<Unstated>,
     /// Answer form
@@ -232,6 +234,8 @@ pub struct SetQueryArgs {
     pub fragment: Option<SetArg>,
     /// Replies
     pub reply: Option<bool>,
+    /// Flags on the TCP reply
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     /// Connection defaults unless all is selected
     pub unstated: Option<Unstated>,
     /// Answer form

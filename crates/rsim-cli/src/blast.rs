@@ -27,6 +27,8 @@ use crate::error::{ErrorCode, QueryError};
 use crate::json::FromEngine;
 use crate::set_query::SetInput;
 
+use rsim_contract::blast::SweepUnit;
+
 type Port = (String, String);
 
 fn invalid(detail: String) -> QueryError {
@@ -294,6 +296,7 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
 /// The step fields that distinguish one step from another.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct StepKey {
+    assumption: Option<String>,
     function: String,
     outcome: String,
     code: String,
@@ -302,6 +305,7 @@ struct StepKey {
 
 fn step_key(s: &StepLineJson) -> StepKey {
     StepKey {
+        assumption: s.assumption.clone(),
         function: s.function.clone(),
         outcome: s.outcome.clone(),
         code: s.reason.code.clone(),
@@ -444,6 +448,7 @@ struct LogicalFlow {
     packets: PacketSet,
     verdict: VerdictJson,
     steps: Vec<StepLineJson>,
+    sources: Vec<Vec<rsim_core::SourceSpan>>,
     devices: Vec<String>,
     flood: Option<BlastFlood>,
     flood_drops: Vec<StepLineJson>,
@@ -461,6 +466,7 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, packets: PacketSet) -> Log
         entry_point: entry_point.to_string(),
         packets,
         verdict: VerdictJson::new(b.verdict),
+        sources: b.steps.iter().map(|s| s.provenance.clone()).collect(),
         steps,
         devices,
         flood: None,
@@ -470,6 +476,8 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, packets: PacketSet) -> Log
 
 fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
     a.flood == b.flood
+        && a.sources == b.sources
+        && a.entry_point == b.entry_point
         && verdict_key(&a.verdict) == verdict_key(&b.verdict)
         && a.steps.len() == b.steps.len()
         && a.steps
@@ -588,6 +596,7 @@ fn collapse_answer(
                             if !subset.is_empty() {
                                 let mut flow = branch_flow(&entry_point, &b, subset);
                                 flow.steps.truncate(index + 1);
+                                flow.sources.truncate(index + 1);
                                 flow.devices = step_devices(&flow.steps);
                                 flow.verdict =
                                     VerdictJson::new(&rsim_core::Verdict::Unknown(r.clone()));
@@ -661,6 +670,7 @@ fn collapse_answer(
                     detail: flood_summary_detail(ports, &flow.flood_drops),
                 };
                 flow.steps.truncate(index + 1);
+                flow.sources.truncate(index + 1);
                 flow.steps[index].reason = reason.clone();
                 flow.steps[index].outcome = flow.verdict.kind.clone();
                 flow.verdict.reason = Some(reason);
@@ -698,7 +708,11 @@ fn is_fail(v: &str) -> bool {
 
 fn impact_kind(before: &str, after: &str) -> ImpactKind {
     if before == after {
-        return ImpactKind::Rerouted;
+        return if before == "unknown" {
+            ImpactKind::EvidenceChanged
+        } else {
+            ImpactKind::ReasonChanged
+        };
     }
     if is_pass(before) && is_fail(after) {
         return ImpactKind::Broken;
@@ -794,7 +808,7 @@ fn record_pair(
 ) {
     let diff_idx =
         (0..b.steps.len().max(a.steps.len())).find(|&i| match (b.steps.get(i), a.steps.get(i)) {
-            (Some(p), Some(q)) => step_key(p) != step_key(q),
+            (Some(p), Some(q)) => step_key(p) != step_key(q) || b.sources[i] != a.sources[i],
             _ => true,
         });
     let flood = a.flood.clone().or_else(|| b.flood.clone());
@@ -868,7 +882,29 @@ fn record_pair(
                 flood.as_ref().map(|f| f.function.clone()),
             )
         };
-    let impact = impact_kind(&b.verdict.kind, &a.verdict.kind);
+    let impact = if a.verdict.kind != b.verdict.kind {
+        impact_kind(&b.verdict.kind, &a.verdict.kind)
+    } else if b.entry_point != a.entry_point
+        || b.devices != a.devices
+        || b.flood != a.flood
+        || !b
+            .steps
+            .iter()
+            .map(|s| &s.function)
+            .eq(a.steps.iter().map(|s| &s.function))
+    {
+        ImpactKind::Rerouted
+    } else if b.verdict.kind == "unknown"
+        || (verdict_key(&b.verdict) == verdict_key(&a.verdict)
+            && b.steps
+                .iter()
+                .zip(&a.steps)
+                .all(|(p, q)| p.reason.code == q.reason.code && p.reason.detail == q.reason.detail))
+    {
+        ImpactKind::EvidenceChanged
+    } else {
+        ImpactKind::ReasonChanged
+    };
     let key = CauseKey {
         impact,
         before: b.verdict.kind.clone(),
@@ -1263,19 +1299,21 @@ pub struct Layers {
 impl Layers {
     /// The twin of the layers with the layer `more` after them, built on
     /// `base`.
-    fn with(&self, more: Layer, base: &Loaded, data: &str) -> Result<Loaded, QueryError> {
+    fn with(&self, more: Vec<Layer>, base: &Loaded, data: &str) -> Result<Loaded, QueryError> {
         match &self.named {
             Some((name, plan)) => {
                 let mut plan = plan.clone();
-                let number = plan.origin.last().map_or(1, |o| o.0 + 1);
-                plan.layers.push(more);
-                plan.labels.push("sweep".to_string());
-                plan.origin.push((number, 1));
+                for layer in more {
+                    let number = plan.origin.last().map_or(1, |o| o.0 + 1);
+                    plan.layers.push(layer);
+                    plan.labels.push("sweep".to_string());
+                    plan.origin.push((number, 1));
+                }
                 commands::load_on(base, data, &plan.layers, Some((name, &plan)))
             }
             None => {
                 let mut layers = self.layers.clone();
-                layers.push(more);
+                layers.extend(more);
                 commands::load_on(base, data, &layers, None)
             }
         }
@@ -1292,6 +1330,47 @@ pub struct Selector {
 }
 
 impl Selector {
+    /// A named aggregate selects its own active members as well as any
+    /// target represented by the aggregate port itself.
+    fn select_targets(
+        &self,
+        groups: Vec<Vec<Port>>,
+        channels: &BTreeMap<Port, String>,
+        unit: SweepUnit,
+    ) -> Result<Vec<Vec<Port>>, QueryError> {
+        if unit == SweepUnit::Logical || self.links.is_empty() || channels.is_empty() {
+            return self.select(groups);
+        }
+        let present: BTreeSet<_> = groups.iter().flatten().collect();
+        let mut members = BTreeMap::<Port, Vec<&Port>>::new();
+        for (port, channel) in channels {
+            if present.contains(port) {
+                members
+                    .entry((port.0.clone(), channel.clone()))
+                    .or_default()
+                    .push(port);
+            }
+        }
+        let mut expanded = self.clone();
+        expanded.links.clear();
+        for link in &self.links {
+            let Some((device, name)) = link.split_once(':') else {
+                return Err(invalid(format!("link {link} is not <device>:<interface>")));
+            };
+            let port = (device.to_owned(), name.to_owned());
+            if let Some(ports) = members.get(&port) {
+                expanded
+                    .links
+                    .extend(ports.iter().map(|(d, p)| format!("{d}:{p}")));
+                if !present.contains(&port) {
+                    continue;
+                }
+            }
+            expanded.links.push(link.clone());
+        }
+        expanded.select(groups)
+    }
+
     fn select(&self, groups: Vec<Vec<Port>>) -> Result<Vec<Vec<Port>>, QueryError> {
         if self.devices.is_empty() && self.links.is_empty() {
             return Ok(groups);
@@ -1323,6 +1402,95 @@ impl Selector {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SweepOptions {
+    pub unit: SweepUnit,
+    pub depth: Option<usize>,
+    pub preview: bool,
+}
+
+fn targets(
+    links: &BTreeMap<Port, Vec<Port>>,
+    channels: &BTreeMap<Port, String>,
+    unit: SweepUnit,
+) -> Vec<Vec<Port>> {
+    let groups = link_groups(links);
+    if unit == SweepUnit::Logical {
+        return groups;
+    }
+    let bundles: BTreeSet<_> = channels
+        .iter()
+        .map(|(port, channel)| (port.0.clone(), channel.clone()))
+        .collect();
+    let mut physical = BTreeMap::new();
+    for group in &groups {
+        let bundled = group.iter().any(|port| bundles.contains(port));
+        // Each spoke can lose its own leg while the hub stays up.
+        if group.len() > 2 {
+            for spoke in &group[1..] {
+                physical.insert(spoke.clone(), vec![spoke.clone(), group[0].clone()]);
+            }
+        } else if !bundled && unit == SweepUnit::Physical {
+            physical.insert(group[0].clone(), group.clone());
+        }
+    }
+    // A configured member can fail even without a resolved far end.
+    for member in channels.keys() {
+        physical
+            .entry(member.clone())
+            .or_insert_with(|| vec![member.clone()]);
+    }
+    let mut out = if unit == SweepUnit::Both {
+        groups
+    } else {
+        Vec::new()
+    };
+    let logical: BTreeSet<_> = out.iter().map(|g| g[0].clone()).collect();
+    out.extend(
+        physical
+            .into_iter()
+            .filter_map(|(p, group)| (!logical.contains(&p)).then_some(group)),
+    );
+    out
+}
+
+/// Generate combinations in port order, without building the power set.
+fn combinations(n: usize, depth: usize) -> impl Iterator<Item = Vec<usize>> {
+    let mut next = (depth > 0 && depth <= n).then(|| (0..depth).collect::<Vec<_>>());
+    std::iter::from_fn(move || {
+        let row = next.take()?;
+        if let Some(i) = (0..depth).rev().find(|&i| row[i] < n - depth + i) {
+            let mut following = row.clone();
+            for (offset, item) in following[i..].iter_mut().enumerate() {
+                *item = row[i] + 1 + offset;
+            }
+            next = Some(following);
+        }
+        Some(row)
+    })
+}
+
+fn combination_count(n: usize, depth: usize) -> Result<usize, QueryError> {
+    if depth == 0 || (depth > n && !(depth == 1 && n == 0)) {
+        return Err(invalid(format!(
+            "cannot select {depth} simultaneous failures from {n} targets"
+        )));
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut count = 1u128;
+    for i in 0..depth.min(n - depth) {
+        count = count * (n - i) as u128 / (i + 1) as u128;
+        if count > usize::MAX as u128 {
+            return Err(invalid(
+                "the sweep has too many combinations to count".into(),
+            ));
+        }
+    }
+    Ok(count as usize)
+}
+
 /// The sweep of the link failures of the twin `twin` for the set query
 /// `input`: for each selected link of the twin, the blast radius of the
 /// twin with a link-down layer on the link against `twin`. `twin` has the
@@ -1352,6 +1520,7 @@ pub fn sweep(
         limit,
         MEMBER_LIMIT,
         MEMBER_LIMIT_MAX,
+        SweepOptions::default(),
     )
 }
 
@@ -1389,26 +1558,45 @@ pub fn sweep_with_cap(
     limit: Option<usize>,
     default_members: usize,
     max_members: usize,
+    options: SweepOptions,
 ) -> Result<SweepOut, QueryError> {
     let members = limit_of(members, default_members, max_members)?;
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
-    let groups = link_groups(&twin.links);
+    let groups = targets(&twin.links, &twin.channels, options.unit);
     let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());
     out.links_total = groups.len();
-    let groups = select.select(groups)?;
-    if groups.len() > members {
+    let groups = select.select_targets(groups, &twin.channels, options.unit)?;
+    let depth = options.depth.unwrap_or(1);
+    let count = combination_count(groups.len(), depth)?;
+    if options.preview {
+        out.combinations = Some(count);
+        return Ok(out);
+    }
+    if count > members {
+        let noun = if depth == 1 { "links" } else { "combinations" };
         return Err(invalid(format!(
-            "the sweep has {} links, and the limit is {members}",
-            groups.len()
+            "the sweep has {count} {noun}, and the limit is {members}"
         )));
     }
     let answer = commands::run_set(input, twin)?;
     let lines = brief(&answer)?;
-    for group in groups {
+    for selection in combinations(groups.len(), depth) {
+        let group = &groups[selection[0]];
         let (device, interface) = group[0].clone();
-        let text = format!("{device}:{interface}");
+        let failures: Vec<String> = selection
+            .iter()
+            .map(|&i| {
+                let (d, p) = &groups[i][0];
+                format!("{d}:{p}")
+            })
+            .collect();
         let mut row = SweepMember {
-            layer: format!("link-down {text}"),
+            layer: format!("link-down {}", failures[0]),
+            layers: if depth > 1 {
+                failures.iter().map(|s| format!("link-down {s}")).collect()
+            } else {
+                Vec::new()
+            },
             device,
             interface,
             far: group[1..].iter().map(|(d, i)| format!("{d}:{i}")).collect(),
@@ -1420,11 +1608,14 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = Layer::link_down(&text)
+        let run = failures
+            .iter()
+            .map(|s| Layer::link_down(s))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(invalid)
-            .and_then(|layer| {
-                row.layer = layer.text();
-                layers.with(layer, base, data)
+            .and_then(|more| {
+                row.layer = more[0].text();
+                layers.with(more, base, data)
             })
             .and_then(|member| {
                 let after = commands::run_set(input, &member)?;
@@ -1615,6 +1806,62 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_failures_are_distinct_and_counted_before_building() {
+        assert_eq!(
+            combinations(3, 2).collect::<Vec<_>>(),
+            vec![vec![0, 1], vec![0, 2], vec![1, 2]]
+        );
+        assert_eq!(combination_count(80, 2).unwrap(), 3160);
+        assert!(combination_count(2, 0).is_err());
+        assert!(combination_count(2, 3).is_err());
+        assert!(combination_count(1000, 500).is_err());
+    }
+
+    #[test]
+    fn physical_sweeps_cover_members_and_individual_legs() {
+        let a = port("a", "po1");
+        let b = port("b", "po1");
+        let c = port("c", "po1");
+        let links = BTreeMap::from([(a.clone(), vec![b.clone(), c.clone()])]);
+        let members = BTreeMap::from([
+            (port("a", "e1"), "po1".to_string()),
+            (port("a", "e2"), "po1".to_string()),
+        ]);
+        let physical = targets(&links, &members, SweepUnit::Physical);
+        assert_eq!(physical.len(), 4);
+        assert!(physical.contains(&vec![b, a.clone()]));
+        assert!(physical.contains(&vec![c, a]));
+        assert!(physical.contains(&vec![port("a", "e2")]));
+        assert_eq!(targets(&links, &members, SweepUnit::Both).len(), 5);
+    }
+
+    #[test]
+    fn a_port_channel_selector_includes_only_its_own_active_members() {
+        let links = BTreeMap::from([(port("a", "po1"), vec![port("b", "po1")])]);
+        let members = BTreeMap::from([
+            (port("a", "e1"), "po1".to_string()),
+            (port("a", "e2"), "po1".to_string()),
+            (port("b", "e1"), "po1".to_string()),
+            (port("a", "e3"), "po2".to_string()),
+        ]);
+        let selector = Selector {
+            links: vec!["a:po1".into()],
+            ..Default::default()
+        };
+        let selected = |unit| {
+            selector
+                .select_targets(targets(&links, &members, unit), &members, unit)
+                .unwrap()
+        };
+        assert_eq!(
+            selected(SweepUnit::Physical),
+            vec![vec![port("a", "e1")], vec![port("a", "e2")]]
+        );
+        assert_eq!(selected(SweepUnit::Logical), link_groups(&links));
+        assert_eq!(selected(SweepUnit::Both).len(), 3);
+    }
+
+    #[test]
     fn a_link_group_starts_with_the_port_with_the_most_far_ends() {
         let links = BTreeMap::from([
             (port("a", "e1"), vec![port("b", "e1")]),
@@ -1692,8 +1939,11 @@ mod tests {
         assert_eq!(impact_kind("exit", "drop"), ImpactKind::Broken);
         assert_eq!(impact_kind("exit", "unknown"), ImpactKind::Unverified);
         assert_eq!(impact_kind("deliver", "unknown"), ImpactKind::Unverified);
-        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::Rerouted);
-        assert_eq!(impact_kind("unknown", "unknown"), ImpactKind::Rerouted);
+        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::ReasonChanged);
+        assert_eq!(
+            impact_kind("unknown", "unknown"),
+            ImpactKind::EvidenceChanged
+        );
         assert_eq!(impact_kind("drop", "deliver"), ImpactKind::Recovered);
         assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Recovered);
         assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);

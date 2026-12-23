@@ -4987,7 +4987,17 @@ fn assemble_pass(
                 .map(|v| v.native.iter().chain(&v.tagged).copied().collect());
             ports.insert((d.clone(), port.clone()), vlans);
         }
+        let down = plan.down(d);
         for (member, channel) in &s.channel {
+            if s.down_ports.contains(member)
+                || s.down_ports.contains(channel)
+                || off.contains(d)
+                || down
+                    .as_ref()
+                    .is_some_and(|ports| is_down(ports, member) || is_down(ports, channel))
+            {
+                continue;
+            }
             e.channels
                 .insert((d.clone(), member.clone()), channel.clone());
         }

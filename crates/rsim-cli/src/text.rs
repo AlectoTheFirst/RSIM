@@ -129,6 +129,8 @@ fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
         rsim_contract::blast::ImpactKind::Unverified => "unverified",
         rsim_contract::blast::ImpactKind::Rerouted => "rerouted",
         rsim_contract::blast::ImpactKind::Recovered => "recovered",
+        rsim_contract::blast::ImpactKind::ReasonChanged => "reason changed",
+        rsim_contract::blast::ImpactKind::EvidenceChanged => "evidence changed",
         rsim_contract::blast::ImpactKind::Changed => "changed",
     }
 }
@@ -203,16 +205,27 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
 }
 
 pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
+    if let Some(count) = o.combinations {
+        return format!("{count} scenarios selected for {}\n", o.twin.id);
+    }
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "sweep of {} of {} links of {}",
-        o.members.len(),
-        o.links_total,
-        o.twin.id
-    );
+    if o.members.first().is_some_and(|m| !m.layers.is_empty()) {
+        let _ = writeln!(s, "{} scenarios for {}", o.members.len(), o.twin.id);
+    } else {
+        let _ = writeln!(
+            s,
+            "sweep of {} of {} links of {}",
+            o.members.len(),
+            o.links_total,
+            o.twin.id
+        );
+    }
     for m in &o.members {
-        let _ = writeln!(s, "{} {} {}", m.result, m.layer, m.far.join(" "));
+        if m.layers.is_empty() {
+            let _ = writeln!(s, "{} {} {}", m.result, m.layer, m.far.join(" "));
+        } else {
+            let _ = writeln!(s, "{} {}", m.result, m.layers.join(", "));
+        }
         if let Some(d) = &m.detail {
             let _ = writeln!(s, "  {d}");
         }

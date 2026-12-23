@@ -527,11 +527,8 @@ fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
         .unwrap_or_default()
 }
 
-/// One row for each summary part of an answer. With `reach`, a part whose
-/// paths deliver or exit is confirmed and a part with a path that drops is
-/// refuted. Without it, a part whose paths drop is confirmed and a part
-/// with a path that delivers or exits is refuted. Each other part with an
-/// unknown path is unknown.
+/// An exit proves that the packet left the estate. It refutes isolation
+/// but leaves delivery beyond the boundary unverified.
 fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
     let arrives = |k: &VerdictKind| matches!(k, VerdictKind::Deliver | VerdictKind::Exit);
     for (i, p) in a.summary.iter().enumerate() {
@@ -548,6 +545,9 @@ fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
             None if kinds.contains(&VerdictKind::Unknown) => {
                 (ClaimResult::Unknown, "unknown", Some(VerdictKind::Unknown))
             }
+            None if reach && kinds.contains(&VerdictKind::Exit) => {
+                (ClaimResult::Unknown, "left_estate", Some(VerdictKind::Exit))
+            }
             None => (ClaimResult::Confirmed, "match", None),
         };
         let (detail, provenance) = match kind {
@@ -558,7 +558,7 @@ fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
         out.push(Evidence {
             subject: format!("summary part {i}"),
             result,
-            expected: Some(json!(if reach { "deliver or exit" } else { "drop" })),
+            expected: Some(json!(if reach { "deliver" } else { "drop" })),
             observed: Some(json!(names)),
             reason: reason.into(),
             detail,
@@ -1661,6 +1661,13 @@ mod tests {
         };
         nodes[0].edges[0].end.as_mut().unwrap().verdict = exit.clone();
         reply.summary[0].summary = Summary::Same(exit);
+        let mut reach = Vec::new();
+        verdicts(reply, true, &mut reach);
+        assert_eq!(reach[0].reason, "left_estate");
+        assert_eq!(reach[0].result, ClaimResult::Unknown);
+        let mut isolation = Vec::new();
+        verdicts(reply, false, &mut isolation);
+        assert_eq!(isolation[0].result, ClaimResult::Refuted);
         assert_eq!(symmetry(&answer)[0].result, ClaimResult::Unknown);
         answer.replies.clear();
         assert_eq!(symmetry(&answer)[0].result, ClaimResult::Unknown);
