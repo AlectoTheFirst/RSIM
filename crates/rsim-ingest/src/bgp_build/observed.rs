@@ -3,7 +3,7 @@ use super::*;
 
 type Node = (String, String);
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, PartialEq)]
 struct Reads<'a> {
     process: Option<&'a BgpProcess>,
     sessions: Vec<&'a Session>,

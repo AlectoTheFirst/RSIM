@@ -2284,10 +2284,10 @@ fn assemble_layers(
                 &own_twin
             }
         };
-        let source = match edited.take() {
-            Some((_, builder)) => builder,
+        let (source_bgp, source) = match edited.take() {
+            Some((parts, builder)) => (parts.bgp, builder),
             None => {
-                assemble_pass(
+                let estate = assemble_pass(
                     inputs.clone(),
                     sessions,
                     Plan::Base(plan.added_devices.clone()),
@@ -2297,8 +2297,8 @@ fn assemble_layers(
                         ..reuse.clone()
                     },
                 )
-                .0
-                .builder
+                .0;
+                (estate.bgp_routing.map(std::sync::Arc::new), estate.builder)
             }
         };
         let now = build(source, "with the source layers")?;
@@ -2339,7 +2339,7 @@ fn assemble_layers(
             now: &now,
             changed: &filters,
             igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
-            now_igp: source.0.bgp_routing.as_ref().map_or(&no_tables, |b| &b.igp),
+            now_igp: source_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
             rules: &rules,
             word: &word,
             bfd: &bfd,
@@ -2350,9 +2350,7 @@ fn assemble_layers(
             .map(|b| &b.input.sessions[..])
             .unwrap_or_default();
         let mut checked = check.sessions(sessions);
-        let new: Vec<rsim_routing::bgp::Session> = source
-            .0
-            .bgp_routing
+        let new: Vec<rsim_routing::bgp::Session> = source_bgp
             .iter()
             .flat_map(|b| &b.input.sessions)
             .filter(|s| !sessions.contains(s))
@@ -3977,6 +3975,7 @@ fn assemble_pass(
                     p.default_seeds(&plan),
                     p.bandwidths.clone(),
                 );
+                vyos::ospf_config::apply_timers(doc, &mut input);
                 input
                     .default_route_unknown
                     .extend(p.defaults_unknown.iter().cloned());
