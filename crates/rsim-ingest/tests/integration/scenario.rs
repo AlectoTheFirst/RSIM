@@ -4369,3 +4369,92 @@ fn mixed_return_paths_survive_bgp_restarts_and_connected_redistribution_withdraw
         }
     }
 }
+
+#[test]
+fn reordering_a_numbered_xe_filter_rechecks_the_bgp_session_and_the_packet() {
+    use rsim_ingest::scenario::ImpactDomain;
+    let mut inputs = xe_triangle(true);
+    let permit =
+        "access-list 101 permit tcp any any eq 179\naccess-list 101 permit tcp any eq 179 any";
+    let deny = "access-list 101 deny tcp any any";
+    let mut base = String::new();
+    for (i, input) in inputs.iter_mut().take(2).enumerate() {
+        let Input::Iosxe { config, .. } = input else {
+            unreachable!()
+        };
+        let local = i + 1;
+        let peer = 3 - local;
+        let mut cfg = String::from_utf8(config.clone()).unwrap();
+        cfg.push_str(&format!("\nrouter bgp 6450{local}\n bgp router-id 198.51.100.{local}\n neighbor 198.51.100.{peer} remote-as 6450{peer}\n"));
+        if local == 1 {
+            cfg = cfg.replace(
+                "interface GigabitEthernet1/0/1\n",
+                "interface GigabitEthernet1/0/1\n  ip access-group 101 in\n",
+            );
+            cfg.push_str(&format!(
+                "{permit}\n{deny}\naccess-list 101 permit ip any any\n"
+            ));
+            base.clone_from(&cfg);
+        }
+        *config = cfg.into_bytes();
+    }
+    let reordered = base.replace(&format!("{permit}\n{deny}"), &format!("{deny}\n{permit}"));
+    assert_ne!(base, reordered);
+    for (config, blocked) in [
+        (&base, false),
+        (&reordered, true),
+        (&base, false),
+        (&reordered, true),
+    ] {
+        let edits = [replace("r1", "hash-r1", config)];
+        let (e, held) =
+            delta::held_scenario(inputs.clone(), &BTreeMap::new(), &hashes(), &edits).unwrap();
+        assert!(held.is_some());
+        let preview = &e.previews[0];
+        assert_eq!(
+            preview.impact_domains.contains(&ImpactDomain::Filter),
+            blocked
+        );
+        assert!(preview.stanzas_added.is_empty() && preview.stanzas_removed.is_empty());
+        assert_eq!(preview.stanzas_modified.len(), if blocked { 3 } else { 0 });
+        let bgp = e.bgp_routing.as_ref().unwrap();
+        for (router, neighbor) in [("r1", "198.51.100.2"), ("r2", "198.51.100.1")] {
+            let process = bgp
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == router)
+                .unwrap();
+            assert_eq!(
+                process.neighbors[&ip(neighbor)].shutdown,
+                blocked,
+                "{router} {:?}",
+                bgp.notes
+            );
+        }
+        let t = twin(e);
+        for (src, dst) in [(40000, 179), (179, 40000)] {
+            let h = Header::request(ip("198.51.100.2"), ip("198.51.100.1"), PROTO_TCP)
+                .with_src_port(src)
+                .with_dst_port(dst)
+                .with_tcp_flags(2);
+            let a = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("r1", "GigabitEthernet1/0/1")
+                        .without_reply(),
+                )
+                .unwrap();
+            assert_eq!(
+                path(&a).1,
+                if blocked {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Deliver
+                },
+                "{:?}",
+                text(&a)
+            );
+        }
+    }
+}

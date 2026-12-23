@@ -2091,13 +2091,35 @@ fn edge_access_applies_to_a_packet_from_the_overlay() {
 }
 
 fn published_service(interface: Option<&str>, bounded: bool) -> Twin {
+    publish_on_segment(interface, bounded, 0, true, "203.0.113.10", None)
+}
+
+fn publish_on_segment(
+    interface: Option<&str>,
+    bounded: bool,
+    segment: u32,
+    enabled: bool,
+    outside: &str,
+    remote: Option<&str>,
+) -> Twin {
     let mut m = direct_sections(true);
-    branch_module(&mut m, 0)["lan"]["networks"][0]["segmentId"] = json!(0);
+    branch_module(&mut m, 0)["lan"]["networks"][0]["segmentId"] = json!(segment);
+    let links = branch_module(&mut m, 0)["routedInterfaces"]
+        .as_array_mut()
+        .unwrap();
+    let ge2 = links.iter_mut().find(|l| l["name"] == "GE2").unwrap();
+    ge2["addressing"]["cidrPrefix"] = json!(29);
+    branch_module(&mut m, 3)["firewall_enabled"] = json!(enabled);
     let mut rule = json!({
         "ruleLogicalId":"fw-in-web","match":{"dip":"203.0.113.10","proto":6,"dport_low":443,"dport_high":443},
         "action":{"type":"port_forwarding","segmentId":0,
                   "nat":{"lan_ip":"10.10.10.20","lan_port":8443,"outbound":false}}
     });
+    rule["match"]["dip"] = json!(outside);
+    rule["action"]["segmentId"] = json!(segment);
+    if let Some(ip) = remote {
+        rule["match"]["sip"] = json!(ip);
+    }
     if let Some(iface) = interface {
         rule["action"]["interface"] = json!(iface);
     }
@@ -2653,6 +2675,73 @@ fn edge_access_checks_both_echo_families_after_decapsulation_and_on_the_lan() {
                     } else {
                         assert!(a.replies.is_empty());
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_inbound_rule_selects_its_lan_segment_and_restricts_the_remote_client() {
+    use rsim_core::FieldValue::Known;
+    let client = "192.0.2.100";
+    for outside in ["198.51.100.3", "198.51.100.2"] {
+        for enabled in [true, false] {
+            let t = publish_on_segment(Some("GE2"), false, 1, enabled, outside, Some(client));
+            for remote in [client, "192.0.2.101"] {
+                let h = Header::request(ip(remote), ip(outside), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(2)
+                    .untagged();
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
+                    .unwrap();
+                let b = a.branches().next().unwrap();
+                let translated = b.steps.iter().any(|step| {
+                    step.output.witness().is_some_and(|p| {
+                        p.current.dst_ip == Known(ip("10.10.10.20"))
+                            && p.current.dst_port == Known(8443)
+                    })
+                });
+                assert_eq!(
+                    translated,
+                    enabled && remote == client,
+                    "{outside} {remote} {enabled} {:?} {:?}",
+                    functions(&a, 0),
+                    b.verdict
+                );
+                if translated {
+                    assert!(
+                        matches!(
+                            b.verdict,
+                            Verdict::Deliver(rsim_core::Destination::Endpoint(_))
+                        ),
+                        "{:?} {:?}",
+                        functions(&a, 0),
+                        b.verdict
+                    );
+                    assert!(
+                        b.steps
+                            .iter()
+                            .any(|s| s.function.as_str() == format!("{BR}/inbound/vrf/1"))
+                    );
+                    let reply = a.reply_of(0).expect("reply from the LAN endpoint");
+                    assert!(reply.branches().all(|branch| branch.steps.iter().any(|s| {
+                        s.output.witness().is_some_and(|p| {
+                            p.current.src_ip == Known(ip(outside))
+                                && p.current.src_port == Known(443)
+                        })
+                    })));
+                } else if outside == "198.51.100.3" {
+                    assert_eq!(
+                        b.verdict.kind(),
+                        VerdictKind::Drop,
+                        "{remote} {enabled} {:?}",
+                        functions(&a, 0)
+                    );
+                } else {
+                    has(&functions(&a, 0), &format!("{BR}/edge-access"));
                 }
             }
         }

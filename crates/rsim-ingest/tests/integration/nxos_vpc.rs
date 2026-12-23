@@ -1264,7 +1264,8 @@ Eth1/2              {other} 1500      128.2      P2p
         let members = "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(SU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n";
         let mut sec=sections(name,&[("Eth1/1",peer,"Ethernet1/1"),("Eth1/2",peer,"Ethernet1/2"),("Eth1/4",peer,"Ethernet1/4")],
             &["Vlan10","port-channel1","Ethernet1/1","Ethernet1/2","Ethernet1/4"],
-            &[("spanning_tree", &tree),("bundle_members",members)]);
+            &[("spanning_tree", &tree),("bundle_members",members),
+                ("mac_table", r#"{"TABLE_mac_address":{"ROW_mac_address":[]}}"#)]);
         let interfaces=&mut sec.get_mut("interfaces").unwrap().0;
         let mut rows:serde_json::Value=serde_json::from_slice(interfaces).unwrap();
         for row in rows["TABLE_interface"]["ROW_interface"].as_array_mut().unwrap() {
@@ -1549,5 +1550,125 @@ fn a_vpc_loop_drop_cites_its_member_command_and_the_matching_peer_row() {
         assert!(proof.contains(&peer_row("port-channel20")), "{proof:?}");
         assert!(!proof.contains(&peer_row("port-channel1")));
         assert!(!proof.contains(&peer_row("Ethernet1/20")));
+    }
+}
+
+#[test]
+fn the_last_vpc_leg_withdraws_only_the_svi_with_autostate() {
+    use rsim_core::VrfId;
+    use rsim_functions::{RouteKind, RouteLookup};
+    let disabled = "no system default interface-vlan autostate\n";
+    for (system, option, keep) in [
+        ("", "", false),
+        ("", "  no autostate\n", true),
+        (disabled, "", true),
+        (disabled, "  autostate\n", false),
+    ] {
+        let mut inputs = paired_inputs();
+        let Input::Nxos {
+            name,
+            config,
+            sections: state,
+            collected,
+            ..
+        } = inputs.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(name, "acc1");
+        // The channel is the only bridge port carrying VLAN 10. The
+        // independent routed Ethernet1/3 remains a usable ingress.
+        let base = ACC1.split_once("interface Ethernet1/3").unwrap().0;
+        *config = format!("feature interface-vlan\nfeature lacp\nfeature lldp\n{system}{base}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\ninterface Vlan10\n{option}  ip address 192.0.2.50/26\n  no shutdown\n").into_bytes();
+        *state = sections(
+            name,
+            &[
+                ("Eth1/1", "vpca", "Ethernet1/20"),
+                ("Eth1/2", "vpcb", "Ethernet1/20"),
+            ],
+            &[
+                "port-channel30",
+                "Ethernet1/1",
+                "Ethernet1/2",
+                "Ethernet1/3",
+                "Vlan10",
+            ],
+            &[],
+        );
+        *collected = Collected {
+            links: vec![
+                link(name, "Vlan10", "00:00:5e:00:53:30"),
+                link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
+            ],
+            routes: vec![
+                route(name),
+                RouteRow {
+                    prefix: "198.51.100.0/30".into(),
+                    interface: Some("Ethernet1/3".into()),
+                    ..route(name)
+                },
+            ],
+            ..Default::default()
+        };
+        let a = "device-down vpca";
+        let b = "device-down vpcb";
+        let left = "link-down vpca:port-channel20";
+        let right = "link-down vpcb:port-channel20";
+        for edits in [
+            vec![],
+            vec![a],
+            vec![b],
+            vec![left],
+            vec![right],
+            vec![a, b],
+            vec![b, a],
+            vec![left, right],
+            vec![right, left],
+            vec![],
+        ] {
+            let e = cut_vpc(inputs.clone(), &edits);
+            let port = ("acc1".into(), "port-channel30".into());
+            let up = keep || edits.len() < 2;
+            assert_eq!(
+                e.bridge_ports.contains_key(&port),
+                edits.len() < 2,
+                "{edits:?} {:?}",
+                e.notes
+            );
+            let t = e.builder.build().unwrap();
+            let f = t.function(&FunctionId::new("acc1/route")).unwrap();
+            let any: &dyn std::any::Any = f.as_ref();
+            let lookup = any.downcast_ref::<RouteLookup>().unwrap();
+            let table = &lookup.tables[&VrfId::new("default")];
+            for (p, expected) in [("198.51.100.0/30", true), ("192.0.2.0/26", up)] {
+                assert_eq!(
+                    table
+                        .get(&p.parse().unwrap())
+                        .is_some_and(|r| r.kind == RouteKind::Connected),
+                    expected,
+                    "{p} {keep} {edits:?}"
+                );
+            }
+            let h = Header::request(ip("198.51.100.2"), ip("192.0.2.50"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let answer = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("acc1", "Ethernet1/3")
+                        .without_reply(),
+                )
+                .unwrap();
+            assert_eq!(
+                answer.single_summary().unwrap().kind(),
+                Some(if up {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                }),
+                "{keep} {edits:?} {:?}",
+                show(&answer)
+            );
+        }
     }
 }

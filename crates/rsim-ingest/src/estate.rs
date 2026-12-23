@@ -567,6 +567,7 @@ impl Plan {
         device: &str,
         doc: &Document,
         names: impl Iterator<Item = &'a String>,
+        default_autostate: bool,
         overlay: impl Fn(u16) -> bool,
     ) {
         let Self::Scenario(sc) = self else { return };
@@ -583,17 +584,30 @@ impl Plan {
             if !vlans.contains(&vlan) || overlay(vlan) {
                 continue;
             }
-            if doc.root.children().iter().any(|s| {
-                s.key
-                    .strip_prefix("interface ")
-                    .is_some_and(|i| i.eq_ignore_ascii_case(name))
-                    && s.children()
-                        .iter()
-                        .any(|line| line.key.eq_ignore_ascii_case("no autostate"))
-            }) {
-                continue;
+            // NX-OS 9.3(x) gives the individual SVI setting precedence
+            // over the system default, in either direction.
+            let autostate = doc
+                .root
+                .children()
+                .iter()
+                .filter(|s| {
+                    s.key
+                        .strip_prefix("interface ")
+                        .is_some_and(|i| i.eq_ignore_ascii_case(name))
+                })
+                .flat_map(|s| s.children())
+                .fold(default_autostate, |current, line| {
+                    if line.key.eq_ignore_ascii_case("no autostate") {
+                        false
+                    } else if line.key.eq_ignore_ascii_case("autostate") {
+                        true
+                    } else {
+                        current
+                    }
+                });
+            if autostate {
+                change.down.insert(name.clone());
             }
-            change.down.insert(name.clone());
         }
     }
 
@@ -4073,9 +4087,13 @@ fn assemble_pass(
                     .entry(name.clone())
                     .or_default()
                     .extend(col.unread_notes());
-                plan.svi_down(&name, doc, cfg.interfaces.iter().map(|i| &i.name), |v| {
-                    cfg.segments.contains_key(&v)
-                });
+                plan.svi_down(
+                    &name,
+                    doc,
+                    cfg.interfaces.iter().map(|i| &i.name),
+                    cfg.default_autostate.unwrap_or(true),
+                    |v| cfg.segments.contains_key(&v),
+                );
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
@@ -4272,9 +4290,13 @@ fn assemble_pass(
                         );
                     }
                 }
-                plan.svi_down(&name, doc, cfg.interfaces.iter().map(|i| &i.name), |_| {
-                    false
-                });
+                plan.svi_down(
+                    &name,
+                    doc,
+                    cfg.interfaces.iter().map(|i| &i.name),
+                    true,
+                    |_| false,
+                );
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
@@ -8738,14 +8760,16 @@ fn observed_gateway(
         // gateway must resolve through this same immediate neighbour.
         gateway.is_ipv4() == ip.is_ipv4()
             && table.lookup(gateway).is_some_and(|(p, group)| {
-                p.len() != 0 && group.next_hops.iter().any(|h| {
-                    h.interface == hop.interface
-                        && if gateway == ip {
-                            group.kind == rsim_functions::RouteKind::Connected && h.gateway.is_none()
-                        } else {
-                            h.gateway == Some(ip)
-                        }
-                })
+                p.len() != 0
+                    && group.next_hops.iter().any(|h| {
+                        h.interface == hop.interface
+                            && if gateway == ip {
+                                group.kind == rsim_functions::RouteKind::Connected
+                                    && h.gateway.is_none()
+                            } else {
+                                h.gateway == Some(ip)
+                            }
+                    })
             })
     })
 }
@@ -11567,7 +11591,7 @@ mod collected_route_tests {
     }
 
     #[test]
-    fn an_interface_less_default_requires_a_matching_resolved_path() {
+    fn a_default_without_an_interface_requires_a_matching_resolved_path() {
         use rsim_core::{FunctionId, InterfaceId};
         use rsim_functions::{Fib, Route, RouteKind, RouteNextHop};
         let ip = "198.51.100.2".parse().unwrap();
@@ -11576,18 +11600,47 @@ mod collected_route_tests {
             gateway: Some(ip),
             next: FunctionId::new("leaf/out/Ethernet1/2"),
         };
-        let observed = |gateway: &str, table: &Fib| observed_gateway(
-            &Collected { routes: vec![row("default", "0.0.0.0/0", "static", Some(gateway), 0)], ..Default::default() },
-            "default", "0.0.0.0/0".parse().unwrap(), table, &hop, ip, true
-        );
+        let observed = |gateway: &str, table: &Fib| {
+            observed_gateway(
+                &Collected {
+                    routes: vec![row("default", "0.0.0.0/0", "static", Some(gateway), 0)],
+                    ..Default::default()
+                },
+                "default",
+                "0.0.0.0/0".parse().unwrap(),
+                table,
+                &hop,
+                ip,
+                true,
+            )
+        };
         let mut table = Fib::new();
         assert!(!observed("198.51.100.2", &table));
-        table.insert("0.0.0.0/0".parse().unwrap(), Route::new(RouteKind::Static, vec![hop.clone()], vec![]));
+        table.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            Route::new(RouteKind::Static, vec![hop.clone()], vec![]),
+        );
         assert!(!observed("192.0.2.1", &table));
         for (port, matches) in [("Ethernet1/3", false), ("Ethernet1/2", true)] {
-            let path = RouteNextHop { interface: InterfaceId::new(port), ..hop.clone() };
-            table.insert("198.51.100.0/30".parse().unwrap(), Route::new(RouteKind::Connected, vec![RouteNextHop {gateway:None, ..path.clone()}], vec![]));
-            table.insert("192.0.2.1/32".parse().unwrap(), Route::new(RouteKind::Static, vec![path], vec![]));
+            let path = RouteNextHop {
+                interface: InterfaceId::new(port),
+                ..hop.clone()
+            };
+            table.insert(
+                "198.51.100.0/30".parse().unwrap(),
+                Route::new(
+                    RouteKind::Connected,
+                    vec![RouteNextHop {
+                        gateway: None,
+                        ..path.clone()
+                    }],
+                    vec![],
+                ),
+            );
+            table.insert(
+                "192.0.2.1/32".parse().unwrap(),
+                Route::new(RouteKind::Static, vec![path], vec![]),
+            );
             assert_eq!(observed("198.51.100.2", &table), matches);
             assert_eq!(observed("192.0.2.1", &table), matches);
         }

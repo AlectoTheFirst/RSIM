@@ -2486,12 +2486,14 @@ impl<'a> L<'a> {
     }
 
     /// The inbound rules of the firewall: port forwarding and 1:1 NAT of
-    /// the packets with no VCMP encapsulation, into the Global Segment. With
+    /// packets with no VCMP encapsulation into the selected LAN segment. With
     /// no inbound rule, the packets go to Edge Access. An enabled firewall
     /// denies other new packets that miss every configured inbound rule.
     fn inbound(&mut self) -> Option<FunctionId> {
         let e = self.e;
         let global = e.segments.iter().find(|s| s.global)?;
+        let mut segment_rules = Vec::new();
+        let mut targets = BTreeMap::new();
         let mut rules: Vec<FRule<NatAction>> = Vec::new();
         let mut scopes = Vec::new();
         match &e.firewall {
@@ -2499,12 +2501,17 @@ impl<'a> L<'a> {
                 rules.push(FRule::unhandled(format!("firewall, {r}"), e.span.clone()));
                 scopes.push(None);
             }
+            Policy::Read(fw) if fw.enabled == Some(false) => return None,
             Policy::Read(fw) => {
                 for r in fw.inbound.iter().chain(&fw.inbound_v6) {
                     let action = &r.action;
                     let mut eligible = inbound_action(action);
+                    let segment = e
+                        .segments
+                        .iter()
+                        .find(|s| s.id == action.segment.unwrap_or(global.id));
                     if action.invalid_scope
-                        || action.segment.is_some_and(|id| id != global.id)
+                        || segment.is_none()
                         || (action.interface.is_none() && outside_host(r).is_some())
                     {
                         eligible = None;
@@ -2521,7 +2528,23 @@ impl<'a> L<'a> {
                             eligible = None;
                         }
                     }
-                    scopes.push(iface.map(|i| BTreeSet::from([InterfaceId::new(i)])));
+                    let scope = iface.map(|i| BTreeSet::from([InterfaceId::new(i)]));
+                    // Classify the original tuple before looking up a session.
+                    // Preserve the order of every rule, including earlier
+                    // global rules that overlap an explicit LAN segment.
+                    let target = match segment {
+                        Some(s) if eligible.is_some() && s.id != global.id => {
+                            targets.insert(s.id, s);
+                            self.id(&format!("inbound/vrf/{}", s.id))
+                        }
+                        _ => self.id("inbound/vrf"),
+                    };
+                    segment_rules.push((
+                        scope.clone(),
+                        FRule::new(r.id.clone(), predicate(&r.matches), target)
+                            .with_span(r.span.clone()),
+                    ));
+                    scopes.push(scope);
                     match eligible {
                         Some(a) => rules.push(
                             FRule::new(r.id.clone(), predicate(&r.matches), a)
@@ -2617,7 +2640,30 @@ impl<'a> L<'a> {
             next: self.id("route"),
             keep_untranslated: true,
         });
-        Some(self.id("inbound/vrf"))
+        if targets.is_empty() {
+            return Some(self.id("inbound/vrf"));
+        }
+        for (id, segment) in targets {
+            let session = format!("inbound/session/{id}");
+            self.add(VrfSelection {
+                meta: self.meta(&format!("inbound/vrf/{id}"), self.span()),
+                by_interface: BTreeMap::new(),
+                default_vrf: Some(vrf_of(segment)),
+                next: self.id(&session),
+            });
+            self.add(SessionLookup {
+                meta: self.meta(&session, self.span()),
+                next: self.id("inbound/dnat"),
+                states: super::profile::session_states(self.segment_stateful(segment)),
+            });
+        }
+        self.add(PolicyRoute::new(
+            self.meta("inbound/segment", self.span()),
+            ObjectId::new(format!("{}:firewall:inbound", e.device)),
+            segment_rules,
+            self.id("inbound/vrf"),
+        ));
+        Some(self.id("inbound/segment"))
     }
 }
 

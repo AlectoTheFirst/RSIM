@@ -235,6 +235,12 @@ const ENTRIES: &[Entry] = &[
     e("evpn/vni * l2/route-target export *", Handled, Subtree),
     e("evpn/vni * l2/route-target both *", Handled, Subtree),
     e("vrf context */vni *", Handled, Subtree),
+    e("system default interface-vlan autostate", Handled, Subtree),
+    e(
+        "no system default interface-vlan autostate",
+        Handled,
+        Subtree,
+    ),
     e("system default switchport", Handled, Subtree),
     e("no system default switchport", Handled, Subtree),
     e("interface */description ..", Handled, Subtree),

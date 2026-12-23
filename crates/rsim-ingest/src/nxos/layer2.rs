@@ -1165,6 +1165,11 @@ impl L<'_> {
                         })
                         .collect();
                     let open = *edge && !ext.peers.contains_key(name);
+                    // The join records a far MAC only for a routed peer.
+                    // That peer cannot relay BPDUs or offer another root
+                    // path. Keep the port's own observed state even when a
+                    // different link in this VLAN is lost.
+                    let routed_peer = ext.far_macs.contains_key(name);
                     let mut blocked = BTreeMap::new();
                     use rsim_functions::layer2::BridgePortDecision;
                     let mut decisions = BTreeMap::new();
@@ -1208,6 +1213,7 @@ impl L<'_> {
                         }
                         let state = st.stp.as_ref().and_then(|m| m.get(&key));
                         if !open
+                            && !routed_peer
                             && let Pass::Scenario(sc) = &ext.pass
                             && sc.stp.has(v)
                         {

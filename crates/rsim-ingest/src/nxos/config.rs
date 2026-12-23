@@ -595,6 +595,8 @@ pub struct Config {
     /// `Some(true)` with `system default switchport`, `Some(false)` with
     /// `no system default switchport`.
     pub default_switchport: Option<bool>,
+    /// System SVI autostate setting, overridden by an interface line.
+    pub default_autostate: Option<bool>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -888,6 +890,11 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["vlan", dot1q, "tag", "native", ..] if dot1q.eq_ignore_ascii_case("dot1q") => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
+            }
+            ["system", "default", "interface-vlan", "autostate"]
+            | ["no", "system", "default", "interface-vlan", "autostate"] => {
+                r.mark(s);
+                cfg.default_autostate = Some(w[0] != "no");
             }
             ["system", "default", "switchport"] => {
                 r.mark(s);

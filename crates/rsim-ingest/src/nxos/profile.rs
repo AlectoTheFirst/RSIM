@@ -395,6 +395,7 @@ pub const MERGE: MergeRules = MergeRules {
     ],
     kept_negations: &[
         "no autostate",
+        "no system default interface-vlan autostate",
         "no shutdown",
         "no switchport",
         "no ip redirects",
@@ -437,6 +438,14 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */ipv6 traffic-filter ..", &[Filter]),
     ("vlan ..", &[L2Topology]),
     ("interface */switchport ..", &[L2Topology]),
+    (
+        "system default interface-vlan autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "no system default interface-vlan autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
     ("spanning-tree ..", &[L2Topology]),
     ("no spanning-tree vlan *", &[L2Topology]),
     ("interface */spanning-tree ..", &[L2Topology]),
