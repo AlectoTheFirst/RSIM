@@ -36,7 +36,7 @@ See sections 4 to 7 of `../rsim-project/BUILD_BRIEF.md` and `../rsim-project/des
 - **Match bounds.** An uncertain match set has a definite set and an upper bound. `Unknown` applies only to packets for which the continuations give different outcomes.
 - **Knowledge mask and header validity.** An unstated field is not a field with all values. A field exists only where its header is present.
 - **Loop.** A loop is a return to the same full state. A second visit to a device is not proof of a loop.
-- **Reply header.** An echo request gives an echo reply. TCP flags with only SYN give SYN and ACK. All other TCP flags and ICMP types, the DSCP and the ECN are unstated in the reply.
+- **Reply header.** ICMP and ICMPv6 echo requests give echo replies. For TCP, SYN alone gives SYN-ACK and SYN-ACK gives ACK. A reset elicits no automatic reply. An explicit reply flag set models a hypothetical response. Other TCP flags, other ICMP types and codes, DSCP and ECN remain unstated.
 
 ### QoS and the 3D function view
 
@@ -57,7 +57,7 @@ Section 18 of `../rsim-project/BUILD_BRIEF.md` defines layer 2.
 - The layer 2 fields of the packet and the flood copy are core types.
 - A bridge domain is one flood domain. Do not use the VLAN number as its identity.
 - A flood is a replication. The rule for a forwarding choice does not apply to it. Section 7 gives its verdict rule.
-- The MAC table, the ARP table, the port state and the client attachment are collected state from the snapshot store. Scenario builds recompute stable spanning tree roles for affected VLANs when the collected evidence validates the base tree.
+- The MAC table, the ARP table, the port state and the client attachment are collected state from the snapshot store. For a scenario, validate the base tree against its observations. Recompute stable point-to-point STP and RSTP roles across the common tree, and PVST+ and Rapid PVST+ roles per VLAN. Use scoped `Unknown` where port eligibility cannot be established. MST and multi-chassis election behaviour require separate support.
 
 ### Design constraints
 

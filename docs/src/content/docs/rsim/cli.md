@@ -54,3 +54,5 @@ When a set query combines exit paths into forwarding groups, the text output lis
 The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.
 
 The JSON output has the field `rsim_json` with the version number 2. A packet set is a list of members, and each member is a product of field values.
+
+Prefix NAT replaces the network bits of the address at that step. A mapping from 192.0.2.0/24 to 198.51.100.0/24 takes 192.0.2.10 to 198.51.100.10. Version 2 describes the correspondence between original and current addresses in the packet set members. A single translated prefix can produce one member per host.

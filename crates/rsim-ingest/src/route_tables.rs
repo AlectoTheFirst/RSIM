@@ -1,13 +1,9 @@
-//! The choice of the route table of each VRF of a device: the collected
-//! rows of the VRF, or else the routes of the config.
-//!
-//! A VRF with collected rows forwards on them, and the routing lines of its
-//! config are known-irrelevant. A VRF with no collected rows forwards on the
-//! connected and static routes of its config. If its config has a dynamic
-//! routing protocol, its routing lines are unhandled, and only its
-//! connected and local routes give an answer: a learned route that is not
-//! known can be more specific than a static route, so the static routes and
-//! each other destination are unknown with the code `NotCollected`.
+//! Route table coverage by VRF. The vendor FIB builder checks the
+//! collected table header as well as the rows for each address family.
+//! A collected empty table has no selected route. IOS XE and IOS XR
+//! distinguish a missing table from an empty one. The VyOS main VRF
+//! and the NX-OS IPv4 builder can fall back to configuration when the
+//! table is missing, subject to the vendor's routing and address rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 

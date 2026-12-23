@@ -44,15 +44,17 @@ An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` an
 | Text | Result |
 |---|---|
 | `ospf-cost <device>:<interface> <1 to 65535>` | The OSPF cost of the interface in each process |
-| `bgp-graceful-shutdown <device> <vrf> <neighbor>` | The graceful shutdown of RFC 8326 on the session |
+| `bgp-graceful-shutdown <device> <vrf> <neighbor>` | Applies RFC 8326 graceful shutdown to the local BGP neighbour while keeping the session up. |
 
 ### Macro
 
 | Text | Result |
 |---|---|
-| `drain-device <device>` | The OSPF cost 65535 on each OSPF interface that is up and not passive, and a graceful shutdown on each active BGP session |
+| `drain-device <device>` | Sets cost 65535 on each up, non-passive OSPF interface. Then applies `bgp-graceful-shutdown` to each BGP neighbour enabled in the base. |
 | `fail-selector devices <device>[,<device>]...` | A `device-down` layer for each device |
 | `fail-selector links <device>,<device>` | A `link-down` layer for each link between the 2 devices |
+
+A drain leaves links, active BGP sessions, connected routes and static routes available. Traffic can still use the drained device when it has no alternate path. The sender and receiver profiles determine how graceful shutdown affects BGP routes. A route can become `Unknown` with the reason `vendor rule not known` when its selection depends on unsupported maintenance behaviour.
 
 ### Config
 
