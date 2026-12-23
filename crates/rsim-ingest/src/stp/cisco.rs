@@ -34,6 +34,7 @@ pub(crate) enum Kind {
     Missing,
     Contradiction,
     Unsupported,
+    UnsupportedMst,
     Limit,
 }
 

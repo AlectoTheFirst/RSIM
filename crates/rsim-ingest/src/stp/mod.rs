@@ -470,7 +470,7 @@ impl Network {
             let obs = self.observation(key)?;
             if obs.mode == Mode::Mst {
                 return Err(gap(
-                    Kind::Unsupported,
+                    Kind::UnsupportedMst,
                     "MST instance calculation",
                     &obs.spans,
                 ));
@@ -754,11 +754,15 @@ impl Network {
 }
 
 impl Issue {
+    pub(crate) fn is_mst_instance(&self) -> bool {
+        self.kind == Kind::UnsupportedMst
+    }
+
     pub(crate) fn description(&self) -> String {
         let kind = match self.kind {
             Kind::Missing => "missing evidence",
             Kind::Contradiction => "conflicting evidence",
-            Kind::Unsupported => "unsupported",
+            Kind::Unsupported | Kind::UnsupportedMst => "unsupported",
             Kind::Limit => "resource limit",
         };
         format!("{kind}: {}", self.detail)

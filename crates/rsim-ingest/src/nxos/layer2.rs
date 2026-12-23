@@ -1228,7 +1228,7 @@ impl L<'_> {
                             // VLAN-specific cause. An MST instance has no
                             // per-VLAN row, so keep the calculation's cause.
                             if matches!(state, Some((Some(_), _)))
-                                || (state.is_none() && tree.is_some_and(Result::is_err))
+                                || matches!(tree, Some(Err(issue)) if issue.is_mst_instance())
                             {
                                 stale.push((v, row.clone()));
                             } else {
