@@ -1037,3 +1037,141 @@ fn unseen_import_ranges_preserve_longer_winners_and_other_families() {
         assert_eq!(group.unknown.is_some(), unknown, "{dst}");
     }
 }
+
+#[test]
+fn an_independent_change_keeps_usable_uncomputed_routes_without_promoting_the_guard() {
+    for (name, kind) in [
+        ("bgp", BGP),
+        ("isis", RouteKind::Learned(RouteProtocol::Isis)),
+    ] {
+        let prefix = "203.0.113.0/24";
+        let collected = [(prefix, via(kind, "eth2", "198.51.100.2", "collected"))];
+        let class = [(
+            prefix,
+            class(name, Class::NotComputed("outside calculation".into())),
+        )];
+        let table = run_with(&collected, &class, &[], &[], false);
+        let route = table.get(&p(prefix)).unwrap();
+        assert_eq!(route.unknown_reason(), None);
+        assert_eq!(files(&route), ["collected"]);
+        assert_eq!(route.next_hops(), &[hop("eth2", "198.51.100.2")]);
+        assert_ne!(
+            table.guard(&p(prefix)),
+            Some(RibGuardFlag::MatchesCollected)
+        );
+        let changed = run_with(&collected, &class, &[], &[], true);
+        assert!(changed.get(&p(prefix)).unwrap().unknown_reason().is_some());
+        let down = [(prefix, via(kind, "eth1", "198.51.100.2", "collected"))];
+        let table = run_with(&down, &class, &[], &[], false);
+        assert!(table.get(&p(prefix)).unwrap().unknown_reason().is_some());
+    }
+}
+
+#[test]
+fn moving_an_acl_entry_changes_the_preview_even_when_no_line_changes() {
+    let a = "access-list 101 permit tcp any any eq 179";
+    let b = "access-list 101 deny ip any any";
+    let read = |x: &str, y: &str| crate::stanza::read_indented(&format!("{x}\n{y}\nhostname r1\n"));
+    let first = read(a, b);
+    let second = read(b, a);
+    let d = preview::diff(&first.root, &second.root);
+    assert_eq!(d.modified.len(), 2);
+    assert!(d.added.is_empty() && d.removed.is_empty());
+    assert_eq!(d.leaves.len(), 2);
+    assert!(
+        d.leaves
+            .iter()
+            .all(|p| p[0].starts_with("access-list 101 "))
+    );
+    assert!(preview::diff(&first.root, &first.root).leaves.is_empty());
+}
+
+#[test]
+fn an_acl_patch_rejects_an_inverted_or_repeated_sequence_before_lowering() {
+    let base = "ip access-list IN\n  10 deny tcp any any eq 22\n  30 permit ip any any\n";
+    let path = [
+        Step::new("ip access-list IN"),
+        Step::new("30 permit ip any any"),
+    ];
+    let set = |seq| {
+        patch::patch_text(
+            base,
+            &path,
+            &StanzaOp::Set(format!("{seq} permit ip any any")),
+            crate::nxos::read_text,
+            &crate::nxos::profile::MERGE,
+        )
+    };
+    assert!(set(5).is_err());
+    assert!(set(10).is_err());
+    assert!(set(20).unwrap().contains("20 permit ip any any"));
+}
+
+#[test]
+fn an_xr_mtu_merge_preserves_both_address_families() {
+    let head = "interface GigabitEthernet0/0/0/0";
+    let base = format!(
+        "{head}\n ipv4 address 192.0.2.1 255.255.255.252\n ipv6 address 2001:db8::1/64\n ipv6 mtu 1440\n"
+    );
+    let changed = patch::merge_text(
+        &base,
+        &format!("{head}\n ipv4 mtu 1400\n ipv6 mtu 1420\n"),
+        crate::iosxr::read_text,
+        &crate::iosxr::profile::MERGE,
+    )
+    .unwrap();
+    for line in [
+        "ipv4 address 192.0.2.1 255.255.255.252",
+        "ipv6 address 2001:db8::1/64",
+        "ipv4 mtu 1400",
+        "ipv6 mtu 1420",
+    ] {
+        assert!(changed.contains(line), "{changed}");
+    }
+    assert!(!changed.contains("mtu 1440"));
+}
+
+#[test]
+fn layer_names_with_spaces_and_separators_round_trip() {
+    for text in [
+        r#"device-down "Office Switch""#,
+        r#"link-down "West: Office":"port 1""#,
+        r#"session-down bgp "West: Office" default 192.0.2.1"#,
+        r#"fail-selector devices "A, West",second"#,
+    ] {
+        let layer = Layer::parse(text).unwrap();
+        layer.check().unwrap();
+        assert_eq!(layer.text(), text);
+        assert_eq!(Layer::parse(&layer.text()).unwrap(), layer);
+    }
+    for text in [
+        r#"device-down "unclosed"#,
+        r#"device-down """#,
+        r#"link-down "a:b""#,
+        r#"device-down "x"extra"#,
+    ] {
+        assert!(Layer::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_bgp_key_with_a_prefix_length_can_hold_a_neighbour() {
+    use crate::estate::hides_peers;
+    assert!(hides_peers("router bgp 64496/neighbor 192.0.2.0/24"));
+    assert!(hides_peers("protocols/bgp/listen/range/2001:db8::/64"));
+    assert!(!hides_peers(
+        "router bgp 64496/neighbor 192.0.2.0/24/password <secret>"
+    ));
+    assert!(!hides_peers(
+        "protocols/bgp/listen/range/192.0.2.0/24/peer-group-name foo"
+    ));
+}
+
+#[test]
+fn an_unread_row_of_a_service_vlan_gates_its_customer_vlans() {
+    use crate::collected::gates_interface;
+    assert!(gates_interface("eth0.10", "eth0.10.20"));
+    assert!(gates_interface("eth0", "eth0.10.20"));
+    assert!(!gates_interface("eth0.10", "eth0.100.20"));
+    assert!(!gates_interface("eth0.10.20", "eth0.10"));
+}

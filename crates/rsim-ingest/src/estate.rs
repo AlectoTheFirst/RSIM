@@ -848,7 +848,13 @@ impl Plan {
                 let d = f.device().and_then(|d| sc.devices.get(d.as_str()));
                 let down = d.map_or(&empty, |s| &s.down);
                 let uncertain = d.map_or(&empty, |s| &s.uncertain);
-                crate::scenario::not_recomputed(f, down, uncertain, &sc.spans)
+                crate::scenario::not_recomputed(
+                    f,
+                    down,
+                    uncertain,
+                    &sc.spans,
+                    d.is_none_or(|s| s.routing),
+                )
             }
             _ => f,
         }
@@ -1789,6 +1795,7 @@ fn assemble_layers(
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
     // The devices with a layer that changes a filter.
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
+    let mut routing_sources = BTreeSet::new();
     let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
     let mut fhrp_changed = BTreeSet::new();
     let mut stp = StpScope::default();
@@ -1873,11 +1880,21 @@ fn assemble_layers(
         };
         let candidate =
             rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
+        if matches!(
+            patch,
+            SourcePatch::ReplaceSection { .. } | SourcePatch::AddDevice { .. }
+        ) && let Some((read, rules)) = stack.rules
+        {
+            rules
+                .check_order(&read(now), &read(&candidate))
+                .map_err(|e| format!("{l}: {e}"))?;
+        }
         stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
         stack.texts.push(candidate);
         stack.layers.push((n, l.file(&labels[n])));
     }
     at.set(None);
+    let mut bundles_changed = false;
     for (device, stack) in &stacks {
         let docs: Vec<Document> = stack
             .texts
@@ -1888,6 +1905,36 @@ fn assemble_layers(
         let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
         let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
         let last = files.last().expect("a stack has a layer").clone();
+        let final_root = roots[roots.len() - 1];
+        let effective = preview::diff(roots[0], final_root);
+        // A state layer acts on the final source image. Compare the endpoints
+        // of the stack so an edit followed by its inverse does no extra work.
+        bundles_changed |= effective
+            .leaves
+            .iter()
+            .any(|path| {
+                path.iter().any(|line| {
+                    matches!(
+                        line.split_whitespace().next(),
+                        Some("channel-group" | "bundle" | "lacp" | "port-channel")
+                    )
+                })
+            });
+        let affects_routes = added_devices.contains(device)
+            || effective.leaves.iter().any(|path| {
+                let domains = preview::domains(stack.impact, path);
+                domains
+                    .iter()
+                    .any(|d| !matches!(d, ImpactDomain::ForwardingOnly | ImpactDomain::Filter))
+                    && !preview::independent_acl(roots[0], final_root, path)
+            });
+        if affects_routes {
+            routing_sources.insert(device.clone());
+        }
+        let filter_edit = effective
+            .leaves
+            .iter()
+            .any(|path| preview::domains(stack.impact, path).contains(&ImpactDomain::Filter));
         for (i, (n, _)) in stack.layers.iter().enumerate() {
             let d = preview::diff(roots[i], roots[i + 1]);
             let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
@@ -1898,7 +1945,7 @@ fn assemble_layers(
                 .iter()
                 .flat_map(|p| preview::domains(stack.impact, p))
                 .collect();
-            if domains.contains(&ImpactDomain::L2Topology) {
+            if affects_routes && domains.contains(&ImpactDomain::L2Topology) {
                 stp.source(device, *n);
                 if d.leaves.iter().any(|path| {
                     preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
@@ -1920,7 +1967,7 @@ fn assemble_layers(
                     );
                 }
             }
-            if domains.contains(&ImpactDomain::Filter) {
+            if filter_edit && domains.contains(&ImpactDomain::Filter) {
                 let has =
                     |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
                 let rules = stack.filters;
@@ -1948,6 +1995,12 @@ fn assemble_layers(
                 },
             );
         }
+        if effective == preview::Diff::default() && !added_devices.contains(device) {
+            // Keep each preview but restore snapshot spans and observations.
+            tunnel_changed.remove(device);
+            fhrp_changed.retain(|(d, _)| d != device);
+            continue;
+        }
         patches.insert(
             device.clone(),
             crate::source::stacked_map(&stack.file, files, &roots),
@@ -1959,6 +2012,41 @@ fn assemble_layers(
             }
         }
     }
+    // Keep the original snapshot for guard comparison. Only membership,
+    // thresholds and link placement come from the edited source pass.
+    let mut edited = (bundles_changed
+        && flat.iter().any(|(_, l)| {
+            matches!(
+                l,
+                Layer::State(
+                    StateOp::LinkDown { .. } | StateOp::LinkAdd { .. } | StateOp::DeviceDown { .. }
+                )
+            )
+        }))
+    .then(|| {
+        BaseParts::of(
+            assemble_pass(
+                inputs.clone(),
+                sessions,
+                Plan::Base(added_devices.clone()),
+                &patches,
+                Reuse {
+                    keep: false,
+                    ..reuse.clone()
+                },
+            )
+            .0,
+        )
+    });
+    let effective = if let Some((now, _)) = &edited {
+        topo.links.clone_from(&now.links);
+        for (near, far) in &now.member_links {
+            topo.links.insert(near.clone(), vec![far.clone()]);
+        }
+        now
+    } else {
+        parts
+    };
     let spans: Vec<SourceSpan> = layers
         .iter()
         .zip(labels)
@@ -1986,12 +2074,15 @@ fn assemble_layers(
             if let Some((d, p)) = far_ends(&topo, end).into_iter().next() {
                 return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
             }
-            let key = base.channels.get(end).map(|p| (end.0.clone(), p.clone()));
+            let key = effective
+                .channels
+                .get(end)
+                .map(|p| (end.0.clone(), p.clone()));
             let key = key.as_ref().unwrap_or(end);
-            if let Some(vlans) = base
+            if let Some(vlans) = effective
                 .bridge_ports
                 .get(key)
-                .or_else(|| base.access_ports.get(key))
+                .or_else(|| effective.access_ports.get(key))
             {
                 stp.change(&end.0, vlans, true, n);
             }
@@ -2012,11 +2103,17 @@ fn assemble_layers(
             span: spans[n].clone(),
         });
     }
-    let mut loss = layer_downs(&topo, &base.channels, &base.channel_min_links, &flat, at)?;
+    let mut loss = layer_downs(
+        &topo,
+        &effective.channels,
+        &effective.channel_min_links,
+        &flat,
+        at,
+    )?;
     let mut uncertain = BTreeSet::new();
     let mut failed = Vec::new();
     for (port, &n) in &loss.partial {
-        let Some(cap) = base.capacities.get(port) else {
+        let Some(cap) = effective.capacities.get(port) else {
             continue;
         };
         match loss.downs.get(&port.0).and_then(|down| cap.survives(down)) {
@@ -2029,12 +2126,6 @@ fn assemble_layers(
         }
     }
     loss.take_channels_down(&topo, failed);
-    let Downs {
-        downs,
-        derived: far,
-        partial,
-        first,
-    } = loss;
     at.set(None);
     let disabled: BTreeMap<_, _> = flat
         .iter()
@@ -2043,21 +2134,38 @@ fn assemble_layers(
             _ => None,
         })
         .collect();
+    // A logical port shared by a vPC pair loses carrier when its final
+    // confirmed peer disappears. It stays live after losing one chassis.
+    let mut shared_down = Vec::new();
+    for (end, peers) in &effective.links {
+        if peers.len() > 1 && peers.iter().all(|p| disabled.contains_key(&p.0) || loss.first.contains_key(p))
+            && let Some(last) = peers.iter().filter_map(|p| loss.first.get(p).or_else(|| disabled.get(&p.0))).max()
+        {
+            shared_down.push((end.clone(), *last));
+        }
+    }
+    loss.take_channels_down(&topo, shared_down);
+    let Downs {
+        downs,
+        derived: far,
+        partial,
+        first,
+    } = loss;
     let gone = |(d, p): &SwitchPort| {
         disabled.contains_key(d) || downs.get(d).is_some_and(|ports| ports.contains(p))
     };
-    for (end, vlans) in &base.bridge_ports {
+    for (end, vlans) in &effective.bridge_ports {
         if let Some(&layer) = partial.get(end) {
             let affected = vlans.as_ref().map(|vs| {
                 vs.iter()
                     .copied()
-                    .filter(|&v| base.channel_cost_matters(end, v))
+                    .filter(|&v| effective.channel_cost_matters(end, v))
                     .collect()
             });
             stp.change(&end.0, &affected, true, layer);
         }
         if gone(end)
-            && base
+            && effective
                 .links
                 .get(end)
                 .is_none_or(|far| far.is_empty() || far.iter().any(gone))
@@ -2067,11 +2175,12 @@ fn assemble_layers(
         }
     }
     let membership = |end: &SwitchPort| {
-        base.bridge_ports
+        effective
+            .bridge_ports
             .get(end)
-            .or_else(|| base.access_ports.get(end))
+            .or_else(|| effective.access_ports.get(end))
     };
-    for (end, peers) in &base.links {
+    for (end, peers) in &effective.links {
         if let Some(left) = membership(end) {
             for peer in peers {
                 if let Some(right) = membership(peer) {
@@ -2090,7 +2199,7 @@ fn assemble_layers(
             lost_vlans.entry(end.0.clone()).or_default().extend(vlans);
         }
     }
-    for (end, member) in base.bridge_ports.iter().chain(&base.access_ports) {
+    for (end, member) in effective.bridge_ports.iter().chain(&effective.access_ports) {
         if let Some(lost) = lost_vlans.get_mut(&end.0)
             && !gone(end)
         {
@@ -2102,7 +2211,7 @@ fn assemble_layers(
     }
     lost_vlans.retain(|d, vlans| {
         !vlans.is_empty()
-            && !stacks.contains_key(d)
+            && (edited.is_some() || !stacks.contains_key(d))
             && !added.iter().any(|a| &a.near.0 == d || &a.far.0 == d)
     });
     let named = flat
@@ -2129,7 +2238,7 @@ fn assemble_layers(
         base_pve_segments: parts.pve_segments.clone(),
         base_pve_seen: parts.pve_seen.clone(),
         base_contradicted: parts.ospf_contradicted.clone(),
-        sourced: stacks.keys().cloned().collect(),
+        sourced: routing_sources,
         tunnel_changed,
         fhrp_changed,
         added,
@@ -2152,17 +2261,24 @@ fn assemble_layers(
                 &own_twin
             }
         };
-        let source = assemble_pass(
-            inputs.clone(),
-            sessions,
-            Plan::Base(plan.added_devices.clone()),
-            &patches,
-            Reuse {
-                keep: false,
-                ..reuse.clone()
-            },
-        );
-        let now = build(source.0.builder, "with the source layers")?;
+        let source = match edited.take() {
+            Some((_, builder)) => builder,
+            None => {
+                assemble_pass(
+                    inputs.clone(),
+                    sessions,
+                    Plan::Base(plan.added_devices.clone()),
+                    &patches,
+                    Reuse {
+                        keep: false,
+                        ..reuse.clone()
+                    },
+                )
+                .0
+                .builder
+            }
+        };
+        let now = build(source, "with the source layers")?;
         let rules = |d: &str| topo.vendors.get(d).and_then(|v| filter_rules(v));
         // True if the base config or a config after a layer of the device
         // has the word, or a config is not read.
@@ -2384,15 +2500,22 @@ fn assemble_layers(
     at.set(None);
     // A link-override layer on an OSPF interface can change the OSPF
     // adjacencies of its segment.
-    let routing = layers.iter().any(|l| {
-        !matches!(
-            l,
-            Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
-        )
-    }) || plan
-        .mtu
-        .iter()
-        .any(|(end, _)| base.ospf_active.contains(end));
+    let routing = !plan.sourced.is_empty()
+        || !plan.filters.is_empty()
+        || !plan.cleared.is_empty()
+        || !plan.ospf.is_empty()
+        || !plan.ospf_gaps.is_empty()
+        || flat.iter().any(|(_, l)| {
+            !matches!(
+                l,
+                Layer::Source(_)
+                    | Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
+            )
+        })
+        || plan
+            .mtu
+            .iter()
+            .any(|(end, _)| base.ospf_active.contains(end));
     plan.devices = topo
         .vendors
         .keys()
@@ -2881,6 +3004,17 @@ fn layer_downs(
                 named.insert((device, interface));
                 device_exists(base, l, device)?;
                 let key = (device.clone(), interface.clone());
+                // A failed logical leg also loses its proven physical
+                // cables. The remote shared channel may keep other legs.
+                for (member, group) in channels {
+                    if &member.0 == device && group == interface
+                        && let Some(peers) = base.links.get(member)
+                    {
+                        for (d, port) in peers {
+                            add(d.clone(), port.clone());
+                        }
+                    }
+                }
                 let mut far = far_of(&key);
                 let vlan = interface
                     .rsplit_once('.')
@@ -8858,9 +8992,22 @@ pub fn hides_peers(path: &str) -> bool {
     if !p.split(['/', ' ']).any(|w| w == "bgp") {
         return false;
     }
-    let segs: Vec<&str> = p.split('/').collect();
+    // Read the original, unescaped reports too. A prefix length is part
+    // of the neighbour key, never a setting below that neighbour.
+    let mut segs: Vec<&str> = p.split('/').collect();
+    if let [.., key, len] = segs.as_slice()
+        && let Some(ip) = key.split_whitespace().last()
+        && format!("{ip}/{len}").parse::<Prefix>().is_ok()
+    {
+        segs.pop();
+    }
     let mut last = segs.last().copied().unwrap_or_default();
-    if matches!(last, "*" | "..") && segs.len() > 1 {
+    let value = last.replace("~1", "/").replace("~0", "~");
+    if (matches!(last, "*" | "..")
+        || value.parse::<Prefix>().is_ok()
+        || value.parse::<IpAddr>().is_ok())
+        && segs.len() > 1
+    {
         last = segs[segs.len() - 2];
     }
     let words: Vec<&str> = last.split_whitespace().collect();

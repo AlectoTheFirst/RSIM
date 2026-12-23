@@ -77,3 +77,14 @@ describe("a busy server", () => {
     expect(sent).toBe(1);
   });
 });
+
+it("distinguishes an expired stored query from an invalid link or an unavailable twin", async () => {
+  const { ApiProblem, queryProblem } = await import("../src/api/client");
+  const missing = new ApiProblem(404, "no_such_query", "The query is no longer available.");
+  const malformed = new ApiProblem(404, "no_such_query", "h123 is not a query identifier");
+  const twin = new ApiProblem(404, "unknown_twin", "Unknown twin");
+  const id = "h" + "0".repeat(32);
+  expect(queryProblem(missing, id)).toContain("expired");
+  expect(queryProblem(malformed, "h123")).toContain("not a query identifier");
+  expect(queryProblem(twin, id)).toContain("Unknown twin");
+});

@@ -54,6 +54,16 @@ pub struct MergeRules {
     pub kept_negations: &'static [&'static str],
 }
 
+fn sequence(key: &str) -> Option<u64> {
+    let mut words = key.split_whitespace();
+    let first = words.next()?;
+    if first == "sequence" {
+        words.next()?.parse().ok()
+    } else {
+        first.parse().ok()
+    }
+}
+
 impl MergeRules {
     /// The position and the rule of the first entry that matches the line
     /// below the stanzas of `above`.
@@ -70,6 +80,60 @@ impl MergeRules {
 
     fn keeps(&self, line: &str) -> bool {
         self.kept_negations.iter().any(|p| words_match(p, line))
+    }
+
+    /// Refuse a positional edit that describes an ACL a device could
+    /// never store in this order. A merge places entries by number.
+    pub(crate) fn check_order(&self, before: &Document, after: &Document) -> Result<(), String> {
+        for parent in after.root.children() {
+            if !matches!(
+                parent.key.split_whitespace().collect::<Vec<_>>().as_slice(),
+                ["ip" | "ipv4" | "ipv6", "access-list", ..]
+            ) {
+                continue;
+            }
+            let path = [Step::new(parent.key.clone())];
+            let mut last = None;
+            let mut numbered = false;
+            let mut implicit = false;
+            for child in parent.children() {
+                let seq = match self.rule(&path, &child.key).map(|(_, r)| r) {
+                    Some(LineRule::Ordered) => {
+                        numbered = true;
+                        sequence(&child.key).ok_or("the ACL entry has no sequence number")?
+                    }
+                    Some(LineRule::Implicit(step)) => {
+                        implicit = true;
+                        last.unwrap_or(0u64)
+                            .checked_add(step)
+                            .ok_or("ACL sequence overflow")?
+                    }
+                    _ => continue,
+                };
+                if last.is_some_and(|n| n >= seq) {
+                    let unchanged = before.root.children().iter().any(|old| {
+                        old.key == parent.key
+                            && old
+                                .children()
+                                .iter()
+                                .map(|c| &c.key)
+                                .eq(parent.children().iter().map(|c| &c.key))
+                    });
+                    if unchanged {
+                        break;
+                    }
+                    return Err(format!(
+                        "line {}: ACL sequence numbers must be unique and increasing",
+                        child.first_line
+                    ));
+                }
+                last = Some(seq);
+            }
+            if numbered && implicit {
+                self.implicit_numbers(parent)?;
+            }
+        }
+        Ok(())
     }
 
     /// The implicit numbers of entries under a top-level ordered list,
@@ -476,7 +540,7 @@ fn merge_stanza(
                 .collect())?
         }
         Some(LineRule::Ordered) => {
-            let number = |k: &str| k.split_whitespace().next()?.parse::<u64>().ok();
+            let number = sequence;
             let n = number(&s.key).ok_or_else(|| err("the line has no sequence number"))?;
             match siblings().find(|c| number(&c.key) == Some(n)) {
                 Some(c) => {
@@ -558,7 +622,9 @@ pub fn merge_text(
     for s in snippet.root.children() {
         merge_stanza(&mut text, &mut path, s, read, rules)?;
     }
-    Ok(text.write())
+    let candidate = text.write();
+    rules.check_order(&read(base.as_bytes()), &read(candidate.as_bytes()))?;
+    Ok(candidate)
 }
 
 /// The indented config `base` with the edit `op` on the stanza at `path`.
@@ -589,7 +655,9 @@ pub fn patch_text(
         StanzaOp::InsertBefore(_) => text.insert(first - 1, new),
         StanzaOp::InsertAfter(_) => text.insert(last, new),
     }
-    Ok(text.write())
+    let candidate = text.write();
+    rules.check_order(&read(base.as_bytes()), &read(candidate.as_bytes()))?;
+    Ok(candidate)
 }
 
 fn json(bytes: &[u8], what: &str) -> Result<Value, String> {

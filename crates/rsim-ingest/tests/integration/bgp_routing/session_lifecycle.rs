@@ -242,3 +242,23 @@ fn a_new_source_address_cannot_inherit_an_outside_peers_acceptance() {
         }
     }
 }
+
+#[test]
+fn a_base_session_with_a_remote_as_that_the_far_end_does_not_present_carries_no_route() {
+    for expected in [64501, 64999] {
+        let config = fixture("x1-config.txt")
+            .replace("  remote-as 64501\n", &format!("  remote-as {expected}\n"));
+        let e = assemble(inputs_with(&fixture("n1-config.txt"), &config));
+        let valid = expected == 64501;
+        assert_eq!(sessions(&e).contains(&pair("n1", "x1")), valid);
+        assert!(sessions(&e).contains(&pair("x1", "x2")));
+        for device in ["x1", "x3"] {
+            assert_eq!(
+                installed(&e, device).contains(&"203.0.113.64/26".to_string()),
+                valid,
+                "{device}"
+            );
+        }
+        assert!(installed(&e, "x3").contains(&"192.0.2.64/27".to_string()));
+    }
+}

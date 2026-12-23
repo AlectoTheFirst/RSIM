@@ -68,6 +68,15 @@ export class ApiProblem extends Error {
   }
 }
 
+/** The error shown when opening or running a query. */
+export function queryProblem(e: unknown, qid?: string): string {
+  if (!(e instanceof ApiProblem)) return String(e);
+  if (e.code === "no_such_query" && qid && /^h[0-9a-f]{32}$/i.test(qid)) {
+    return "This query link has expired. Enter the query again.";
+  }
+  return e.detail;
+}
+
 /** The seconds of a `Retry-After` header, or null for no header or a date. */
 export function retryAfterSeconds(header: string | null): number | null {
   if (header === null || !/^\s*\d+\s*$/.test(header)) return null;

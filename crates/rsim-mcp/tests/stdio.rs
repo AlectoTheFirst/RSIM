@@ -675,6 +675,29 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
     remove_dir(&dir);
 }
 
+#[test]
+fn catalog_tools_reject_unknown_arguments_over_stdio() {
+    let dir = empty_dir("catalog-arguments");
+    let responses = session(&dir, &[
+        call(1, "list_tables", json!({"topology":"leaf-spine","device":"leaf1"}), true),
+        call(2, "list_claims", json!({"x":1}), true),
+        call(3, "list_tables", json!({}), true),
+        call(4, "list_claims", json!({}), true),
+        call(5, "get_topology", json!({"topology":"leaf-spine", "devices":["leaf1"]}), true),
+        call(6, "get_topology", json!({"topology":"leaf-spine", "device":["leaf1"]}), true),
+    ]);
+    remove_dir(&dir);
+    for id in [3, 4, 5] {
+        let r = &by_id(&responses, id)["result"];
+        assert_eq!(r["isError"], false, "{r}");
+    }
+    for id in [6, 1, 2] {
+        let r = &by_id(&responses, id)["result"];
+        assert_eq!(r["isError"], true, "request {id}");
+        assert_eq!(r["structuredContent"]["error"]["code"], "invalid_query");
+    }
+}
+
 /// The devices of the steps of the one branch of a full path answer, each
 /// once in order.
 fn path_devices(v: &Value) -> Vec<String> {

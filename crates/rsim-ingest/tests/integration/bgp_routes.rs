@@ -156,3 +156,19 @@ fn the_vyos_tables_check_the_table_key_and_the_prefix_counter() {
             .contains("totalPrefixCounter 3")
     );
 }
+
+#[test]
+fn an_nxos_best_value_of_bestpath_marks_the_path() {
+    let json = String::from_utf8(fixture("routes-nxos.json"))
+        .unwrap()
+        .replace(r#""best": "true""#, r#""best": "bestpath", "bestcode": ">""#)
+        .replace(r#""best": "false""#, r#""best": "none", "bestcode": """#);
+    let tables = read("nxos", Answer::Fresh(json.as_bytes(), "n1/bgp_routes"));
+    let accepted = &tables[4];
+    assert_eq!(accepted.direction, Direction::Accepted);
+    assert_eq!(accepted.outcome, Outcome::Complete);
+    let paths = &accepted.rows[1..];
+    assert_eq!(paths[0].prefix, paths[1].prefix);
+    assert!(paths[0].best);
+    assert!(!paths[1].best);
+}

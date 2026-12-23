@@ -155,10 +155,11 @@ function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFil
     <div>
       <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
       <span class="t-index muted"> {dir} paths {listing(answer)}</span>
-      {resultRows(answer, filter).map(({ index, kind, verdict, packets }) => (
+      {resultRows(answer, filter).map(({ index, kind, outcomes, verdict, packets }) => (
         <details key={index}>
           <summary>
             {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
+            {outcomes ? <span class="t-value"> ({outcomes})</span> : null}
             {verdict?.reason ? <span class="t-value"> {verdict.reason.code}</span> : null}
           </summary>
           <OriginalPackets packets={packets} />

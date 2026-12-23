@@ -568,3 +568,14 @@ describe("summary results", () => {
     }
   });
 });
+
+it("keeps the possible outcomes when only the delivering path is listed", () => {
+  const base = golden("ecmp").answer;
+  for (const other of ["drop", "unknown"]) {
+    const result = { kind: "depends_on_path", verdict_kinds: ["deliver", other] };
+    const a = { ...base, summary: [{ result, packets: base.input }], branches: base.branches.slice(0, 1),
+      branches_cut: { listed: 1, total: 2 }, replies: [] };
+    expect(resultRows(a)[0]?.kind).toBe("depends_on_path");
+    expect(recentOutcome(a)).toContain(`deliver or ${other}`);
+  }
+});

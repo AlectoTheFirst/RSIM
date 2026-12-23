@@ -3334,3 +3334,17 @@ fn frr_plain_aggregate_origin() {
         BgpOrigin::Egp
     );
 }
+
+#[test]
+fn an_ibgp_path_with_the_as_of_an_frr_receiver_is_rejected() {
+    for profile in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let mut lab = pair(65001);
+        lab.proc("r2").platform = Some(profile);
+        // An import policy at r1 prepended its own AS to a learned route.
+        let (out, accepted) = transfer(&lab, &ebgp("192.0.2.9", &[65001, 64499]));
+        assert_eq!(sent(&out).as_path, AsPath::sequence(&[65001, 64499]));
+        assert_eq!(accepted, Offer::None);
+        let (_, accepted) = transfer(&lab, &ebgp("192.0.2.9", &[64499]));
+        assert!(matches!(accepted, Offer::Path(_)));
+    }
+}

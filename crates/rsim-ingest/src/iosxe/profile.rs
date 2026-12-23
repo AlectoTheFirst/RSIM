@@ -251,6 +251,9 @@ pub const VLAN_ACTIVE: &str = "active";
 /// against a device.
 pub const VLAN_UNSUPPORTED: &str = "act/unsup";
 
+// Cisco IOS XE 17.x, Configuring Spanning Tree Protocol, Port Priority.
+pub(crate) const STP_PRIORITY_STEP: u16 = 16;
+
 /// The port state words of `show spanning-tree` of a port that forwards,
 /// in lower case.
 pub const STP_FORWARDING: &[&str] = &["fwd"];
@@ -374,6 +377,8 @@ pub const MERGE: MergeRules = MergeRules {
             "interface */spanning-tree vlan * port-priority *",
             LineRule::Replace(4),
         ),
+        ("interface */channel-group ..", LineRule::Replace(1)),
+        ("interface */port-channel min-links *", LineRule::Replace(2)),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
@@ -501,6 +506,7 @@ pub const IMPACT: &ImpactTable = &[
         "interface */encapsulation ..",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
+    ("interface */port-channel min-links *", &[L2Topology]),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */ip mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),

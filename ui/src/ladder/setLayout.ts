@@ -285,14 +285,15 @@ export function resultRows(a: Answer, filter: string | null = null) {
   return a.summary.map(({ result, packets }, index) => ({
     index,
     kind: result.verdict?.kind ?? result.verdict_kind ?? result.kind,
+    outcomes: result.verdict_kinds?.join(" or "),
     verdict: result.verdict,
     packets,
   })).filter((row) => filter === null || row.kind === filter);
 }
 
 export function recentOutcome(a: Answer): string {
-  const words = (answer: Answer) => resultRows(answer).map(({ kind, verdict }) =>
-    [kind.replaceAll("_", " "), verdict?.reason?.code].filter(Boolean).join(" "),
+  const words = (answer: Answer) => resultRows(answer).map(({ kind, outcomes, verdict }) =>
+    [kind.replaceAll("_", " "), outcomes && `(${outcomes})`, verdict?.reason?.code].filter(Boolean).join(" "),
   );
   const forward = [...new Set(words(a))].join(", ");
   const replies = [...new Set(a.replies.flatMap((r) => r.answer ? words(r.answer) : []))];

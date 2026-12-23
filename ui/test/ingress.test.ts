@@ -168,3 +168,12 @@ describe("no ingress", () => {
     expect(noIngress({ ...a, ingress: [...a.ingress, missing] })).toBe(true);
   });
 });
+
+it("keeps a device with slashes separate from its port hierarchy", () => {
+  for (const device of ["Core/SW1", "ent/transport/public", "lab/node/pve1", "lab/edge/br"]) {
+    const entry = deviceOptions([{ device }], null, "")[0]!;
+    expect(ingressStage(entry.value)).toEqual({ stage: "interface", device, text: "" });
+    const port = interfaceOptions([{ function: `${device}/host/port/4` }], entry.value)[0]!;
+    expect(ingressStage(port.value)).toEqual({ stage: "interface", device, text: "port/4" });
+  }
+});

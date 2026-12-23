@@ -2,6 +2,7 @@
 // cell of one path of a query answer in the full form. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, Qos, Span, TraceStep, Verdict } from "../api/types";
 import { flagText } from "../page/tcpFlags";
+import { ingressDevice } from "../page/pick";
 import { SIZE } from "../theme";
 
 /** The header fields of the path strip and of the deciding step. */
@@ -747,10 +748,10 @@ export function branchIngress(ingress: readonly Entry[], step?: Pick<TraceStep, 
 export function ingressHint(a: Pick<Answer, "ingress">, selected?: Branch | null): string | null {
   if (selected !== undefined) {
     const at = branchIngress(a.ingress, selected?.steps[0]);
-    return at?.interface ? `${at.device}/${at.interface}` : null;
+    return at?.device && at.interface ? `${ingressDevice(at.device)}/${at.interface}` : null;
   }
   const found = [
-    ...new Set(a.ingress.filter((i) => i.found && i.device && i.interface).map((i) => `${i.device}/${i.interface}`)),
+    ...new Set(a.ingress.filter((i) => i.found && i.device && i.interface).map((i) => `${ingressDevice(i.device!)}/${i.interface}`)),
   ];
   return found.length === 1 ? found[0]! : null;
 }

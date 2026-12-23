@@ -425,7 +425,9 @@ impl State {
                         .get(id)
                         .cloned()
                 };
-                stored.filter(|text| qid::of(text) == id).ok_or_else(bad)?
+                stored.filter(|text| qid::of(text) == id).ok_or_else(|| {
+                    problem(404, "no_such_query", "The stored query is no longer available.".into())
+                })?
             }
             _ => return Err(bad()),
         };

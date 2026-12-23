@@ -4492,3 +4492,23 @@ fn gateway_peer_reports_without_lldp() {
         }
     }
 }
+
+#[test]
+fn a_global_bpdu_guard_default_keeps_switch_ports_decided() {
+    for line in [
+        "spanning-tree portfast bpduguard default",
+        "spanning-tree pathcost method long",
+        "spanning-tree loopguard default",
+        "spanning-tree logging",
+    ] {
+        let config = String::from_utf8(acc1_clean()).unwrap().replace(
+            "spanning-tree extend system-id",
+            &format!("spanning-tree extend system-id\n{line}"),
+        );
+        let t = with_host(campus_with(config.as_bytes()));
+        let (verdict, steps) = only(&query(
+            &t, "acc1", "GigabitEthernet1/0/2", "192.0.2.50", "198.51.100.1",
+        ));
+        assert_eq!(verdict, VerdictKind::Deliver, "{line}: {steps:#?}");
+    }
+}

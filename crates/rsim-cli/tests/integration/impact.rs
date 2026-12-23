@@ -403,3 +403,32 @@ fn zero_route_limit_preserves_totals_and_scope_without_rendering_rows() {
     }
     assert_eq!(zero, full);
 }
+
+#[test]
+fn reset_claims_stay_decided_in_a_suite_and_after_a_reroute() {
+    let (root, topology) = folders("rsim-reset-claims");
+    let mut rst = query("203.0.113.65");
+    rst["tcp_flags"] = json!(["rst"]);
+    let file = suite(&root, "resets", json!([
+        {"name":"delivery", "claim":"reachable", "query":rst},
+        {"name":"known", "claim":"no-unknown", "query":rst},
+        {"name":"return", "claim":"stateful-symmetry", "query":rst},
+    ]));
+    for action in ["suite", "impact", "suite"] {
+        let mut args = vec![action, &topology, "--suite", &file, "--format", "json"];
+        if action == "impact" {
+            args.extend(["--down", "r1:Ethernet1/1"]);
+        }
+        let o = rsim(&args);
+        let v = json_of(&o);
+        assert_eq!(o.status.code(), Some(0), "{v:#}");
+        if action == "impact" {
+            assert_eq!(v["candidate"], "pass");
+            assert_eq!(v["regression"], "pass");
+        } else {
+            assert_eq!(v["result"], "pass");
+            assert_eq!(v["assertions"][1]["claim_result"], "confirmed");
+            assert_eq!(v["assertions"][2]["claim_result"], "confirmed");
+        }
+    }
+}

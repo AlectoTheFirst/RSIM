@@ -277,6 +277,11 @@ pub enum ReplyResult {
     NotRun(String),
 }
 
+impl ReplyResult {
+    /// A delivered TCP reset has no automatic response.
+    pub const TCP_RESET: &'static str = "no reply to a TCP reset";
+}
+
 /// The mode of a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mode {

@@ -86,29 +86,33 @@ impl Tunnel {
     /// Flood forwarding and election membership use the same per-VNI
     /// replication list and operational peer state.
     fn ingress_copies(&self, x: &L2Vni) -> Result<Vec<IpAddr>, String> {
-        ir_peers(&self.ir, x.vni).and_then(|ps| {
-            let up: BTreeSet<_> = self
-                .peers
-                .as_ref()
-                .map_err(Clone::clone)?
-                .iter()
-                .map(|(p, _)| *p)
-                .collect();
-            let mut copies = Vec::new();
-            for (p, _) in ps {
-                match up.contains(p) {
-                    true => copies.push(*p),
-                    false if self.down.contains(p) => {}
-                    false => {
-                        return Err(format!(
-                            "ingress replication peer {p} of VNI {} not in the NVE peers",
-                            x.vni
-                        ));
-                    }
+        let mut copies = Vec::new();
+        let up: BTreeSet<_> = self.peers.as_ref().map_err(Clone::clone)?
+            .iter().map(|(p, _)| *p).collect();
+        let mut include = |p: &IpAddr| {
+            if up.contains(p) {
+                copies.push(*p);
+            } else if !self.down.contains(p) {
+                return Err(format!(
+                    "ingress replication peer {p} of VNI {} not in the NVE peers",
+                    x.vni
+                ));
+            }
+            Ok(())
+        };
+        match &x.replication {
+            Replication::Static(ps) => {
+                for p in ps {
+                    include(p)?;
                 }
             }
-            Ok(copies)
-        })
+            _ => {
+                for (p, _) in ir_peers(&self.ir, x.vni)? {
+                    include(p)?;
+                }
+            }
+        }
+        Ok(copies)
     }
 
     /// The addresses of the tunnel end that a routed packet goes to, in
@@ -431,46 +435,18 @@ pub(super) fn plan(
         }
         l.note("device of an add-device layer, each member VNI up".into());
     }
-    let static_peers: Vec<(IpAddr, SourceSpan)> = {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for x in l2.values() {
-            if let Replication::Static(ps) = &x.replication {
-                let sp = x.spans.first().cloned().unwrap_or_else(|| l.span(n.lines));
-                for p in ps {
-                    if seen.insert(*p) {
-                        out.push((*p, sp.clone()));
-                    }
-                }
-            }
-        }
-        out
-    };
+    // A static replication list identifies destinations. Only the peer
+    // table establishes which tunnels are operational.
     let peers = match &st.nve_peers {
         _ if changed && !added => Err(TUNNEL_CHANGED.to_string()),
-        None if !static_peers.is_empty() => Ok(static_peers.clone()),
         None => Err("no NVE peer section, flood peers not known".to_string()),
         Some(Err(why)) => Err(why.clone()),
         Some(Ok(ps)) => match ps.iter().find(|p| p.up.is_none()) {
             Some(p) => Err(format!("state of NVE peer {} not known", p.address)),
-            None => {
-                let mut up: Vec<(IpAddr, SourceSpan)> = ps
-                    .iter()
-                    .filter(|p| p.up == Some(true))
-                    .map(|p| (p.address, p.span.clone()))
-                    .collect();
-                let down_set: BTreeSet<IpAddr> = ps
-                    .iter()
-                    .filter(|p| p.up == Some(false))
-                    .map(|p| p.address)
-                    .collect();
-                for (sp_ip, sp_span) in &static_peers {
-                    if !down_set.contains(sp_ip) && !up.iter().any(|(a, _)| a == sp_ip) {
-                        up.push((*sp_ip, sp_span.clone()));
-                    }
-                }
-                Ok(up)
-            }
+            None => Ok(ps.iter()
+                .filter(|p| p.up == Some(true))
+                .map(|p| (p.address, p.span.clone()))
+                .collect()),
         },
     };
     // A device of an add-device layer, and each device of a twin with a
@@ -638,22 +614,14 @@ pub(super) fn summary(
                     spans.extend_from_slice(&x.spans);
                     spans.extend_from_slice(&t.spans);
                     let copies = match &x.replication {
-                        Replication::Ingress => {
-                            if let Ok(rows) = ir_peers(&t.ir, x.vni) {
+                        Replication::Ingress | Replication::Static(_) => {
+                            if x.replication == Replication::Ingress
+                                && let Ok(rows) = ir_peers(&t.ir, x.vni) {
                                 spans.extend(rows.iter().map(|(_, s)| s.clone()));
                             }
                             t.ingress_copies(x)
                                 .map(|p| Flood::Peers(p.into_iter().collect()))
                         }
-                        Replication::Static(ps) => t
-                            .peers
-                            .as_ref()
-                            .map(|_| {
-                                Flood::Peers(
-                                    ps.iter().copied().filter(|p| !t.down.contains(p)).collect(),
-                                )
-                            })
-                            .map_err(Clone::clone),
                         Replication::Multicast(g) => group(g)
                             .map(Flood::Multicast)
                             .ok_or_else(|| format!("multicast group {g} not read")),

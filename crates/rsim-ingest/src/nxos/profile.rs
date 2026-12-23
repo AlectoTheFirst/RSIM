@@ -115,6 +115,9 @@ pub const TUNNEL_TAKES_UNTAGGED: bool = false;
 /// The platform of the NX-OS text sections in the index of `rsim-textfsm`.
 pub const PLATFORM: &str = "cisco_nxos";
 
+// Cisco NX-OS 10.6(x), Configuring Rapid PVST+, Port Priority.
+pub(crate) const STP_PRIORITY_STEP: u16 = 32;
+
 /// The port state words of `show spanning-tree` of a port that forwards, in
 /// lower case: the rows `FWD` under the header `Role Sts` of the example
 /// output of `show spanning-tree vlan 10`, heading "show spanning-tree vlan
@@ -333,6 +336,8 @@ pub const MERGE: MergeRules = MergeRules {
             "interface */spanning-tree vlan * port-priority *",
             LineRule::Replace(4),
         ),
+        ("interface */channel-group ..", LineRule::Replace(1)),
+        ("interface */lacp min-links *", LineRule::Replace(2)),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
@@ -443,6 +448,7 @@ pub const IMPACT: &ImpactTable = &[
         "interface */encapsulation ..",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
+    ("interface */lacp min-links *", &[L2Topology]),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),
     ("interface */duplex ..", &[LinkAttributes]),

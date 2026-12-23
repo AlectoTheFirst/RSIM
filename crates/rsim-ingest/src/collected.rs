@@ -791,7 +791,10 @@ impl<'a> Cols<'a> {
 /// True if the gate of the interface `gate` applies to the interface
 /// `iface`: the same interface, or a sub-interface `<gate>.<tag>`.
 pub fn gates_interface(gate: &str, iface: &str) -> bool {
-    gate == iface || iface.split_once('.').is_some_and(|(p, _)| p == gate)
+    gate == iface
+        || iface
+            .strip_prefix(gate)
+            .is_some_and(|tail| tail.starts_with('.'))
 }
 
 /// A row of a table, or the row with no value in a required column.

@@ -1454,3 +1454,57 @@ fn gateway_flood_needs_an_operational_vni_and_replication() {
         }
     }
 }
+
+#[test]
+fn a_static_ingress_replication_peer_with_no_peer_section_is_unknown() {
+    for (peers, raw, expected, why) in [
+        (Some("Up"), None, Some(VerdictKind::Deliver), "leaf2/vxlan-decap"),
+        (Some("Down"), None, None, ""),
+        (None, None, Some(VerdictKind::Unknown), "no NVE peer section"),
+        (
+            Some("Up"),
+            Some(r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#),
+            Some(VerdictKind::Unknown),
+            "192.0.2.2 not in the NVE peers",
+        ),
+    ] {
+        let o = Opts {
+            peers,
+            leaf1_peers: raw,
+            leaf1_knows_host2: false,
+            ..Opts::default()
+        };
+        let inputs = (1..=2).map(|n| {
+            let peer = 3 - n;
+            let mut cfg = config(n, &o)
+                .replace("nv overlay evpn\n", "")
+                .replace("  host-reachability protocol bgp\n", "")
+                .replace("ingress-replication protocol bgp", &format!("ingress-replication protocol static\n      peer-ip 192.0.2.{peer}"));
+            cfg.truncate(cfg.find("\nevpn\n").unwrap());
+            cfg.push_str(&format!("\nip route 192.0.2.{peer}/32 172.16.0.{}\n", peer - 1));
+            let mut sections = sections(n, &o);
+            sections.remove("nve_ir");
+            let mut collected = collected(n, &o);
+            collected.routes[1].protocol = "static".into();
+            Input::Nxos {
+                name: format!("leaf{n}"),
+                file: format!("leaf{n}/config"),
+                config: cfg.into_bytes(),
+                collected,
+                sections,
+            }
+        }).collect();
+        let t = assemble(inputs).builder.build().unwrap();
+        let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+        let copies: Vec<_> = branches.iter()
+            .filter(|(_, s)| has(s, "flood copy to port nve1(192.0.2.2)"))
+            .collect();
+        assert_eq!(copies.len(), usize::from(expected.is_some()), "{branches:#?}");
+        if let Some(kind) = expected {
+            assert_eq!(copies[0].0, kind, "{branches:#?}");
+            assert!(has(&copies[0].1, why), "{branches:#?}");
+        }
+        let local = show(&run(&t, "198.51.100.11", "198.51.100.1"));
+        assert_eq!(local[0].0, VerdictKind::Deliver, "{local:#?}");
+    }
+}

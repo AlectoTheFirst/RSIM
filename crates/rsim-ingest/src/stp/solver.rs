@@ -181,7 +181,9 @@ pub(crate) fn solve_with_budget(
                 return Err(Failure::Missing);
             }
             if port.cost == 0
-                || port.id & 0x0fff == 0
+                // The adapter validates the platform's 12 or 13 bit port
+                // number. Port 4096 is a valid NX-OS port channel.
+                || port.id & 0x1fff == 0
                 || !ports.insert((&port.device, &port.port))
                 || !port_ids.insert((&port.device, port.id))
             {

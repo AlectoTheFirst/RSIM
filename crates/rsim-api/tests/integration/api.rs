@@ -2203,3 +2203,64 @@ fn layered_tools_and_http_routes_match_the_published_operations() {
         assert_eq!(doc["paths"][path]["post"]["operationId"], op.id);
     }
 }
+
+#[test]
+fn catalog_tools_reject_unknown_arguments_over_http() {
+    let s = state(None);
+    for (name, invalid) in [
+        ("list_tables", json!({"topology":"leaf-spine", "device":"leaf1"})),
+        ("list_claims", json!({"x":1})),
+    ] {
+        for (arguments, rejected) in [(json!({}), false), (invalid, true)] {
+            let body = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"_meta":meta(), "name":name, "arguments":arguments}});
+            let response = mcp(&s, &body, &[
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", name),
+            ]);
+            let r = &json(&response)["result"];
+            assert_eq!(r["isError"], rejected, "{name}");
+            if rejected {
+                assert_eq!(r["structuredContent"]["error"]["code"], "invalid_query");
+            }
+        }
+    }
+}
+
+#[test]
+fn query_links_distinguish_expired_ids_at_the_inline_boundary() {
+    let s = state(None);
+    let restarted = state(None);
+    let path = "/v1/twins/builtin.leaf-spine/queries";
+    for size in [1024, 1025] {
+        let mut body = json!({"mode":"set", "source.ip":"", "destination.ip":"10.2.0.10",
+            "network.transport":"tcp", "destination.port":443});
+        // Each comma and address takes ten bytes, or eleven for .100.
+        let bytes = size + 1 - body.to_string().len();
+        let ips = (0..bytes / 10).map(|i| if i < bytes % 10 { "10.1.0.100" } else { "10.1.0.10" });
+        body["source.ip"] = json!(ips.collect::<Vec<_>>().join(","));
+        assert_eq!(body.to_string().len(), size);
+        let posted = post(&s, path, &body);
+        assert_eq!(posted.status, 303, "{}", json(&posted));
+        let loc = posted.header("location").unwrap();
+        let id = loc.rsplit('/').next().unwrap();
+        assert!(id.starts_with(if size == 1024 { 'q' } else { 'h' }));
+        assert_eq!(get(&s, loc).status, 200);
+        let other = get(&restarted, &loc.replace("builtin.leaf-spine", "builtin.nothing"));
+        assert_eq!(other.status, 404);
+        assert_eq!(json(&other)["code"], "unknown_twin");
+        let replay = get(&restarted, loc);
+        if size == 1024 {
+            assert_eq!(replay.status, 200);
+            continue;
+        }
+        let malformed = get(&restarted, &format!("{path}/h123"));
+        for r in [&malformed, &replay] {
+            assert_eq!(r.status, 404);
+            assert_eq!(json(r)["code"], "no_such_query");
+        }
+        assert!(json(&malformed)["detail"].as_str().unwrap().contains("not a query identifier"));
+        assert!(json(&replay)["detail"].as_str().unwrap().contains("no longer available"));
+    }
+}

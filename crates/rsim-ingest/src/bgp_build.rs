@@ -1220,6 +1220,18 @@ fn active_open(process: &BgpProcess, neighbor: &Neighbor, table: Option<&IgpTabl
     ActiveOpen::Allowed
 }
 
+/// A peer can present a configured local AS, both AS numbers under
+/// dual-as, or the outward confederation AS. Compare the resolved sets.
+fn incompatible_as(near: &BgpPeerFact, far: &BgpPeerFact) -> bool {
+    use crate::links::AsnValue;
+    match (&near.peer_asn.value, &far.local_asn.value) {
+        (AsnValue::Known(want), AsnValue::Known(sent)) => {
+            !want.iter().any(|a| sent.contains(a))
+        }
+        _ => false,
+    }
+}
+
 fn same_outside_as(
     old: &BgpProcess,
     before: &Neighbor,
@@ -1948,6 +1960,7 @@ pub(crate) fn build_round(
     // Established, with the state word of the first row.
     let mut collected_down: Vec<(SessionEnd, String)> = Vec::new();
     let mut established = BTreeSet::new();
+    let mut mismatched = BTreeSet::new();
     let mut family_down = BTreeMap::new();
     let mut multihop_gaps = Vec::new();
     for (d, list) in facts {
@@ -1982,16 +1995,8 @@ pub(crate) fn build_round(
                 let observed = f.section.outcome == crate::bgp::Outcome::Complete
                     && f.sessions.iter().any(|row| row.established)
                     && f.observed_asn == Some(n.remote_as.0);
-                let changed = scenario.is_some_and(|sc| {
-                    sc.checked
-                        || !sc.sourced.is_empty()
-                        || !sc.sessions.is_empty()
-                        || !sc.down_addresses.is_empty()
-                        || !sc.uncertain_addresses.is_empty()
-                        || !sc.routes.is_empty()
-                });
-                if !observed || changed {
-                    multihop_gaps.push((i, *a, ttl));
+                if !observed || scenario.is_some() {
+                    multihop_gaps.push((i, *a, ttl, observed));
                 }
             }
             let has = |d: &str, v: &str, a: IpAddr| {
@@ -2040,6 +2045,9 @@ pub(crate) fn build_round(
                                     } else {
                                         if has(d, &f.vrf, *a) && has(fd, fv, *x) {
                                             let s = session(d, &f.vrf, *a, fd, fv, *x);
+                                            if incompatible_as(f, g) || incompatible_as(g, f) {
+                                                mismatched.insert(s.clone());
+                                            }
                                             // A current Established observation proves
                                             // base TCP reachability even across an
                                             // uncollected transit network.
@@ -3059,6 +3067,15 @@ pub(crate) fn build_round(
             }) {
                 return true;
             }
+            if mismatched.contains(session) {
+                mark(
+                    &mut changed,
+                    &ends,
+                    crate::control::SessionState::Down,
+                    "AS mismatch",
+                );
+                return false;
+            }
             match path_transport(Some(paths), paths.bridges, session, &igp) {
                 (Transport::Up, _) => true,
                 (Transport::Down, cause) => {
@@ -3302,6 +3319,20 @@ pub(crate) fn build_round(
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;
                 }
+            }
+            if mismatched.contains(s)
+                && !established.contains(s)
+                && !differs(&s.a, &a)
+                && !differs(&s.b, &b)
+            {
+                mark(
+                    &mut changed,
+                    &[&s.a, &s.b],
+                    crate::control::SessionState::Down,
+                    "AS mismatch",
+                );
+                down.extend([s.a.clone(), s.b.clone()]);
+                continue;
             }
             let was_up = was_sessions.contains(s)
                 && [&s.a, &s.b]
@@ -3671,9 +3702,32 @@ pub(crate) fn build_round(
     // Only an active transport needs a TTL proof. Collected state, session
     // edits and transport checks can each change the configured shutdown.
     let before_multihop = gaps.len();
-    for (i, peer, ttl) in multihop_gaps {
+    for (i, peer, ttl, observed) in multihop_gaps {
         let p = &processes[i];
         if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {
+            if observed
+                && let Some(sc) = scenario
+                && let Some(base) = sc.base
+                && !sc.down_addresses.contains_key(&p.device)
+                && !sc.uncertain_addresses.contains_key(&p.device)
+                && !sc.sessions.iter().any(|e| {
+                    e.device == p.device && e.vrf == p.vrf && e.neighbor == peer
+                })
+                && let Some(old) = was.get(&(p.device.as_str(), p.vrf.as_str()))
+                && let Some(before) = old.neighbors.get(&peer)
+                && !before.shutdown
+                && before.ebgp_multihop == Some(ttl)
+                && before.local_address == n.local_address
+                && same_outside_as(old, before, p, n)
+            {
+                let key = (p.device.clone(), p.vrf.clone());
+                if let Some((a, b)) = base.igp.get(&key).zip(igp.get(&key))
+                    && matches!(b.lookup(peer), Some((_, r)) if r.kind == RouteKind::Connected)
+                    && same_transport(a, b, peer)
+                {
+                    continue;
+                }
+            }
             gaps.push((
                 p.device.clone(),
                 Gap {

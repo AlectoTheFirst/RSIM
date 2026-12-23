@@ -451,6 +451,22 @@ pub struct BgpProfile {
     pub confed_med: ConfedMed,
     /// Prefer a confederation peer to an internal peer before IGP cost.
     pub prefer_confed_external: bool,
+    /// FRR keeps the gateway on redistribution to an internal peer.
+    pub(super) fn keep_redistributed_gateway(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
+    /// FRR checks the receiving AS even on internal sessions.
+    pub(super) fn check_ibgp_as_loop(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on an iBGP or a confederation session.
     pub send_community_ibgp: (bool, bool),

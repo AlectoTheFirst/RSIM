@@ -254,15 +254,59 @@ pub enum Macro {
 /// The words of the first position of a layer text.
 const WORDS: &str = "link-down, link-add, device-down, session-down, session-up, external-route, link-override, ha-active, ospf-cost, bgp-graceful-shutdown, drain-device or fail-selector";
 
-/// True if `s` cannot be a word of a layer text.
-fn bad(s: &str) -> bool {
-    s.is_empty() || s.contains(char::is_whitespace)
+/// Split outside JSON strings, keeping quotes until all delimiters have
+/// been processed. A colon in a quoted device name belongs to the name.
+fn fields(text: &str, sep: char) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && c == sep {
+            parts.push(&text[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    parts.push(&text[start..]);
+    if quoted || parts.iter().any(|s| s.is_empty()) || text.contains(char::is_control) {
+        return Err(format!("invalid layer field in {text:?}"));
+    }
+    Ok(parts)
 }
 
-/// The 2 parts of `<a><sep><b>`.
+fn name(field: &str) -> Result<String, String> {
+    let value = if field.starts_with('"') {
+        serde_json::from_str::<String>(field).map_err(|_| format!("invalid name {field:?}"))?
+    } else if field.contains('"') || field.contains(char::is_whitespace) {
+        return Err(format!("invalid name {field:?}"));
+    } else {
+        field.to_string()
+    };
+    if value.trim().is_empty() || value.contains(char::is_control) {
+        return Err(format!("invalid name {field:?}"));
+    }
+    Ok(value)
+}
+
+fn quoted(value: &str) -> String {
+    if value.contains([':', ',', '"']) || value.contains(char::is_whitespace) {
+        serde_json::to_string(value).expect("a name is a string")
+    } else {
+        value.to_string()
+    }
+}
+
 fn pair(target: &str, sep: char, form: &str) -> Result<(String, String), String> {
-    match target.split_once(sep) {
-        Some((a, b)) if !bad(a) && !bad(b) => Ok((a.to_string(), b.to_string())),
+    let parts = fields(target, sep)?;
+    match parts.as_slice() {
+        [a, b] => Ok((name(a)?, name(b)?)),
+        [a, _, ..] if sep == ':' => Ok((name(a)?, name(&target[a.len() + 1..])?)),
         _ => Err(format!("{target:?} is not {form}")),
     }
 }
@@ -386,16 +430,24 @@ impl Adjacency {
                 device,
                 vrf,
                 neighbor,
-            } => format!("bgp {device} {vrf} {neighbor}"),
-            Adjacency::Ospf { device, interface } => format!("ospf {device}:{interface}"),
+            } => format!(
+                "bgp {device} {vrf} {neighbor}",
+                device = quoted(device),
+                vrf = quoted(vrf)
+            ),
+            Adjacency::Ospf { device, interface } => format!(
+                "ospf {device}:{interface}",
+                device = quoted(device),
+                interface = quoted(interface)
+            ),
         }
     }
 
     fn parse(words: &[&str]) -> Result<Adjacency, String> {
         match words {
             ["bgp", device, vrf, neighbor] => Ok(Adjacency::Bgp {
-                device: (*device).to_string(),
-                vrf: (*vrf).to_string(),
+                device: name(device)?,
+                vrf: name(vrf)?,
                 neighbor: neighbor
                     .parse()
                     .map_err(|_| format!("{neighbor:?} is not an address"))?,
@@ -423,7 +475,10 @@ impl ExternalRoute {
     fn text(&self) -> String {
         let at = format!(
             "{} {} {} {}",
-            self.device, self.vrf, self.neighbor, self.prefix
+            quoted(&self.device),
+            quoted(&self.vrf),
+            self.neighbor,
+            self.prefix
         );
         match &self.change {
             RouteChange::Inject(a) => format!("inject {at}{}", a.text()),
@@ -446,8 +501,8 @@ impl ExternalRoute {
             _ => return Err(format!("{verb:?} is not inject, modify or withdraw")),
         };
         Ok(ExternalRoute {
-            device: (*device).to_string(),
-            vrf: (*vrf).to_string(),
+            device: name(device)?,
+            vrf: name(vrf)?,
             neighbor: neighbor
                 .parse()
                 .map_err(|_| format!("{neighbor:?} is not an address"))?,
@@ -470,10 +525,7 @@ impl Layer {
     /// `link-down r1:eth1`. The text of a source patch does not hold the
     /// text of the patch, so it gives no layer.
     pub fn parse(text: &str) -> Result<Layer, String> {
-        let words: Vec<&str> = text.split(' ').collect();
-        if words.iter().any(|w| bad(w)) {
-            return Err(format!("{text:?} is not a layer"));
-        }
+        let words = fields(text, ' ')?;
         let op = match words.as_slice() {
             ["link-down", target] => return Layer::link_down(target),
             ["ospf-cost", target, cost] => {
@@ -494,26 +546,26 @@ impl Layer {
                     .parse::<IpAddr>()
                     .map_err(|_| format!("{neighbor:?} is not an IP address"))?;
                 return Ok(Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
-                    device: (*device).to_string(),
-                    vrf: (*vrf).to_string(),
+                    device: name(device)?,
+                    vrf: name(vrf)?,
                     neighbor,
                 }));
             }
             ["drain-device", device] => {
                 return Ok(Layer::Macro(Macro::DrainDevice {
-                    device: (*device).to_string(),
+                    device: name(device)?,
                 }));
             }
             ["fail-selector", "devices", names] => {
-                let devices: BTreeSet<String> = names.split(',').map(str::to_string).collect();
-                if devices.iter().any(|d| bad(d)) {
-                    return Err(format!("{names:?} is not <device>[,<device>]..."));
-                }
+                let devices = fields(names, ',')?
+                    .into_iter()
+                    .map(name)
+                    .collect::<Result<BTreeSet<_>, _>>()?;
                 return Ok(Layer::Macro(Macro::FailDevices { devices }));
             }
             ["fail-selector", "links", names] => {
                 let (a, b) = pair(names, ',', "<device>,<device>")?;
-                if a == b || b.contains(',') {
+                if a == b {
                     return Err(format!("{names:?} is not <device>,<device>"));
                 }
                 let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -538,7 +590,7 @@ impl Layer {
                 }
             }
             ["device-down", device] => StateOp::DeviceDown {
-                device: (*device).to_string(),
+                device: name(device)?,
             },
             ["session-down", rest @ ..] => StateOp::SessionDown(Adjacency::parse(rest)?),
             ["session-up", rest @ ..] => StateOp::SessionUp(Adjacency::parse(rest)?),
@@ -557,7 +609,7 @@ impl Layer {
                 }
             }
             ["ha-active", device] => StateOp::HaActive {
-                device: (*device).to_string(),
+                device: name(device)?,
             },
             _ => {
                 return Err(format!("{text:?} is not a layer: {WORDS}"));
@@ -586,24 +638,47 @@ impl Layer {
         match self {
             Layer::Source(p) => {
                 let (device, section) = p.target();
-                format!("{} {device}/{section}", p.word())
+                format!(
+                    "{} {device}/{section}",
+                    p.word(),
+                    device = quoted(device),
+                    section = quoted(section)
+                )
             }
             Layer::State(StateOp::LinkDown { device, interface }) => {
-                format!("link-down {device}:{interface}")
+                format!(
+                    "link-down {device}:{interface}",
+                    device = quoted(device),
+                    interface = quoted(interface)
+                )
             }
             Layer::State(StateOp::LinkAdd {
                 device,
                 interface,
                 far_device,
                 far_interface,
-            }) => format!("link-add {device}:{interface} {far_device}:{far_interface}"),
+            }) => format!(
+                "link-add {device}:{interface} {far_device}:{far_interface}",
+                device = quoted(device),
+                interface = quoted(interface),
+                far_device = quoted(far_device),
+                far_interface = quoted(far_interface)
+            ),
             Layer::State(StateOp::LinkOverride {
                 device,
                 interface,
                 attribute: LinkAttribute::Mtu(mtu),
-            }) => format!("link-override {device}:{interface} mtu {mtu}"),
-            Layer::State(StateOp::HaActive { device }) => format!("ha-active {device}"),
-            Layer::State(StateOp::DeviceDown { device }) => format!("device-down {device}"),
+            }) => format!(
+                "link-override {device}:{interface} mtu {mtu}",
+                device = quoted(device),
+                interface = quoted(interface)
+            ),
+            Layer::State(StateOp::HaActive { device }) => {
+                format!("ha-active {device}", device = quoted(device))
+            }
+            Layer::State(StateOp::DeviceDown { device }) => {
+                format!("device-down {device}", device = quoted(device))
+            }
             Layer::State(StateOp::SessionDown(a)) => format!("session-down {}", a.text()),
             Layer::State(StateOp::SessionUp(a)) => format!("session-up {}", a.text()),
             Layer::State(StateOp::ExternalRoute(r)) => format!("external-route {}", r.text()),
@@ -611,18 +686,30 @@ impl Layer {
                 device,
                 interface,
                 cost,
-            }) => format!("ospf-cost {device}:{interface} {cost}"),
+            }) => format!(
+                "ospf-cost {device}:{interface} {cost}",
+                device = quoted(device),
+                interface = quoted(interface)
+            ),
             Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
                 device,
                 vrf,
                 neighbor,
-            }) => format!("bgp-graceful-shutdown {device} {vrf} {neighbor}"),
-            Layer::Macro(Macro::DrainDevice { device }) => format!("drain-device {device}"),
+            }) => format!(
+                "bgp-graceful-shutdown {device} {vrf} {neighbor}",
+                device = quoted(device),
+                vrf = quoted(vrf)
+            ),
+            Layer::Macro(Macro::DrainDevice { device }) => {
+                format!("drain-device {device}", device = quoted(device))
+            }
             Layer::Macro(Macro::FailDevices { devices }) => {
-                let names: Vec<&str> = devices.iter().map(String::as_str).collect();
+                let names: Vec<_> = devices.iter().map(|d| quoted(d)).collect();
                 format!("fail-selector devices {}", names.join(","))
             }
-            Layer::Macro(Macro::FailLinks { a, b }) => format!("fail-selector links {a},{b}"),
+            Layer::Macro(Macro::FailLinks { a, b }) => {
+                format!("fail-selector links {a},{b}", a = quoted(a), b = quoted(b))
+            }
         }
     }
 
@@ -684,11 +771,15 @@ impl Layer {
         }
     }
 
-    /// Refuses a layer with a name that is empty or has white space.
+    /// Refuses a layer with an empty name or a control character.
     pub fn check(&self) -> Result<(), String> {
-        match self.names().into_iter().find(|n| bad(n)) {
+        match self
+            .names()
+            .into_iter()
+            .find(|n| n.trim().is_empty() || n.contains(char::is_control))
+        {
             Some(n) => Err(format!(
-                "{}: the name {n:?} is empty or has white space",
+                "{}: the name {n:?} is empty or has a control character",
                 self.summary()
             )),
             None => Ok(()),

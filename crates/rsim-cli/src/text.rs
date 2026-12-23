@@ -453,6 +453,9 @@ fn summary(r: &SummaryResultJson) -> String {
     match (&r.verdict, &r.verdict_kind) {
         (Some(v), _) => format!("same on each path, {}", verdict(v)),
         (None, Some(k)) => format!("{k} on each path, with different details"),
+        (None, None) if !r.verdict_kinds.is_empty() => {
+            format!("depends on the path ({})", r.verdict_kinds.join(" or "))
+        }
         (None, None) => "depends on the path".to_string(),
     }
 }
@@ -651,5 +654,31 @@ mod tests {
             "{}",
             &s[s.len() - 200..]
         );
+    }
+}
+
+#[cfg(test)]
+mod path_summary_tests {
+    use super::*;
+    use crate::json::FromEngine;
+    use rsim_core::VerdictKind;
+
+    #[test]
+    fn path_summaries_keep_all_outcomes_after_a_cut() {
+        let twin = rsim_topologies::fan_stages(11, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+        let mut a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        // Keep the listed paths identical while changing the unlisted outcome.
+        for (kind, word) in [(VerdictKind::Drop, "drop"), (VerdictKind::Unknown, "unknown")] {
+            a.summary[0].summary = rsim_engine::Summary::DependsOnPath([VerdictKind::Deliver, kind].into());
+            let rendered = AnswerJson::new(&a);
+            assert_eq!(rendered.branches_cut.unwrap().listed, 1024);
+            assert_eq!(rendered.summary[0].result.verdict_kinds, ["deliver", word]);
+            let mut s = String::new();
+            answer(&mut s, &rendered, "");
+            let line = s.lines().find(|line| line.starts_with("summary ")).unwrap();
+            assert!(line.contains("deliver") && line.contains(word), "{line}");
+        }
     }
 }

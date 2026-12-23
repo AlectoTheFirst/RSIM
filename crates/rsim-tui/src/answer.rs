@@ -123,6 +123,7 @@ pub struct Part {
 pub struct ResultPart {
     pub reply_of: Option<usize>,
     pub kind: String,
+    pub verdict_kinds: Vec<String>,
     pub code: Option<String>,
     pub detail: String,
     pub originals: Vec<String>,
@@ -142,6 +143,9 @@ impl ResultPart {
 
     pub fn label(&self) -> String {
         let kind = self.kind.replace('_', " ");
+        if !self.verdict_kinds.is_empty() {
+            return format!("{kind} ({})", self.verdict_kinds.join(" or "));
+        }
         match &self.code {
             Some(code) => format!("{kind} {code}"),
             None => kind,
@@ -253,6 +257,14 @@ fn results(
             ResultPart {
                 reply_of,
                 kind: kind.clone(),
+                // A complete path list already shows every outcome. A cut
+                // or an unlisted outcome needs the full set in the summary.
+                verdict_kinds: if cut.is_some() || overflow
+                    || p.result.verdict_kinds.iter().any(|k| !branches.iter().any(|b| b.kind == *k)) {
+                    p.result.verdict_kinds.clone()
+                } else {
+                    Vec::new()
+                },
                 code: reason.map(|r| r.code.clone()),
                 detail: reason
                     .map(|r| r.detail.clone())
@@ -815,6 +827,31 @@ fn encap_text(e: &rsim_contract::json::EncapJson) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod path_summary_tests {
+    use super::*;
+
+    #[test]
+    fn path_summaries_keep_all_outcomes_after_a_cut() {
+        for other in ["drop", "unknown"] {
+            let part = PartJson {
+                packets: PacketSetJson { members: vec![] },
+                result: rsim_contract::json::SummaryResultJson {
+                    kind: "depends_on_path".into(),
+                    verdict: None,
+                    verdict_kind: None,
+                    verdict_kinds: vec!["deliver".into(), other.into()],
+                },
+            };
+            let cut = Some(BranchesCutJson { listed: 0, total: 2 });
+            let row = &results(&[part], &[], cut, None, Some(0))[0];
+            assert_eq!(row.kind, "depends_on_path");
+            let label = row.label();
+            assert!(label.contains("deliver") && label.contains(other), "{label}");
+        }
+    }
 }
 
 // The step panel.

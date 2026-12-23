@@ -778,7 +778,8 @@ fn nxos_table(
                                         _ => AttributeEvidence::Unread,
                                     },
                                 },
-                                best: truth(path.get("best")),
+                                best: truth(path.get("best"))
+                                    || text(path.get("best")) == Some("bestpath"),
                                 span: SourceSpan::row(file, n),
                             });
                         }

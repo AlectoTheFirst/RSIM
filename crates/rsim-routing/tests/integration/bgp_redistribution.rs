@@ -1026,3 +1026,41 @@ fn type_five_sent_targets_underlay_and_unsupported_policy_stay_family_scoped() {
         }
     }
 }
+
+#[test]
+fn a_redistributed_static_route_keeps_its_gateway_to_an_ibgp_peer_on_frr() {
+    use rsim_routing::bgp::NextHopSelf;
+    let prefix = "203.0.113.0/24";
+    let gateway = ip("192.0.2.9");
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let mut lab = Lab::default();
+        lab.router("a", platform, 64500, "192.0.2.1");
+        lab.router("b", platform, 64500, "192.0.2.2");
+        lab.peer("a", "198.51.100.1", "b", "198.51.100.2");
+        lab.proc("a").redistributions = vec![
+            redistribute(RedistSource::Static, None),
+            redistribute(RedistSource::Connected, None),
+        ];
+        let mut via = route("a", "default", prefix, IgpSource::Static, 1);
+        via.next_hop = Some(gateway);
+        lab.input.igp_routes = vec![
+            via,
+            route("a", "default", "192.0.2.64/26", IgpSource::Connected, 0),
+        ];
+        let r = lab.run();
+        assert_eq!(best(&r, "b", prefix).unwrap().best.next_hop, Some(gateway));
+        lab.igp.unresolved.insert(("b".into(), gateway));
+        let r = lab.run();
+        assert!(state(&r, "b", prefix).is_none());
+        assert_eq!(
+            best(&r, "b", "192.0.2.64/26").unwrap().best.next_hop,
+            Some(ip("198.51.100.1"))
+        );
+        lab.neighbor_mut("a", "198.51.100.2").next_hop_self = NextHopSelf::On;
+        let r = lab.run();
+        assert_eq!(
+            best(&r, "b", prefix).unwrap().best.next_hop,
+            Some(ip("198.51.100.1"))
+        );
+    }
+}

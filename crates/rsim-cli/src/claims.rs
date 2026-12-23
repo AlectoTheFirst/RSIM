@@ -348,6 +348,18 @@ fn unknown_parts(a: &Answer, prefix: &str) -> impl Iterator<Item = Evidence> {
     })
 }
 
+fn reset_reply(subject: String) -> Evidence {
+    Evidence {
+        subject,
+        result: ClaimResult::Confirmed,
+        expected: Some(json!("no reply")),
+        observed: Some(json!("no reply")),
+        reason: "tcp_reset".into(),
+        detail: ReplyResult::TCP_RESET.into(),
+        provenance: Vec::new(),
+    }
+}
+
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
     if let Some(row) = evidence_limit(a) {
         // A single counterexample settles this universal claim even
@@ -393,6 +405,9 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
         let subject = format!("{prefix}reply of branch {i}");
         match r {
             ReplyResult::Ran(x) => no_unknown(x, &format!("{subject} "), out),
+            ReplyResult::NotRun(why) if why == ReplyResult::TCP_RESET => {
+                out.push(reset_reply(subject));
+            }
             ReplyResult::NotRun(why) => out.push(Evidence {
                 subject,
                 result: ClaimResult::Unknown,
@@ -638,6 +653,10 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
         };
         let x = match a.reply_for(&b) {
             Some(ReplyResult::Ran(x)) => x,
+            Some(ReplyResult::NotRun(why)) if why == ReplyResult::TCP_RESET => {
+                out.push(reset_reply(format!("branch {}", b.index)));
+                continue;
+            }
             Some(ReplyResult::NotRun(why)) => {
                 let d = format!("the reply did not run: {why}");
                 out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
@@ -807,8 +826,8 @@ pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
         .unwrap_or_default()
 }
 
-/// The state of the rows of [`symmetry`]: `reply fails`, `asymmetric`,
-/// `unknown` or `symmetric`, the first that a row has. `None` with no row.
+/// A failed or uncertain return takes precedence over a successful reply.
+/// A set of resets has no return path to compare.
 fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
     let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
     Some(if rows.is_empty() {
@@ -819,6 +838,8 @@ fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
         "asymmetric"
     } else if has("unknown") {
         "unknown"
+    } else if rows.iter().all(|e| e.reason == "tcp_reset") {
+        "no reply expected"
     } else {
         "symmetric"
     })
@@ -2461,3 +2482,47 @@ mod tests {
 
 #[cfg(test)]
 mod held;
+
+#[cfg(all(test, feature = "test-fixtures"))]
+mod reply_tests {
+    use super::*;
+    use crate::json::{FromEngine, PacketSetJson};
+
+    #[test]
+    fn reset_claims_distinguish_expected_absence_from_a_missing_reply() {
+        let twin = rsim_topologies::leaf_spine().build().unwrap();
+        let run = |flags: &str, explicit: bool| {
+            let mut query = json!({
+                "topology":"leaf-spine", "source.ip":"10.1.0.10", "destination.ip":"10.2.0.10",
+                "network.transport":"tcp", "source.port":40000, "destination.port":22,
+                "tcp_flags":flags
+            });
+            if explicit {
+                query["reply_tcp_flags"] = json!(["ack"]);
+            }
+            let input = crate::args::set_query(query.as_object().unwrap(), &[]).unwrap();
+            commands::run_set(&input, &twin).unwrap()
+        };
+        let check = |a: &Answer, expected| {
+            let mut rows = Vec::new();
+            no_unknown(a, "", &mut rows);
+            assert_eq!(claim::combine(&rows).0, expected, "{rows:?}");
+            let rows = symmetry(a);
+            assert_eq!(claim::combine(&rows).0, expected, "{rows:?}");
+        };
+        for (flags, explicit, reply) in [("syn", false, 18), ("rst,syn", false, 18), ("rst", true, 16)] {
+            let a = run(flags, explicit);
+            let rs = a.reply_of(0).expect("a reply");
+            let input = PacketSetJson::new(&rs.input);
+            assert_eq!(json!(input.members[0].original.tcp_flags), json!({"known":reply}));
+            check(&a, ClaimResult::Confirmed);
+        }
+        let mut a = run("rst", false);
+        assert!(matches!(&a.replies[0].result,
+            ReplyResult::NotRun(why) if why == "no reply to a TCP reset"));
+        check(&a, ClaimResult::Confirmed);
+        assert_eq!(symmetry_state(&a, &symmetry(&a)), "no reply expected");
+        a.replies[0].result = ReplyResult::NotRun("reply run limit 1 reached".into());
+        check(&a, ClaimResult::Unknown);
+    }
+}

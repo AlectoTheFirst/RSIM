@@ -726,27 +726,7 @@ impl<'t> Executor<'t> {
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
-        let start = match d {
-            Destination::Endpoint(e) => self.endpoint_reply_start(e, &end.ctx, routed),
-            Destination::Device(dev) => self.device_reply_start(dev, &end.ctx),
-        };
-        let ReplyStart {
-            ingress: ing,
-            function: f,
-            ctx,
-            assumption,
-        } = match start {
-            Ok(s) => s,
-            Err(why) => return Ok(ReplyResult::NotRun(why)),
-        };
         fault_of(packets)?;
-        if count.replies >= self.opts.max_runs {
-            return Ok(ReplyResult::NotRun(format!(
-                "reply run limit {} reached",
-                self.opts.max_runs
-            )));
-        }
-        count.replies += 1;
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.trace_reply(tcp_flags);
@@ -760,8 +740,28 @@ impl<'t> Executor<'t> {
             Err(e) => return Err(e),
         }
         if rs.is_empty() {
-            return Ok(ReplyResult::NotRun("no reply to a TCP reset".into()));
+            return Ok(ReplyResult::NotRun(ReplyResult::TCP_RESET.into()));
         }
+        let start = match d {
+            Destination::Endpoint(e) => self.endpoint_reply_start(e, &end.ctx, routed),
+            Destination::Device(dev) => self.device_reply_start(dev, &end.ctx),
+        };
+        let ReplyStart {
+            ingress: ing,
+            function: f,
+            ctx,
+            assumption,
+        } = match start {
+            Ok(s) => s,
+            Err(why) => return Ok(ReplyResult::NotRun(why)),
+        };
+        if count.replies >= self.opts.max_runs {
+            return Ok(ReplyResult::NotRun(format!(
+                "reply run limit {} reached",
+                self.opts.max_runs
+            )));
+        }
+        count.replies += 1;
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);
             let rs_summary = rs.copy_to(&sa);

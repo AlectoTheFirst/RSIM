@@ -138,6 +138,12 @@ export function endpointAddresses(columns: readonly string[], row: readonly unkn
 /** The stage of the entry point list for a text of the ingress field. */
 export type IngressStage = { stage: "device"; text: string } | { stage: "interface"; device: string; text: string };
 
+/** Escape the device component without changing the hierarchy of its interface. */
+export function ingressDevice(device: string): string {
+  const name = device.replaceAll("%", "%25");
+  return /^[^/]+\/(node|edge|transport)\/[^/]+$/.test(device) ? name : name.replaceAll("/", "%2F");
+}
+
 /**
  * The stage of a text: with no `/`, the list of devices filtered by the
  * text; with a `/`, the list of the entry interfaces of the device before
@@ -145,8 +151,9 @@ export type IngressStage = { stage: "device"; text: string } | { stage: "interfa
  */
 export function ingressStage(value: string): IngressStage {
   const v = value.trim();
-  const at = v.indexOf("/");
-  return at < 0 ? { stage: "device", text: v } : { stage: "interface", device: v.slice(0, at), text: v.slice(at + 1) };
+  const at = /^[^/]+\/(?:node|edge|transport)\/[^/]+(?=\/)/.exec(v)?.[0].length ?? v.indexOf("/");
+  const device = v.slice(0, at).replace(/%2f/gi, "/").replaceAll("%25", "%");
+  return at < 0 ? { stage: "device", text: v } : { stage: "interface", device, text: v.slice(at + 1) };
 }
 
 /** One item of the entry point list: its name, the text after it, the value of the field after a choice, and whether the choice ends the list. */
@@ -182,7 +189,7 @@ export function deviceOptions(
     const name = text(r["device"]);
     if (!name || seen.has(name) || !startsWith(name, q)) continue;
     seen.add(name);
-    out.push({ name, detail: text(r["vendor"]), value: `${name}/`, done: false });
+    out.push({ name, detail: text(r["vendor"]), value: `${ingressDevice(name)}/`, done: false });
     if (seen.size === max) break;
   }
   return out;
@@ -221,7 +228,7 @@ export function interfaceOptions(records: readonly Record<string, unknown>[], va
     .filter((n) => startsWith(n, s.text))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     .slice(0, max)
-    .map((n) => ({ name: n, detail: "", value: `${s.device}/${n}`, done: true }));
+    .map((n) => ({ name: n, detail: "", value: `${ingressDevice(s.device)}/${n}`, done: true }));
 }
 
 /** A table request: the table and its parameters. */

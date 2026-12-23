@@ -3243,3 +3243,67 @@ fn two_ospf_cost_edits_pick_the_cheaper_path_in_either_order() {
         assert_eq!(path(&other).1, VerdictKind::Deliver);
     }
 }
+
+#[test]
+fn a_filter_only_layer_keeps_the_not_computed_routes_of_the_other_devices() {
+    let dst = "192.0.2.130";
+    let base = path(&run(&twin(assemble(inputs(false))), dst));
+    assert_ne!(base.1, VerdictKind::Unknown);
+    let edit = merge("r3", "ip access-list EDGE\n  10 deny tcp any any eq 22\n");
+    let undo = Layer::Source(SourcePatch::PatchStanza {
+        device: "r3".into(),
+        section: "config".into(),
+        path: vec![Step::new("ip access-list EDGE")],
+        op: StanzaOp::Delete,
+    });
+    let changes = [edit, undo];
+    for n in [0, 1, 2, 1] {
+        let t = ospf_scenario(inputs(false), &changes[..n]);
+        assert_eq!(path(&run(&t, dst)), base, "{n} edits");
+    }
+    assert_eq!(
+        path(&run(&twin(scenario(false, &["r2:Ethernet1/2"])), dst)).1,
+        VerdictKind::Unknown
+    );
+}
+
+#[test]
+fn the_edited_far_minimum_controls_a_member_failure() {
+    let inputs = |min: u8| {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos { name, config, sections, .. } = input else { unreachable!() };
+            let mut text = std::str::from_utf8(config).unwrap()
+                .replace("feature ospf\n", "feature ospf\nfeature lacp\nfeature lldp\n")
+                .replace("channel-group 1\n", "channel-group 1 mode active\n");
+            if name == "r2" && min > 1 {
+                text = text.replace("interface port-channel1\n", &format!("interface port-channel1\n  lacp min-links {min}\n"));
+            }
+            *config = text.into_bytes();
+            sections.insert("bundle_members".into(), (
+                b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+                format!("{name}/bundle_members"),
+            ));
+        }
+        inputs
+    };
+    let change = merge("r2", "interface port-channel1\n  lacp min-links 2\n");
+    let down = Layer::link_down("r1:Ethernet1/4").unwrap();
+    let build = |min, edits: &[Layer]| {
+        let (e, reused) = delta::held_scenario(inputs(min), &BTreeMap::new(), &BTreeMap::new(), edits).unwrap();
+        assert!(reused.is_some());
+        twin(e)
+    };
+    let before = run(&build(1, std::slice::from_ref(&down)), "203.0.113.74");
+    assert_eq!(path(&before).0, ["r1", "r2"]);
+    let full = run(&build(2, std::slice::from_ref(&down)), "203.0.113.74");
+    assert_eq!(path(&full).0, ["r1", "r3", "r2"]);
+    for edits in [[change.clone(),down.clone()], [down.clone(),change]] {
+        let t = build(1, &edits);
+        let forward = run(&t, "203.0.113.74");
+        assert_eq!(path(&forward), path(&full), "{:?}", text(&forward));
+        assert_eq!(last_reason(&forward), LAN_EGRESS);
+        assert_eq!(path(&run_from(&t, "r2", "203.0.113.74", "203.0.113.10")).0, ["r2","r3","r1"]);
+    }
+    delta::same_path(&before, &run(&build(1, &[down]), "203.0.113.74"));
+}

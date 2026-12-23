@@ -293,9 +293,20 @@ pub const MERGE: MergeRules = MergeRules {
             "router vrrp/interface */address-family ipv4/vrrp */preempt ..",
             LineRule::Replace(1),
         ),
+        ("interface */bundle id ..", LineRule::Replace(2)),
+        (
+            "interface */bundle minimum-active links *",
+            LineRule::Replace(3),
+        ),
+        (
+            "interface */bundle minimum-active bandwidth *",
+            LineRule::Replace(3),
+        ),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
+        ("interface */ipv4 mtu ..", LineRule::Replace(2)),
+        ("interface */ipv6 mtu ..", LineRule::Replace(2)),
         ("hostname ..", LineRule::Replace(1)),
         ("interface */ipv4 address * * secondary", LineRule::Add),
         ("interface */ipv4 address ..", LineRule::Replace(2)),
@@ -363,6 +374,12 @@ pub const IMPACT: &ImpactTable = &[
     (
         "interface */encapsulation ..",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
+    ("interface */bundle id ..", &[L2Topology]),
+    ("interface */bundle minimum-active links *", &[L2Topology]),
+    (
+        "interface */bundle minimum-active bandwidth *",
+        &[L2Topology],
     ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */bandwidth ..", &[LinkAttributes]),

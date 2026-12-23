@@ -313,9 +313,8 @@ pub struct DeviceScenario {
     /// True if this device was added by an `add-device` layer (so it has no
     /// collected state and uses configured admin state and synthetic MACs).
     pub added_device: bool,
-    /// True if a layer of the scenario can change a route: each layer other
-    /// than `link-override` and `ha-active`, and a `link-override` layer on
-    /// an OSPF interface that is up and not passive in the base.
+    /// True when the effective edits can change routing, including a
+    /// filter that can disrupt a session or change routing policy.
     pub routing: bool,
     /// The VRFs and areas of the database guard of the base, of each device,
     /// with an LSA that differs.
@@ -790,7 +789,7 @@ pub(crate) fn finish<'a>(
                         t, b, &computed, &s.down, &s.spans, s.routing, &doubt, sides,
                     )
                 }
-                None => fallback(t, &s.down, &s.spans),
+                None => fallback_for(t, &s.down, &s.spans, s.routing),
             };
             let new = if s.uncertain.is_empty() {
                 new
@@ -1037,6 +1036,8 @@ fn kept(
 /// the class of each collected route, and `computed` the computed table of
 /// the scenario. For each prefix in order:
 ///
+/// - An unaffected collected route with a usable egress keeps its guard
+///   when the calculation does not cover its protocol.
 /// - A collected BGP route that the calculation of the base does not give
 ///   is unknown with the reason [`BGP_NOT_COMPUTED`] and the reason of the
 ///   base.
@@ -1176,6 +1177,15 @@ fn forward_with_attributes(
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
+            (Some(Class::NotComputed(_)), Some(c))
+                if !routing
+                    && unchanged
+                    && known(col)
+                    && !c.next_hops().is_empty()
+                    && view(base.collected.get(&p).as_ref()) == view(col) =>
+            {
+                Some(kept(c, flag, down, spans))
+            }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),
                 flag,
@@ -1277,10 +1287,16 @@ fn forward_with_attributes(
 /// and each other route with a next hop on a down interface is unknown with
 /// the reason [`GUARD_MISMATCH`].
 pub fn fallback(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan]) -> Fib {
+    fallback_for(t, down, spans, true)
+}
+
+fn fallback_for(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan], routing: bool) -> Fib {
     let mut out = Fib::new();
     for (p, r) in t.entries() {
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
-        let (r, f) = if matches!(r.kind, RouteKind::Learned(_)) {
+        let (r, f) = if matches!(r.kind, RouteKind::Learned(_))
+            && (routing || r.next_hops().is_empty() && r.unknown_reason().is_none())
+        {
             (unknown(&r, NOT_RECOMPUTED, spans), flag)
         } else {
             kept(&r, flag, down, spans)
@@ -1299,6 +1315,7 @@ pub(crate) fn not_recomputed(
     down: &BTreeSet<String>,
     uncertain: &BTreeSet<String>,
     spans: &[SourceSpan],
+    routing: bool,
 ) -> Arc<dyn NetFunction> {
     let lookup = {
         let any: &dyn std::any::Any = f.as_ref();
@@ -1307,7 +1324,7 @@ pub(crate) fn not_recomputed(
     match lookup {
         Some(mut r) => {
             for t in r.tables.values_mut() {
-                let mut new = fallback(t, down, spans);
+                let mut new = fallback_for(t, down, spans, routing);
                 if !uncertain.is_empty() {
                     new = through_uncertain(&new, uncertain, spans);
                 }

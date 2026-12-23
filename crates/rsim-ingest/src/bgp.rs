@@ -889,7 +889,23 @@ fn summary(
             Ok(x) => x,
             Err(e) => return part(Outcome::Failed, Some(e)),
         },
-        _ => column_rows(vrf, family, &shaped, offset, file),
+        _ => {
+            let (mut rows, unread) = column_rows(vrf, family, &shaped, offset, file);
+            if matches!(vendor, Cisco::Iosxr) {
+                for row in &mut rows {
+                    // XR appends ! for a missing policy. Only a marked
+                    // prefix count proves that the session is established.
+                    if let Some(count) = row.state.strip_suffix('!')
+                        && let Ok(n) = count.trim_end().parse::<u64>()
+                    {
+                        row.state = "Established".into();
+                        row.established = true;
+                        row.prefixes_received = Some(n);
+                    }
+                }
+            }
+            (rows, unread)
+        }
     };
     let (outcome, detail) = rows_outcome(rows.len(), &unread);
     Part {
