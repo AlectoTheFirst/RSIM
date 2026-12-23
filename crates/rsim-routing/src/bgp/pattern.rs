@@ -175,8 +175,7 @@ impl Pattern {
                 break;
             }
             next.clear();
-            for i in 0..current.list.len() {
-                let pc = current.list[i];
+            for &pc in &current.list {
                 if let Inst::Byte(pred) = &self.program[pc]
                     && pred.matches(text[pos])
                 {

@@ -969,9 +969,15 @@ impl TransportPaths<'_> {
         let Some((prefix, route)) = igp.get(&start).and_then(|table| table.lookup(address)) else {
             return Transport::Up;
         };
-        // Connected routes use the bridge check. A computed OSPF route
-        // already requires adjacencies across its transit networks.
-        if route.kind != RouteKind::Static && prefix.len() != 0 {
+        if route.kind == RouteKind::Null {
+            return Transport::Down;
+        }
+        // Connected routes use the bridge check. A computed OSPF host
+        // route requires the exact destination. A summary can survive
+        // when the destination underneath it has been withdrawn.
+        if route.kind != RouteKind::Static
+            && (!matches!(route.kind, RouteKind::Learned(_)) || prefix == Prefix::host(address))
+        {
             return Transport::Up;
         }
         let mut pending = vec![(start, false)];
@@ -1941,6 +1947,7 @@ pub(crate) fn build_round(
     // The ends of the sessions whose collected rows of an end are not
     // Established, with the state word of the first row.
     let mut collected_down: Vec<(SessionEnd, String)> = Vec::new();
+    let mut established = BTreeSet::new();
     let mut family_down = BTreeMap::new();
     let mut multihop_gaps = Vec::new();
     for (d, list) in facts {
@@ -2033,6 +2040,20 @@ pub(crate) fn build_round(
                                     } else {
                                         if has(d, &f.vrf, *a) && has(fd, fv, *x) {
                                             let s = session(d, &f.vrf, *a, fd, fv, *x);
+                                            // A current Established observation proves
+                                            // base TCP reachability even across an
+                                            // uncollected transit network.
+                                            if f.section.outcome == crate::bgp::Outcome::Complete
+                                                && f.sessions.iter().any(|r| r.established)
+                                                && f.observed_asn
+                                                    == Some(
+                                                        processes[index[&near]].neighbors[a]
+                                                            .remote_as
+                                                            .0,
+                                                    )
+                                            {
+                                                established.insert(s.clone());
+                                            }
                                             if let Some(state) =
                                                 not_established(f).or_else(|| not_established(g))
                                             {
@@ -3026,6 +3047,9 @@ pub(crate) fn build_round(
         && let Some(paths) = paths
     {
         sessions.retain(|session| {
+            if established.contains(session) {
+                return true;
+            }
             let ends = [&session.a, &session.b];
             if ends.iter().any(|end| {
                 index
@@ -3295,7 +3319,11 @@ pub(crate) fn build_round(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            let (path, reason) = path_transport(paths, sc.bridge_ends, s, &igp);
+            let (path, reason) = if sc.spans.is_empty() && was_up && established.contains(s) {
+                (Transport::Up, "")
+            } else {
+                path_transport(paths, sc.bridge_ends, s, &igp)
+            };
             match path {
                 Transport::Down => {
                     mark(

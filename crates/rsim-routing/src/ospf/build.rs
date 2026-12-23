@@ -3429,6 +3429,14 @@ impl<'a> Builder<'a> {
         for area in p.areas() {
             let db = self.assemble(pi, &BTreeSet::from([area]), false);
             let calc = compute(&db, rid, &profile);
+            // SPF excludes our own missing stubs because we reach them
+            // directly. Other areas still depend on their summary costs.
+            if profile.frr_ospfd(p.version()) && !db.own_stubs.is_empty() {
+                view.left
+                    .entry(area)
+                    .or_default()
+                    .extend(db.own_stubs.iter().copied());
+            }
             if calc
                 .gaps
                 .iter()

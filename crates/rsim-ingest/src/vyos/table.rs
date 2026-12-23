@@ -333,7 +333,9 @@ const ENTRIES: &[Entry] = &[
     e("system/ipv6", Handled, Node),
     e("system/ipv6/neighbor", Irrelevant, Subtree),
     e("system/sysctl", Unhandled, Subtree),
-    e("system/conntrack", Unhandled, Subtree),
+    // Classify each child. Capacity settings cannot change the path of a
+    // fresh flow. Modules and TCP tracking settings remain unhandled.
+    e("system/conntrack", Irrelevant, Node),
     e("system/conntrack/table-size", Irrelevant, Subtree),
     e("system/conntrack/hash-size", Irrelevant, Subtree),
     e("system/conntrack/expect-table-size", Irrelevant, Subtree),
