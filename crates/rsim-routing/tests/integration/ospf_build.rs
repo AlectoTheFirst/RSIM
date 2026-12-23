@@ -4281,3 +4281,44 @@ fn an_ospfv3_interface_with_no_global_address_keeps_the_process() {
     assert!(remote.unknown.is_none());
     assert_eq!(remote.next_hops[0].gateway.to_string(), "fe80::2");
 }
+
+#[test]
+fn explicit_circuits_exchange_ospf_routes_across_different_local_vrf_names() {
+    // The existing different-VRF control has a prefix alone. Here a
+    // reciprocal physical circuit or a validated bridge island proves
+    // the shared medium, even when both sites reuse the transit prefix.
+    for direct in [true, false] {
+        for network in [NetworkType::Broadcast, NetworkType::PointToPoint] {
+            let mut routers = repeated_transit(network, direct, false);
+            routers[1].1.config.processes[0].vrf = "inside".into();
+            if !direct {
+                for (name, r) in &mut routers {
+                    let bridge = if name.starts_with('a') { "sw1" } else { "sw2" };
+                    r.bridge_islands
+                        .insert((Version::V2, "eth0".into()), (10, bridge.into()));
+                }
+            }
+            let built = twin(routers);
+            for (device, vrf, local, peer, excluded) in [
+                ("a1", "default", 1, 2, 4),
+                ("a2", "inside", 2, 1, 3),
+                ("b1", "default", 3, 4, 2),
+                ("b2", "default", 4, 3, 1),
+            ] {
+                let d = &built.databases[&(device.into(), vrf.into(), Version::V2, "1".into())];
+                assert_eq!(d.neighbors.len(), 1, "{device} {:?}", built.notes);
+                let computed = compute(
+                    d,
+                    ip(&format!("203.0.113.{local}")),
+                    &OspfProfile::of(Platform::Iosxe),
+                );
+                assert_eq!(route(&computed, &format!("198.51.100.{peer}/32")).1, 11);
+                assert!(
+                    computed
+                        .route(pfx(&format!("198.51.100.{excluded}/32")))
+                        .is_none()
+                );
+            }
+        }
+    }
+}

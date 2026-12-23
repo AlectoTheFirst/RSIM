@@ -18,6 +18,7 @@ import {
   nameParts,
   notStated,
   answerNotes,
+  exitNotice,
   noteLabel,
   rewritesOf,
   ribNotChecked,
@@ -322,6 +323,18 @@ describe("the query fields", () => {
 });
 
 describe("answer notes", () => {
+  it("explains external handoffs even when only an unlisted path exits", () => {
+    const answer = golden("mini-enterprise").answer;
+    expect(exitNotice(answer)).toBeNull();
+    const part = answer.summary[0]!;
+    const result = { kind: "depends_on_path", verdict: null, verdict_kind: null, verdict_kinds: ["deliver", "exit"] };
+    const cut = { ...answer, summary: [{ ...part, result }], branches_cut: { listed: 1, total: 2 } };
+    const notice = "Delivery beyond the exit is unverified.";
+    expect(exitNotice(cut)).toBe(notice);
+    expect(exitNotice({ ...answer, replies: [{ ...answer.replies[0]!, answer: cut }] })).toBe(notice);
+    expect(exitNotice({ ...cut, summary: [{ ...part, result: { ...result, verdict_kinds: ["deliver", "unknown"] } }] })).toBeNull();
+  });
+
   it("gives the notes of a path answer as they are, and none for a set answer or a path answer with no notes", () => {
     const a = golden("mini-enterprise");
     expect(answerNotes({ ...a, notes: undefined })).toEqual([]);

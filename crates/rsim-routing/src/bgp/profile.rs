@@ -186,8 +186,12 @@
 //!   due to: ... NEXTHOP is our own address" of a Cisco Community thread
 //!   (https://community.cisco.com/t5/routing/ebgp-peer-returning-update-message-back-upstream/m-p/4431141)
 //!   shows the same rule on IOS-XE. Each platform drops such a path.
-//! - The redistribution defaults come from HST `simul/platforms.py`: the
-//!   result of an undefined route-map, the OSPF route types that
+//! - NX-OS 10.6(x), BGP, Undefined Policies, denies redistribution,
+//!   network origination and neighbor updates for a missing route map.
+//!   The optional process-wide permit action starts at 10.6(3).
+//!   https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/unicast-routing-configuration/cisco-nexus-9000-series-nx-os-unicast-routing-configuration-guide/configuring-bgp.html
+//! - Other redistribution defaults come from HST `simul/platforms.py`.
+//!   These include the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
 //!   redistribution leaves out. The default route rule of FRR is not
 //!   known. The iBGP rule of a redistribution of BGP into an IGP comes from
@@ -620,10 +624,6 @@ impl BgpProfile {
                     as_path_match_order_known: true,
                 },
                 gshut_receive: GshutReceive::LowestPreference,
-                redistribute: RedistributeDefaults {
-                    undefined_permits: true,
-                    ..base.redistribute
-                },
                 ..base
             },
             Platform::Iosxr => BgpProfile {

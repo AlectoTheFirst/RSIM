@@ -136,6 +136,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
         vlan_lines: cfg.vlans.iter().map(|v| v.lines).collect(),
         unknown_vlans,
         unreadable_vlans: cfg.unreadable_vlans.clone(),
+        disabled_trees: cfg.disabled_trees.clone(),
         hostname: cfg.hostname.clone(),
         gates: cfg.gates.clone(),
         ..nxos::Config::default()

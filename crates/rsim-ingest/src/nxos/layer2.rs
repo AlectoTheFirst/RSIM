@@ -1173,6 +1173,25 @@ impl L<'_> {
                     let mut stale_topo = Vec::new();
                     for &v in native.iter().chain(tagged.iter()) {
                         let key = (name.clone(), v);
+                        // A disabled tree leaves this VLAN without a
+                        // validated forwarding graph. Keep other VLANs
+                        // on the same trunk independent.
+                        if let Some((_, _, line)) = cfg
+                            .disabled_trees
+                            .iter()
+                            .find(|&&(a, b, _)| a <= v && v <= b)
+                        {
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding: None,
+                                    reason: format!("{name}: spanning tree disabled for VLAN {v}"),
+                                    spans: vec![self.span(*line)],
+                                },
+                            );
+                            copies.push((v, true));
+                            continue;
+                        }
                         if let Some(rows) = st.stp_conflicts.get(&key) {
                             let why =
                                 format!("{name}: conflicting spanning tree states in VLAN {v}");

@@ -144,6 +144,18 @@ fn settings(lines: &[Setting], id: u16, is_mst: bool, interface: bool) -> Result
         let w: Vec<_> = line.words.split_whitespace().collect();
         let scoped = matches!(w.first(), Some(&"vlan" | &"mst"));
         let args = match w.as_slice() {
+            ["no", "spanning-tree", "vlan", list] if !interface && !is_mst => {
+                if nxos::config::vlan_list(list)
+                    .is_some_and(|ranges| !ranges.iter().any(|&(a, b)| a <= id && id <= b))
+                {
+                    continue;
+                }
+                return Err(issue(
+                    Unsupported,
+                    "spanning tree disabled for VLAN",
+                    std::slice::from_ref(&line.span),
+                ));
+            }
             ["vlan", list, rest @ ..] => {
                 if is_mst {
                     continue;

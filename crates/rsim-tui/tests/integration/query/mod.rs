@@ -812,3 +812,33 @@ fn forwarding_groups_require_a_complete_listing() {
     assert_eq!(q.path_rows().len(), 22);
     assert_eq!(q.result_rows()[0].listing(), "22 of 25 paths listed");
 }
+
+#[test]
+fn the_exit_step_explains_the_delivery_boundary() {
+    use rsim_tui::answer::Entry;
+    let file = stored("leaf-spine");
+    let mut resource = StepOut {
+        rsim_json: 2,
+        kind: "step".into(),
+        topology: "leaf-spine".into(),
+        twin: serde_json::from_value(file["twin"].clone()).unwrap(),
+        query: serde_json::from_value(file["query"].clone()).unwrap(),
+        reply_of: None,
+        branch: 0,
+        step: 0,
+        trace_step: serde_json::from_value(file["answer"]["branches"][0]["steps"][0].clone())
+            .unwrap(),
+        source_lines: None,
+    };
+    let shows_boundary = |step: &StepOut| {
+        step_entries(step).iter().any(|entry| matches!(entry,
+            Entry::Field { label, value } if label == "delivery" && value.text() == "unverified beyond the exit"
+        ))
+    };
+    assert!(!shows_boundary(&resource));
+    resource.trace_step.outcome.kind = "exit".into();
+    resource.trace_step.outcome.next = None;
+    resource.trace_step.reason.code = "exited".into();
+    resource.trace_step.reason.detail = "core1 pppoe0".into();
+    assert!(shows_boundary(&resource));
+}

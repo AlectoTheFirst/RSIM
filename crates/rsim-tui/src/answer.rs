@@ -911,6 +911,9 @@ pub fn step_entries(o: &StepOut) -> Vec<Entry> {
     }
     out.push(field("reason", text(&s.reason.detail)));
     out.push(field("code", text(&s.reason.code)));
+    if s.outcome.kind == "exit" {
+        out.push(field("delivery", text("unverified beyond the exit")));
+    }
     if let Some(a) = &s.assumption {
         out.push(field("assumption", text(a)));
     }

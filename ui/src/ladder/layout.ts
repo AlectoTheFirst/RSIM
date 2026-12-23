@@ -551,6 +551,15 @@ export function answerNotes(out: { kind: string; notes?: string[] | null }): str
   return out.kind === "set_answer" ? [] : (out.notes ?? []);
 }
 
+/** Cover the whole summary even when the path list stops before the exit. */
+export function exitNotice(answer: Answer): string | null {
+  const exits = (a: Answer) =>
+    a.summary.some(({ result }) => result.verdict?.kind === "exit" || result.verdict_kind === "exit" || result.verdict_kinds?.includes("exit"));
+  return exits(answer) || answer.replies.some((r) => r.answer && exits(r.answer))
+    ? "Delivery beyond the exit is unverified."
+    : null;
+}
+
 /**
  * The query fields of a path query with `unstated` `defaults` that take a
  * default value when the query does not state them. The layer 2 priority

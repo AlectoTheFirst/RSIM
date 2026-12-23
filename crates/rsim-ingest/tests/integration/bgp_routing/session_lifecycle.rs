@@ -663,3 +663,50 @@ fn changing_an_inherited_nxos_ttl_needs_both_senders_to_reach_the_other_loopback
         }
     }
 }
+
+#[test]
+fn an_undefined_nxos_policy_denies_redistribution_network_and_peer_updates_by_default() {
+    // NX-OS 10.6(3) documents the override as "action" in the CLI
+    // reference, and as "default-action" in the BGP guide.
+    for (command, policy, permit) in [
+        ("", "", false),
+        ("  no undefined-policy any action permit\n", "", false),
+        ("  undefined-policy any action permit\n", "", true),
+        ("  undefined-policy any default-action permit\n", "", true),
+        ("", "route-map FUTURE permit 10\n", true),
+        (
+            "  undefined-policy any action permit\n",
+            "route-map FUTURE deny 10\n",
+            false,
+        ),
+    ] {
+        for attachment in ["redistribute", "network", "out", "in"] {
+            let mut devices = nxos_ebgp_loopbacks("    disable-connected-check\n");
+            let Input::Nxos { config, .. } = &mut devices[0] else {
+                unreachable!()
+            };
+            let mut text = std::str::from_utf8(config).unwrap().replace(
+                "router bgp 64501\n",
+                &format!("{policy}router bgp 64501\n{command}"),
+            );
+            let network = "network 203.0.113.1/32";
+            text = match attachment {
+                "redistribute" => text.replace(network, "redistribute static route-map FUTURE"),
+                "network" => text.replace(network, &format!("{network} route-map FUTURE")),
+                direction => format!("{text}      route-map FUTURE {direction}\n"),
+            };
+            *config = text.into_bytes();
+            let e = assemble(devices);
+            assert!(sessions(&e).contains(&pair("n1", "n2")), "{:?}", gaps(&e));
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                let filtered = (device == "n1") == (attachment == "in");
+                assert_eq!(
+                    installed(&e, device).contains(&remote.to_string()),
+                    !filtered || permit,
+                    "{command:?} {policy:?} {attachment} {device} {:?}",
+                    gaps(&e),
+                );
+            }
+        }
+    }
+}

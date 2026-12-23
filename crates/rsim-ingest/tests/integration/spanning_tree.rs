@@ -1619,3 +1619,48 @@ fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() 
         inspect(&[], false);
     }
 }
+
+#[test]
+fn disabling_one_tree_does_not_disable_another_vlan_on_the_same_trunk() {
+    for disabled in [false, true] {
+        let mut inputs = snapshot("rapid-pvst");
+        let Input::Iosxe {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        config.extend_from_slice(b"spanning-tree portfast bpduguard default\n");
+        if disabled {
+            config.extend_from_slice(b"no spanning-tree vlan 10\n");
+            let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+            let text = std::str::from_utf8(tree).unwrap();
+            let start = text.find("VLAN0020").unwrap();
+            *tree = tree.split_off(start);
+        }
+        let build = build_on(inputs, !disabled);
+        for edits in [
+            vec![],
+            vec![Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap()],
+        ] {
+            let pair = build(&edits, false);
+            let answer = pair.path(11, 13);
+            if disabled {
+                no_delivery(&answer, VerdictKind::Unknown);
+                assert!(
+                    answer.branches().flat_map(|b| b.steps).any(|s| s
+                        .reason
+                        .detail
+                        .contains("spanning tree disabled for VLAN 10")),
+                    "{answer:?}"
+                );
+            } else {
+                assert_eq!(
+                    answer.single_summary().unwrap().kind(),
+                    Some(VerdictKind::Deliver)
+                );
+            }
+            pair.controls(false);
+        }
+    }
+}

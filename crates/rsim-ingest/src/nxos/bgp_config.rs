@@ -127,6 +127,14 @@ pub fn push_entries(t: &mut Table) {
     let tree =
         |t: &mut Table, levels: &[&str]| t.push_levels(levels, State::Handled, Reach::Subtree);
     let p = "router bgp *";
+    for line in [
+        "undefined-policy any action permit",
+        "undefined-policy any default-action permit",
+        "no undefined-policy any action permit",
+        "no undefined-policy any default-action permit",
+    ] {
+        tree(t, &[p, line]);
+    }
     for scope in [vec![p], vec![p, "vrf *"]] {
         let at = |extra: &[&str]| -> Vec<String> {
             scope
@@ -973,14 +981,21 @@ pub fn read(
             ctx.scope(c, v, None, read, &mut out);
         }
     }
-    // Awareness is a global BGP setting on NX-OS.
-    let aware = out
+    // Both commands apply at the router level, across all VRFs.
+    let (aware, permit_undefined) = out
         .processes
         .iter()
         .find(|p| p.vrf == DEFAULT_VRF)
-        .and_then(|p| p.options.graceful_shutdown_aware);
+        .map(|p| {
+            (
+                p.options.graceful_shutdown_aware,
+                p.options.permit_undefined_policy,
+            )
+        })
+        .unwrap_or_default();
     for p in &mut out.processes {
         p.options.graceful_shutdown_aware = aware;
+        p.options.permit_undefined_policy = permit_undefined;
     }
     let mut gaps = Vec::new();
     for p in out.processes.iter_mut().filter(|p| p.vrf != DEFAULT_VRF) {
@@ -1450,6 +1465,24 @@ impl Scope<'_, '_> {
                             None => agap(out),
                         }
                     }
+                }
+                // The 10.6(3) command reference spells this "action" and
+                // the BGP guide "default-action". The negation restores deny.
+                [
+                    "undefined-policy",
+                    "any",
+                    "action" | "default-action",
+                    "permit",
+                ]
+                | [
+                    "no",
+                    "undefined-policy",
+                    "any",
+                    "action" | "default-action",
+                    "permit",
+                ] if top => {
+                    options.permit_undefined_policy = w[0] != "no";
+                    read.insert(c.first_line);
                 }
                 ["graceful-shutdown", "aware"] if top => {
                     options.graceful_shutdown_aware = Some(true);

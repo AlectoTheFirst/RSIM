@@ -163,6 +163,8 @@ pub struct Config {
     pub vlans: Vec<Vlan>,
     /// The masked `vlan` lines whose list the handler cannot read.
     pub unreadable_vlans: Vec<String>,
+    /// A disabled VLAN tree cannot supply bridge roles in a scenario.
+    pub disabled_trees: Vec<(u16, u16, Lines)>,
     /// The VLANs of the `vlan filter` lines, which the lowering does not
     /// model. A list that the handler cannot read gives each VLAN.
     pub filtered_vlans: Vec<(u16, u16)>,
@@ -245,6 +247,12 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         let w = words(&s.key);
         match w.as_slice() {
             ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
+            ["no", "spanning-tree", "vlan", list] => {
+                let ranges = vlan_list(list).unwrap_or_else(|| vec![(1, 4094)]);
+                cfg.disabled_trees
+                    .extend(ranges.into_iter().map(|(a, b)| (a, b, lines_of(s))));
+                r.mark(s);
+            }
             ["hostname", name] => cfg.hostname = Some((*name).to_string()),
             ["router", "bgp", _] => {
                 let table = r.table;

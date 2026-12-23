@@ -7,7 +7,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::lists::{AsPathList, CommunityList, PrefixList};
 use super::policy::RoutePolicy;
-use super::profile::BgpProfile;
+use super::profile::{BgpProfile, UndefinedPolicy};
 use super::{AdminValue, Asn, Family, RouteDistinguisher, RouteKey, SessionKind};
 use crate::platform::Platform;
 
@@ -63,6 +63,8 @@ pub struct BgpOptions {
     /// NX-OS `graceful-shutdown aware`. `Some(false)` for `no
     /// graceful-shutdown aware`.
     pub graceful_shutdown_aware: Option<bool>,
+    /// NX-OS `undefined-policy any action permit` under `router bgp`.
+    pub permit_undefined_policy: bool,
     /// IOS-XR `ibgp policy out enforce-modifications`.
     pub ibgp_policy_out_enforce_modifications: bool,
     /// FRR `bgp route-reflector allow-outbound-policy`.
@@ -484,9 +486,14 @@ impl BgpProcess {
         }
     }
 
-    /// The BGP profile of the platform, `None` for no profile.
+    /// The BGP profile with the process-wide policy action applied.
     pub fn profile(&self) -> Option<BgpProfile> {
-        self.platform.map(BgpProfile::of)
+        let mut profile = BgpProfile::of(self.platform?);
+        if profile.platform == Platform::Nxos && self.options.permit_undefined_policy {
+            profile.undefined_policy = UndefinedPolicy::NoPolicy;
+            profile.redistribute.undefined_permits = true;
+        }
+        Some(profile)
     }
 
     /// The cluster ID: the configured one or the router ID. `None` when

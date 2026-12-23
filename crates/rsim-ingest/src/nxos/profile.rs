@@ -438,6 +438,7 @@ pub const IMPACT: &ImpactTable = &[
     ("vlan ..", &[L2Topology]),
     ("interface */switchport ..", &[L2Topology]),
     ("spanning-tree ..", &[L2Topology]),
+    ("no spanning-tree vlan *", &[L2Topology]),
     ("interface */spanning-tree ..", &[L2Topology]),
     ("interface */channel-group ..", &[L2Topology]),
     ("interface */vpc ..", &[L2Topology]),

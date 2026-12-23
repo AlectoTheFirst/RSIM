@@ -24,6 +24,7 @@ import {
   answerNotes,
   autoStep,
   destinationOf,
+  exitNotice,
   functionLabel,
   functionNames,
   functionWidth,
@@ -636,6 +637,7 @@ export function TraceView(props: {
     ) : null;
 
   const notes = out ? answerNotes(out) : [];
+  const boundary = answer && exitNotice(answer);
   const fwdItem = fwd ? fwdAll[pathIndex(fwdAll, fwd)] : undefined;
 
   const headline = answer ? (
@@ -725,6 +727,7 @@ export function TraceView(props: {
                   {answer.replies.some((r) => r.answer?.branches_cut || r.answer?.branches_overflow) ? (
                     <div class="outcome-line"><Pill tone="unknown">Partial reply paths</Pill></div>
                   ) : null}
+                  {boundary ? <div class="outcome-line muted">{boundary}</div> : null}
                   {notes.length || noIngress(answer) ? (
                     <div class="outcome-line">
                       {notes.map((n) => (

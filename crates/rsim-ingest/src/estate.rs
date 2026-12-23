@@ -8730,15 +8730,23 @@ fn observed_gateway(
         {
             return false;
         }
-        gateway == ip
-            || (gateway.is_ipv4() == ip.is_ipv4()
-                && table.lookup(gateway).is_some_and(|(p, group)| {
-                    p.len() != 0
-                        && group
-                            .next_hops
-                            .iter()
-                            .any(|h| h.gateway == Some(ip) && h.interface == hop.interface)
-                }))
+        if gateway == ip && r.interface.is_some() {
+            return true;
+        }
+        // A selected row can omit its interface. A direct gateway then
+        // needs a connected covering path on this interface. A recursive
+        // gateway must resolve through this same immediate neighbour.
+        gateway.is_ipv4() == ip.is_ipv4()
+            && table.lookup(gateway).is_some_and(|(p, group)| {
+                p.len() != 0 && group.next_hops.iter().any(|h| {
+                    h.interface == hop.interface
+                        && if gateway == ip {
+                            group.kind == rsim_functions::RouteKind::Connected && h.gateway.is_none()
+                        } else {
+                            h.gateway == Some(ip)
+                        }
+                })
+            })
     })
 }
 
@@ -11555,6 +11563,33 @@ mod collected_route_tests {
                 span: row_span("r1", "routes", "b1", 9),
             }],
             ..Collected::default()
+        }
+    }
+
+    #[test]
+    fn an_interface_less_default_requires_a_matching_resolved_path() {
+        use rsim_core::{FunctionId, InterfaceId};
+        use rsim_functions::{Fib, Route, RouteKind, RouteNextHop};
+        let ip = "198.51.100.2".parse().unwrap();
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("Ethernet1/2"),
+            gateway: Some(ip),
+            next: FunctionId::new("leaf/out/Ethernet1/2"),
+        };
+        let observed = |gateway: &str, table: &Fib| observed_gateway(
+            &Collected { routes: vec![row("default", "0.0.0.0/0", "static", Some(gateway), 0)], ..Default::default() },
+            "default", "0.0.0.0/0".parse().unwrap(), table, &hop, ip, true
+        );
+        let mut table = Fib::new();
+        assert!(!observed("198.51.100.2", &table));
+        table.insert("0.0.0.0/0".parse().unwrap(), Route::new(RouteKind::Static, vec![hop.clone()], vec![]));
+        assert!(!observed("192.0.2.1", &table));
+        for (port, matches) in [("Ethernet1/3", false), ("Ethernet1/2", true)] {
+            let path = RouteNextHop { interface: InterfaceId::new(port), ..hop.clone() };
+            table.insert("198.51.100.0/30".parse().unwrap(), Route::new(RouteKind::Connected, vec![RouteNextHop {gateway:None, ..path.clone()}], vec![]));
+            table.insert("192.0.2.1/32".parse().unwrap(), Route::new(RouteKind::Static, vec![path], vec![]));
+            assert_eq!(observed("198.51.100.2", &table), matches);
+            assert_eq!(observed("192.0.2.1", &table), matches);
         }
     }
 

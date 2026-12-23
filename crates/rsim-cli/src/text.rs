@@ -453,14 +453,21 @@ fn branch(s: &mut String, b: &BranchJson, ind: &str) {
 }
 
 fn summary(r: &SummaryResultJson) -> String {
-    match (&r.verdict, &r.verdict_kind) {
+    let mut line = match (&r.verdict, &r.verdict_kind) {
         (Some(v), _) => format!("same on each path, {}", verdict(v)),
         (None, Some(k)) => format!("{k} on each path, with different details"),
         (None, None) if !r.verdict_kinds.is_empty() => {
             format!("depends on the path ({})", r.verdict_kinds.join(" or "))
         }
         (None, None) => "depends on the path".to_string(),
+    };
+    if r.verdict_kind.as_deref() == Some("exit")
+        || r.verdict.as_ref().is_some_and(|v| v.kind == "exit")
+        || r.verdict_kinds.iter().any(|kind| kind == "exit")
+    {
+        line.push_str(", delivery beyond the exit is unverified");
     }
+    line
 }
 
 fn verdict(v: &VerdictJson) -> String {
@@ -667,6 +674,32 @@ mod path_summary_tests {
     use super::*;
     use crate::json::FromEngine;
     use rsim_core::VerdictKind;
+
+    #[test]
+    fn an_exit_summary_keeps_the_interface_and_marks_delivery_unverified() {
+        let mut result = SummaryResultJson {
+            kind: "same".into(),
+            verdict: Some(VerdictJson {
+                kind: "exit".into(),
+                destination: None,
+                reason: Some(rsim_contract::json::ReasonJson {
+                    code: "exited".into(),
+                    detail: "r1 eth1".into(),
+                }),
+            }),
+            verdict_kind: Some("exit".into()),
+            verdict_kinds: vec![],
+        };
+        assert!(summary(&result).contains("exited: r1 eth1"));
+        assert!(summary(&result).contains("delivery beyond the exit is unverified"));
+        result.verdict = None;
+        result.verdict_kind = None;
+        result.kind = "depends_on_path".into();
+        result.verdict_kinds = vec!["deliver".into(), "exit".into()];
+        assert!(summary(&result).contains("delivery beyond the exit is unverified"));
+        result.verdict_kinds[1] = "drop".into();
+        assert!(!summary(&result).contains("unverified"));
+    }
 
     #[test]
     fn path_summaries_keep_all_outcomes_after_a_cut() {

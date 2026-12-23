@@ -30,6 +30,7 @@ pub(crate) fn push_entries(table: &mut crate::coverage::Table) {
         "spanning-tree mst configuration/instance * vlan ..",
         "spanning-tree mst * priority *",
         "spanning-tree extend system-id",
+        "no spanning-tree vlan *",
         "spanning-tree logging",
         "spanning-tree pathcost method long",
         "spanning-tree pathcost method short",

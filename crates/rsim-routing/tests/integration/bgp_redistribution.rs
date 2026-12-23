@@ -1110,3 +1110,32 @@ fn frr_redistributed_ospf_path_against_an_ebgp_path_is_unknown_or_follows_the_re
         SessionKind::Local(LocalOrigin::Redistribute)
     );
 }
+
+#[test]
+fn nxos_requires_the_redistribution_route_map_before_originating_the_prefix() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Nxos, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    let prefix = "203.0.113.0/24";
+    lab.proc("r1")
+        .redistributions
+        .push(redistribute(RedistSource::Connected, Some("FUTURE")));
+    lab.input.igp_routes = vec![route("r1", "default", prefix, IgpSource::Connected, 0)];
+    let absent = lab.run();
+    for device in ["r1", "r2"] {
+        assert!(get(&absent, &at(device, "default", prefix)).is_none());
+    }
+    lab.proc("r1").policy.policies.insert(
+        "FUTURE".to_string(),
+        RoutePolicy {
+            name: "FUTURE".to_string(),
+            body: PolicyBody::RouteMap(vec![Clause::new(10, true)]),
+            spans: Vec::new(),
+        },
+    );
+    let permitted = lab.run();
+    for device in ["r1", "r2"] {
+        assert!(selected(&permitted, device, "default", prefix).is_some());
+    }
+}
