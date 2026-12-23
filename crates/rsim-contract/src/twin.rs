@@ -9,6 +9,25 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Snapshot and collection status at the time of an MCP answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Freshness {
+    /// Snapshot used for this answer, including a named scenario's pinned base.
+    pub served: String,
+    /// Newest snapshot observed by the reloader.
+    pub newest: Option<String>,
+    pub loading: Option<String>,
+    pub reload_error: Option<ReloadError>,
+    /// Store devices with at least one failed collection section.
+    pub failed_devices: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReloadError {
+    pub snapshot: Option<String>,
+    pub code: String,
+}
+
 /// Twin
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TwinJson {

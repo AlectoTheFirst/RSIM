@@ -342,6 +342,19 @@ describe("facts of the twin", () => {
     expect(lastCycle(VENDORS, X1, undefined, now)).toEqual({ kind: "no collector", vendor: "othervendor" });
   });
 
+  it("marks a failed configuration and a partial controller cycle", () => {
+    const time = "2026-01-01T00:02:00Z";
+    const good = "2026-01-01T00:01:00Z";
+    const rows = factsByName(["device", "store_device", "collected_at", "collection_state", "config_collected_at", "failed_sections"], [
+      ["r1", "r1", time, "failed", good, ["config"]],
+      ["ap-1", "console-1", time, "partial", null, ["clients"]],
+    ]);
+    expect(lastCycle(VENDORS, R1, rows.get("r1"), Date.parse(time))).toEqual({
+      kind: "failure", text: "failed", detail: `${time}, config, Last configuration ${good}`,
+    });
+    expect(rows.get("console-1")?.collection?.state).toBe("partial");
+  });
+
   it("writes an age in seconds, minutes, hours and days", () => {
     const t = "2026-01-01T00:00:00Z";
     const at = (s: number) => Date.parse(t) + s * 1000;

@@ -16,6 +16,20 @@ pub fn devices(d: &DevicesOut) -> String {
     let _ = writeln!(s, "topology {}", d.topology);
     for dev in &d.devices {
         let _ = writeln!(s, "device {}", dev.device);
+        if let Some(collection) = &dev.collection {
+            let _ = writeln!(
+                s,
+                "  collection {} at {}",
+                collection.state, collection.manifest_time
+            );
+            for section in &collection.failed_sections {
+                let _ = write!(s, "  {} {}", section.section, section.state);
+                if let Some(time) = &section.last_success {
+                    let _ = write!(s, ", last success {time}");
+                }
+                s.push('\n');
+            }
+        }
         for f in &dev.functions {
             let _ = writeln!(s, "  {:<40} {}", f.function, f.kind);
         }

@@ -1426,6 +1426,176 @@ fn a_new_snapshot_answers_the_next_call_from_the_old_twin_and_a_later_call_from_
 }
 
 #[test]
+fn the_agent_knows_which_snapshot_answered_after_a_build_failure() {
+    let data = triangle_data("agent-reload-failure");
+    let tools = rsim_mcp::tools::Tools::with_store(data.display().to_string()).reload_store();
+    let arguments = json!({"topology":"store"});
+    let list = || {
+        tools
+            .call("list_devices", arguments.as_object().unwrap())
+            .unwrap()
+    };
+    let current = list().freshness.unwrap();
+    assert_eq!(current.newest.as_ref(), Some(&current.served));
+    assert_eq!(current.reload_error, None);
+
+    let broken = write_broken_snapshot(&data);
+    let started = list();
+    assert!(!started.is_error);
+    assert_eq!(started.freshness.unwrap().served, current.served);
+    tools.wait_store();
+    let result = list();
+    assert!(!result.is_error);
+    let value: Value = serde_json::from_str(&result.json).unwrap();
+    assert_eq!(value["twin"]["id"], current.served);
+    let status = &value["freshness"];
+    assert_eq!(status["served"], current.served);
+    assert_eq!(status["newest"], broken);
+    assert_eq!(
+        status["reload_error"],
+        json!({"code":"build_failed","snapshot":broken})
+    );
+    assert!(status["loading"].is_null());
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
+    let data = triangle_data("failed-configuration");
+    let store = open_store(&data);
+    let mut previous = store.latest().unwrap().unwrap();
+    let mut device = previous.devices.remove("r2").unwrap();
+    let last = device.section("config").unwrap().collected_at.unwrap();
+    let now = previous.manifest.time + 1000;
+    for section in &mut device.sections {
+        section.status = rsim_store::SectionStatus::Old {
+            error: "private collector detail".into(),
+        };
+    }
+    let mut cycle = store.begin(now).unwrap();
+    cycle
+        .add(rsim_store::DeviceUpdate {
+            device: device.device,
+            vendor: device.vendor,
+            collected_at: now,
+            sections: device.sections,
+            tables: Default::default(),
+            management_address: device.management_address,
+            ssh_host_key: device.ssh_host_key,
+            other_names: device.other_names,
+            ha: device.ha,
+        })
+        .unwrap();
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    drop(store);
+
+    let dir = empty_dir("failed-configuration");
+    let query = |ingress: &str, dst: &str| {
+        json!({
+            "topology": "store",
+            "ingress": ingress,
+            "source.ip": "203.0.113.10",
+            "destination.ip": dst,
+            "network.transport": "tcp",
+            "source.port": 40000,
+            "destination.port": 22,
+            "reply": false,
+            "form": "full"
+        })
+    };
+    // The local routes on r2 and r3 terminate at the switches. The
+    // triangle has ARP entries for their LAN hosts but no final link.
+    let messages = vec![
+        request(1, "server/discover", json!({}), true),
+        request(2, "tools/list", json!({}), true),
+        call(3, "list_devices", json!({"topology":"store"}), true),
+        call(
+            4,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.65"),
+            true,
+        ),
+        call(
+            5,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.129"),
+            true,
+        ),
+        call(
+            6,
+            "path_query",
+            query("r2/Ethernet1/1", "203.0.113.65"),
+            true,
+        ),
+        call(
+            7,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.138"),
+            true,
+        ),
+        call(
+            8,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.74"),
+            true,
+        ),
+    ];
+    let r = session_with(&dir, &["--store", &data.display().to_string()], &messages);
+    let list = &by_id(&r, 2)["result"];
+    let result = &by_id(&r, 3)["result"];
+    let devices = &result["structuredContent"];
+    check_output_in_schema(list, "list_devices", devices);
+    assert_eq!(result["_meta"]["rsim/freshness"], devices["freshness"]);
+    assert_eq!(devices["freshness"]["failed_devices"], 1);
+    let stale = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "r2")
+        .unwrap();
+    assert_eq!(stale["collection"]["state"], "failed");
+    assert_eq!(
+        stale["collection"]["config_collected_at"],
+        rsim_contract::twin::utc_time(last)
+    );
+    assert!(!result.to_string().contains("private collector detail"));
+    let path = |id| &by_id(&r, id)["result"]["structuredContent"];
+    for id in [4, 6, 8] {
+        let v = path(id);
+        check_output_in_schema(list, "path_query", v);
+        let verdict = &v["answer"]["branches"][0]["verdict"];
+        assert_eq!(verdict["kind"], "unknown", "{v:#}");
+        assert_eq!(verdict["reason"]["code"], "not_collected", "{v:#}");
+    }
+    assert_eq!(path_devices(path(4)), ["r1", "r2"]);
+    assert_eq!(path_devices(path(8)), ["r1", "r2"]);
+    assert_eq!(path_devices(path(7)), ["r1", "r3"]);
+    let unlinked = &path(7)["answer"]["branches"][0]["verdict"];
+    assert_eq!(unlinked["kind"], "unknown");
+    assert_eq!(unlinked["reason"]["code"], "no_link");
+    assert_eq!(path_devices(path(5)), ["r1", "r3"]);
+    assert_eq!(
+        path(5)["answer"]["branches"][0]["verdict"]["kind"],
+        "deliver"
+    );
+
+    fixture_store::write_triangle_config(&data, "r2", "interface loopback8\n");
+    let recovered = session_with(
+        &dir,
+        &["--store", &data.display().to_string()],
+        &messages[..4],
+    );
+    let restored = &by_id(&recovered, 4)["result"];
+    assert_eq!(restored["_meta"]["rsim/freshness"]["failed_devices"], 0);
+    assert!(restored["structuredContent"].get("freshness").is_none());
+    assert_eq!(
+        restored["structuredContent"]["answer"]["branches"][0]["verdict"]["kind"],
+        "deliver"
+    );
+    remove_dir(&dir);
+}
+
+#[test]
 #[allow(clippy::disallowed_methods)]
 fn a_snapshot_that_does_not_build_keeps_the_current_twin_and_gives_reload_error() {
     let data = triangle_data("reload-broken");
