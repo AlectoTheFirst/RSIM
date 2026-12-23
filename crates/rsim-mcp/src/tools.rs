@@ -1233,24 +1233,31 @@ impl Tools {
                 } else {
                     self.base_of(&twin)?
                 };
-                if self.server_sweep_cap {
-                    rsim_cli::blast::sweep_with_cap(
-                        &q,
-                        &twin,
-                        &base,
-                        data,
-                        &layers,
-                        &select,
-                        members,
-                        limit,
+                let (default, maximum) = if self.server_sweep_cap {
+                    (
                         rsim_contract::blast::SERVER_MEMBER_LIMIT,
                         rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
                     )
-                    .map(|o| text(&o))
                 } else {
-                    rsim_cli::blast::sweep(&q, &twin, &base, data, &layers, &select, members, limit)
-                        .map(|o| text(&o))
-                }
+                    (
+                        rsim_contract::blast::MEMBER_LIMIT,
+                        rsim_contract::blast::MEMBER_LIMIT_MAX,
+                    )
+                };
+                rsim_cli::blast::sweep_with_cap(
+                    &q,
+                    &twin,
+                    &base,
+                    data,
+                    &layers,
+                    &select,
+                    members,
+                    limit,
+                    default,
+                    maximum,
+                    args::sweep_options(arguments)?,
+                )
+                .map(|o| text(&o))
             }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
                 Value::Object(arguments.clone()),

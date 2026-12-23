@@ -12,7 +12,7 @@ use crate::catalog::{Catalog, TableEntry};
 
 /// The flags of `path`, the fields of a path query. `--no-reply` sets
 /// `reply` to false.
-pub const PATH_FIELDS: [&str; 22] = [
+pub const PATH_FIELDS: [&str; 23] = [
     "ingress",
     "source.ip",
     "destination.ip",
@@ -29,6 +29,7 @@ pub const PATH_FIELDS: [&str; 22] = [
     "inner_l2_priority",
     "network.inner.vlan.tpid",
     "tcp_flags",
+    "reply_tcp_flags",
     "icmp_type",
     "icmp_code",
     "dscp",
@@ -39,7 +40,7 @@ pub const PATH_FIELDS: [&str; 22] = [
 
 /// The flags of `set`, the fields of a set query. `--no-reply` sets `reply`
 /// to false.
-pub const SET_FIELDS: [&str; 22] = PATH_FIELDS;
+pub const SET_FIELDS: [&str; 23] = PATH_FIELDS;
 
 /// The fields of a path query whose value stays a text when it is a
 /// number.
@@ -697,6 +698,8 @@ pub(crate) fn query_body(
             .ok_or_else(|| format!("--{flag} has no value"))?;
         i += 2;
         let value = match flag {
+            "reply_tcp_flags" if v == "0" => Value::Array(Vec::new()),
+            "reply_tcp_flags" => Value::from(v.split(',').collect::<Vec<_>>()),
             _ if set => Value::from(v.as_str()),
             "tcp_flags" => Value::from(v.split(',').collect::<Vec<_>>()),
             f if TEXT_FIELDS.contains(&f) => Value::from(v.as_str()),

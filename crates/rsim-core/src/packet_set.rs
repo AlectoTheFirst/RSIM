@@ -1745,13 +1745,23 @@ impl PacketSet {
     /// The reply packets of the current header, correlated to the original
     /// request. The addresses, the ports and the MAC addresses swap on both
     /// the original and the current header. An echo request gives an echo
-    /// reply. TCP flags with only SYN give SYN and ACK. All other TCP flags
+    /// reply. SYN gives SYN and ACK. SYN and ACK give ACK. Other TCP flags
     /// and ICMP types and codes have all values. The DSCP and the ECN have
     /// all values. The original header equals the current header on DSCP, ECN,
     /// TCP flags (when present in both) and ICMP type and code (when present
     /// in both). The reply of an encapsulated packet is the reply of its outer
     /// header with no encapsulation and no MPLS traffic class.
     pub fn reply(&self) -> PacketSet {
+        self.reply_packets(None, false)
+    }
+
+    /// Build a return trace. A reset elicits no reply. An explicit response
+    /// describes a hypothetical packet from the receiving host.
+    pub fn trace_reply(&self, tcp_flags: Option<u8>) -> PacketSet {
+        self.reply_packets(tcp_flags, true)
+    }
+
+    fn reply_packets(&self, tcp_flags: Option<u8>, trace: bool) -> PacketSet {
         self.op(&[], |ops| {
             let mut e = self.edge;
             let none = ops
@@ -1774,19 +1784,36 @@ impl PacketSet {
             let c = Bank::Current;
             // TCP flags.
             let p_tcp = ops.builder().var(bits::P_TCP, c)?;
-            let syn = ops.builder().value(bits::TCP_FLAGS, c, 0x02)?;
-            let syn_ack = ops.builder().value(bits::TCP_FLAGS, c, 0x12)?;
             let flags: Vec<u32> = bits::TCP_FLAGS.value_bits().collect();
             let flags_cube = ops.cube(&flags, c)?;
             let with_tcp = ops.dd.and(e, p_tcp)?;
             let no_tcp = ops.dd.diff(e, p_tcp)?;
-            let only_syn = ops.dd.and(with_tcp, syn)?;
-            let other = ops.dd.diff(with_tcp, syn)?;
-            let a = ops.dd.exists(only_syn, flags_cube)?;
-            let a = ops.dd.and(a, syn_ack)?;
-            let b = ops.dd.exists(other, flags_cube)?;
-            let ab = ops.dd.or(a, b)?;
-            e = ops.dd.or(ab, no_tcp)?;
+            let replies = if let Some(bits) = tcp_flags {
+                let value = ops.builder().value(bits::TCP_FLAGS, c, u128::from(bits))?;
+                let packets = ops.dd.exists(with_tcp, flags_cube)?;
+                ops.dd.and(packets, value)?
+            } else {
+                let syn = ops.builder().value(bits::TCP_FLAGS, c, 0x02)?;
+                let syn_ack = ops.builder().value(bits::TCP_FLAGS, c, 0x12)?;
+                let ack = ops.builder().value(bits::TCP_FLAGS, c, 0x10)?;
+                let mut other = with_tcp;
+                let mut mapped = Edge::FALSE;
+                for (request, response) in [(syn, syn_ack), (syn_ack, ack)] {
+                    let part = ops.dd.and(other, request)?;
+                    other = ops.dd.diff(other, request)?;
+                    let part = ops.dd.exists(part, flags_cube)?;
+                    let part = ops.dd.and(part, response)?;
+                    mapped = ops.dd.or(mapped, part)?;
+                }
+                if trace {
+                    let field = bits::TCP_FLAGS;
+                    let reset = ops.builder().var(field.bit(field.width - 1 - 2), c)?;
+                    other = ops.dd.diff(other, reset)?;
+                }
+                let unspecified = ops.dd.exists(other, flags_cube)?;
+                ops.dd.or(mapped, unspecified)?
+            };
+            e = ops.dd.or(replies, no_tcp)?;
             // ICMP type and code.
             let p_icmp = ops.builder().var(bits::P_ICMP, c)?;
             let icmp_bits: Vec<u32> = bits::ICMP_TYPE
@@ -2598,6 +2625,33 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_return_trace_uses_the_handshake_or_the_specified_flags() {
+        let a = SetArena::standalone();
+        let packet = |bits| {
+            PacketSet::single(
+                &a,
+                &Header::request(ip("192.0.2.1"), ip("192.0.2.2"), PROTO_TCP).with_tcp_flags(bits),
+            )
+        };
+        for (request, explicit, response) in [
+            (2, None, 18),
+            (18, None, 16),
+            (16, Some(24), 24),
+            (2, Some(0), 0),
+        ] {
+            let pair = packet(request).trace_reply(explicit).witness().unwrap();
+            assert_eq!(pair.current.tcp_flags, FieldValue::Known(response));
+            assert_eq!(pair.original.tcp_flags, pair.current.tcp_flags);
+        }
+        assert!(packet(4).trace_reply(None).is_empty());
+        assert!(packet(20).trace_reply(None).is_empty());
+        assert_eq!(
+            packet(2).union(&packet(20)).trace_reply(None),
+            packet(2).trace_reply(None)
+        );
     }
 
     #[test]

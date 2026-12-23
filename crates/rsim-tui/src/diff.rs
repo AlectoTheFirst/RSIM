@@ -544,6 +544,7 @@ mod tests {
                 kind: "mixed".into(),
                 verdict: None,
                 verdict_kind: None,
+                verdict_kinds: Vec::new(),
             },
         });
         let read = query_read(query);

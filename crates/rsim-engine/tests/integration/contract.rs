@@ -1430,6 +1430,7 @@ fn subset_loop_with_unstated_rewrite_returns_partial_loop_unknown() {
             &tcp("10.0.0.1", 1000, "10.0.0.2", 80).untagged(),
         ),
         reply: false,
+        reply_tcp_flags: None,
         mode: rsim_engine::Mode::Set,
     };
     let ans = Executor::new(&twin).run(&q).unwrap();

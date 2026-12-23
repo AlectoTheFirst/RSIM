@@ -111,7 +111,7 @@ export function BlastQueryCard(props: {
   };
 
   return (
-    <Card label={mode === "blast" ? "Blast radius query" : "N-1 sweep query"}>
+    <Card label={mode === "blast" ? "Blast radius query" : "Failure sweep query"}>
       <form class="whatif-query-form" onSubmit={submit}>
         <div class="whatif-query-grid">
           <label class="whatif-field">
@@ -221,7 +221,23 @@ export function BlastQueryCard(props: {
                 />
               </label>
               <label class="whatif-field">
-                <span class="t-label">Max links</span>
+                <span class="t-label">Failure unit</span>
+                <select class="t-value" value={draft.unit} onChange={(e) => patch({ unit: e.currentTarget.value as BlastQueryDraft["unit"] })}>
+                  <option value="logical">Logical links</option>
+                  <option value="physical">Physical ports and legs</option>
+                  <option value="both">Both</option>
+                </select>
+              </label>
+              <label class="whatif-field">
+                <span class="t-label">Simultaneous failures</span>
+                <input type="number" min="1" step="1" class="t-value" value={draft.depth} onInput={(e) => patch({ depth: e.currentTarget.value })} />
+              </label>
+              <label class="whatif-check-left">
+                <input type="checkbox" checked={draft.preview} onChange={(e) => patch({ preview: e.currentTarget.checked })} />
+                <span class="t-label">Count scenarios only</span>
+              </label>
+              <label class="whatif-field">
+                <span class="t-label">Max scenarios</span>
                 <input {...NO_FILL}
                   type="text"
                   class="t-value"
@@ -241,7 +257,7 @@ export function BlastQueryCard(props: {
           {props.formErr ? <span class="c-drop t-body">{props.formErr}</span> : null}
           <span class="whatif-toolbar-end group">
             <button type="submit" class="primary" disabled={props.busy || !props.canRun}>
-              {props.busy ? "Running" : mode === "blast" ? "Run blast radius" : "Run sweep"}
+              {props.busy ? "Running" : mode === "blast" ? "Run blast radius" : draft.preview ? "Count scenarios" : "Run sweep"}
             </button>
             {props.onExport ? (
               <button type="button" onClick={props.onExport}>
@@ -728,18 +744,18 @@ export function SweepReportView(props: {
   const rows = useMemo(() => {
     const base = sweep?.members ?? [];
     const byResult = filter === "all" ? base : base.filter((m) => m.result === filter);
-    return filterByQuery(byResult, query, (m) => [m.device, m.interface, m.result, m.detail, ...m.far, m.symmetry?.after]);
+    return filterByQuery(byResult, query, (m) => [m.device, m.interface, m.result, m.detail, ...m.far, ...(m.layers ?? []), m.symmetry?.after]);
   }, [sweep, filter, query]);
 
   return (
     <>
-      {sweep ? (
+      {sweep && sweep.combinations == null ? (
         <Card label="Sweep summary">
           <div class="whatif-summary">
             <div class="whatif-counts">
               <button type="button" class="whatif-count-btn" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
                 <span class="t-title">{sweep.members.length}</span>
-                <span class="t-label">of {sweep.links_total} links</span>
+                <span class="t-label">scenarios from {sweep.links_total} targets</span>
               </button>
               <button type="button" class="whatif-count-btn" aria-pressed={filter === "changed"} onClick={() => setFilter("changed")}>
                 <span class="t-title">{counts.changed}</span>
@@ -773,7 +789,7 @@ export function SweepReportView(props: {
       <Card
         flush
         fill
-        label="N-1 sweep results"
+        label="Failure sweep results"
         head={
           <div class="whatif-toolbar">
             <Segmented<SweepFilter>
@@ -807,9 +823,11 @@ export function SweepReportView(props: {
         {props.error ? (
           <Empty problem>{props.error}</Empty>
         ) : props.busy && !sweep ? (
-          <Empty>running N-1 link failure sweep</Empty>
+          <Empty>running failure sweep</Empty>
         ) : !sweep ? (
           <Empty>enter a set query and run sweep</Empty>
+        ) : sweep.combinations != null ? (
+          <Empty>{sweep.combinations} scenarios selected</Empty>
         ) : rows.length === 0 ? (
           <Empty>no matching links</Empty>
         ) : (
@@ -840,7 +858,7 @@ export function SweepReportView(props: {
                         {m.incomplete?.length ? <span class="t-label">Incomplete comparison of {m.incomplete.join(", ")}</span> : null}
                       </td>
                       <td class="t-value strong">
-                        {m.device}:{m.interface}
+                        {m.layers?.length ? m.layers.map((l) => l.replace(/^link-down /, "")).join(", ") : m.device + ":" + m.interface}
                       </td>
                       <td class="t-value muted">{m.far.join(", ") || "none"}</td>
                       <td class="t-index">{m.changed_total}</td>

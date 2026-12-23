@@ -18,6 +18,7 @@ export const QUERY_FIELDS = [
   "ingress",
   "network.iana_number",
   "tcp_flags",
+  "reply_tcp_flags",
   "icmp_type",
   "icmp_code",
   "fragment",
@@ -97,6 +98,7 @@ export const FIELD_LABELS: Record<QueryField, string> = {
   ingress: "entry point",
   "network.iana_number": "IP protocol number",
   tcp_flags: "TCP flags",
+  reply_tcp_flags: "reply TCP flags",
   icmp_type: "ICMP type",
   icmp_code: "ICMP code",
   fragment: "fragment state",
@@ -302,7 +304,7 @@ export function checkIn(mode: Mode, k: QueryField, value: string): string | null
       }
       return mode === "path" ? single(vs.includes(v), `one of ${names(vs)}`) : each((x) => vs.includes(x), `one of ${names(vs)}`);
     case "flags":
-      if (mode === "path") return single(v === "0" || flagSet(v), "0 or flags with +");
+      if (mode === "path" || k === "reply_tcp_flags") return single(v === "0" || flagSet(v), "0 or flags with +");
       if (v === "any") return null;
       return each((x) => (/^[A-Za-z]/.test(x) ? flagSet(x) : isRange(x, 255)), "0 to 255, a range a-b or flags with +");
   }

@@ -113,26 +113,12 @@ fn ingress_brief(i: &Ingress, assumption: Option<String>) -> IngressBriefJson {
 }
 
 fn summary_parts_json(parts: &[rsim_engine::Part]) -> Render<Vec<PartJson>> {
-    let mut merged: Vec<(rsim_core::PacketSet, SummaryResultJson)> = Vec::new();
-    let mut depends_idx: Option<usize> = None;
-    for p in parts {
-        if matches!(p.summary, Summary::DependsOnPath(_)) {
-            if let Some(i) = depends_idx {
-                merged[i].0 = merged[i].0.union(&p.packets);
-            } else {
-                depends_idx = Some(merged.len());
-                merged.push((p.packets.clone(), SummaryResultJson::new(&p.summary)));
-            }
-        } else {
-            merged.push((p.packets.clone(), SummaryResultJson::new(&p.summary)));
-        }
-    }
-    merged
-        .into_iter()
-        .map(|(packets, result)| {
+    parts
+        .iter()
+        .map(|p| {
             Ok(PartJson {
-                packets: packet_json(&packets)?,
-                result,
+                packets: packet_json(&p.packets)?,
+                result: SummaryResultJson::new(&p.summary),
             })
         })
         .collect()
@@ -263,16 +249,19 @@ impl FromEngine<Summary> for SummaryResultJson {
                 kind: "same".into(),
                 verdict: Some(VerdictJson::new(v)),
                 verdict_kind: Some(verdict_kind(v.kind())),
+                verdict_kinds: Vec::new(),
             },
             Summary::SameKind(k) => SummaryResultJson {
                 kind: "same_kind".into(),
                 verdict: None,
                 verdict_kind: Some(verdict_kind(*k)),
+                verdict_kinds: Vec::new(),
             },
-            Summary::DependsOnPath(_) => SummaryResultJson {
+            Summary::DependsOnPath(kinds) => SummaryResultJson {
                 kind: "depends_on_path".into(),
                 verdict: None,
                 verdict_kind: None,
+                verdict_kinds: kinds.iter().copied().map(verdict_kind).collect(),
             },
         }
     }
@@ -962,6 +951,27 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn path_dependent_results_keep_their_own_outcomes() {
+        let arena = SetArena::standalone();
+        let part = |port, other| rsim_engine::Part {
+            packets: PacketSet::single(
+                &arena,
+                &Header::request(ip("192.0.2.1"), ip("192.0.2.2"), PROTO_TCP).with_dst_port(port),
+            ),
+            summary: Summary::DependsOnPath(std::collections::BTreeSet::from([
+                VerdictKind::Deliver,
+                other,
+            ])),
+        };
+        let rows =
+            summary_parts_json(&[part(22, VerdictKind::Drop), part(80, VerdictKind::Unknown)])
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].result.verdict_kinds, ["deliver", "drop"]);
+        assert_eq!(rows[1].result.verdict_kinds, ["deliver", "unknown"]);
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub const CLAIMS: &[ClaimDef] = &[
     },
     ClaimDef {
         name: "reachable",
-        description: "Each path delivers or exits",
+        description: "Each path delivers to the destination",
         scopes: &["query"],
         reads: &["query answer"],
     },

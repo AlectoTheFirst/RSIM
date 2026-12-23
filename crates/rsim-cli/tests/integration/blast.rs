@@ -221,6 +221,41 @@ fn a_packet_of_a_change_has_the_2_results_of_the_change_as_a_path_query() {
 }
 
 #[test]
+fn a_depth_two_sweep_previews_and_runs_the_three_pairs() {
+    let (folder, base, _) = twins("sweep-pairs", "r1:Ethernet1/1");
+    let run = |preview, max| {
+        blast::sweep_with_cap(
+            &input(),
+            &base,
+            &base,
+            &folder,
+            &Layers::default(),
+            &Selector::default(),
+            None,
+            None,
+            max,
+            max,
+            blast::SweepOptions {
+                depth: Some(2),
+                preview,
+                ..Default::default()
+            },
+        )
+    };
+    let preview = run(true, 2).unwrap();
+    assert_eq!(preview.combinations, Some(3));
+    assert!(preview.members.is_empty());
+    assert!(run(false, 2).is_err());
+    let report = run(false, 3).unwrap();
+    assert_eq!(report.members.len(), 3);
+    for row in report.members {
+        assert_eq!(row.layers.len(), 2);
+        assert_ne!(row.layers[0], row.layers[1]);
+        assert_ne!(row.result, "refused", "{:?}", row.detail);
+    }
+}
+
+#[test]
 fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
     let (folder, base, _) = twins("sweep", "r1:Ethernet1/1");
     let sweep = |twin: &Loaded, layers: &Layers, select: &Selector, members| {

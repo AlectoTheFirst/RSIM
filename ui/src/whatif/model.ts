@@ -822,6 +822,9 @@ export interface BlastQueryDraft {
   devices: string;
   links: string;
   members: string;
+  unit: "logical" | "physical" | "both";
+  depth: string;
+  preview: boolean;
 }
 
 export function emptyBlastDraft(): BlastQueryDraft {
@@ -839,6 +842,9 @@ export function emptyBlastDraft(): BlastQueryDraft {
     devices: "",
     links: "",
     members: "",
+    unit: "logical",
+    depth: "1",
+    preview: false,
   };
 }
 
@@ -890,6 +896,11 @@ export function buildBlastQueryBody(
       .filter(Boolean);
     if (links.some((l) => !l.includes(":"))) return { error: "links must be <device>:<interface>" };
     if (links.length > 0) body["links"] = links;
+    const depth = Number(d.depth);
+    if (!Number.isSafeInteger(depth) || depth < 1) return { error: "depth must be a positive integer" };
+    if (depth !== 1) body["depth"] = depth;
+    if (d.unit !== "logical") body["unit"] = d.unit;
+    if (d.preview) body["preview"] = true;
     if (d.members.trim()) {
       const m = Number(d.members.trim());
       if (!Number.isInteger(m) || m < 1) return { error: "members must be a positive integer" };
@@ -971,10 +982,11 @@ export function summaryResultText(r: SummaryResultJson | null | undefined): stri
     return v.kind;
   }
   if (r.verdict_kind) return r.verdict_kind;
+  if (r.verdict_kinds?.length) return r.verdict_kinds.join(" or ");
   return r.kind === "depends_on_path" ? "depends on path" : r.kind;
 }
 
-const IMPACT_ORDER: readonly ImpactKind[] = ["broken", "unverified", "rerouted", "recovered", "changed"];
+const IMPACT_ORDER: readonly ImpactKind[] = ["broken", "unverified", "rerouted", "recovered", "reason_changed", "evidence_changed", "changed"];
 
 function impactRank(kind: ImpactKind): number {
   const i = IMPACT_ORDER.indexOf(kind);
@@ -995,7 +1007,7 @@ function isUnknownVerdict(kind: string): boolean {
 
 /** Classifies a verdict transition into a blast-radius impact severity. */
 export function impactKindOf(before: string, after: string): ImpactKind {
-  if (before === after) return "rerouted";
+  if (before === after) return before === "unknown" ? "evidence_changed" : "reason_changed";
   if (isPositiveVerdict(before)) {
     if (isFailureVerdict(after)) return "broken";
     if (isUnknownVerdict(after)) return "unverified";
@@ -1064,13 +1076,15 @@ export interface CauseSummaryStats {
   broken: number;
   unverified: number;
   rerouted: number;
+  reason_changed: number;
+  evidence_changed: number;
   recovered: number;
   changed: number;
 }
 
 /** Counts grouped blast causes by impact severity. */
 export function causeSummaryStats(causes: readonly BlastCause[]): CauseSummaryStats {
-  const stats: CauseSummaryStats = { total: causes.length, broken: 0, unverified: 0, rerouted: 0, recovered: 0, changed: 0 };
+  const stats: CauseSummaryStats = { total: causes.length, broken: 0, unverified: 0, rerouted: 0, recovered: 0, reason_changed: 0, evidence_changed: 0, changed: 0 };
   for (const c of causes) stats[c.impact] += 1;
   return stats;
 }
