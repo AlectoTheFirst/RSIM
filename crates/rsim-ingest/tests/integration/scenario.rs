@@ -3422,7 +3422,7 @@ fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
     inter_area_inputs(config_cost, advertised_cost, false)
 }
 
-fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area:bool) -> Vec<Input> {
+fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area: bool) -> Vec<Input> {
     use rsim_ingest::{nxos, route_tables::RouteTables, source::SourceFile};
     use rsim_routing::ospf::build::{RouterInput, build};
     use std::fmt::Write as _;
@@ -3445,9 +3445,9 @@ fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area:bool) ->
         for (i, ((a, ap, ac), (b, bp, bc), area)) in [
             ((1, 1, 10), (2, 1, 10), 1),
             ((1, 2, 5), (3, 1, 5), 1),
-            ((2, 2, if third_area {20} else {10}), (4, 1, 10), 0),
+            ((2, 2, if third_area { 20 } else { 10 }), (4, 1, 10), 0),
             ((3, 2, 20), (4, 2, 20), 0),
-            ((2, 4, if third_area {15} else {5}), (5, 1, 5), 0),
+            ((2, 4, if third_area { 15 } else { 5 }), (5, 1, 5), 0),
             ((5, 2, config_cost), (4, 4, 6), 0),
         ]
         .into_iter()
@@ -3484,7 +3484,13 @@ fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area:bool) ->
             rows.push(serde_json::json!({"l_port_id": format!("Eth1/{port}"), "sys_name": format!("r{far}"), "chassis_id": format!("0000.5e00.53{far}0"), "port_id":format!("Ethernet1/{fp}")}));
         }
         if n == 1 || n == 4 || (third_area && n == 3) {
-            let (net, area) = if n == 1 { (64, 1) } else if n == 3 { (128,2) } else { (0, 0) };
+            let (net, area) = if n == 1 {
+                (64, 1)
+            } else if n == 3 {
+                (128, 2)
+            } else {
+                (0, 0)
+            };
             let addr = net + 1;
             writeln!(d.config, "interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{addr}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
             d.routes.push((
@@ -3507,10 +3513,15 @@ fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area:bool) ->
             ));
         }
         if n == 1 && third_area {
-            d.routes.push(("203.0.113.128/26".into(),"ospf-1".into(),Some("198.51.100.6".into()),Some("Ethernet1/2".into())));
+            d.routes.push((
+                "203.0.113.128/26".into(),
+                "ospf-1".into(),
+                Some("198.51.100.6".into()),
+                Some("Ethernet1/2".into()),
+            ));
         }
         let via = match n {
-            1 if third_area => Some((6,2)),
+            1 if third_area => Some((6, 2)),
             1 => Some((2, 1)),
             2 => Some((10, 2)),
             3 => Some((14, 2)),
@@ -3605,28 +3616,44 @@ fn an_inter_area_route_through_a_differing_area_is_unknown() {
 fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_its_route() {
     // Via A the backbone path costs 10+20, via B 5+20. Lowering
     // A-to-Y from 15 to 5 makes A win only when Y-to-X costs 6.
-    let lower=Layer::parse("ospf-cost r2:Ethernet1/4 5").unwrap();
-    let undo=Layer::parse("ospf-cost r2:Ethernet1/4 15").unwrap();
-    let query=|t:&Twin, dst:&str| run_from(t,"r1","203.0.113.74",dst);
-    for (configured, observed, winner) in [(6,6,"r2"),(50,50,"r3"),(50,6,"")] {
-        let inputs=inter_area_inputs(configured, observed, true);
+    let lower = Layer::parse("ospf-cost r2:Ethernet1/4 5").unwrap();
+    let undo = Layer::parse("ospf-cost r2:Ethernet1/4 15").unwrap();
+    let query = |t: &Twin, dst: &str| run_from(t, "r1", "203.0.113.74", dst);
+    for (configured, observed, winner) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
+        let inputs = inter_area_inputs(configured, observed, true);
         let baseline = twin(assemble(inputs.clone()));
-        assert_eq!(path(&query(&baseline,"203.0.113.10")).0,["r1","r3","r4"]);
-        let edited = ospf_scenario(inputs.clone(),std::slice::from_ref(&lower));
-        let answer=query(&edited,"203.0.113.10");
-        if winner.is_empty(){
-            assert_eq!(path(&answer), (vec!["r1".to_string()], VerdictKind::Unknown),"{:?}",text(&answer));
+        assert_eq!(
+            path(&query(&baseline, "203.0.113.10")).0,
+            ["r1", "r3", "r4"]
+        );
+        let edited = ospf_scenario(inputs.clone(), std::slice::from_ref(&lower));
+        let answer = query(&edited, "203.0.113.10");
+        if winner.is_empty() {
+            assert_eq!(
+                path(&answer),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&answer)
+            );
             assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
         } else {
-            assert_eq!(path(&answer).0[1], winner,"{:?}",text(&answer));
+            assert_eq!(path(&answer).0[1], winner, "{:?}", text(&answer));
         }
         // Area 2 attaches to B. The alternative advertisement through A
         // still loses to B's local summary in either backbone topology.
-        let independent=query(&edited,"203.0.113.138");
-        assert_eq!(path(&independent).0,["r1","r3"],"{:?}",text(&independent));
-        assert_eq!(last_reason(&independent),LAN_EGRESS);
-        let restored=ospf_scenario(inputs,&[lower.clone(),undo.clone()]);
-        assert_eq!(path(&query(&restored,"203.0.113.10")).0,["r1","r3","r4"]);
+        let independent = query(&edited, "203.0.113.138");
+        assert_eq!(
+            path(&independent).0,
+            ["r1", "r3"],
+            "{:?}",
+            text(&independent)
+        );
+        assert_eq!(last_reason(&independent), LAN_EGRESS);
+        let restored = ospf_scenario(inputs, &[lower.clone(), undo.clone()]);
+        assert_eq!(
+            path(&query(&restored, "203.0.113.10")).0,
+            ["r1", "r3", "r4"]
+        );
     }
 }
 

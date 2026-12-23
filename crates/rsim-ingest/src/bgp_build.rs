@@ -1211,6 +1211,19 @@ enum ActiveOpen {
     Unknown,
 }
 
+/// Apply the default hop budget to the sender as well as an explicit
+/// multihop setting. The other end can initiate TCP but cannot increase
+/// the return packet's TTL.
+fn outbound_ttl(p: &BgpProcess, peer: IpAddr) -> Option<u8> {
+    let n = &p.neighbors[&peer];
+    n.ebgp_multihop.or_else(|| {
+        (p.platform == Some(Platform::Nxos)
+            && p.session_kind(n) == SessionKind::Ebgp
+            && !n.connected_check_unknown)
+            .then_some(1)
+    })
+}
+
 /// FRR 10.5 bgp_fsm.c registers a connected nexthop for single-hop
 /// external peers and waits for nexthop validity before an active open.
 /// This is separate from TCP forwarding and established session evidence.
@@ -3243,7 +3256,7 @@ pub(crate) fn build_round(
             }
             match path_transport(Some(paths), paths.bridges, session, &igp, |end| {
                 let i = index[&(end.device.clone(), end.vrf.clone())];
-                processes[i].neighbors[&end.neighbor].ebgp_multihop
+                outbound_ttl(&processes[i], end.neighbor)
             }) {
                 (Transport::Up, _) => true,
                 (Transport::Down, cause) => {
@@ -3523,7 +3536,7 @@ pub(crate) fn build_round(
             } else {
                 path_transport(paths, sc.bridge_ends, s, &igp, |end| {
                     let i = index[&(end.device.clone(), end.vrf.clone())];
-                    processes[i].neighbors[&end.neighbor].ebgp_multihop
+                    outbound_ttl(&processes[i], end.neighbor)
                 })
             };
             match path {
@@ -3874,21 +3887,25 @@ pub(crate) fn build_round(
     // edits and transport checks can each change the configured shutdown.
     // A proven failure in either direction precludes TCP. Do not turn
     // that withdrawal back into a gap for lack of a successful TTL proof.
-    let down_ends: BTreeSet<_> = changed
+    let end_states: BTreeMap<_, _> = changed
         .iter()
-        .filter(|change| change.state == crate::control::SessionState::Down)
         .map(|change| {
             (
-                change.end.device.as_str(),
-                change.end.vrf.as_str(),
-                change.end.neighbor,
+                (
+                    change.end.device.as_str(),
+                    change.end.vrf.as_str(),
+                    change.end.neighbor,
+                ),
+                change.state,
             )
         })
         .collect();
     let before_multihop = gaps.len();
     for (i, peer, ttl, observed) in multihop_gaps {
         let p = &processes[i];
-        if down_ends.contains(&(p.device.as_str(), p.vrf.as_str(), peer)) {
+        if end_states.get(&(p.device.as_str(), p.vrf.as_str(), peer))
+            == Some(&crate::control::SessionState::Down)
+        {
             continue;
         }
         if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {

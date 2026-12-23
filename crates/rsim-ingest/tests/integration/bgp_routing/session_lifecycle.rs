@@ -529,6 +529,8 @@ fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
     let one = "    disable-connected-check\n";
     let two = "    ebgp-multihop 2\n";
     for (limits, up) in [
+        (["", two], false),
+        ([two, ""], false),
         ([one, one], false),
         ([one, two], false),
         ([two, one], false),

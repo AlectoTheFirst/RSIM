@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rsim_core::Prefix;
 use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
 use rsim_routing::bgp::OspfRouteType;
+use rsim_routing::ospf::build::{ProcessKey, RouterInput};
 use rsim_routing::ospf::{
     Body, Calculation, Database, GapReach, LinkKind, LsaType, OspfProfile, PathType, RouterId,
     Version, compute, compute_all, mask_len, threads_for,
@@ -196,64 +197,154 @@ impl CostGuard {
             self.alternatives.insert(delta);
         }
     }
+}
 
-    /// The selected metric can stay constant when a cheaper alternate
-    /// crosses the winner only under an observed cost. Run SPF on a private
-    /// copy of the scenario with just the discrepancies on unedited links.
-    /// This can invalidate a result but cannot install a route.
-    pub(crate) fn changed_winners(
-        &self,
-        db: &Database,
-        platform: Platform,
-        area: rsim_routing::ospf::AreaId,
-    ) -> BTreeSet<Prefix> {
-        let mut affected = BTreeSet::new();
-        let Some(root) = db.router_id else {
-            return affected;
-        };
-        if self.alternatives.is_empty()
-            || !metrics(db, area)
-                .iter()
-                .any(|(key, value)| self.base.get(key).is_some_and(|cost| value < cost))
-        {
-            return affected;
+/// Test cost disagreements on a private rebuild of the edited graph. An
+/// ABR can change a summary even if the receiving router has no changed
+/// links. Only the conflicting winners are returned to the forwarding
+/// guard. No alternate route or LSA is installed in the scenario.
+pub(crate) fn check_costs(
+    devices: &mut BTreeMap<String, crate::scenario::DeviceScenario>,
+    input: &BTreeMap<String, RouterInput>,
+    built: &BTreeMap<ProcessKey, &Database>,
+) {
+    // All members of the same flooding area share one set of observations.
+    let mut groups = BTreeMap::new();
+    for (device, scenario) in devices.iter() {
+        for (vrf, scope) in scenario.ospf_differs.iter() {
+            let Some(scope) = scope else {
+                continue;
+            };
+            let (Some((version, process)), Some(area)) = (&scope.process, scope.area) else {
+                continue;
+            };
+            if !scope.costs.alternatives.is_empty() {
+                groups
+                    .entry((area, scope.costs.clone()))
+                    .or_insert_with(Vec::new)
+                    .push((device.clone(), vrf.clone(), *version, process.clone()));
+            }
         }
-        let profile = OspfProfile::of(platform);
-        let primary = compute(db, root, &profile);
-        for delta in &self.alternatives {
-            let mut probe = db.clone();
-            probe.materialize_lsas();
-            let mut changed = false;
-            for (lsa, record) in &mut probe.lsas {
-                if let Body::Router { links } = &mut record.body {
-                    for link in links {
-                        let key = MetricKey::new(*lsa, link);
-                        if let Some(cost) = delta.get(&key)
-                            && self.base.get(&key) == Some(&link.metric)
-                        {
-                            link.metric = *cost;
-                            changed = true;
-                        }
+    }
+    for ((area, guard), members) in groups {
+        let area_dbs: Vec<_> = members
+            .iter()
+            .filter_map(|key| built.get(key).map(|db| (key, *db)))
+            .collect();
+        if !area_dbs.iter().any(|(_, db)| {
+            metrics(db, area)
+                .iter()
+                .any(|(key, value)| guard.base.get(key).is_some_and(|cost| value < cost))
+        }) {
+            continue;
+        }
+        for delta in &guard.alternatives {
+            let mut probe = input.clone();
+            let mut adjusted = false;
+            for (key, db) in &area_dbs {
+                let Some(root) = db.router_id else {
+                    continue;
+                };
+                let Some(router) = probe.get_mut(&key.0) else {
+                    continue;
+                };
+                let Some(process) = router
+                    .config
+                    .processes
+                    .iter_mut()
+                    .find(|p| p.vrf == key.1 && p.version == key.2 && p.process == key.3)
+                else {
+                    continue;
+                };
+                for (metric, cost) in delta {
+                    if metric.lsa.adv_router != root {
+                        continue;
+                    }
+                    // The configuration of the scenario takes precedence
+                    // where its cost has changed since the base.
+                    let Some(link) = db.interfaces.iter().find(|f| {
+                        f.area == Some(area)
+                            && f.cost.as_ref() == guard.base.get(metric)
+                            && metric.on(f)
+                    }) else {
+                        continue;
+                    };
+                    if let Some(iface) = process
+                        .interfaces
+                        .iter_mut()
+                        .find(|i| i.name == link.name && i.area == area)
+                    {
+                        iface.cost = Some(*cost);
+                        adjusted = true;
                     }
                 }
             }
-            if !changed {
+            if !adjusted {
                 continue;
             }
-            let alternate = compute(&probe, root, &profile);
-            let by_prefix: BTreeMap<_, _> =
-                alternate.routes.iter().map(|r| (r.prefix, r)).collect();
-            for route in &primary.routes {
-                if by_prefix.get(&route.prefix).is_none_or(|other| {
-                    other.next_hops != route.next_hops
-                        || other.path_type != route.path_type
-                        || other.unknown != route.unknown
+            let alternate = rsim_routing::ospf::build::build(&probe);
+            for (key, db) in built {
+                let Some(scenario) = devices.get_mut(&key.0) else {
+                    continue;
+                };
+                if !scenario.ospf_differs.iter().any(|(vrf, s)| {
+                    vrf == &key.1
+                        && s.as_ref().is_some_and(|scope| {
+                            scope
+                                .process
+                                .as_ref()
+                                .is_some_and(|(version, name)| *version == key.2 && name == &key.3)
+                        })
                 }) {
-                    affected.insert(route.prefix);
+                    continue;
+                }
+                let (Some(root), Some(other), Some(router)) = (
+                    db.router_id,
+                    alternate.databases.get(key),
+                    input.get(&key.0),
+                ) else {
+                    continue;
+                };
+                let profile = OspfProfile::of(router.platform);
+                let primary = compute(db, root, &profile);
+                let trial = compute(other, root, &profile);
+                let by_prefix: BTreeMap<_, _> =
+                    trial.routes.iter().map(|r| (r.prefix, r)).collect();
+                for route in &primary.routes {
+                    if matches!(route.path_type, PathType::IntraArea | PathType::InterArea)
+                        && by_prefix.get(&route.prefix).is_none_or(|other| {
+                            other.next_hops != route.next_hops
+                                || other.path_type != route.path_type
+                                || other.unknown != route.unknown
+                        })
+                    {
+                        Arc::make_mut(&mut scenario.ospf_cost_conflicts)
+                            .entry(key.1.clone())
+                            .or_default()
+                            .insert(route.prefix);
+                    }
                 }
             }
         }
-        affected
+    }
+}
+
+impl MetricKey {
+    fn on(&self, iface: &rsim_routing::ospf::Interface) -> bool {
+        if let Some(id) = self.interface {
+            return iface.interface_id == Some(id);
+        }
+        if self.kind == LinkKind::Stub {
+            let Some(len) = self.data.and_then(mask_len) else {
+                return false;
+            };
+            let network = Prefix::new(IpAddr::V4(self.id), len);
+            return iface
+                .address
+                .is_some_and(|(ip, bits)| bits == Some(len) && network.contains(ip));
+        }
+        self.data
+            .is_some_and(|address| iface.address.is_some_and(|(a, _)| a == IpAddr::V4(address)))
     }
 }
 

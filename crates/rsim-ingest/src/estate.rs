@@ -6572,6 +6572,7 @@ fn assemble_pass(
         .chain(switches.keys())
         .chain(ios_ospf.keys())
         .collect();
+    let mut cost_databases = BTreeMap::new();
     for device in ospf_devices {
         let built = routers
             .get(device)
@@ -6579,27 +6580,22 @@ fn assemble_pass(
             .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
             .or_else(|| ios_ospf.get(device));
         if let Some(b) = built {
-            if let Plan::Scenario(sc) = &mut plan
-                && let Some(s) = sc.devices.get_mut(device)
-                && let Some(input) = ospf_in.get(device)
+            if let Plan::Scenario(sc) = &plan
+                && sc
+                    .devices
+                    .get(device)
+                    .is_some_and(|s| !s.ospf_differs.is_empty())
             {
-                for (vrf, scope) in s.ospf_differs.iter() {
-                    let Some(scope) = scope else {
-                        continue;
-                    };
-                    let (Some((version, process)), Some(area)) = (&scope.process, scope.area)
-                    else {
-                        continue;
-                    };
-                    if let Some(db) = b.of(*version, vrf).find(|db| db.process == *process) {
-                        let conflicts = scope.costs.changed_winners(db, input.platform, area);
-                        if !conflicts.is_empty() {
-                            std::sync::Arc::make_mut(&mut s.ospf_cost_conflicts)
-                                .entry(vrf.clone())
-                                .or_default()
-                                .extend(conflicts);
-                        }
-                    }
+                for db in &b.databases {
+                    cost_databases.insert(
+                        (
+                            device.clone(),
+                            db.vrf.clone(),
+                            db.version,
+                            db.process.clone(),
+                        ),
+                        db,
+                    );
                 }
             }
             // External LSAs reach OSPF-only devices as well. Use the
@@ -6623,6 +6619,11 @@ fn assemble_pass(
                 .adjacencies
                 .extend(crate::control::adjacencies(device, &b.databases));
         }
+    }
+    if let Plan::Scenario(sc) = &mut plan
+        && !cost_databases.is_empty()
+    {
+        crate::ospf::routes::check_costs(&mut sc.devices, &ospf_in, &cost_databases);
     }
     e.control.adjacencies.sort();
     e.control.adjacencies.dedup();
@@ -8646,6 +8647,9 @@ impl Lowering {
         d.down.is_empty()
             && d.far.is_empty()
             && d.uncertain.is_empty()
+            // An unchanged summary at this router can have a different
+            // winning ABR under a disputed metric in its source area.
+            && d.ospf_cost_conflicts.is_empty()
             && !d.added_device
             && (!stp || d.stp.is_empty())
             // Only a scenario applies the gaps of unenumerated imports.
