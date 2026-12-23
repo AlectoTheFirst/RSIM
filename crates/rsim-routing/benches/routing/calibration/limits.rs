@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rsim_routing::bgp::{
-    AsPath, AsPathLine, AsPathList, Asn, Direction, Guard, MatchReads, MatchTerm, PolicyBody,
-    PolicyContext, PolicyResult, PolicySet, Reason, RouteKey, RoutePolicy, SetAction, Statement,
-    evaluate,
+    AsPath, AsPathLine, AsPathList, AsSegment, Asn, Direction, Guard, MatchReads, MatchTerm,
+    PolicyBody, PolicyContext, PolicyResult, PolicySet, Reason, RouteKey, RoutePolicy, SegmentKind,
+    SetAction, Statement, evaluate,
 };
 
 use super::{LIVE, PEAK, out, reset_peak, seed};
@@ -28,6 +28,19 @@ fn branch(term: MatchTerm, otherwise: Statement) -> Statement {
     }
 }
 
+// RFC 4271 section 5.1.2. Successive prepends leave a partial leading
+// sequence followed by full 255-AS segments. Construct the expected
+// segments from their lengths independently of the policy implementation.
+fn sequence(count: usize) -> AsPath {
+    let full = (count - 1) / 255;
+    let mut path = AsPath::sequence(&vec![64500; count - full * 255]);
+    path.segments.extend((0..full).map(|_| AsSegment {
+        kind: SegmentKind::Sequence,
+        asns: vec![Asn(64500); 255],
+    }));
+    path
+}
+
 fn sample(work: Work, size: usize, limited: bool) {
     let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
     let mut update = seed("edge", key, 1);
@@ -42,7 +55,7 @@ fn sample(work: Work, size: usize, limited: bool) {
             .map(|i| branch(MatchTerm::Unhandled(format!("term-{i}")), Statement::Pass))
             .collect(),
         Work::Subject | Work::Pattern => {
-            update.path.as_path = AsPath::sequence(&vec![64500; size]);
+            update.path.as_path = sequence(size);
             let pattern = if matches!(work, Work::Pattern) {
                 format!("^64500{}$", " 64500".repeat(size - 1))
             } else {
@@ -80,7 +93,7 @@ fn sample(work: Work, size: usize, limited: bool) {
     match &result {
         PolicyResult::Permit(path) if !limited => {
             if matches!(work, Work::Prepend) {
-                assert_eq!(path.as_path, AsPath::sequence(&vec![64500; size + 1]));
+                assert_eq!(path.as_path, sequence(size + 1));
             } else {
                 assert_eq!(path.as_path, update.path.as_path);
             }
@@ -105,6 +118,9 @@ pub(super) fn run() {
     // At n five-digit ASNs, the subject is 6n-1 bytes. A literal anchored
     // match costs 2 + (12n+3)*6n units including the list and line reads.
     // Seven independent choices visit 255 nodes in a complete binary tree.
+    for size in [254, 255, 256] {
+        sample(Work::Prepend, size, false);
+    }
     for (work, last) in [
         (Work::Pattern, 482),
         (Work::Subject, 10922),

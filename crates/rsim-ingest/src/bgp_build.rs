@@ -87,8 +87,8 @@ pub struct IgpTable {
     /// The rules of the vendor profile for a next hop whose longest match
     /// is a default route.
     pub through_default: rsim_routing::DefaultRules,
-    /// FRR resolves a recursive static through a discard to another discard.
-    pub static_through_null: bool,
+    /// Platform used for both IGP and combined installation.
+    pub platform: Option<Platform>,
     /// The lowest BGP distance of the platform.
     pub bgp_distance: u8,
     /// The installed routes of `cands` and of the BGP prefixes, after
@@ -158,10 +158,10 @@ impl IgpTable {
     /// Keep the next hops of the previous BGP winners even when the
     /// underlying table has a less preferred route of the same prefix.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
-        let (fib, sources) = rsim_routing::install_with_null_static_sources(
+        let (fib, sources) = rsim_routing::install_with_profile_sources(
             self.cands.clone(),
             self.through_default,
-            self.static_through_null,
+            self.platform,
         );
         self.plain = fib.entries().into_iter().collect();
         self.plain_sources = sources;
@@ -182,14 +182,10 @@ impl IgpTable {
                 Route::unknown(BGP, format!("bgp route {q}"), Vec::new()),
             )
         }));
-        self.routes = rsim_routing::install_with_null_static(
-            all,
-            self.through_default,
-            self.static_through_null,
-        )
-        .entries()
-        .into_iter()
-        .collect();
+        self.routes = rsim_routing::install_with_profile(all, self.through_default, self.platform)
+            .entries()
+            .into_iter()
+            .collect();
     }
 
     /// Longest forwarding match, before BGP next-hop policy. An unresolved
@@ -1722,10 +1718,10 @@ fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> 
             Route::unknown(BGP, "tunnel resolution pending", overlay.spans.clone()),
         )
     }));
-    let (combined, distances) = rsim_routing::install_with_null_static_distances(
+    let (combined, distances) = rsim_routing::install_with_profile_distances(
         candidates,
         table.through_default,
-        table.static_through_null,
+        table.platform,
     );
     // Both a static discard and a BGP aggregate install as Null.
     // Retain the origin of settled discards at their winning distance.
@@ -1748,7 +1744,13 @@ fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> 
     table
         .plain
         .keys()
-        .filter(|prefix| !table.plain_sources.contains_key(prefix))
+        .filter(|prefix| {
+            !table.plain_sources.contains_key(prefix)
+                || matches!(
+                    table.platform,
+                    Some(Platform::FrrTraditional | Platform::FrrDatacenter)
+                )
+        })
         .map(|&prefix| {
             let winner = match combined.get(&prefix) {
                 Some(r) if unknown_route(&r) => Winner::Unknown,
@@ -1761,6 +1763,62 @@ fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> 
             (prefix, winner)
         })
         .collect()
+}
+
+/// The calculation rejected its input. Preserve the affected prefixes
+/// so a failed run cannot withdraw a compared route or enable a backup.
+/// A more preferred route can still beat the unresolved candidate.
+fn failed_round(
+    reason: &str,
+    devices: &BTreeMap<String, DeviceInput>,
+    before: &Rounds,
+    base: Option<&BgpBuild>,
+    vrfs: &mut BTreeMap<String, BTreeMap<String, VrfBgp>>,
+) -> Rounds {
+    let mut affected = BTreeMap::<Node, BTreeMap<Prefix, Vec<SourceSpan>>>::new();
+    for (device, x) in devices {
+        for c in &x.collected {
+            affected
+                .entry((device.clone(), c.vrf.clone()))
+                .or_default()
+                .insert(c.prefix, c.spans.clone());
+        }
+    }
+    for (node, state) in before
+        .iter()
+        .chain(base.into_iter().flat_map(|b| &b.installed))
+    {
+        let prefixes = affected.entry(node.clone()).or_default();
+        for p in state.routes.keys().chain(&state.unknown) {
+            prefixes.entry(*p).or_default();
+        }
+    }
+    let mut round = Rounds::new();
+    let why = format!("bgp calculation not run: {reason}");
+    for (node, prefixes) in affected {
+        let Some(device) = devices.get(&node.0) else {
+            continue;
+        };
+        let vrf = vrfs
+            .entry(node.0.clone())
+            .or_default()
+            .entry(node.1.clone())
+            .or_default();
+        for (prefix, spans) in prefixes {
+            vrf.candidates.push(Candidate::new(
+                prefix,
+                unknown_distance(device.platform),
+                Route::unknown(BGP, why.clone(), spans),
+            ));
+            vrf.classes.insert(prefix, Class::NotComputed(why.clone()));
+            round
+                .entry(node.clone())
+                .or_default()
+                .unknown
+                .insert(prefix);
+        }
+    }
+    round
 }
 
 /// The installed BGP routes of each device and VRF of `result`, using
@@ -1817,7 +1875,13 @@ fn installed(
         if let Some(t) = igp.get(&key)
             && t.plain.contains_key(&prefix)
         {
-            if let Some(held) = t.plain_sources.get(&prefix) {
+            if let Some(held) = t.plain_sources.get(&prefix)
+                && (held.distance != distance
+                    || !matches!(
+                        t.platform,
+                        Some(Platform::FrrTraditional | Platform::FrrDatacenter)
+                    ))
+            {
                 if held.distance <= distance {
                     continue;
                 }
@@ -4341,7 +4405,8 @@ pub(crate) fn build_round(
         Some(Ok(r)) => installed(r, &input.processes, &igp, &vrfs, &|d, v, f| {
             comps.cover(d, v, f)
         }),
-        _ => Rounds::new(),
+        Some(Err(e)) => failed_round(e, devices, before, scenario.and_then(|s| s.base), &mut vrfs),
+        None => Rounds::new(),
     };
     BgpBuild {
         as_path_sources,
@@ -5392,6 +5457,61 @@ mod tests {
                     Some(&false)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_failed_bgp_calculation_does_not_withdraw_the_previous_routes() {
+        let process = BgpProcess::new(
+            "r1",
+            ROUTING_DEFAULT,
+            Some(Platform::Iosxe),
+            Asn(65001),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let known = pfx("203.0.113.0/25");
+        let previous = pfx("203.0.113.128/25");
+        let node = ("r1".to_string(), ROUTING_DEFAULT.to_string());
+        let device = DeviceInput {
+            observation: Default::default(),
+            platform: Platform::Iosxe,
+            // Deliberately induce InputError::DuplicateProcess at the
+            // calculation boundary, independent of the vendor reader.
+            bgp: DeviceBgp {
+                processes: vec![process.clone(), process],
+                gaps: vec![],
+            },
+            igp: BTreeMap::from([(node.1.clone(), IgpTable::new(vec![], false, 20))]),
+            collected: vec![CollectedBgp::new(node.1.clone(), known)],
+            evpn_next_hop: None,
+            evpn_hosts: vec![],
+            tables: vec![],
+            router_ids: BTreeMap::new(),
+        };
+        let before = Rounds::from([(
+            node.clone(),
+            Installed {
+                routes: [(previous, false)].into(),
+                ..Default::default()
+            },
+        )]);
+        let result = build(
+            &[(node.0.clone(), device)].into(),
+            &BTreeMap::new(),
+            &before,
+            None,
+            None,
+        );
+        assert!(matches!(result.result.as_deref(), Some(Err(_))));
+        let routes = &result.vrfs[&node.0][&node.1].candidates;
+        for prefix in [known, previous] {
+            assert!(result.installed[&node].unknown.contains(&prefix));
+            assert!(routes.iter().any(|c| {
+                c.prefix == prefix
+                    && c.route
+                        .unknown_reason()
+                        .is_some_and(|s| s.contains("bgp calculation not run"))
+            }));
         }
     }
 

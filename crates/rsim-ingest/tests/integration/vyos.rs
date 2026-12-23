@@ -2862,6 +2862,7 @@ mod twin {
             ("1.4.0", None, "10.0.0.0/24", false),
             ("1.5.0", Some("192.0.2.0/24"), "10.0.0.0/24", true),
             ("1.5.0", Some("192.0.2.0/25"), "10.0.0.0/24", true),
+            ("1.5.0", Some("192.0.2.10"), "10.0.0.0/24", true),
             ("1.5.0", None, "10.0.0.10", true),
             ("1.5-rolling", None, "10.0.0.0/24", true),
         ]
@@ -2939,7 +2940,12 @@ mod twin {
                 .iter()
                 .find(|s| s.function.as_str() == "r1/dnat")
                 .unwrap();
-            let mapped = step.output.witness().unwrap().current;
+            let pair = step.output.witness().unwrap();
+            assert_eq!(pair.original.dst_ip, FieldValue::Known(ip("192.0.2.10")));
+            assert_eq!(pair.original.dst_port, FieldValue::Known(8080));
+            let mapped = pair.current;
+            assert_eq!(mapped.src_ip, pair.original.src_ip);
+            assert_eq!(mapped.src_port, pair.original.src_port);
             assert_eq!(mapped.dst_ip, FieldValue::Known(ip("10.0.0.10")));
             assert_eq!(
                 mapped.dst_port,
@@ -2960,6 +2966,8 @@ mod twin {
                 .current;
             assert_eq!(back.src_ip, FieldValue::Known(ip("192.0.2.10")));
             assert_eq!(back.src_port, FieldValue::Known(8080));
+            assert_eq!(back.dst_ip, pair.original.src_ip);
+            assert_eq!(back.dst_port, pair.original.src_port);
             if !fixed_port {
                 assert!(
                     step.provenance

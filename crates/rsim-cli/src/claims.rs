@@ -1646,6 +1646,91 @@ mod tests {
     use rsim_ingest::control::{Control, Session, SessionState};
 
     #[test]
+    fn only_a_proven_gateway_exit_refutes_isolation_and_leaves_delivery_unverified() {
+        use rsim_engine::{Executor, Query};
+        use rsim_ingest::collected::{Collected, NeighbourRow, RouteRow, row_span};
+        use rsim_ingest::estate::{Input, assemble};
+        let config = br#"{
+            "interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]},"eth1":{"address":["203.0.113.1/24"]}}},
+            "protocols":{"static":{"route":{"0.0.0.0/0":{"next-hop":{"203.0.113.2":{}}}}}}
+        }"#;
+        for (installed, internal) in [(true, false), (false, false), (true, true)] {
+            let mut collected = Collected::default();
+            if installed {
+                collected.routes.push(RouteRow {
+                    vrf: "default".into(),
+                    prefix: "0.0.0.0/0".into(),
+                    protocol: "static".into(),
+                    selected: true,
+                    next_hop: Some("203.0.113.2".into()),
+                    interface: Some("eth1".into()),
+                    kind: Some("forward".into()),
+                    active: Some(true),
+                    distance: Some(1),
+                    metric: Some(0),
+                    span: row_span("r1", "routes", "b1", 0),
+                });
+            }
+            collected.neighbours.push(NeighbourRow {
+                interface: "eth1".into(),
+                ip: "203.0.113.2".into(),
+                mac: Some("00:00:5e:00:53:40".into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("r1", "neighbours", "b2", 0),
+            });
+            let mut inputs = vec![Input::Vyos {
+                name: "r1".into(),
+                config: config.to_vec(),
+                file: "r1/config".into(),
+                collected,
+            }];
+            if internal {
+                inputs.push(Input::Skipped {
+                    name: "r2".into(),
+                    addresses: vec!["203.0.113.2".parse().unwrap()],
+                });
+            }
+            let twin = assemble(inputs).builder.build().unwrap();
+            let header = rsim_topologies::tcp("192.0.2.20", 40000, "198.51.100.9", 443);
+            let q = Query::path(&twin, &header)
+                .with_ingress("r1", "eth0")
+                .without_reply();
+            let answer = Executor::new(&twin).run(&q).unwrap();
+            let exits = installed && !internal;
+            let terminal = answer.branches().next().unwrap();
+            let last = terminal.steps.last().unwrap();
+            assert_eq!(last.function.as_str(), "r1/out/eth1", "{:?}", last.reason);
+            assert_eq!(
+                terminal.verdict.kind(),
+                if exits {
+                    VerdictKind::Exit
+                } else {
+                    VerdictKind::Unknown
+                },
+                "{:?}",
+                last.reason
+            );
+            let mut reach = vec![];
+            verdicts(&answer, true, &mut reach);
+            assert_eq!(claim::combine(&reach).0, ClaimResult::Unknown);
+            assert_eq!(
+                reach[0].reason,
+                if exits { "left_estate" } else { "unknown" }
+            );
+            let mut isolation = vec![];
+            verdicts(&answer, false, &mut isolation);
+            assert_eq!(
+                claim::combine(&isolation).0,
+                if exits {
+                    ClaimResult::Refuted
+                } else {
+                    ClaimResult::Unknown
+                }
+            );
+        }
+    }
+
+    #[test]
     fn equal_stateful_devices_require_a_verified_return_to_the_sender() {
         use rsim_core::{ExitPoint, Verdict};
         use rsim_engine::{Endpoint, Executor, Query, RunBody, Summary};

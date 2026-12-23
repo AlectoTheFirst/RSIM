@@ -126,9 +126,12 @@ fn write_with(dir: &Path, l2: bool) {
         ]
     };
     let mut l2_tables = BTreeMap::new();
+    let mut l2_sections = Vec::new();
     if l2 {
         let mac_table = put(b"mac_table");
         let neighbours = put(b"neighbours");
+        l2_sections.push(entry("mac_table", mac_table, Class::Observation));
+        l2_sections.push(entry("neighbours", neighbours, Class::Observation));
         l2_tables.insert(
             "mac_table".to_string(),
             vec![(
@@ -176,7 +179,10 @@ fn write_with(dir: &Path, l2: bool) {
                 format: Format::Text,
                 ..entry("version", version, Class::Configuration)
             },
-        ],
+        ]
+        .into_iter()
+        .chain(l2_sections)
+        .collect(),
         tables: BTreeMap::from([
             (
                 "routes".to_string(),

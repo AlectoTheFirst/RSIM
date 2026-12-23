@@ -4573,3 +4573,75 @@ fn an_iosxe_hsrp_router_with_equal_priority_does_not_preempt() {
         assert!(owns_gateway(&a, holder), "{:?}", show(&a));
     }
 }
+
+#[test]
+fn a_standby_attachment_and_two_active_routers_keep_the_gateway_internal() {
+    use rsim_ingest::collected::{NeighbourRow, RouteRow, row_span};
+    for dual in [false, true] {
+        let mut pair = gateway_pairs();
+        pair.truncate(2);
+        for (index, input) in pair.iter_mut().enumerate() {
+            let Input::Iosxe { name, sections, .. } = input else {
+                unreachable!()
+            };
+            let (state, active, standby) = match (dual, index) {
+                (true, _) => ("Active", "local", "unknown"),
+                (false, 0) => ("Standby", "192.0.2.2", "local"),
+                _ => ("Active", "local", "192.0.2.1"),
+            };
+            let text = format!(
+                "Interface   Grp  Pri P State   Active          Standby         Virtual IP\nVl10        1    100   {state:<7} {active:<15} {standby:<15} 192.0.2.126\n"
+            );
+            sections.insert("hsrp".into(), (text.into_bytes(), format!("{name}/hsrp")));
+        }
+        let a = frame(assemble(pair.clone()), "acc1", 10, GROUP_MAC);
+        assert_eq!(owns_gateway(&a, "acc1"), dual, "{:?}", show(&a));
+        if !dual {
+            assert!(
+                owns_gateway(&a, "acc2")
+                    || a.branches().all(|b| matches!(
+                        b.verdict.kind(),
+                        VerdictKind::Unknown | VerdictKind::Drop
+                    )),
+                "{:?}",
+                show(&a)
+            );
+        }
+        // A separate router learned a gateway MAC on its untraced WAN.
+        // No switch handoff is proven there. Its next hop can still be
+        // identified as internal even while both switches claim it.
+        for (ip, mac, kind) in [
+            ("192.0.2.126", GROUP_MAC, VerdictKind::Unknown),
+            ("192.0.2.125", "00:00:5e:00:53:ed", VerdictKind::Exit),
+        ] {
+            let mut inputs = pair.clone();
+            let mut collected = Collected::default();
+            collected.routes.push(RouteRow {
+                vrf: "default".into(),
+                prefix: "0.0.0.0/0".into(),
+                protocol: "static".into(),
+                selected: true,
+                next_hop: Some(ip.into()),
+                interface: Some("eth1".into()),
+                kind: Some("forward".into()),
+                active: Some(true),
+                distance: Some(1),
+                metric: Some(0),
+                span: row_span("wan", "routes", "b1", 0),
+            });
+            collected.neighbours.push(NeighbourRow {
+                interface: "eth1".into(),
+                ip: ip.into(),
+                mac: Some(mac.into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("wan", "neighbours", "b2", 0),
+            });
+            inputs.push(Input::Vyos{name:"wan".into(),file:"wan/config".into(),collected,
+                config:br#"{"interfaces":{"ethernet":{"eth0":{"address":["198.18.0.1/24"]},"eth1":{"address":["192.0.2.120/25"]}}}}"#.to_vec()});
+            let t = twin_of(assemble(inputs));
+            let (actual, steps) = only(&query(&t, "wan", "eth0", "198.18.0.4", "203.0.113.1"));
+            assert_eq!(actual, kind, "dual active {dual}, {ip}: {steps:?}");
+            assert!(has(&steps, "wan/out/eth1"), "{steps:?}");
+        }
+    }
+}

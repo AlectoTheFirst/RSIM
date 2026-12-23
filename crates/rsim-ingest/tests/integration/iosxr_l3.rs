@@ -1739,7 +1739,9 @@ fn a_port_with_a_peer_and_no_link_gives_no_exit() {
         }
         let e = assemble(inputs);
         let port = ("pe1".to_string(), "GigabitEthernet0/0/0/3".to_string());
-        assert_eq!(e.links.contains_key(&port), peer, "{:?}", e.notes);
+        // The XR reader cannot create a usable local handoff with no
+        // source MAC. Its discovery observation still identifies core1.
+        assert_eq!(e.links.contains_key(&port), peer && mac, "{:?}", e.notes);
         let t = e.builder.build().unwrap();
         let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
         if peer && mac {

@@ -337,7 +337,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
         prefix: String::new(),
         interface: None,
         next_hop: None,
-        preference: 1,
+        preference: rsim_routing::Platform::Iosxr.distance(rsim_routing::Origin::Static),
         tag: None,
         unhandled: Vec::new(),
         lines,

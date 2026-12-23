@@ -85,6 +85,8 @@ it("distinguishes an expired stored query from an invalid link or an unavailable
   const twin = new ApiProblem(404, "unknown_twin", "Unknown twin");
   const id = "h" + "0".repeat(32);
   expect(queryProblem(missing, id)).toContain("expired");
+  expect(queryProblem(missing, "h" + "A".repeat(32))).toContain("expired");
+  expect(queryProblem(malformed, "H" + "0".repeat(32))).toContain("not a query identifier");
   expect(queryProblem(malformed, "h123")).toContain("not a query identifier");
   expect(queryProblem(twin, id)).toContain("Unknown twin");
 });

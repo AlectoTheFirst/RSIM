@@ -1565,7 +1565,7 @@ pub(crate) fn static_route(vrf: &str, w: &[&str], lines: Lines) -> StaticRoute {
         prefix: String::new(),
         interface: None,
         next_hop: None,
-        preference: 1,
+        preference: rsim_routing::Platform::Nxos.distance(rsim_routing::Origin::Static),
         tag: None,
         unhandled: Vec::new(),
         lines,

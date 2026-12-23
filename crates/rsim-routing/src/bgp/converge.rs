@@ -7704,6 +7704,22 @@ mod tests {
     }
 
     #[test]
+    fn prefix_admission_at_the_default_pass_limit_charges_every_round() {
+        // Charge both rounds of 500,000 independent prefixes, including
+        // per-group queue storage. No route allocations are needed here.
+        let mut budget = RoundBudget::default();
+        for left in [500_000, 0] {
+            for _ in 0..500_000 {
+                assert!(admit_group(1, &mut budget.0));
+            }
+            assert_eq!(budget.0.visits, left);
+        }
+        let bytes = budget.0.bytes;
+        assert!(!admit_group(1, &mut budget.0));
+        assert_eq!(budget.0.bytes, bytes);
+    }
+
+    #[test]
     fn a_best_marker_cannot_confirm_a_different_installed_multipath_set() {
         let a = ip4(192, 0, 2, 1);
         let b = ip4(192, 0, 2, 5);

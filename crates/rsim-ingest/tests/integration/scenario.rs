@@ -3545,3 +3545,84 @@ fn an_inter_area_route_through_a_differing_area_is_unknown() {
         }
     }
 }
+
+#[test]
+fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_loss() {
+    // Two physical islands reuse the broadcast /29. R1 and R2 have
+    // a separate, cheaper /30 uplink. No LLDP, neighbor or LSDB dump
+    // connects the islands. R3 also announces R2's destination LAN.
+    let mut inputs = Vec::new();
+    for n in 1..=4 {
+        let name = format!("r{n}");
+        let mut config = format!(
+            "hostname {name}\nfeature ospf\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.{n}/29\n  ip ospf cost 50\n  ip router ospf 1 area 0\n  no shutdown\n"
+        );
+        let mut rows = vec![("198.51.100.0/29".to_string(), "direct", None, 1)];
+        if n <= 2 {
+            config.push_str(&format!("interface Ethernet1/2\n  no switchport\n  ip address 192.0.2.{n}/30\n  ip ospf network point-to-point\n  ip ospf cost 1\n  ip router ospf 1 area 0\n  no shutdown\n"));
+            rows.push(("192.0.2.0/30".into(), "direct", None, 2));
+        }
+        let net = match n {
+            1 => 0,
+            4 => 128,
+            _ => 64,
+        };
+        config.push_str(&format!("interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0\n  no shutdown\nrouter ospf 1\n  router-id 192.0.2.{}\n", net + 1, n + 10));
+        rows.push((format!("203.0.113.{net}/26"), "direct", None, 3));
+        if n == 1 {
+            config.push_str("ip route 0.0.0.0/0 203.0.113.62 250\n");
+            rows.push(("203.0.113.64/26".into(), "ospf-1", Some("192.0.2.2"), 2));
+            rows.push(("0.0.0.0/0".into(), "static", Some("203.0.113.62"), 3));
+        } else if n == 2 {
+            rows.push(("203.0.113.0/26".into(), "ospf-1", Some("192.0.2.1"), 2));
+        }
+        let routes = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, protocol, gateway, port))| {
+                let mut r = static_row(
+                    &name,
+                    &prefix,
+                    gateway.unwrap_or(""),
+                    Some(&format!("Ethernet1/{port}")),
+                    250,
+                );
+                r.next_hop = gateway.map(Into::into);
+                r.protocol = protocol.into();
+                r.span = row_span(&name, "routes", "b1", i as u64);
+                r.distance = (protocol == "static").then_some(250);
+                r
+            })
+            .collect();
+        inputs.push(Input::Nxos {
+            name: name.clone(),
+            config: config.into_bytes(),
+            file: format!("{name}/config"),
+            collected: Collected {
+                routes,
+                ..Collected::default()
+            },
+            sections: BTreeMap::new(),
+        });
+    }
+    let cut = [Layer::parse("link-down r1:Ethernet1/2").unwrap()];
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let e =
+            assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &cut).unwrap();
+        let a = run(&twin(e), "203.0.113.74");
+        assert_eq!(
+            path(&a),
+            (vec!["r1".to_string()], VerdictKind::Unknown),
+            "{:?}",
+            text(&a)
+        );
+        let reason = last_reason(&a);
+        assert!(
+            reason.contains("adjacency") || reason.contains(GUARD_MISMATCH),
+            "{reason}"
+        );
+    }
+}

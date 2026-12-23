@@ -407,3 +407,96 @@ fn stale_mtu() {
     );
     assert_eq!(rows(&topology, &fresh, "interfaces"), before);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn stale_routes_mac_and_arp_disappear_only_from_the_affected_table() {
+    use rsim_store::SectionStatus;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-table-age");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_l2(&dir);
+    let topology = format!("store:{}", dir.display());
+    let fresh = commands::load(&topology).unwrap();
+    let tables = [
+        ("routes_ipv4", "routes"),
+        ("mac_table", "mac"),
+        ("neighbours", "arp"),
+    ];
+    for (name, target) in tables {
+        let mut stale = commands::load(&topology).unwrap();
+        let source = stale.source.as_mut().unwrap();
+        let d = source.snapshot.devices.get_mut("r1").unwrap();
+        let section = d.sections.iter_mut().find(|s| s.name == name).unwrap();
+        section.status = SectionStatus::Old {
+            error: "private timeout detail".into(),
+        };
+        for (_, table) in tables {
+            let before = rows(&topology, &fresh, table);
+            assert!(!before.is_empty(), "{table}");
+            let after = rows(&topology, &stale, table);
+            if table == target {
+                assert!(after.is_empty(), "{table} {after:?}");
+            } else {
+                assert_eq!(before.len(), after.len(), "{table}");
+            }
+        }
+        let inventory = commands::devices(&topology, &stale);
+        let health = inventory
+            .devices
+            .iter()
+            .find(|d| d.device == "r1")
+            .unwrap()
+            .collection
+            .as_ref()
+            .unwrap();
+        assert_eq!(health.state, "partial");
+        assert!(
+            health
+                .failed_sections
+                .iter()
+                .any(|s| s.section == name && s.state == "stale")
+        );
+        assert!(
+            !serde_json::to_string(&inventory)
+                .unwrap()
+                .contains("private timeout detail")
+        );
+    }
+    drop(fresh);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_partial_route_table_shows_in_the_collection_state() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-partial-rib");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_triangle(&dir);
+    let topology = format!("store:{}", dir.display());
+    let mut t = commands::load(&topology).unwrap();
+    let before = rows(&topology, &t, "routes");
+    assert!(!before.is_empty());
+    let source = t.source.as_mut().unwrap();
+    let d = source.snapshot.devices.get_mut("r1").unwrap();
+    let rib = d.sections.iter_mut().find(|s| s.name == "routes").unwrap();
+    assert!(rib.change_hash.take().is_some());
+    let inventory = commands::devices(&topology, &t);
+    let health = inventory
+        .devices
+        .iter()
+        .find(|d| d.device == "r1")
+        .unwrap()
+        .collection
+        .as_ref()
+        .unwrap();
+    assert_eq!(health.state, "partial");
+    assert!(
+        health
+            .failed_sections
+            .iter()
+            .any(|s| s.section == "routes" && s.state == "partial" && s.last_success.is_some())
+    );
+    assert_eq!(before, rows(&topology, &t, "routes"));
+    drop(t);
+    std::fs::remove_dir_all(dir).unwrap();
+}

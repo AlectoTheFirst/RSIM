@@ -5565,8 +5565,13 @@ fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
 fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
     let text = std::str::from_utf8(CONFIG).unwrap();
     let start = text.find("router ospf 1\n").unwrap();
-    let end = text.find("ip nat inside source static").unwrap();
-    let config = format!("{}{}", &text[..start], &text[end..]);
+    // A standalone static default. NAT and ACL processing order has no
+    // bearing on proving that this next hop hands traffic to the provider.
+    let config = text[..start]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("ip nat "))
+        .collect::<Vec<_>>()
+        .join("\n");
     for installed in [false, true] {
         let mut col = Collected {
             neighbours: vec![arp("Ethernet1/2", "198.51.100.2", "00:00:5e:00:53:02", 0)],
@@ -5598,4 +5603,78 @@ fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
             assert!(has(&steps, "default route not observed"), "{steps:?}");
         }
     }
+}
+
+#[test]
+fn a_tcp_publication_on_8080_reaches_80_and_restores_the_reply_tuple() {
+    use rsim_engine::ReplyResult;
+    let binding = "ip nat inside source static tcp 192.0.2.5 80 198.51.100.5 8080";
+    let config = format!(
+        "feature interface-vlan\nfeature nat\nvlan 1,10,50\n\
+         interface Vlan10\n  no shutdown\n  ip address 192.0.2.2/26\n  ip nat inside\n\
+         interface Vlan50\n  no shutdown\n  ip address 203.0.113.1/25\n  ip nat outside\n\
+         interface Ethernet1/6\n  switchport\n  switchport access vlan 10\n  no shutdown\n\
+         interface Ethernet1/7\n  switchport\n  switchport access vlan 50\n  no shutdown\n{binding}\n"
+    );
+    let collected = Collected {
+        routes: vec![
+            route("default", "192.0.2.0/26", "direct", "Vlan10", None),
+            route("default", "203.0.113.0/25", "direct", "Vlan50", None),
+        ],
+        neighbours: vec![
+            arp("Vlan10", "192.0.2.5", "00:00:5e:00:53:a3", 0),
+            arp("Vlan50", "203.0.113.50", "00:00:5e:00:53:a4", 1),
+        ],
+        macs: vec![
+            mac_row(10, "00:00:5e:00:53:a3", "Eth1/6", 0),
+            mac_row(50, "00:00:5e:00:53:a4", "Eth1/7", 1),
+        ],
+        links: vec![
+            link("Vlan10", "00:00:5e:00:53:10"),
+            link("Vlan50", "00:00:5e:00:53:50"),
+        ],
+        ..Default::default()
+    };
+    let mut sections = sections();
+    sections.retain(|name, _| matches!(name.as_str(), "interfaces" | "version"));
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected,
+        sections,
+    }])
+    .builder
+    .build()
+    .unwrap();
+    let a = run_reply(&t, "203.0.113.50", "198.51.100.5", 8080);
+    let (kind, steps) = only(&a);
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "on port Ethernet1/6"), "{steps:#?}");
+    let line = line_of(&config, binding);
+    assert!(config_lines(&a, "leaf1/dnat").contains(&(line, line)));
+    let forward = a.branches().next().unwrap().packets.witness().unwrap();
+    assert_eq!(
+        forward.original.dst_ip,
+        FieldValue::Known(ip("198.51.100.5"))
+    );
+    assert_eq!(forward.original.dst_port, FieldValue::Known(8080));
+    assert_eq!(forward.current.dst_ip, FieldValue::Known(ip("192.0.2.5")));
+    assert_eq!(forward.current.dst_port, FieldValue::Known(80));
+    let (kind, steps) = only_reply(&a);
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "session-lookup session 0, reply, translated"));
+    assert!(has(&steps, "on port Ethernet1/7"), "{steps:#?}");
+    let ReplyResult::Ran(reply) = &a.replies[0].result else {
+        unreachable!()
+    };
+    let back = reply.branches().next().unwrap().packets.witness().unwrap();
+    assert_eq!(back.current.src_ip, forward.original.dst_ip);
+    assert_eq!(back.current.src_port, forward.original.dst_port);
+    assert_eq!(back.current.dst_ip, forward.original.src_ip);
+    assert_eq!(back.current.dst_port, forward.original.src_port);
+    let other = run_reply(&t, "203.0.113.50", "198.51.100.5", 8081);
+    let (kind, steps) = only(&other);
+    assert!(has(&steps, "dnat not translated"), "{steps:#?}");
+    assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
 }

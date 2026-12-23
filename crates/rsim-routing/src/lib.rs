@@ -8,8 +8,8 @@ pub mod rounds;
 
 pub use install::{
     Candidate, DefaultRules, InstalledSource, ThroughDefault, install, install_with_distances,
-    install_with_null_static, install_with_null_static_distances, install_with_null_static_sources,
-    install_with_sources, installed_attributes,
+    install_with_null_static, install_with_profile, install_with_profile_distances,
+    install_with_profile_sources, install_with_sources, installed_attributes,
 };
 pub use platform::{Origin, Platform, UNKNOWN_DISTANCE};
 

@@ -22,7 +22,7 @@ use rsim_functions::{
     ZoneRole, ZoneScope,
 };
 
-use rsim_routing::{Candidate, Platform, install_with_null_static};
+use rsim_routing::{Candidate, Platform, install_with_profile};
 
 use crate::ospf::routes::OspfRoutes;
 
@@ -1924,7 +1924,7 @@ impl L<'_> {
         cands.extend(outside);
         let install = |candidates: &[Candidate]| {
             let computed =
-                install_with_null_static(candidates.to_vec(), self.default_rules(), true);
+                install_with_profile(candidates.to_vec(), self.default_rules(), PLATFORM);
             let sides = crate::guard::sides(
                 candidates,
                 &computed,
@@ -2029,9 +2029,9 @@ impl L<'_> {
                     if let Some(b) = self.bgp.get(VRF) {
                         cands.extend(b.candidates.iter().cloned());
                     }
-                    t = install_with_null_static(cands, self.default_rules(), true);
+                    t = install_with_profile(cands, self.default_rules(), PLATFORM);
                 } else {
-                    t = install_with_null_static(cands, self.default_rules(), true);
+                    t = install_with_profile(cands, self.default_rules(), PLATFORM);
                     // A routing protocol can add a longer route for each address,
                     // so only the connected and the local routes stay definite.
                     let protocols = self.cfg.routing_protocols.clone();
@@ -2278,7 +2278,7 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install_with_null_static(cands, self.default_rules(), true);
+        let mut t = install_with_profile(cands, self.default_rules(), PLATFORM);
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }

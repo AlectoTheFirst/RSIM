@@ -317,14 +317,30 @@ fn hash_installed(prefix: Prefix, (route, deps): &Installed) -> u64 {
     h.finish()
 }
 
+#[derive(Clone, Copy, Default)]
+struct InstallRules {
+    static_through_null: bool,
+    metric_before_age: bool,
+}
+
+impl InstallRules {
+    fn of(platform: Option<crate::Platform>) -> Self {
+        match platform {
+            Some(crate::Platform::FrrTraditional | crate::Platform::FrrDatacenter) => Self {
+                static_through_null: true,
+                metric_before_age: true,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 /// The installed routes, with the longest prefix match over a prefix trie.
 struct Table<'a> {
     routes: &'a BTreeMap<Prefix, Installed>,
     trie: &'a TriePrefixTable<bool>,
     through_default: DefaultRules,
-    /// True on platforms (such as FRR/VyOS) where a static route whose gateway
-    /// resolves to a discard (`Null`) route installs as a discard route.
-    static_through_null: bool,
+    rules: InstallRules,
 }
 
 impl Table<'_> {
@@ -351,7 +367,7 @@ impl Table<'_> {
         let mut next_deps = deps.clone();
         next_deps.insert(p);
         let accepts_discard = kind == RouteKind::Learned(RouteProtocol::Bgp)
-            || (self.static_through_null && kind == RouteKind::Static);
+            || (self.rules.static_through_null && kind == RouteKind::Static);
         if r.unknown_code().is_none() && r.kind == RouteKind::Null {
             return if accepts_discard {
                 Resolved::Null(&r.spans, next_deps)
@@ -459,6 +475,75 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     }
 }
 
+/// FRR 9.1 zebra_rib.c, rib_choose_best. After distance, compare
+/// metrics of different protocols, then prefer the older route. Input
+/// ordering does not carry arrival time. A connected route has its own
+/// precedence and a single protocol can still install multiple paths.
+fn by_metric(
+    level: &[&Candidate],
+    states: &[State],
+    table: &Table<'_>,
+) -> Option<(Installed, Winner)> {
+    let metric = |c: &Candidate| {
+        c.metric
+            .or_else(|| matches!(c.route.kind, RouteKind::Static | RouteKind::Null).then_some(0))
+    };
+    let mut viable = Vec::new();
+    for (&c, s) in level.iter().zip(states) {
+        if matches!(s, State::Absent) {
+            continue;
+        }
+        if matches!(c.route.kind, RouteKind::Connected | RouteKind::Local) {
+            return None;
+        }
+        viable.push((c, s));
+    }
+    let first = viable.first()?.0;
+    if viable
+        .iter()
+        .all(|(c, _)| same_source(c.route.kind, first.route.kind))
+    {
+        return None;
+    }
+    let best = viable
+        .iter()
+        .filter_map(|(c, s)| matches!(s, State::Route(_, _)).then(|| metric(c)).flatten())
+        .min();
+    viable.retain(|(c, _)| metric(c).is_none_or(|m| best.is_none_or(|b| m <= b)));
+    let chosen = viable.first()?.0;
+    let kind = chosen.route.kind;
+    if viable.iter().all(|(c, _)| same_source(c.route.kind, kind)) {
+        let list = viable.iter().map(|(c, _)| (*c).clone()).collect::<Vec<_>>();
+        return select(&list, table);
+    }
+    let mut deps = BTreeSet::new();
+    let mut spans = Vec::new();
+    let mut why = "equal distance and metric, route arrival order not known";
+    for (c, state) in viable {
+        if metric(c).is_none() {
+            why = "equal distance, route metric not known";
+        }
+        if let State::Route(r, d) | State::Unknown(r, d) = state {
+            deps.extend(d.iter().copied());
+            add_spans(&mut spans, &r.spans);
+            if let State::Unknown(_, _) = state {
+                let (code, cause) = unknown_cause(r);
+                return Some((
+                    (
+                        Route::unknown_with(kind, code, cause.to_string(), spans),
+                        deps,
+                    ),
+                    Winner::unknown((chosen.distance, rank(kind))),
+                ));
+            }
+        }
+    }
+    Some((
+        (Route::unknown(kind, why, spans), deps),
+        Winner::unknown((chosen.distance, rank(kind))),
+    ))
+}
+
 /// The route of one prefix from its candidates, in the order of
 /// [`order`]. The lowest distance with a candidate that resolves or that is
 /// unknown gives the route. An unknown candidate makes the route unknown
@@ -475,6 +560,12 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             .collect();
         i += level.len();
         let states: Vec<State> = level.iter().map(|c| state(c, table)).collect();
+        if table.rules.metric_before_age
+            && level.len() > 1
+            && let Some(choice) = by_metric(&level, &states, table)
+        {
+            return Some(choice);
+        }
         // A recursive discard changes the forwarding action of a BGP
         // candidate without changing its priority or protocol.
         let best_route_rank = level
@@ -647,7 +738,7 @@ pub fn installed_attributes(
             routes: &routes,
             trie: &trie,
             through_default: resolves.into(),
-            static_through_null: false,
+            rules: InstallRules::default(),
         };
         let selected = [false, true].into_iter().find_map(|through_default| {
             select(list, &table(through_default))
@@ -682,7 +773,7 @@ pub fn installed_attributes(
 /// one becomes unknown. `through_default` holds the rules of the vendor
 /// profile for a gateway whose longest match is a default route.
 pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRules>) -> Fib {
-    install_ranked(candidates, through_default.into(), false).0
+    install_ranked(candidates, through_default.into(), InstallRules::default()).0
 }
 
 /// Like [`install`], with explicit control over whether static routes whose
@@ -693,7 +784,29 @@ pub fn install_with_null_static(
     through_default: impl Into<DefaultRules>,
     static_through_null: bool,
 ) -> Fib {
-    install_ranked(candidates, through_default.into(), static_through_null).0
+    install_ranked(
+        candidates,
+        through_default.into(),
+        InstallRules {
+            static_through_null,
+            ..InstallRules::default()
+        },
+    )
+    .0
+}
+
+/// Apply the platform's gateway resolution and inter-protocol tie rules.
+pub fn install_with_profile(
+    candidates: Vec<Candidate>,
+    through_default: impl Into<DefaultRules>,
+    platform: impl Into<Option<crate::Platform>>,
+) -> Fib {
+    install_ranked(
+        candidates,
+        through_default.into(),
+        InstallRules::of(platform.into()),
+    )
+    .0
 }
 
 /// Return the forwarding table and the selected administrative distances.
@@ -702,16 +815,16 @@ pub fn install_with_distances(
     candidates: Vec<Candidate>,
     through_default: impl Into<DefaultRules>,
 ) -> (Fib, BTreeMap<Prefix, u8>) {
-    install_with_null_static_distances(candidates, through_default.into(), false)
+    install_with_profile_distances(candidates, through_default.into(), None)
 }
 
 /// Retain the winning distances under the platform's static recursion rule.
-pub fn install_with_null_static_distances(
+pub fn install_with_profile_distances(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
-    static_through_null: bool,
+    platform: Option<crate::Platform>,
 ) -> (Fib, BTreeMap<Prefix, u8>) {
-    let (fib, priorities) = install_ranked(candidates, through_default, static_through_null);
+    let (fib, priorities) = install_ranked(candidates, through_default, InstallRules::of(platform));
     (
         fib,
         priorities
@@ -727,20 +840,20 @@ pub fn install_with_sources(
     candidates: Vec<Candidate>,
     through_default: impl Into<DefaultRules>,
 ) -> (Fib, BTreeMap<Prefix, InstalledSource>) {
-    install_with_null_static_sources(candidates, through_default.into(), false)
+    install_with_profile_sources(candidates, through_default.into(), None)
 }
 
 /// Retain the selected sources under the platform's static recursion rule.
-pub fn install_with_null_static_sources(
+pub fn install_with_profile_sources(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
-    static_through_null: bool,
+    platform: Option<crate::Platform>,
 ) -> (Fib, BTreeMap<Prefix, InstalledSource>) {
     let mut sources = BTreeMap::new();
     let (fib, _) = install_recording(
         candidates,
         through_default,
-        static_through_null,
+        InstallRules::of(platform),
         |p, kind, choice, deps| {
             sources.insert(
                 p,
@@ -760,20 +873,15 @@ pub fn install_with_null_static_sources(
 fn install_ranked(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
-    static_through_null: bool,
+    rules: InstallRules,
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
-    install_recording(
-        candidates,
-        through_default,
-        static_through_null,
-        |_, _, _, _| {},
-    )
+    install_recording(candidates, through_default, rules, |_, _, _, _| {})
 }
 
 fn install_recording(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
-    static_through_null: bool,
+    rules: InstallRules,
     mut record: impl FnMut(Prefix, RouteKind, Winner, BTreeSet<Prefix>),
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
@@ -805,7 +913,7 @@ fn install_recording(
             routes: &routes,
             trie: &trie,
             through_default,
-            static_through_null,
+            rules,
         };
         let mut updates: Vec<(Prefix, Option<(Installed, Winner)>)> = Vec::new();
         for &prefix in &dirty {
@@ -916,15 +1024,17 @@ fn install_recording(
                 let installed_prio = priority.get(prefix).copied();
                 let cand_hit = list.iter().any(|c| {
                     let cand_prio = (c.distance, rank(c.route.kind));
-                    installed_prio.is_none_or(|ip| cand_prio <= ip.priority)
-                        && c.gateways.iter().any(|gw| {
-                            gateway_touches_unsettled(
-                                *gw,
-                                *prefix,
-                                &closure_trie,
-                                through_default.of(c.route.kind, *prefix),
-                            )
-                        })
+                    installed_prio.is_none_or(|ip| {
+                        cand_prio <= ip.priority
+                            || (rules.metric_before_age && c.distance == ip.priority.0)
+                    }) && c.gateways.iter().any(|gw| {
+                        gateway_touches_unsettled(
+                            *gw,
+                            *prefix,
+                            &closure_trie,
+                            through_default.of(c.route.kind, *prefix),
+                        )
+                    })
                 });
                 if dep_hit || cand_hit {
                     unsettled.insert(*prefix);
@@ -1033,6 +1143,41 @@ mod tests {
                 assert_eq!(actual, code);
                 assert!(why.contains("missing distance"));
                 assert!(r.spans.contains(&span));
+            }
+        }
+    }
+
+    #[test]
+    fn frr_compares_equal_distance_routes_by_metric_then_arrival_order() {
+        let p = "203.0.113.0/24";
+        let bgp = RouteKind::Learned(RouteProtocol::Bgp);
+        let fixed = cand(p, 20, RouteKind::Static, &["static"]).with_metric(0);
+        let peer = cand(p, 20, bgp, &["peer"]).with_metric(0);
+        for platform in [
+            crate::Platform::FrrTraditional,
+            crate::Platform::FrrDatacenter,
+        ] {
+            for reverse in [false, true] {
+                for (a, b, expected) in [
+                    (0, 0, None),
+                    (0, 20, Some(RouteKind::Static)),
+                    (30, 20, Some(bgp)),
+                ] {
+                    let mut list = vec![fixed.clone().with_metric(a), peer.clone().with_metric(b)];
+                    if reverse {
+                        list.reverse();
+                    }
+                    let f = install_with_profile(list.clone(), false, platform);
+                    let route = get(&f, p).unwrap();
+                    if let Some(kind) = expected {
+                        assert_eq!(route.kind, kind);
+                        assert!(!unknown(&route));
+                    } else {
+                        assert!(unknown(&route), "{route:?}");
+                    }
+                    let control = install_with_profile(list, false, crate::Platform::Nxos);
+                    assert_eq!(get(&control, p).unwrap().kind, RouteKind::Static);
+                }
             }
         }
     }

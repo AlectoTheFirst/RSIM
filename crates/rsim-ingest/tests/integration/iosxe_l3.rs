@@ -3153,3 +3153,52 @@ fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
         }
     }
 }
+
+#[test]
+fn an_xe_default_exit_needs_its_gateway_and_a_resolved_neighbour() {
+    let config = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace(" zone-member security OUTSIDE\n", "")
+        .replace(" crypto map VPN\n", "")
+        .replace(" ip verify unicast source reachable-via rx\n", "");
+    for arp in [true, false] {
+        let mut observed = sections();
+        if !arp {
+            let text = include_str!("../fixtures/iosxe/arp.txt")
+                .lines()
+                .filter(|s| !s.starts_with("Internet  198.51.100.1 "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            observed = with_section("arp", &text);
+        }
+        let t = assemble(vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: observed,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let via = |dst: &str| only(&run(&t, "GigabitEthernet0/0/5", "192.0.2.200", dst, 443));
+        let (kind, steps) = via("203.0.113.100");
+        assert!(
+            has(&steps, "route 0.0.0.0/0 in VRF default via 198.51.100.1"),
+            "{steps:?}"
+        );
+        if arp {
+            assert_eq!(kind, VerdictKind::Exit, "{steps:?}");
+            let (kind, steps) = via("198.51.100.1");
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(
+                has(&steps, "no link on interface GigabitEthernet0/0/0"),
+                "{steps:?}"
+            );
+        } else {
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "198.51.100.1"), "{steps:?}");
+            assert!(!has(&steps, "exit at"), "{steps:?}");
+        }
+    }
+}

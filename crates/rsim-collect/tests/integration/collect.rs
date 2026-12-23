@@ -1926,3 +1926,77 @@ async fn a_manual_replacement_has_no_rows_before_its_first_collection() {
     e.c.run_cycle().await.unwrap();
     assert_eq!(latest(&e).devices["edge-a"].vendor, "unifi");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_old_links_section_makes_the_traffic_of_its_interfaces_unknown() {
+    use rsim_core::{Header, PROTO_TCP, VerdictKind};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::collected::Freshness;
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    let present = fixture("vyos/links.json");
+    for failed in [false, true, false] {
+        e.t.reply(
+            &d.id,
+            &command(&d, "links"),
+            if failed {
+                Err(TransportError::Timeout)
+            } else {
+                Ok(present.clone())
+            },
+        );
+        tokio::time::advance(MINUTE).await;
+        e.c.run_cycle().await.unwrap();
+        let snap = latest(&e);
+        let collected = rsim_ingest::collected::read(e.c.store(), &snap, "r1").unwrap();
+        assert_eq!(
+            collected.sections["links"].state,
+            if failed {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            }
+        );
+        assert_eq!(collected.links.is_empty(), failed);
+        assert_eq!(
+            collected
+                .unread_of("links")
+                .any(|r| r.interface.as_deref() == Some("eth0")),
+            failed
+        );
+        let estate = rsim_ingest::estate::build(e.c.store(), &snap).unwrap();
+        let twin = estate.builder.build().unwrap();
+        let h = Header::request(
+            "192.0.2.2".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        let a = Executor::new(&twin)
+            .run(
+                &Query::path(&twin, &h)
+                    .with_ingress("r1", "eth0")
+                    .without_reply(),
+            )
+            .unwrap();
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            if failed {
+                VerdictKind::Unknown
+            } else {
+                VerdictKind::Deliver
+            },
+            "{:?}",
+            b.steps
+        );
+        if failed {
+            assert!(
+                b.steps.iter().any(|s| s.reason.detail.contains("links")),
+                "{:?}",
+                b.steps
+            );
+        }
+    }
+}

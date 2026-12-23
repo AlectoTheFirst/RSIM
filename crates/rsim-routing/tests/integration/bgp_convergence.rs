@@ -1547,3 +1547,50 @@ fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
     assert_eq!(route.kind, ospf);
     assert!(route.unknown.is_none());
 }
+
+#[test]
+fn generated_router_orders_include_a_dispute_wheel_and_an_unsolvable_instance() {
+    // Relabel each witness independently of the random sample. The
+    // stable-assignment enumerator remains the oracle for each order.
+    let wheel = spp(&[
+        &[&[1, 0], &[1, 3, 0]],
+        &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
+        &[&[3, 2, 1, 0], &[3, 0], &[3, 2, 0]],
+    ]);
+    let unsolvable = spp(&[
+        &[&[1, 3, 0], &[1, 0]],
+        &[&[2, 1, 0], &[2, 0]],
+        &[&[3, 2, 0], &[3, 0]],
+    ]);
+    for a in 1..=3 {
+        for b in 1..=3 {
+            if a == b {
+                continue;
+            }
+            let ids = [0, a, b, 6 - a - b];
+            for (original, count) in [(&wheel, 1), (&unsolvable, 0)] {
+                let mut perm = vec![vec![]; 4];
+                for (u, paths) in original.perm.iter().enumerate() {
+                    perm[ids[u]] = paths
+                        .iter()
+                        .map(|p| p.iter().map(|v| ids[*v]).collect())
+                        .collect();
+                }
+                let s = Spp { perm };
+                let expected = spp_stable(&s);
+                assert_eq!(expected.len(), count);
+                let result = spp_lab(&s).run();
+                match only_group(&result) {
+                    Convergence::Converged { note: Some(note) } if count == 1 => {
+                        assert!(!note.wheel.is_empty());
+                        assert_eq!(spp_paths(&s, &result, None), expected[0]);
+                    }
+                    Convergence::NoConvergence { cycle } if count == 0 => {
+                        assert!(cycle.length >= 2 && !cycle.changing.is_empty())
+                    }
+                    other => panic!("router order {ids:?}: {other:?}"),
+                }
+            }
+        }
+    }
+}

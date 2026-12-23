@@ -8645,7 +8645,7 @@ fn mark_gateways(
     causes: &BTreeMap<IpAddr, String>,
     ext: Option<&crate::links::External>,
     col: Option<&Collected>,
-    internal_peers: Option<&BTreeSet<String>>,
+    internal_peers: Option<&BTreeMap<String, &'static str>>,
 ) {
     use rsim_functions::{Egress, EgressMode, ExitMark, RouteLookup};
     let Some(vrf) = &profile.default_vrf else {
@@ -8720,24 +8720,20 @@ fn mark_gateways(
             let parent = interface
                 .split_once('.')
                 .map_or(interface, |(port, _)| port);
-            let internal = [interface, parent].iter().any(|port| {
-                internal_peers.is_some_and(|ports| ports.contains(*port))
-                    || ext.is_some_and(|e| {
-                        e.peers.get(*port).is_some_and(|v| !v.is_empty())
-                            || e.bridge_links.contains(*port)
+            let internal = [interface, parent].into_iter().find_map(|port| {
+                internal_peers
+                    .and_then(|ports| ports.get(port))
+                    .copied()
+                    .or_else(|| {
+                        ext.is_some_and(|e| {
+                            e.peers.get(port).is_some_and(|v| !v.is_empty())
+                                || e.bridge_links.contains(port)
+                        })
+                        .then_some("internal neighbour observed, link unresolved")
                     })
             });
-            if internal {
-                let cause = low
-                    .notes
-                    .iter()
-                    .find(|note| {
-                        note.starts_with(&format!("{interface}: ")) && note.ends_with("no link")
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!("{interface}: internal neighbour observed, link unresolved")
-                    });
+            if let Some(why) = internal {
+                let cause = format!("{interface}: {why}");
                 for ip in std::mem::take(&mut external) {
                     unavailable.insert(ip, cause.clone());
                 }
@@ -9398,10 +9394,7 @@ fn igp_tables(
                 fib.through_default,
                 crate::bgp_build::bgp_distance(platform),
             );
-            t.static_through_null = matches!(
-                platform,
-                rsim_routing::Platform::FrrTraditional | rsim_routing::Platform::FrrDatacenter
-            );
+            t.platform = Some(platform);
             t.ospf = routes.metrics().into_iter().collect();
             t.ospf_types = routes.route_types().into_iter().collect();
             t.ospf_tags = routes.tags().into_iter().collect();
@@ -9716,15 +9709,18 @@ fn vyos_statics(routes: &[vyos::config::StaticRoute]) -> Vec<ospf_inputs::Static
         let Ok(prefix) = r.prefix.parse::<Prefix>() else {
             continue;
         };
-        let hop = |key: String, gateway, interface, discard| ospf_inputs::StaticHop {
-            vrf: "default".to_string(),
-            prefix,
-            gateway,
-            interface,
-            distance: r.distances.get(&key).copied().unwrap_or(1),
-            discard,
-            unread: !r.unhandled.is_empty(),
-        };
+        let hop =
+            |key: String, gateway, interface, discard| ospf_inputs::StaticHop {
+                vrf: "default".to_string(),
+                prefix,
+                gateway,
+                interface,
+                distance: r.distances.get(&key).copied().unwrap_or_else(|| {
+                    vyos::lower::PLATFORM.distance(rsim_routing::Origin::Static)
+                }),
+                discard,
+                unread: !r.unhandled.is_empty(),
+            };
         let before = out.len();
         for g in &r.gateways {
             let gateway = g.parse().ok();
@@ -11452,6 +11448,78 @@ mod collected_route_tests {
                 span: row_span("r1", "routes", "b1", 9),
             }],
             ..Collected::default()
+        }
+    }
+
+    #[test]
+    fn only_a_selected_default_on_the_same_interface_can_identify_the_gateway() {
+        let ip = "198.51.100.2".parse().unwrap();
+        let prefix = "0.0.0.0/0".parse().unwrap();
+        let hop = rsim_functions::RouteNextHop {
+            interface: rsim_core::InterfaceId::new("Ethernet1/2"),
+            gateway: Some(ip),
+            next: rsim_core::FunctionId::new("r1/out/Ethernet1/2"),
+        };
+        let observed = |record| {
+            observed_gateway(
+                &Collected {
+                    routes: vec![record],
+                    ..Default::default()
+                },
+                "default",
+                prefix,
+                &rsim_functions::Fib::new(),
+                &hop,
+                ip,
+                true,
+            )
+        };
+        let mut record = row("default", "0.0.0.0/0", "static", Some("198.51.100.2"), 0);
+        record.interface = Some("Eth1/2".into());
+        assert!(observed(record.clone()));
+        for wrong in [
+            RouteRow {
+                vrf: "BLUE".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                prefix: "::/0".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                prefix: "198.18.0.0/15".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: Some("198.51.100.3".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: Some("198.51.100.2%BLUE".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: None,
+                ..record.clone()
+            },
+            RouteRow {
+                interface: Some("Eth1/3".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                selected: false,
+                ..record.clone()
+            },
+            RouteRow {
+                active: Some(false),
+                ..record.clone()
+            },
+            RouteRow {
+                kind: Some("blackhole".into()),
+                ..record
+            },
+        ] {
+            assert!(!observed(wrong.clone()), "{wrong:?}");
         }
     }
 

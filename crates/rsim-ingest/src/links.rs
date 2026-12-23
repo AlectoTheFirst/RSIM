@@ -1028,7 +1028,7 @@ pub struct Joined {
     pub devices: BTreeMap<String, External>,
     /// A neighbour observation can identify an internal device without
     /// proving its port. It cannot create a link or prove an outside exit.
-    pub(crate) internal_peers: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) internal_peers: BTreeMap<String, BTreeMap<String, &'static str>>,
     /// Reciprocal member observations on confirmed logical links.
     pub member_links: BTreeMap<(String, String), (String, String)>,
     pub notes: BTreeMap<String, Vec<String>>,
@@ -1364,10 +1364,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         .as_deref()
                         .is_some_and(|name| name_owners.contains_key(name))
                 {
+                    let why = if !s.port_macs.contains_key(&port) && !s.entries.contains_key(&port)
+                    {
+                        "internal neighbour observed, no MAC for the local port"
+                    } else {
+                        "internal neighbour observed, link unresolved"
+                    };
                     out.internal_peers
                         .entry(d.clone())
                         .or_default()
-                        .insert(port.clone());
+                        .insert(port.clone(), why);
                 }
                 if !identified
                     && ambiguous
