@@ -21,8 +21,8 @@ use super::reader::{
     Account, Connection, CustomerTag, EdgeDevice, EdgeInterface, End, EndKind, Port,
 };
 
-/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`
-/// and the enum `EquinixStatus` of the Fabric v4 OpenAPI document.
+/// Terminal connection states. HST also recognises legacy `DELETED` here.
+/// The operation's Equinix status is a separate field.
 pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
 
 /// The scenario inputs for the lowering of an account.
@@ -443,7 +443,8 @@ pub fn lower_with(
     }
     for d in &account.edge_devices {
         for i in &d.interfaces {
-            if i.fallback_conflict.is_none()
+            if d.conflict.is_none()
+                && i.fallback_conflict.is_none()
                 && i.operation_conflict.is_none()
                 && i.operation_status
                     .as_deref()
@@ -979,6 +980,27 @@ pub fn lower_with(
             );
             continue;
         }
+        if !account.connections_read && reason.is_none() && port_legs.is_empty() {
+            let why = "Fabric connections not collected".to_string();
+            out.functions.push(Arc::new(rsim_functions::HostPort {
+                meta: Meta::new(fid(device, &gate), device, profile).with_span(p.span.clone()),
+                port: PortId::new(&port),
+                state: rsim_functions::PortState::NotCollected(why.clone()),
+                addresses: Vec::new(),
+                next: None,
+                table: Default::default(),
+            }));
+            out.ports.insert(
+                p.uuid.clone(),
+                PortPlan {
+                    name: p.name.clone(),
+                    reason: Some(why),
+                    legs: port_legs,
+                    span: p.span.clone(),
+                },
+            );
+            continue;
+        }
         let mut rules: Vec<Rule<RuleAction>> = port_legs
             .iter()
             .map(|l| {
@@ -993,6 +1015,9 @@ pub fn lower_with(
             })
             .collect();
         let last = reason.clone().unwrap_or_else(|| {
+            if !account.connections_read {
+                return "Fabric connections not collected".into();
+            }
             format!(
                 "no circuit for the frame tags on the Fabric port {}",
                 p.name

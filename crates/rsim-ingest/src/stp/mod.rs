@@ -30,6 +30,12 @@ pub(crate) fn push_entries(table: &mut crate::coverage::Table) {
         "spanning-tree mst configuration/instance * vlan ..",
         "spanning-tree mst * priority *",
         "spanning-tree extend system-id",
+        "no spanning-tree vlan *",
+        "spanning-tree logging",
+        "spanning-tree pathcost method long",
+        "spanning-tree pathcost method short",
+        "spanning-tree portfast bpduguard default",
+        "spanning-tree loopguard default",
         "spanning-tree priority *",
         "spanning-tree vlan * priority *",
         "interface */spanning-tree cost *",
@@ -78,8 +84,10 @@ struct Node {
 
 #[derive(Default)]
 pub(crate) struct Network {
+    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::nxos::state::ChannelRate>,
     observations: BTreeMap<String, Arc<Evidence>>,
     nodes: BTreeMap<Key, Node>,
+    islands: BTreeMap<Key, String>,
 }
 
 fn gap(kind: Kind, detail: &'static str, spans: &[SourceSpan]) -> Issue {
@@ -465,9 +473,15 @@ impl Network {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
         let mut mode = None;
-        let mut mst_region: Option<&Option<cisco::MstRegion>> = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
+            if obs.mode == Mode::Mst {
+                return Err(gap(
+                    Kind::UnsupportedMst,
+                    "MST instance calculation",
+                    &obs.spans,
+                ));
+            }
             let node = self
                 .nodes
                 .get(key)
@@ -481,13 +495,6 @@ impl Network {
                     "mixed spanning tree modes",
                     &obs.spans,
                 ));
-            }
-            if obs.mode == Mode::Mst
-                && mst_region
-                    .replace(&obs.mst_region)
-                    .is_some_and(|prev| *prev != obs.mst_region)
-            {
-                return Err(gap(Kind::Unsupported, "different MST regions", &obs.spans));
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
@@ -503,7 +510,7 @@ impl Network {
             }
             bridges.insert(device.clone(), obs.bridge);
             for (name, (far, link)) in &node.links {
-                let row = self.observations[device].port(*vlan, name)?;
+                let mut row = self.observations[device].port(*vlan, name)?;
                 if row.edge || (!row.observed && scenario.is_none()) {
                     return Err(gap(
                         Kind::Missing,
@@ -515,11 +522,19 @@ impl Network {
                     && change.stp.reduced(name)
                     && !row.configured_cost
                 {
-                    return Err(gap(
-                        Kind::Missing,
-                        "port channel eligibility or cost is unknown",
-                        &row.spans,
-                    ));
+                    let measured = self.reduced_rates.get(&(device.clone(), name.clone()));
+                    let Some((rate, cost)) = measured.and_then(|rate| {
+                        let cost = rate.path_cost(self.observations[device].long_cost)?;
+                        (obs.mode == Mode::RapidPvst).then_some((rate, cost))
+                    }) else {
+                        return Err(gap(
+                            Kind::Missing,
+                            "port channel eligibility or cost is unknown",
+                            &row.spans,
+                        ));
+                    };
+                    row.cost = cost;
+                    row.spans.extend_from_slice(&rate.spans);
                 }
                 let mut spans = obs.spans.clone();
                 spans.extend(row.spans);
@@ -611,6 +626,39 @@ impl Network {
             }
         }
         Ok(tree)
+    }
+
+    /// Validate only components that can carry routed adjacencies. Retain
+    /// the first bridge name as their identity across unchanged layers.
+    pub(crate) fn validate_islands(&mut self, svis: &BTreeSet<Key>) {
+        let mut seen = BTreeSet::new();
+        for (seed, node) in &self.nodes {
+            if seen.contains(seed) || (node.routed.is_empty() && !svis.contains(seed)) {
+                continue;
+            }
+            let keys = self.component(seed.clone(), &mut seen);
+            if let Ok(tree) = self.calculate(&keys, None)
+                && let Some(first) = tree.costs.keys().next()
+            {
+                for key in keys {
+                    self.islands.insert(key, first.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observed(&self, device: &str) -> bool {
+        self.observations.contains_key(device)
+    }
+
+    pub(crate) fn island(&self, device: &str, vlan: u16, port: Option<&str>) -> Option<Key> {
+        let key = (vlan, device.to_owned());
+        if let Some(port) = port
+            && !self.nodes.get(&key)?.routed.contains_key(port)
+        {
+            return None;
+        }
+        Some((vlan, self.islands.get(&key)?.clone()))
     }
 
     /// Validate each old component once. A split inherits its parent's
@@ -721,11 +769,15 @@ impl Network {
 }
 
 impl Issue {
+    pub(crate) fn is_mst_instance(&self) -> bool {
+        self.kind == Kind::UnsupportedMst
+    }
+
     pub(crate) fn description(&self) -> String {
         let kind = match self.kind {
             Kind::Missing => "missing evidence",
             Kind::Contradiction => "conflicting evidence",
-            Kind::Unsupported => "unsupported",
+            Kind::Unsupported | Kind::UnsupportedMst => "unsupported",
             Kind::Limit => "resource limit",
         };
         format!("{kind}: {}", self.detail)

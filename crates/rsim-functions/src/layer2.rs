@@ -122,6 +122,8 @@ pub enum TagAction {
 /// The reading of the outer tag of a frame at a port.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagRules {
+    /// Carry unmatched tags unchanged through a VLAN-unaware bridge.
+    pub transparent: bool,
     /// The TPIDs of a VLAN tag. A frame with another TPID is `Unknown`.
     pub tpids: BTreeSet<u16>,
     /// The VLAN of the untagged frames, when the port has one.
@@ -152,6 +154,7 @@ impl TagRules {
     /// TPID, each tagged frame is `Unknown`.
     pub fn not_known(tpids: &[u16], native_vlan: Option<u16>) -> Self {
         TagRules {
+            transparent: false,
             tpids: tpids.iter().copied().collect(),
             native_vlan,
             native_tagged: TagAction::Unknown(
@@ -760,6 +763,12 @@ impl NetFunction for PortIngress {
                 );
                 rest = s.unmatched;
             }
+            if self.tags.transparent
+                && let Some(bd) = &self.native
+            {
+                to(rest, bd, "without VLAN filtering".into(), out);
+                return two.empty();
+            }
             rest
         };
         with_two_tags(&self.meta, input, &c, state, stacked, |input| {
@@ -806,6 +815,12 @@ impl NetFunction for PortIngress {
                     state,
                 ),
             );
+            if self.tags.transparent
+                && let Some(bd) = &self.native
+            {
+                to(rest, bd, "without VLAN filtering".into(), &mut out);
+                return out;
+            }
             let untagged = other_tags(
                 &self.meta,
                 &self.tags,
@@ -1022,6 +1037,7 @@ struct MacDomain {
 /// interned in sorted order, so 2 tables with the same entries are equal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacTables {
+    unresolved_local: BTreeMap<BridgeDomainId, Vec<(Prefix, String, SourceSpan)>>,
     direct: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     domains: BTreeMap<BridgeDomainId, MacDomain>,
     conflicts: BTreeMap<BridgeDomainId, BTreeSet<Mac>>,
@@ -1062,6 +1078,7 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
             })
             .collect();
         MacTables {
+            unresolved_local: BTreeMap::new(),
             direct: BTreeMap::new(),
             domains,
             conflicts: BTreeMap::new(),
@@ -1079,6 +1096,16 @@ impl From<BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
 }
 
 impl MacTables {
+    /// Local addresses with no observed MAC. On a lookup miss the bridge
+    /// might itself accept this destination instead of flooding it.
+    pub fn with_unresolved_local(
+        mut self,
+        addresses: BTreeMap<BridgeDomainId, Vec<(Prefix, String, SourceSpan)>>,
+    ) -> Self {
+        self.unresolved_local = addresses;
+        self
+    }
+
     /// Keep a port's original egress for domains outside a new gate.
     /// Key by next function so that a policy overriding an egress still runs.
     pub fn with_direct(
@@ -1352,6 +1379,23 @@ impl NetFunction for MacLookup {
             } else {
                 (input.clone(), input.empty())
             };
+            let mut rest = rest;
+            for (p, reason, span) in self.tables.unresolved_local.get(bd).into_iter().flatten() {
+                let s = rest.split_prefix(AddrField::Dst, *p);
+                push_nonempty(
+                    &mut out,
+                    self.meta
+                        .unknown(
+                            s.matched.union(&s.uncertain),
+                            ReasonCode::UnknownAttribute,
+                            reason.clone(),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(vec![span.clone()]),
+                );
+                rest = s.unmatched;
+            }
             push_nonempty(
                 &mut out,
                 self.meta.forward(
@@ -1540,6 +1584,8 @@ impl PortPeer {
 /// the target.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortEgress {
+    /// Preserve any tags of the native domain of a VLAN-unaware bridge.
+    pub transparent: bool,
     pub meta: Meta,
     pub port: PortId,
     pub native: Option<BridgeDomainId>,
@@ -1643,19 +1689,23 @@ impl NetFunction for PortEgress {
                         state,
                     )];
                 };
-                let pop = tag.is_none() && self.stacked.contains(bd);
+                let preserve = self.transparent && self.native.as_ref() == Some(bd);
+                let pop = !preserve && tag.is_none() && self.stacked.contains(bd);
                 let link = if pop {
                     MtuCondition::TagPopLink(self.mtu)
                 } else {
                     MtuCondition::Link(self.mtu)
                 };
-                let set = if pop {
+                let set = if preserve {
+                    input.clone()
+                } else if pop {
                     input.pop_vlan()
                 } else {
                     input.set_vlan(tag)
                 };
                 let shown = match tag {
                     Some(t) => t.text(),
+                    None if preserve => "without VLAN filtering".to_string(),
                     None if pop => "with the outer tag removed".to_string(),
                     None => "untagged".to_string(),
                 };
@@ -2513,6 +2563,7 @@ mod tests {
             tpid: 0x88a8,
         };
         let f = PortEgress {
+            transparent: false,
             stacked: Default::default(),
             mtu: None,
             meta: test_meta("sw1/port/1/out"),
@@ -2690,6 +2741,7 @@ mod tests {
     fn a_port_egress_gives_1_branch_for_each_endpoint() {
         let bd = BridgeDomainId::new("sw1/vlan/20");
         let egress = PortEgress {
+            transparent: false,
             meta: test_meta("sw1/port/2/out"),
             port: PortId::new("port/2"),
             tagged: BTreeMap::new(),
@@ -2836,6 +2888,7 @@ mod tests {
 
         let egress =
             |native: Option<BridgeDomainId>, stacked: BTreeSet<BridgeDomainId>| PortEgress {
+                transparent: false,
                 meta: test_meta("sw1/port/2/out"),
                 port: PortId::new("port/2"),
                 tagged: if native.is_some() {

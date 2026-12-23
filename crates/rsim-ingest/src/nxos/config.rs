@@ -83,6 +83,8 @@ pub struct Interface {
     pub vlan_mapping_enabled: bool,
     /// The port channel of a member port.
     pub channel_group: Option<u32>,
+    /// An active or passive LACP member. NX-OS defaults to static mode.
+    pub lacp: bool,
     /// Configured `lacp min-links <N>` on a port-channel interface.
     pub min_links: Option<u32>,
     /// The HSRP and VRRP groups.
@@ -92,6 +94,8 @@ pub struct Interface {
     pub fhrp_unread: Vec<(&'static str, Lines)>,
     /// The vPC role of a port channel.
     pub vpc: Option<VpcPort>,
+    /// The command that assigns the vPC role, within the interface stanza.
+    pub vpc_lines: Option<Lines>,
     /// True with `ip forward`: the interface routes with no address of its
     /// own, for example the SVI of a layer 3 VNI.
     pub ip_forward: bool,
@@ -292,6 +296,9 @@ pub enum OptionArgs {
 #[derive(Clone, Copy, Debug)]
 pub struct AceWords {
     pub permit_later: bool,
+    /// Multiple bare TCP flags match if any one is set. Otherwise their
+    /// union is only an upper bound until the profile settles the syntax.
+    pub bare_flags_any: bool,
     /// The options that narrow the match set of the entry.
     pub narrow: &'static [(&'static str, OptionArgs)],
     /// The options that change neither the match set nor the action.
@@ -382,6 +389,7 @@ fn flag_options(words: &[&str]) -> Option<Vec<rsim_core::FlagsCond>> {
 pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWords) {
     e.permit_later = known.permit_later;
     let tcp = e.protocol == "tcp" || e.protocol == "6";
+    let mut signed_flags = false;
     while let Some(word) = w.get(i) {
         if *word == "established" && tcp {
             e.established = true;
@@ -404,11 +412,13 @@ pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWord
                 && let Some(n) = option.get(1).and_then(|value| dscp_value(value))
             {
                 e.dscp = Some(n);
-            } else if tcp
-                && e.tcp_flags.is_empty()
-                && let Some(flags) = flag_options(option)
-            {
-                e.tcp_flags = flags;
+            } else if tcp && let Some(flags) = flag_options(option) {
+                let signed = matches!(*word, "match-all" | "match-any");
+                if !e.tcp_flags.is_empty() && (!known.bare_flags_any || signed_flags || signed) {
+                    e.unhandled.extend(option.iter().map(|x| (*x).to_string()));
+                }
+                signed_flags |= signed;
+                e.tcp_flags.extend(flags);
             } else {
                 e.unhandled.extend(option.iter().map(|x| (*x).to_string()));
             }
@@ -580,9 +590,13 @@ pub struct Config {
     pub vpc_domain: Option<VpcDomain>,
     /// The masked `vlan` lines whose list the handler cannot read.
     pub unreadable_vlans: Vec<String>,
+    /// A disabled VLAN tree cannot supply bridge roles in a scenario.
+    pub disabled_trees: Vec<(u16, u16, Lines)>,
     /// `Some(true)` with `system default switchport`, `Some(false)` with
     /// `no system default switchport`.
     pub default_switchport: Option<bool>,
+    /// System SVI autostate setting, overridden by an interface line.
+    pub default_autostate: Option<bool>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -645,6 +659,12 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         let w = words(&s.key);
         match w.as_slice() {
             ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
+            ["no", "spanning-tree", "vlan", list] => {
+                let ranges = vlan_list(list).unwrap_or_else(|| vec![(1, 4094)]);
+                cfg.disabled_trees
+                    .extend(ranges.into_iter().map(|(a, b)| (a, b, Lines::of(s))));
+                r.mark(s);
+            }
             ["interface", name] if name.to_ascii_lowercase().starts_with("nve") => {
                 cfg.nve = Some(nve(&mut r, s, name));
             }
@@ -871,6 +891,11 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["vlan", dot1q, "tag", "native", ..] if dot1q.eq_ignore_ascii_case("dot1q") => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
             }
+            ["system", "default", "interface-vlan", "autostate"]
+            | ["no", "system", "default", "interface-vlan", "autostate"] => {
+                r.mark(s);
+                cfg.default_autostate = Some(w[0] != "no");
+            }
             ["system", "default", "switchport"] => {
                 r.mark(s);
                 cfg.default_switchport = Some(true);
@@ -951,6 +976,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
         let lines = Lines::of(c);
         let handled = match words(&c.key).as_slice() {
             ["spanning-tree", ..] => r.table.state(&[&s.key, &c.key]) == State::Handled,
+            // The scenario applies the effective SVI setting in Plan::svi_down.
+            ["autostate"] | ["no", "autostate"] if super::layer2::svi_vlan(&i.name).is_some() => {
+                true
+            }
             ["shutdown"] => {
                 i.admin_up = Some(false);
                 true
@@ -1030,10 +1059,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
-            ["channel-group", n, ..] => {
-                match n.parse() {
-                    Ok(n) => i.channel_group = Some(n),
-                    Err(_) => i.unhandled.push(r.table.report_key(&c.key)),
+            ["channel-group", n, options @ ..] => {
+                let mode = options.strip_prefix(&["force"]).unwrap_or(options);
+                match (n.parse(), mode) {
+                    (Ok(group), [] | ["mode", "on" | "active" | "passive"]) => {
+                        i.channel_group = Some(group);
+                        i.lacp = matches!(mode, ["mode", "active" | "passive"]);
+                    }
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true
             }
@@ -1044,23 +1077,31 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
-            ["hsrp", "version", _] => true,
+            ["hsrp", "version", _] | ["hsrp", "bfd" | "use-bia"] => true,
             ["description", ..] => {
                 i.description = Some((description_text(&c.key), lines));
                 true
             }
             ["vpc", "peer-link"] => {
                 i.vpc = Some(VpcPort::PeerLink);
+                i.vpc_lines = Some(lines);
                 true
             }
             ["vpc", n] => {
                 match n.parse() {
-                    Ok(n) => i.vpc = Some(VpcPort::Member(n)),
+                    Ok(n) => {
+                        i.vpc = Some(VpcPort::Member(n));
+                        i.vpc_lines = Some(lines);
+                    }
                     Err(_) => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true
             }
             [kind @ ("hsrp" | "vrrp"), n] => {
+                let Ok(group) = n.parse() else {
+                    i.unhandled.push(r.table.report_key(&c.key));
+                    continue;
+                };
                 let kind = if *kind == "hsrp" {
                     FhrpKind::Hsrp
                 } else {
@@ -1068,7 +1109,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 };
                 let mut g = Fhrp {
                     kind,
-                    group: n.parse().unwrap_or(u32::MAX),
+                    group,
                     vip: None,
                     lines,
                 };
@@ -1549,7 +1590,7 @@ pub(crate) fn static_route(vrf: &str, w: &[&str], lines: Lines) -> StaticRoute {
         prefix: String::new(),
         interface: None,
         next_hop: None,
-        preference: 1,
+        preference: rsim_routing::Platform::Nxos.distance(rsim_routing::Origin::Static),
         tag: None,
         unhandled: Vec::new(),
         lines,

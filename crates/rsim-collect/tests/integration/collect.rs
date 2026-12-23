@@ -1801,9 +1801,14 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
     assert!(v4.iter().all(|r| !r.prefix.text().contains(':')));
     let twin = commands::load_store(folder).unwrap();
     let frame = tables::frame(&twin, tables::def("routes").unwrap()).unwrap();
-    assert_eq!(frame.len(), 4);
-    assert!((0..4).any(|i| frame.value(i, 2) == "0.0.0.0/0" && frame.integer(i, 6) == Some(5)));
-    assert!((0..4).any(|i| frame.value(i, 2) == "2001:db8:1::/64"));
+    // The operator's current routes follow the twin. The raw store above
+    // still has the fourth row for historical inspection.
+    assert_eq!(frame.len(), v4.len());
+    assert!(
+        (0..frame.len())
+            .any(|i| frame.value(i, 2) == "0.0.0.0/0" && frame.integer(i, 6) == Some(5))
+    );
+    assert!((0..frame.len()).all(|i| frame.value(i, 2) != "2001:db8:1::/64"));
 
     set(&t, &d, "routes_ipv6", br#"{"default":{}}"#.to_vec());
     tokio::time::advance(MINUTE).await;
@@ -1925,4 +1930,297 @@ async fn a_manual_replacement_has_no_rows_before_its_first_collection() {
     e.c.request(["edge-a".to_string()]);
     e.c.run_cycle().await.unwrap();
     assert_eq!(latest(&e).devices["edge-a"].vendor, "unifi");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_links_section_makes_the_traffic_of_its_interfaces_unknown() {
+    use rsim_core::{Header, PROTO_TCP, VerdictKind};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::collected::Freshness;
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    let present = fixture("vyos/links.json");
+    for failed in [false, true, false] {
+        e.t.reply(
+            &d.id,
+            &command(&d, "links"),
+            if failed {
+                Err(TransportError::Timeout)
+            } else {
+                Ok(present.clone())
+            },
+        );
+        tokio::time::advance(MINUTE).await;
+        e.c.run_cycle().await.unwrap();
+        let snap = latest(&e);
+        let collected = rsim_ingest::collected::read(e.c.store(), &snap, "r1").unwrap();
+        assert_eq!(
+            collected.sections["links"].state,
+            if failed {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            }
+        );
+        assert_eq!(collected.links.is_empty(), failed);
+        assert_eq!(
+            collected
+                .unread_of("links")
+                .any(|r| r.interface.as_deref() == Some("eth0")),
+            failed
+        );
+        let estate = rsim_ingest::estate::build(e.c.store(), &snap).unwrap();
+        let twin = estate.builder.build().unwrap();
+        let h = Header::request(
+            "192.0.2.2".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        let a = Executor::new(&twin)
+            .run(
+                &Query::path(&twin, &h)
+                    .with_ingress("r1", "eth0")
+                    .without_reply(),
+            )
+            .unwrap();
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            if failed {
+                VerdictKind::Unknown
+            } else {
+                VerdictKind::Deliver
+            },
+            "{:?}",
+            b.steps
+        );
+        if failed {
+            assert!(
+                b.steps.iter().any(|s| s.reason.detail.contains("links")),
+                "{:?}",
+                b.steps
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dynamic_default_uses_only_the_current_route_table_of_its_family() {
+    use rsim_core::{Header, PROTO_TCP, ReasonCode};
+    use rsim_engine::{Executor, Query};
+    use serde_json::json;
+    for (access, v6) in [
+        ("dhcp", false),
+        ("dhcpv6", true),
+        ("pppoe", false),
+        ("pppoe", true),
+    ] {
+        let d = vyos("r1");
+        let mut e = env(vec![d.clone()], Limits::default());
+        let mut interfaces =
+            json!({"ethernet":{"eth0":{"address":["192.0.2.1/24","2001:db8:1::1/64"]},"eth1":{}}});
+        let wan = if access == "pppoe" {
+            interfaces["pppoe"] =
+                json!({"pppoe0":{"source-interface":"eth1","ipv6":{"address":{"autoconf":{}}}}});
+            "pppoe0"
+        } else {
+            interfaces["ethernet"]["eth1"]["address"] = json!([access]);
+            "eth1"
+        };
+        set(
+            &e.t,
+            &d,
+            "config",
+            json!({"interfaces":interfaces,"system":{"host-name":"r1"}})
+                .to_string()
+                .into_bytes(),
+        );
+        set(&e.t, &d, "addresses", b"[]".to_vec());
+        set(&e.t, &d, "lldp", br#"{"lldp":[{}]}"#.to_vec());
+        let (family, other, prefix) = if v6 {
+            ("routes_ipv6", "routes_ipv4", "::/0")
+        } else {
+            ("routes_ipv4", "routes_ipv6", "0.0.0.0/0")
+        };
+        set(&e.t, &d, other, br#"{"default":{}}"#.to_vec());
+        let next = if access == "pppoe" {
+            json!({"interfaceName":wan,"directlyConnected":true,"active":true})
+        } else {
+            json!({"interfaceName":wan,"ip":if v6 {"fe80::a"}else{"198.51.100.254"},"active":true})
+        };
+        let full = json!({"default":{(prefix):[{"prefix":prefix,"protocol":"kernel","vrfName":"default","selected":true,"distance":0,"metric":0,"nexthops":[next]}]}});
+        for (i, expected) in [
+            ReasonCode::NotCollected,
+            ReasonCode::Routed,
+            ReasonCode::NotCollected,
+            ReasonCode::NoRoute,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match i {
+                1 => set(&e.t, &d, family, full.to_string().into_bytes()),
+                3 => set(&e.t, &d, family, br#"{"default":{}}"#.to_vec()),
+                _ => {
+                    e.t.reply(&d.id, &command(&d, family), Err(TransportError::Timeout))
+                }
+            }
+            tokio::time::advance(MINUTE).await;
+            let report = e.c.run_cycle().await.unwrap();
+            assert!(
+                report.extract_errors.is_empty(),
+                "{:?}",
+                report.extract_errors
+            );
+            let snap = latest(&e);
+            let device = &snap.devices["r1"];
+            let state = &device.section(family).unwrap().status;
+            assert_eq!(device.section(other).unwrap().status, SectionStatus::Fresh);
+            match i {
+                0 => assert!(matches!(state, SectionStatus::Missing { .. })),
+                2 => assert!(matches!(state, SectionStatus::Old { .. })),
+                _ => assert_eq!(state, &SectionStatus::Fresh),
+            }
+            let t = rsim_ingest::estate::build(e.c.store(), &snap)
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            for (ipv6, src, dst) in [
+                (false, "192.0.2.10", "203.0.113.9"),
+                (true, "2001:db8:1::10", "2001:db8:2::9"),
+            ] {
+                let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress("r1", "eth0")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let branch = a.branches().next().unwrap();
+                let step = branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "r1/route")
+                    .unwrap_or_else(|| panic!("{access} {family} {i} {dst} {:?}", branch.steps));
+                assert_eq!(
+                    step.reason.code,
+                    if v6 == ipv6 {
+                        expected
+                    } else {
+                        ReasonCode::NoRoute
+                    },
+                    "{access} {family} {i} {dst} {:?}",
+                    step.reason
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_empty_lldp_refutes_both_directions_but_missing_and_old_are_no_reply() {
+    use rsim_core::{Header, PROTO_TCP, ReasonCode, VerdictKind};
+    use rsim_engine::{Executor, Query};
+    use serde_json::json;
+    let mut e = env(vec![vyos("r1"), vyos("r2")], Limits::default());
+    let lldp = |peer: u8| {
+        json!({"lldp":[{"interface":[{
+        "name":"eth1","via":"LLDP","chassis":[{"id":[{"type":"mac","value":format!("00:00:5e:00:53:{peer}1")}],"name":[{"value":format!("r{peer}")}]}],
+        "port":[{"id":[{"type":"ifname","value":"eth1"}],"descr":[{"value":"eth1"}]}]
+    }]}]}).to_string().into_bytes()
+    };
+    for n in [1u8, 2] {
+        let d = vyos(&format!("r{n}"));
+        let peer = 3 - n;
+        let observe =
+            |key: &str, row: serde_json::Value| set(&e.t, &d, key, row.to_string().into_bytes());
+        observe(
+            "config",
+            json!({
+                "system":{"host-name":d.id},"service":{"lldp":{"interface":{"all":{}}}},
+                "interfaces":{"ethernet":{"eth0":{"address":[format!("192.0.2.{n}/32")]},"eth1":{"address":[format!("198.51.100.{n}/30")]}}}
+            }),
+        );
+        observe(
+            "links",
+            json!([
+                {"ifindex":1,"ifname":"eth0","flags":["UP","LOWER_UP"],"operstate":"UP","mtu":1500,"address":format!("00:00:5e:00:53:{n}0")},
+                {"ifindex":2,"ifname":"eth1","flags":["UP","LOWER_UP"],"operstate":"UP","mtu":1500,"address":format!("00:00:5e:00:53:{n}1")}
+            ]),
+        );
+        observe("addresses", json!([]));
+        observe(
+            "routes_ipv4",
+            json!({"default":{"198.51.100.0/30":[{"prefix":"198.51.100.0/30","protocol":"connected","selected":true,"distance":0,"metric":0,"nexthops":[{"directlyConnected":true,"interfaceName":"eth1","active":true}]}]}}),
+        );
+        observe("routes_ipv6", json!({"default":{}}));
+        observe(
+            "neighbours",
+            json!([{"dst":format!("198.51.100.{peer}"),"dev":"eth1","lladdr":format!("00:00:5e:00:53:{peer}1"),"state":["REACHABLE"]}]),
+        );
+        set(&e.t, &d, "lldp", lldp(peer));
+    }
+    let far = vyos("r2");
+    for i in 0..5 {
+        match i {
+            0 | 2 => {
+                e.t.reply("r2", &command(&far, "lldp"), Err(TransportError::Timeout))
+            }
+            3 => set(&e.t, &far, "lldp", br#"{"lldp":[{}]}"#.to_vec()),
+            _ => set(&e.t, &far, "lldp", lldp(1)),
+        }
+        tokio::time::advance(MINUTE).await;
+        e.c.run_cycle().await.unwrap();
+        let snap = latest(&e);
+        let status = &snap.devices["r2"].section("lldp").unwrap().status;
+        match i {
+            0 => assert!(matches!(status, SectionStatus::Missing { .. })),
+            2 => assert!(matches!(status, SectionStatus::Old { .. })),
+            _ => assert_eq!(status, &SectionStatus::Fresh),
+        }
+        let state = rsim_ingest::estate::build(e.c.store(), &snap).unwrap();
+        for n in ["r1", "r2"] {
+            assert_eq!(
+                state.links.contains_key(&(n.into(), "eth1".into())),
+                i != 3,
+                "cycle {i} {:?}",
+                state.notes
+            );
+        }
+        let t = state.builder.build().unwrap();
+        for n in [1u8, 2] {
+            let peer = 3 - n;
+            let h = Header::request(
+                format!("192.0.2.{n}").parse().unwrap(),
+                format!("198.51.100.{peer}").parse().unwrap(),
+                PROTO_TCP,
+            )
+            .with_src_port(40000)
+            .with_dst_port(443);
+            let q = Query::path(&t, &h)
+                .with_ingress(format!("r{n}"), "eth0")
+                .without_reply();
+            let a = Executor::new(&t).run(&q).unwrap();
+            let b = a.branches().next().unwrap();
+            assert_eq!(
+                b.verdict.kind(),
+                if i == 3 {
+                    VerdictKind::Unknown
+                } else {
+                    VerdictKind::Deliver
+                },
+                "{i} r{n} {:?}",
+                b.steps
+            );
+            if i == 3 {
+                assert_eq!(b.steps.last().unwrap().reason.code, ReasonCode::NoLink);
+            }
+        }
+    }
 }

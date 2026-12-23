@@ -242,3 +242,471 @@ fn a_new_source_address_cannot_inherit_an_outside_peers_acceptance() {
         }
     }
 }
+
+#[test]
+fn a_base_session_with_a_remote_as_that_the_far_end_does_not_present_carries_no_route() {
+    for expected in [64501, 64999] {
+        let config = fixture("x1-config.txt")
+            .replace("  remote-as 64501\n", &format!("  remote-as {expected}\n"));
+        let e = assemble(inputs_with(&fixture("n1-config.txt"), &config));
+        let valid = expected == 64501;
+        assert_eq!(sessions(&e).contains(&pair("n1", "x1")), valid);
+        assert!(sessions(&e).contains(&pair("x1", "x2")));
+        for device in ["x1", "x3"] {
+            assert_eq!(
+                installed(&e, device).contains(&"203.0.113.64/26".to_string()),
+                valid,
+                "{device}"
+            );
+        }
+        assert!(installed(&e, "x3").contains(&"192.0.2.64/27".to_string()));
+    }
+}
+
+#[test]
+fn a_closed_unpaired_peer_keeps_the_other_sessions_computed() {
+    let xr = fixture("x1-config.txt");
+    let start = xr.find(" neighbor 198.51.100.1\n").unwrap();
+    let end = xr.find(" neighbor 192.0.2.2\n").unwrap();
+    let config = format!("{}{}", &xr[..start], &xr[end..]);
+    for shutdown in ["    shutdown\n", ""] {
+        let n1 = fixture("n1-config.txt").replace(
+            "  neighbor 198.51.100.2\n",
+            &format!("  neighbor 198.51.100.2\n{shutdown}"),
+        );
+        let e = assemble(inputs_with(&n1, &config));
+        assert!(sessions(&e).contains(&pair("x1", "x2")));
+        assert!(!sessions(&e).contains(&pair("n1", "x1")));
+        assert!(gaps(&e).is_empty(), "{:?}", gaps(&e));
+        assert!(installed(&e, "x3").contains(&"192.0.2.64/27".to_string()));
+    }
+}
+
+#[test]
+fn a_filter_change_on_an_unrelated_device_leaves_a_multihop_session_decided() {
+    use rsim_ingest::session_check::{Changed, Check};
+    let e = assemble(with_x3_static("192.0.2.2/32 Te0/0/0/0"));
+    let bgp = e.bgp_routing.as_ref().unwrap();
+    let twin = e.builder.build().unwrap();
+    let changed = BTreeMap::from([(
+        "n9".into(),
+        Changed {
+            spans: vec![row_span("n9", "config", "b1", 0)],
+            own: false,
+        },
+    )]);
+    let checks = Check {
+        base: &twin,
+        now: &twin,
+        changed: &changed,
+        igp: &bgp.igp,
+        now_igp: &bgp.igp,
+        rules: &|_| None,
+        word: &|_, _| false,
+        bfd: &|_, _| false,
+    }
+    .sessions(&bgp.input.sessions);
+    assert!(bgp.input.sessions.iter().any(|s| s.b.device == "x3"));
+    assert!(checks.is_empty());
+}
+
+#[test]
+fn a_bfd_filter_applies_to_the_xr_neighbour_inheriting_fast_detect() {
+    let x1 = fixture("x1-config.txt")
+        .replace(
+            "router bgp 64502\n",
+            "router bgp 64502\n neighbor-group FAST\n  bfd fast-detect\n !\n",
+        )
+        .replace(
+            " neighbor 198.51.100.1\n",
+            " neighbor 198.51.100.1\n  use neighbor-group FAST\n",
+        );
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "x1".into(),
+        section: "config".into(),
+        text: "ipv4 access-list NO-BFD\n 10 deny udp any any eq 3784\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BFD ingress\n".into(),
+    });
+    let devices = inputs_with(&fixture("n1-config.txt"), &x1);
+    let s = assemble_scenario(devices, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap();
+    assert!(s.notes["x1"].iter().any(|n| {
+        n.contains("neighbor 198.51.100.1: the filters of the scenario take the session down")
+    }));
+    assert!(sessions(&s).contains(&pair("x1", "x2")));
+}
+
+fn nxos_ebgp_loopbacks(transport: &str) -> Vec<Input> {
+    nxos_ebgp_path([transport; 2], false)
+}
+
+fn nxos_ebgp_path(transports: [&str; 2], transit: bool) -> Vec<Input> {
+    let node = |i: usize| {
+        let other = 3 - i;
+        let transport = transports[i - 1];
+        let (network, local, gateway) = if transit && i == 2 {
+            (4, 6, 5)
+        } else {
+            (0, i, other)
+        };
+        let config = format!(
+            "hostname n{i}
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address 198.51.100.{local}/30
+  no shutdown
+interface loopback0
+  ip address 192.0.2.{i}/32
+ip route 192.0.2.{other}/32 198.51.100.{gateway}
+ip route 203.0.113.{i}/32 Null0
+router bgp 6450{i}
+  router-id 192.0.2.{i}
+  address-family ipv4 unicast
+    network 203.0.113.{i}/32
+  neighbor 192.0.2.{other}
+    remote-as 6450{other}
+    update-source loopback0
+{transport}    address-family ipv4 unicast
+"
+        );
+        let routes = [
+            (
+                format!("198.51.100.{network}/30"),
+                "direct",
+                None,
+                "Ethernet1/1",
+            ),
+            (
+                format!("198.51.100.{local}/32"),
+                "local",
+                None,
+                "Ethernet1/1",
+            ),
+            (format!("192.0.2.{i}/32"), "local", None, "loopback0"),
+            (
+                format!("192.0.2.{other}/32"),
+                "static",
+                Some(format!("198.51.100.{gateway}")),
+                "Ethernet1/1",
+            ),
+            (format!("203.0.113.{i}/32"), "static", None, "Null0"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(row, (prefix, protocol, gateway, interface))| RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.as_str().into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: gateway.as_deref().map(Into::into),
+            interface: Some(interface.into()),
+            kind: None,
+            active: None,
+            span: row_span(&format!("n{i}"), "routes", "b1", row as u64),
+            distance: None,
+            metric: None,
+        })
+        .collect();
+        Input::Nxos {
+            name: format!("n{i}"),
+            file: format!("n{i}/config"),
+            config: config.into_bytes(),
+            sections: BTreeMap::new(),
+            collected: Collected {
+                routes,
+                ..Collected::default()
+            },
+        }
+    };
+    let mut inputs = vec![node(1), node(2)];
+    if transit {
+        let routes = [
+            ("198.51.100.0/30", "direct", None, "Ethernet1/1"),
+            ("198.51.100.2/32", "local", None, "Ethernet1/1"),
+            ("198.51.100.4/30", "direct", None, "Ethernet1/2"),
+            ("198.51.100.5/32", "local", None, "Ethernet1/2"),
+            (
+                "192.0.2.1/32",
+                "static",
+                Some("198.51.100.1"),
+                "Ethernet1/1",
+            ),
+            (
+                "192.0.2.2/32",
+                "static",
+                Some("198.51.100.6"),
+                "Ethernet1/2",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (prefix, protocol, gateway, port))| RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: gateway.map(Into::into),
+            interface: Some(port.into()),
+            kind: None,
+            active: None,
+            span: row_span("transit", "routes", "b1", i as u64),
+            distance: None,
+            metric: None,
+        })
+        .collect();
+        inputs.push(Input::Nxos {
+            name: "transit".into(),
+            file: "transit/config".into(),
+            sections: BTreeMap::new(),
+            config: b"hostname transit
+interface Ethernet1/1
+  no switchport
+  ip address 198.51.100.2/30
+  no shutdown
+interface Ethernet1/2
+  no switchport
+  ip address 198.51.100.5/30
+  no shutdown
+ip route 192.0.2.1/32 198.51.100.1
+ip route 192.0.2.2/32 198.51.100.6
+"
+            .to_vec(),
+            collected: Collected {
+                routes,
+                ..Default::default()
+            },
+        });
+    }
+    inputs
+}
+
+#[test]
+fn an_explicit_nxos_override_allows_single_link_ebgp_loopbacks() {
+    for command in ["disable-connected-check", "ebgp-multihop 2"] {
+        let inputs = nxos_ebgp_loopbacks(&format!("    {command}\n"));
+        let e = assemble(inputs);
+        assert!(
+            sessions(&e).contains(&pair("n1", "n2")),
+            "{command}: {:?}",
+            e.notes
+        );
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains(command)),
+            "{command}: {:?}",
+            gaps(&e)
+        );
+        for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+            assert!(
+                installed(&e, device).contains(&remote.to_string()),
+                "{command}: {device} {:?}",
+                gaps(&e)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
+    let e = assemble(nxos_ebgp_loopbacks(""));
+    let b = e.bgp_routing.as_ref().unwrap();
+    assert!(
+        b.igp[&pair("n1", "default")]
+            .lookup(ip("192.0.2.2"))
+            .is_some()
+    );
+    assert!(sessions(&e).is_empty());
+    assert!(
+        b.changed
+            .iter()
+            .any(|x| x.cause.contains("connected reachability"))
+    );
+    assert!(installed(&e, "n2").is_empty());
+}
+
+#[test]
+fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
+    // n1 and n2 peer on their loopbacks via a non-BGP transit router.
+    // The connected check override leaves the default eBGP TTL of one.
+    let one = "    disable-connected-check\n";
+    let two = "    ebgp-multihop 2\n";
+    for (limits, up) in [
+        (["", two], false),
+        ([two, ""], false),
+        ([one, one], false),
+        ([one, two], false),
+        ([two, one], false),
+        ([two, two], true),
+    ] {
+        let inputs = nxos_ebgp_path(limits, true);
+        let verify = |e: &Estate| {
+            let b = e.bgp_routing.as_ref().unwrap();
+            assert!(b.igp.contains_key(&pair("transit", "default")));
+            assert_eq!(
+                sessions(e).contains(&pair("n1", "n2")),
+                up,
+                "{limits:?} {:?} {:?}",
+                b.changed,
+                gaps(e)
+            );
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                assert_eq!(
+                    installed(e, device).contains(&remote.to_string()),
+                    up,
+                    "{limits:?} {device} {:?}",
+                    gaps(e)
+                );
+                if !up {
+                    assert!(
+                        b.changed
+                            .iter()
+                            .any(|c| c.end.device == device && c.state.name() == "down"),
+                        "{:?}",
+                        b.changed
+                    );
+                }
+            }
+            assert!(
+                !gaps(e)
+                    .iter()
+                    .any(|g| g.contains("transport hop count not known")),
+                "{limits:?} {:?}",
+                gaps(e)
+            );
+        };
+        verify(&assemble(inputs.clone()));
+        verify(&scenario_of(inputs, &BTreeMap::new(), &[]).unwrap());
+    }
+}
+
+#[test]
+fn an_inherited_nxos_hop_limit_establishes_a_loopback_peer_across_a_router() {
+    let mut inputs = nxos_ebgp_path(["    inherit peer-session UNDERLAY\n"; 2], true);
+    for input in &mut inputs[..2] {
+        let Input::Nxos { config, .. } = input else {
+            unreachable!()
+        };
+        *config=std::str::from_utf8(config).unwrap().replace(
+            "  address-family ipv4 unicast\n    network",
+            "  template peer-session UNDERLAY\n    ebgp-multihop 2\n  address-family ipv4 unicast\n    network"
+        ).into_bytes();
+    }
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let e = assemble(inputs.clone());
+        assert!(sessions(&e).contains(&pair("n1", "n2")), "{:?}", gaps(&e));
+        for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+            assert!(
+                installed(&e, device).contains(&remote.to_string()),
+                "{device} {:?}",
+                gaps(&e)
+            );
+        }
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains("ebgp-multihop")),
+            "{:?}",
+            gaps(&e)
+        );
+    }
+}
+
+#[test]
+fn changing_an_inherited_nxos_ttl_needs_both_senders_to_reach_the_other_loopback() {
+    // An override disables the direct check, but TTL 1 expires at transit.
+    // Replace each sender's effective setting with a multihop template.
+    let devices = nxos_ebgp_path(["    disable-connected-check\n"; 2], true);
+    let tables = BTreeMap::new();
+    let twin = assemble(devices.clone()).builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let mut hashes = BTreeMap::new();
+    let mut edits = Vec::new();
+    for input in &devices[..2] {
+        let Input::Nxos { name, config, .. } = input else {
+            unreachable!()
+        };
+        hashes.insert((name.clone(), "config".into()), "base".into());
+        let text = std::str::from_utf8(config)
+            .unwrap()
+            .replace(
+                "  address-family ipv4 unicast\n    network",
+                "  template peer-session UNDERLAY\n    ebgp-multihop 2\n  address-family ipv4 unicast\n    network",
+            )
+            .replace("    disable-connected-check", "    inherit peer-session UNDERLAY");
+        edits.push(Layer::Source(SourcePatch::ReplaceSection {
+            device: name.clone(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text,
+        }));
+    }
+    for count in [0, 1, 2, 1, 0, 2] {
+        if count == 2 {
+            edits.reverse();
+        }
+        let layers = &edits[..count];
+        let full = estate::assemble_scenario(devices.clone(), &tables, &hashes, layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, devices.clone(), &tables, &hashes, layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        for e in [&full, &held] {
+            let up = count == 2;
+            assert_eq!(sessions(e).contains(&pair("n1", "n2")), up, "{:?}", gaps(e));
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                assert_eq!(
+                    installed(e, device).contains(&remote.to_string()),
+                    up,
+                    "{device} {:?}",
+                    gaps(e)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_undefined_nxos_policy_denies_redistribution_network_and_peer_updates_by_default() {
+    // NX-OS 10.6(3) documents the override as "action" in the CLI
+    // reference, and as "default-action" in the BGP guide.
+    for (command, policy, permit) in [
+        ("", "", false),
+        ("  no undefined-policy any action permit\n", "", false),
+        ("  undefined-policy any action permit\n", "", true),
+        ("  undefined-policy any default-action permit\n", "", true),
+        ("", "route-map FUTURE permit 10\n", true),
+        (
+            "  undefined-policy any action permit\n",
+            "route-map FUTURE deny 10\n",
+            false,
+        ),
+    ] {
+        for attachment in ["redistribute", "network", "out", "in"] {
+            let mut devices = nxos_ebgp_loopbacks("    disable-connected-check\n");
+            let Input::Nxos { config, .. } = &mut devices[0] else {
+                unreachable!()
+            };
+            let mut text = std::str::from_utf8(config).unwrap().replace(
+                "router bgp 64501\n",
+                &format!("{policy}router bgp 64501\n{command}"),
+            );
+            let network = "network 203.0.113.1/32";
+            text = match attachment {
+                "redistribute" => text.replace(network, "redistribute static route-map FUTURE"),
+                "network" => text.replace(network, &format!("{network} route-map FUTURE")),
+                direction => format!("{text}      route-map FUTURE {direction}\n"),
+            };
+            *config = text.into_bytes();
+            let e = assemble(devices);
+            assert!(sessions(&e).contains(&pair("n1", "n2")), "{:?}", gaps(&e));
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                let filtered = (device == "n1") == (attachment == "in");
+                assert_eq!(
+                    installed(&e, device).contains(&remote.to_string()),
+                    !filtered || permit,
+                    "{command:?} {policy:?} {attachment} {device} {:?}",
+                    gaps(&e),
+                );
+            }
+        }
+    }
+}

@@ -726,6 +726,8 @@ pub struct BgpPath {
     /// next hop on a connected subnet.
     pub igp_cost: u32,
     pub tag: Option<u32>,
+    /// Local redistribution metadata, never a BGP wire attribute.
+    pub(super) redistributed_distance: Option<u8>,
     /// A tag is local to this process. A missing redistribution tag can
     /// be unread even though tags are absent on the wire.
     pub tag_evidence: AttributeEvidence,
@@ -932,6 +934,7 @@ impl BgpPath {
             peer,
             igp_cost: 0,
             tag: None,
+            redistributed_distance: None,
             tag_evidence: AttributeEvidence::Known,
             attributes_collected: true,
             scalar_evidence: None,

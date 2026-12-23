@@ -187,6 +187,7 @@ describe("collapsing L2 flood copies", () => {
   const tplStep = tplBranch.steps[0]!;
 
   function floodBranch(index: number, port: string, count: number, verdictKind: string, bystanderDevice?: string): Branch {
+    const code = verdictKind === "unknown" ? "no_link" : verdictKind === "drop" ? "denied" : "delivered";
     const macStep: TraceStep = { ...tplStep, index: 0, device: "sw-01", function: "sw-01/mac", flood_copy: null };
     const floodStep: TraceStep = {
       ...tplStep,
@@ -203,7 +204,7 @@ describe("collapsing L2 flood copies", () => {
       function: bystanderDevice ? `${bystanderDevice}/mac` : `sw-01/${port}/out`,
       flood_copy: null,
       outcome: { kind: verdictKind, next: null, destination: null },
-      reason: { code: verdictKind, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
+      reason: { code, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
     };
     return {
       ...tplBranch,
@@ -212,10 +213,27 @@ describe("collapsing L2 flood copies", () => {
       verdict: {
         kind: verdictKind,
         destination: verdictKind === "deliver" ? { endpoint: "dst-host", device: null } : null,
-        reason: { code: verdictKind, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
+        reason: { code, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
       },
     };
   }
+
+  it("keeps the original reason codes and all raw paths when a complete flood is expanded", () => {
+    const copies = Array.from({length: 500}, (_, i) => {
+      const b = floodBranch(i, `port/${i + 1}`, 500, "unknown");
+      b.verdict.reason = { code: "no_link", detail: "no known host on port" };
+      return b;
+    });
+    const raw = { ...baseAnswer, branches: copies, replies: [] };
+    const grouped = collapseFloodAnswer(raw);
+    expect(grouped.floodBranchCount).toBe(500);
+    expect(grouped.hiddenCopies).toBe(499);
+    expect(tally(forwardPaths(grouped.answer).map(p => p.verdict.kind))).toEqual([["unknown", 1]]);
+    expect(tally(forwardPaths(raw).map(p => p.verdict.kind))).toEqual([["unknown", 500]]);
+    expect(grouped.answer.branches[0]!.verdict.reason?.code).toBe("no_link");
+    expect(grouped.answer.branches[0]!.steps.at(-1)!.reason.code).toBe("no_link");
+    expect(raw.branches[499]!.steps[1]!.flood_copy?.port).toBe("port/500");
+  });
 
   it("collapses dead-end unknown and bystander drop flood copies into one branch at the flood step", () => {
     const answer: Answer = {
@@ -236,7 +254,7 @@ describe("collapsing L2 flood copies", () => {
     expect(only.verdict.kind).toBe("unknown");
     expect(only.steps).toHaveLength(2);
     expect(only.steps[1]!.function).toBe("sw-01/flood");
-    expect(only.steps[1]!.reason).toEqual({ code: "flood", detail: "flooded across 4 ports" });
+    expect(only.steps[1]!.reason).toEqual({ code: "no_link", detail: "flooded across 4 ports" });
     expect(forwardPaths(collapsed.answer)[0]!.devices).toEqual(["sw-01"]);
     expect(collapsed.floods.get(only.index)?.ports).toBe(4);
   });
@@ -567,4 +585,15 @@ describe("summary results", () => {
       expect(b.packets.members[0]!.current["network.iana_number"]).toEqual({ known: p.branch ? 17 : 6 });
     }
   });
+});
+
+it("keeps the possible outcomes when only the delivering path is listed", () => {
+  const base = golden("ecmp").answer;
+  for (const other of ["drop", "unknown"]) {
+    const result = { kind: "depends_on_path", verdict_kinds: ["deliver", other] };
+    const a = { ...base, summary: [{ result, packets: base.input }], branches: base.branches.slice(0, 1),
+      branches_cut: { listed: 1, total: 2 }, replies: [] };
+    expect(resultRows(a)[0]?.kind).toBe("depends_on_path");
+    expect(recentOutcome(a)).toContain(`deliver or ${other}`);
+  }
 });

@@ -2,6 +2,7 @@
 // cell of one path of a query answer in the full form. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, Qos, Span, TraceStep, Verdict } from "../api/types";
 import { flagText } from "../page/tcpFlags";
+import { ingressDevice } from "../page/pick";
 import { SIZE } from "../theme";
 
 /** The header fields of the path strip and of the deciding step. */
@@ -41,6 +42,7 @@ function one(x: unknown, f: string | null): string {
 export function fieldText(v: FieldValue, f: string | null, set = false): Shown {
   if (v === "absent") return { known: true, text: "absent" };
   if (v === "unknown" || v === "original") return { known: false, text: v };
+  if ("translated" in v) return { known: true, text: `translated to ${v.translated}` };
   if (f === "tcp_flags") {
     return "known" in v ? { known: true, text: flagText([v.known]) } : { known: set, text: flagText(v.in) };
   }
@@ -549,6 +551,15 @@ export function answerNotes(out: { kind: string; notes?: string[] | null }): str
   return out.kind === "set_answer" ? [] : (out.notes ?? []);
 }
 
+/** Cover the whole summary even when the path list stops before the exit. */
+export function exitNotice(answer: Answer): string | null {
+  const exits = (a: Answer) =>
+    a.summary.some(({ result }) => result.verdict?.kind === "exit" || result.verdict_kind === "exit" || result.verdict_kinds?.includes("exit"));
+  return exits(answer) || answer.replies.some((r) => r.answer && exits(r.answer))
+    ? "Delivery beyond the exit is unverified."
+    : null;
+}
+
 /**
  * The query fields of a path query with `unstated` `defaults` that take a
  * default value when the query does not state them. The layer 2 priority
@@ -747,10 +758,10 @@ export function branchIngress(ingress: readonly Entry[], step?: Pick<TraceStep, 
 export function ingressHint(a: Pick<Answer, "ingress">, selected?: Branch | null): string | null {
   if (selected !== undefined) {
     const at = branchIngress(a.ingress, selected?.steps[0]);
-    return at?.interface ? `${at.device}/${at.interface}` : null;
+    return at?.device && at.interface ? `${ingressDevice(at.device)}/${at.interface}` : null;
   }
   const found = [
-    ...new Set(a.ingress.filter((i) => i.found && i.device && i.interface).map((i) => `${i.device}/${i.interface}`)),
+    ...new Set(a.ingress.filter((i) => i.found && i.device && i.interface).map((i) => `${ingressDevice(i.device!)}/${i.interface}`)),
   ];
   return found.length === 1 ? found[0]! : null;
 }

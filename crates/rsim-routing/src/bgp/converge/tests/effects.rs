@@ -483,8 +483,8 @@ fn an_ipv4_exporter_cannot_supply_a_remote_ipv6_route_for_the_same_rd() {
 #[test]
 fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
     // At each sender the two exits tie. Only the second permits export.
-    // The receiver's own exit beats either update individually, but with
-    // both present the order of graceful shutdown and preference matters.
+    // Even when both senders advertise, lowering a path of preference
+    // 200 cannot beat or demote the receiver's best path of 300.
     let address = |n| ip4(192, 0, 2, n);
     let mut input = tie(&[(PREFIX, address(1))]);
     input.observed.clear();
@@ -595,16 +595,15 @@ fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
         (false, false, false),
         (true, false, false),
         (false, true, false),
-        (true, true, true),
+        (true, true, false),
     ]);
     for mode in 0..3 {
         let (result, outcomes) = run(mode);
-        assert_eq!(result.outcome_count(), None, "{mode} {result:?}");
-        let Convergence::Unknown { reason } = result.convergence else {
-            panic!("{result:?}")
-        };
-        assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);
-        assert!(reason.to_string().contains("graceful shutdown"));
+        assert_eq!(result.outcome_count(), Some(4), "{mode} {result:?}");
+        assert!(matches!(
+            result.convergence,
+            Convergence::MultipleStableOutcomes { .. }
+        ));
         assert_eq!(outcomes.len(), 4);
         let effects: BTreeSet<_> = outcomes
             .iter()
@@ -1137,6 +1136,7 @@ fn conflicting_installed_routes_only_obscure_differing_redistribution_effects() 
     });
     let installed = |prefix: &str| IgpRoute {
         device: "r1".into(),
+        distance: None,
         vrf: DEFAULT_VRF.into(),
         prefix: prefix.parse().unwrap(),
         source: IgpSource::Static,
@@ -1294,6 +1294,7 @@ fn unknown_export_is_suppressed_only_when_every_source_is_excluded() {
                     });
                     input.igp_routes.push(IgpRoute {
                         device: "r2".into(),
+                        distance: None,
                         vrf: DEFAULT_VRF.into(),
                         prefix: key.prefix,
                         source: IgpSource::Static,
@@ -1426,6 +1427,7 @@ mod export_sources {
                 });
                 input.igp_routes.push(IgpRoute {
                     device: sender.device.clone(),
+                    distance: None,
                     vrf: sender.vrf.clone(),
                     prefix: key.prefix,
                     source: IgpSource::Static,

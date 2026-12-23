@@ -714,6 +714,56 @@ impl PacketSet {
         })
     }
 
+    /// Each original request with the host bits of its pool allocations.
+    /// The network bits may differ between the two sides of a NAT binding.
+    pub fn project_allocations(&self, pools: &[(HeaderField, u8)]) -> PacketSet {
+        let fields: Vec<_> = pools.iter().map(|&(field, _)| field).collect();
+        let projected = self.project_with_original(&fields);
+        if pools.iter().all(|&(_, length)| length == 0) {
+            return projected;
+        }
+        projected.op(&[], |ops| {
+            let drop: Vec<_> = pools
+                .iter()
+                .flat_map(|&(field, length)| {
+                    bits::field_bits(field)
+                        .value_bits()
+                        .take(usize::from(length))
+                })
+                .collect();
+            let network = ops.cube(&drop, Bank::Current)?;
+            ops.dd.exists(projected.edge, network)
+        })
+    }
+
+    /// A cut between allocations of the same original whose network bits
+    /// would be lost in a prefix translation.
+    pub fn allocation_network_cut(&self, field: HeaderField, length: u8) -> Option<PacketSet> {
+        let edge = self.run(&[], |ops| {
+            for bit in bits::field_bits(field)
+                .value_bits()
+                .take(usize::from(length))
+            {
+                let l = level(bit, Bank::Current);
+                if ops.dd.all_satisfy_lits(self.edge, &[(l, false)])?
+                    || ops.dd.all_satisfy_lits(self.edge, &[(l, true)])?
+                {
+                    continue;
+                }
+                let v = ops.dd.var(l)?;
+                let lo = ops.dd.diff(self.edge, v)?;
+                let hi = ops.dd.and(self.edge, v)?;
+                let a = ops.dd.exists(lo, ops.base.cur_inner_cube)?;
+                let b = ops.dd.exists(hi, ops.base.cur_inner_cube)?;
+                if ops.dd.and(a, b)? != Edge::FALSE {
+                    return Ok(Some(lo));
+                }
+            }
+            Ok(None)
+        })??;
+        Some(self.with(edge))
+    }
+
     /// The fields that `pred` reads and that are unknown in a part of the set.
     pub fn open_fields(&self, pred: &RulePredicate) -> Vec<HeaderField> {
         pred.reads()
@@ -1983,7 +2033,7 @@ impl PacketSet {
         flow: &PacketSet,
         dir: SessionDirection,
         side: AddrField,
-        preserved: &[HeaderField],
+        preserved: &[(HeaderField, u8)],
     ) -> PacketSet {
         self.op(&[flow], |ops| {
             let target = match dir {
@@ -2009,7 +2059,7 @@ impl PacketSet {
                     .collect::<Vec<_>>()
             };
             let mut replace = fields(write);
-            let fixed = kept_bits(preserved);
+            let fixed = allocation_bits(preserved);
             replace.retain(|bit| !fixed.contains(bit));
             let drop_input = ops.cube(&replace, Bank::Current)?;
             let drop_flow = ops.cube(&fields(keep), Bank::Current)?;
@@ -2061,7 +2111,12 @@ impl PacketSet {
     }
 
     /// The selected address in the forward binding, keyed by the original flow.
-    pub(crate) fn address_binding(&self, field: HeaderField, reply: bool) -> PacketSet {
+    pub(crate) fn address_binding(
+        &self,
+        field: HeaderField,
+        reply: bool,
+        network: u8,
+    ) -> PacketSet {
         self.op(&[], |ops| {
             let forward = if reply {
                 let swap = ops.map(MapKind::ReplySwapBoth)?;
@@ -2069,7 +2124,7 @@ impl PacketSet {
             } else {
                 self.edge
             };
-            let keep = kept_bits(&[field]);
+            let keep = allocation_bits(&[(field, network)]);
             let drop: Vec<u32> = (0..bits::BITS).filter(|b| !keep.contains(b)).collect();
             let cube = ops.cube(&drop, Bank::Current)?;
             let cube = ops.dd.and(cube, ops.base.inner_cube)?;
@@ -2150,7 +2205,7 @@ impl PacketSet {
         rebound: Option<&PacketSet>,
         dir: SessionDirection,
         translate: bool,
-        preserved: &[HeaderField],
+        preserved: &[(HeaderField, u8)],
     ) -> SessionSplit {
         let mut sets = vec![entry_flow, commit_flow];
         sets.extend(rebound);
@@ -2174,7 +2229,7 @@ impl PacketSet {
                 let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
                 (many, ops.base.cur_flow_cube)
             } else {
-                let key = kept_bits(preserved);
+                let key = allocation_bits(preserved);
                 let mut equal = Edge::TRUE;
                 let flow = bits::flow_bits();
                 for &bit in flow.iter().rev().filter(|bit| key.contains(bit)) {
@@ -2398,6 +2453,20 @@ fn widen_unknown_field(ops: &mut Ops<'_>, w: Edge, f: FieldBits, u: u32) -> Resu
     let b = ops.dd.and(wide, uv)?;
     let ab = ops.dd.or(a, b)?;
     ops.dd.or(w, ab)
+}
+
+/// The flow bits that identify the same allocation through a prefix rewrite.
+fn allocation_bits(fields: &[(HeaderField, u8)]) -> Vec<u32> {
+    let mut keep = Vec::new();
+    for &(field, length) in fields {
+        let f = bits::field_bits(field);
+        keep.extend(f.value_bits().skip(usize::from(length)));
+        keep.extend(f.unknown);
+    }
+    if !fields.is_empty() {
+        keep.push(bits::AF);
+    }
+    keep
 }
 
 /// The bits of the fields of a projection, with the address family for an

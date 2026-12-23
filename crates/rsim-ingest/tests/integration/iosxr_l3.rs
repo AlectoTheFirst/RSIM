@@ -335,7 +335,10 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
     let a = run(&t, "MgmtEth0/RP0/CPU0/0", "192.0.2.63", "192.0.2.64", 443);
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown);
-    assert!(has(&steps, "route 0.0.0.0/0 in VRF MGMT, no next hop"));
+    assert!(has(
+        &steps,
+        "route 0.0.0.0/0 in VRF MGMT, collected route or address rows not read"
+    ));
     let l = rib_line("Route table of this VRF");
     assert_eq!(
         spans_of(&a, "pe1/route"),
@@ -1071,10 +1074,7 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
         .expect("the BGP route is in the guard");
     assert_eq!(
         (bgp.category.name(), bgp.reason.as_str()),
-        (
-            "not_computed",
-            "bgp gap: address-family vpnv4 unicast on pe1"
-        )
+        ("only_collected", "")
     );
     assert_eq!(category(&e, "0.0.0.0/0"), Match);
 
@@ -1109,7 +1109,10 @@ fn with_no_ipv6_route_table_each_ipv6_packet_is_unknown() {
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
-        has(&steps, "route ::/0 in VRF default, no next hop"),
+        has(
+            &steps,
+            "route ::/0 in VRF default, vrf route table not collected"
+        ),
         "{steps:#?}"
     );
 }
@@ -1377,7 +1380,10 @@ fn an_unread_ipv6_line_preserves_the_ipv4_output_acl() {
         let (verdict, steps) = only(&a);
         assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
         assert!(
-            has(&steps, "route ::/0 in VRF RED, no next hop"),
+            has(
+                &steps,
+                "route ::/0 in VRF RED, collected route or address rows not read"
+            ),
             "{steps:#?}"
         );
         assert!(
@@ -1443,4 +1449,344 @@ fn the_default_gateway_of_a_skipped_router_remains_inside_the_twin() {
         let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
         assert_eq!(only(&a).0, expected);
     }
+}
+
+#[test]
+fn vpnv4_policy_affects_imports_and_leaves_global_ipv6_alone() {
+    let estate = estate_with(ipv6_sections());
+    let row = |vrf: &str, prefix: &str| {
+        estate.guard["pe1"]
+            .iter()
+            .find(|r| r.vrf == vrf && r.prefix.to_string() == prefix)
+            .unwrap()
+    };
+    let default = row("default", "2001:db8:200::/48");
+    assert_eq!(
+        (default.category.name(), default.reason.as_str()),
+        ("only_collected", "")
+    );
+    let import = row("RED", "198.51.100.96/27");
+    assert_eq!(
+        (import.category.name(), import.reason.as_str()),
+        (
+            "not_computed",
+            "bgp gap: address-family vpnv4 unicast in vrf RED on pe1"
+        )
+    );
+}
+
+#[test]
+fn an_xr_local_address_without_interface_or_rib_evidence_is_unknown() {
+    let build = |status: Option<&str>, connected: bool| {
+        let config = b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/1\n ipv4 address 198.51.100.1 255.255.255.252\n!\n";
+        let mut rib = String::from(
+            "VRF: default\nC    192.0.2.0/30 is directly connected, 3d04h, GigabitEthernet0/0/0/0\nL    192.0.2.1/32 is directly connected, 3d04h, GigabitEthernet0/0/0/0\n",
+        );
+        if connected {
+            rib.push_str("C    198.51.100.0/30 is directly connected, 3d04h, GigabitEthernet0/0/0/1\nL    198.51.100.1/32 is directly connected, 3d04h, GigabitEthernet0/0/0/1\n");
+        }
+        let mut sections =
+            BTreeMap::from([("rib".to_string(), (rib.into_bytes(), "pe1/rib".to_string()))]);
+        if let Some(state) = status {
+            let text = format!(
+                "GigabitEthernet0/0/0/0 is up, line protocol is up\n  Hardware is Gigabit Ethernet, address is 0000.5e00.5301\n\nGigabitEthernet0/0/0/1 is {state}, line protocol is {state}\n  Hardware is Gigabit Ethernet, address is 0000.5e00.5302\n"
+            );
+            sections.insert(
+                "interfaces".into(),
+                (text.into_bytes(), "pe1/interfaces".into()),
+            );
+        }
+        assemble(vec![Input::Iosxr {
+            name: "pe1".into(),
+            config: config.to_vec(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap()
+    };
+    for (state, connected, expected) in [
+        (Some("up"), true, VerdictKind::Deliver),
+        (None, true, VerdictKind::Deliver),
+        (Some("down"), false, VerdictKind::Drop),
+        (None, false, VerdictKind::Unknown),
+    ] {
+        let t = build(state, connected);
+        let ask = |ip| only(&run(&t, "GigabitEthernet0/0/0/0", "192.0.2.2", ip, 22));
+        assert_eq!(ask("192.0.2.1").0, VerdictKind::Deliver);
+        assert_eq!(ask("203.0.113.1").0, VerdictKind::Drop);
+        let (kind, steps) = ask("198.51.100.1");
+        assert_eq!(kind, expected, "{state:?} {steps:#?}");
+        if expected == VerdictKind::Unknown {
+            assert!(has(&steps, "GigabitEthernet0/0/0/1"), "{steps:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_configured_gateway_with_no_active_router_is_still_internal() {
+    for (vip, expected) in [
+        ("203.0.113.254", VerdictKind::Unknown),
+        ("203.0.113.253", VerdictKind::Exit),
+    ] {
+        let t=assemble(vec![
+            Input::Iosxr{name:"pe1".into(),config:CONFIG.to_vec(),file:"pe1/config".into(),collected:Collected::default(),sections:sections()},
+            Input::Iosxe{name:"sw9".into(),config:format!("hostname sw9\ninterface GigabitEthernet1\n ip address 203.0.113.252 255.255.255.0\n standby 7 ip {vip}\n").into_bytes(),file:"sw9/config".into(),collected:Collected::default(),sections:BTreeMap::new()},
+        ]).builder.build().unwrap();
+        let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        assert_eq!(only(&a).0, expected, "{vip}");
+    }
+}
+
+#[test]
+fn malformed_vyos_config_preserves_the_fresh_address_that_rules_out_an_exit() {
+    use rsim_ingest::collected::{AddressRow, row_span};
+    let mut col = Collected::default();
+    col.addresses.push(AddressRow {
+        interface: "eth0".into(),
+        prefix: "203.0.113.254/24".into(),
+        span: row_span("r2", "addresses", "b1", 0),
+    });
+    let t = assemble(vec![
+        Input::Iosxr {
+            name: "pe1".into(),
+            config: CONFIG.to_vec(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        },
+        Input::Vyos {
+            name: "r2".into(),
+            config: b"{".to_vec(),
+            file: "r2/config".into(),
+            collected: col,
+        },
+    ])
+    .builder
+    .build()
+    .unwrap();
+    let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+    assert_eq!(only(&a).0, VerdictKind::Unknown);
+}
+
+#[test]
+fn xr_lldp_keeps_good_rows_and_separates_disabled_from_empty() {
+    let parse = |text: &str| {
+        let sections =
+            BTreeMap::from([("lldp".into(), (text.as_bytes().to_vec(), "pe1/lldp".into()))]);
+        iosxr::state::read(&sections, &Default::default())
+            .lldp
+            .unwrap()
+    };
+    assert!(
+        parse("% LLDP is not enabled\n")
+            .unwrap_err()
+            .contains("LLDP not enabled on the device")
+    );
+    assert!(parse("Total entries displayed: 0\n").unwrap().is_empty());
+    assert!(parse("unrecognised output\n").is_err());
+    let fixture = include_str!("../fixtures/iosxr/lldp.txt");
+    let base = parse(fixture).unwrap();
+    assert_eq!(base.len(), 2);
+    let colon = parse(&fixture.replace("0000.5e00.5371", "00:00:5e:00:53:71")).unwrap();
+    assert_eq!(colon, base);
+    let partial = parse(&fixture.replace("0000.5e00.5371", "malformed")).unwrap();
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].name, base[0].name);
+    assert_eq!(partial[0].port, base[0].port);
+    assert_eq!(partial[0].span.first_line, base[0].span.first_line);
+}
+
+#[test]
+fn a_policy_map_stanza_does_not_gate_the_packets_of_the_router() {
+    let cfg = std::str::from_utf8(CONFIG).unwrap().replace(
+        "\nend\n",
+        "\nclass-map match-any VOICE\n match dscp ef\n end-class-map\n!\npolicy-map QOS-IN\n class VOICE\n  set qos-group 1\n end-policy-map\n!\nend\n",
+    );
+    assert!(cfg.contains("class-map match-any VOICE"));
+    let e = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: cfg.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }]);
+    let t = e.builder.build().unwrap();
+    for port in [23, 80] {
+        let (kind, steps) = only(&run(
+            &t,
+            "Bundle-Ether20.100",
+            "192.0.2.20",
+            "192.0.2.70",
+            port,
+        ));
+        assert!(has(&steps, "qos-in/Bundle-Ether20.100"), "{steps:#?}");
+        assert!(!has(&steps, "not lowered"), "{steps:#?}");
+        if port == 23 {
+            assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+            assert!(has(&steps, "RED-OUT/10"), "{steps:#?}");
+        } else {
+            assert!(has(&steps, "qos-out/Bundle-Ether20.100"), "{steps:#?}");
+            assert!(has(&steps, "out/Bundle-Ether20.100 no link"), "{steps:#?}");
+        }
+    }
+}
+
+#[test]
+fn unread_sections_report_the_name_and_keep_the_parser_error_private() {
+    let mut broken = sections();
+    broken.insert(
+        "lldp".into(),
+        (b"% INVALID-COLLECTOR-MARKER\n".to_vec(), "pe1/lldp".into()),
+    );
+    assert!(matches!(
+        iosxr::state::read(&broken, &Default::default()).lldp,
+        Some(Err(_))
+    ));
+    let e = estate_with(broken);
+    assert!(e.unread_sections["pe1"].contains("lldp"));
+    assert!(!format!("{:?}", e.unread_sections).contains("INVALID-COLLECTOR-MARKER"));
+    let clean = estate();
+    assert!(
+        !clean
+            .unread_sections
+            .get("pe1")
+            .is_some_and(|s| s.contains("lldp"))
+    );
+}
+
+#[test]
+fn a_vrf_with_no_table_and_no_dynamic_protocol_has_the_reason_not_collected() {
+    let t = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n".to_vec(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: BTreeMap::new(),
+    }]).builder.build().unwrap();
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/0/0",
+        "192.0.2.2",
+        "203.0.113.1",
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:?}");
+    assert!(
+        a.branches()
+            .flat_map(|b| b.steps)
+            .any(|s| s.reason.code == rsim_core::ReasonCode::NotCollected
+                && !s.provenance.is_empty())
+    );
+}
+
+#[test]
+fn an_ipv4_route_before_the_first_vrf_line_is_a_route_of_the_default_vrf() {
+    let mut s = sections();
+    let text = RIB.replacen("VRF: default\n", "", 1);
+    s.insert("rib".into(), (text.into_bytes(), "pe1/rib".into()));
+    let doc = iosxr::read_text(CONFIG);
+    let cfg = iosxr::read(
+        &doc,
+        &iosxr::table(&RouteTables::uniform(true, iosxr::dynamic_vrfs(&doc))),
+    );
+    let names = iosxr::names(&cfg);
+    let base = iosxr::state::read(&sections(), &names)
+        .rib
+        .unwrap()
+        .unwrap();
+    let parsed = iosxr::state::read(&s, &names).rib.unwrap().unwrap();
+    let rows = |r: &iosxr::state::Rib| {
+        r.paths
+            .iter()
+            .map(|p| (p.vrf.clone(), p.prefix, p.gateway))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&parsed), rows(&base));
+    assert_eq!(base.unread.len(), parsed.unread.len());
+}
+
+#[test]
+fn a_port_with_a_peer_and_no_link_gives_no_exit() {
+    for (peer, mac) in [(true, false), (true, true), (false, true)] {
+        let mut observed = sections();
+        observed.get_mut("lldp").unwrap().0 = include_str!("../fixtures/iosxr/lldp.txt")
+            .replace(
+                "Local Interface: GigabitEthernet0/0/0/1",
+                "Local Interface: GigabitEthernet0/0/0/3",
+            )
+            .into_bytes();
+        if !mac {
+            observed.get_mut("interfaces").unwrap().0 = include_str!(
+                "../fixtures/iosxr/interfaces.txt"
+            )
+            .replace(
+                "  Hardware is GigabitEthernet, address is 0000.5e00.5330 (bia 0000.5e00.5330)\n",
+                "",
+            )
+            .into_bytes();
+        }
+        let mut inputs = vec![Input::Iosxr {
+            name: "pe1".into(),
+            config: CONFIG.to_vec(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections: observed,
+        }];
+        if peer {
+            inputs.push(Input::Nxos {
+                name:"core1".into(),
+                config:b"hostname core1\nvlan 10\ninterface Ethernet1/2\n switchport\n switchport access vlan 10\n no shutdown\n".to_vec(),
+                file:"core1/config".into(),
+                collected:Collected::default(),
+                sections:BTreeMap::from([("interfaces".into(),(br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/2","admin_state":"up","state":"up"}]}}"#.to_vec(),"core1/interfaces".into()))]),
+            });
+        }
+        let e = assemble(inputs);
+        let port = ("pe1".to_string(), "GigabitEthernet0/0/0/3".to_string());
+        // The XR reader cannot create a usable local handoff with no
+        // source MAC. Its discovery observation still identifies core1.
+        assert_eq!(e.links.contains_key(&port), peer && mac, "{:?}", e.notes);
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        if peer && mac {
+            assert!(
+                a.branches().all(|b| b
+                    .steps
+                    .iter()
+                    .any(|s| s.function.as_str().starts_with("core1/"))),
+                "{:?}",
+                show(&a)
+            );
+        } else if peer {
+            let (kind, steps) = only(&a);
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "no MAC"), "{steps:?}");
+        } else {
+            assert_eq!(only(&a).0, VerdictKind::Exit);
+        }
+    }
+}
+
+#[test]
+fn the_xr_ipv6_routes_survive_a_missing_ipv4_section() {
+    let mut s = ipv6_sections();
+    assert!(s.remove("rib").is_some());
+    let t = estate_with(s).builder.build().unwrap();
+    let from = "GigabitEthernet0/0/0/3";
+    let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
+    let (v, steps) = only(&run(
+        &t,
+        "Bundle-Ether20.100",
+        "192.0.2.20",
+        "203.0.113.70",
+        443,
+    ));
+    assert_eq!(v, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:#?}");
 }

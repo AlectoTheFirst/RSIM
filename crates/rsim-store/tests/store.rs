@@ -1359,3 +1359,23 @@ fn a_reader_keeps_head_while_the_next_cycle_is_prepared() {
         1
     );
 }
+
+#[test]
+fn an_inventory_site_change_survives_without_new_device_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    commit(&store, 0, vec![update(&store, "r1", "a", None)]);
+    assert!(store.snapshot(0).unwrap().manifest.sites.is_empty());
+    let mut c = store.begin(1000).unwrap();
+    c.set_sites(std::collections::BTreeMap::from([(
+        "r1".into(),
+        "ktw-1".into(),
+    )]));
+    c.prepare().unwrap().unwrap().publish().unwrap();
+    assert_eq!(store.snapshot(1).unwrap().manifest.sites["r1"], "ktw-1");
+    let mut c = store.begin(2000).unwrap();
+    c.set_sites(Default::default());
+    c.prepare().unwrap().unwrap().publish().unwrap();
+    assert!(store.snapshot(2).unwrap().manifest.sites.is_empty());
+    assert_eq!(store.snapshot(1).unwrap().manifest.sites["r1"], "ktw-1");
+}

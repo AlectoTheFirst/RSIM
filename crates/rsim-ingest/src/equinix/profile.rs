@@ -27,11 +27,11 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 ///   `equinixStatus` [`CONNECTION_PROVISIONED`], and the `providerStatus`
 ///   [`CONNECTION_PROVISIONED`] or [`PROVIDER_AVAILABLE`] with the end types
 ///   of [`PROVIDER_AVAILABLE_ENDS`].
-/// - `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit. They are
-///   values of the enum `EquinixStatus` ("Connection status") of the same
-///   document
-///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L56263-L56285>).
-///   A frame of an ended circuit is `Unknown`.
+/// - `DEPROVISIONED` and `CANCELLED` are terminal connection states in
+///   the cited `ConnectionState` model. HST also accepts `DELETED` in
+///   the state field for legacy data. An `ACTIVE` circuit with a terminal
+///   `operation.equinixStatus` has conflicting evidence and keeps its
+///   tag claims uncertain.
 /// - The handled circuit type is `EVPL_VC`, a value of the enum
 ///   `ConnectionType` ("Connection type") of the same document
 ///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L53901-L53920>).

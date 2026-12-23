@@ -168,12 +168,14 @@ flowchart TD
   EG -->|"unlinked or unhandled"| UNK["Unknown"]
 ```
 
+On an unlinked routed interface, PPPoE, an explicit owner mark or a proven external gateway can establish an `Exit`. A gateway must match the installed main default and the packet’s family, VRF, next hop and egress interface. A known internal peer or an unavailable device’s retained address can rule out that handoff. Missing next-hop evidence alone leaves the path `Unknown`. An `Exit` refutes isolation and leaves delivery beyond the twin unverified.
+
 | Vendor | Roles | Function chain and vendor-specific functions |
 |---|---|---|
 | VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `QosNotEvaluated`, `Egress` |
 | NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood`, `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
 | IOS-XE | L2/L3 router, Catalyst | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (HSRP and VRRP), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `RouteLookup`, `QosNotEvaluated` |
-| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
+| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP and VRRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
 | UniFi | L2 switch, WLAN | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood` (spanning tree), `PortEgress` |
 | Proxmox VE | Hypervisor bridge | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood`, `PortEgress` |
 | VeloCloud | SD-WAN edge, transport | `Ingress`, `VrfSelection`, `SessionLookup`, `SessionBypass`, `AclMatch`, `RouteLookup`, `PolicyRoute`, `OverlaySelect`, `SessionCommit`, `VcmpEncap`, `TransportLookup`, `VcmpDecap`, `SourceNat` |
@@ -258,7 +260,7 @@ The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, 
 - Automatic ingress uses an exact source attachment first. If the attachment is on a disabled UniFi access port, the port drops the packets. Without an attachment, a covering edge network can supply the ingress without confirming the host. A missing or ambiguous ingress gives `Unknown` for the affected packets.
 - `--ingress <device>/<interface>` starts the query at that interface. A router start tests only the path from the router onward. For a Proxmox node or a VeloCloud edge, include the full device name, as in `pve-lab/node/pve1/tap101i0` or `lab/edge/edge1/GE1`.
 - Path and set queries use connection defaults. A packet is unfragmented and untagged with DSCP and ECN 0. TCP starts with SYN. TCP and UDP source ports range from 49152 to 65535. ICMP and ICMPv6 use echo requests with code 0. An inner VLAN tag sets the outer TPID to 0x88a8. Explicit values take precedence. MAC addresses and destination ports have no default.
-- Use `--unstated all` for unrestricted fields. A path summary is `unknown` when the result depends on an unstated field. A set query lists the different results. To vary only TCP flags, use `--tcp_flags 0-255` on a set query.
+- Use `--unstated all` to vary unspecified fields. A path query still assumes an unfragmented packet. A path summary is `unknown` when the result depends on an unstated field. A set query lists the different results. To vary only TCP flags, use `--tcp_flags 0-255` on a set query.
 - In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. Defaults apply separately to each protocol in the set.
 - With `--ingress`, a set query without `--source.ip` uses the attached hosts. If there are none, it uses the edge networks of that interface. If both are missing, specify a source. Use `0.0.0.0/0` for all IPv4 sources or `::/0` for all IPv6 sources.
 - `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.

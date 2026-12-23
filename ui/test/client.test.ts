@@ -77,3 +77,45 @@ describe("a busy server", () => {
     expect(sent).toBe(1);
   });
 });
+
+it("distinguishes an expired stored query from an invalid link or an unavailable twin", async () => {
+  const { ApiProblem, queryProblem } = await import("../src/api/client");
+  const missing = new ApiProblem(404, "no_such_query", "The query is no longer available.");
+  const malformed = new ApiProblem(404, "no_such_query", "h123 is not a query identifier");
+  const twin = new ApiProblem(404, "unknown_twin", "Unknown twin");
+  const id = "h" + "0".repeat(32);
+  expect(queryProblem(missing, id)).toContain("expired");
+  expect(queryProblem(missing, "h" + "A".repeat(32))).toContain("expired");
+  expect(queryProblem(malformed, "H" + "0".repeat(32))).toContain("not a query identifier");
+  expect(queryProblem(malformed, "h123")).toContain("not a query identifier");
+  expect(queryProblem(twin, id)).toContain("Unknown twin");
+});
+
+it("recovers a stored query after restart and explains eviction separately from a missing twin", async () => {
+  const {createQuery, getQuery, queryProblem} = await import("../src/api/client");
+  const qid = "h" + "1".repeat(32);
+  const target = `/v1/twins/demo/queries/${qid}`;
+  const real = globalThis.fetch;
+  try {
+    const post = new Response("{}", {status: 200});
+    Object.defineProperty(post, "url", {value: `https://example.test${target}`});
+    const responses = [
+      post,
+      Response.json({kind: "set_answer"}),
+      Response.json({code:"no_such_query", detail:"The stored query is no longer available."}, {status:404}),
+      Response.json({code:"unknown_twin",detail:"Unknown twin demo"}, {status:404}),
+    ];
+    const send = vi.fn(async (_url: string, _args?: RequestInit) => responses.shift()!);
+    globalThis.fetch = send as typeof fetch;
+    const link = await createQuery("demo", {"destination.ip":"192.0.2.10,".repeat(100)+"192.0.2.11"});
+    expect(link).toEqual({twin:"demo", qid});
+    expect(send.mock.calls[0]?.[1]?.method).toBe("POST");
+    const reload = () => getQuery(link.twin, link.qid).catch(e => queryProblem(e,link.qid));
+    await expect(reload()).resolves.toMatchObject({out:{kind:"set_answer"}});
+    await expect(reload()).resolves.toContain("expired");
+    await expect(reload()).resolves.toEqual("Unknown twin demo");
+    expect(send.mock.calls.slice(1).map(([url]) => url)).toEqual(Array(3).fill(target + "?form=full"));
+  } finally {
+    globalThis.fetch = real;
+  }
+});

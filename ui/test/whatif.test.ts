@@ -728,12 +728,35 @@ describe("blast radius summary grouping and filters", () => {
 
   const compared = pkt("192.0.2.0/24");
 
+  it("reserves recovery for delivery and distinguishes an absent flow from a broken path", () => {
+    for (const before of ["drop", "unknown", "none"]) {
+      expect(impactKindOf(before, "exit")).toBe("changed");
+      expect(impactKindOf(before, "deliver")).toBe("recovered");
+    }
+    for (const before of ["exit", "deliver"]) {
+      expect(impactKindOf(before, "none")).toBe("changed");
+      expect(impactKindOf(before, "drop")).toBe("broken");
+    }
+  });
+
+  it("groups changed reasons separately for two unknown results", () => {
+    const r = (detail: string) => ({
+      kind: "same", verdict_kind: "unknown",
+      verdict: {kind: "unknown", destination: null, reason: {code: "match_unknown", detail}}
+    });
+    const grouped = groupResultChanges(compared, [{
+      packets: compared, before: r("group OFFICE"), after: r("group SALES")
+    }]);
+    expect(grouped[0]!.impact).toBe("reason_changed");
+  });
+
   it("classifies verdict transitions by impact severity", () => {
     expect(impactKindOf("deliver", "drop")).toBe("broken");
-    expect(impactKindOf("exit", "none")).toBe("broken");
+    expect(impactKindOf("exit", "none")).toBe("changed");
     expect(impactKindOf("exit", "unknown")).toBe("unverified");
-    expect(impactKindOf("deliver", "deliver")).toBe("reason_changed");
-    expect(impactKindOf("unknown", "unknown")).toBe("evidence_changed");
+    // Verdict kinds alone do not distinguish a reason change from a reroute.
+    expect(impactKindOf("deliver", "deliver")).toBe("changed");
+    expect(impactKindOf("unknown", "unknown")).toBe("changed");
     expect(impactKindOf("deliver", "exit")).toBe("changed");
     expect(impactKindOf("drop", "deliver")).toBe("recovered");
     expect(impactKindOf("drop", "unknown")).toBe("changed");

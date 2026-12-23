@@ -55,6 +55,7 @@ pub fn profile() -> VendorProfile {
 /// word, for example `nexthop1` of ACL-based forwarding, makes the entry an
 /// unhandled rule for its packets. Not confirmed against a device.
 pub const ACE_WORDS: AceWords = AceWords {
+    bare_flags_any: false,
     // Cisco 8000 IOS XR 7.6, Implementing Access Lists, IP Extended Access Lists with Fragment Control.
     permit_later: true,
     narrow: &[
@@ -292,9 +293,20 @@ pub const MERGE: MergeRules = MergeRules {
             "router vrrp/interface */address-family ipv4/vrrp */preempt ..",
             LineRule::Replace(1),
         ),
+        ("interface */bundle id ..", LineRule::Replace(2)),
+        (
+            "interface */bundle minimum-active links *",
+            LineRule::Replace(3),
+        ),
+        (
+            "interface */bundle minimum-active bandwidth *",
+            LineRule::Replace(3),
+        ),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
+        ("interface */ipv4 mtu ..", LineRule::Replace(2)),
+        ("interface */ipv6 mtu ..", LineRule::Replace(2)),
         ("hostname ..", LineRule::Replace(1)),
         ("interface */ipv4 address * * secondary", LineRule::Add),
         ("interface */ipv4 address ..", LineRule::Replace(2)),
@@ -362,6 +374,12 @@ pub const IMPACT: &ImpactTable = &[
     (
         "interface */encapsulation ..",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
+    ("interface */bundle id ..", &[L2Topology]),
+    ("interface */bundle minimum-active links *", &[L2Topology]),
+    (
+        "interface */bundle minimum-active bandwidth *",
+        &[L2Topology],
     ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */bandwidth ..", &[LinkAttributes]),
@@ -433,6 +451,10 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/security/79x/b-system-security-cg-cisco8000-79x/implementing-management-plane-protection.html).
 /// An empty `control-plane` is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    // The policy definition cannot affect other interfaces. The QoS
+    // model forwards even when the class and marking are not evaluated.
+    ("class-map ..", Scope::None),
+    ("policy-map ..", Scope::None),
     ("lpts ..", Scope::LocalInput),
     ("control-plane/..", Scope::LocalInput),
     ("bfd ..", Scope::None),

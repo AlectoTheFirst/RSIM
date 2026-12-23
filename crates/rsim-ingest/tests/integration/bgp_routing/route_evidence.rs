@@ -463,3 +463,38 @@ fn removing_redistribution_checks_the_other_border() {
         }
     }
 }
+
+#[test]
+fn an_omitted_next_hop_column_of_a_received_row_is_not_the_peer_address() {
+    let n1 = fixture("n1-config.txt")
+        .replace("    remote-as 64499\n", "    remote-as 64501\n")
+        .replace("      route-map FROM-ISP in\n", "");
+    let tables = n1_section(|v| {
+        for row in received_rows(v) {
+            if row["ipprefix"] == "198.51.100.128/25" {
+                for path in row["TABLE_path"]["ROW_path"].as_array_mut().unwrap() {
+                    path.as_object_mut().unwrap().remove("ipnexthop");
+                }
+            }
+        }
+    });
+    let estate = assemble_with(inputs_with(&n1, &fixture("x1-config.txt")), &tables);
+    let b = estate.bgp_routing.as_ref().unwrap();
+    let seeds = &b.input.seeds;
+    assert!(
+        seeds
+            .iter()
+            .any(|s| s.key.prefix.to_string() == "192.0.2.128/25")
+    );
+    assert!(
+        !seeds
+            .iter()
+            .any(|s| s.key.prefix.to_string() == "198.51.100.128/25"
+                && s.path.next_hop == Some(ip("203.0.113.2")))
+    );
+    let g = estate.guard["n1"]
+        .iter()
+        .find(|g| g.prefix.to_string() == "198.51.100.128/25")
+        .unwrap();
+    assert_ne!(g.category, Category::Match);
+}

@@ -17,7 +17,5 @@ mod bgp_propagation;
 mod bgp_redistribution;
 mod bgp_reflector_oracle;
 mod bgp_stage_reads;
-mod ospf;
-mod ospf_build;
 mod ospf_build_oracle;
 mod ospf_oracle;

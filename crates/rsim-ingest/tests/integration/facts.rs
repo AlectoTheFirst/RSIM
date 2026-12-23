@@ -262,3 +262,123 @@ fn a_unifi_console_with_no_devices_section_gives_its_own_entry() {
     assert_eq!(f.serial, NOT_COLLECTED);
     assert_eq!(f.management_address.value(), Some("192.0.2.51"));
 }
+
+#[test]
+fn an_old_version_section_keeps_the_identity_facts() {
+    use rsim_store::{
+        Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+    };
+    use rsim_test_support::fixture_store::{Os, random};
+    let dir = std::env::temp_dir().join(format!("rsim-identity-{}", u64::from_le_bytes(random())));
+    let pair = (random(), random());
+    let store = Store::open(&dir, Keys::new(pair.0, pair.1)).unwrap();
+    let blob = store
+        .put_blob(&fixture("vyos/version.txt"), &mut Os)
+        .unwrap();
+    for cycle in 1..=3 {
+        let mut writer = store.begin(cycle * 1000).unwrap();
+        let old = cycle == 2;
+        writer
+            .add(DeviceUpdate {
+                device: "r1".into(),
+                vendor: "vyos".into(),
+                collected_at: cycle * 1000,
+                sections: vec![SectionEntry {
+                    name: "version".into(),
+                    command: "show version".into(),
+                    class: Class::Observation,
+                    format: Format::Text,
+                    change_hash: Some(blob),
+                    blob: Some(blob),
+                    status: if old {
+                        SectionStatus::Old {
+                            error: "timeout".into(),
+                        }
+                    } else {
+                        SectionStatus::Fresh
+                    },
+                    collected_at: Some(if old { 1000 } else { cycle * 1000 }),
+                }],
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: HaSetting::None,
+            })
+            .unwrap();
+        writer.prepare().unwrap().unwrap().publish().unwrap();
+        let reader = Store::open_read(&dir, Keys::new(pair.0, pair.1)).unwrap();
+        let snap = reader.latest().unwrap().unwrap();
+        let facts = rsim_ingest::facts::of_snapshot(&reader, &snap).unwrap();
+        let serial = &facts["r1"].serial;
+        assert_eq!(serial.value(), Some("FAKER10001"));
+        let span = serial.span().unwrap();
+        assert_eq!(span.first_line, 13);
+        assert_eq!(span.file.contains("stale"), old);
+        assert!(span.file.contains(&blob.to_string()[..12]));
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_reader_open_during_collection_uses_only_the_current_configuration() {
+    use rsim_store::{
+        Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+    };
+    use rsim_test_support::fixture_store::{Os, random};
+    let dir = std::env::temp_dir().join(format!("rsim-current-{}", u64::from_le_bytes(random())));
+    let pair = (random(), random());
+    let store = Store::open(&dir, Keys::new(pair.0, pair.1)).unwrap();
+    let config = br#"{"system":{"host-name":"r1"},"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}}}"#;
+    let blob = store.put_blob(config, &mut Os).unwrap();
+    let reader = Store::open_read(&dir, Keys::new(pair.0, pair.1)).unwrap();
+    for cycle in 1..=3 {
+        let old = cycle == 2;
+        let mut writer = store.begin(cycle * 1000).unwrap();
+        writer
+            .add(DeviceUpdate {
+                device: "r1".into(),
+                vendor: "vyos".into(),
+                collected_at: cycle * 1000,
+                sections: vec![SectionEntry {
+                    name: "config".into(),
+                    command: "config".into(),
+                    class: Class::Configuration,
+                    format: Format::Json,
+                    change_hash: Some(blob),
+                    blob: Some(blob),
+                    status: if old {
+                        SectionStatus::Old {
+                            error: "timeout".into(),
+                        }
+                    } else {
+                        SectionStatus::Fresh
+                    },
+                    collected_at: Some(if old { 1000 } else { cycle * 1000 }),
+                }],
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: HaSetting::None,
+            })
+            .unwrap();
+        writer.prepare().unwrap().unwrap().publish().unwrap();
+        let snap = reader.latest().unwrap().unwrap();
+        let section = snap.devices["r1"].section("config").unwrap();
+        assert_eq!(section.blob, Some(blob));
+        let (inputs, _) = rsim_ingest::estate::inputs(&reader, &snap).unwrap();
+        if old {
+            assert!(matches!(inputs.as_slice(), [Input::Unavailable(_)]));
+        } else {
+            assert!(
+                matches!(inputs.as_slice(),[Input::Vyos{config:bytes,..}] if bytes.as_slice()==config)
+            );
+        }
+    }
+    drop(store);
+    assert_eq!(reader.read_blob(&blob).unwrap(), config);
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -524,7 +524,38 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         "impact_report",
         json!({"topology": "store", "scenario": "change-43"}),
     );
-    assert_eq!(r["structuredContent"], v);
+    // The immutable HTTP result is the report. The MCP store alias also
+    // reports the health of its base, including any unread fresh sections.
+    // Count affected devices once, independently of the MCP warning.
+    let table = expect(
+        get(
+            &s,
+            &format!(
+                "/v1/twins/{base}/tables/devices/rows?columns=device,failed_sections&limit=100"
+            ),
+        ),
+        200,
+    );
+    let devices = table["rows"].as_array().unwrap();
+    assert_eq!(devices.len(), 40);
+    let failed = devices
+        .iter()
+        .filter(|row| !row[1].as_array().unwrap().is_empty())
+        .count();
+    assert_eq!(r["isError"], false);
+    assert!(v.get("freshness").is_none());
+    let status = json!({
+        "served":base, "newest":base, "loading":null, "reload_error":null,
+        "failed_devices":failed
+    });
+    assert_eq!(r["_meta"]["rsim/freshness"], status, "{devices:?}");
+    let mut expected = v;
+    if failed > 0 {
+        expected["freshness"] = status;
+    }
+    assert_eq!(r["structuredContent"], expected);
+    let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, expected);
 }
 
 #[test]
@@ -560,4 +591,251 @@ fn two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply() {
     let evidence = &queried["evidence"][0];
     assert_eq!(evidence["reason"], "reply_fails");
     assert!(evidence["detail"].as_str().unwrap().contains("SHOP-OUT"));
+}
+
+#[test]
+fn candidate_and_regression_are_independent_over_http_and_mcp() {
+    for unknown in [true, false] {
+        let root = root(if unknown {
+            "unknown-baseline"
+        } else {
+            "failed-baseline"
+        });
+        let (claim, gate, edit, class) = if unknown {
+            fixture_store::write_triangle_unread(&root.join("data"));
+            (
+                "reachable",
+                "unknown",
+                snippet("r1", "ip access-list CLIENT-IN\n  5 deny tcp any any\n"),
+                "changed",
+            )
+        } else {
+            fixture_store::write_triangle(&root.join("data"));
+            (
+                "isolated",
+                "pass",
+                json!({"kind":"state","text":"link-down r1:Ethernet1/1"}),
+                "rerouted",
+            )
+        };
+        suite(
+            &root,
+            "check",
+            json!([{"name":"office", "claim":claim, "query":query("203.0.113.65")}]),
+        );
+        let s = state(&root, true);
+        let post = |path, body: Value| expect(send(&s, "POST", path, Some(&body), &[]), 201);
+        post("/v1/scenarios", json!({"name":"edit"}));
+        let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}));
+        let name = v["twin"]["id"].as_str().unwrap();
+        let http = expect(get(&s, &format!("/v1/twins/{name}/impact")), 200);
+        let mcp = mcp_call(
+            &s,
+            "impact_report",
+            json!({"topology":"store","scenario":"edit"}),
+        );
+        assert_eq!(mcp["isError"], false, "{mcp}");
+        // The MCP store alias reports the health of the served snapshot.
+        // REST here addresses an immutable twin directly.
+        let id = &http["against"]["id"];
+        let status = json!({
+            "served":id,"newest":id,"loading":null,"reload_error":null,
+            "failed_devices":usize::from(unknown)
+        });
+        assert_eq!(mcp["_meta"]["rsim/freshness"], status);
+        let mut expected = http.clone();
+        if unknown {
+            expected["freshness"] = status;
+        }
+        assert_eq!(mcp["structuredContent"], expected);
+        assert_eq!(http["candidate"], "fail");
+        assert_eq!(http["regression"], gate);
+        assert_eq!(http["forwarding"][0]["changes"], json!([class]));
+    }
+}
+
+#[test]
+fn an_acl_group_edit_changes_the_unknown_reason_in_blast_and_impact() {
+    let dir = root("unknown-reason");
+    fixture_store::write_triangle_unread(&dir.join("data"));
+    let dst = "203.0.113.65";
+    let tcp = query(dst);
+    suite(
+        &dir,
+        "probe",
+        json!([
+            {"name":"same-path", "claim":"reachable", "query":tcp}
+        ]),
+    );
+    let s = state(&dir, true);
+    let base = snapshot(&s);
+    let post =
+        |path: &str, body: Value, status| expect(send(&s, "POST", path, Some(&body), &[]), status);
+    post("/v1/scenarios", json!({"name":"edit"}), 201);
+    let edit = snippet(
+        "r1",
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup SALES any\n",
+    );
+    let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}), 201);
+    let changed = v["twin"]["id"].as_str().unwrap();
+    let report = expect(get(&s, &format!("/v1/twins/{changed}/impact")), 200);
+    assert_eq!(report["candidate"], "unknown");
+    assert_eq!(report["regression"], "unknown");
+    assert_eq!(
+        report["forwarding"][0]["changes"],
+        json!(["reason_changed"]),
+        "{report}"
+    );
+    for (before, after, prior, next) in [
+        (base.as_str(), changed, "OFFICE", "SALES"),
+        (changed, base.as_str(), "SALES", "OFFICE"),
+    ] {
+        let path = format!("/v1/twins/{after}/blast-radius?against={before}");
+        let result = post(&path, tcp.clone(), 200);
+        let cause = &result["causes"][0];
+        assert_eq!(cause["impact"], "reason_changed", "{result}");
+        assert_eq!(cause["before"], "unknown");
+        assert_eq!(cause["after"], "unknown");
+        assert!(cause["before_detail"].as_str().unwrap().contains(prior));
+        assert!(cause["after_detail"].as_str().unwrap().contains(next));
+        let mut udp = tcp.clone();
+        udp["network.transport"] = json!("udp");
+        let control = post(&path, udp, 200);
+        assert_eq!(control["changed_total"], 0);
+    }
+}
+
+#[test]
+fn narrowing_an_ace_changes_only_evidence_for_an_unknown_matching_flow() {
+    // OFFICE remains unread. The new destination still includes .65, but
+    // excludes .129. The edit changes the source span of the winning rule.
+    let dir = root("unknown-evidence");
+    fixture_store::write_triangle_unread(&dir.join("data"));
+    let tcp = query("203.0.113.65");
+    suite(
+        &dir,
+        "probe",
+        json!([{"name":"same-path", "claim":"reachable", "query":tcp}]),
+    );
+    let s = state(&dir, true);
+    let base = snapshot(&s);
+    let post =
+        |path: &str, body: Value, status| expect(send(&s, "POST", path, Some(&body), &[]), status);
+    post("/v1/scenarios", json!({"name":"edit"}), 201);
+    let edit = snippet(
+        "r1",
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup OFFICE host 203.0.113.65\n",
+    );
+    let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}), 201);
+    let changed = v["twin"]["id"].as_str().unwrap();
+    let report = expect(get(&s, &format!("/v1/twins/{changed}/impact")), 200);
+    assert_eq!(report["candidate"], "unknown");
+    assert_eq!(report["regression"], "unknown");
+    assert_eq!(
+        report["forwarding"][0]["changes"],
+        json!(["evidence_changed"]),
+        "{report}"
+    );
+    for (before, after) in [(base.as_str(), changed), (changed, base.as_str())] {
+        let path = format!("/v1/twins/{after}/blast-radius?against={before}");
+        let result = post(&path, tcp.clone(), 200);
+        let cause = &result["causes"][0];
+        assert_eq!(cause["impact"], "evidence_changed", "{result}");
+        assert_eq!(cause["before"], "unknown");
+        assert_eq!(cause["after"], "unknown");
+        assert_eq!(cause["before_detail"], cause["after_detail"]);
+        assert!(cause["before_detail"].as_str().unwrap().contains("OFFICE"));
+        assert_eq!(cause["before_step"], cause["after_step"]);
+        let other = post(&path, query("203.0.113.129"), 200);
+        let difference = &other["causes"][0];
+        let (old, new) = if after == changed {
+            ("unknown", "deliver")
+        } else {
+            ("deliver", "unknown")
+        };
+        assert_eq!(difference["before"], old, "{other}");
+        assert_eq!(difference["after"], new, "{other}");
+    }
+}
+
+#[test]
+fn unknown_topology_devices_reject_the_whole_http_and_mcp_filter() {
+    let root = triangle("topology-filters");
+    let s = state(&root, true);
+    let path = "/v1/twins/builtin.leaf-spine/topology";
+    let view = |devices: &[&str]| {
+        mcp_call(
+            &s,
+            "get_topology",
+            json!({"topology":"leaf-spine","devices":devices,"layers":["physical"]}),
+        )
+    };
+    let one = expect(get(&s, &format!("{path}?device=leaf1&layer=physical")), 200);
+    assert_eq!(one["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["nodes"][0]["id"], "leaf1");
+    assert_eq!(view(&["leaf1"])["structuredContent"], one);
+    for devices in [vec!["missing"], vec!["leaf1", "missing"]] {
+        let response = get(&s, &format!("{path}?device={}", devices.join(",")));
+        assert_eq!(expect(response, 422)["code"], "invalid_filter");
+        let result = view(&devices);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_filter"
+        );
+    }
+    assert_eq!(view(&["leaf1"])["structuredContent"], one);
+}
+
+#[test]
+fn unpublished_topology_query_keys_cannot_expand_the_http_scope() {
+    let s = state(&triangle("topology-keys"), true);
+    let path = "/v1/twins/builtin.leaf-spine/topology";
+    for key in ["devices", "layers", "scenario", "aroundd"] {
+        let response = get(&s, &format!("{path}?device=leaf1&{key}=leaf2"));
+        assert_eq!(expect(response, 422)["code"], "invalid_query", "{key}");
+    }
+    let one = expect(get(&s, &format!("{path}?device=leaf1&layer=physical")), 200);
+    assert_eq!(one["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["nodes"][0]["id"], "leaf1");
+}
+
+#[test]
+fn mcp_freshness_identifies_served_results_and_no_scenario_write_or_error() {
+    let s = state(&triangle("freshness-of-errors"), true);
+    let base = snapshot(&s);
+    let created = mcp_call(&s, "create_scenario", json!({"scenario":"edits"}));
+    assert_eq!(created["isError"], false, "{created}");
+    let failed = mcp_call(
+        &s,
+        "add_layer",
+        json!({"scenario":"edits","edits":[
+            {"kind":"state","text":"device-down missing"}
+        ]}),
+    );
+    assert_eq!(
+        failed["structuredContent"]["error"]["code"],
+        "layer_conflict"
+    );
+    let error = mcp_call(
+        &s,
+        "get_topology",
+        json!({"topology":"store","around":"missing"}),
+    );
+    assert_eq!(
+        error["structuredContent"]["error"]["code"],
+        "invalid_filter"
+    );
+    for response in [&created, &failed, &error] {
+        assert!(response["_meta"].get("rsim/freshness").is_none());
+        assert!(response["structuredContent"].get("freshness").is_none());
+    }
+    let valid = mcp_call(
+        &s,
+        "get_topology",
+        json!({"topology":"store","around":"r1"}),
+    );
+    assert_eq!(valid["isError"], false, "{valid}");
+    assert_eq!(valid["_meta"]["rsim/freshness"]["served"], base);
+    assert!(valid["structuredContent"].get("freshness").is_none());
 }

@@ -106,6 +106,8 @@ const MANAGEMENT: &[Entry] = &[
 /// addresses of an interface are read.
 const FORWARDING: &[Entry] = &[
     e("interface *", Handled, Node),
+    e("interface */autostate", Handled, Subtree),
+    e("interface */no autostate", Handled, Subtree),
     e("interface */shutdown", Handled, Subtree),
     e("interface */no shutdown", Handled, Subtree),
     e("interface */vrf forwarding *", Handled, Subtree),
@@ -127,6 +129,7 @@ const FORWARDING: &[Entry] = &[
     e("interface */encapsulation dot1Q ..", Handled, Subtree),
     e("interface */channel-group ..", Handled, Subtree),
     e("interface */port-channel min-links *", Handled, Subtree),
+    e("interface */lacp min-bundle *", Handled, Subtree),
     e("interface */switchport", Handled, Subtree),
     e("interface */no switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),

@@ -44,15 +44,17 @@ An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` an
 | Text | Result |
 |---|---|
 | `ospf-cost <device>:<interface> <1 to 65535>` | The OSPF cost of the interface in each process |
-| `bgp-graceful-shutdown <device> <vrf> <neighbor>` | The graceful shutdown of RFC 8326 on the session |
+| `bgp-graceful-shutdown <device> <vrf> <neighbor>` | Applies RFC 8326 graceful shutdown to the local BGP neighbour while keeping the session up. |
 
 ### Macro
 
 | Text | Result |
 |---|---|
-| `drain-device <device>` | The OSPF cost 65535 on each OSPF interface that is up and not passive, and a graceful shutdown on each active BGP session |
+| `drain-device <device>` | Sets cost 65535 on each up, non-passive OSPF interface. Then applies `bgp-graceful-shutdown` to each BGP neighbour enabled in the base. |
 | `fail-selector devices <device>[,<device>]...` | A `device-down` layer for each device |
 | `fail-selector links <device>,<device>` | A `link-down` layer for each link between the 2 devices |
+
+A drain leaves links, active BGP sessions, connected routes and static routes available. Traffic can still use the drained device when it has no alternate path. The sender and receiver profiles determine how graceful shutdown affects BGP routes. A route can become `Unknown` with the reason `vendor rule not known` when its selection depends on unsupported maintenance behaviour.
 
 ### Config
 
@@ -167,19 +169,23 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 ## Blast radius and sweep
 
-Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to include unrestricted fields.
+Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to vary unspecified fields. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
 
-The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. A change in the sources, assumptions or cause of uncertainty gives `evidence_changed`.
+The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
 
-A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. Each member interface is a separate target. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
+A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
 The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
+The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
+
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
 
 The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
+
+A delivered TCP reset requires no automatic reply. Both `stateful-symmetry` and `no-unknown` treat that absence as expected. For a mix of SYN and reset requests the engine checks the SYN-ACK reply. An explicit `reply_tcp_flags` value asks for a hypothetical response even to a reset. If a required reply could not be calculated, both claims retain the uncertainty in suite and impact results.
 
 ## HSRP and VRRP changes
 

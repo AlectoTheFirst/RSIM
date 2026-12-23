@@ -139,8 +139,10 @@ pub struct State {
     pub vrrp_collected: bool,
     /// The ports with an LLDP or a CDP neighbour.
     pub neighbour_ports: BTreeSet<String>,
-    /// True if the LLDP or the CDP section is in the snapshot.
+    /// True if LLDP or CDP can contradict a peer by omission.
     pub neighbours_collected: bool,
+    /// Discovery sections that contain an unreadable table or row.
+    pub neighbour_unread: BTreeSet<&'static str>,
     pub neighbour_protocols: BTreeSet<&'static str>,
     /// The LLDP and CDP rows.
     pub neighbours: Vec<Neighbour>,
@@ -150,6 +152,8 @@ pub struct State {
     /// The kept field `chassis_id` of the version section, used to identify
     /// the Nexus platform family (e.g. Nexus 9000 vs Nexus 7000).
     pub chassis_id: Option<String>,
+    /// Version and chassis spans for the Nexus 9000 ACL and NAT rules.
+    pub n9k_release: Vec<SourceSpan>,
     /// The state of the vPC domain, if the section is in the snapshot.
     pub vpc: Option<VpcState>,
     /// The members of the section `bundle_members`, if it is in the
@@ -182,6 +186,8 @@ pub struct State {
     pub unread_families: BTreeMap<bool, BTreeMap<String, Vec<SourceSpan>>>,
     /// Route prefixes whose path rows cannot be read, by VRF.
     pub unread_paths: BTreeMap<String, BTreeMap<rsim_core::Prefix, Vec<SourceSpan>>>,
+    /// Stated and observed selected counts for structurally valid path lists.
+    pub path_counts: BTreeMap<(String, rsim_core::Prefix), (u64, usize)>,
     /// True if the snapshot holds the section `rib_ipv6`: the collected
     /// route rows of a VRF then hold its IPv6 routes.
     pub ipv6_routes: bool,
@@ -528,11 +534,15 @@ impl State {
                         .get("ucast-nhops")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
                     let paths = rib_rows(p, "path");
-                    if paths.is_none_or(|rows| {
-                        hops.is_some_and(|n| {
-                            n > rows.iter().filter(|path| selected(path)).count() as u64
-                        }) || rows.iter().any(|path| !path.is_object())
-                    }) {
+                    let readable = paths.filter(|rows| rows.iter().all(Value::is_object));
+                    let counts = readable.zip(hops).and_then(|(rows, expected)| {
+                        let count = rows.iter().filter(|path| selected(path)).count();
+                        (expected > count as u64).then_some((expected, count))
+                    });
+                    if let Some(counts) = counts {
+                        self.path_counts.insert((name.into(), prefix), counts);
+                    }
+                    if readable.is_none() || counts.is_some() {
                         self.unread_paths
                             .entry(name.into())
                             .or_default()
@@ -633,7 +643,9 @@ fn stp(bytes: &[u8], file: &str, names: &Names) -> Result<StpPorts, String> {
         let word = p.text(r, "STATUS").to_ascii_lowercase();
         let forwards = if STP_FORWARDING.contains(&word.as_str()) {
             Some(true)
-        } else if STP_NOT_FORWARDING.contains(&word.as_str()) {
+        } else if STP_NOT_FORWARDING.contains(&word.as_str())
+            && p.text(r, "ROLE").eq_ignore_ascii_case("altn")
+        {
             Some(false)
         } else {
             None
@@ -671,6 +683,85 @@ pub fn interface_bandwidths(
             (bw > 0).then(|| (Names::default().resolve(name), bw))
         })
         .collect()
+}
+
+/// A recomputed operational bandwidth of a surviving NX-OS channel.
+/// Nexus 9000 NX-OS 9.3(x), Configuring Port Channels, bases channel
+/// bandwidth on the active links and STP cost on their aggregate.
+pub(crate) struct ChannelRate {
+    pub(crate) kbps: u64,
+    pub(crate) spans: Vec<SourceSpan>,
+}
+
+impl ChannelRate {
+    /// Rapid PVST+, Default Port Cost, table 10 of the 9.3(x) Layer 2
+    /// guide. Do not interpolate unlisted short-method speeds.
+    pub(crate) fn path_cost(&self, long: bool) -> Option<u32> {
+        if long {
+            return Some((20_000_000_000 / self.kbps).clamp(1, 200_000_000) as u32);
+        }
+        match self.kbps {
+            10_000 => Some(100),
+            100_000 => Some(19),
+            1_000_000 => Some(4),
+            10_000_000 => Some(2),
+            40_000_000 | 100_000_000 | 400_000_000 => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// Require a complete bundled set whose measured rates explain the
+/// observed aggregate. A standby could replace a lost member, and a
+/// one-ended link observation need not identify the remote member.
+pub(crate) fn surviving_rate(
+    cfg: &super::Config,
+    state: &State,
+    rates: &BTreeMap<String, Option<u64>>,
+    channel: &str,
+    down: &std::collections::BTreeSet<String>,
+) -> Option<ChannelRate> {
+    let members = state.bundles.as_ref()?.as_ref().ok()?;
+    let configured = super::layer2::config_channel(cfg);
+    let belongs = |port: &String| configured.get(port).is_some_and(|group| group == channel);
+    if members
+        .iter()
+        .any(|(port, member)| member.aggregate.eq_ignore_ascii_case(channel) && !belongs(port))
+    {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut remaining = 0u64;
+    let mut spans = Vec::new();
+    for port in configured.keys().filter(|p| belongs(p)) {
+        let member = members.get(port)?;
+        if !member.aggregate.eq_ignore_ascii_case(channel) {
+            return None;
+        }
+        if member.bundled != Some(true) {
+            if member.bundled == Some(false) && matches!(member.status.as_str(), "s" | "D") {
+                continue;
+            }
+            return None;
+        }
+        let status = state.interfaces.get(port)?;
+        if status.oper_up != Some(true) || status.admin_up == Some(false) {
+            return None;
+        }
+        spans.extend(status.span.iter().cloned());
+        let rate = rates.get(port).copied().flatten()?;
+        total = total.checked_add(rate)?;
+        if !down.contains(port) {
+            remaining = remaining.checked_add(rate)?;
+        }
+    }
+    if remaining == 0 || remaining == total || rates.get(channel).copied().flatten()? != total {
+        return None;
+    }
+    Some(ChannelRate {
+        kbps: remaining,
+        spans,
+    })
 }
 
 /// Reads the sections. `sections` maps a section name to its bytes and its
@@ -796,12 +887,28 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         ),
     ] {
         let Some((v, file)) = json(section) else {
+            if sections.contains_key(section) {
+                st.neighbour_unread.insert(section);
+            }
             continue;
         };
-        st.neighbours_collected = true;
-        st.neighbour_protocols.insert(section);
-        for (i, r) in rows(&v, table).iter().enumerate() {
+        let observed = if v.as_object().is_some_and(serde_json::Map::is_empty) {
+            &[][..]
+        } else if let Some(rs) = v
+            .get(format!("TABLE_{table}"))
+            .and_then(|t| t.get(format!("ROW_{table}")))
+            .and_then(Value::as_array)
+        {
+            rs.as_slice()
+        } else {
+            st.neighbour_unread.insert(section);
+            continue;
+        };
+        // One unreadable local port means that the missing reply on
+        // another port could be that row. Keep positive observations.
+        for (i, r) in observed.iter().enumerate() {
             let Some(p) = text(r, local) else {
+                st.neighbour_unread.insert(section);
                 continue;
             };
             let port = names.resolve(p);
@@ -815,6 +922,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                 chassis: chassis.and_then(|k| text(r, k)).and_then(mac),
                 span: line(file, i),
             });
+        }
+        if !st.neighbour_unread.contains(section) {
+            st.neighbours_collected = true;
+            st.neighbour_protocols.insert(section);
         }
     }
     if let Some((v, file)) = json("vpc") {
@@ -950,15 +1061,63 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         };
         st.read_rib(section == "rib", &v, &sections[section].0, file);
     }
-    if let Some((v, _)) = json("version") {
+    if let Some((v, file)) = json("version") {
         st.host_name = text(&v, "host_name").and_then(neighbour_name);
         st.chassis_id = text(&v, "chassis_id").map(str::to_string);
+        if let Some(id) = st.chassis_id.as_deref()
+            && let Some((key, release)) = ["nxos_ver_str", "sys_ver_str"]
+                .into_iter()
+                .find_map(|k| text(&v, k).map(|release| (k, release)))
+            && super::profile::documented_n9k(id, release)
+            && let Ok(doc) = crate::read_json(&sections["version"].0)
+        {
+            for name in [key, "chassis_id"] {
+                if let Some(s) = doc.root.get(name) {
+                    st.n9k_release
+                        .push(SourceSpan::new(file, s.first_line, s.last_line));
+                }
+            }
+            st.n9k_release.dedup();
+        }
     }
     st
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nxos_show_interface_bandwidth_is_in_kbit_per_second_for_both_pathcost_methods() {
+        // Nexus 9000 NX-OS 9.3(x), Configuring Rapid PVST+, table 10.
+        for (rate, short, long) in [
+            (10_000, Some(100), 2_000_000),
+            (100_000, Some(19), 200_000),
+            (1_000_000, Some(4), 20_000),
+            (10_000_000, Some(2), 2_000),
+            (20_000_000, None, 1_000),
+            (40_000_000, Some(1), 500),
+            (100_000_000, Some(1), 200),
+            (400_000_000, Some(1), 50),
+        ] {
+            let json = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"Ethernet1/1", "eth_bw": rate},
+                {"interface":"port-channel1", "eth_bw": rate.to_string()}
+            ]}});
+            let sections = std::collections::BTreeMap::from([(
+                "interfaces".into(),
+                (json.to_string().into_bytes(), "leaf/interfaces".into()),
+            )]);
+            let bandwidths = super::interface_bandwidths(&sections);
+            for name in ["Ethernet1/1", "port-channel1"] {
+                let measured = super::ChannelRate {
+                    kbps: bandwidths[name],
+                    spans: vec![],
+                };
+                assert_eq!(measured.path_cost(false), short, "{name} {rate}");
+                assert_eq!(measured.path_cost(true), Some(long), "{name} {rate}");
+            }
+        }
+    }
+
     #[test]
     fn scope_bad_source() {
         let row = |vrf: &str, source: &str| serde_json::json!({"vrf-name":vrf,"TABLE_one_route":{"ROW_one_route":[{"source-addr":source,"group-addr":"233.252.0.20/32","route-iif":"Ethernet1/49","TABLE_oif":{"ROW_oif":[]}}]}});
@@ -1167,6 +1326,9 @@ Interface        Role Sts Cost      Prio.Nbr Type
         );
         let m = stp(good.as_bytes(), "s1/spanning_tree", &names).unwrap();
         assert_eq!(m.len(), 2);
+        assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, Some(false));
+        let inconsistent = good.replace("Altn BLK", "Desg BLK");
+        let m = stp(inconsistent.as_bytes(), "s1/spanning_tree", &names).unwrap();
         assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, None);
         let vlan = format!(
             "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\

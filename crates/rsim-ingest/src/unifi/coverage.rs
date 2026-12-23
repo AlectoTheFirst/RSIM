@@ -29,7 +29,6 @@ pub const NETWORKS: Rules = Rules {
         "vlan_enabled",
         "ip_subnet",
         "enabled",
-        "networkgroup",
     ],
     flags: &[
         "network_isolation_enabled",
@@ -109,10 +108,14 @@ pub const PORT_PROFILES: Rules = Rules {
         "excluded_networkconf_ids",
         "tagged_vlan_mgmt",
         "op_mode",
-    ],
-    flags: &[
+        "aggregate_members",
+        "aggregate_num_ports",
+        "tagged_networkconf_ids",
+        "port_security_mac_address",
         "isolation",
         "port_security_enabled",
+    ],
+    flags: &[
         "egress_rate_limit_kbps_enabled",
         "stormctrl_bcast_enabled",
         "stormctrl_mcast_enabled",
@@ -127,7 +130,6 @@ pub const PORT_PROFILES: Rules = Rules {
         "lldpmed_*",
         "poe_mode",
         "port_keepalive_enabled",
-        "port_security_mac_address",
         "setting_preference",
         "site_id",
         "speed",
@@ -194,6 +196,31 @@ pub fn classify(doc: &Document, section: &str, rules: &Rules, cov: &mut Coverage
 mod tests {
     use super::*;
     use crate::stanza::read_json;
+
+    #[test]
+    fn a_port_profile_key_that_the_reader_lowers_is_handled() {
+        let doc = read_json(
+            br#"{"data":[{
+            "port_security_enabled":true,"port_security_mac_address":["00:00:5e:00:53:50"],
+            "isolation":true,"op_mode":"aggregate","aggregate_members":[1,2],
+            "aggregate_num_ports":2,"tagged_networkconf_ids":["n-lan"]
+        }]}"#,
+        )
+        .unwrap();
+        let mut cov = Coverage::default();
+        classify(&doc, "port_profiles", &PORT_PROFILES, &mut cov);
+        assert!(cov.ranked().is_empty());
+        // Coverage counts canonical JSON lines. Each array includes its
+        // opening and closing lines in addition to the items.
+        assert_eq!(
+            doc.root.get("data").unwrap().children()[0].children().len(),
+            7
+        );
+        assert_eq!(cov.lines[&State::Handled], 4 + 3 + 4 + 3);
+        let doc = read_json(br#"{"data":[{"networkgroup":"lan"}]}"#).unwrap();
+        classify(&doc, "networks", &NETWORKS, &mut cov);
+        assert_eq!(cov.ranked()[0].0, "networks/*/networkgroup");
+    }
 
     #[test]
     fn a_flag_is_irrelevant_when_off_and_unhandled_when_on() {

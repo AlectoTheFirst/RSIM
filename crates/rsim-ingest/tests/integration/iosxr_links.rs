@@ -528,6 +528,210 @@ fn the_summary_of_the_router() {
 }
 
 #[test]
+fn a_bundle_below_its_minimum_active_bandwidth_is_not_up_after_a_member_link_down() {
+    use rsim_ingest::scenario::{CHANNEL_NOT_KNOWN, Layer};
+    let route = |t: &Twin| {
+        t.functions().find_map(|f| {
+            let any: &dyn std::any::Any = f.as_ref();
+            let lookup = any.downcast_ref::<rsim_functions::RouteLookup>()?;
+            if lookup.meta.device.as_str() != "pe1" {
+                return None;
+            }
+            lookup
+                .tables
+                .get(&rsim_core::VrfId::new("default"))?
+                .get(&"198.51.100.0/30".parse().unwrap())
+        })
+    };
+    for (minimum, kbps, survives) in [
+        ("bandwidth 1500000", "1000000", Some(false)),
+        ("bandwidth 1000000", "1000000", Some(true)),
+        ("bandwidth 900000", "1000000", Some(true)),
+        ("bandwidth 150000", "100000", Some(false)),
+        ("bandwidth 1500000", "-", None),
+        ("links 2", "1000000", Some(false)),
+        ("links 1", "1000000", Some(true)),
+    ] {
+        let mut router = pe1(sections());
+        let Input::Iosxr {
+            config, sections, ..
+        } = &mut router
+        else {
+            unreachable!()
+        };
+        // Isolate directly connected routing from the full fixture's
+        // dynamic protocols, inbound ACL and default route.
+        *config = format!(
+            "hostname pe1
+interface Bundle-Ether10
+ ipv4 address 198.51.100.1 255.255.255.252
+ bundle minimum-active {minimum}
+!
+interface GigabitEthernet0/0/0/0
+ bundle id 10 mode active
+!
+interface GigabitEthernet0/0/0/1
+ bundle id 10 mode active
+!
+interface GigabitEthernet0/0/0/3
+ ipv4 address 203.0.113.2 255.255.255.0
+!
+end
+"
+        )
+        .into_bytes();
+        sections.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "rib" | "interfaces" | "arp" | "bundle_members" | "lldp" | "cdp"
+            )
+        });
+        // The shared collection has LLDP on member 1 and CDP on both
+        // members. Supply matching LLDP rows on both cables so that
+        // losing member 1 leaves independent evidence for member 0.
+        let rows = &mut sections.get_mut("lldp").unwrap().0;
+        let divider = "------------------------------------------------\n";
+        let mut pieces = std::str::from_utf8(rows).unwrap().split(divider);
+        let header = pieces.next().unwrap();
+        let second = pieces.next().unwrap();
+        let first = second
+            .replace("GigabitEthernet0/0/0/1", "GigabitEthernet0/0/0/0")
+            .replace("Ethernet1/2", "Ethernet1/1")
+            .replace("to-pe1-b", "to-pe1-a")
+            .replace("53:52", "53:51");
+        *rows = format!("{header}{divider}{first}{divider}{second}Total entries displayed: 2\n")
+            .into_bytes();
+        let rib = &mut sections.get_mut("rib").unwrap().0;
+        let original = std::str::from_utf8(rib).unwrap();
+        let mut selected = original
+            .split_once("Gateway of last resort")
+            .unwrap()
+            .0
+            .to_owned();
+        selected.push_str("Gateway of last resort is not set\n\n");
+        for line in original.split("VRF: BLUE").next().unwrap().lines() {
+            if (line.starts_with("C ") || line.starts_with("L "))
+                && (line.ends_with("Bundle-Ether10") || line.ends_with("GigabitEthernet0/0/0/3"))
+            {
+                selected.push_str(line);
+                selected.push('\n');
+            }
+        }
+        *rib = selected.into_bytes();
+        // Use the same negotiated rate on both members. The missing
+        // speed case loses the surviving member's telemetry only.
+        let rate = if kbps == "100000" { 100_000 } else { 1_000_000 };
+        let rows = &mut sections.get_mut("bundle_members").unwrap().0;
+        *rows = std::str::from_utf8(rows)
+            .unwrap()
+            .split_once("Bundle-Ether20")
+            .unwrap()
+            .0
+            .replace("0x0001     1000000", &format!("0x0001     {kbps}"))
+            .replace("0x0002     1000000", &format!("0x0002     {rate}"))
+            .into_bytes();
+        let rows = &mut sections.get_mut("interfaces").unwrap().0;
+        *rows = std::str::from_utf8(rows)
+            .unwrap()
+            .split("\n\n")
+            .filter(|s| {
+                s.contains("Bundle-Ether10 is up")
+                    || s.starts_with("GigabitEthernet0/0/0/0 ")
+                    || s.starts_with("GigabitEthernet0/0/0/1 ")
+                    || s.starts_with("GigabitEthernet0/0/0/3 ")
+            })
+            .map(|s| {
+                if s.starts_with("GigabitEthernet0/0/0/3 ") {
+                    s.to_string()
+                } else {
+                    s.replace("20000000 Kbit", &format!("{} Kbit", rate * 2))
+                        .replace("20000Mb/s", &format!("{}Mb/s", rate / 500))
+                        .replace("1000000 Kbit", &format!("{rate} Kbit"))
+                        .replace("9216 bytes", "1514 bytes")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into_bytes();
+        rows.push(b'\n');
+        let mut switch = core1();
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut switch
+        else {
+            unreachable!()
+        };
+        *config = CORE1
+            .replace(
+                "hostname core1\n",
+                "hostname core1\nfeature lacp\nfeature lldp\n",
+            )
+            .into_bytes();
+        sections.insert("bundle_members".into(), (
+            b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n10    Po10(RU)    Eth      LACP      Eth1/1(P)    Eth1/2(P)\n".to_vec(),
+            "core1/bundle_members".into(),
+        ));
+        let devices = vec![switch, router];
+        let path = |t: &Twin| {
+            let mut h = Header::request(ip("203.0.113.10"), ip("198.51.100.2"), PROTO_ICMP);
+            h.icmp_type = FieldValue::Known(8);
+            h.icmp_code = FieldValue::Known(0);
+            only(&run(t, &h, "pe1", "GigabitEthernet0/0/0/3", false))
+        };
+        let base = twin_of(assemble(devices.clone()));
+        let initial = route(&base).unwrap();
+        assert_eq!(initial.next_hops()[0].interface.as_str(), "Bundle-Ether10");
+        assert_eq!(path(&base).0, VerdictKind::Deliver);
+        for endpoint in ["pe1:GigabitEthernet0/0/0/1", "core1:Ethernet1/2"] {
+            let layers = [Layer::parse(&format!("link-down {endpoint}")).unwrap()];
+            let (after, reused) = rsim_test_support::delta::held_scenario(
+                devices.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            assert!(reused.is_some());
+            let key = ("pe1".into(), "Bundle-Ether10".into());
+            let joined = after.links.contains_key(&key);
+            let twin = twin_of(after);
+            let (verdict, steps) = path(&twin);
+            let applied = route(&twin);
+            match survives {
+                Some(true) => {
+                    assert!(joined, "{minimum} {kbps} {endpoint} {steps:?}");
+                    assert_eq!(applied.unwrap().next_hops(), initial.next_hops());
+                    assert_eq!(verdict, VerdictKind::Deliver, "{steps:?}");
+                    assert!(has(&steps, "core1/handoff/port-channel10"));
+                }
+                Some(false) => {
+                    assert!(
+                        !joined && applied.is_none(),
+                        "{minimum} {kbps} {endpoint} {steps:?}"
+                    );
+                    assert_eq!(verdict, VerdictKind::Drop, "{steps:?}");
+                    assert!(!has(&steps, "pe1/out/Bundle-Ether10"));
+                }
+                None => {
+                    assert_eq!(applied.unwrap().unknown_reason(), Some(CHANNEL_NOT_KNOWN));
+                    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+                    assert!(!has(&steps, "core1/handoff/port-channel10"));
+                }
+            }
+            let local = query(
+                &twin,
+                "core1",
+                "Ethernet1/3",
+                "198.51.100.130",
+                "198.51.100.129",
+                false,
+            );
+            assert_eq!(only(&local).0, VerdictKind::Deliver);
+        }
+    }
+}
+
+#[test]
 fn a_path_crosses_from_the_switch_to_the_router() {
     let t = twin();
     let a = query(
@@ -1048,9 +1252,21 @@ fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
     let stanza = format!(
         "interface Bundle-Ether20.300\n vrf BLUE\n ipv4 address 192.0.2.193 255.255.255.192\n {encap}\n!\n"
     );
+    // The local route needs evidence that the newly configured
+    // sub-interface is up. The parent alone cannot establish that fact.
+    let live_pe1 = || {
+        let mut input = pe1_with(&stanza);
+        let Input::Iosxr { sections, .. } = &mut input else {
+            unreachable!()
+        };
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(
+            b"\nBundle-Ether20.300 is up, line protocol is up\n  Hardware is VLAN sub-interface(s), address is 0000.5e00.5320\n  Internet address is 192.0.2.193/26\n  MTU 1522 bytes, BW 1000000 Kbit (Max: 1000000 Kbit)\n"
+        );
+        input
+    };
     let t = twin_of(assemble(vec![
         core1(),
-        pe1_with(&stanza),
+        live_pe1(),
         pe2_with_encapsulation(encap),
     ]));
     let (verdict, steps) = only(&query(
@@ -1072,11 +1288,7 @@ fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
     );
     // A frame with one tag of the outer VLAN is not a frame of the
     // sub-interface.
-    let t = twin_of(assemble(vec![
-        core1(),
-        pe1_with(&stanza),
-        pe2_with_vlan_300(),
-    ]));
+    let t = twin_of(assemble(vec![core1(), live_pe1(), pe2_with_vlan_300()]));
     let (verdict, steps) = only(&query(
         &t,
         "pe2",

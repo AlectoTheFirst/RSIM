@@ -213,7 +213,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
                 !r.detail.startsWith("no known host"),
             ) ?? null)
         : null;
-    const reasonCode = meaningfulUnknown ? meaningfulUnknown.code : "flood";
+    const reasonCode = meaningfulUnknown?.code ?? winner.b.verdict.reason?.code ?? floodStep.reason.code;
     const detail = meaningfulUnknown ? `${meaningfulUnknown.detail} (${floodDetail})` : floodDetail;
     const collapsedStep: TraceStep = {
       ...floodStep,

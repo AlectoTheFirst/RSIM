@@ -84,10 +84,12 @@ fn device_nodes(t: &Loaded) -> BTreeMap<String, TopoNode> {
             if any.is::<TransportLookup>() {
                 networks.insert(d.to_string());
             }
-            if any
-                .downcast_ref::<Egress>()
-                .is_some_and(|e| e.exit.is_some() && e.links.iter().all(|l| l.peer.is_none()))
-            {
+            if any.downcast_ref::<Egress>().is_some_and(|e| {
+                e.exit
+                    .as_ref()
+                    .is_some_and(rsim_functions::ExitMark::has_exit)
+                    && e.links.iter().all(|l| l.peer.is_none())
+            }) {
                 edges.insert(d.to_string());
             }
             if any.is::<RouteLookup>() {
@@ -920,11 +922,12 @@ pub fn topology(
     let devices = device_nodes(t);
     // The devices of the view: the filter, then the neighbourhood.
     let mut keep: BTreeSet<String> = match &args.devices {
-        Some(d) => d
-            .iter()
-            .filter(|x| devices.contains_key(*x))
-            .cloned()
-            .collect(),
+        Some(names) => {
+            if let Some(name) = names.iter().find(|name| !devices.contains_key(*name)) {
+                return Err(invalid(format!("{name} is not a device")));
+            }
+            names.iter().cloned().collect()
+        }
         None => devices.keys().cloned().collect(),
     };
     let phys = physical(t, claims.iter().any(|c| c == "link-speed-duplex"));
@@ -1279,6 +1282,7 @@ mod tests {
             control: Default::default(),
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }
@@ -1332,6 +1336,7 @@ mod tests {
             control: Default::default(),
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }

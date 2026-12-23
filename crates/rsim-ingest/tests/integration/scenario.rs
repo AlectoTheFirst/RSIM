@@ -1945,6 +1945,104 @@ fn one_member_loss_invalidates_a_bandwidth_based_ospf_cost() {
 }
 
 #[test]
+fn a_reduced_channel_cannot_beat_a_shorter_ospf_path_for_any_positive_cost() {
+    let check = |t: &Twin| {
+        let route = t
+            .functions()
+            .find_map(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                let lookup = any.downcast_ref::<rsim_functions::RouteLookup>()?;
+                if lookup.meta.device.as_str() != "r1" {
+                    return None;
+                }
+                lookup
+                    .tables
+                    .get(&rsim_core::VrfId::new("default"))?
+                    .get(&"203.0.113.128/26".parse().unwrap())
+            })
+            .unwrap();
+        assert_eq!(route.kind.name(), "ospf");
+        assert_eq!(route.unknown_reason(), None);
+        let [hop] = route.next_hops() else {
+            panic!("{route:?}")
+        };
+        assert_eq!(hop.gateway, Some(ip("198.51.100.6")));
+        assert_eq!(hop.interface.as_str(), "Ethernet1/2");
+        // r1-r3 costs 10. r1-r2-r3 costs at least 1 + 10.
+        let local = run(t, "203.0.113.129");
+        assert_eq!(path(&local).0, ["r1", "r3"]);
+        assert_eq!(path(&local).1, VerdictKind::Deliver, "{:?}", text(&local));
+        let host = run(t, "203.0.113.138");
+        assert_eq!(path(&host).0, ["r1", "r3"]);
+        assert_eq!(last_reason(&host), LAN_EGRESS);
+        let back = run_from(t, "r3", "203.0.113.138", "203.0.113.1");
+        assert_eq!(path(&back).0, ["r3", "r1"]);
+        assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
+    };
+    for explicit in [false, true] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            // Two 10 Gbit/s links at a 200 Gbit/s reference give a
+            // starting cost of 10, matching the explicit control.
+            let mut cfg = std::str::from_utf8(config)
+                .unwrap()
+                .replace("feature ospf\n", "feature ospf\nfeature lldp\n")
+                .replace(
+                    "\nrouter ospf 1\n",
+                    "\nrouter ospf 1\n  auto-cost reference-bandwidth 200 Gbps\n",
+                );
+            if !explicit {
+                cfg = cfg.replacen("  ip ospf cost 10\n", "", 1);
+            }
+            *config = cfg.into_bytes();
+            let row = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"port-channel1","eth_bw":20_000_000,"state":"up","admin_state":"up"}
+            ]}});
+            sections.insert(
+                "interfaces".into(),
+                (row.to_string().into_bytes(), format!("{name}/interfaces")),
+            );
+        }
+        let base = assemble(inputs.clone());
+        let row = base.guard["r1"]
+            .iter()
+            .find(|r| r.prefix.to_string() == "203.0.113.128/26")
+            .unwrap();
+        assert_eq!(row.category, rsim_guard::Category::Match);
+        check(&twin(base));
+        for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+            let (e, reused) = delta::held_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[end]),
+            )
+            .unwrap();
+            assert!(reused.is_some());
+            let t = twin(e);
+            check(&t);
+            let affected = run(&t, "203.0.113.65");
+            let expected = if explicit {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Unknown
+            };
+            assert_eq!(path(&affected).1, expected, "{:?}", text(&affected));
+        }
+        check(&twin(assemble(inputs)));
+    }
+}
+
+#[test]
 fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interface_of_its_vlan() {
     // The sub-interface Ethernet1/4.100 carries the VLAN 10. The static
     // route of r1 to the LAN of r2 goes over it.
@@ -2877,6 +2975,1511 @@ fn a_new_recursive_route_depends_on_a_possible_learned_backup() {
                 assert!(step.provenance.contains(&span), "{:?}", step.provenance);
                 assert!(step.provenance.iter().any(|s| s.file.starts_with("layer ")));
             }
+        }
+    }
+}
+
+#[test]
+fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
+    for (mode, direct) in [
+        ("", true),
+        (" mode on", true),
+        (" mode active", false),
+        (" force mode passive", false),
+    ] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let local = if !direct && name == "r2" {
+                " mode active"
+            } else {
+                mode
+            };
+            let mut cfg = std::str::from_utf8(config)
+                .unwrap()
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
+                .replace("channel-group 1\n", &format!("channel-group 1{local}\n"));
+            if name == "r1" {
+                cfg = cfg.replace(
+                    "interface port-channel1\n",
+                    "interface port-channel1\n  lacp min-links 2\n",
+                );
+            }
+            *config = cfg.into_bytes();
+            let protocol = if direct { "NONE" } else { "LACP" };
+            sections.insert("bundle_members".into(), (
+                format!("Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      {protocol}      Eth1/1(P)    Eth1/4(P)\n").into_bytes(),
+                format!("{name}/bundle_members"),
+            ));
+        }
+        let base = assemble(inputs.clone());
+        assert_eq!(
+            base.channel_min_links
+                .get(&("r1".into(), "port-channel1".into()))
+                .copied(),
+            (!direct).then_some(2),
+            "{mode}"
+        );
+        assert_eq!(path(&run(&twin(base), "203.0.113.74")).0, ["r1", "r2"]);
+        let scenario = assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&["r1:Ethernet1/4"]),
+        )
+        .unwrap();
+        let t = twin(scenario);
+        let answer = run(&t, "203.0.113.74");
+        let want = if direct {
+            vec!["r1", "r2"]
+        } else {
+            vec!["r1", "r3", "r2"]
+        };
+        assert_eq!(path(&answer).0, want, "{mode}: {:?}", text(&answer));
+        assert_eq!(last_reason(&answer), LAN_EGRESS);
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+}
+
+fn unequal_lacp_minima() -> Vec<Input> {
+    let mut inputs = lag_inputs(&[1, 4]);
+    for input in inputs.iter_mut().take(2) {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let mut text = std::str::from_utf8(config)
+            .unwrap()
+            .replace(
+                "feature ospf\n",
+                "feature ospf\nfeature lacp\nfeature lldp\n",
+            )
+            .replace("channel-group 1\n", "channel-group 1 mode active\n");
+        if name == "r2" {
+            text = text.replace(
+                "interface port-channel1\n",
+                "interface port-channel1\n  lacp min-links 2\n",
+            );
+        }
+        *config = text.into_bytes();
+        sections.insert("bundle_members".into(), (
+            b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+            format!("{name}/bundle_members"),
+        ));
+    }
+    inputs
+}
+
+#[test]
+fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far_end() {
+    let inputs = unequal_lacp_minima();
+    let build = |cut: &[&str]| {
+        let (e, reused) = delta::held_scenario(
+            inputs.clone(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(cut),
+        )
+        .unwrap();
+        assert!(reused.is_some());
+        assert_eq!(
+            e.channel_min_links
+                .get(&("r2".into(), "port-channel1".into())),
+            Some(&2)
+        );
+        twin(e)
+    };
+    let before = run(&build(&[]), "203.0.113.74");
+    assert_eq!(path(&before).0, ["r1", "r2"]);
+    for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+        let rerouted = build(&[end]);
+        let forward = run(&rerouted, "203.0.113.74");
+        assert_eq!(path(&forward).0, ["r1", "r3", "r2"], "{:?}", text(&forward));
+        assert_eq!(last_reason(&forward), LAN_EGRESS);
+        let back = run_from(&rerouted, "r2", "203.0.113.74", "203.0.113.10");
+        assert_eq!(path(&back).0, ["r2", "r3", "r1"]);
+        assert_eq!(last_reason(&back), LAN_EGRESS);
+        let isolated = build(&[end, "r2:Ethernet1/2"]);
+        let failed = run(&isolated, "203.0.113.74");
+        assert_eq!(path(&failed).1, VerdictKind::Drop, "{:?}", text(&failed));
+        assert!(last_reason(&failed).contains("no route"));
+        assert_eq!(path(&run(&isolated, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+    delta::same_path(&before, &run(&build(&[]), "203.0.113.74"));
+}
+
+fn triangle_with_backup_cost(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
+    let mut devices = triangle::ospf_devices(true);
+    let r2 = &mut devices[1];
+    let address = "ip address 198.51.100.9/30\n  ip ospf cost ";
+    assert!(r2.config.contains(&format!("{address}10")));
+    r2.config = r2
+        .config
+        .replace(&format!("{address}10"), &format!("{address}{config_cost}"));
+    if advertised_cost == 1 {
+        // The transit networks of the other two routers no longer have equal costs.
+        devices[0].routes.retain(|(net, _, hop, _)| {
+            net != "198.51.100.8/30" || hop.as_deref() == Some("198.51.100.2")
+        });
+        devices[1].routes.retain(|(net, _, hop, _)| {
+            net != "198.51.100.4/30" || hop.as_deref() == Some("198.51.100.10")
+        });
+    }
+    let mut inputs = inputs_of(devices);
+    for (n, input) in (1..=3).zip(&mut inputs) {
+        let Input::Nxos { collected, .. } = input else {
+            unreachable!()
+        };
+        let mut ospf = collected_ospf(n, Lsdb::Same);
+        let lsa = ospf.databases[0]
+            .lsas
+            .values_mut()
+            .find(|l| l.adv_router == v4("192.0.2.2") && l.lsa_type == LsaType::Router)
+            .unwrap();
+        let Body::Router { links } = &mut lsa.body else {
+            unreachable!()
+        };
+        let link = links
+            .iter_mut()
+            .find(|l| l.data == Some(v4("198.51.100.9")))
+            .unwrap();
+        assert_eq!(link.kind, LinkKind::Transit);
+        link.metric = advertised_cost;
+        collected.ospf = Some(ospf);
+    }
+    inputs
+}
+
+#[test]
+fn the_ospf_winner_depends_on_the_cost_of_the_backup_path() {
+    for (cost, expected) in [(10, vec!["r1", "r3"]), (1, vec!["r1", "r2", "r3"])] {
+        let inputs = triangle_with_backup_cost(cost, cost);
+        let base = assemble(inputs.clone());
+        assert!(all_match(&base), "{:?}", guard_rows(&base));
+        assert_eq!(path(&run(&twin(base), "203.0.113.138")).0, ["r1", "r3"]);
+        let t = ospf_scenario(
+            inputs,
+            &[Layer::parse("ospf-cost r1:Ethernet1/2 12").unwrap()],
+        );
+        let a = run(&t, "203.0.113.138");
+        assert_eq!(path(&a).0, expected, "{:?}", text(&a));
+        assert_eq!(last_reason(&a), LAN_EGRESS);
+    }
+}
+
+#[test]
+fn a_matching_rib_cannot_settle_a_cost_change_when_the_backup_metric_differs() {
+    use rsim_core::RibGuardFlag;
+    let inputs = triangle_with_backup_cost(10, 1);
+    let base = assemble(inputs.clone());
+    let row = base.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.128/26")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Match);
+    assert!(guard_rows(&base).contains(&"r1 192.0.2.2 Differ".to_string()));
+    assert_eq!(path(&run(&twin(base), "203.0.113.138")).0, ["r1", "r3"]);
+    let t = ospf_scenario(
+        inputs,
+        &[Layer::parse("ospf-cost r1:Ethernet1/2 12").unwrap()],
+    );
+    let a = run(&t, "203.0.113.138");
+    let flags: Vec<_> = a
+        .branches()
+        .flat_map(|b| b.steps)
+        .map(|s| s.rib_guard)
+        .filter(|f| *f != RibGuardFlag::NotApplicable)
+        .collect();
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{flags:?} {:?}",
+        text(&a)
+    );
+    assert_eq!(flags, [RibGuardFlag::NotChecked]);
+    assert!(last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn lowering_a_losing_link_can_change_the_winner_only_in_the_observed_database() {
+    // At cost 8 the alternate is 8+10+10 in configuration but 8+1+10
+    // in the LSDB. The configured winner retains its gateway and cost 20.
+    let lower = "ospf-cost r1:Ethernet1/1 8";
+    let undo = "ospf-cost r1:Ethernet1/1 10";
+    let query = |config, observed, edits: &[&str]| {
+        let inputs = triangle_with_backup_cost(config, observed);
+        let layers = edits
+            .iter()
+            .map(|line| Layer::parse(line).unwrap())
+            .collect::<Vec<_>>();
+        let t = ospf_scenario(inputs, &layers);
+        run(&t, "203.0.113.138")
+    };
+    assert_eq!(path(&query(10, 10, &[lower])).0, ["r1", "r3"]);
+    assert_eq!(path(&query(1, 1, &[lower])).0, ["r1", "r2", "r3"]);
+    for edits in [
+        vec![],
+        vec![lower, undo],
+        vec!["ospf-cost r1:Ethernet1/1 11"],
+    ] {
+        assert_eq!(path(&query(10, 1, &edits)).0, ["r1", "r3"]);
+    }
+    for edits in [vec![lower], vec![lower, undo, lower]] {
+        let answer = query(10, 1, &edits);
+        assert_eq!(
+            path(&answer),
+            (vec!["r1".to_string()], VerdictKind::Unknown),
+            "{:?}",
+            text(&answer)
+        );
+        assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+        assert!(
+            answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.rib_guard == rsim_core::RibGuardFlag::NotChecked)
+        );
+    }
+}
+
+#[test]
+fn two_ospf_cost_edits_pick_the_cheaper_path_in_either_order() {
+    // All links start at 10. The final LAN adds 10 to either path.
+    // Lower r2's cost towards r3, then raise r1's direct cost towards r3.
+    let inputs = ospf_inputs(true, Lsdb::Same, &[1, 2, 3]);
+    let direct = vec!["r1", "r3"];
+    let via = vec!["r1", "r2", "r3"];
+    let cheap = "ospf-cost r2:Ethernet1/2 1";
+    let dear = "ospf-cost r1:Ethernet1/2 12";
+    let undo = "ospf-cost r2:Ethernet1/2 10";
+    for (edits, winner) in [
+        (vec![], &direct),
+        (vec![cheap], &direct),
+        (vec![dear], &direct),
+        (vec![dear, cheap], &via),
+        (vec![cheap, dear], &via),
+        (vec![cheap, dear, undo], &direct),
+        (vec![cheap, dear, undo, cheap], &via),
+    ] {
+        let layers = edits
+            .iter()
+            .map(|line| Layer::parse(line).unwrap())
+            .collect::<Vec<_>>();
+        let t = ospf_scenario(inputs.clone(), &layers);
+        let a = run(&t, "203.0.113.129");
+        assert_eq!(&path(&a).0, winner, "{edits:?} {:?}", text(&a));
+        assert_eq!(path(&a).1, VerdictKind::Deliver, "{edits:?} {:?}", text(&a));
+        let other = run(&t, "203.0.113.65");
+        assert_eq!(path(&other).0, ["r1", "r2"]);
+        assert_eq!(path(&other).1, VerdictKind::Deliver);
+    }
+}
+
+#[test]
+fn a_filter_only_layer_keeps_the_not_computed_routes_of_the_other_devices() {
+    let dst = "192.0.2.130";
+    let base = path(&run(&twin(assemble(inputs(false))), dst));
+    assert_ne!(base.1, VerdictKind::Unknown);
+    let edit = merge("r3", "ip access-list EDGE\n  10 deny tcp any any eq 22\n");
+    let undo = Layer::Source(SourcePatch::PatchStanza {
+        device: "r3".into(),
+        section: "config".into(),
+        path: vec![Step::new("ip access-list EDGE")],
+        op: StanzaOp::Delete,
+    });
+    let changes = [edit, undo];
+    for n in [0, 1, 2, 1] {
+        let t = ospf_scenario(inputs(false), &changes[..n]);
+        assert_eq!(path(&run(&t, dst)), base, "{n} edits");
+    }
+    assert_eq!(
+        path(&run(&twin(scenario(false, &["r2:Ethernet1/2"])), dst)).1,
+        VerdictKind::Unknown
+    );
+}
+
+#[test]
+fn an_mtu_override_off_ospf_preserves_the_uncomputed_route_until_its_egress_fails() {
+    // The r2-r3 cable carries no OSPF. An edit to its MTU cannot
+    // change the selected BGP route from r1 to r2 on a different link.
+    let mut devices = triangle::devices(false);
+    for device in &mut devices[1..] {
+        let start = device.config.find("interface Ethernet1/2\n").unwrap();
+        let end = device.config[start..]
+            .find("interface Ethernet1/3\n")
+            .unwrap()
+            + start;
+        let local = device.config[start..end]
+            .replace("  ip ospf network point-to-point\n", "")
+            .replace("  ip ospf cost 10\n", "")
+            .replace("  ip router ospf 1 area 0.0.0.0\n", "");
+        device.config.replace_range(start..end, &local);
+    }
+    let inputs = inputs_of(devices);
+    let dst = "192.0.2.130";
+    let before = path(&run(&twin(assemble(inputs.clone())), dst));
+    assert_ne!(before.1, VerdictKind::Unknown);
+    let mtu = Layer::parse("link-override r2:Ethernet1/2 mtu 1400").unwrap();
+    let loss = Layer::parse("link-down r1:Ethernet1/1").unwrap();
+    for layers in [
+        vec![],
+        vec![mtu.clone()],
+        vec![mtu.clone(), loss],
+        vec![mtu],
+    ] {
+        let t = ospf_scenario(inputs.clone(), &layers);
+        let a = run(&t, dst);
+        if layers.len() == 2 {
+            assert_eq!(
+                path(&a),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&a)
+            );
+            assert!(last_reason(&a).contains(BGP_NOT_COMPUTED));
+        } else {
+            assert_eq!(path(&a), before, "{:?}", text(&a));
+        }
+    }
+}
+
+#[test]
+fn the_edited_far_minimum_controls_a_member_failure() {
+    let inputs = |min: u8| {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let mut text = std::str::from_utf8(config)
+                .unwrap()
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
+                .replace("channel-group 1\n", "channel-group 1 mode active\n");
+            if name == "r2" && min > 1 {
+                text = text.replace(
+                    "interface port-channel1\n",
+                    &format!("interface port-channel1\n  lacp min-links {min}\n"),
+                );
+            }
+            *config = text.into_bytes();
+            sections.insert("bundle_members".into(), (
+                b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+                format!("{name}/bundle_members"),
+            ));
+        }
+        inputs
+    };
+    let change = merge("r2", "interface port-channel1\n  lacp min-links 2\n");
+    let down = Layer::link_down("r1:Ethernet1/4").unwrap();
+    let build = |min, edits: &[Layer]| {
+        let (e, reused) =
+            delta::held_scenario(inputs(min), &BTreeMap::new(), &BTreeMap::new(), edits).unwrap();
+        assert!(reused.is_some());
+        twin(e)
+    };
+    let before = run(&build(1, std::slice::from_ref(&down)), "203.0.113.74");
+    assert_eq!(path(&before).0, ["r1", "r2"]);
+    let full = run(&build(2, std::slice::from_ref(&down)), "203.0.113.74");
+    assert_eq!(path(&full).0, ["r1", "r3", "r2"]);
+    for edits in [[change.clone(), down.clone()], [down.clone(), change]] {
+        let t = build(1, &edits);
+        let forward = run(&t, "203.0.113.74");
+        assert_eq!(path(&forward), path(&full), "{:?}", text(&forward));
+        assert_eq!(last_reason(&forward), LAN_EGRESS);
+        assert_eq!(
+            path(&run_from(&t, "r2", "203.0.113.74", "203.0.113.10")).0,
+            ["r2", "r3", "r1"]
+        );
+    }
+    delta::same_path(&before, &run(&build(1, &[down]), "203.0.113.74"));
+}
+
+#[test]
+fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() {
+    let build = |admin: Option<&str>| {
+        let mut inputs = lag_inputs(&[1, 4]);
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replacen("  no shutdown\n", "", 1)
+            .into_bytes();
+        if let Some(state) = admin {
+            let section = serde_json::json!({"TABLE_interface":{"ROW_interface":[{"interface":"port-channel1","admin_state":state,"state":state}]}});
+            sections.insert(
+                "interfaces".into(),
+                (section.to_string().into_bytes(), "r1/interfaces".into()),
+            );
+        }
+        inputs
+    };
+    let e = assemble(build(Some("up")));
+    let unhandled = |e: &Estate| {
+        e.notes["r1"]
+            .iter()
+            .any(|s| s.contains("port-channel1") && s.contains("admin state not known"))
+    };
+    assert!(!unhandled(&e), "{:?}", e.notes["r1"]);
+    let row = e.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.64/26")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+    let down = [Layer::link_down("r1:Ethernet1/2").unwrap()];
+    let t = ospf_scenario(build(Some("up")), &down);
+    assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r2"]);
+    assert!(!unhandled(&assemble(build(Some("down")))));
+    assert!(unhandled(&assemble(build(None))));
+}
+
+// R1 (r1) reaches ABRs A and B (r2, r3) through area 1. X and Y
+// (r4, r5) are in the backbone. X advertises the destination LAN.
+fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
+    inter_area_inputs(config_cost, advertised_cost, false)
+}
+
+fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area: bool) -> Vec<Input> {
+    use rsim_ingest::{nxos, route_tables::RouteTables, source::SourceFile};
+    use rsim_routing::ospf::build::{RouterInput, build};
+    use std::fmt::Write as _;
+
+    let mut devices = Vec::new();
+    let mut observations = BTreeMap::new();
+    let target = "203.0.113.0/26";
+    for n in 1..=5 {
+        let name = format!("r{n}");
+        let mut d = triangle::Device {
+            name: name.clone(),
+            config: format!("hostname {name}\nfeature ospf\n"),
+            lldp: String::new(),
+            routes: vec![],
+            links: vec![],
+            arp: vec![],
+        };
+        let mut rows = vec![];
+        // Endpoints and costs in each direction, then the area.
+        for (i, ((a, ap, ac), (b, bp, bc), area)) in [
+            ((1, 1, 10), (2, 1, 10), 1),
+            ((1, 2, 5), (3, 1, 5), 1),
+            ((2, 2, if third_area { 20 } else { 10 }), (4, 1, 10), 0),
+            ((3, 2, 20), (4, 2, 20), 0),
+            ((2, 4, if third_area { 15 } else { 5 }), (5, 1, 5), 0),
+            ((5, 2, config_cost), (4, 4, 6), 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let subnet = 4 * i;
+            let (port, cost, far, fp, own, remote) = if n == a {
+                (ap, ac, b, bp, subnet + 1, subnet + 2)
+            } else if n == b {
+                (bp, bc, a, ap, subnet + 2, subnet + 1)
+            } else {
+                continue;
+            };
+            let iface = format!("Ethernet1/{port}");
+            writeln!(d.config, "interface {iface}\n  no switchport\n  ip address 198.51.100.{own}/30\n  ip ospf network point-to-point\n  ip ospf cost {cost}\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
+            d.routes.push((
+                format!("198.51.100.{subnet}/30"),
+                "direct".into(),
+                None,
+                Some(iface.clone()),
+            ));
+            d.routes.push((
+                format!("198.51.100.{own}/32"),
+                "local".into(),
+                None,
+                Some(iface.clone()),
+            ));
+            d.links.push((iface.clone(), triangle::mac(n, port)));
+            d.arp.push((
+                iface,
+                format!("198.51.100.{remote}"),
+                triangle::mac(far, fp),
+            ));
+            rows.push(serde_json::json!({"l_port_id": format!("Eth1/{port}"), "sys_name": format!("r{far}"), "chassis_id": format!("0000.5e00.53{far}0"), "port_id":format!("Ethernet1/{fp}")}));
+        }
+        if n == 1 || n == 4 || (third_area && n == 3) {
+            let (net, area) = if n == 1 {
+                (64, 1)
+            } else if n == 3 {
+                (128, 2)
+            } else {
+                (0, 0)
+            };
+            let addr = net + 1;
+            writeln!(d.config, "interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{addr}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0.0.0.{area}\n  no shutdown").unwrap();
+            d.routes.push((
+                format!("203.0.113.{net}/26"),
+                "direct".into(),
+                None,
+                Some("Ethernet1/3".into()),
+            ));
+            d.routes.push((
+                format!("203.0.113.{addr}/32"),
+                "local".into(),
+                None,
+                Some("Ethernet1/3".into()),
+            ));
+            d.links.push(("Ethernet1/3".into(), triangle::mac(n, 3)));
+            d.arp.push((
+                "Ethernet1/3".into(),
+                format!("203.0.113.{}", net + 10),
+                format!("00:00:5e:00:53:a{n}"),
+            ));
+        }
+        if n == 1 && third_area {
+            d.routes.push((
+                "203.0.113.128/26".into(),
+                "ospf-1".into(),
+                Some("198.51.100.6".into()),
+                Some("Ethernet1/2".into()),
+            ));
+        }
+        let via = match n {
+            1 if third_area => Some((6, 2)),
+            1 => Some((2, 1)),
+            2 => Some((10, 2)),
+            3 => Some((14, 2)),
+            5 if advertised_cost < 15 => Some((22, 2)),
+            5 => Some((17, 1)),
+            _ => None,
+        };
+        if let Some((hop, port)) = via {
+            d.routes.push((
+                target.into(),
+                "ospf-1".into(),
+                Some(format!("198.51.100.{hop}")),
+                Some(format!("Ethernet1/{port}")),
+            ));
+        }
+        writeln!(d.config, "router ospf 1\n  router-id 192.0.2.{n}").unwrap();
+        d.lldp = serde_json::json!({"TABLE_nbor_detail":{"ROW_nbor_detail":rows}}).to_string();
+        let doc = nxos::read_text(d.config.as_bytes());
+        let cfg = nxos::read(&doc, &nxos::table(&RouteTables::default()));
+        let mut observed = nxos::ospf_config::read(&doc, &cfg, SourceFile::new("observed"));
+        if n == 5 {
+            observed.processes[0]
+                .interfaces
+                .iter_mut()
+                .find(|f| f.name == "Ethernet1/2")
+                .unwrap()
+                .cost = Some(advertised_cost);
+        }
+        observations.insert(
+            name,
+            RouterInput::new(observed, rsim_routing::Platform::Nxos),
+        );
+        devices.push(d);
+    }
+    // Only Y's database is collected. Areas at R1 have no discrepancy.
+    let mut dbs = build(&observations).databases;
+    let mut inputs = inputs_of(devices);
+    let Input::Nxos { collected, .. } = &mut inputs[4] else {
+        unreachable!()
+    };
+    let db = dbs
+        .remove(&("r5".into(), "default".into(), Version::V2, "1".into()))
+        .unwrap();
+    collected.ospf = Some(DeviceOspf::built(vec![db]));
+    inputs
+}
+
+#[test]
+fn an_inter_area_route_through_a_differing_area_is_unknown() {
+    // Before the cut A costs 10+10 against B's 5+20. Afterwards A
+    // costs 10+5+6 or 10+5+50. The common LAN cost cancels out.
+    let cut = Layer::parse("link-down r2:Ethernet1/2").unwrap();
+    let query = |t: &Twin| run_from(t, "r1", "203.0.113.74", "203.0.113.10");
+    for (config, observed, expected) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
+        let inputs = two_area_inputs(config, observed);
+        let base = assemble(inputs.clone());
+        assert_eq!(
+            all_match(&base),
+            config == observed,
+            "{:?}",
+            base.ospf_guard
+        );
+        assert!(
+            base.guard["r1"]
+                .iter()
+                .any(|r| r.prefix.to_string() == "203.0.113.0/26"
+                    && r.category == rsim_guard::Category::Match)
+        );
+        assert_eq!(path(&query(&twin(base))).0, ["r1", "r2", "r4"]);
+        let answer = query(&ospf_scenario(inputs, std::slice::from_ref(&cut)));
+        if config == observed {
+            assert_eq!(path(&answer).0[1], expected, "{:?}", text(&answer));
+        } else {
+            assert_eq!(
+                path(&answer),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&answer)
+            );
+            assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+            assert!(
+                !answer
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .any(|s| s.rib_guard == rsim_core::RibGuardFlag::MatchesCollected)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_its_route() {
+    // Via A the backbone path costs 10+20, via B 5+20. Lowering
+    // A-to-Y from 15 to 5 makes A win only when Y-to-X costs 6.
+    let lower = Layer::parse("ospf-cost r2:Ethernet1/4 5").unwrap();
+    let undo = Layer::parse("ospf-cost r2:Ethernet1/4 15").unwrap();
+    let query = |t: &Twin, dst: &str| run_from(t, "r1", "203.0.113.74", dst);
+    for (configured, observed, winner) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
+        let inputs = inter_area_inputs(configured, observed, true);
+        let baseline = twin(assemble(inputs.clone()));
+        assert_eq!(
+            path(&query(&baseline, "203.0.113.10")).0,
+            ["r1", "r3", "r4"]
+        );
+        let edited = ospf_scenario(inputs.clone(), std::slice::from_ref(&lower));
+        let answer = query(&edited, "203.0.113.10");
+        if winner.is_empty() {
+            assert_eq!(
+                path(&answer),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&answer)
+            );
+            assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
+        } else {
+            assert_eq!(path(&answer).0[1], winner, "{:?}", text(&answer));
+        }
+        // Area 2 attaches to B. The alternative advertisement through A
+        // still loses to B's local summary in either backbone topology.
+        let independent = query(&edited, "203.0.113.138");
+        assert_eq!(
+            path(&independent).0,
+            ["r1", "r3"],
+            "{:?}",
+            text(&independent)
+        );
+        assert_eq!(last_reason(&independent), LAN_EGRESS);
+        let restored = ospf_scenario(inputs, &[lower.clone(), undo.clone()]);
+        assert_eq!(
+            path(&query(&restored, "203.0.113.10")).0,
+            ["r1", "r3", "r4"]
+        );
+    }
+}
+
+#[test]
+fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_loss() {
+    // Two physical islands reuse the broadcast /29. R1 and R2 have
+    // a separate, cheaper /30 uplink. No LLDP, neighbor or LSDB dump
+    // connects the islands. R3 also announces R2's destination LAN.
+    let mut inputs = Vec::new();
+    for n in 1..=4 {
+        let name = format!("r{n}");
+        let mut config = format!(
+            "hostname {name}\nfeature ospf\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.{n}/29\n  ip ospf cost 50\n  ip router ospf 1 area 0\n  no shutdown\n"
+        );
+        let mut rows = vec![("198.51.100.0/29".to_string(), "direct", None, 1)];
+        if n <= 2 {
+            config.push_str(&format!("interface Ethernet1/2\n  no switchport\n  ip address 192.0.2.{n}/30\n  ip ospf network point-to-point\n  ip ospf cost 1\n  ip router ospf 1 area 0\n  no shutdown\n"));
+            rows.push(("192.0.2.0/30".into(), "direct", None, 2));
+        }
+        let net = match n {
+            1 => 0,
+            4 => 128,
+            _ => 64,
+        };
+        config.push_str(&format!("interface Ethernet1/3\n  no switchport\n  ip address 203.0.113.{}/26\n  ip ospf cost 1\n  ip router ospf 1 area 0\n  no shutdown\nrouter ospf 1\n  router-id 192.0.2.{}\n", net + 1, n + 10));
+        rows.push((format!("203.0.113.{net}/26"), "direct", None, 3));
+        if n == 1 {
+            config.push_str("ip route 0.0.0.0/0 203.0.113.62 250\n");
+            rows.push(("203.0.113.64/26".into(), "ospf-1", Some("192.0.2.2"), 2));
+            rows.push(("0.0.0.0/0".into(), "static", Some("203.0.113.62"), 3));
+        } else if n == 2 {
+            rows.push(("203.0.113.0/26".into(), "ospf-1", Some("192.0.2.1"), 2));
+        }
+        let routes = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, protocol, gateway, port))| {
+                let mut r = static_row(
+                    &name,
+                    &prefix,
+                    gateway.unwrap_or(""),
+                    Some(&format!("Ethernet1/{port}")),
+                    250,
+                );
+                r.next_hop = gateway.map(Into::into);
+                r.protocol = protocol.into();
+                r.span = row_span(&name, "routes", "b1", i as u64);
+                r.distance = (protocol == "static").then_some(250);
+                r
+            })
+            .collect();
+        inputs.push(Input::Nxos {
+            name: name.clone(),
+            config: config.into_bytes(),
+            file: format!("{name}/config"),
+            collected: Collected {
+                routes,
+                ..Collected::default()
+            },
+            sections: BTreeMap::new(),
+        });
+    }
+    let cut = [Layer::parse("link-down r1:Ethernet1/2").unwrap()];
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let e =
+            assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &cut).unwrap();
+        let a = run(&twin(e), "203.0.113.74");
+        assert_eq!(
+            path(&a),
+            (vec!["r1".to_string()], VerdictKind::Unknown),
+            "{:?}",
+            text(&a)
+        );
+        let reason = last_reason(&a);
+        assert!(
+            reason.contains("adjacency") || reason.contains(GUARD_MISMATCH),
+            "{reason}"
+        );
+    }
+}
+
+/// The same addresses and costs as the Nexus triangle. In the failed
+/// snapshot both ends still have carrier but the line protocol is down.
+fn xe_triangle(up: bool) -> Vec<Input> {
+    use std::fmt::Write;
+    let name = |port: &str| port.replace("Ethernet1/", "GigabitEthernet1/0/");
+    let mac = |raw: &str| {
+        let chars = raw.replace(':', "");
+        format!("{}.{}.{}", &chars[..4], &chars[4..8], &chars[8..])
+    };
+    triangle::devices(false).into_iter().map(|d|{
+        let n=d.name.as_str();
+        let direct_down=!up && n!="r3";
+        let cfg=d.config.replace("feature ospf","ip routing").replace("Ethernet1/","GigabitEthernet1/0/")
+            .replace("ip router ospf 1 area 0.0.0.0","ip ospf 1 area 0")
+            .replace("/30\n"," 255.255.255.252\n").replace("/26\n"," 255.255.255.192\n");
+        let mut interfaces=String::new();
+        let mut arp=String::from("Protocol  Address          Age (min)  Hardware Addr   Type   Interface\n");
+        let mut lldp=String::new();
+        let mut rib=String::from("Gateway of last resort is not set\n\n");
+        let failed=|p:&str|direct_down && p=="Ethernet1/1";
+        for (port,hardware) in &d.links {
+            let status=if failed(port){"down"}else{"up"};
+            let m=mac(hardware);
+            writeln!(interfaces,"{} is up, line protocol is {status}\n  Hardware is Gigabit Ethernet, address is {m} (bia {m})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set",name(port)).unwrap();
+        }
+        for (port,ip,hardware) in &d.arp {
+            if !failed(port) {
+                writeln!(arp,"Internet  {ip:<21} 1   {}  ARPA   {}",mac(hardware),name(port)).unwrap();
+            }
+        }
+        let rows:serde_json::Value=serde_json::from_str(&d.lldp).unwrap();
+        for row in rows["TABLE_nbor_detail"]["ROW_nbor_detail"].as_array().unwrap() {
+            let local=row["l_port_id"].as_str().unwrap().replace("Eth1/","Ethernet1/");
+            if failed(&local){continue;}
+            let other=row["sys_name"].as_str().unwrap();
+            let remote=name(row["port_id"].as_str().unwrap());
+            let chassis=row["chassis_id"].as_str().unwrap();
+            writeln!(lldp,"------------------------------------------------\nLocal Intf: {}\nChassis id: {chassis}\nPort id: {remote}\nSystem Name: {other}\n\nSystem Description:\nExample IOS XE Software, Version 17.09.04\n\nTime remaining: 108 seconds\nSystem Capabilities: B,R\nEnabled Capabilities: R",name(&local)).unwrap();
+        }
+        let count=lldp.matches("Local Intf").count();
+        writeln!(lldp,"Total entries displayed: {count}").unwrap();
+        let mut previous=String::new();
+        for (prefix,protocol,next,port) in &d.routes {
+            let Some(port)=port else {continue};
+            if !up && prefix=="198.51.100.0/30"{continue;}
+            match protocol.as_str() {
+                "direct"|"local" if !failed(port)=>{
+                    let kind=if protocol=="direct"{"C"}else{"L"};
+                    writeln!(rib,"{kind}        {prefix} is directly connected, {}",name(port)).unwrap();
+                }
+                "ospf-1"=>{
+                    let (via,iface,metric)=if failed(port) {
+                        if !prefix.starts_with("203.") {continue;}
+                        (if n=="r1"{"198.51.100.6"}else{"198.51.100.10"},"Ethernet1/2",30)
+                    }else{(next.as_deref().unwrap(),port.as_str(),20)};
+                    let first=if prefix==&previous {"                  ".into()}else{format!("O        {prefix}")};
+                    writeln!(rib,"{first} [110/{metric}] via {via}, 00:01:00, {}",name(iface)).unwrap();
+                    previous=prefix.clone();
+                }
+                _=>{}
+            }
+        }
+        Input::Iosxe{name:n.into(),file:format!("{n}/config"),config:cfg.into_bytes(),collected:Collected::default(),
+            sections:[("interfaces",interfaces),("arp",arp),("lldp",lldp),("rib_global",rib)]
+                .into_iter().map(|(key,value)|(key.into(),(value.into_bytes(),format!("{n}/{key}")))).collect()}
+    }).collect()
+}
+
+#[test]
+fn an_xe_line_protocol_failure_uses_the_two_hop_ospf_path() {
+    for up in [true, false] {
+        let inputs = xe_triangle(up);
+        for layers in [
+            vec![],
+            vec![Layer::parse("link-down r3:GigabitEthernet1/0/3").unwrap()],
+        ] {
+            let e = assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .unwrap();
+            for node in ["r1", "r2"] {
+                let active = |i: &str| {
+                    e.control.adjacencies.iter().any(|a| {
+                        a.device == node && a.interface == i && a.state.eq_ignore_ascii_case("FULL")
+                    })
+                };
+                assert_eq!(
+                    active("GigabitEthernet1/0/1"),
+                    up,
+                    "{:?}",
+                    e.control.adjacencies
+                );
+                assert!(
+                    active("GigabitEthernet1/0/2"),
+                    "{:?}",
+                    e.control.adjacencies
+                );
+                assert_eq!(
+                    e.links
+                        .contains_key(&(node.into(), "GigabitEthernet1/0/1".into())),
+                    up
+                );
+            }
+            let t = twin(e);
+            for (ingress, peer, src, dst) in [
+                ("r1", "r2", "203.0.113.10", "203.0.113.65"),
+                ("r2", "r1", "203.0.113.74", "203.0.113.1"),
+            ] {
+                let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress(ingress, "GigabitEthernet1/0/3")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let expected = if up {
+                    vec![ingress, peer]
+                } else {
+                    vec![ingress, "r3", peer]
+                };
+                assert_eq!(path(&a).0, expected, "{layers:?} {:?}", text(&a));
+                assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+            }
+        }
+    }
+}
+
+/// The same three LANs and point-to-point links through three readers.
+/// Keep the observations intact across reversals, including both ends' LLDP.
+fn mixed_triangle() -> Vec<Input> {
+    let mut r1 = xe_triangle(true).remove(0);
+    let Input::Iosxe { sections, .. } = &mut r1 else {
+        unreachable!()
+    };
+    let lldp = &mut sections.get_mut("lldp").unwrap().0;
+    *lldp = String::from_utf8_lossy(lldp)
+        .replace(
+            "Port id: GigabitEthernet1/0/1\nSystem Name: r2",
+            "Port id: Ethernet1/1\nSystem Name: r2",
+        )
+        .replace(
+            "Port id: GigabitEthernet1/0/1\nSystem Name: r3",
+            "Port id: eth1\nSystem Name: r3",
+        )
+        .into_bytes();
+
+    let mut devices = triangle::devices(false);
+    let mut r3 = devices.pop().unwrap();
+    let mut r2 = devices.pop().unwrap();
+    r2.lldp = r2
+        .lldp
+        .replace(
+            "\"port_id\":\"Ethernet1/1\"",
+            "\"port_id\":\"GigabitEthernet1/0/1\"",
+        )
+        .replace("\"port_id\":\"Ethernet1/2\"", "\"port_id\":\"eth2\"");
+    let r2 = inputs_of(vec![r2]).remove(0);
+    let ethernet = |name: &mut String| *name = name.replace("Ethernet1/", "eth");
+    for (name, _) in &mut r3.links {
+        ethernet(name);
+    }
+    for (name, _, _) in &mut r3.arp {
+        ethernet(name);
+    }
+    for (_, protocol, _, iface) in &mut r3.routes {
+        if let Some(name) = iface {
+            ethernet(name);
+        }
+        match protocol.as_str() {
+            "direct" => *protocol = "connected".into(),
+            "ospf-1" => *protocol = "ospf".into(),
+            _ => {}
+        }
+    }
+    let Input::Nxos {
+        name,
+        file,
+        mut collected,
+        ..
+    } = inputs_of(vec![r3]).remove(0)
+    else {
+        unreachable!()
+    };
+    collected.lldp = Some(Ok([
+        ("eth1", "r1", "GigabitEthernet1/0/2"),
+        ("eth2", "r2", "Ethernet1/2"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(i, (port, neighbour, remote))| rsim_ingest::links::Neighbour {
+            port: port.into(),
+            name: Some(neighbour.into()),
+            remote_port: Some(remote.into()),
+            chassis: None,
+            port_mac: None,
+            span: row_span("r3", "lldp", "b4", i as u64),
+        },
+    )
+    .collect()));
+    let config = br#"{
+        "system":{"host-name":"r3"},
+        "interfaces":{"ethernet":{
+            "eth1":{"address":["198.51.100.6/30"]},
+            "eth2":{"address":["198.51.100.10/30"]},
+            "eth3":{"address":["203.0.113.129/26"]}
+        }},
+        "protocols":{"ospf":{"parameters":{"router-id":"192.0.2.3"},"interface":{
+            "eth1":{"area":"0","network":"point-to-point","cost":"10"},
+            "eth2":{"area":"0","network":"point-to-point","cost":"10"},
+            "eth3":{"area":"0","cost":"10"}
+        }}}
+    }"#
+    .to_vec();
+    vec![
+        r1,
+        r2,
+        Input::Vyos {
+            name,
+            file,
+            collected,
+            config,
+        },
+    ]
+}
+
+fn assert_mixed_triangle(t: &Twin, cut: bool) {
+    let h = Header::request(ip("203.0.113.10"), ip("203.0.113.65"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let a = Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress("r1", "GigabitEthernet1/0/3"))
+        .unwrap();
+    let hops = if cut {
+        vec!["r1", "r3", "r2"]
+    } else {
+        vec!["r1", "r2"]
+    };
+    assert_eq!(path(&a).0, hops, "{:?}", text(&a));
+    assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+    let reply = a
+        .reply_of(0)
+        .expect("delivery to the NX-OS switch triggers a reply");
+    assert_eq!(
+        path(reply).0,
+        hops.into_iter().rev().collect::<Vec<_>>(),
+        "{:?}",
+        text(reply)
+    );
+    // The source host is beyond an unjoined LAN. Verify the last
+    // egress and independently deliver a packet to the router itself.
+    assert_eq!(
+        last_reason(reply),
+        "no link on interface GigabitEthernet1/0/3",
+        "{:?}",
+        text(reply)
+    );
+    // This is an independent new TCP connection. Unspecified flags
+    // include invalid conntrack states as well as a fresh SYN.
+    let reverse = Header::request(ip("203.0.113.74"), ip("203.0.113.1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let back = Executor::new(t)
+        .run(
+            &Query::path(t, &reverse)
+                .with_ingress("r2", "Ethernet1/3")
+                .without_reply(),
+        )
+        .unwrap();
+    assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
+    assert_eq!(path(&back).0, path(reply).0);
+}
+
+#[test]
+fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
+    let mut inputs = mixed_triangle();
+    assert_mixed_triangle(&twin(assemble(inputs.clone())), false);
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let down = if reverse {
+            "r2:Ethernet1/1"
+        } else {
+            "r1:GigabitEthernet1/0/1"
+        };
+        for cut in [false, true, true, false] {
+            let edits = if cut { layers(&[down]) } else { vec![] };
+            let (e, held) =
+                delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &edits)
+                    .unwrap();
+            assert!(held.is_some());
+            assert_mixed_triangle(&twin(e), cut);
+        }
+    }
+}
+
+#[test]
+fn an_nxos_channel_with_two_observed_10g_members_recalculates_its_ospf_cost() {
+    // At 40 Gbit/s reference the aggregate costs 2. Via r3 costs 1+2.
+    // After losing a link a 10 Gbit/s member costs 4. Explicit cost
+    // remains 2, and the unrelated path directly to r3 still costs 1.
+    for automatic in [false, true] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in &mut inputs {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let cfg = String::from_utf8_lossy(config);
+            if name == "r3" {
+                *config = cfg
+                    .replacen("ip ospf cost 10", "ip ospf cost 2", 2)
+                    .into_bytes();
+                continue;
+            }
+            *config = cfg
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
+                .replace("channel-group 1\n", "channel-group 1 mode active\n")
+                .replacen(
+                    "  ip ospf cost 10\n",
+                    if automatic { "" } else { "  ip ospf cost 2\n" },
+                    1,
+                )
+                .replacen("  ip ospf cost 10\n", "  ip ospf cost 1\n", 1)
+                .into_bytes();
+            sections.insert("bundle_members".into(), (
+                b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+                format!("{name}/bundle_members"),
+            ));
+            let rows = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"port-channel1","eth_bw":20_000_000,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/1","eth_bw":10_000_000,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/4","eth_bw":10_000_000,"state":"up","admin_state":"up"}
+            ]}});
+            sections.insert(
+                "interfaces".into(),
+                (rows.to_string().into_bytes(), format!("{name}/interfaces")),
+            );
+        }
+        for loss in [
+            vec![],
+            vec!["r1:Ethernet1/4"],
+            vec!["r2:Ethernet1/4"],
+            vec![],
+        ] {
+            let e = assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&loss),
+            )
+            .unwrap();
+            let t = twin(e);
+            for (device, peer, src, dst) in [
+                ("r1", "r2", "203.0.113.10", "203.0.113.65"),
+                ("r2", "r1", "203.0.113.74", "203.0.113.1"),
+            ] {
+                let a = run_from(&t, device, src, dst);
+                let hops = if automatic && !loss.is_empty() {
+                    vec![device, "r3", peer]
+                } else {
+                    vec![device, peer]
+                };
+                assert_eq!(path(&a).0, hops, "{automatic} {loss:?} {:?}", text(&a));
+                assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+                let stub = run_from(&t, device, src, "203.0.113.129");
+                assert_eq!(path(&stub).0, [device, "r3"]);
+                assert_eq!(path(&stub).1, VerdictKind::Deliver);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unopposed_lldp_row_names_both_channel_members_when_the_far_table_is_unavailable() {
+    let member = |d: &str| (d.to_owned(), "Ethernet1/4".to_owned());
+    let mut inputs = unequal_lacp_minima();
+    let Input::Nxos { sections, .. } = &mut inputs[1] else {
+        unreachable!()
+    };
+    sections.remove("lldp");
+    let e = assemble(inputs.clone());
+    assert_eq!(
+        e.member_links.get(&member("r1")),
+        Some(&member("r2")),
+        "{:?}",
+        e.notes
+    );
+    assert_eq!(e.member_links.get(&member("r2")), Some(&member("r1")));
+    for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+        let t = twin(
+            assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[end]),
+            )
+            .unwrap(),
+        );
+        let a = run(&t, "203.0.113.65");
+        assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:?}", text(&a));
+        assert_eq!(path(&a).1, VerdictKind::Deliver);
+    }
+    let mut empty = inputs.clone();
+    let Input::Nxos { sections, .. } = &mut empty[1] else {
+        unreachable!()
+    };
+    sections.insert(
+        "lldp".into(),
+        (
+            br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[]}}"#.to_vec(),
+            "r2/lldp".into(),
+        ),
+    );
+    assert!(!assemble(empty).member_links.contains_key(&member("r1")));
+
+    for target in ["port-channel1", "Ethernet1/1"] {
+        let mut bad = inputs.clone();
+        let Input::Nxos { sections, .. } = &mut bad[0] else {
+            unreachable!()
+        };
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        *lldp = String::from_utf8_lossy(lldp)
+            .replace(
+                "\"port_id\":\"Ethernet1/4\"",
+                &format!("\"port_id\":\"{target}\""),
+            )
+            .into_bytes();
+        let e = assemble(bad);
+        assert!(
+            !e.member_links.contains_key(&member("r1")),
+            "{target} {:?}",
+            e.member_links
+        );
+        if target == "Ethernet1/1" {
+            assert!(
+                !e.member_links
+                    .contains_key(&("r1".into(), "Ethernet1/1".into()))
+            );
+        }
+    }
+}
+
+/// A second, unrelated routing component. Nodes v1 and v2 exchange
+/// connected networks over eBGP, with both installed RIBs as guards.
+fn connected_exchange() -> Vec<Input> {
+    use serde_json::json;
+    [1, 2].into_iter().map(|n| {
+        let peer = 3 - n;
+        let name = format!("v{n}");
+        let peer_addr = format!("10.77.0.{peer}");
+        let config = json!({
+            "system":{"host-name":&name},
+            "interfaces":{"ethernet":{
+                "eth0":{"address":[format!("10.77.0.{n}/30")]},
+                "eth1":{"address":[format!("10.77.{n}.1/24")]}
+            }},
+            "protocols":{"bgp":{
+                "system-as":format!("6450{n}"),
+                "parameters":{"router-id":format!("10.77.0.{n}")},
+                "address-family":{"ipv4-unicast":{"redistribute":{"connected":{}}}},
+                "neighbor":{(&peer_addr):{"remote-as":format!("6450{peer}"),"address-family":{"ipv4-unicast":{}}}}
+            }}
+        });
+        let routes = [
+            ("10.77.0.0/30".to_owned(), "connected", None, "eth0"),
+            (format!("10.77.{n}.0/24"), "connected", None, "eth1"),
+            (format!("10.77.{peer}.0/24"), "bgp", Some(peer_addr.as_str()), "eth0")
+        ].into_iter().enumerate().map(|(i,(prefix,proto,via,iface))|RouteRow{
+            vrf:"default".into(), prefix:prefix.as_str().into(), protocol:proto.into(), selected:true,
+            next_hop:via.map(Into::into), interface:Some(iface.into()), kind:None, active:None,
+            span:row_span(&name,"routes","b1",i as u64), distance:via.map(|_|20), metric:None
+        }).collect();
+        let links = ["eth0","eth1"].into_iter().enumerate().map(|(i,port)|LinkRow{
+            interface:port.into(),mac:Some(format!("00:00:5e:00:54:{n}{i}").as_str().into()),
+            admin_up:Some(true),oper_state:Some("UP".into()),parent:None,vlan:None,
+            span:row_span(&name,"links","b2",i as u64)
+        }).collect();
+        let neighbours=vec![NeighbourRow{
+            interface:"eth0".into(),ip:peer_addr.as_str().into(),mac:Some(format!("00:00:5e:00:54:{peer}0").as_str().into()),
+            state:Some("REACHABLE".into()),span:row_span(&name,"neighbours","b3",0)
+        }];
+        let lldp = Some(Ok(vec![rsim_ingest::links::Neighbour{
+            port:"eth0".into(),name:Some(format!("v{peer}")),remote_port:Some("eth0".into()),
+            chassis:None,port_mac:None,span:row_span(&name,"lldp","b4",0)
+        }]));
+        Input::Vyos{file:format!("{name}/config"),name,config:config.to_string().into_bytes(),
+            collected:Collected{routes,links,neighbours,lldp,..Default::default()}}
+    }).collect()
+}
+
+#[test]
+fn mixed_return_paths_survive_bgp_restarts_and_connected_redistribution_withdrawals() {
+    let mut inputs = mixed_triangle();
+    inputs.extend(connected_exchange());
+    let cut = "link-down r1:GigabitEthernet1/0/1";
+    let down = "session-down bgp v1 default 10.77.0.2";
+    let up = "session-up bgp v1 default 10.77.0.2";
+    let withdraw = "link-down v2:eth1";
+    for (edits, diverted, peering, installed) in [
+        (vec![], false, true, true),
+        (vec![down], false, false, false),
+        (vec![down, up], false, true, true),
+        (vec![cut, down], true, false, false),
+        (vec![cut, down, up], true, true, true),
+        (vec![cut, withdraw], true, true, false),
+        (vec![withdraw, cut], true, true, false),
+        (vec![withdraw], false, true, false),
+        (vec![cut, withdraw], true, true, false),
+        (vec![], false, true, true),
+    ] {
+        let layers = edits
+            .iter()
+            .map(|edit| Layer::parse(edit).unwrap())
+            .collect::<Vec<_>>();
+        let (e, held) =
+            delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .unwrap();
+        assert!(held.is_some());
+        let b = e.bgp_routing.as_ref().unwrap();
+        // A shutdown retains the configured pair. Each endpoint's
+        // effective neighbor state controls whether it can exchange routes.
+        assert_eq!(b.input.sessions.len(), 1, "{edits:?} {:?}", b.notes);
+        for (router, peer) in [("v1", "10.77.0.2"), ("v2", "10.77.0.1")] {
+            let process = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == router)
+                .unwrap();
+            assert_eq!(
+                process.neighbors[&ip(peer)].shutdown,
+                !peering,
+                "{edits:?} {router} {:?}",
+                b.notes
+            );
+            if edits.contains(&down) {
+                let session = e
+                    .control
+                    .sessions
+                    .iter()
+                    .find(|s| s.device == router && s.vrf == "default" && s.peer == ip(peer))
+                    .unwrap();
+                assert!(session.layer, "{edits:?} {session:?}");
+                assert_eq!(
+                    session.state.name(),
+                    if peering { "up" } else { "down" },
+                    "{edits:?} {session:?}"
+                );
+            }
+        }
+        let installed_on = |node: &str, prefix: &str| {
+            b.installed
+                .get(&(node.into(), "default".into()))
+                .is_some_and(|table| {
+                    table
+                        .routes
+                        .contains_key(&prefix.parse::<Prefix>().unwrap())
+                })
+        };
+        assert_eq!(
+            installed_on("v1", "10.77.2.0/24"),
+            installed,
+            "{edits:?} {:?}",
+            b.notes
+        );
+        assert_eq!(
+            installed_on("v2", "10.77.1.0/24"),
+            peering,
+            "{edits:?} {:?}",
+            b.notes
+        );
+        let t = twin(e);
+        assert_mixed_triangle(&t, diverted);
+        let packet = Header::request(ip("10.77.1.2"), ip("10.77.2.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &packet)
+                    .with_ingress("v1", "eth1")
+                    .without_reply(),
+            )
+            .unwrap();
+        if installed {
+            assert_eq!(path(&a).1, VerdictKind::Deliver, "{edits:?} {:?}", text(&a));
+            assert_eq!(path(&a).0, ["v1", "v2"]);
+        } else {
+            assert_eq!(path(&a).1, VerdictKind::Drop, "{edits:?} {:?}", text(&a));
+            assert_eq!(path(&a).0, ["v1"]);
+            assert!(
+                last_reason(&a).contains("no route"),
+                "{edits:?} {:?}",
+                text(&a)
+            );
+        }
+    }
+}
+
+#[test]
+fn reordering_a_numbered_xe_filter_rechecks_the_bgp_session_and_the_packet() {
+    use rsim_ingest::scenario::ImpactDomain;
+    let mut inputs = xe_triangle(true);
+    let permit =
+        "access-list 101 permit tcp any any eq 179\naccess-list 101 permit tcp any eq 179 any";
+    let deny = "access-list 101 deny tcp any any";
+    let mut base = String::new();
+    for (i, input) in inputs.iter_mut().take(2).enumerate() {
+        let Input::Iosxe { config, .. } = input else {
+            unreachable!()
+        };
+        let local = i + 1;
+        let peer = 3 - local;
+        let mut cfg = String::from_utf8(config.clone()).unwrap();
+        cfg.push_str(&format!("\nrouter bgp 6450{local}\n bgp router-id 198.51.100.{local}\n neighbor 198.51.100.{peer} remote-as 6450{peer}\n"));
+        if local == 1 {
+            cfg = cfg.replace(
+                "interface GigabitEthernet1/0/1\n",
+                "interface GigabitEthernet1/0/1\n  ip access-group 101 in\n",
+            );
+            cfg.push_str(&format!(
+                "{permit}\n{deny}\naccess-list 101 permit ip any any\n"
+            ));
+            base.clone_from(&cfg);
+        }
+        *config = cfg.into_bytes();
+    }
+    let reordered = base.replace(&format!("{permit}\n{deny}"), &format!("{deny}\n{permit}"));
+    assert_ne!(base, reordered);
+    for (config, blocked) in [
+        (&base, false),
+        (&reordered, true),
+        (&base, false),
+        (&reordered, true),
+    ] {
+        let edits = [replace("r1", "hash-r1", config)];
+        let (e, held) =
+            delta::held_scenario(inputs.clone(), &BTreeMap::new(), &hashes(), &edits).unwrap();
+        assert!(held.is_some());
+        let preview = &e.previews[0];
+        assert_eq!(
+            preview.impact_domains.contains(&ImpactDomain::Filter),
+            blocked
+        );
+        assert!(preview.stanzas_added.is_empty() && preview.stanzas_removed.is_empty());
+        assert_eq!(preview.stanzas_modified.len(), if blocked { 3 } else { 0 });
+        let bgp = e.bgp_routing.as_ref().unwrap();
+        for (router, neighbor) in [("r1", "198.51.100.2"), ("r2", "198.51.100.1")] {
+            let process = bgp
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == router)
+                .unwrap();
+            assert_eq!(
+                process.neighbors[&ip(neighbor)].shutdown,
+                blocked,
+                "{router} {:?}",
+                bgp.notes
+            );
+        }
+        let t = twin(e);
+        for (src, dst) in [(40000, 179), (179, 40000)] {
+            let h = Header::request(ip("198.51.100.2"), ip("198.51.100.1"), PROTO_TCP)
+                .with_src_port(src)
+                .with_dst_port(dst)
+                .with_tcp_flags(2);
+            let a = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("r1", "GigabitEthernet1/0/1")
+                        .without_reply(),
+                )
+                .unwrap();
+            assert_eq!(
+                path(&a).1,
+                if blocked {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Deliver
+                },
+                "{:?}",
+                text(&a)
+            );
         }
     }
 }

@@ -156,3 +156,35 @@ fn the_vyos_tables_check_the_table_key_and_the_prefix_counter() {
             .contains("totalPrefixCounter 3")
     );
 }
+
+#[test]
+fn an_nxos_best_value_of_bestpath_marks_the_path() {
+    let json = String::from_utf8(fixture("routes-nxos.json"))
+        .unwrap()
+        .replace(
+            r#""best": "true""#,
+            r#""best": "bestpath", "bestcode": ">""#,
+        )
+        .replace(r#""best": "false""#, r#""best": "none", "bestcode": """#);
+    let tables = read("nxos", Answer::Fresh(json.as_bytes(), "n1/bgp_routes"));
+    let accepted = &tables[4];
+    assert_eq!(accepted.direction, Direction::Accepted);
+    assert_eq!(accepted.outcome, Outcome::Complete);
+    let paths = &accepted.rows[1..];
+    assert_eq!(paths[0].prefix, paths[1].prefix);
+    assert!(paths[0].best);
+    assert!(!paths[1].best);
+}
+
+#[test]
+fn a_vyos_accepted_table_checks_each_present_prefix_counter() {
+    for (count, expect) in [(1, Outcome::Complete), (2, Outcome::Failed)] {
+        let data = serde_json::json!({"default":{"192.0.2.1":{
+            "routes":{"answer":{"routes":{"198.51.100.0/24":[{"valid":true,"path":"64499",
+                "nexthops":[{"ip":"192.0.2.1"}]}]},"numRoutes":1,"totalPrefixCounter":count}}
+        }}})
+        .to_string();
+        let tables = read("vyos", Answer::Fresh(data.as_bytes(), "v1/bgp_routes"));
+        assert_eq!(tables[0].outcome, expect);
+    }
+}

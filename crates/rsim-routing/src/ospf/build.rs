@@ -25,7 +25,8 @@
 //!   highest router ID that the NSSA calculation of each other router of the
 //!   NSSA reaches (RFC 3101 3.1). It translates the NSSA LSAs of its routes
 //!   with the P bit into AS-external LSAs with the same forwarding address,
-//!   except the default route (RFC 3101 3.2). A left-out border router, a
+//!   except the default route outside the FRR OSPFv2 profile.
+//!   A left-out border router, a
 //!   border router that a gap hides, or an NSSA with no reached border
 //!   router gives a gap of the AS-external LSAs of the AS.
 //! - `redistribute bgp` gives the external LSAs of the installed BGP routes
@@ -103,6 +104,8 @@ pub struct Address {
 pub struct RouterInput {
     pub config: RouterConfig,
     pub platform: Platform,
+    /// Explicit (HelloInterval, RouterDeadInterval) pairs in seconds.
+    pub timers: BTreeMap<(Version, String), (u16, u16)>,
     /// By VRF: the prefixes of the connected routes for redistribution.
     pub connected: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the prefixes of the static routes for redistribution.
@@ -132,6 +135,9 @@ pub struct RouterInput {
     /// neighbours in the state FULL or 2WAY. A process with no entry has no
     /// collected neighbour table.
     pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
+    /// Confirmed neighbor IDs by version and interface from the snapshot.
+    /// These distinguish segments that reuse a prefix in later scenarios.
+    pub interface_peers: BTreeMap<(Version, String), BTreeSet<RouterId>>,
     /// By interface name: the device at the far end of the link of the
     /// port of the interface, when the link join links the port to exactly
     /// 1 routed port of another router. That device is then the only other
@@ -208,6 +214,7 @@ impl RouterInput {
             config,
             platform,
             connected: BTreeMap::new(),
+            timers: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_gateways: BTreeMap::new(),
             static_gaps: BTreeMap::new(),
@@ -219,6 +226,7 @@ impl RouterInput {
             link_local_spans: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
+            interface_peers: BTreeMap::new(),
             direct: BTreeMap::new(),
             far_ports: BTreeMap::new(),
             added_links: BTreeMap::new(),
@@ -340,6 +348,8 @@ struct If<'a> {
     /// order of the interfaces of the process.
     id: u32,
     cost: u32,
+    /// A positive minimum used only to bound an uncertain adjacency.
+    cost_bound: bool,
     /// The address of the family of the version. OSPFv3 takes the global
     /// address.
     addr: Option<IpAddr>,
@@ -393,11 +403,25 @@ impl Proc<'_> {
         self.rid.is_some() && !self.left_out
     }
 
+    // FRR counts an up OSPFv2 interface even when we cannot compute
+    // its cost. Passive interfaces without bandwidth are absent from ifs.
+    fn frr_attachments(&self) -> impl Iterator<Item = AreaId> + '_ {
+        self.cfg
+            .interfaces
+            .iter()
+            .filter(|f| f.up && matches!(f.address, Some((IpAddr::V4(_), 0..=32))))
+            .map(|f| f.area)
+    }
+
     fn areas(&self) -> BTreeSet<AreaId> {
         if self.rid.is_none() {
             return BTreeSet::new();
         }
-        self.ifs.iter().map(|f| f.cfg.area).collect()
+        let mut areas: BTreeSet<_> = self.ifs.iter().map(|f| f.cfg.area).collect();
+        if self.profile.frr_ospfd(self.version()) && !self.unknown_stubs.is_empty() {
+            areas.extend(self.frr_attachments());
+        }
+        areas
     }
 
     fn area(&self, area: AreaId) -> Option<&Area> {
@@ -412,23 +436,39 @@ impl Proc<'_> {
         self.area(area).is_some_and(|a| a.no_summary)
     }
 
+    /// FRR 9.1 ospf_abr_announce_stub_defaults includes every NSSA.
+    fn default_summary(&self, area: AreaId) -> bool {
+        match self.area_type(area) {
+            AreaType::Stub => true,
+            AreaType::Nssa => self.no_summary(area) || self.profile.frr_ospfd(self.version()),
+            AreaType::Normal => false,
+        }
+    }
+
     fn active_backbone(&self) -> bool {
         self.ifs
             .iter()
             .any(|f| f.cfg.area == BACKBONE && !matches!(f.link, Link::Stub))
     }
 
-    /// A backbone interface must be able to form an adjacency, even
-    /// when it has no fully adjacent neighbour.
+    /// A border router can originate intra-area summaries without a
+    /// full backbone adjacency.
     fn abr(&self) -> bool {
-        self.originates()
-            && self.ifs.iter().any(|f| {
-                f.cfg.area == BACKBONE
-                    && !f.cfg.passive
-                    && !f.cfg.loopback
-                    && f.cfg.network != NetworkType::Loopback
-            })
-            && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
+        if !self.originates() {
+            return false;
+        }
+        // FRR 9.1 ospf_check_abr_status counts loopbacks and passive
+        // interfaces toward area->act_ints even without a Full neighbour.
+        if self.profile.frr_ospfd(self.version()) {
+            return self.frr_attachments().any(|a| a == BACKBONE)
+                && self.frr_attachments().any(|a| a != BACKBONE);
+        }
+        self.ifs.iter().any(|f| {
+            f.cfg.area == BACKBONE
+                && !f.cfg.passive
+                && !f.cfg.loopback
+                && f.cfg.network != NetworkType::Loopback
+        }) && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
     }
 }
 
@@ -531,6 +571,9 @@ struct Builder<'a> {
     asbrs: BTreeSet<usize>,
     /// The gaps of each area instance and of each AS.
     area_gaps: BTreeMap<usize, Vec<Gap>>,
+    /// A duplicate identity or absent peer affects even the originating router.
+    area_conflicts: BTreeMap<usize, Vec<Gap>>,
+    rejected_peers: BTreeSet<(usize, usize)>,
     as_gaps: BTreeMap<usize, Vec<Gap>>,
     /// The gaps of each AS that stay in the database of each router of the
     /// AS, also of the router of the link-state ID of the gap.
@@ -707,6 +750,8 @@ impl<'a> Builder<'a> {
             link_store: BTreeMap::new(),
             asbrs: BTreeSet::new(),
             area_gaps: BTreeMap::new(),
+            area_conflicts: BTreeMap::new(),
+            rejected_peers: BTreeSet::new(),
             as_gaps: BTreeMap::new(),
             as_wide_gaps: BTreeMap::new(),
             unsettled: Vec::new(),
@@ -871,13 +916,21 @@ impl<'a> Builder<'a> {
                 continue;
             }
             for (area, prefix, detail) in self.procs[pi].unknown_stubs.clone() {
-                self.spread_gap(
-                    pi,
-                    area,
-                    LsaType::Router,
-                    GapReach::Prefixes(vec![prefix]),
-                    detail,
-                );
+                let reach = GapReach::Prefixes(vec![prefix]);
+                let p = &self.procs[pi];
+                if p.profile.frr_ospfd(p.version())
+                    && p.cfg
+                        .interfaces
+                        .iter()
+                        .filter(|f| f.up && f.area == area)
+                        .all(|f| f.passive)
+                {
+                    // A purely passive attachment cannot flood into a
+                    // disconnected instance with the same area number.
+                    self.area_gap(pi, area, LsaType::Router, reach, detail);
+                } else {
+                    self.spread_gap(pi, area, LsaType::Router, reach, detail);
+                }
             }
         }
     }
@@ -913,6 +966,7 @@ impl<'a> Builder<'a> {
                 by_rid.entry((p.version(), rid)).or_default().push(pi);
             }
         }
+        let mut outside = Vec::new();
         let mut hits: Vec<(usize, usize, String)> = Vec::new();
         for (pi, p) in self.procs.iter().enumerate() {
             let Some(rid) = p.rid else { continue };
@@ -956,6 +1010,31 @@ impl<'a> Builder<'a> {
                 } else {
                     same_vrf
                 };
+                if targets.is_empty() {
+                    let mut areas = BTreeMap::<AreaId, u32>::new();
+                    let known = p.ifs.iter().any(|f| {
+                        p.input
+                            .interface_peers
+                            .get(&(p.version(), f.cfg.name.clone()))
+                            .is_some_and(|peers| peers.contains(peer))
+                    });
+                    for f in p.ifs.iter().filter(|f| !f.cfg.passive && !f.cfg.loopback) {
+                        if known
+                            && !p
+                                .input
+                                .interface_peers
+                                .get(&(p.version(), f.cfg.name.clone()))
+                                .is_some_and(|peers| peers.contains(peer))
+                        {
+                            continue;
+                        }
+                        areas
+                            .entry(f.cfg.area)
+                            .and_modify(|cost| *cost = (*cost).min(f.cost))
+                            .or_insert(f.cost);
+                    }
+                    outside.push((pi, *peer, areas));
+                }
                 for q in targets {
                     hits.push((
                         pi,
@@ -967,8 +1046,25 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        for (pi, peer, areas) in outside {
+            let detail =
+                format!("collected OSPF neighbour {peer} has no router process in the twin");
+            self.note(pi, "ospf-neighbour-outside", detail.clone());
+            for (area, cost) in areas {
+                if let Some(inst) = self.inst(pi, area) {
+                    self.area_conflicts.entry(inst).or_default().push(Gap {
+                        area: Some(area),
+                        lsa_type: LsaType::Router,
+                        lsid: peer,
+                        reach: GapReach::FromCost(cost),
+                        detail: detail.clone(),
+                    });
+                }
+            }
+        }
         let mut out = BTreeSet::new();
         for (pi, q, detail) in hits {
+            self.rejected_peers.extend([(pi, q), (q, pi)]);
             for x in [pi, q] {
                 self.procs[x].left_out = true;
                 out.insert(self.procs[x].key.clone());
@@ -1100,7 +1196,12 @@ impl<'a> Builder<'a> {
                 }
                 _ => (None, None),
             };
-            if addr.is_none() && !loopback && !f.passive {
+            // OSPFv3 uses the link-local address on an identified link
+            // (RFC 5340 section 2.5). No global prefix is required.
+            let link_only = version == Version::V3
+                && (input.far_ports.contains_key(&f.name)
+                    || input.added_links.contains_key(&f.name));
+            if addr.is_none() && !loopback && !f.passive && !link_only {
                 no_address.push(f.name.clone());
             }
             let bandwidth = f
@@ -1110,6 +1211,7 @@ impl<'a> Builder<'a> {
                     Some(None) => profile.unknown_speed_kbps,
                     None => None,
                 });
+            let mut cost_bound = false;
             let cost = if loopback || f.loopback {
                 let collected = collected.and_then(|c| c.costs.get(&f.name)).copied();
                 match OspfProfile::of(input.platform).loopback_cost(version, f.cost, collected) {
@@ -1159,6 +1261,27 @@ impl<'a> Builder<'a> {
                 }
                 uncosted.push(f);
                 continue;
+            } else if version == Version::V2
+                && f.network == NetworkType::PointToPoint
+                && !f.unnumbered
+                && input
+                    .undecided
+                    .get(&(version, f.name.clone()))
+                    .is_some_and(|v| !v.is_empty())
+            {
+                // A reduced bundle has no known automatic cost. The
+                // unresolved adjacency is absent in the normal SPF. In
+                // the alternate SPF, give it the cheapest legal metric.
+                // A path that wins in both is independent of the cost.
+                for net in prefix.into_iter().chain(secondary_prefixes(version, f)) {
+                    unknown_stubs.push((
+                        f.area,
+                        net,
+                        format!("cost of the point-to-point interface {} is unknown", f.name),
+                    ));
+                }
+                cost_bound = true;
+                1
             } else {
                 no_cost.push(f.name.clone());
                 super::MAX_LINK_COST
@@ -1167,6 +1290,7 @@ impl<'a> Builder<'a> {
                 cfg: f,
                 id: i as u32 + 1,
                 cost,
+                cost_bound,
                 addr,
                 prefix,
                 link: Link::Stub,
@@ -1425,6 +1549,39 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// On a reused prefix, complete neighbor tables can identify disjoint
+    /// LANs even without discovery. Each group must agree on every member.
+    /// Leave inconsistent reports for the contradiction check.
+    fn observed_segments(&self, members: &[Ref]) -> Option<Vec<Vec<Ref>>> {
+        if members.len() < 3 {
+            return None;
+        }
+        let ids: BTreeSet<_> = members.iter().map(|r| self.rid(*r)).collect();
+        if ids.len() != members.len() {
+            return None;
+        }
+        let mut groups = BTreeMap::<BTreeSet<RouterId>, Vec<Ref>>::new();
+        for &r in members {
+            let p = &self.procs[r.0];
+            let seen = p
+                .input
+                .interface_peers
+                .get(&(p.version(), self.iface(r).cfg.name.clone()))
+                .or_else(|| {
+                    p.input
+                        .neighbors
+                        .get(&(p.cfg.vrf.clone(), p.version(), p.cfg.process.clone()))
+                })?;
+            let mut segment: BTreeSet<_> = seen.intersection(&ids).copied().collect();
+            segment.insert(self.rid(r));
+            groups.entry(segment).or_default().push(r);
+        }
+        if groups.len() < 2 || groups.iter().any(|(ids, rows)| ids.len() != rows.len()) {
+            return None;
+        }
+        Some(groups.into_values().collect())
+    }
+
     /// The neighbours of each interface and the designated routers.
     fn adjacencies(&mut self) {
         let (pairs, unsettled, refused) = self.added_link_pairs();
@@ -1473,9 +1630,9 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             }
-            let same_vrf = self.procs[a.0].cfg.vrf == self.procs[b.0].cfg.vrf;
-            let same_prefix = self.iface(a).prefix == self.iface(b).prefix;
-            if !same_vrf || (ver == Version::V3 && !same_prefix) {
+            // A proven routed cable defines a segment even when another
+            // site configures the very same transit prefix and VRF name.
+            if !self.iface(a).cfg.unnumbered && !self.iface(b).cfg.unnumbered {
                 direct_used.insert(a);
                 direct_used.insert(b);
                 direct_pairs.push([a, b]);
@@ -1510,10 +1667,60 @@ impl<'a> Builder<'a> {
                         .get(&(p.version(), f.cfg.name.clone()))
                         .map_or(Segment::Subnet, |(v, d)| Segment::Island(*v, d.clone()))
                 };
+                let vrf = if matches!(segment, Segment::Island(..)) {
+                    // A VRF label has local significance only.
+                    String::new()
+                } else {
+                    p.cfg.vrf.clone()
+                };
                 segments
-                    .entry((p.cfg.vrf.clone(), p.version(), prefix, segment))
+                    .entry((vrf, p.version(), prefix, segment))
                     .or_default()
                     .push((pi, ii));
+            }
+        }
+        // An unplaced interface might share any of the validated islands.
+        // Keep adjacencies within each island and record the missing edges
+        // across the whole affected segment.
+        let mut mixed = BTreeMap::<_, Vec<Ref>>::new();
+        for ((_, version, prefix, segment), members) in &segments {
+            if matches!(segment, Segment::Island(..)) {
+                for &r in members {
+                    mixed
+                        .entry((self.procs[r.0].cfg.vrf.clone(), *version, *prefix))
+                        .or_default()
+                        .push(r);
+                }
+            }
+        }
+        for ((vrf, version, prefix), mut placed) in mixed {
+            let Some(unplaced) = segments.remove(&(vrf, version, prefix, Segment::Subnet)) else {
+                continue;
+            };
+            placed.extend(&unplaced);
+            let mut possible = BTreeMap::new();
+            for r in placed {
+                let f = self.iface(r);
+                let key = (
+                    f.cfg.area,
+                    f.cfg.network,
+                    self.procs[r.0].area_type(f.cfg.area),
+                );
+                possible.entry(key).or_insert_with(Vec::new).push(r);
+            }
+            for ((area, _, _), refs) in possible {
+                if refs.len() > 1 && refs.iter().any(|r| unplaced.contains(r)) {
+                    self.unsettled.push(Unsettled {
+                        ends: refs
+                            .into_iter()
+                            .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(r).cost)))
+                            .collect(),
+                        area,
+                        detail: format!(
+                            "no proven bridge path for an unmapped interface in {prefix}"
+                        ),
+                    });
+                }
             }
         }
         let mut next_seg = 0usize;
@@ -1553,14 +1760,20 @@ impl<'a> Builder<'a> {
                 .extend(pair);
             next_seg += 1;
         }
-        for ((_, _, prefix, _), members) in segments {
-            let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
+        for ((_, _, prefix, segment), members) in segments {
+            let mut parts: BTreeMap<_, Vec<Ref>> = BTreeMap::new();
             for r in members {
                 let f = self.iface(r);
                 let key = (
                     f.cfg.area,
                     f.cfg.network,
                     self.procs[r.0].area_type(f.cfg.area),
+                    self.procs[r.0]
+                        .input
+                        .timers
+                        .get(&(self.procs[r.0].version(), f.cfg.name.clone()))
+                        .copied()
+                        .unwrap_or((10, 40)),
                 );
                 let part = parts.entry(key).or_default();
                 if part.iter().any(|m| m.0 == r.0) {
@@ -1584,12 +1797,24 @@ impl<'a> Builder<'a> {
                         r.0,
                         "ospf-adjacency-mismatch",
                         format!(
-                            "the OSPF interfaces in {prefix} differ in the area, the area type or the network type, and interface {name} has neighbours only with the same values"
+                            "the OSPF interfaces in {prefix} differ in the area, area type, network type or hello/dead timers, and interface {name} has neighbours only with the same values"
                         ),
                     );
                 }
             }
-            for ((area, network, _), refs) in parts {
+            let parts = parts
+                .into_iter()
+                .flat_map(|(key, refs)| {
+                    let split = matches!(segment, Segment::Subnet)
+                        .then(|| self.observed_segments(&refs))
+                        .flatten();
+                    split
+                        .unwrap_or_else(|| vec![refs])
+                        .into_iter()
+                        .map(move |part| (key, part))
+                })
+                .collect::<Vec<_>>();
+            for ((area, network, _, _), refs) in parts {
                 if refs.len() < 2 {
                     continue;
                 }
@@ -1872,6 +2097,17 @@ impl<'a> Builder<'a> {
                 "{} is also originated by another process, and the second is left out",
                 lsa.describe(self.procs[pi].version())
             );
+            let reach = match &lsa.body {
+                Body::Summary { prefix, .. } => GapReach::Prefixes(vec![*prefix]),
+                _ => GapReach::All,
+            };
+            self.area_conflicts.entry(inst).or_default().push(Gap {
+                lsa_type: lsa.lsa_type,
+                lsid: lsa.lsid,
+                area: Some(area),
+                reach,
+                detail: detail.clone(),
+            });
             self.note(pi, "ospf-duplicate-lsa", detail);
             return;
         }
@@ -1899,7 +2135,7 @@ impl<'a> Builder<'a> {
         let mut lsas = Vec::new();
         let mut missing_link_local = Vec::new();
         for (ii, f) in p.ifs.iter().enumerate() {
-            if f.cfg.area != area {
+            if f.cfg.area != area || f.cost_bound {
                 continue;
             }
             let own = f.addr.and_then(v4);
@@ -2673,6 +2909,7 @@ impl<'a> Builder<'a> {
             let p = &self.procs[pi];
             let rid = p.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
             let version = p.version();
+            let frr_ospfd = p.profile.frr_ospfd(version);
             let areas = p.areas();
             let normal = areas.iter().any(|a| p.area_type(*a) == AreaType::Normal);
             let nssas: Vec<AreaId> = areas
@@ -2799,7 +3036,9 @@ impl<'a> Builder<'a> {
                 let mut gateway_fa = Vec::new();
                 for &(prefix, e) in &ordered_exts {
                     let is_default = prefix.len() == 0;
-                    let (fa, pb) = if is_default {
+                    // FRR 9.1 ospf_install_flood_nssa also sets the P bit
+                    // and forwarding address on an internal ASBR's default.
+                    let (fa, pb) = if is_default && !frr_ospfd {
                         (None, false)
                     } else {
                         (forwarding, p_bit)
@@ -2868,7 +3107,8 @@ impl<'a> Builder<'a> {
     /// RFC 3101 3.1 and 3.2: the translator of each NSSA is the NSSA border
     /// router with the highest router ID that the NSSA calculation of each
     /// other originating router of the NSSA reaches. It translates the NSSA
-    /// LSAs of its routes with the P bit, except the default route, into
+    /// LSAs of its routes with the P bit, including the default on FRR
+    /// OSPFv2 (ospf_abr_translate_nssa), into
     /// AS-external LSAs. It does not translate a prefix that an ASBR also
     /// originates in an AS-external LSA, and that prefix is a gap. The gaps
     /// of the NSSA in the calculation of the translator are gaps of the AS.
@@ -3010,7 +3250,7 @@ impl<'a> Builder<'a> {
             for r in &calc.routes {
                 if r.lsa_type != Some(LsaType::NssaExternal)
                     || r.unknown.is_some()
-                    || r.prefix.len() == 0
+                    || (r.prefix.len() == 0 && !self.procs[pi].profile.frr_ospfd(version))
                 {
                     continue;
                 }
@@ -3130,6 +3370,12 @@ impl<'a> Builder<'a> {
             .collect();
         db.router_id = p.rid;
         db.area_types = p.cfg.areas.iter().map(|(a, x)| (*a, x.kind)).collect();
+        db.no_summary = db
+            .area_types
+            .keys()
+            .copied()
+            .filter(|a| p.no_summary(*a))
+            .collect();
         for a in p.areas() {
             db.area_types.entry(a).or_insert(AreaType::Normal);
         }
@@ -3178,7 +3424,7 @@ impl<'a> Builder<'a> {
                 prefixes,
                 extra_addresses,
                 interface_id: (version == Version::V3 || f.cfg.unnumbered).then_some(f.id),
-                cost: Some(f.cost),
+                cost: (!f.cost_bound).then_some(f.cost),
                 span: f.cfg.span.clone(),
             });
             if p.rid.is_none() {
@@ -3198,6 +3444,21 @@ impl<'a> Builder<'a> {
             });
             let elected = |r: Ref| Some(r) == dr || Some(r) == bdr;
             for r in others.iter().copied().filter(|r| *r != (pi, ii)) {
+                let remote = &self.procs[r.0];
+                if remote.rid == p.rid
+                    || self.rejected_peers.contains(&(pi, r.0))
+                    || p.input
+                        .direct
+                        .get(&f.cfg.name)
+                        .is_some_and(|d| d != &remote.key.0)
+                    || remote
+                        .input
+                        .direct
+                        .get(&self.iface(r).cfg.name)
+                        .is_some_and(|d| d != &p.key.0)
+                {
+                    continue;
+                }
                 let full = dr.is_none() || elected(r) || elected((pi, ii));
                 let address = match version {
                     Version::V2 => self.iface(r).addr,
@@ -3288,6 +3549,14 @@ impl<'a> Builder<'a> {
             db.gaps.drain(..).partition(|g| Some(g.lsid) == p.rid);
         db.gaps = others;
         db.own_gaps = own;
+        for area in areas {
+            if let Some(gaps) = self
+                .inst(pi, *area)
+                .and_then(|i| self.area_conflicts.get(&i))
+            {
+                db.gaps.extend(gaps.iter().cloned());
+            }
+        }
         if externals
             && normal
             && let Some(gaps) = self.as_wide_gaps.get(&self.as_of(pi))
@@ -3319,6 +3588,14 @@ impl<'a> Builder<'a> {
         for area in p.areas() {
             let db = self.assemble(pi, &BTreeSet::from([area]), false);
             let calc = compute(&db, rid, &profile);
+            // SPF excludes our own missing stubs because we reach them
+            // directly. Other areas still depend on their summary costs.
+            if profile.frr_ospfd(p.version()) && !db.own_stubs.is_empty() {
+                view.left
+                    .entry(area)
+                    .or_default()
+                    .extend(db.own_stubs.iter().copied());
+            }
             if calc
                 .gaps
                 .iter()
@@ -3356,7 +3633,7 @@ impl<'a> Builder<'a> {
                 }
                 intra.insert(r.prefix, r.metric);
             }
-            for f in p.ifs.iter().filter(|f| f.cfg.area == area) {
+            for f in p.ifs.iter().filter(|f| f.cfg.area == area && !f.cost_bound) {
                 for prefix in f
                     .prefix
                     .into_iter()
@@ -3489,7 +3766,7 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                if kind == AreaType::Stub || (kind == AreaType::Nssa && p.no_summary(b)) {
+                if p.default_summary(b) {
                     let area = p.area(b);
                     prefixes.insert(
                         default_prefix(p.version()),
@@ -3635,7 +3912,7 @@ impl<'a> Builder<'a> {
             gap_areas.push(b);
             let mut lsas: Vec<Lsa> = routes
                 .iter()
-                .filter(|(prefix, _)| !(kind == AreaType::Stub && prefix.len() == 0))
+                .filter(|(prefix, _)| !(p.default_summary(b) && prefix.len() == 0))
                 .map(|(prefix, c)| self.summary(pi, b, *prefix, *c, span.clone()))
                 .collect();
             if kind == AreaType::Normal {
@@ -3826,8 +4103,8 @@ fn nssa_reachability(
 pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let mut b = Builder::new(routers);
     b.adjacencies();
-    let contradicted = b.check_neighbors();
     b.scopes();
+    let contradicted = b.check_neighbors();
     b.link_gaps();
     b.adjacency_gaps();
     b.originate_intra();
@@ -3848,8 +4125,8 @@ pub fn flooding_domains(
 ) -> Vec<(Option<AreaId>, Vec<ProcessKey>)> {
     let mut b = Builder::new(routers);
     b.adjacencies();
-    b.check_neighbors();
     b.scopes();
+    b.check_neighbors();
     let mut groups = BTreeMap::new();
     for (pi, p) in b.procs.iter().enumerate() {
         groups

@@ -32,6 +32,9 @@ use super::{BgpOrigin, BgpPath, LocalOrigin, NeighbourAs, Reason, RouteKey, Sess
 /// One step of the decision, in the order of [`super::profile::DECISION_ORDER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DecisionStep {
+    /// FRR 10.6 compares the installed distance of a redistributed route
+    /// with the administrative distance of a BGP peer path before weight.
+    RedistributionDistance,
     /// A path with no GRACEFUL_SHUTDOWN community ranks above a path with
     /// it, under [`super::profile::GshutReceive::LowestPreference`] with
     /// `graceful-shutdown aware`.
@@ -160,6 +163,7 @@ fn late_reason(all: &[BgpPath], a: &BgpPath, b: &BgpPath) -> Unknown {
 
 struct Comparator<'a> {
     profile: &'a BgpProfile,
+    distance_first: Option<bool>,
     gshut_lowest: bool,
     always_med: bool,
     med_confed: bool,
@@ -210,6 +214,21 @@ impl Comparator<'_> {
         };
         let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
         Some(match step {
+            DecisionStep::RedistributionDistance => {
+                if self.distance_first == Some(true) {
+                    match (a.redistributed_distance, b.redistributed_distance) {
+                        (Some(ad), None) if !matches!(b.peer.kind, SessionKind::Local(_)) => {
+                            self.profile.distance(b.peer.kind).cmp(&ad)
+                        }
+                        (None, Some(bd)) if !matches!(a.peer.kind, SessionKind::Local(_)) => {
+                            bd.cmp(&self.profile.distance(a.peer.kind))
+                        }
+                        _ => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                }
+            }
             DecisionStep::GracefulShutdown if self.gshut_lowest => gshut(b).cmp(&gshut(a)),
             DecisionStep::GracefulShutdown => Ordering::Equal,
             DecisionStep::Weight => a.weight.cmp(&b.weight),
@@ -408,9 +427,20 @@ pub(super) fn confed_group(profile: &BgpProfile, p: &BgpPath) -> Option<Neighbou
 /// `Set` compare their MED. A path with only confederation segments is in
 /// `Local` under [`ConfedMed::Local`]. Under [`ConfedMed::Knob`] it is in
 /// `Confed` of AS 0, which RFC 7607 reserves, with `med_confed`, and else in
-/// `Set`.
+/// `Set`. XR and NX-OS treat a leading AS_SET as internal. A
+/// leading confederation sequence or AS_CONFED_SET is a distinct case.
 pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> NeighbourAs {
     match (p.as_path.neighbour_as(), profile.confed_med) {
+        (NeighbourAs::Set, _)
+            if profile.internal_set_med()
+                && p.as_path
+                    .segments
+                    .iter()
+                    .find(|s| !s.asns.is_empty())
+                    .is_some_and(|s| s.kind == super::SegmentKind::Set) =>
+        {
+            NeighbourAs::Local
+        }
         (NeighbourAs::Confed(_), ConfedMed::Local) => NeighbourAs::Local,
         (NeighbourAs::Confed(_), ConfedMed::Knob) if med_confed => {
             NeighbourAs::Confed(super::Asn(0))
@@ -420,20 +450,16 @@ pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> Neighbo
     }
 }
 
-/// `Unknown` when the step `GracefulShutdown` compares and a path with the
-/// GRACEFUL_SHUTDOWN community ranks above a path with none by the weight,
-/// or by the local preference at the same weight. The place of the step
-/// against these 2 steps is not known.
+/// A disputed placement of GRACEFUL_SHUTDOWN matters only when
+/// a draining path could outrank the best non-draining path.
 fn gshut_order(cmp: &Comparator<'_>, c: &[BgpPath]) -> Option<Unknown> {
     if !cmp.gshut_lowest {
         return None;
     }
     let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
     let rank = |p: &BgpPath| (p.weight, p.local_pref.unwrap_or(cmp.default_lp));
-    let above = c
-        .iter()
-        .filter(|&g| gshut(g))
-        .any(|g| c.iter().filter(|&n| !gshut(n)).any(|n| rank(g) > rank(n)));
+    let best = |draining| c.iter().filter(|p| gshut(p) == draining).map(rank).max();
+    let above = best(true).zip(best(false)).is_some_and(|(g, n)| g > n);
     above.then(|| {
         Unknown::new(
             Reason::VendorRuleNotKnown,
@@ -445,6 +471,11 @@ fn gshut_order(cmp: &Comparator<'_>, c: &[BgpPath]) -> Option<Unknown> {
 fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'a> {
     Comparator {
         profile,
+        distance_first: if profile.frr_distance_order() {
+            options.frr_release.map(|v| v >= (10, 6))
+        } else {
+            Some(false)
+        },
         gshut_lowest: profile.gshut_receive == GshutReceive::LowestPreference
             && options.graceful_shutdown_aware != Some(false),
         always_med: options.always_compare_med,
@@ -471,6 +502,21 @@ pub(super) fn missing_attributes<'a>(paths: impl Iterator<Item = &'a BgpPath>) -
 /// Check evidence only among contenders still tied at the step that reads it.
 /// The shutdown order check can also read weight and preference across groups.
 fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
+    if cmp.distance_first.is_none()
+        && paths.len() > 1
+        && paths.iter().any(|p| p.redistributed_distance.is_some())
+    {
+        let newer = Comparator {
+            distance_first: Some(true),
+            ..*cmp
+        };
+        if newer.pre_med_maxima(paths) != cmp.pre_med_maxima(paths) {
+            return Some(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                "FRR release determines whether redistribution distance precedes weight",
+            ));
+        }
+    }
     if paths.len() < 2 || paths.iter().all(BgpPath::ranking_known) {
         return None;
     }
@@ -916,6 +962,7 @@ fn multipath(
     let b = &c[base];
     let class = |k: SessionKind| match k {
         SessionKind::Ebgp => Some(0),
+        SessionKind::ConfedEbgp if cmp.profile.frr_multipath() => Some(0),
         SessionKind::Ibgp | SessionKind::ConfedEbgp => Some(1),
         SessionKind::Local(_) => None,
     };
@@ -930,17 +977,25 @@ fn multipath(
                 && cmp.equal_through_igp(b, &c[j])
                 && (if options.multipath_relax {
                     c[j].as_path.len() == b.as_path.len()
-                } else if cmp.profile.ebgp_multipath_by_peer_as && b.peer.kind == SessionKind::Ebgp
-                {
+                } else if cmp.profile.ebgp_multipath_by_peer_as && class(b.peer.kind) == Some(0) {
                     c[j].peer.asn == b.peer.asn
                 } else {
                     c[j].as_path == b.as_path
                 })
         })
         .collect();
+    let path_count = eligible.len() + 1;
+    let legacy_frr =
+        cmp.profile.frr_multipath() && options.frr_release.is_some_and(|v| v <= (9, 1));
     eligible.sort_by_key(|&j| {
         let p = &c[j];
-        (router_id(p), p.cluster_list.len(), p.peer.address, j)
+        (
+            legacy_frr.then_some(p.next_hop),
+            router_id(p),
+            p.cluster_list.len(),
+            p.peer.address,
+            j,
+        )
     });
     let mut hops = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
     for j in eligible {
@@ -950,7 +1005,7 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if n > 1 && out.len() > n {
+        if n > 1 && out.len() > n && !legacy_frr {
             if out[1..]
                 .iter()
                 .any(|&j| !c[j].reflection().originator_id.resolved())
@@ -975,6 +1030,14 @@ fn multipath(
                     "cluster list at multipath limit",
                 ));
             }
+        }
+        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() && !legacy_frr {
+            // FRR 9.1 cuts a next-hop ordered list. Newer builds can
+            // count path records before eliminating duplicate next hops.
+            return Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                "FRR release and path order at maximum-paths limit",
+            ));
         }
         out.truncate(n);
     }

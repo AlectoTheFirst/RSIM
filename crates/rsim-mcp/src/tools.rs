@@ -1188,6 +1188,12 @@ impl Tools {
                     Err(e) => Err(e),
                 }
             }),
+            "list_tables" | "list_claims" | "list_suites" if !arguments.is_empty() => {
+                Err(QueryError::new(
+                    rsim_cli::ErrorCode::InvalidQuery,
+                    format!("{name} takes no argument"),
+                ))
+            }
             "list_tables" => {
                 let cat = tables::catalog();
                 if self.allowed_tables.is_none() {
@@ -1225,18 +1231,10 @@ impl Tools {
                 })
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
-            "list_suites" => {
-                if arguments.is_empty() {
-                    self.suites()
-                        .and_then(|s| s.list())
-                        .map(|o| answer(&o, freshness.get()))
-                } else {
-                    Err(QueryError::new(
-                        rsim_cli::ErrorCode::InvalidQuery,
-                        "list_suites takes no argument".to_string(),
-                    ))
-                }
-            }
+            "list_suites" => self
+                .suites()
+                .and_then(|s| s.list())
+                .map(|o| answer(&o, freshness.get())),
             "run_suite" => serde_json::from_value::<rsim_contract::suite::SuiteArgs>(
                 Value::Object(arguments.clone()),
             )

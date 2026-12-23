@@ -269,6 +269,8 @@ pub struct WanLink {
     /// link: the rows share the logicalId and none has the `internalId` of
     /// the WAN module. The link is then not known.
     pub ambiguous: Option<usize>,
+    /// The listing cannot establish a tunnel on this configured attachment.
+    pub attachment_gap: bool,
     /// The `MTU` of the WAN module row, with the span of the value.
     pub mtu: Option<(u64, SourceSpan)>,
     pub spans: Vec<SourceSpan>,
@@ -402,6 +404,60 @@ pub enum Modules {
     },
 }
 
+/// One UDP listener from the effective SNMP device settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnmpAgent {
+    pub port: Option<u16>,
+    pub enabled: Option<bool>,
+    pub any: bool,
+    pub sources: BTreeSet<IpAddr>,
+    pub incomplete: bool,
+    pub span: SourceSpan,
+}
+
+fn snmp_agents(settings: &Merged<'_>) -> Vec<SnmpAgent> {
+    let Some(snmp) = settings.get("snmp") else {
+        return Vec::new();
+    };
+    ["snmpv2c", "snmpv3"]
+        .into_iter()
+        .filter_map(|version| {
+            let agent = snmp.get(version)?;
+            let get = |key| agent.get(key).or_else(|| snmp.get(key));
+            let port = match get("port").or_else(|| get("portNumber")) {
+                Some(v) => super::json::int(v.v)
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n != 0),
+                None => Some(super::profile::SNMP_PORT),
+            };
+            let list = get("allowedIps").or_else(|| get("allowSelectedIp"));
+            let any = match get("allowAnyIp").or_else(|| get("allowAnyIps")) {
+                None => Some(list.is_none()),
+                Some(v) => v.v.as_bool(),
+            };
+            let addresses = list.and_then(|v| v.v.as_array());
+            let mut sources = BTreeSet::new();
+            let mut incomplete =
+                any.is_none() || (any == Some(false) && addresses.is_none_or(Vec::is_empty));
+            for v in addresses.into_iter().flatten() {
+                if let Some(ip) = v.as_str().and_then(address) {
+                    sources.insert(ip);
+                } else {
+                    incomplete = true;
+                }
+            }
+            Some(SnmpAgent {
+                port,
+                enabled: agent.bool("enabled"),
+                any: any == Some(true),
+                sources,
+                incomplete,
+                span: agent.span(),
+            })
+        })
+        .collect()
+}
+
 /// An edge of the enterprise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -428,6 +484,7 @@ pub struct Edge {
     pub peers: Peers,
     pub modules: Modules,
     pub firewall: Policy<Firewall>,
+    pub snmp: Vec<SnmpAgent>,
     pub business: Policy<Business>,
     /// Why the profile part of the `deviceSettings` module is not known.
     pub settings_unknown: Option<String>,
@@ -587,8 +644,9 @@ pub fn read(
                     None => (Modules::NotCollected, None, None),
                     Some(m) => match gap(*m) {
                         Some(reason) => (Modules::Gap(reason), None, None),
+                        None if stale(*m) => (Modules::Read { stale: true }, None, None),
                         None => (
-                            Modules::Read { stale: stale(*m) },
+                            Modules::Read { stale: false },
                             module(*m, "WAN").map(body),
                             module(*m, "controlPlane").map(body),
                         ),
@@ -685,6 +743,22 @@ pub fn read(
             table.counts.no_prefix
         ));
     }
+    if let Some(table) = &overlay {
+        for (prefix, _, cause, span) in &table.incomplete {
+            notes.push(format!(
+                "route_table line {}: {prefix} {cause}",
+                span.first_line
+            ));
+        }
+        for (quantity, cause) in [
+            (table.counts.no_edge, "unknown edge"),
+            (table.counts.other_segment, "unknown segment"),
+        ] {
+            if quantity > 0 {
+                notes.push(format!("route_table: {quantity} exits with {cause}"));
+            }
+        }
+    }
     Enterprise {
         logical_id: enterprise.to_string(),
         store_device: store_device.to_string(),
@@ -716,9 +790,7 @@ fn stale(j: J<'_>) -> bool {
     let Some(f) = j.obj("_freshness") else {
         return false;
     };
-    f.bool("stale")
-        .or_else(|| f.obj("modules").and_then(|m| m.bool("stale")))
-        .unwrap_or(false)
+    f.bool("stale") == Some(true) || f.obj("modules").and_then(|m| m.bool("stale")) == Some(true)
 }
 
 /// The segments of the enterprise: the union of the segment blocks of the
@@ -868,6 +940,22 @@ struct Ctx<'c> {
 fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
     let row = e.row;
     let mut notes = Vec::new();
+    if matches!(e.modules, Modules::Read { stale: true }) {
+        notes.push(
+            "edge modules stale after failed refresh, WAN and control plane settings unavailable"
+                .into(),
+        );
+    }
+    if let Some(state) = e.state.and_then(|s| s.str("edgeState"))
+        && !state.eq_ignore_ascii_case("CONNECTED")
+    {
+        notes.push(format!("edge state {state}"));
+    }
+    if e.settings.profile_unknown.is_some() {
+        notes.push(
+            "deviceSettings profile unavailable, using only the listed edge overrides".into(),
+        );
+    }
     let body = &e.settings.body;
     let own: BTreeSet<u32> = body
         .segments()
@@ -977,6 +1065,7 @@ fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
         peers,
         modules: e.modules.clone(),
         firewall: firewall(&e.firewall, ctx.groups),
+        snmp: snmp_agents(body),
         business,
         settings_unknown: e.settings.profile_unknown.clone(),
         span: row.span(),
@@ -1299,7 +1388,24 @@ fn links(
         };
         spans.extend(wan_row.map(J::span));
         spans.extend(st.map(J::span));
+        let attachment_gap = wan_row.is_some_and(|w| {
+            let mismatch = w.get("interfaces").is_some_and(|names| {
+                names.v.as_array().is_none_or(|xs| {
+                    !xs.is_empty() && !xs.iter().any(|x| x.as_str() == interface.as_deref())
+                })
+            });
+            mismatch
+                || w.get("vlanId")
+                    .is_some_and(|v| super::json::int(v.v) != Some(0))
+                || w.members()
+                    .iter()
+                    .any(|(key, _)| !super::coverage::wan_field(key))
+        });
+        if attachment_gap {
+            notes.push(format!("WAN link {lid}: interface, VLAN or link settings do not establish the tunnel attachment"));
+        }
         out.push(WanLink {
+            attachment_gap,
             internal_id: internal,
             name: wan_row
                 .and_then(|w| w.text("name"))
@@ -1313,7 +1419,8 @@ fn links(
             gateway: wan_row
                 .and_then(|w| w.str("nextHopIpAddress"))
                 .and_then(address)
-                .or_else(|| own.and_then(|i| i.gateway)),
+                .filter(|g| !g.is_unspecified())
+                .or_else(|| own.and_then(|i| i.gateway).filter(|g| !g.is_unspecified())),
             interface,
             kind,
             kind_from,

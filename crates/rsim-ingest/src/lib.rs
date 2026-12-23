@@ -41,3 +41,18 @@ pub mod vyos;
 
 pub use coverage::{Coverage, Entry, Reach, State, Table, classify, unread};
 pub use stanza::{Body, Document, Stanza, read_indented, read_json};
+
+/// Only a rule's parsed identifier is public. A malformed field can hold
+/// arbitrary text. Preserve the affected match kind without echoing it.
+fn rule_group(kind: &str, name: &str) -> String {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    {
+        format!("{kind} {name}")
+    } else {
+        kind.into()
+    }
+}

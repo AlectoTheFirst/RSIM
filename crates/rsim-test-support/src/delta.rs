@@ -59,7 +59,8 @@ pub fn held_scenario(
 }
 
 /// The VyOS, NX-OS, IOS-XR and IOS-XE devices of `inputs` with a config
-/// that the full build `full` reads and that no source layer edits.
+/// that the full build reads unchanged after all layers. An edit followed
+/// by its inverse restores both the source and eligibility for reuse.
 fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<String> {
     let edited: BTreeSet<&str> = layers
         .iter()
@@ -68,6 +69,11 @@ fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<Str
             _ => None,
         })
         .collect();
+    assert!(
+        full.source_changes
+            .iter()
+            .all(|d| edited.contains(d.as_str()))
+    );
     inputs
         .iter()
         .filter_map(|i| match i {
@@ -77,7 +83,7 @@ fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<Str
             | Input::Iosxe { name, .. } => Some(name),
             _ => None,
         })
-        .filter(|d| !edited.contains(d.as_str()))
+        .filter(|d| !full.source_changes.contains(*d))
         .filter(|d| {
             !full
                 .notes
@@ -146,6 +152,7 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
         channels,
         vendors,
         previews,
+        source_changes,
         base,
         bgp_routing,
         control

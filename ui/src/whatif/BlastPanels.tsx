@@ -744,7 +744,7 @@ export function SweepReportView(props: {
   const rows = useMemo(() => {
     const base = sweep?.members ?? [];
     const byResult = filter === "all" ? base : base.filter((m) => m.result === filter);
-    return filterByQuery(byResult, query, (m) => [m.device, m.interface, m.result, m.detail, ...m.far, ...(m.layers ?? []), m.symmetry?.after]);
+    return filterByQuery(byResult, query, (m) => [m.device, m.interface, m.result, m.detail, ...m.far, ...(m.layers ?? []), ...(m.forwarding ?? []), m.symmetry?.after]);
   }, [sweep, filter, query]);
 
   return (
@@ -855,6 +855,7 @@ export function SweepReportView(props: {
                     <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectMember(m)}>
                       <td>
                         <Pill tone={sweepResultTone(m.result)}>{m.result}</Pill>
+                        {m.forwarding?.map((change) => <Pill key={change} tone={impactTone(change)}>{change.replaceAll("_", " ")}</Pill>)}
                         {m.incomplete?.length ? <span class="t-label">Incomplete comparison of {m.incomplete.join(", ")}</span> : null}
                       </td>
                       <td class="t-value strong">

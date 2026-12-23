@@ -356,6 +356,11 @@ fn walk<'a>(
     path.pop();
 }
 
+/// Escape separators inside one key only after matching and masking.
+fn report_segment(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
 /// The path of an unhandled stanza for the report. At each level, the
 /// most literal segment of the table that matches the key with the same
 /// levels before it takes the place of the key, so that `*` stands for each
@@ -377,7 +382,7 @@ fn generalize(path: &[&str], table: &Table) -> String {
             .max_by_key(|seg| (literal_words(seg), std::cmp::Reverse(seg.as_str())));
         out.push(match best {
             Some(seg) if seg == "*" || is_words(seg) => seg.clone(),
-            _ => table.report_key(key),
+            _ => report_segment(&table.report_key(key)),
         });
     }
     out.join("/")
@@ -405,7 +410,10 @@ fn unread_walk<'a>(
     path.push(&s.key);
     let state = table.state(path);
     if state == State::Handled && !read.contains(&s.first_line) {
-        let keys: Vec<String> = path.iter().map(|k| table.report_key(k)).collect();
+        let keys: Vec<String> = path
+            .iter()
+            .map(|k| report_segment(&table.report_key(k)))
+            .collect();
         out.push(keys.join("/"));
     }
     if state != State::Unhandled {

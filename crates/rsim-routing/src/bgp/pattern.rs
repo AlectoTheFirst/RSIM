@@ -4,7 +4,8 @@
 //! The syntax is digits, the space and `:` as literals, `.`, `^`, `$`, `_`,
 //! `*`, `+`, `?`, a class `[...]` of digits and digit ranges with an
 //! optional `^`, a group `(...)` and `|`. `_` matches the start, the end, or
-//! one of the characters space, `,`, `{`, `}`, `(` and `)`. Each
+//! one of the characters space, `,`, `{`, `}`, `(` and `)`. FRR community
+//! patterns also accept ASCII letters and hyphens as literals. Each
 //! other construct is a parse error. A match is a search: the pattern
 //! matches when it matches a part of the text.
 //!
@@ -97,6 +98,14 @@ impl Pattern {
     /// Parses a pattern after stripping matching outer single or double
     /// quotes.
     pub fn parse(text: &str) -> Result<Pattern, PatternError> {
+        Self::parse_with_names(text, false)
+    }
+
+    pub(super) fn parse_frr_community(text: &str) -> Result<Pattern, PatternError> {
+        Self::parse_with_names(text, true)
+    }
+
+    fn parse_with_names(text: &str, community_names: bool) -> Result<Pattern, PatternError> {
         let bytes = text.as_bytes();
         let inner = if bytes.len() >= 2
             && bytes[0] == bytes[bytes.len() - 1]
@@ -113,6 +122,7 @@ impl Pattern {
             });
         }
         let mut p = Parser {
+            community_names,
             depth: 0,
             text: inner.as_bytes(),
             pos: 0,
@@ -165,8 +175,7 @@ impl Pattern {
                 break;
             }
             next.clear();
-            for i in 0..current.list.len() {
-                let pc = current.list[i];
+            for &pc in &current.list {
                 if let Inst::Byte(pred) = &self.program[pc]
                     && pred.matches(text[pos])
                 {
@@ -233,6 +242,7 @@ impl States {
 }
 
 struct Parser<'a> {
+    community_names: bool,
     depth: usize,
     text: &'a [u8],
     pos: usize,
@@ -294,6 +304,9 @@ impl Parser<'_> {
         self.pos += 1;
         match c {
             b'0'..=b'9' | b' ' | b':' => Ok(Node::Byte(Pred::Lit(c))),
+            b'a'..=b'z' | b'A'..=b'Z' | b'-' if self.community_names => {
+                Ok(Node::Byte(Pred::Lit(c)))
+            }
             b'.' => Ok(Node::Byte(Pred::Any)),
             b'^' => Ok(Node::Start),
             b'$' => Ok(Node::End),

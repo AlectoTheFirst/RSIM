@@ -51,6 +51,7 @@ impl IgpView for View {
 fn route(device: &str, vrf: &str, prefix: &str, source: IgpSource, metric: u32) -> IgpRoute {
     IgpRoute {
         device: device.to_string(),
+        distance: None,
         vrf: vrf.to_string(),
         prefix: pfx(prefix),
         source,
@@ -1024,5 +1025,117 @@ fn type_five_sent_targets_underlay_and_unsupported_policy_stay_family_scoped() {
                 (previous, old_view, base) = (input, view, full);
             }
         }
+    }
+}
+
+#[test]
+fn a_redistributed_static_route_keeps_its_gateway_to_an_ibgp_peer_on_frr() {
+    use rsim_routing::bgp::NextHopSelf;
+    let prefix = "203.0.113.0/24";
+    let gateway = ip("192.0.2.9");
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let mut lab = Lab::default();
+        lab.router("a", platform, 64500, "192.0.2.1");
+        lab.router("b", platform, 64500, "192.0.2.2");
+        lab.peer("a", "198.51.100.1", "b", "198.51.100.2");
+        lab.proc("a").redistributions = vec![
+            redistribute(RedistSource::Static, None),
+            redistribute(RedistSource::Connected, None),
+        ];
+        let mut via = route("a", "default", prefix, IgpSource::Static, 1);
+        via.next_hop = Some(gateway);
+        lab.input.igp_routes = vec![
+            via,
+            route("a", "default", "192.0.2.64/26", IgpSource::Connected, 0),
+        ];
+        let r = lab.run();
+        assert_eq!(best(&r, "b", prefix).unwrap().best.next_hop, Some(gateway));
+        lab.igp.unresolved.insert(("b".into(), gateway));
+        let r = lab.run();
+        assert!(state(&r, "b", prefix).is_none());
+        assert_eq!(
+            best(&r, "b", "192.0.2.64/26").unwrap().best.next_hop,
+            Some(ip("198.51.100.1"))
+        );
+        lab.neighbor_mut("a", "198.51.100.2").next_hop_self = NextHopSelf::On;
+        let r = lab.run();
+        assert_eq!(
+            best(&r, "b", prefix).unwrap().best.next_hop,
+            Some(ip("198.51.100.1"))
+        );
+    }
+}
+
+#[test]
+fn frr_redistributed_ospf_path_against_an_ebgp_path_is_unknown_or_follows_the_release() {
+    let prefix = "203.0.113.0/24";
+    let mut lab = Lab::default();
+    let p = lab.router("r1", Platform::FrrTraditional, 65001, "10.255.0.1");
+    p.options.ebgp_requires_policy = Some(false);
+    p.redistributions = vec![redistribute(RedistSource::Ospf(None), None)];
+    let source = IgpSource::Ospf {
+        process: "1".into(),
+        route_type: OspfRouteType::Internal,
+    };
+    lab.input.igp_routes = vec![route("r1", "default", prefix, source, 30)];
+    lab.input.igp_routes[0].distance = Some(110);
+    lab.seed("r1", "192.0.2.2", 64500, prefix, &[64500], None);
+    lab.cost("r1", "192.0.2.2", 0);
+    assert!(matches!(
+        state(&lab.run(), "r1", prefix),
+        Some(RouteState::Unknown(_))
+    ));
+    for (version, expect) in [
+        ((9, 1), SessionKind::Local(LocalOrigin::Redistribute)),
+        ((10, 6), SessionKind::Ebgp),
+    ] {
+        lab.proc("r1").options.frr_release = Some(version);
+        assert_eq!(
+            best(&lab.run(), "r1", prefix).unwrap().best.peer.kind,
+            expect
+        );
+    }
+    lab.proc("r1").platform = Some(Platform::Iosxe);
+    assert_eq!(
+        best(&lab.run(), "r1", prefix).unwrap().best.peer.kind,
+        SessionKind::Local(LocalOrigin::Redistribute)
+    );
+    lab.proc("r1").platform = Some(Platform::FrrTraditional);
+    lab.proc("r1").options.frr_release = None;
+    lab.proc("r1").redistributions = vec![redistribute(RedistSource::Static, None)];
+    lab.input.igp_routes[0].source = IgpSource::Static;
+    lab.input.igp_routes[0].distance = Some(1);
+    assert_eq!(
+        best(&lab.run(), "r1", prefix).unwrap().best.peer.kind,
+        SessionKind::Local(LocalOrigin::Redistribute)
+    );
+}
+
+#[test]
+fn nxos_requires_the_redistribution_route_map_before_originating_the_prefix() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Nxos, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    let prefix = "203.0.113.0/24";
+    lab.proc("r1")
+        .redistributions
+        .push(redistribute(RedistSource::Connected, Some("FUTURE")));
+    lab.input.igp_routes = vec![route("r1", "default", prefix, IgpSource::Connected, 0)];
+    let absent = lab.run();
+    for device in ["r1", "r2"] {
+        assert!(get(&absent, &at(device, "default", prefix)).is_none());
+    }
+    lab.proc("r1").policy.policies.insert(
+        "FUTURE".to_string(),
+        RoutePolicy {
+            name: "FUTURE".to_string(),
+            body: PolicyBody::RouteMap(vec![Clause::new(10, true)]),
+            spans: Vec::new(),
+        },
+    );
+    let permitted = lab.run();
+    for device in ["r1", "r2"] {
+        assert!(selected(&permitted, device, "default", prefix).is_some());
     }
 }

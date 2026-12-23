@@ -1011,6 +1011,21 @@ fn impact_text(o: &ImpactOut) -> String {
         o.unchanged.devices.len(),
         o.unchanged.vrfs.len()
     ));
+    for flow in &o.forwarding {
+        let detail = match &flow.changes {
+            Some(kinds) => kinds
+                .iter()
+                .copied()
+                .map(text::impact_word)
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "incomplete comparison of forwarding causes".into(),
+        };
+        t.push_str(&format!(
+            "forwarding {} / {}: {detail}\n",
+            flow.suite, flow.assertion
+        ));
+    }
     if let Some(result) = o.candidate {
         let candidate = match result {
             SuiteResult::Pass => "pass",

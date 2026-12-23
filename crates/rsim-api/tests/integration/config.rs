@@ -203,6 +203,24 @@ fn one_device_store(dir: &Path, device: &str, vendor: &str, format: Format, byte
 }
 
 #[test]
+fn nxos_ospfv3_esp_keys_are_absent_from_served_spans() {
+    let dir = tmp("rsim-api-nxos-esp");
+    let config = b"hostname leaf1\ninterface Ethernet1/3\n  no switchport\n  no shutdown\n  ip address 192.0.2.249/30\n  ospfv3 encryption ipsec spi 444 esp aes 128 FAKEESP authentication null\n";
+    one_device_store(&dir, "leaf1", "nxos", Format::Text, config);
+    let s = state(&dir);
+    let id = twin(&get(&s, "/v1/twins/store"));
+    let file = file_of(&dir, "leaf1", "config");
+    let r = get(&s, &format!("/v1/twins/{id}/sources?file={file}&lines=6-6"));
+    assert_eq!(r.status, 200);
+    assert!(!String::from_utf8_lossy(&r.body).contains("FAKEESP"));
+    let v = json(&r);
+    assert_eq!(
+        v["source"]["lines"][0]["text"],
+        "  ospfv3 encryption ipsec spi 444 esp aes 128 <secret>"
+    );
+}
+
+#[test]
 #[allow(clippy::disallowed_methods)]
 fn the_pages_of_an_nxos_config_join_to_the_whole_text() {
     let dir = tmp("rsim-api-config-pages");

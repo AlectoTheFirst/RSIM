@@ -649,8 +649,34 @@ fn shape(section: &mut RawSection) {
         section.result = Err(TransportError::NotFound(CDP_OFF.into()));
         return;
     }
+    if section.spec.name == "lldp"
+        && matches!(
+            text.trim_end_matches('.'),
+            "% LLDP is not enabled" | "Note: LLDP not enabled"
+        )
+    {
+        section.result = Err(TransportError::NotFound("LLDP not enabled".into()));
+        return;
+    }
     if let Ok(mut v) = serde_json::from_str::<Value>(text) {
         rows_as_lists(&mut v);
+        let discovery = match section.spec.name {
+            "lldp" => Some("nbor_detail"),
+            "cdp" => Some("cdp_neighbor_brief_info"),
+            _ => None,
+        };
+        if let Some(table) = discovery
+            && !v.as_object().is_some_and(serde_json::Map::is_empty)
+            && !v
+                .get(format!("TABLE_{table}"))
+                .and_then(|t| t.get(format!("ROW_{table}")))
+                .is_some_and(Value::is_array)
+        {
+            // A malformed container cannot contradict a link. Keep a
+            // valid array, even if individual rows need diagnostics.
+            section.result = Err(TransportError::Command(format!("unreadable ROW_{table}")));
+            return;
+        }
         // A malformed container can disappear under the keep list.
         if (matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err())
             || (section.spec.name == "mac_table" && rib_rows(&v, "mac_address").is_err())
@@ -948,12 +974,17 @@ fn selected_path(path: &Value) -> bool {
     text(path, "ubest").is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1")
 }
 
-fn unread_paths(prefix: &Value) -> bool {
+fn path_problem(prefix: &Value) -> Option<String> {
     let paths = rows(prefix, "path");
-    (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
-        || (number(prefix, &["ucast-nhops"])
-            .is_some_and(|n| n > paths.iter().filter(|p| selected_path(p)).count() as u64))
+    if (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
         || paths.iter().any(|path| !path.is_object())
+    {
+        return Some("unreadable ROW_path".into());
+    }
+    let expected = number(prefix, &["ucast-nhops"])?;
+    let count = paths.iter().filter(|p| selected_path(p)).count();
+    (expected > count as u64)
+        .then(|| format!("ucast-nhops {expected}, selected ROW_path count {count}"))
 }
 
 fn rib_rows<'a>(parent: &'a Value, table: &str) -> Result<&'a [Value], String> {
@@ -988,11 +1019,8 @@ fn validate_rib(v: &Value) -> Result<(), String> {
             for p in rib_rows(af, "prefix")? {
                 let prefix = route_prefix(p)
                     .ok_or_else(|| format!("vrf {}: a route has no prefix", vrf(vr)))?;
-                if unread_paths(p) {
-                    return Err(format!(
-                        "VRF {}, route {prefix} has an unreadable ROW_path",
-                        vrf(vr)
-                    ));
+                if let Some(why) = path_problem(p) {
+                    return Err(format!("VRF {}, route {prefix}: {why}", vrf(vr)));
                 }
             }
         }
@@ -1031,7 +1059,7 @@ fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
                 let Some(prefix) = route_prefix(p) else {
                     continue;
                 };
-                if partial && unread_paths(p) {
+                if partial && path_problem(p).is_some() {
                     continue;
                 }
                 for path in rows(p, "path") {

@@ -206,6 +206,7 @@ fn switch(
         }));
         let out = dev.id(&format!("{p}/out"));
         fns.push(Arc::new(PortEgress {
+            transparent: false,
             stacked: Default::default(),
             mtu: None,
             meta: dev.meta(&format!("{p}/out"), line + 1, line + 1),

@@ -1,7 +1,7 @@
 // The page: the frame with the top bar, and the views. The
 // page holds the query of the Trace view and its answer.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, type ServerTiming, type TwinRef, createQuery, deleteDraft, getCatalog, getDraft, getQuery, getScenario, getSourceLines, getTwin, listTwins, onReplaced, promoteDraft } from "./api/client";
+import { ApiProblem, type ServerTiming, type TwinRef, createQuery, deleteDraft, getCatalog, getDraft, getQuery, getScenario, getSourceLines, getTwin, listTwins, onReplaced, promoteDraft, queryProblem } from "./api/client";
 import type { Me, PathAnswer, SetAnswer, Span, TableDef, Twin } from "./api/types";
 import { AdminView } from "./admin/AdminView";
 import { TokensView } from "./auth/TokensView";
@@ -262,7 +262,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         return;
       }
       setResult(null);
-      setProblem(e instanceof ApiProblem ? `query refused: ${e.detail}` : String(e));
+      setProblem(queryProblem(e, qid));
     } finally {
       if (current()) setBusy(false);
     }
@@ -389,7 +389,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     } catch (e) {
       if (!current()) return;
       setResult(null);
-      setProblem(e instanceof ApiProblem ? `query refused: ${e.detail}` : String(e));
+      setProblem(queryProblem(e));
       setBusy(false);
     }
   }

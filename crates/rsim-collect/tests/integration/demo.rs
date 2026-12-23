@@ -865,7 +865,12 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
     for (e, t) in [(&held, &incremental), (&full, &fresh)] {
         let b = e.bgp_routing.as_ref().unwrap();
         let result = b.result.as_deref().unwrap().as_ref().unwrap();
-        assert!(b.input.observed.is_empty());
+        // A failed session cannot supply a tie breaker. The routers on
+        // the surviving /31 retain their direct external peer.
+        assert!(!b.input.observed.iter().any(|o| {
+            (o.device == "fra-wan2" && o.next_hops.contains(&lost))
+                || (o.device == "par-wan2" && o.next_hops.contains(&ip("10.250.0.2")))
+        }));
         for (device, peer) in [("fra-wan2", lost), ("par-wan2", ip("10.250.0.2"))] {
             assert!(b.changed.iter().any(|c| c.end.device == device
                 && c.end.vrf == "default"
@@ -878,38 +883,25 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
                 .get(&second)
                 .is_some_and(|i| i.next_hops.values().any(|h| h.contains(&lost)))
         );
-        // The two /31 links have separate Paris peers in AS 65020.
-        // Only the second link fails. If the calculation settles, the first
-        // must still carry the return subnet.
-        match result.worst {
-            ConvergenceKind::Converged => {
-                assert_eq!(b.installed[&first].next_hops[&prefix], [surviving].into());
-                delivered(t);
-            }
-            ConvergenceKind::Unknown => {
-                // A changed session invalidates collected tie choices. An
-                // unresolved redistributed route leaves the OSPF view incomplete.
-                eprintln!("WAN convergence unproved, no forwarding or reply claim");
-                assert!(b.installed[&first].unknown.contains(&prefix));
-                assert!(!b.installed[&first].next_hops.contains_key(&prefix));
-                assert!(b.changed.iter().any(|c| c.end.device == "fra-wan1"
-                    && c.end.neighbor == ip("10.17.0.2")
-                    && c.state.name() == "unknown"
-                    && c.cause.contains("route 10.17.0.2/32 unknown")));
-                let a = shop(t);
-                let forward = verdicts(&a);
-                assert!(!forward.is_empty());
-                for (i, (kind, reason)) in forward.iter().enumerate() {
-                    assert_eq!(*kind, VerdictKind::Unknown, "{reason}");
-                    assert!(
-                        reason.contains("10.11.10.11/32")
-                            && reason.contains("external LSAs of the unknown bgp routes"),
-                        "{reason}"
-                    );
-                    assert!(a.reply_of(i).is_none());
-                }
-            }
-            other => panic!("unexpected WAN outcome {other:?}"),
+        // An unrelated group with more than one stable solution must
+        // not decide the shop flow. Verify both prefixes on the live link.
+        assert!(matches!(
+            result.worst,
+            ConvergenceKind::Converged | ConvergenceKind::MultipleStableOutcomes
+        ));
+        let shop_prefix = "10.11.10.11/32".parse::<rsim_core::Prefix>().unwrap();
+        let paris = ("par-wan1".to_string(), "default".to_string());
+        for (router, network, peer) in [
+            (&first, prefix, surviving),
+            (&paris, shop_prefix, ip("10.250.0.0")),
+        ] {
+            let installed = &b.installed[router];
+            assert!(
+                !installed.unknown.contains(&network),
+                "{router:?} {network}"
+            );
+            assert_eq!(installed.next_hops[&network], [peer].into());
         }
+        delivered(t);
     }
 }

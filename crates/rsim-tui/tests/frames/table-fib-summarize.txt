@@ -9,7 +9,7 @@
 │             guests              │││ function    ███                  6   0      leaf1/route (8), leaf2/route (8), leaf3/route (8), leaf4 │
 │             interfaces          │││ next_hops   ██████████           20  0      eth9 (4), 172.16.1.2@eth1 (3), 172.16.1.4@eth1 (3), 172. │
 │ Forwarding  functions           │││ provenance  ████████████████████ 39  0      leaf1.conf:11-11 (1), leaf1.conf:12-12 (1), leaf1.conf:1 │
-│             fib                 │││                                                                                                      │
+│             fib                 │││ reason                           0   39                                                              │
 │             routes              │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
@@ -26,7 +26,7 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaappaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 glllllllllllllllllllllllllllllllllggilllllllllllllqqqlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glmmmmmmmmmmllllllllllllllllllllllggilllllllllllllqqqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 rsssssrttttrrrsssssrtttrrrsssrttttrrrsrttttttrrrsrttttrrrsrtttttttttrrrsrtttttttttttttrrrsrttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttrr

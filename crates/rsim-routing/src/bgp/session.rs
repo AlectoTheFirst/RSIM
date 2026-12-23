@@ -50,7 +50,8 @@
 //! - To an iBGP peer, the next hop becomes the local address of the session
 //!   for a local path, a path with no next hop, a path that is leaked from
 //!   another VRF, with `next-hop-self all`, and with `next-hop-self` for a
-//!   path that is not reflected.
+//!   path that is not reflected. FRR keeps a redistributed gateway
+//!   unless the neighbour or policy requests a next-hop change.
 //! - A path that is leaked from another VRF goes to an iBGP or a
 //!   confederation eBGP peer by the rule of the profile. With no known
 //!   rule, the path is unknown.
@@ -284,8 +285,8 @@ pub(super) fn export_checked(
             .peer
             .address
             .and_then(|a| sender.neighbors.get(&a))
-            .is_some_and(|n| n.route_reflector_client);
-        if !from_client && !neighbor.route_reflector_client {
+            .is_some_and(|n| n.client_in(key.family));
+        if !from_client && !neighbor.client_in(key.family) {
             return Offer::None;
         }
     }
@@ -539,7 +540,14 @@ pub(super) fn export_checked(
             }
         }
         _ => {
-            let self_hop = (local && !key.family.is_evpn())
+            let keep_gateway = match best.peer.kind {
+                SessionKind::Local(super::LocalOrigin::Redistribute) => {
+                    profile.keep_redistributed_gateway()
+                }
+                SessionKind::Local(super::LocalOrigin::Network) => profile.keep_network_gateway(),
+                _ => false,
+            };
+            let self_hop = (local && !key.family.is_evpn() && !keep_gateway)
                 || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self == NextHopSelf::All
@@ -638,6 +646,7 @@ pub(super) fn export_checked(
     });
     q.igp_cost = 0;
     q.tag = None;
+    q.redistributed_distance = None;
     q.tag_evidence = super::AttributeEvidence::Known;
     q.leaked = None;
     Offer::Path(q)
@@ -887,9 +896,10 @@ pub(crate) fn receive_with_local(
     }
     let kind = receiver.session_kind(neighbor);
     let path = &sent.as_path;
+    let check_internal = kind == SessionKind::Ibgp && profile.check_ibgp_as_loop() && !accepted;
     let loop_unknown = !sent.as_path_known
         && !accepted
-        && matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp);
+        && (matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp) || check_internal);
     let looped = match kind {
         _ if !sent.has_as_membership_evidence() => false,
         SessionKind::Ebgp => {
@@ -897,6 +907,7 @@ pub(crate) fn receive_with_local(
             path.contains(own) || neighbor.local_as.is_some_and(|l| path.contains(l.asn))
         }
         SessionKind::ConfedEbgp => path.contains_confed(receiver.asn),
+        SessionKind::Ibgp if check_internal => path.contains(receiver.asn),
         _ => false,
     };
     let mut id_unknown = None;
@@ -928,6 +939,7 @@ pub(crate) fn receive_with_local(
     p.replace_weight(0);
     p.igp_cost = 0;
     p.tag = None;
+    p.redistributed_distance = None;
     p.tag_evidence = super::AttributeEvidence::Known;
     if kind == SessionKind::Ebgp {
         p.replace_local_pref(None);

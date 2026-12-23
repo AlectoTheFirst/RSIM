@@ -6,7 +6,7 @@
 //! A line of the global part belongs to the default VRF, and a line of
 //! `address-family <family> vrf <name>` to that VRF. A peer group belongs to
 //! the VRF of its lines. A neighbour takes each setting that it does not
-//! state from its `inherit` templates in their order, then from the peer
+//! state from its peer policies in descending sequence order, then from the peer
 //! group of its VRF. A peer-policy that an address family other than IPv4
 //! unicast inherits gives no policy. A neighbour of the default VRF is
 //! active in IPv4 unicast by the default of the profile, unless `no bgp
@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::profile::BGP_DEFAULT_IPV4_UNICAST;
-use crate::bgp::IPV4_UNICAST;
+use crate::bgp::{IPV4_UNICAST, IPV6_UNICAST};
 use crate::bgp_peers::{
     BgpConfig, Confederation, DEFAULT_VRF, LocalAs, Neighbour, Parent, Process, Settings, Sourced,
     Template, Templates, family, parse_asn, peer_of, remote_as, resolve,
@@ -239,7 +239,11 @@ fn inherit(kind: &str, name: &str, seq: &[&str]) -> Option<Parent> {
     let order = seq.first().and_then(|x| x.parse().ok()).unwrap_or(0);
     match kind {
         "peer-session" => Some(Parent::new(SESSION_TEMPLATE, name, order)),
-        "peer-policy" => Some(Parent::new(POLICY_TEMPLATE, name, order)),
+        "peer-policy" => Some(Parent::new(
+            POLICY_TEMPLATE,
+            name,
+            super::profile::peer_policy_order(order),
+        )),
         _ => None,
     }
 }
@@ -360,6 +364,10 @@ pub fn read(s: &Stanza, read: &mut BTreeSet<u32>, mask: &dyn Fn(&str) -> String)
                 r.read.insert(c.first_line);
                 let (vrf, fam) = af_scope(rest);
                 let ipv4 = fam.as_deref() == Some(IPV4_UNICAST);
+                // A VRF can originate or import routes without a neighbour.
+                if ipv4 || fam.as_deref() == Some(IPV6_UNICAST) {
+                    r.entries.entry(vrf.clone()).or_default();
+                }
                 r.unread_family = fam.is_none().then(|| mask(&rest.join(" ")));
                 for l in c.children() {
                     r.line(l, &vrf, fam.as_deref(), ipv4);

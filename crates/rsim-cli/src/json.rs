@@ -625,6 +625,7 @@ fn field_json<T>(f: HeaderField, v: &Values, known: impl Fn(u128) -> T) -> Field
         Values::Absent => FieldJson::Absent,
         Values::Unknown => FieldJson::Unknown,
         Values::Original => FieldJson::Original,
+        Values::Translated(prefix) => FieldJson::Translated(prefix.to_string()),
         Values::Prefixes(ps) => match ps.as_slice() {
             [one] if one.len() == if one.is_ipv4() { 32 } else { 128 } => {
                 FieldJson::Known(known(bits::ip_bits(one.addr())))
@@ -665,10 +666,13 @@ impl FromEngine<PacketSet> for PacketSetJson {
 }
 
 pub fn packet_json(p: &PacketSet) -> Render<PacketSetJson> {
+    const LIMIT: usize = 4096;
     Ok(PacketSetJson {
         members: p
-            .try_describe()
+            .try_describe_bounded(LIMIT)
             .map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| QueryError::new(ErrorCode::InvalidQuery,
+                format!("The packet description exceeds the limit of {LIMIT} members or ranges. Narrow the query.")))?
             .iter()
             .map(|m| MemberJson {
                 original: header_json(&m.original, m.original.encap.as_ref(), None),
@@ -1276,5 +1280,69 @@ mod tests {
         assert!(mpls["src"].is_null() && mpls["dst"].is_null());
         assert_eq!(mpls["label"]["known"], 7);
         assert!(a.fault().is_none());
+    }
+}
+
+#[cfg(test)]
+mod prefix_description {
+    use super::*;
+    use rsim_core::{AddrField, SetArena, SetSpec, Unstated};
+
+    #[test]
+    fn translated_prefixes_keep_the_host_offset_in_one_member() {
+        let arena = SetArena::standalone();
+        for (from, to, hosts) in [
+            (
+                "192.0.2.0/24",
+                "198.51.100.0/24",
+                [
+                    ("192.0.2.0", "198.51.100.0"),
+                    ("192.0.2.77", "198.51.100.77"),
+                    ("192.0.2.255", "198.51.100.255"),
+                ],
+            ),
+            (
+                "10.0.0.0/16",
+                "10.1.0.0/16",
+                [
+                    ("10.0.0.0", "10.1.0.0"),
+                    ("10.0.42.7", "10.1.42.7"),
+                    ("10.0.255.255", "10.1.255.255"),
+                ],
+            ),
+        ] {
+            let packets = |prefix: &str| {
+                PacketSet::from_query_spec(
+                    &arena,
+                    &SetSpec {
+                        src_ip: Some(vec!["203.0.113.1".parse().unwrap()]),
+                        dst_ip: Some(vec![prefix.parse().unwrap()]),
+                        protocol: Some(vec![(6, 6)]),
+                        dst_port: Some(vec![(443, 443)]),
+                        ..Default::default()
+                    },
+                    Unstated::Defaults,
+                )
+            };
+            let translated = packets(from).rewrite_prefix(AddrField::Dst, to.parse().unwrap());
+            let rendered = packet_json(&translated).unwrap();
+            assert_eq!(rendered.members.len(), 1);
+            let bytes = serde_json::to_vec(&rendered).unwrap();
+            eprintln!("{from} to {to} uses {} bytes", bytes.len());
+            assert!(bytes.len() < 2048);
+            let decoded: PacketSetJson = serde_json::from_slice(&bytes).unwrap();
+            let json = serde_json::to_value(decoded).unwrap();
+            let member = &json["members"][0];
+            assert_eq!(member["original"]["destination.ip"]["in"][0], from);
+            assert_eq!(member["current"]["destination.ip"]["translated"], to);
+            for (host, mapped) in hosts {
+                let single = packets(host).rewrite_prefix(AddrField::Dst, to.parse().unwrap());
+                assert_eq!(
+                    translated.in_prefix(AddrField::Dst, &mapped.parse().unwrap()),
+                    single
+                );
+                assert!(single.within_prefix(AddrField::Dst, &mapped.parse().unwrap()));
+            }
+        }
     }
 }

@@ -426,28 +426,61 @@ pub fn of_snapshot(
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceFacts>, StoreError> {
     let mut out = BTreeMap::new();
+    // UniFi labels can also name an inventory device or another switch.
+    // Defer their insertion until every competing label is known.
+    let mut labels = BTreeMap::<String, usize>::new();
+    let mut controllers = Vec::new();
     for (name, m) in &snap.devices {
         let mut s = Sections::new();
         for section in sections(&m.vendor) {
-            if let Some(b) = m
-                .section(section)
-                .filter(|e| e.status == SectionStatus::Fresh)
-                .and_then(|e| e.blob)
+            if let Some(entry) = m.section(section)
+                && let Some(b) = entry.blob
             {
                 let short: String = b.to_string().chars().take(12).collect();
-                s.insert(
-                    (*section).to_string(),
-                    (store.read_blob(&b)?, format!("{name}/{section}@{short}")),
-                );
+                let file = format!("{name}/{section}@{short}");
+                let source = match entry.status {
+                    SectionStatus::Fresh => file,
+                    SectionStatus::Old { .. } => match entry.collected_at {
+                        Some(ms) => format!("{file} (stale, collected at {ms} ms UTC)"),
+                        None => format!("{file} (stale, collection time unavailable)"),
+                    },
+                    _ => continue,
+                };
+                s.insert((*section).to_string(), (store.read_blob(&b)?, source));
             }
         }
-        out.extend(device(
+        let records = device(
             name,
             &m.vendor,
             m.collected_at,
             m.management_address.as_deref(),
             &s,
-        ));
+        );
+        if m.vendor == "unifi"
+            && let Some((bytes, _)) = s.get("devices")
+            && let Ok(v) = serde_json::from_slice::<Value>(bytes)
+        {
+            let site = unifi::read(&Value::Null, &Value::Null, &v, &Value::Null, &Value::Null);
+            if !site.devices.is_empty() {
+                for ((label, facts), d) in records.into_iter().zip(site.devices) {
+                    *labels.entry(label.clone()).or_default() += 1;
+                    controllers.push((label, d.mac, facts));
+                }
+                continue;
+            }
+        }
+        out.extend(records);
+    }
+    for (label, mac, facts) in controllers {
+        let key = if labels[&label] > 1
+            || out.contains_key(&label)
+            || snap.devices.contains_key(&label)
+        {
+            unifi::site::scoped_name(&facts.store_device, &mac)
+        } else {
+            label
+        };
+        out.insert(key, facts);
     }
     Ok(out)
 }
@@ -473,7 +506,15 @@ fn vyos_version(bytes: &[u8], file: &str) -> Identity {
         Some((rest, span)) => Fact::named(Some(rest), span),
         None => Fact::Unknown(Reason::NotRead),
     };
-    let os_version = match labelled(&text, file, vyos::profile::VERSION_LINE) {
+    Identity {
+        platform: fact(vyos::profile::MODEL_LINE, false),
+        os_version: vyos_release(&text, file),
+        serial: fact(vyos::profile::SERIAL_LINE, true),
+    }
+}
+
+pub(crate) fn vyos_release(text: &str, file: &str) -> Fact {
+    match labelled(text, file, vyos::profile::VERSION_LINE) {
         Some((rest, span)) => {
             let mut w = rest.split_whitespace();
             let v = match w.next() {
@@ -483,11 +524,6 @@ fn vyos_version(bytes: &[u8], file: &str) -> Identity {
             Fact::named(v, span)
         }
         None => Fact::Unknown(Reason::NotRead),
-    };
-    Identity {
-        platform: fact(vyos::profile::MODEL_LINE, false),
-        os_version,
-        serial: fact(vyos::profile::SERIAL_LINE, true),
     }
 }
 

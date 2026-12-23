@@ -98,6 +98,39 @@ pub fn has_word(root: &Stanza, word: &str) -> bool {
         .any(|c| c.key.split_whitespace().any(|w| w == word) || has_word(c, word))
 }
 
+/// ACL declarations can also be routing policy inputs. Disregard that
+/// dependency only when each reference is a port filter (checked against
+/// sessions separately) or the list is unused in both configurations.
+pub(crate) fn independent_acl(before: &Stanza, after: &Stanza, path: &[String]) -> bool {
+    let Some(key) = path.first() else {
+        return false;
+    };
+    let words: Vec<_> = key.split_whitespace().collect();
+    let name = match words.as_slice() {
+        ["ip" | "ipv4" | "ipv6", "access-list", name]
+        | ["ip", "access-list", "extended" | "standard", name]
+        | ["access-list", name, ..] => *name,
+        _ => return false,
+    };
+    fn consumed(stanza: &Stanza, name: &str) -> bool {
+        let words: Vec<_> = stanza.key.split_whitespace().collect();
+        if words.contains(&name)
+            && !matches!(
+                words.as_slice(),
+                [
+                    "ip" | "ipv4" | "ipv6",
+                    "access-list" | "access-group" | "traffic-filter",
+                    ..
+                ] | ["access-list", ..]
+            )
+        {
+            return true;
+        }
+        stanza.children().iter().any(|s| consumed(s, name))
+    }
+    !consumed(before, name) && !consumed(after, name)
+}
+
 /// An unhandled line of the config of a device after a layer.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnhandledLine {
@@ -160,12 +193,44 @@ fn walk(a: &Hashed<'_>, b: &Hashed<'_>, path: &mut Vec<String>, out: &mut Diff) 
     for k in &b.children {
         of_key.entry(k.stanza.key.as_str()).or_default().push(k);
     }
+    // Compare the order of common siblings. An insertion or deletion on
+    // its own changes offsets, but does not reverse a pair of existing keys.
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let matched: Vec<_> = a
+        .children
+        .iter()
+        .map(|k| {
+            let n = seen.entry(k.stanza.key.as_str()).or_default();
+            let other = of_key
+                .get(k.stanza.key.as_str())
+                .and_then(|v| v.get(*n))
+                .copied();
+            *n += 1;
+            other
+        })
+        .collect();
+    let mut later = vec![u32::MAX; matched.len()];
+    let mut first = u32::MAX;
+    for (i, other) in matched.iter().enumerate().rev() {
+        later[i] = first;
+        if let Some(other) = other {
+            first = first.min(other.stanza.first_line);
+        }
+    }
+    let mut previous = 0;
     let mut direct = false;
-    for k in &a.children {
-        let n = seen.entry(k.stanza.key.as_str()).or_default();
-        let far = of_key.get(k.stanza.key.as_str()).and_then(|v| v.get(*n));
-        *n += 1;
+    for (i, (k, far)) in a.children.iter().zip(matched).enumerate() {
+        if let Some(old) = far {
+            let line = old.stanza.first_line;
+            if line < previous || line > later[i] {
+                direct = true;
+                path.push(k.stanza.key.clone());
+                out.modified.push(path.clone());
+                path.pop();
+                leaves(k.stanza, path, &mut out.leaves);
+            }
+            previous = previous.max(line);
+        }
         match far {
             Some(far) if far.hash == k.hash => {}
             Some(far) => {
@@ -212,6 +277,7 @@ pub fn diff(before: &Stanza, after: &Stanza) -> Diff {
     }
     out.added.sort();
     out.modified.sort();
+    out.modified.dedup();
     out.removed.sort();
     out
 }

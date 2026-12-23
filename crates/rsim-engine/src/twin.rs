@@ -627,6 +627,19 @@ impl Twin {
         self.ingress.get(&(device.clone(), interface.clone()))
     }
 
+    /// The registered ingress pairs whose device starts with the given
+    /// text. The keys are ordered first by device, then by interface.
+    pub fn ingress_points(
+        &self,
+        device_prefix: &str,
+    ) -> impl Iterator<Item = &(DeviceId, InterfaceId)> {
+        let start = (DeviceId::new(device_prefix), InterfaceId::new(""));
+        self.ingress
+            .range(start..)
+            .map(|(key, _)| key)
+            .take_while(move |(d, _)| d.as_str().starts_with(device_prefix))
+    }
+
     /// The attachment records, in a fixed order.
     pub fn attachments(&self) -> &[AttachmentRecord] {
         &self.attachments

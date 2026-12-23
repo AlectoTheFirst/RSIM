@@ -403,3 +403,205 @@ fn zero_route_limit_preserves_totals_and_scope_without_rendering_rows() {
     }
     assert_eq!(zero, full);
 }
+
+#[test]
+fn reset_claims_stay_decided_in_a_suite_and_after_a_reroute() {
+    let (root, topology) = folders("rsim-reset-claims");
+    let mut rst = query("203.0.113.65");
+    rst["tcp_flags"] = json!(["rst"]);
+    let file = suite(
+        &root,
+        "resets",
+        json!([
+            {"name":"delivery", "claim":"reachable", "query":rst},
+            {"name":"known", "claim":"no-unknown", "query":rst},
+            {"name":"return", "claim":"stateful-symmetry", "query":rst},
+        ]),
+    );
+    for action in ["suite", "impact", "suite"] {
+        let mut args = vec![action, &topology, "--suite", &file, "--format", "json"];
+        if action == "impact" {
+            args.extend(["--down", "r1:Ethernet1/1"]);
+        }
+        let o = rsim(&args);
+        let v = json_of(&o);
+        assert_eq!(o.status.code(), Some(0), "{v:#}");
+        if action == "impact" {
+            assert_eq!(v["candidate"], "pass");
+            assert_eq!(v["regression"], "pass");
+        } else {
+            assert_eq!(v["result"], "pass");
+            assert_eq!(v["assertions"][1]["claim_result"], "confirmed");
+            assert_eq!(v["assertions"][2]["claim_result"], "confirmed");
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn impact_separates_a_failed_candidate_from_an_unknown_or_failing_base() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "impact-unknown-{}",
+        u64::from_le_bytes(fixture_store::random())
+    ));
+    let data = root.join("data");
+    fixture_store::write_triangle_unread(&data);
+    let topology = format!("store:{}", data.display());
+    let scenarios = root.join("scenarios").display().to_string();
+    let edit = json!({"kind":"merge-snippet","device":"r1","section":"config",
+        "text":"ip access-list CLIENT-IN\n  5 deny tcp any any\n"})
+    .to_string();
+    for args in [
+        vec!["create", "deny"],
+        vec!["add-layer", "deny", "--edit", &edit],
+    ] {
+        let mut a = vec!["scenario"];
+        a.extend(args);
+        a.extend([
+            "--store",
+            topology.strip_prefix("store:").unwrap(),
+            "--scenarios",
+            &scenarios,
+            "--format",
+            "json",
+        ]);
+        let output = rsim(&a);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let checks = |topology: &str, file: &str, layers: &[&str], gate: &str, exit: i32| {
+        let mut args = vec!["impact", topology, "--suite", file];
+        args.extend_from_slice(layers);
+        let text = rsim(&args);
+        let result = String::from_utf8_lossy(&text.stdout);
+        assert_eq!(text.status.code(), Some(exit), "{text:?}");
+        assert!(result.contains("candidate: fail\n"), "{result}");
+        assert!(result.contains(&format!("gate: {gate}\n")), "{result}");
+        args.extend(["--format", "json"]);
+        let json = rsim(&args);
+        let v = json_of(&json);
+        assert_eq!(json.status.code(), Some(exit), "{v:#}");
+        assert_eq!(v["candidate"], "fail");
+        assert_eq!(v["regression"], gate);
+        v
+    };
+    let path = suite(
+        &root,
+        "reach",
+        json!([{"name":"office", "claim":"reachable", "query":query("203.0.113.65")}]),
+    );
+    let v = checks(
+        &topology,
+        &path,
+        &["--scenario", "deny", "--scenarios", &scenarios],
+        "unknown",
+        3,
+    );
+    let row = &v["confirmed"]["assertions"][0];
+    assert_eq!(row["before"], "unknown");
+    assert_eq!(row["after"], "fail");
+    let (other, known) = folders("impact-failed-base");
+    let file = suite(
+        &other,
+        "isolated",
+        json!([{"name":"isolation", "claim":"isolated", "query":query("203.0.113.65")}]),
+    );
+    checks(&known, &file, &["--down", "r1:Ethernet1/1"], "pass", 0);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn impact_shows_a_reroute_when_the_assertion_still_passes() {
+    let (root, topology) = folders("impact-reroute");
+    let file = suite(
+        &root,
+        "reach",
+        json!([
+            {"name":"to-r2","claim":"reachable","query":query("203.0.113.65")}
+        ]),
+    );
+    let args = [
+        "impact",
+        &topology,
+        "--suite",
+        &file,
+        "--down",
+        "r1:Ethernet1/1",
+    ];
+    let result = rsim(&[&args[..], &["--format", "json"]].concat());
+    let v = json_of(&result);
+    assert_eq!(result.status.code(), Some(0), "{v}");
+    assert_eq!(v["confirmed"]["assertions"], json!([]));
+    assert_eq!(
+        v["forwarding"],
+        json!([
+            {"suite":"reach","assertion":"to-r2","changes":["rerouted"]}
+        ])
+    );
+    assert!(String::from_utf8_lossy(&rsim(&args).stdout).contains("rerouted"));
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn the_last_iosxe_trunk_withdraws_both_svi_routes_in_impact_and_breaks_delivery() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("single-iosxe-trunk");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_xe_single_trunk(&dir);
+    let topology = format!("store:{}", dir.display());
+    for end in ["r1:GigabitEthernet1/0/1", "r2:GigabitEthernet1/0/1"] {
+        let flags = ["--down", end, "--format", "json"];
+        let output = rsim(&[&["impact", topology.as_str()][..], &flags].concat());
+        let report = json_of(&output);
+        assert!(output.status.success(), "{report:#}");
+        let confirmed = &report["confirmed"];
+        for device in ["r1", "r2"] {
+            let routes = confirmed["routes"].as_array().unwrap();
+            assert!(
+                routes.iter().any(|r| r["device"] == device
+                    && r["prefix"] == "198.51.100.0/24"
+                    && r["change"] == "removed"),
+                "{report:#}"
+            );
+            let sessions = confirmed["sessions"].as_array().unwrap();
+            for protocol in ["ospf", "bgp"] {
+                assert!(
+                    sessions
+                        .iter()
+                        .any(|s| s["device"] == device && s["protocol"] == protocol),
+                    "{report:#}"
+                );
+            }
+        }
+        let output = rsim(
+            &[
+                &[
+                    "blast-radius",
+                    topology.as_str(),
+                    "--ingress",
+                    "r1/GigabitEthernet1/0/2",
+                    "--source.ip",
+                    "192.0.2.10",
+                    "--destination.ip",
+                    "198.51.100.2",
+                    "--network.transport",
+                    "tcp",
+                    "--destination.port",
+                    "443",
+                ][..],
+                &flags,
+            ]
+            .concat(),
+        );
+        let result = json_of(&output);
+        assert!(output.status.success(), "{result:#}");
+        assert_eq!(result["changed_total"], 1, "{result:#}");
+        assert_eq!(
+            result["changed"][0]["before"]["verdict_kind"], "deliver",
+            "{result:#}"
+        );
+        assert_eq!(
+            result["changed"][0]["after"]["verdict_kind"], "drop",
+            "{result:#}"
+        );
+    }
+}

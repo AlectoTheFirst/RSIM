@@ -375,22 +375,29 @@ impl Member {
 /// The candidates that take the group from a router with the priority
 /// `floor`: the eligible routers other than `skip` with preempt on and a
 /// higher priority. `Err` when an HSRP router with preempt on has the
-/// priority `floor` and a higher address than `at`: no source gives the
-/// HSRP preemption at an equal priority.
+/// priority `floor` and a higher address than `at` on an unknown profile.
+/// IOS-XE 17.x Network Services Configuration Guide, HSRP Priority and
+/// Preemption: equal priority never displaces an active router on IOS-XE.
 fn takers<'a>(
     members: &'a [Member],
     skip: &[&Member],
     floor: u32,
     at: Option<Ipv4Addr>,
+    iosxe: &BTreeSet<&str>,
 ) -> Result<Vec<&'a Member>, String> {
     let mut out = Vec::new();
-    for m in members
-        .iter()
-        .filter(|m| m.eligible && m.preempt && !skip.iter().any(|s| s.is(m)))
-    {
+    for m in members.iter().filter(|m| {
+        m.eligible
+            && (m.preempt || (!m.hsrp && m.priority == OWNER_PRIORITY))
+            && !skip.iter().any(|s| s.is(m))
+    }) {
         if m.priority > floor {
             out.push(m);
-        } else if m.hsrp && m.priority == floor && (m.ip.is_none() || m.ip > at) {
+        } else if m.hsrp
+            && !iosxe.contains(m.device.as_str())
+            && m.priority == floor
+            && (m.ip.is_none() || m.ip > at)
+        {
             return Err(format!(
                 "{} {} preempts at the priority {floor} of the active router",
                 m.device, m.interface
@@ -459,6 +466,10 @@ fn winner<'a>(takers: &[&'a Member]) -> Result<Option<&'a Member>, String> {
 /// - When the VRRP master leaves the group, an eligible owner of the
 ///   virtual address takes it. Otherwise the highest eligible priority wins.
 pub fn elect(members: &[Member]) -> Election {
+    elect_with(members, &BTreeSet::new())
+}
+
+fn elect_with(members: &[Member], iosxe: &BTreeSet<&str>) -> Election {
     let unknown = |why: String| Election::Unknown(not_known(&why));
     if let Some(m) = members.iter().find(|m| m.unknown.is_some()) {
         let why = m.unknown.clone().unwrap_or_default();
@@ -530,7 +541,7 @@ pub fn elect(members: &[Member]) -> Election {
             Err(why) => unknown(why),
         };
     };
-    let takers = match takers(members, &[a, holder], holder.priority, holder.ip) {
+    let takers = match takers(members, &[a, holder], holder.priority, holder.ip, iosxe) {
         Ok(t) => t,
         Err(why) => return unknown(why),
     };
@@ -553,6 +564,10 @@ pub fn elect(members: &[Member]) -> Election {
 /// after a scenario link/device failure splits the group into 2 or more
 /// disconnected components (RFC 2281 §5.7, RFC 5798 §§6.1, 6.4.2).
 pub fn elect_partition(members: &[Member]) -> Election {
+    partition_with(members, &BTreeSet::new(), false)
+}
+
+fn partition_with(members: &[Member], iosxe: &BTreeSet<&str>, standby_elsewhere: bool) -> Election {
     let unknown = |why: String| Election::Unknown(not_known(&why));
     if let Some(m) = members.iter().find(|m| m.unknown.is_some()) {
         let why = m.unknown.clone().unwrap_or_default();
@@ -561,6 +576,13 @@ pub fn elect_partition(members: &[Member]) -> Election {
     let eligible: Vec<&Member> = members.iter().filter(|m| m.eligible).collect();
     if eligible.is_empty() {
         return unknown("no eligible router in the partition".into());
+    }
+    if !standby_elsewhere
+        && eligible
+            .iter()
+            .all(|m| m.hsrp && m.collected == Some(FhrpState::Other))
+    {
+        return unknown("no collected standby router in the group".into());
     }
     if eligible.len() == 1 {
         let m = eligible[0];
@@ -575,7 +597,7 @@ pub fn elect_partition(members: &[Member]) -> Election {
         .iter()
         .any(|m| m.collected == Some(FhrpState::Active))
     {
-        return elect(members);
+        return elect_with(members, iosxe);
     }
     // Otherwise the base active router is unreachable in another partition:
     // the highest-priority eligible router in this partition takes over,
@@ -645,6 +667,8 @@ struct Participant {
     report: Option<Ipv4Addr>,
     topology_edit: bool,
     inferred: bool,
+    unavailable: bool,
+    iosxe: bool,
     eligible: bool,
     state: Option<FhrpState>,
     sources: Vec<SourceSpan>,
@@ -727,6 +751,8 @@ impl View {
                         report: None,
                         topology_edit: false,
                         inferred: false,
+                        unavailable: false,
+                        iosxe: false,
                         sources: Vec::new(),
                         eligible: !g.shutdown && !down(d, &g.interface),
                         state: collected(d, &(g.interface.clone(), what.into(), g.group)),
@@ -739,6 +765,22 @@ impl View {
             }
         }
         view
+    }
+
+    /// Historical membership bounds the election. It cannot supply an
+    /// eligible candidate or a current priority.
+    pub(crate) fn profiles(
+        &mut self,
+        vendors: &BTreeMap<String, String>,
+        unavailable: &BTreeSet<String>,
+    ) {
+        for peers in self.0.values_mut() {
+            for ((d, _), p) in peers {
+                p.iosxe = vendors.get(d).is_some_and(|v| v == "iosxe");
+                p.unavailable = unavailable.contains(d);
+                p.eligible &= !p.unavailable;
+            }
+        }
     }
 
     pub(crate) fn elections(
@@ -869,6 +911,8 @@ impl View {
                 let mut origins = BTreeSet::new();
                 let mut split = false;
                 let mut gap = None;
+                let mut iosxe = BTreeSet::new();
+                let mut domains = BTreeSet::new();
                 let mut members = Vec::new();
                 let mut sources = BTreeSet::new();
                 let mut evidence = BTreeSet::new();
@@ -909,6 +953,12 @@ impl View {
                             gap = p.location.gap.clone();
                         }
                     }
+                    if let Some(p) = a.filter(|p| p.eligible) {
+                        domains.insert(p.group.domain());
+                        if p.iosxe {
+                            iosxe.insert(id.0.as_str());
+                        }
+                    }
                     let unknown = [a, b].into_iter().flatten().find_map(|p| {
                         if p.group.tracked {
                             Some("a track line".to_string())
@@ -934,6 +984,23 @@ impl View {
                 if !touched.contains(root) && origins.len() < 2 {
                     continue;
                 }
+                let standby = |p: &Participant| {
+                    p.state == Some(FhrpState::Standby) && origins.contains(&p.location.known)
+                };
+                // A missing participant can outrank a surviving backup.
+                // The address owner and observed HSRP standby have first
+                // claim, and the current active stays unless preempted.
+                if !members.iter().any(|m| {
+                    m.eligible
+                        && (m.collected == Some(FhrpState::Active)
+                            || (m.hsrp && m.collected == Some(FhrpState::Standby))
+                            || (!m.hsrp && m.priority == OWNER_PRIORITY))
+                }) && let Some(((d, i), _)) = base
+                    .iter()
+                    .find(|(_, p)| p.unavailable && domains.contains(&p.group.domain()))
+                {
+                    gap.get_or_insert_with(|| format!("{d} {i} has no current gateway state"));
+                }
                 let result = if let Some(why) = gap {
                     Election::Unknown(not_known(&why))
                 } else if origins.len() > 1 {
@@ -941,9 +1008,9 @@ impl View {
                         "the link joins separate gateway domains with no collected election for the joined LAN",
                     ))
                 } else if split {
-                    elect_partition(&members)
+                    partition_with(&members, &iosxe, base.values().any(standby))
                 } else {
-                    elect(&members)
+                    elect_with(&members, &iosxe)
                 };
                 let result = Decision {
                     election: result,
@@ -1296,5 +1363,85 @@ mod tests {
             ..owner
         };
         assert!(matches!(elect(&[a, tracked]), Election::Unknown(_)));
+    }
+
+    #[test]
+    fn a_vrrp_owner_takes_the_group_with_preempt_off() {
+        let a = Member {
+            hsrp: false,
+            ..member("r1", 100, true, "192.0.2.2", FhrpState::Active)
+        };
+        let b = Member {
+            hsrp: false,
+            ..member("r2", 254, false, "192.0.2.126", FhrpState::Other)
+        };
+        assert_eq!(elect(&[a.clone(), b.clone()]), active("r1"));
+        assert_eq!(
+            elect(&[
+                a,
+                Member {
+                    priority: OWNER_PRIORITY,
+                    ..b
+                }
+            ]),
+            active("r2")
+        );
+    }
+
+    #[test]
+    fn a_split_partition_without_the_collected_standby_is_unknown() {
+        let listener = member("r2", 100, false, "192.0.2.2", FhrpState::Other);
+        assert!(
+            matches!(elect_partition(std::slice::from_ref(&listener)), Election::Unknown(why) if why.contains("standby"))
+        );
+        let standby = Member {
+            collected: Some(FhrpState::Standby),
+            ..listener
+        };
+        assert_eq!(elect_partition(&[standby]), active("r2"));
+    }
+
+    #[test]
+    fn a_vrrp_master_loss_with_a_member_outside_the_twin_is_unknown() {
+        let groups: BTreeMap<_,_> = [("r1",1,200),("r2",2,100),("r3",3,150)].into_iter().map(|(name,ip,priority)| {
+            let text = format!("interface Vlan10\n ip address 192.0.2.{ip} 255.255.255.0\n vrrp 1 ip 192.0.2.126\n vrrp 1 priority {priority}\n");
+            (name.to_string(), device_groups(&read_indented(&text).root))
+        }).collect();
+        let view = |failed: bool, missing: bool| {
+            let mut view = View::build(
+                &groups,
+                |_, _| {
+                    let known = Node::Bridge("switch".into(), 10);
+                    Location {
+                        possible: known.clone(),
+                        known,
+                        gap: None,
+                        uncertain_path: None,
+                        links: Default::default(),
+                    }
+                },
+                |d, _| match d {
+                    "r1" => Some(FhrpState::Active),
+                    "r3" if missing => None,
+                    _ => Some(FhrpState::Other),
+                },
+                |d, _| failed && d == "r1",
+            );
+            if missing {
+                view.profiles(&BTreeMap::new(), &BTreeSet::from(["r3".to_string()]));
+            }
+            view
+        };
+        let elected =
+            |missing| view(false, missing).elections(&view(true, missing), &BTreeSet::new());
+        assert_eq!(
+            elected(false)["r2"].values().next().unwrap().election,
+            active("r3")
+        );
+        let unknown = elected(true);
+        assert!(
+            matches!(&unknown["r2"].values().next().unwrap().election, Election::Unknown(why) if why.contains("r3"))
+        );
+        assert!(!unknown.contains_key("r3"));
     }
 }

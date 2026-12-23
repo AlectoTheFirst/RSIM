@@ -182,7 +182,7 @@ function sourceRanges(ps: PacketSet): Range[] | null {
   const ranges: Range[] = [];
   for (const { original } of ps.members) {
     const source = original["source.ip"];
-    if (typeof source === "string") return null;
+    if (typeof source === "string" || "translated" in source) return null;
     const values = "known" in source ? [source.known] : source.in;
     if (!values.length) return null;
     for (const value of values) {
@@ -285,14 +285,15 @@ export function resultRows(a: Answer, filter: string | null = null) {
   return a.summary.map(({ result, packets }, index) => ({
     index,
     kind: result.verdict?.kind ?? result.verdict_kind ?? result.kind,
+    outcomes: result.verdict_kinds?.join(" or "),
     verdict: result.verdict,
     packets,
   })).filter((row) => filter === null || row.kind === filter);
 }
 
 export function recentOutcome(a: Answer): string {
-  const words = (answer: Answer) => resultRows(answer).map(({ kind, verdict }) =>
-    [kind.replaceAll("_", " "), verdict?.reason?.code].filter(Boolean).join(" "),
+  const words = (answer: Answer) => resultRows(answer).map(({ kind, outcomes, verdict }) =>
+    [kind.replaceAll("_", " "), outcomes && `(${outcomes})`, verdict?.reason?.code].filter(Boolean).join(" "),
   );
   const forward = [...new Set(words(a))].join(", ");
   const replies = [...new Set(a.replies.flatMap((r) => r.answer ? words(r.answer) : []))];

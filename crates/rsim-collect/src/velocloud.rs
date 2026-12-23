@@ -1417,10 +1417,8 @@ impl Extract for RouteExtract {
             let learned = s.get("learnedRoute");
             let (prefix, segment) = match s.get("subnet").and_then(Value::as_str) {
                 Some(subnet) => match subnet.rsplit_once(':') {
-                    Some((p, seg))
-                        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
-                        (p.to_string(), Some(seg.to_string()))
+                    Some((p, seg)) if p.contains('/') => {
+                        (p.to_string(), Some(seg.trim().to_string()))
                     }
                     _ => (subnet.to_string(), None),
                 },
@@ -1433,17 +1431,22 @@ impl Extract for RouteExtract {
                     }
                 }
             };
-            let segment = segment.or_else(|| learned.and_then(|l| text_of(l.get("segmentId"))));
+            let segment = learned
+                .and_then(|l| text_of(l.get("segmentId")))
+                .or(segment);
             for (bucket, selection) in [
                 ("preferredExits", "preferred"),
                 ("eligableExits", "eligible"),
             ] {
                 for x in items(s.get(bucket).unwrap_or(&Value::Null)) {
-                    let segment = segment
-                        .clone()
-                        .or_else(|| text_of(x.get("segmentId")))
-                        .map_or(Cell::Null, Cell::Str);
-                    let cost = match x.get("cost") {
+                    let segment = match text_of(x.get("segmentId")).or_else(|| segment.clone()) {
+                        Some(s) => match s.trim().parse::<u32>() {
+                            Ok(id) => Cell::Str(id.to_string()),
+                            Err(_) => continue,
+                        },
+                        None => Cell::Null,
+                    };
+                    let cost = match x.get("cost").or_else(|| x.get("metric")) {
                         Some(Value::Number(n)) => n.as_u64().map_or(Cell::Null, Cell::U64),
                         Some(Value::String(c)) => c.parse().map_or(Cell::Null, Cell::U64),
                         _ => Cell::Null,
@@ -1500,6 +1503,25 @@ impl Extract for BgpSessionExtract {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_rows_use_the_exit_segment_then_the_learned_segment_then_the_suffix() {
+        let v = json!({"subnets":[
+            {"subnet":"198.51.100.0/24:2","learnedRoute":{"segmentId":3},
+            "preferredExits":[{"exitType":"EDGE","segmentId":1,"metric":5},{"exitType":"EDGE"}]},
+            {"subnet":"198.51.101.0/24:2","preferredExits":[{"exitType":"EDGE"}]},
+            {"subnet":"198.51.102.0/24:x","preferredExits":[{"exitType":"EDGE"}]},
+            {"subnet":"2001:db8:1::/64","preferredExits":[{"exitType":"EDGE"}]}
+        ]});
+        let rows = RouteExtract.rows(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(rows.len(), 4);
+        for (row, want) in rows.iter().zip(["1", "3", "2"]) {
+            assert_eq!(row[0], Cell::Str(want.into()));
+        }
+        assert_eq!(rows[0][6], Cell::U64(5));
+        assert_eq!(rows[3][0], Cell::Null);
+        assert_eq!(rows[3][1], Cell::Str("2001:db8:1::/64".into()));
+    }
 
     #[test]
     fn a_numeric_id_is_a_positive_integer_or_a_whole_float() {

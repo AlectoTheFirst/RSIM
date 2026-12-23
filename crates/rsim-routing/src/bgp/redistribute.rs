@@ -19,7 +19,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
 
-use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
+use super::policy::{Direction, PolicyContext, PolicyResult, evaluate_with, policy_reads};
 use super::process::{BgpProcess, OspfRouteType, RedistSource, Redistribution};
 use super::session::Offer;
 use super::stage::{ObjectRef, RoutingStage};
@@ -49,6 +49,8 @@ pub struct IgpRoute {
     pub vrf: String,
     pub prefix: Prefix,
     pub source: IgpSource,
+    /// Installed administrative distance. None uses the profile default.
+    pub distance: Option<u8>,
     pub metric: u32,
     pub tag: Option<u32>,
     /// The gateway of a route with exactly 1 next hop.
@@ -134,6 +136,18 @@ pub fn redistribute_offer(
     };
     let mut path = BgpPath::new(peer, next_hop, AsPath::default());
     path.origin = BgpOrigin::Incomplete;
+    if profile.frr_distance_order() {
+        let origin = match route.source {
+            IgpSource::Connected => crate::Origin::Connected,
+            IgpSource::Static => crate::Origin::Static,
+            IgpSource::Ospf { .. } | IgpSource::OspfNotKnown => crate::Origin::Ospf,
+        };
+        path.redistributed_distance = Some(
+            route
+                .distance
+                .unwrap_or_else(|| profile.platform.distance(origin)),
+        );
+    }
     path.weight = profile.local_weight;
     path.med = Some(r.metric.unwrap_or(route.metric));
     path.tag = route.tag;
@@ -171,7 +185,7 @@ pub fn redistribute_offer(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    match evaluate(policy, key, &path, &ctx) {
+    match evaluate_with(policy, key, &path, &ctx, Some(&profile)).0 {
         PolicyResult::Permit(p) => Offer::Path(p),
         PolicyResult::Deny => Offer::None,
         PolicyResult::Unknown(u) => Offer::Unknown(u),

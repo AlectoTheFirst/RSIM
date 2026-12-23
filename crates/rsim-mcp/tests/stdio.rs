@@ -675,6 +675,308 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
     remove_dir(&dir);
 }
 
+#[test]
+fn unknown_topology_devices_reject_the_whole_stdio_filter() {
+    let dir = empty_dir("unknown-topology-devices");
+    let view = |id, devices: &[&str]| {
+        call(
+            id,
+            "get_topology",
+            json!({"topology":"leaf-spine", "layers":["physical"], "devices":devices}),
+            true,
+        )
+    };
+    let responses = session(
+        &dir,
+        &[
+            view(1, &["leaf1"]),
+            view(2, &["missing"]),
+            view(3, &["leaf1", "missing"]),
+            view(4, &["leaf1"]),
+        ],
+    );
+    remove_dir(&dir);
+    for id in [1, 4] {
+        let result = &by_id(&responses, id)["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        let nodes = result["structuredContent"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["id"], "leaf1");
+    }
+    for id in [2, 3] {
+        let result = &by_id(&responses, id)["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_filter"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn candidate_and_regression_are_independent_over_stdio() {
+    for unknown in [true, false] {
+        let root = empty_dir(if unknown {
+            "impact-unknown"
+        } else {
+            "impact-fail"
+        });
+        let (data, suites, scenarios) = (
+            root.join("data"),
+            root.join("suites"),
+            root.join("scenarios"),
+        );
+        std::fs::create_dir_all(&suites).unwrap();
+        let (claim, gate, edit, class) = if unknown {
+            fixture_store::write_triangle_unread(&data);
+            (
+                "reachable",
+                "unknown",
+                json!({"kind":"merge-snippet","device":"r1","section":"config",
+                "text":"ip access-list CLIENT-IN\n  5 deny tcp any any\n"}),
+                "changed",
+            )
+        } else {
+            fixture_store::write_triangle(&data);
+            (
+                "isolated",
+                "pass",
+                json!({"kind":"state","text":"link-down r1:Ethernet1/1"}),
+                "rerouted",
+            )
+        };
+        let query = json!({"ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
+            "destination.ip":"203.0.113.65","network.transport":"tcp","source.port":40000,"destination.port":22});
+        let suite = json!({"rsim_suite":1, "name":"check", "assertions":[{"name":"office","claim":claim,"query":query}]});
+        std::fs::write(suites.join("check.json"), suite.to_string()).unwrap();
+        let messages = [
+            request(1, "server/discover", json!({}), true),
+            call(2, "create_scenario", json!({"scenario":"edit"}), true),
+            call(
+                3,
+                "add_layer",
+                json!({"scenario":"edit","edits":[edit]}),
+                true,
+            ),
+            call(
+                4,
+                "impact_report",
+                json!({"topology":"store","scenario":"edit"}),
+                true,
+            ),
+        ];
+        let args = [
+            "--store",
+            data.to_str().unwrap(),
+            "--scenarios",
+            scenarios.to_str().unwrap(),
+            "--suites",
+            suites.to_str().unwrap(),
+        ];
+        let response = session_with(&root, &args, &messages);
+        for id in 2..=4 {
+            assert_eq!(
+                by_id(&response, id)["result"]["isError"],
+                false,
+                "{response:?}"
+            );
+        }
+        let v = &by_id(&response, 4)["result"]["structuredContent"];
+        assert_eq!(v["candidate"], "fail");
+        assert_eq!(v["regression"], gate);
+        assert_eq!(v["forwarding"][0]["changes"], json!([class]));
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn sweep_previews_and_refuses_before_execution_over_stdio() {
+    let dir = empty_dir("sweep-contract");
+    let data = dir.join("data");
+    fixture_store::write_sweep_links(&data);
+    let cases = fixture_store::sweep_cases(64, 1024);
+    let messages: Vec<_> = cases.iter().enumerate().map(|(i,c)| {
+        let mut body = json!({"topology":"store","unit":c.unit, "preview":c.preview,"ingress":c.ingress(),
+            "source.ip":"203.0.113.10","destination.ip":"203.0.113.74","network.transport":"tcp","destination.port":22});
+        if c.scope { body["links"] = json!(["r1:port-channel10"]); }
+        if let Some(n) = c.depth { body["depth"] = json!(n); }
+        if let Some(n) = c.members { body["members"] = json!(n); }
+        call(i as u64 + 1, "sweep", body, true)
+    }).collect();
+    let responses = session_with(&dir, &["--store", &data.display().to_string()], &messages);
+    for (i, c) in cases.into_iter().enumerate() {
+        let r = &by_id(&responses, i as u64 + 1)["result"];
+        let v = &r["structuredContent"];
+        assert_eq!(r["isError"], c.expected.is_err(), "{i}: {r}");
+        match c.expected {
+            Err(why) => {
+                assert_eq!(v["error"]["code"], "invalid_query");
+                assert!(
+                    v["error"]["detail"].as_str().unwrap().contains(&why),
+                    "{i}: {r}"
+                );
+                assert!(v.get("members").is_none());
+            }
+            Ok(count) => {
+                let rows = v["members"].as_array().unwrap();
+                if c.preview {
+                    assert!(rows.is_empty());
+                    assert_eq!(v["combinations"], count, "{i}: {v}");
+                } else {
+                    assert_eq!(rows.len(), count);
+                    assert_ne!(rows[0]["result"], "refused", "{v}");
+                    if c.depth == Some(2) {
+                        assert_eq!(
+                            rows[0]["layers"],
+                            json!(["link-down r1:Ethernet1/4", "link-down r1:Ethernet1/5"])
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_failed_initial_store_build_has_no_served_snapshot_over_stdio() {
+    let dir = empty_dir("first-build-error");
+    let data = triangle_data("first-build-error");
+    write_broken_snapshot(&data);
+    let r = session_with(
+        &dir,
+        &["--store", &data.display().to_string()],
+        &[
+            request(1, "server/discover", json!({}), true),
+            call(2, "list_devices", json!({"topology":"store"}), true),
+            call(3, "list_devices", json!({"topology":"leaf-spine"}), true),
+        ],
+    );
+    let result = &by_id(&r, 2)["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["structuredContent"]["error"]["code"], "store");
+    assert!(result["structuredContent"].get("freshness").is_none());
+    assert!(result["_meta"].get("rsim/freshness").is_none());
+    assert_eq!(by_id(&r, 3)["result"]["isError"], false);
+    std::fs::remove_dir_all(data).unwrap();
+    remove_dir(&dir);
+}
+
+#[test]
+fn topology_filters_reject_unpublished_argument_forms_over_stdio() {
+    let dir = empty_dir("topology-filters");
+    let mut messages = vec![call(
+        1,
+        "get_topology",
+        json!({"topology":"leaf-spine", "devices":["leaf1"]}),
+        true,
+    )];
+    for (i, key) in ["device", "layer", "format", "down", "scenario"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut args = json!({"topology":"leaf-spine"});
+        args[key] = json!("leaf1");
+        messages.push(call(i as u64 + 2, "get_topology", args, true));
+    }
+    let responses = session(&dir, &messages);
+    remove_dir(&dir);
+    assert_eq!(by_id(&responses, 1)["result"]["isError"], false);
+    for id in 2..=6 {
+        let result = &by_id(&responses, id)["result"];
+        assert_eq!(result["isError"], true, "{id} {result}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_query"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn safe_section_and_rule_diagnostics_reach_stdio() {
+    let dir = empty_dir("safe-rule-diagnostic");
+    let data = dir.join("data");
+    fixture_store::write_triangle_unread(&data);
+    let messages = [
+        request(1, "server/discover", json!({}), true),
+        call(2, "list_devices", json!({"topology":"store"}), true),
+        call(
+            3,
+            "path_query",
+            json!({
+                "topology":"store","ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
+                "destination.ip":"203.0.113.65","network.transport":"tcp","source.port":40000,
+                "destination.port":22,"reply":false,"form":"full",
+            }),
+            true,
+        ),
+    ];
+    let r = session_with(&dir, &["--store", &data.display().to_string()], &messages);
+    assert!(
+        !serde_json::to_string(&r)
+            .unwrap()
+            .contains("PRIVATE-PARSER-MARKER")
+    );
+    let devices = &by_id(&r, 2)["result"]["structuredContent"];
+    assert_eq!(devices["freshness"]["failed_devices"], 1);
+    let r1 = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "r1")
+        .unwrap();
+    assert_eq!(r1["collection"]["failed_sections"][0]["state"], "unread");
+    assert_eq!(r1["collection"]["failed_sections"][0]["section"], "vlans");
+    let answer = &by_id(&r, 3)["result"]["structuredContent"];
+    assert!(answer.to_string().contains("address group OFFICE"));
+    assert!(answer.to_string().contains("r1/config@"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_tools_reject_unknown_arguments_over_stdio() {
+    let dir = empty_dir("catalog-arguments");
+    let responses = session(
+        &dir,
+        &[
+            call(
+                1,
+                "list_tables",
+                json!({"topology":"leaf-spine","device":"leaf1"}),
+                true,
+            ),
+            call(2, "list_claims", json!({"x":1}), true),
+            call(3, "list_tables", json!({}), true),
+            call(4, "list_claims", json!({}), true),
+            call(
+                5,
+                "get_topology",
+                json!({"topology":"leaf-spine", "devices":["leaf1"]}),
+                true,
+            ),
+            call(
+                6,
+                "get_topology",
+                json!({"topology":"leaf-spine", "device":["leaf1"]}),
+                true,
+            ),
+        ],
+    );
+    remove_dir(&dir);
+    for id in [3, 4, 5] {
+        let r = &by_id(&responses, id)["result"];
+        assert_eq!(r["isError"], false, "{r}");
+    }
+    for id in [6, 1, 2] {
+        let r = &by_id(&responses, id)["result"];
+        assert_eq!(r["isError"], true, "request {id}");
+        assert_eq!(r["structuredContent"]["error"]["code"], "invalid_query");
+    }
+}
+
 /// The devices of the steps of the one branch of a full path answer, each
 /// once in order.
 fn path_devices(v: &Value) -> Vec<String> {

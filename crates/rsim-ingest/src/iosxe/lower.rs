@@ -136,6 +136,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
         vlan_lines: cfg.vlans.iter().map(|v| v.lines).collect(),
         unknown_vlans,
         unreadable_vlans: cfg.unreadable_vlans.clone(),
+        disabled_trees: cfg.disabled_trees.clone(),
         hostname: cfg.hostname.clone(),
         gates: cfg.gates.clone(),
         ..nxos::Config::default()
@@ -236,6 +237,7 @@ pub fn igp_tables(
             observed_rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
+            inactive_ipv6: (!cfg.ipv6_routing).then_some(&st.l3.ipv6_vrfs),
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -463,8 +465,18 @@ pub fn lower_state(
             sum.arp.push((Some(v), a.ip, a.mac, a.span.clone()));
         }
     }
+    // Catalyst 9300 and ASR 1000 use different LACP minimum
+    // commands. Neither defines an activation threshold for PAgP.
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| i.channel_group.map(|(n, _)| channel(n)))
+        .collect();
     for i in &cfg.interfaces {
-        if let Some(m) = i.min_links {
+        if let Some(m) = i.min_links
+            && lacp.contains(&i.name)
+        {
             sum.min_links.insert(i.name.clone(), m);
         }
         if let Some((text, lines)) = &i.description
@@ -575,6 +587,7 @@ pub fn lower_state(
             observed_rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
+            inactive_ipv6: (!cfg.ipv6_routing).then_some(&st.l3.ipv6_vrfs),
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -865,6 +878,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         active.push(Port {
             i: lowered,
             state: s.map(|s| s.span.clone()),
+            oper_up: s.and_then(|s| s.oper_up),
             dot1q: i
                 .dot1q
                 .filter(|d| !d.1 && i.second_dot1q.is_none())

@@ -45,6 +45,7 @@ pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
+    pub(crate) oper_up: Option<bool>,
     /// The VLAN of `encapsulation dot1q` of a sub-interface with one tag.
     pub(crate) dot1q: Option<u16>,
     /// The outer tag and the inner tag of a sub-interface with
@@ -145,6 +146,8 @@ pub(crate) struct Hops<'a> {
     /// The VRFs whose IPv6 route table is in the route table section. The
     /// IPv6 routes of each other VRF are not used.
     pub(crate) ipv6: &'a BTreeSet<String>,
+    /// IOS XE can return a table even when IPv6 forwarding is disabled.
+    pub(crate) inactive_ipv6: Option<&'a BTreeSet<String>>,
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
@@ -521,6 +524,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         active.push(Port {
             i: p,
             state: s.map(|s| s.span.clone()),
+            oper_up: s.and_then(|s| s.oper_up),
             dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
             qinq,
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
@@ -613,6 +617,7 @@ pub fn igp_tables(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
+        inactive_ipv6: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -675,6 +680,11 @@ pub fn lower_state(
         if let Some(e) = e {
             l.note(format!("section {name} not read: {e}"));
         }
+    }
+    for offset in &st.lldp_unread {
+        l.note(format!(
+            "section lldp partially read: entry starting at line {offset} not read"
+        ));
     }
     let active = active_ports(&mut l, cfg, &st);
     cross_check(&mut l, cfg, &st);
@@ -770,6 +780,7 @@ pub fn lower_state(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
+        inactive_ipv6: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -1180,8 +1191,10 @@ pub(crate) fn routed_summary(
     }
     for (protocol, n) in [("lldp", &st.lldp), ("cdp", &st.cdp)] {
         if let Some(Ok(rows)) = n {
-            sum.neighbour_section = true;
-            sum.neighbour_protocols.insert(protocol);
+            if protocol != "lldp" || st.lldp_unread.is_empty() {
+                sum.neighbour_section = true;
+                sum.neighbour_protocols.insert(protocol);
+            }
             sum.neighbours.extend(rows.iter().cloned());
         }
     }
@@ -2142,26 +2155,26 @@ pub(crate) fn fib(
     let mut gaps6 = Vec::new();
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
-    let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
-    // A VRF with a dynamic routing protocol and no route of the section.
+    let unknown_all =
+        |spans: Vec<SourceSpan>| Route::unknown(RouteKind::Static, ROUTES_NOT_READ, spans);
     let not_collected = |l: &L| {
-        hops.dynamic.get(vrf).map(|found| {
-            let spans = found
+        let spans = match hops.dynamic.get(vrf) {
+            Some(found) => found
                 .iter()
-                .map(|(first, last)| {
-                    l.span(Lines {
-                        first: *first,
-                        last: *last,
-                    })
-                })
-                .collect();
-            Route::unknown_with(
-                RouteKind::Static,
-                rsim_core::ReasonCode::NotCollected,
-                TABLE_NOT_COLLECTED,
-                spans,
-            )
-        })
+                .map(|&(first, last)| l.span(Lines { first, last }))
+                .collect(),
+            None => active
+                .iter()
+                .filter(|p| p.i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf)
+                .map(|p| l.span(p.i.lines))
+                .collect(),
+        };
+        Route::unknown_with(
+            RouteKind::Static,
+            rsim_core::ReasonCode::NotCollected,
+            TABLE_NOT_COLLECTED,
+            spans,
+        )
     };
     let added = matches!(hops.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     match rib {
@@ -2224,10 +2237,7 @@ pub(crate) fn fib(
             l.out
                 .unguarded
                 .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
-            t.insert(
-                all,
-                not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-            );
+            t.insert(all, not_collected(l));
         }
         Some(rib) => {
             let mine = |v: &Option<String>| v.as_deref().is_none_or(|v| v == vrf);
@@ -2272,12 +2282,9 @@ pub(crate) fn fib(
                     .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
             } else if !present {
                 l.note(format!(
-                    "VRF {vrf}: no route of the VRF in the route table section, each route lookup unknown"
+                    "VRF {vrf}: no IPv4 route table for this VRF, IPv4 route lookups unknown"
                 ));
-                t.insert(
-                    all,
-                    not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-                );
+                t.insert(all, not_collected(l));
                 l.out
                     .unguarded
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
@@ -2293,19 +2300,48 @@ pub(crate) fn fib(
     let mut locals = Vec::new();
     let mut local = |prefix, route| locals.push((prefix, route));
     for p in active.iter().filter(|p| p.vrf() == vrf) {
+        let local_route = |ip, len, lines| {
+            let host = Prefix::host(ip);
+            let mut spans = vec![l.span(lines)];
+            // Configured XR physical addresses become local only when
+            // the port is live. A selected local or connected row on the
+            // same port is independent evidence if show interfaces failed.
+            if hops.platform == Platform::Iosxr
+                && !added
+                && p.oper_up != Some(true)
+                && !p.i.name.to_ascii_lowercase().starts_with("loopback")
+            {
+                let proof = rib.and_then(|rib| {
+                    rib.paths.iter().find(|r| {
+                        !r.backup
+                            && r.vrf == vrf
+                            && r.interface.as_deref() == Some(p.i.name.as_str())
+                            && ((code(&r.protocol) == LOCAL_CODE && r.prefix == host)
+                                || (code(&r.protocol) == CONNECTED_CODE
+                                    && r.prefix == Prefix::new(ip, len)))
+                    })
+                });
+                if let Some(row) = proof {
+                    spans.push(row.span.clone());
+                } else {
+                    spans.extend(p.state.clone());
+                    return Route::unknown_with(
+                        RouteKind::Local,
+                        rsim_core::ReasonCode::NotCollected,
+                        format!("interface state of {} not collected", p.i.name),
+                        spans,
+                    );
+                }
+            }
+            Route::new(RouteKind::Local, Vec::new(), spans)
+        };
         for a in &p.i.addresses {
-            if let Some((ip, _)) = iface_addr(&a.prefix) {
-                local(
-                    Prefix::host(ip),
-                    Route::new(RouteKind::Local, Vec::new(), vec![l.span(a.lines)]),
-                );
+            if let Some((ip, len)) = iface_addr(&a.prefix) {
+                local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, _) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
-            local(
-                Prefix::host(ip),
-                Route::new(RouteKind::Local, Vec::new(), vec![l.span(p.i.lines)]),
-            );
+        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+            local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
     }
     for v in vips.iter().filter(|v| v.vrf == vrf) {
@@ -2321,7 +2357,21 @@ pub(crate) fn fib(
     }
     if !ipv6_read {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(all, unknown_all(gaps6));
+        let gap = if hops
+            .inactive_ipv6
+            .is_some_and(|tables| tables.contains(vrf))
+        {
+            Route::unknown(
+                RouteKind::Static,
+                "IPv6 table inactive without ipv6 unicast-routing",
+                vec![l.first_line()],
+            )
+        } else if gaps6.is_empty() {
+            not_collected(l)
+        } else {
+            unknown_all(gaps6)
+        };
+        t.insert(all, gap);
     }
     if (ipv4_read || ipv6_read)
         && let Some(rib) = rib

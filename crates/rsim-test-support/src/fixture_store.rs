@@ -126,9 +126,12 @@ fn write_with(dir: &Path, l2: bool) {
         ]
     };
     let mut l2_tables = BTreeMap::new();
+    let mut l2_sections = Vec::new();
     if l2 {
         let mac_table = put(b"mac_table");
         let neighbours = put(b"neighbours");
+        l2_sections.push(entry("mac_table", mac_table, Class::Observation));
+        l2_sections.push(entry("neighbours", neighbours, Class::Observation));
         l2_tables.insert(
             "mac_table".to_string(),
             vec![(
@@ -176,7 +179,10 @@ fn write_with(dir: &Path, l2: bool) {
                 format: Format::Text,
                 ..entry("version", version, Class::Configuration)
             },
-        ],
+        ]
+        .into_iter()
+        .chain(l2_sections)
+        .collect(),
         tables: BTreeMap::from([
             (
                 "routes".to_string(),
@@ -416,4 +422,391 @@ fn triangle_updates(
         });
     }
     updates
+}
+
+/// Fresh observations with one unread section and one unresolved ACL
+/// group on r1. The other two devices and the UDP path are controls.
+#[allow(clippy::disallowed_methods)]
+pub fn write_triangle_unread(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut updates = triangle_updates(&store, None, None);
+    let r1 = updates.iter_mut().find(|u| u.device == "r1").unwrap();
+    let mut config = triangle_config("r1").replace(
+        "interface Ethernet1/3\n",
+        "interface Ethernet1/3\n  ip access-group CLIENT-IN in\n",
+    );
+    config.push_str(
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup OFFICE any\n  20 permit ip any any\n",
+    );
+    let blob = store.put_blob(config.as_bytes(), &mut Os).unwrap();
+    let section = r1.sections.iter_mut().find(|s| s.name == "config").unwrap();
+    section.change_hash = Some(blob);
+    section.blob = Some(blob);
+    let invalid = store
+        .put_blob(br#"{"detail":"PRIVATE-PARSER-MARKER"}"#, &mut Os)
+        .unwrap();
+    r1.sections
+        .push(entry("vlans", invalid, Class::Observation));
+    let mut cycle = store.begin(TIME).unwrap();
+    for update in updates {
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+/// One request against write_sweep_links. Successful counts are exact.
+/// An absent ingress function makes any accidental query execution observable.
+pub struct SweepCase {
+    pub unit: &'static str,
+    pub scope: bool,
+    pub depth: Option<usize>,
+    pub members: Option<usize>,
+    pub preview: bool,
+    pub expected: Result<usize, String>,
+}
+
+impl SweepCase {
+    pub fn ingress(&self) -> &'static str {
+        if self.preview || self.expected.is_err() {
+            "r1/not-a-port"
+        } else {
+            "r1/Ethernet1/3"
+        }
+    }
+}
+
+/// A scoped bundle is one logical link, two physical cables or all three.
+/// The twelve physical cables of the whole graph give 66 distinct pairs.
+pub fn sweep_cases(default: usize, cap: usize) -> Vec<SweepCase> {
+    [
+        ("logical", true, None, Some(cap), true, Ok(1)),
+        ("physical", true, None, Some(1), true, Ok(2)),
+        ("both", true, None, None, true, Ok(3)),
+        ("physical", false, Some(2), None, true, Ok(66)),
+        (
+            "physical",
+            false,
+            Some(2),
+            None,
+            false,
+            Err(format!("66 combinations, and the limit is {default}")),
+        ),
+        (
+            "logical",
+            true,
+            None,
+            Some(cap + 1),
+            false,
+            Err(format!("limit is {}, and the most is {cap}", cap + 1)),
+        ),
+        (
+            "physical",
+            true,
+            None,
+            Some(1),
+            false,
+            Err("2 links, and the limit is 1".into()),
+        ),
+        (
+            "both",
+            true,
+            Some(2),
+            Some(2),
+            false,
+            Err("3 combinations, and the limit is 2".into()),
+        ),
+        ("physical", true, Some(2), Some(1), false, Ok(1)),
+        ("logical", true, None, Some(1), false, Ok(1)),
+    ]
+    .into_iter()
+    .map(
+        |(unit, scope, depth, members, preview, expected)| SweepCase {
+            unit,
+            scope,
+            depth,
+            members,
+            preview,
+            expected,
+        },
+    )
+    .collect()
+}
+
+/// The three triangle cables plus nine extra reciprocal r1-r2 cables.
+/// Ethernet1/4 and 1/5 form port-channel10. The other seven are separate
+/// routed links. No added link participates in the triangle's OSPF area.
+#[allow(clippy::disallowed_methods)]
+pub fn write_sweep_links(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut updates = triangle_updates(&store, None, None);
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let d = updates
+            .iter_mut()
+            .find(|u| u.device == format!("r{n}"))
+            .unwrap();
+        let mut config = triangle_config(&d.device);
+        config.push_str(&format!(
+            "feature lacp\ninterface port-channel10\n  no switchport\n  ip address 198.51.100.{}/30\n  no shutdown\n",
+            60 + n
+        ));
+        let members = store
+            .put_blob(b"10 Po10(RU) Eth LACP Eth1/4(P) Eth1/5(P)\n", &mut Os)
+            .unwrap();
+        d.sections.push(SectionEntry {
+            format: Format::Text,
+            ..entry("bundle_members", members, Class::Observation)
+        });
+        let row = d.sections.iter().find(|s| s.name == "lldp").unwrap();
+        let mut lldp = String::from_utf8(store.read_blob(&row.blob.unwrap()).unwrap()).unwrap();
+        lldp = lldp.trim_end().strip_suffix("]}}").unwrap().to_string();
+        // Routed links require an observed MAC on the logical port. The
+        // physical member MACs alone do not identify the L3 endpoint.
+        let ports = &mut d.tables.get_mut("links").unwrap()[0].1;
+        ports.push(vec![
+            s("port-channel10"),
+            s(&format!("00:00:5e:00:53:e{n}")),
+            Cell::U64(1500),
+            Cell::Bool(true),
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
+        ]);
+        for i in 4..=12 {
+            let interface = format!("Ethernet1/{i}");
+            config.push_str(&format!(
+                "interface {interface}\n  no switchport\n  no shutdown\n"
+            ));
+            if i <= 5 {
+                config.push_str("  channel-group 10 mode active\n");
+            } else {
+                let host = 4 * (i - 6) + n;
+                config.push_str(&format!("  ip address 198.51.100.{}/30\n", 64 + host));
+            }
+            lldp.push_str(&format!(r#",{{"l_port_id":"Eth1/{i}","sys_name":"r{peer}","chassis_id":"0000.5e00.53{peer}0","port_id":"{interface}"}}"#));
+            ports.push(vec![
+                s(&interface),
+                s(&format!("00:00:5e:00:53:{:02x}", n * 32 + i)),
+                Cell::U64(1500),
+                Cell::Bool(true),
+                Cell::Null,
+                Cell::Null,
+                Cell::Null,
+            ]);
+        }
+        let routes = &mut d.tables.get_mut("routes").unwrap()[0].1;
+        for i in 5..=12 {
+            let interface = if i == 5 {
+                "port-channel10".to_string()
+            } else {
+                format!("Ethernet1/{i}")
+            };
+            let net = 60 + 4 * (i - 5);
+            for (host, length, protocol) in [(net, 30, "direct"), (net + n, 32, "local")] {
+                routes.push(vec![
+                    s("default"),
+                    s(&format!("198.51.100.{host}/{length}")),
+                    s(protocol),
+                    Cell::Bool(true),
+                    Cell::Null,
+                    Cell::Null,
+                    Cell::Null,
+                    s(&interface),
+                    Cell::Null,
+                    Cell::Null,
+                ]);
+            }
+        }
+        lldp.push_str("]}}");
+        for (name, data) in [("config", config), ("lldp", lldp)] {
+            let row = d.sections.iter_mut().find(|s| s.name == name).unwrap();
+            let blob = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            row.blob = Some(blob);
+            row.change_hash = Some(blob);
+        }
+    }
+    let mut cycle = store.begin(TIME).unwrap();
+    for update in updates {
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+/// A router with a configured address but no successful route observation.
+#[allow(clippy::disallowed_methods)]
+pub fn write_xr_without_rib(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let config = store.put_blob(b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n", &mut Os).unwrap();
+    let mut c = store.begin(TIME).unwrap();
+    c.add(DeviceUpdate {
+        device: "pe1".into(),
+        vendor: "iosxr".into(),
+        collected_at: 1,
+        sections: vec![SectionEntry {
+            format: Format::Text,
+            ..entry("config", config, Class::Configuration)
+        }],
+        tables: BTreeMap::new(),
+        management_address: None,
+        ssh_host_key: None,
+        other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
+    })
+    .unwrap();
+    c.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+/// Two IOS-XE switches with one bridge port each in VLAN 10. The
+/// access LAN of either switch is on a separate routed interface.
+#[allow(clippy::disallowed_methods)]
+pub fn write_xe_single_trunk(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut cycle = store.begin(TIME).unwrap();
+    for (n, peer, lan) in [(1, 2, "192.0.2"), (2, 1, "203.0.113")] {
+        let config = format!(
+            "hostname r{n}
+ip routing
+vtp mode transparent
+spanning-tree mode rapid-pvst
+vlan 10
+!
+interface GigabitEthernet1/0/1
+ switchport trunk allowed vlan 10
+ switchport mode trunk
+ no shutdown
+!
+interface GigabitEthernet1/0/2
+ no switchport
+ ip address {lan}.1 255.255.255.0
+ no shutdown
+!
+interface Vlan10
+ ip address 198.51.100.{n} 255.255.255.0
+ ip ospf 1 area 0
+ ip ospf cost 10
+ no shutdown
+!
+router ospf 1
+ router-id 198.51.100.{n}
+!
+router bgp 64501
+ bgp router-id 198.51.100.{n}
+ neighbor 198.51.100.{peer} remote-as 64501
+ neighbor 198.51.100.{peer} update-source Vlan10
+!
+"
+        );
+        let interfaces = [
+            ("GigabitEthernet1/0/1", 1, "Gigabit Ethernet"),
+            ("GigabitEthernet1/0/2", 2, "Gigabit Ethernet"),
+            ("Vlan10", 9, "EtherSVI"),
+        ]
+        .map(|(interface, i, hw)| {
+            format!(
+                "{interface} is up, line protocol is up (connected)
+  Hardware is {hw}, address is 0000.5e00.53{n}{i} (bia 0000.5e00.53{n}{i})
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            )
+        })
+        .join("");
+        let lldp = format!(
+            "------------------------------------------------
+Local Intf: Gi1/0/1
+Chassis id: 0000.5e00.53{peer}0
+Port id: Gi1/0/1
+System Name: r{peer}
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 108 seconds
+System Capabilities: B,R
+Enabled Capabilities: B,R
+Total entries displayed: 1
+"
+        );
+        let root = if n == 1 {
+            "This bridge is the root"
+        } else {
+            "Cost        4\n             Port        1 (GigabitEthernet1/0/1)"
+        };
+        let role = if n == 1 { "Desg" } else { "Root" };
+        let tree = format!(
+            "VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.5310
+             {root}
+  Bridge ID  Priority    32778
+             Address     0000.5e00.53{n}0
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             {role} FWD 4         128.1    P2p
+"
+        );
+        let rib = format!(
+            "Gateway of last resort is not set
+
+C        198.51.100.0/24 is directly connected, Vlan10
+L        198.51.100.{n}/32 is directly connected, Vlan10
+C        {lan}.0/24 is directly connected, GigabitEthernet1/0/2
+L        {lan}.1/32 is directly connected, GigabitEthernet1/0/2
+"
+        );
+        let arp = format!(
+            "Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  198.51.100.{peer}          1   0000.5e00.53{peer}9  ARPA   Vlan10
+"
+        );
+        let macs = format!(
+            "          Mac Address Table
+-------------------------------------------
+Vlan    Mac Address       Type        Ports
+----    -----------       --------    -----
+  10    0000.5e00.53{peer}9    DYNAMIC     Gi1/0/1
+"
+        );
+        let sections = [
+            ("config", config),
+            ("interfaces", interfaces),
+            ("lldp", lldp),
+            ("spanning_tree", tree),
+            ("rib_global", rib),
+            ("arp", arp),
+            ("mac_table", macs),
+        ]
+        .into_iter()
+        .map(|(name, data)| {
+            let hash = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            let class = if name == "config" {
+                Class::Configuration
+            } else {
+                Class::Observation
+            };
+            SectionEntry {
+                format: Format::Text,
+                ..entry(name, hash, class)
+            }
+        })
+        .collect();
+        cycle
+            .add(DeviceUpdate {
+                device: format!("r{n}"),
+                vendor: "iosxe".into(),
+                collected_at: 1,
+                sections,
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: rsim_store::HaSetting::None,
+            })
+            .unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
 }

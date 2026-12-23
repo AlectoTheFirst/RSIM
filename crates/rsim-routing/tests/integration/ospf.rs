@@ -1908,3 +1908,88 @@ fn equal_cost_asbr_areas() {
         lsas.reverse();
     }
 }
+
+#[test]
+fn a_missing_link_lsa_leaves_a_cheaper_inter_area_route_known() {
+    let dst = "2001:db8:44::/64";
+    for missing in [LsaType::Link, LsaType::Router] {
+        let mut lsas = v3_single_area();
+        lsas.retain(|l| !(l.lsa_type == missing && l.adv_router == ip(R3)));
+        lsas.push(lsa(
+            LsaType::Summary,
+            "0.0.0.0",
+            R2,
+            Some(AREA_0),
+            Body::Summary {
+                prefix: pfx(dst),
+                metric: 1,
+            },
+        ));
+        let calc = run(&v3_db(lsas), R1, Platform::Iosxr);
+        let cheap = route(&calc, dst);
+        assert_eq!((cheap.path_type, cheap.metric), (PathType::InterArea, 11));
+        assert_eq!(cheap.unknown.is_some(), missing == LsaType::Router);
+        if missing == LsaType::Link {
+            assert_eq!(gateways(&calc, dst), ["fe80::2"]);
+            assert!(route(&calc, "2001:db8:3::/64").unknown.is_some());
+        }
+    }
+}
+
+#[test]
+fn a_border_router_ignores_a_type_seven_default_without_the_p_bit() {
+    // The backbone and NSSA meet at R1 and R2. The internal NSSA
+    // router R3 must still be able to use R2's local default.
+    let mut d = db(vec![
+        router(R1, vec![p2p(R2, "192.0.2.1", 10)], AREA_0),
+        router(R2, vec![p2p(R1, "192.0.2.2", 10)], AREA_0),
+        router(R1, vec![p2p(R3, "192.0.2.5", 10)], AREA_1),
+        router(R2, vec![p2p(R3, "192.0.2.9", 10)], AREA_1),
+        router(
+            R3,
+            vec![p2p(R1, "192.0.2.6", 10), p2p(R2, "192.0.2.10", 10)],
+            AREA_1,
+        ),
+        external("0.0.0.0/0", 10, R2, 2, None),
+        nssa("0.0.0.0/0", 1, R2, None, AREA_1),
+    ]);
+    let prefix = "0.0.0.0/0";
+    let c = run(&d, R1, Platform::Nxos);
+    assert_eq!(route(&c, prefix).lsa_type, Some(LsaType::External));
+    assert_eq!(gateways(&c, prefix), ["192.0.2.2"]);
+    d.lsas.retain(|_, l| l.lsa_type != LsaType::External);
+    assert!(run(&d, R1, Platform::Nxos).route(pfx(prefix)).is_none());
+    assert_eq!(
+        gateways(&run(&d, R3, Platform::Nxos), prefix),
+        ["192.0.2.9"]
+    );
+}
+
+#[test]
+fn a_border_router_in_a_transit_area_takes_the_better_path_of_its_summaries() {
+    let net = "203.0.113.0/26";
+    let other = "203.0.113.64/26";
+    let mut d = db(vec![
+        router(R1, vec![p2p(R2, "192.0.2.1", 30)], AREA_0),
+        router(R2, vec![p2p(R1, "192.0.2.2", 30)], AREA_0),
+        router(R1, vec![p2p(R3, "192.0.2.5", 10)], AREA_1),
+        router(R3, vec![p2p(R1, "192.0.2.6", 10)], AREA_1),
+        summary(net, 10, R2, AREA_0),
+        summary(net, 10, R3, AREA_1),
+        summary(other, 10, R3, AREA_1),
+    ]);
+    let ordinary = run(&d, R1, Platform::Nxos);
+    assert_eq!(gateways(&ordinary, net), ["192.0.2.2"]);
+    d.virtual_link_endpoints.insert((ip(AREA_1), ip(R3)));
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, net);
+    assert_eq!(
+        (r.path_type, r.area, r.metric),
+        (PathType::InterArea, Some(ip(AREA_0)), 20)
+    );
+    assert_eq!(gateways(&c, net), ["192.0.2.6"]);
+    assert!(c.route(pfx(other)).is_none());
+    d.virtual_link_endpoints.clear();
+    d.virtual_link_endpoints.insert((ip(AREA_1), ip(R4)));
+    assert_eq!(gateways(&run(&d, R1, Platform::Nxos), net), ["192.0.2.2"]);
+}

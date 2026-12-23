@@ -22,7 +22,7 @@ use rsim_functions::{
     ZoneRole, ZoneScope,
 };
 
-use rsim_routing::{Candidate, Platform, install_with_null_static};
+use rsim_routing::{Candidate, Platform, install_with_profile};
 
 use crate::ospf::routes::OspfRoutes;
 
@@ -655,7 +655,15 @@ pub fn lower_in(
                     .ok_or_else(|| format!("{name}: translation not lowered"))
             });
         match target {
-            Ok(action) => dnat.push(FRule::new(name, p, action).with_span(span)),
+            Ok(action) => dnat.push(nat_rule(
+                name,
+                p,
+                action,
+                span,
+                &m.destination,
+                col,
+                rsim_functions::PortTranslation::Preserve,
+            )),
             Err(note) => {
                 l.note(note);
                 dnat.push(FRule::unhandled_within(name, p, span));
@@ -1091,7 +1099,15 @@ pub fn lower_in(
                     .and_then(|(a, port)| vyos_nat_action(a, *port))
             };
             let rule = match (action, &port) {
-                (Some(action), Ok(_)) => FRule::new(rname, p, action).with_span(span.clone()),
+                (Some(action), Ok(_)) => nat_rule(
+                    rname,
+                    p,
+                    action,
+                    span.clone(),
+                    &m.source,
+                    col,
+                    profile.snat_port,
+                ),
                 (_, Err(_)) => FRule::unhandled_within(rname, p, span.clone()),
                 (None, Ok(_)) => {
                     l.note(format!(
@@ -1504,6 +1520,8 @@ pub fn link_summary(
     if let Some(Ok(rows)) = &col.lldp {
         s.neighbour_section = true;
         s.neighbour_protocols.insert("lldp");
+        s.neighbour_protocols.extend(col.lldp_via.values().copied());
+        s.discovery_via.clone_from(&col.lldp_via);
         s.neighbours.extend(rows.iter().cloned());
     }
     let addrs = interface_addresses(cfg, col);
@@ -1906,7 +1924,7 @@ impl L<'_> {
         cands.extend(outside);
         let install = |candidates: &[Candidate]| {
             let computed =
-                install_with_null_static(candidates.to_vec(), self.default_rules(), true);
+                install_with_profile(candidates.to_vec(), self.default_rules(), PLATFORM);
             let sides = crate::guard::sides(
                 candidates,
                 &computed,
@@ -2011,9 +2029,9 @@ impl L<'_> {
                     if let Some(b) = self.bgp.get(VRF) {
                         cands.extend(b.candidates.iter().cloned());
                     }
-                    t = install_with_null_static(cands, self.default_rules(), true);
+                    t = install_with_profile(cands, self.default_rules(), PLATFORM);
                 } else {
-                    t = install_with_null_static(cands, self.default_rules(), true);
+                    t = install_with_profile(cands, self.default_rules(), PLATFORM);
                     // A routing protocol can add a longer route for each address,
                     // so only the connected and the local routes stay definite.
                     let protocols = self.cfg.routing_protocols.clone();
@@ -2260,7 +2278,7 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install_with_null_static(cands, self.default_rules(), true);
+        let mut t = install_with_profile(cands, self.default_rules(), PLATFORM);
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
@@ -2792,71 +2810,96 @@ impl L<'_> {
         family: Option<Family>,
         name: &str,
     ) -> RulePredicate {
-        let mut problems: Vec<String> = unhandled.to_vec();
-        let mut upper = family_match(family);
-        let mut set = |r: Result<(), String>| {
-            if let Err(e) = r {
-                problems.push(e);
-            }
-        };
-        let proto = protocol(m.protocol.as_deref());
-        // A malformed value of a supported field is missing data.
-        let mut unsupported = proto.is_err()
-            || unhandled.iter().any(|key| {
-                !matches!(
+        let (mut members, mut unsupported): (Vec<_>, Vec<_>) =
+            unhandled.iter().cloned().partition(|key| {
+                matches!(
                     key.as_str(),
                     "source address" | "destination address" | "source port" | "destination port"
                 )
             });
-        set(proto.map(|v| upper.protocol = v));
-        set(self.side_addr(&m.source, family).map(|v| {
-            if let Some(v) = v {
-                upper.src_ip = v;
+        let mut upper = family_match(family);
+        // A malformed value of a supported field is missing data.
+        match protocol(m.protocol.as_deref()) {
+            Ok(value) => upper.protocol = value,
+            Err(_) => unsupported.push("protocol".into()),
+        }
+        for (role, side, ip, port) in [
+            ("source", &m.source, &mut upper.src_ip, &mut upper.src_port),
+            (
+                "destination",
+                &m.destination,
+                &mut upper.dst_ip,
+                &mut upper.dst_port,
+            ),
+        ] {
+            match self.side_addr(side, family) {
+                Ok(Some(value)) => *ip = value,
+                Ok(None) => {}
+                Err(_) => members.push(match (&side.address_group, &side.network_group) {
+                    (Some(g), None) => crate::rule_group("address group", g),
+                    (None, Some(g)) => crate::rule_group("network group", g),
+                    _ => format!("{role} address"),
+                }),
             }
-        }));
-        set(self.side_addr(&m.destination, family).map(|v| {
-            if let Some(v) = v {
-                upper.dst_ip = v;
+            match self.side_port(side) {
+                Ok(value) => *port = value,
+                Err(_) => members.push(match &side.port_group {
+                    Some(g) => crate::rule_group("port group", g),
+                    None => format!("{role} port"),
+                }),
             }
-        }));
-        set(self.side_port(&m.source).map(|v| upper.src_port = v));
-        set(self.side_port(&m.destination).map(|v| upper.dst_port = v));
+        }
         if m.inbound_interface.is_some() || m.inbound_group.is_some() {
-            problems.push("inbound-interface".into());
+            members.push("inbound-interface".into());
         }
         if m.outbound_interface.is_some() || m.outbound_group.is_some() {
-            problems.push("outbound-interface".into());
+            members.push("outbound-interface".into());
         }
         if let Some(ty) = &m.icmp_type_name {
-            if family == Some(Family::V4)
-                && let Some(n) = super::profile::icmp_type(ty)
-            {
-                if matches!(m.protocol.as_deref(), None | Some("all")) {
-                    upper.protocol = ValueCond::one(rsim_core::PROTO_ICMP);
-                }
+            // Both the IPv4 and IPv6 nftables type expressions restrict
+            // the protocol even when the rule has no explicit protocol.
+            let (key, protocol, number) = if family == Some(Family::V6) {
+                (
+                    "icmpv6",
+                    rsim_core::PROTO_ICMPV6,
+                    super::profile::icmpv6_type(ty),
+                )
+            } else {
+                ("icmp", rsim_core::PROTO_ICMP, super::profile::icmp_type(ty))
+            };
+            if matches!(m.protocol.as_deref(), None | Some("all")) {
+                upper.protocol = ValueCond::one(protocol);
+            }
+            if let Some(n) = number {
                 upper.icmp_type = ValueCond::one(n);
             } else {
-                unsupported = true;
-                problems.push(format!("icmp type-name {ty}"));
+                unsupported.push(format!("{key} type-name"));
             }
         }
         if !m.state.is_empty() {
-            problems.push("state".into());
+            unsupported.push("state".into());
         }
-        if problems.is_empty() {
+        if members.is_empty() && unsupported.is_empty() {
             RulePredicate::exact(upper)
         } else {
+            let problems = unsupported
+                .iter()
+                .chain(&members)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
             let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
                 ..MatchFields::any()
             };
-            let predicate = RulePredicate::bounded(nothing, upper);
-            if unsupported || !m.state.is_empty() {
-                predicate.with_unsupported_option(problems.join(", "))
-            } else {
-                predicate
+            let mut predicate = RulePredicate::bounded(nothing, upper);
+            if !unsupported.is_empty() {
+                predicate = predicate.with_unsupported_option(unsupported.join(", "));
             }
+            if !members.is_empty() {
+                predicate = predicate.with_unknown_members(members.join(", "));
+            }
+            predicate
         }
     }
 
@@ -3282,6 +3325,32 @@ fn translation_port(
             )),
         },
     }
+}
+
+/// The release changes only a bare prefix with a fixed translation port.
+/// A rule with a matching address uses a map, and a single target address
+/// has its own port syntax.
+fn nat_rule(
+    name: String,
+    predicate: RulePredicate,
+    mut action: NatAction,
+    span: SourceSpan,
+    side: &Side,
+    col: &Collected,
+    default: rsim_functions::PortTranslation,
+) -> FRule<NatAction> {
+    if let NatAction::TranslatePrefix { port, .. } = &mut action
+        && matches!(port, rsim_functions::PortTranslation::To(_))
+        && side.address.is_none()
+        && let Some((version, source)) = &col.vyos_version
+        && super::profile::bare_prefix_omits_port(version)
+    {
+        *port = default;
+        return FRule::new(name, predicate, action)
+            .with_span(span)
+            .with_span(source.clone());
+    }
+    FRule::new(name, predicate, action).with_span(span)
 }
 
 /// Parses a VyOS NAT translation address: a single IP, an inclusive range

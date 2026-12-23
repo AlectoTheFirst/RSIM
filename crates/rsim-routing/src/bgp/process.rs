@@ -7,7 +7,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::lists::{AsPathList, CommunityList, PrefixList};
 use super::policy::RoutePolicy;
-use super::profile::BgpProfile;
+use super::profile::{BgpProfile, UndefinedPolicy};
 use super::{AdminValue, Asn, Family, RouteDistinguisher, RouteKey, SessionKind};
 use crate::platform::Platform;
 
@@ -22,6 +22,10 @@ pub struct MaximumPaths {
 /// defaults. `None` takes the default of the profile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BgpOptions {
+    /// Major and minor FRR release when the platform evidence identifies it.
+    pub frr_release: Option<(u16, u16)>,
+    /// Multipath capacity of the identified build, before per-family overrides.
+    pub frr_build_limit: Option<u32>,
     /// `bgp always-compare-med`, `bestpath med always` on IOS-XR.
     pub always_compare_med: bool,
     /// `bgp bestpath med confed`: the MED of 2 paths with only
@@ -59,6 +63,8 @@ pub struct BgpOptions {
     /// NX-OS `graceful-shutdown aware`. `Some(false)` for `no
     /// graceful-shutdown aware`.
     pub graceful_shutdown_aware: Option<bool>,
+    /// NX-OS `undefined-policy any action permit` under `router bgp`.
+    pub permit_undefined_policy: bool,
     /// IOS-XR `ibgp policy out enforce-modifications`.
     pub ibgp_policy_out_enforce_modifications: bool,
     /// FRR `bgp route-reflector allow-outbound-policy`.
@@ -147,6 +153,8 @@ pub struct Neighbor {
     pub next_hop_unchanged: bool,
     pub local_as: Option<LocalAs>,
     pub route_reflector_client: bool,
+    /// Explicit family scope when reflection is configured separately.
+    pub reflector_families: Option<BTreeSet<Family>>,
     pub next_hop_self: NextHopSelf,
     pub send_community: bool,
     pub send_community_extended: bool,
@@ -176,6 +184,15 @@ pub struct Neighbor {
 }
 
 impl Neighbor {
+    /// EVPN types 2 and 5 share one address family for route reflection.
+    pub fn client_in(&self, family: Family) -> bool {
+        self.reflector_families
+            .as_ref()
+            .map_or(self.route_reflector_client, |families| {
+                families.contains(&family.session())
+            })
+    }
+
     /// A neighbour with no option.
     pub fn new(address: IpAddr, remote_as: Asn) -> Neighbor {
         Neighbor {
@@ -187,6 +204,7 @@ impl Neighbor {
             next_hop_unchanged: false,
             local_as: None,
             route_reflector_client: false,
+            reflector_families: None,
             next_hop_self: NextHopSelf::Off,
             send_community: false,
             send_community_extended: false,
@@ -468,9 +486,14 @@ impl BgpProcess {
         }
     }
 
-    /// The BGP profile of the platform, `None` for no profile.
+    /// The BGP profile with the process-wide policy action applied.
     pub fn profile(&self) -> Option<BgpProfile> {
-        self.platform.map(BgpProfile::of)
+        let mut profile = BgpProfile::of(self.platform?);
+        if profile.platform == Platform::Nxos && self.options.permit_undefined_policy {
+            profile.undefined_policy = UndefinedPolicy::NoPolicy;
+            profile.redistribute.undefined_permits = true;
+        }
+        Some(profile)
     }
 
     /// The cluster ID: the configured one or the router ID. `None` when

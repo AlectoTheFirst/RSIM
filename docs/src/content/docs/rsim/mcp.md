@@ -14,11 +14,15 @@ description: Model Context Protocol stdio server and available tools in rsim-mcp
 
 A store query keeps using the last successful twin while a newer snapshot builds or after a reload fails. The first request waits for the initial build. If that build fails, there is no twin to answer from and the request returns an error.
 
-Read `_meta["rsim/freshness"]` on a successful store query. The `served` field identifies the snapshot behind the answer, including a scenario's pinned base. Compare it with `newest`, the latest snapshot the server observed. The `loading` field names a snapshot being built. A `reload_error` reports `build_failed` with the failed snapshot or `head_unavailable` with a null snapshot. The `failed_devices` count covers devices with at least one failed collection section in the served snapshot.
+Read `_meta["rsim/freshness"]` on a successful store query. The `served` field identifies the snapshot behind the answer, including a scenario's pinned base. Compare it with `newest`, the latest snapshot the server observed. The `loading` field names a snapshot being built. A `reload_error` reports `build_failed` with the failed snapshot or `head_unavailable` with a null snapshot. The `failed_devices` count covers devices with a failed, partial or unread section in the served snapshot.
 
 When the snapshots differ, a build is in progress, a reload failed or the count is nonzero, the same object appears in `structuredContent.freshness` and the JSON text. Use `list_devices` to identify [failed reads](/RSIM/rsim/collection/#failed-reads). An unrelated failure leaves the path verdict unchanged.
 
+Errors and scenario management operations carry no snapshot freshness. A successful query on a named scenario reports the snapshot behind that answer.
+
 ## Tools
+
+For `get_topology`, pass `devices` and `layers` as arrays, for example `{"topology":"store","devices":["leaf1","leaf2"],"layers":["physical"]}`. If any device name is unknown, the whole filter fails with `invalid_filter`. An unsupported argument such as `device` returns `invalid_query`.
 
 Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
 

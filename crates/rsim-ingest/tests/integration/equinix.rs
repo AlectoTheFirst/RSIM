@@ -818,3 +818,61 @@ fn only_duplicate_inner_tags_conflict_on_a_shared_outer_tag() {
         assert!(unknown(&l, id).contains("inner VLAN 1"));
     }
 }
+
+#[test]
+fn a_frame_on_a_port_of_an_account_with_no_connections_section_is_not_collected() {
+    use rsim_core::{
+        Context, FieldValue, FlowState, Header, Outcome, PROTO_TCP, PacketSet, ReasonCode, SetArena,
+    };
+    for present in [false, true] {
+        let mut rows = vec![("ports", ports())];
+        if present {
+            rows.push(("connections", json!([])));
+        }
+        let account = equinix::read(ACCT, &Parsed::new(&sections(&rows)));
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        let gate = l
+            .functions
+            .iter()
+            .find(|f| f.id().as_str() == format!("{ACCT}/port/p1/in"))
+            .unwrap();
+        let mut h = Header::request(
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .untagged();
+        h.vlan = FieldValue::Known(100);
+        h.vlan_tpid = FieldValue::Known(0x8100);
+        h.l2_priority = FieldValue::Known(0);
+        let b = gate.apply(
+            &PacketSet::single(&SetArena::standalone(), &h),
+            &Context::default(),
+            &FlowState::new(),
+        );
+        assert_eq!(b[0].outcome, Outcome::Unknown);
+        if present {
+            assert!(b[0].reason.detail.contains("no circuit"));
+        } else {
+            assert_eq!(b[0].reason.code, ReasonCode::NotCollected);
+            assert!(b[0].reason.detail.contains("connections"));
+        }
+    }
+}
+
+#[test]
+fn an_ended_equinix_status_is_distinct_from_an_ended_connection_state() {
+    let mut stale = active("stale", colo("p1", dot1q(30)), colo("p2", dot1q(30)));
+    stale["operation"]["equinixStatus"] = json!("DELETED");
+    let new = active("new", colo("p1", dot1q(30)), colo("p2", dot1q(30)));
+    let account = equinix::read(
+        ACCT,
+        &Parsed::new(&sections(&[
+            ("ports", ports()),
+            ("connections", json!([stale, new])),
+        ])),
+    );
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    assert!(matches!(verdict(&l, "stale"), Verdict::Unknown(_)));
+    assert!(matches!(verdict(&l, "new"), Verdict::Unknown(_)));
+}

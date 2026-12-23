@@ -964,7 +964,12 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
 
     for order in permutations(3) {
         let [a, b, c] = [0, 1, 2].map(|i| ["a", "b", "c"][order[i]]);
-        for aware in [None, Some(false), Some(true)] {
+        // The non-draining path of preference 300 wins either order.
+        // At 150 a received 200 can win before lowering its preference.
+        for (aware, normal) in [None, Some(false), Some(true)]
+            .into_iter()
+            .flat_map(|aware| [(aware, 300), (aware, 150)])
+        {
             let mut lab = Lab::default();
             lab.router(a, Platform::Nxos, 65001, "192.0.2.1")
                 .options
@@ -974,7 +979,11 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
             lab.peer(a, "192.0.2.1", b, "192.0.2.2");
             lab.peer(a, "192.0.2.1", c, "192.0.2.3");
             lab.seed(a, "192.0.2.4", 65004, SPP_PREFIX, &[65004], None);
-            for (addr, lp) in [("192.0.2.2", 200), ("192.0.2.3", 100), ("192.0.2.4", 300)] {
+            for (addr, lp) in [
+                ("192.0.2.2", 200),
+                ("192.0.2.3", 100),
+                ("192.0.2.4", normal),
+            ] {
                 let mut clause = Clause::new(10, true);
                 clause.sets.push(SetAction::LocalPref(lp));
                 if lp == 200 {
@@ -1016,7 +1025,8 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
                         });
                     }
                     let r = case.run();
-                    if mask == 3 && aware != Some(false) {
+                    let competing = normal == 150 && mask & 1 != 0;
+                    if competing && aware != Some(false) {
                         assert!(
                             matches!(only_group(&r), Convergence::Unknown { reason } if reason.to_string().contains("graceful shutdown")),
                             "{order:?} {r:?}"
@@ -1050,7 +1060,7 @@ fn graceful_shutdown_order_depends_on_both_losing_paths() {
                     } else {
                         assert_eq!(
                             best(&r, a, SPP_PREFIX).unwrap().best.next_hop,
-                            Some(ip("192.0.2.4"))
+                            Some(ip(if competing { "192.0.2.2" } else { "192.0.2.4" }))
                         );
                     }
                 }
@@ -1517,6 +1527,84 @@ fn shared_cycles_and_wheels_match_separate_searches_after_group_renumbering() {
                     assert_eq!(outcomes.len(), 2)
                 }
                 _ => panic!("{group:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
+    use rsim_functions::{Route, RouteKind, RouteProtocol};
+    use rsim_routing::{Candidate, install};
+    let case = med_cycle(None);
+    let result = case.run();
+    let installed = rsim_routing::bgp::install_candidates(&result, &case.input.processes);
+    let mut candidates = installed[&("r1".to_string(), "default".to_string())].clone();
+    assert_eq!(candidates[0].distance, 200);
+    let ospf = RouteKind::Learned(RouteProtocol::Ospf);
+    let via = rsim_functions::RouteNextHop {
+        interface: rsim_core::InterfaceId::new("eth1"),
+        gateway: Some(ip("192.0.2.1")),
+        next: rsim_core::FunctionId::new("r1/eth1"),
+    };
+    candidates.push(Candidate::new(
+        pfx(SPP_PREFIX),
+        110,
+        Route::new(ospf, vec![via], vec![]),
+    ));
+    let fib = install(candidates, false);
+    let (prefix, group) = fib.lookup(ip("203.0.113.42")).unwrap();
+    assert_eq!(prefix, pfx(SPP_PREFIX));
+    assert!(group.unknown.is_none());
+    // Forwarding groups are shared across protocols. The prefix entry
+    // retains the actual route source.
+    let route = fib.get(&prefix).unwrap();
+    assert_eq!(route.kind, ospf);
+    assert!(route.unknown_reason().is_none());
+}
+
+#[test]
+fn generated_router_orders_include_a_dispute_wheel_and_an_unsolvable_instance() {
+    // Relabel each witness independently of the random sample. The
+    // stable-assignment enumerator remains the oracle for each order.
+    let wheel = spp(&[
+        &[&[1, 0], &[1, 3, 0]],
+        &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
+        &[&[3, 2, 1, 0], &[3, 0], &[3, 2, 0]],
+    ]);
+    let unsolvable = spp(&[
+        &[&[1, 3, 0], &[1, 0]],
+        &[&[2, 1, 0], &[2, 0]],
+        &[&[3, 2, 0], &[3, 0]],
+    ]);
+    for a in 1..=3 {
+        for b in 1..=3 {
+            if a == b {
+                continue;
+            }
+            let ids = [0, a, b, 6 - a - b];
+            for (original, count) in [(&wheel, 1), (&unsolvable, 0)] {
+                let mut perm = vec![vec![]; 4];
+                for (u, paths) in original.perm.iter().enumerate() {
+                    perm[ids[u]] = paths
+                        .iter()
+                        .map(|p| p.iter().map(|v| ids[*v]).collect())
+                        .collect();
+                }
+                let s = Spp { perm };
+                let expected = spp_stable(&s);
+                assert_eq!(expected.len(), count);
+                let result = spp_lab(&s).run();
+                match only_group(&result) {
+                    Convergence::Converged { note: Some(note) } if count == 1 => {
+                        assert!(!note.wheel.is_empty());
+                        assert_eq!(spp_paths(&s, &result, None), expected[0]);
+                    }
+                    Convergence::NoConvergence { cycle } if count == 0 => {
+                        assert!(cycle.length >= 2 && !cycle.changing.is_empty())
+                    }
+                    other => panic!("router order {ids:?}: {other:?}"),
+                }
             }
         }
     }

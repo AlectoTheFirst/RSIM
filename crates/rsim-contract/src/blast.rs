@@ -238,6 +238,9 @@ pub struct SweepMember {
     pub result: String,
     /// Refusal of the layer or build error of the twin
     pub detail: Option<String>,
+    /// Forwarding changes across all compared packets
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding: Vec<ImpactKind>,
     /// Packets with a changed result
     pub changed: Vec<ResultChange>,
     /// Count of the packet sets with a changed result

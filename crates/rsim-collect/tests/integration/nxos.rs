@@ -1081,3 +1081,360 @@ async fn unselected_rows_cannot_supply_a_positive_unicast_count() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_readable_path_count_mismatch_reports_both_counts() {
+    use serde_json::json;
+    let mut e = env();
+    let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+    rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] = json!([
+        {"ipprefix":"203.0.113.0/24","ucast-nhops":2,"TABLE_path":{"ROW_path":[
+            {"ubest":true,"ifname":"Null0","clientname":"static"},
+            {"ubest":false,"ifname":"Ethernet1/2","clientname":"static"}
+        ]}}
+    ]);
+    set(&e.t, "rib", &rib.to_string());
+    let report = e.c.run_cycle().await.unwrap();
+    let (code, why, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
+    assert_eq!(code, rsim_core::ReasonCode::IncompleteTable);
+    assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+    let detail = "ucast-nhops 2, selected ROW_path count 1";
+    assert!(why.contains(detail), "{why}");
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, d)| s == "rib" && d.contains(detail))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_version_blob_retains_the_chassis_and_release_used_for_acl_semantics() {
+    for key in ["nxos_ver_str", "sys_ver_str"] {
+        let mut e = env();
+        let reply = fixture("version.json")
+            .replace("HOST", "n1")
+            .replace("nxos_ver_str", key);
+        set(&e.t, "version", &reply);
+        e.c.run_cycle().await.unwrap();
+        assert_eq!(status(&e, "version"), SectionStatus::Fresh);
+        let version: serde_json::Value = serde_json::from_str(&blob(&e, "version")).unwrap();
+        assert_eq!(version["chassis_id"], "Nexus9000 C93180YC-EX chassis");
+        assert_eq!(version[key], "9.3(8)");
+        // The raw answer retains the timer. A timer tick alone must not
+        // hide a later release or chassis change under the change hash.
+        let tick = reply.replace("\"kern_uptm_secs\": 3", "\"kern_uptm_secs\": 4");
+        assert_ne!(tick, reply);
+        set(&e.t, "version", &tick);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+        let upgrade = tick.replace("9.3(8)", "10.4(3)F");
+        set(&e.t, "version", &upgrade);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(blob(&e, "version").contains("10.4(3)F"));
+        let replacement = upgrade.replace("Nexus9000 C93180YC-EX", "Nexus9000 C9364C");
+        set(&e.t, "version", &replacement);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(blob(&e, "version").contains("C9364C"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stated_count_of_2_with_1_path_shadows_only_its_prefix() {
+    use rsim_core::{Header, PROTO_TCP, ReasonCode};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    use serde_json::json;
+    let mut e = env();
+    for (count, paths) in [(2, 1), (2, 2), (2, 1), (1, 1)] {
+        let partial = count != paths;
+        let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+        let routes=rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"].as_array_mut().unwrap();
+        routes.truncate(1);
+        let selected=(2..2+paths).map(|ip|json!({
+            "ubest":true, "clientname":"static", "ifname":"Vlan10","ipnexthop":format!("192.0.2.{ip}"), "metric":"0", "pref":"1"
+        })).collect::<Vec<_>>();
+        routes.push(json!({"ipprefix":"198.51.100.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":selected}}));
+        routes.push(json!({"ipprefix":"203.0.113.0/24","ucast-nhops":1,"TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static","ubest":true}}}));
+        set(&e.t, "rib", &rib.to_string());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert_eq!(
+            report.extract_errors.iter().any(|(_, s, _)| s == "rib"),
+            partial,
+            "{:?}",
+            report.extract_errors
+        );
+        let snap = latest(&e);
+        let section = snap.devices["n1"].section("rib").unwrap();
+        assert_eq!(section.status, SectionStatus::Fresh);
+        assert_eq!(section.change_hash.is_none(), partial);
+        let rows = rows(&e, &ROUTES);
+        let paths_in = |vrf: &str| {
+            rows.iter()
+                .filter(|r| r[0] == vrf && r[1] == "198.51.100.0/24" && r[3] == "true")
+                .count()
+        };
+        assert_eq!(paths_in("RED"), 1, "{rows:?}");
+        assert_eq!(
+            paths_in("default"),
+            if partial { 0 } else { paths },
+            "{rows:?}"
+        );
+        let (code, why, spans) = route_lookup(&e, "Vlan10", "198.51.100.9");
+        if partial {
+            assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
+            assert!(
+                spans.iter().any(|s| s.file.contains("n1/rib@")),
+                "{spans:?}"
+            );
+            let layer = Layer::Source(SourcePatch::MergeSnippet {
+                device: "n1".into(),
+                section: "config".into(),
+                text: "interface Vlan10\n description users\n".into(),
+            });
+            let scenario = rsim_ingest::estate::build_scenario(e.c.store(), &snap, &[layer])
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            let header = Header::request(
+                "192.0.2.50".parse().unwrap(),
+                "198.51.100.9".parse().unwrap(),
+                PROTO_TCP,
+            )
+            .with_src_port(40000)
+            .with_dst_port(443);
+            let answer = Executor::new(&scenario)
+                .run(
+                    &Query::path(&scenario, &header)
+                        .with_ingress("n1", "Vlan10")
+                        .without_reply(),
+                )
+                .unwrap();
+            let first = answer.branches().next().unwrap();
+            let step = first
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "n1/route")
+                .unwrap();
+            assert_eq!(
+                step.reason.code,
+                ReasonCode::IncompleteTable,
+                "{:?}",
+                step.reason
+            );
+            assert!(step.provenance.iter().any(|s| s.file.contains("n1/rib@")));
+        } else {
+            assert_eq!(code, ReasonCode::Routed, "{why}");
+            assert!(why.contains("198.51.100.0/24"), "{why}");
+        }
+        let (code, why, _) = route_lookup(&e, "Ethernet1/2", "198.51.100.9");
+        assert_eq!(code, ReasonCode::Routed, "{why}");
+        assert!(
+            why.contains("198.51.100.0/24") && why.contains("RED"),
+            "{why}"
+        );
+        assert_eq!(
+            route_lookup(&e, "Vlan10", "203.0.113.9").0,
+            ReasonCode::NullRoute
+        );
+    }
+}
+
+/// Two 10 Gbit/s links, first crossed and then re-cabled one to one.
+/// The new near observation must not inherit the far end's old mapping.
+#[tokio::test(start_paused = true)]
+async fn an_old_nxos_lldp_table_cannot_override_the_current_member_cables() {
+    use rsim_core::{Header, PROTO_TCP, VerdictKind};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::{estate, scenario::Layer};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(1)));
+    let devices = vec![
+        switch(),
+        Device {
+            id: "n2".into(),
+            address: "192.0.2.11".into(),
+            ..switch()
+        },
+    ];
+    for n in [1, 2] {
+        let d = format!("n{n}");
+        let peer = 3 - n;
+        let lan = 4 * (n - 1) + 1;
+        let minimum = if n == 2 { "  lacp min-links 2\n" } else { "" };
+        let config = format!(
+            "hostname {d}\nfeature lacp\nfeature lldp\n\
+             interface port-channel1\n  no switchport\n  ip address 198.51.100.{n}/30\n{minimum}  no shutdown\n\
+             interface Ethernet1/1\n  no switchport\n  channel-group 1 mode active\n  no shutdown\n\
+             interface Ethernet1/4\n  no switchport\n  channel-group 1 mode active\n  no shutdown\n\
+             interface Ethernet1/2\n  no switchport\n  ip address 203.0.113.{lan}/30\n  no shutdown\n"
+        );
+        let interfaces = json!({"TABLE_interface":{"ROW_interface":[
+            {"interface":"port-channel1","state":"up","admin_state":"up","eth_mode":"routed","eth_hw_addr":format!("0000.5e00.53{n}1"),"eth_bw":20000000,"eth_ip_addr":format!("198.51.100.{n}"),"eth_ip_mask":30,"eth_mtu":"1500"},
+            {"interface":"Ethernet1/1","state":"up","admin_state":"up","eth_mode":"routed","eth_hw_addr":format!("0000.5e00.53{n}1"),"eth_bw":10000000,"eth_speed":"10 Gb/s","eth_mtu":"1500"},
+            {"interface":"Ethernet1/4","state":"up","admin_state":"up","eth_mode":"routed","eth_hw_addr":format!("0000.5e00.53{n}4"),"eth_bw":"10000000","eth_speed":"10 Gb/s","eth_mtu":"1500"},
+            {"interface":"Ethernet1/2","state":"up","admin_state":"up","eth_mode":"routed","eth_hw_addr":format!("0000.5e00.53{n}2"),"eth_bw":10000000,"eth_speed":"10 Gb/s","eth_ip_addr":format!("203.0.113.{lan}"),"eth_ip_mask":30,"eth_mtu":"1500"}
+        ]}});
+        let arp = json!({"TABLE_vrf":{"ROW_vrf":{"vrf-name-out":"default","TABLE_adj":{"ROW_adj":{
+            "intf-out":"port-channel1","ip-addr-out":format!("198.51.100.{peer}"),"mac":format!("0000.5e00.53{peer}1")
+        }}}}});
+        let rib = json!({"TABLE_vrf":{"ROW_vrf":{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":{"addrf":"ipv4","TABLE_prefix":{"ROW_prefix":{
+            "ipprefix":"198.51.100.0/30","ucast-nhops":1,"attached":"true","TABLE_path":{"ROW_path":{"ifname":"port-channel1","pref":"0","metric":"0","clientname":"direct","ubest":"true"}}
+        }}}}}}});
+        for s in sections(false) {
+            let data = match s.name {
+                "config" => config.clone(),
+                "version" => fixture("version.json").replace("HOST", &d),
+                "interfaces" => interfaces.to_string(),
+                "bundle_members" => "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".into(),
+                "vrfs" => fixture("vrf.json"),
+                "vlans" => fixture("vlan.json"),
+                "cdp" => "Note: CDP not enabled\n".into(),
+                "arp" => arp.to_string(),
+                "rib" => rib.to_string(),
+                "lldp" => continue,
+                _ => {
+                    t.reply(&d, &s.command, Err(TransportError::Command(format!("exit status 16: Syntax error while parsing '{}'", s.command))));
+                    continue;
+                }
+            };
+            t.reply(&d, &s.command, Ok(data.into_bytes()));
+        }
+    }
+    let store = Store::open(dir.path(), keys::keys()).unwrap();
+    let mut c = Collector::new(
+        store,
+        Box::new(devices),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(NxosSource::new(t.clone())));
+    for cycle in 0..5 {
+        for n in [1, 2] {
+            let d = format!("n{n}");
+            if n == 2 && matches!(cycle, 0 | 2) {
+                t.reply(&d, &command("lldp"), Err(TransportError::Timeout));
+                continue;
+            }
+            let rows = [1,4].into_iter().filter(|_| n != 2 || cycle != 3).map(|local| {
+                let far = if cycle == 1 { 5 - local } else { local };
+                json!({"l_port_id":format!("Eth1/{local}"),"sys_name":format!("n{}", 3-n),"port_id":format!("Ethernet1/{far}")})
+            }).collect::<Vec<_>>();
+            t.reply(
+                &d,
+                &command("lldp"),
+                Ok(json!({"TABLE_nbor_detail":{"ROW_nbor_detail":rows}})
+                    .to_string()
+                    .into_bytes()),
+            );
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        c.run_cycle().await.unwrap();
+        let snap = c.store().latest().unwrap().unwrap();
+        let status = &snap.devices["n2"].section("lldp").unwrap().status;
+        match cycle {
+            0 => assert!(matches!(status, SectionStatus::Missing { .. })),
+            2 => assert!(matches!(status, SectionStatus::Old { .. })),
+            _ => assert_eq!(status, &SectionStatus::Fresh),
+        }
+        let base = estate::build(c.store(), &snap).unwrap();
+        let expected = if cycle == 1 {
+            "Ethernet1/1"
+        } else {
+            "Ethernet1/4"
+        };
+        let near = ("n1".to_owned(), "Ethernet1/4".to_owned());
+        let far = ("n2".to_owned(), expected.to_owned());
+        if cycle == 3 {
+            assert!(base.member_links.is_empty());
+        } else {
+            assert_eq!(
+                base.member_links.get(&near),
+                Some(&far),
+                "cycle {cycle} {:?}",
+                base.notes
+            );
+            assert_eq!(base.member_links.get(&far), Some(&near));
+        }
+        let check = |e: estate::Estate, joined: bool| {
+            for n in [1, 2] {
+                assert_eq!(
+                    e.links
+                        .contains_key(&(format!("n{n}"), "port-channel1".into())),
+                    joined,
+                    "cycle {cycle} {:?}",
+                    e.notes
+                );
+            }
+            let twin = e.builder.build().unwrap();
+            for n in [1, 2] {
+                let header = Header::request(
+                    format!("203.0.113.{}", 4 * (n - 1) + 2).parse().unwrap(),
+                    format!("198.51.100.{}", 3 - n).parse().unwrap(),
+                    PROTO_TCP,
+                )
+                .with_src_port(40000)
+                .with_dst_port(443);
+                let answer = Executor::new(&twin)
+                    .run(
+                        &Query::path(&twin, &header)
+                            .with_ingress(format!("n{n}"), "Ethernet1/2")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let b = answer.branches().next().unwrap();
+                assert_eq!(
+                    b.verdict.kind() == VerdictKind::Deliver,
+                    joined,
+                    "cycle {cycle} n{n} {b:?}"
+                );
+            }
+        };
+        check(base, cycle != 3);
+        for (d, port) in [near, far] {
+            let layer = Layer::link_down(&format!("{d}:{port}")).unwrap();
+            check(
+                estate::build_scenario(c.store(), &snap, &[layer]).unwrap(),
+                false,
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabled_nxos_discovery_is_absent_and_a_malformed_reply_does_not_replace_an_empty_table() {
+    let mut e = env();
+    for (i, body) in [
+        "Note: LLDP not enabled.\n",
+        "% LLDP is not enabled\n",
+        r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[]}}"#,
+        r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":9}}"#,
+        &fixture("lldp.json"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set(&e.t, "lldp", body);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap();
+        let state = status(&e, "lldp");
+        match i {
+            0 | 1 => assert!(matches!(state, SectionStatus::Absent { .. }), "{state:?}"),
+            3 => assert!(matches!(state, SectionStatus::Old { .. }), "{state:?}"),
+            _ => assert_eq!(state, SectionStatus::Fresh),
+        }
+        assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+        assert_eq!(rows(&e, &LINKS).len(), 3);
+    }
+}

@@ -596,6 +596,94 @@ L        198.51.100.{id}/32 is directly connected, {iface}\n"
 }
 
 #[test]
+fn a_static_route_between_bgp_loopbacks_needs_the_underlying_bridge() {
+    use rsim_ingest::control::SessionState;
+    let mut inputs = routed_peers();
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let (id, peer) = match name.as_str() {
+            "x" => (7, 8),
+            "y" => (8, 7),
+            _ => continue,
+        };
+        let iface = port(1);
+        *config = format!(
+            "hostname {name}
+ip routing
+interface {iface}
+ no switchport
+ ip address 198.51.100.{id} 255.255.255.0
+ no shutdown
+!
+interface Loopback0
+ ip address 192.0.2.{id} 255.255.255.255
+!
+ip route 192.0.2.{peer} 255.255.255.255 198.51.100.{peer}
+router bgp 64501
+ bgp router-id 192.0.2.{id}
+ neighbor 192.0.2.{peer} remote-as 64501
+ neighbor 192.0.2.{peer} update-source Loopback0
+!
+"
+        )
+        .into_bytes();
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!(
+            "Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.{id}/32\n  MTU 1514 bytes, BW 8000000 Kbit/sec, DLY 5000 usec,\n  Encapsulation LOOPBACK, loopback not set\n"
+        ).as_bytes());
+        sections.get_mut("rib_global").unwrap().0.extend_from_slice(format!(
+            "L        192.0.2.{id}/32 is directly connected, Loopback0\nS        192.0.2.{peer}/32 [1/0] via 198.51.100.{peer}\n"
+        ).as_bytes());
+    }
+    let cut = [5, 4].map(|p| Layer::parse(&format!("link-down a:{}", port(p))).unwrap());
+    let check = |inputs: &[Input], layers: &[Layer], loss: Option<SessionState>| {
+        let (e, held) =
+            delta::held_scenario(inputs.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert!(held.is_some());
+        let b = e.bgp_routing.as_ref().unwrap();
+        for (device, peer) in [("x", 8), ("y", 7)] {
+            let (prefix, route) = b.igp[&(device.into(), "default".into())]
+                .lookup(addr(peer))
+                .unwrap();
+            assert_eq!(prefix.len(), 32);
+            assert_eq!(route.kind, rsim_functions::RouteKind::Static);
+        }
+        assert_eq!(
+            b.input.sessions.len(),
+            usize::from(loss.is_none()),
+            "{:?}",
+            e.control.sessions
+        );
+        if let Some(state) = loss {
+            assert_eq!(e.control.sessions.len(), 2);
+            for row in &e.control.sessions {
+                assert_eq!(row.state, state, "{row:?}");
+            }
+        }
+    };
+    check(&inputs, &[], None);
+    check(&inputs, &cut[..1], None);
+    check(&inputs, &cut, Some(SessionState::Down));
+    check(&inputs, &[], None);
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input
+            && name == "c"
+        {
+            sections.remove("spanning_tree");
+        }
+    }
+    check(&inputs, &cut, Some(SessionState::Unknown));
+}
+
+#[test]
 fn a_split_between_routed_ports_reaches_ospf_and_bgp() {
     use rsim_ingest::control::SessionState;
     let mut inputs = routed_peers();
@@ -1306,4 +1394,273 @@ fn the_last_member_loss_cuts_one_logical_link() {
     );
     gate(&path, "a/port/Port-channel1/stp-out");
     surviving.controls(false);
+}
+
+#[test]
+fn a_member_loss_applies_the_minimum_of_the_remote_bridge() {
+    let mut inputs = channel_inputs(true);
+    for input in &mut inputs {
+        if let Input::Iosxe { name, config, .. } = input
+            && name == "r"
+        {
+            *config = std::str::from_utf8(config)
+                .unwrap()
+                .replace(
+                    "interface Port-channel1\n",
+                    "interface Port-channel1\n port-channel min-links 2\n",
+                )
+                .into_bytes();
+        }
+    }
+    let build = build_on(inputs, true);
+    for device in ["a", "r"] {
+        let member = Layer::parse(&format!("link-down {device}:{}", port(3))).unwrap();
+        let changed = build(std::slice::from_ref(&member), false);
+        blocked_end(&changed, "a");
+        changed.controls(false);
+        // A-R is down. Cutting B-C leaves A-C as the only path.
+        let alternate = Layer::parse("link-down c:GigabitEthernet1/0/6").unwrap();
+        let cut = build(&[member, alternate], false);
+        let answer = cut.path(11, 13);
+        assert_eq!(
+            answer.single_summary().unwrap().kind(),
+            Some(VerdictKind::Deliver)
+        );
+        assert!(
+            !answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.function.as_str() == "a/port/Port-channel1/stp-out")
+        );
+    }
+}
+
+#[test]
+fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
+    let mut inputs = snapshot("rstp");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if matches!(name.as_str(), "d" | "e") {
+            continue;
+        }
+        *config = std::str::from_utf8(config).unwrap()
+            .replace("spanning-tree mode rstp", "spanning-tree mode mst\nspanning-tree mst configuration\n name LAB\n revision 1\n instance 1 vlan 10,20\n!")
+            .into_bytes();
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let text = std::str::from_utf8(tree)
+            .unwrap()
+            .replace("protocol rstp", "protocol mstp");
+        let (first, second) = text.split_once("VLAN0020").unwrap();
+        let mut body = first.replace("VLAN0010", "MST0");
+        for line in second.lines().filter(|l| l.starts_with("Gi1/0/2 ")) {
+            writeln!(body, "{line}").unwrap();
+        }
+        *tree = format!(
+            "{body}\n{}",
+            body.replace("MST0", "MST1").replace("32768", "32769")
+        )
+        .into_bytes();
+    }
+    let prune = Layer::Source(SourcePatch::MergeSnippet {
+        device: "a".into(),
+        section: "config".into(),
+        text: "interface GigabitEthernet1/0/5\n switchport trunk allowed vlan 10\n".into(),
+    });
+    let changed = build_on(inputs, false)(&[prune], false);
+    for (from, to) in [(21, 23), (23, 21)] {
+        let path = changed.path(from, to);
+        assert_eq!(
+            path.single_summary().unwrap().kind(),
+            Some(VerdictKind::Unknown)
+        );
+        assert!(path.replies.is_empty());
+        assert!(path.branches().flat_map(|b| b.steps).any(|s| s.reason.detail.contains("unsupported") && s.reason.detail.contains("MST")));
+    }
+    changed.island();
+}
+
+#[test]
+fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() {
+    use rsim_ingest::control::SessionState;
+    let mut inputs = routed_peers();
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input {
+            if name == "y" {
+                sections.remove("lldp");
+            } else if name == "c" {
+                let lldp = &mut sections.get_mut("lldp").unwrap().0;
+                let text = std::str::from_utf8(lldp).unwrap();
+                let (prefix, _) = text
+                    .split_once(
+                        "------------------------------------------------\nLocal Intf: Gi1/0/1\n",
+                    )
+                    .unwrap();
+                *lldp = format!(
+                    "{prefix}Total entries displayed: {}\n",
+                    prefix.matches("Local Intf").count()
+                )
+                .into_bytes();
+            }
+        }
+    }
+    let cut = [5, 4].map(|id| Layer::parse(&format!("link-down a:{}", port(id))).unwrap());
+    for layers in [&cut[..0], &cut[..1], &cut[..]] {
+        let e =
+            delta::assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert!(e.links.contains_key(&("x".into(), port(1))));
+        assert!(!e.links.contains_key(&("y".into(), port(1))));
+        assert!(
+            e.control.adjacencies.is_empty(),
+            "{:?}",
+            e.control.adjacencies
+        );
+        assert_eq!(e.control.sessions.len(), 2);
+        for peer in &e.control.sessions {
+            assert_eq!(peer.state, SessionState::Unknown, "{peer:?}");
+            assert!(peer.cause.contains("bridge path"));
+        }
+    }
+}
+
+#[test]
+fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() {
+    use rsim_ingest::control::SessionState;
+    for keep_up in [false, true] {
+        let mut inputs = snapshot("rapid-pvst");
+        for input in &mut inputs {
+            let Input::Iosxe {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let peer = match name.as_str() {
+                "a" => hardware("r"),
+                "r" => hardware("a"),
+                _ => continue,
+            };
+            let id = hardware(name);
+            let option = if keep_up && name == "r" {
+                " no autostate\n"
+            } else {
+                ""
+            };
+            // A live loopback keeps the route lookup present when the
+            // SVI loses its only port. Its local route must survive.
+            config.extend_from_slice(format!("ip routing\ninterface Loopback0\n ip address 192.0.2.{id} 255.255.255.255\n no shutdown\n!\ninterface Vlan10\n{option} ip address 198.51.100.{id} 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!\nrouter ospf 1\n router-id 198.51.100.{id}\n!\nrouter bgp 64501\n bgp router-id 198.51.100.{id}\n neighbor 198.51.100.{peer} remote-as 64501\n neighbor 198.51.100.{peer} update-source Vlan10\n!\n").as_bytes());
+            sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!("Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.{id}/32\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation LOOPBACK, loopback not set\nVlan10 is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+            sections.insert("rib_global".into(),(format!("Gateway of last resort is not set\n\nC        192.0.2.{id}/32 is directly connected, Loopback0\nC        198.51.100.0/24 is directly connected, Vlan10\nL        198.51.100.{id}/32 is directly connected, Vlan10\n").into_bytes(),format!("{name}/rib_global")));
+        }
+        let inspect = |layers: &[Layer], cut: bool| {
+            let e = delta::assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                layers,
+            )
+            .unwrap();
+            let svi = |d: &str| e.ospf_active.contains(&(d.into(), "Vlan10".into()));
+            assert_eq!(svi("r"), !cut || keep_up, "{:?}", e.notes);
+            assert!(svi("a"));
+            let adj = e
+                .control
+                .adjacencies
+                .iter()
+                .filter(|a| a.interface == "Vlan10")
+                .count();
+            assert_eq!(adj, if cut { 0 } else { 2 }, "{:?}", e.control.adjacencies);
+            assert_eq!(
+                e.bgp_routing.as_ref().unwrap().input.sessions.len(),
+                usize::from(!cut)
+            );
+            if cut {
+                assert_eq!(e.control.sessions.len(), 2);
+                for s in &e.control.sessions {
+                    assert_eq!(s.state, SessionState::Down, "{:?}", s.cause);
+                }
+            }
+            let t = e.builder.build().unwrap();
+            for node in ["r", "a"] {
+                let f = t
+                    .function(&FunctionId::new(format!("{node}/route")))
+                    .unwrap();
+                let any: &dyn Any = f.as_ref();
+                let lookup = any.downcast_ref::<rsim_functions::RouteLookup>().unwrap();
+                let table = &lookup.tables[&rsim_core::VrfId::new("default")];
+                let loopback = format!("192.0.2.{}/32", hardware(node)).parse().unwrap();
+                assert!(table.get(&loopback).is_some(), "{node} {keep_up} {cut}");
+                let connected = table.get(&"198.51.100.0/24".parse().unwrap());
+                assert_eq!(
+                    connected.is_some_and(|r| r.kind == rsim_functions::RouteKind::Connected),
+                    !cut || keep_up || node == "a",
+                    "{node} {keep_up} {cut}"
+                );
+            }
+        };
+        inspect(&[], false);
+        for end in ["a", "r"] {
+            inspect(
+                &[Layer::parse(&format!("link-down {end}:{}", port(3))).unwrap()],
+                true,
+            );
+        }
+        inspect(&[], false);
+    }
+}
+
+#[test]
+fn disabling_one_tree_does_not_disable_another_vlan_on_the_same_trunk() {
+    for disabled in [false, true] {
+        let mut inputs = snapshot("rapid-pvst");
+        let Input::Iosxe {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        config.extend_from_slice(b"spanning-tree portfast bpduguard default\n");
+        if disabled {
+            config.extend_from_slice(b"no spanning-tree vlan 10\n");
+            let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+            let text = std::str::from_utf8(tree).unwrap();
+            let start = text.find("VLAN0020").unwrap();
+            *tree = tree.split_off(start);
+        }
+        let build = build_on(inputs, !disabled);
+        for edits in [
+            vec![],
+            vec![Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap()],
+        ] {
+            let pair = build(&edits, false);
+            let answer = pair.path(11, 13);
+            if disabled {
+                no_delivery(&answer, VerdictKind::Unknown);
+                assert!(
+                    answer.branches().flat_map(|b| b.steps).any(|s| s
+                        .reason
+                        .detail
+                        .contains("spanning tree disabled for VLAN 10")),
+                    "{answer:?}"
+                );
+            } else {
+                assert_eq!(
+                    answer.single_summary().unwrap().kind(),
+                    Some(VerdictKind::Deliver)
+                );
+            }
+            pair.controls(false);
+        }
+    }
 }

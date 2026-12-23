@@ -726,19 +726,6 @@ impl<'t> Executor<'t> {
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
-        let start = match d {
-            Destination::Endpoint(e) => self.endpoint_reply_start(e, &end.ctx, routed),
-            Destination::Device(dev) => self.device_reply_start(dev, &end.ctx),
-        };
-        let ReplyStart {
-            ingress: ing,
-            function: f,
-            ctx,
-            assumption,
-        } = match start {
-            Ok(s) => s,
-            Err(why) => return Ok(ReplyResult::NotRun(why)),
-        };
         fault_of(packets)?;
         if count.replies >= self.opts.max_runs {
             return Ok(ReplyResult::NotRun(format!(
@@ -746,7 +733,6 @@ impl<'t> Executor<'t> {
                 self.opts.max_runs
             )));
         }
-        count.replies += 1;
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.trace_reply(tcp_flags);
@@ -760,8 +746,22 @@ impl<'t> Executor<'t> {
             Err(e) => return Err(e),
         }
         if rs.is_empty() {
-            return Ok(ReplyResult::NotRun("no reply to a TCP reset".into()));
+            return Ok(ReplyResult::NotRun(ReplyResult::TCP_RESET.into()));
         }
+        let start = match d {
+            Destination::Endpoint(e) => self.endpoint_reply_start(e, &end.ctx, routed),
+            Destination::Device(dev) => self.device_reply_start(dev, &end.ctx),
+        };
+        let ReplyStart {
+            ingress: ing,
+            function: f,
+            ctx,
+            assumption,
+        } = match start {
+            Ok(s) => s,
+            Err(why) => return Ok(ReplyResult::NotRun(why)),
+        };
+        count.replies += 1;
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);
             let rs_summary = rs.copy_to(&sa);
@@ -984,7 +984,9 @@ impl<'t> Executor<'t> {
     /// The unique route lookup of the device `dev` with a table of the VRF
     /// `vrf` and no fallback, in breadth-first order of the successors from
     /// the ingress function of the interface `iface`. The search stays on
-    /// the functions of `dev`.
+    /// the functions of `dev` and stops at the first qualifying lookup
+    /// on each path. A later policy redirect can have its own table for
+    /// the same VRF, but locally generated replies start at the first one.
     fn route_lookup_of(
         &self,
         dev: &DeviceId,
@@ -1014,6 +1016,7 @@ impl<'t> Executor<'t> {
                     return Err(format!("ambiguous route lookup of VRF {vrf} at {dev}"));
                 }
                 found = Some(id.clone());
+                continue;
             }
             for next in &self.twin.successors[&id] {
                 if seen.insert(next.clone()) {
@@ -1625,18 +1628,20 @@ fn shared_flood_selection(
                 {
                     continue;
                 }
-                let packets = if writer.shares_pool(active, field) {
-                    selected.packets.clone()
+                let (packets, network) = if writer.shares_pool(active, field) {
+                    (selected.packets.clone(), active.pool_network(field))
                 } else if active.is_transport()
-                    && active
-                        .inner_state()
-                        .is_some_and(|s| writer.shares_pool(s, field))
+                    && let Some(inner) = active.inner_state()
+                    && writer.shares_pool(inner, field)
                 {
-                    selected.packets.decapsulate().done
+                    (
+                        selected.packets.decapsulate().done,
+                        inner.pool_network(field),
+                    )
                 } else {
                     continue;
                 };
-                let cut = packets.project_with_original(&[current_address(field, reply)]);
+                let cut = packets.project_allocations(&[(current_address(field, reply), network)]);
                 let empty = Context::default();
                 let context = if suspended {
                     &empty
@@ -2208,32 +2213,43 @@ fn select_pool_on_header(
     if state.address_pools().next().is_none() {
         return Ok(None);
     }
-    let fields: Vec<_> = state
-        .address_pools()
-        .map(|(field, _, reply)| current_address(field, reply))
-        .collect();
-    // Require completeness for every allocation that survives the function.
-    let retained: Vec<_> = state
-        .address_pools()
-        .filter(|pool| {
-            branches
-                .iter()
-                .all(|b| b.state.address_pools().any(|other| other == *pool))
-        })
-        .map(|(field, _, reply)| current_address(field, reply))
-        .collect();
-    if retained == fields {
-        check_domains(input, branches, |s| s.project_with_original(&fields))?;
+    let mut retained = Vec::new();
+    for pool @ (field, _, reply) in state.address_pools() {
+        let address = current_address(field, reply);
+        let before = state.pool_network(field);
+        let network = branches
+            .iter()
+            .filter(|b| b.state.address_pools().any(|other| other == pool))
+            .map(|b| b.state.pool_network(field))
+            .fold(before, u8::max);
+        // A prefix can replace bits that distinguished two allocations.
+        // Separate those networks first so the remaining host bits are
+        // a unique key for each original on both sides of the rewrite.
+        if network > before
+            && let Some(cut) = input.allocation_network_cut(address, network)
+            && let Some(selected) = split_pool(f, input, ctx, state, pool, &cut)
+        {
+            return Ok(Some(selected));
+        }
+        if branches
+            .iter()
+            .all(|b| b.state.address_pools().any(|other| other == pool))
+        {
+            retained.push((address, network));
+        }
+    }
+    if retained.len() == state.address_pools().count() {
+        check_domains(input, branches, |s| s.project_allocations(&retained))?;
     }
     let Err(error) = check_domains(input, branches, PacketSet::project_original) else {
         return Ok(None);
     };
     for (field, choice, reply) in state.address_pools() {
         let address = current_address(field, reply);
-        let cuts = if retained.contains(&address) {
+        let cuts = if let Some(key) = retained.iter().find(|k| k.0 == address) {
             branches
                 .iter()
-                .map(|b| b.packets.project_with_original(&[address]))
+                .map(|b| b.packets.project_allocations(&[*key]))
                 .collect::<Vec<_>>()
         } else if matches!(
             f.kind(),

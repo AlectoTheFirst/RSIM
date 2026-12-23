@@ -160,7 +160,7 @@ fn the_mark_flags_the_matching_and_the_differing_collected_routes() {
 }
 
 #[test]
-fn the_mark_flags_the_collected_route_that_covers_a_route_of_only_the_computed_table() {
+fn a_computed_only_route_does_not_change_the_comparison_of_the_default() {
     let default = route(RouteKind::Static, vec![hop("eth0", Some("192.0.2.1"))], 2);
     let connected = route(RouteKind::Connected, vec![hop("eth0", None)], 1);
     let mut fib: Fib = [
@@ -201,7 +201,7 @@ fn the_mark_flags_the_collected_route_that_covers_a_route_of_only_the_computed_t
     mark(&mut fib, &rows);
     assert_eq!(
         fib.guard(&p("0.0.0.0/0")),
-        Some(RibGuardFlag::DiffersFromCollected)
+        Some(RibGuardFlag::MatchesCollected)
     );
     assert_eq!(
         fib.guard(&p("192.0.2.0/24")),
@@ -481,5 +481,134 @@ fn explicit_unknowns_take_precedence_over_terminal_route_kinds() {
         let r = Route::unknown(kind, "distance missing", Vec::new());
         assert_eq!(View::of(&r).unknown.as_deref(), Some("distance missing"));
         assert!(View::of(&route(kind, Vec::new(), 1)).unknown.is_none());
+    }
+}
+
+#[test]
+fn a_computed_only_prefix_flags_its_destinations_even_without_a_default() {
+    use rsim_core::{
+        Attr, Context, DeviceId, FlowState, NetFunction, PacketSet, SetArena, SetSpec, VrfId,
+    };
+    use rsim_functions::{Meta, RouteLookup};
+    for default in [true, false] {
+        let mut fib = Fib::new();
+        let mut routes = BTreeMap::new();
+        for prefix in ["0.0.0.0/0", "198.51.100.128/25"] {
+            if !default && prefix == "0.0.0.0/0" {
+                continue;
+            }
+            fib.insert(
+                p(prefix),
+                route(RouteKind::Static, vec![hop("eth0", Some("192.0.2.1"))], 1),
+            );
+            routes.insert(p(prefix), compared("static"));
+        }
+        let mut computed = fib.clone();
+        computed.insert(
+            p("198.51.100.0/24"),
+            route(RouteKind::Static, vec![hop("eth1", Some("192.0.2.2"))], 2),
+        );
+        let rows = compare("default", &computed, &fib, &routes);
+        mark(&mut fib, &rows);
+        let vrf = VrfId::new("default");
+        let ctx = Context {
+            vrf: Attr::Known(vrf.clone()),
+            ..Context::default()
+        };
+        let lookup = RouteLookup {
+            meta: Meta {
+                id: FunctionId::new("r/route"),
+                device: DeviceId::new("r"),
+                profile: "router".into(),
+                processing_delay_ns: None,
+                provenance: vec![],
+            },
+            tables: BTreeMap::from([(vrf, fib)]),
+            fallback: None,
+            local: None,
+        };
+        let apply = |prefix| {
+            let input = PacketSet::from_spec(
+                &SetArena::standalone(),
+                &SetSpec {
+                    dst_ip: Some(vec![p(prefix)]),
+                    ..SetSpec::default()
+                },
+            );
+            lookup.apply(&input, &ctx, &FlowState::default())
+        };
+        for (prefix, expected) in [
+            ("198.51.100.1/32", Some(RibGuardFlag::DiffersFromCollected)),
+            ("198.51.100.200/32", Some(RibGuardFlag::MatchesCollected)),
+            (
+                "198.51.101.1/32",
+                default.then_some(RibGuardFlag::MatchesCollected),
+            ),
+        ] {
+            let result = apply(prefix);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].rib_guard, expected, "{prefix}, default {default}");
+        }
+        let result = apply("198.51.100.0/24");
+        assert_eq!(result.len(), 2);
+        assert!(
+            result
+                .iter()
+                .any(|b| b.rib_guard == Some(RibGuardFlag::MatchesCollected))
+        );
+        assert!(
+            result
+                .iter()
+                .any(|b| b.rib_guard == Some(RibGuardFlag::DiffersFromCollected))
+        );
+    }
+}
+
+#[test]
+fn the_guard_compares_selected_discard_alongside_forwarding() {
+    let dst = p("198.51.100.0/24");
+    let other = p("203.0.113.0/24");
+    let fib = |discard| -> Fib {
+        [
+            (
+                dst,
+                route(RouteKind::Static, vec![hop("eth0", Some("192.0.2.1"))], 1)
+                    .with_discard(discard),
+            ),
+            (
+                other,
+                route(RouteKind::Connected, vec![hop("eth1", None)], 2),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let routes = BTreeMap::from([(dst, compared("static")), (other, compared("connected"))]);
+    for (model, observed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut collected = fib(observed);
+        let rows = compare("blue", &fib(model), &collected, &routes);
+        assert_eq!(rows.len(), 2);
+        let row = &rows[0];
+        assert_eq!(row.prefix, dst);
+        for (view, mixed) in [(&row.computed, model), (&row.collected, observed)] {
+            let hops = &view.as_ref().unwrap().next_hops;
+            assert_eq!(hops[0], "192.0.2.1@eth0");
+            assert_eq!(hops.get(1).map(String::as_str), mixed.then_some("discard"));
+        }
+        let expected = if model == observed {
+            assert_eq!(row.category, Category::Match);
+            assert!(row.fields.is_empty());
+            RibGuardFlag::MatchesCollected
+        } else {
+            assert_eq!(row.category, Category::Differ);
+            assert_eq!(row.fields, ["next_hops"]);
+            RibGuardFlag::DiffersFromCollected
+        };
+        mark(&mut collected, &rows);
+        assert_eq!(collected.guard(&dst), Some(expected));
+        assert_eq!(
+            collected.guard(&other),
+            Some(RibGuardFlag::MatchesCollected)
+        );
     }
 }

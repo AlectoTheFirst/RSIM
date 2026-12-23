@@ -404,6 +404,7 @@ impl Cx<'_> {
 enum Reach {
     All,
     Cost(u32),
+    NextHop(u32),
     Prefixes(Vec<Prefix>),
 }
 
@@ -411,6 +412,7 @@ struct GapEntry {
     detail: String,
     all: bool,
     bound: Option<u32>,
+    missing_vertex: bool,
     prefixes: BTreeSet<Prefix>,
 }
 
@@ -454,12 +456,16 @@ impl Out {
                 detail: format!("{} LSA {lsid}{place}, {detail}", lsa_type.name(version)),
                 all: false,
                 bound: None,
+                missing_vertex: false,
                 prefixes: BTreeSet::new(),
             }
         });
         match reach {
             Reach::All => e.all = true,
-            Reach::Cost(c) => e.bound = Some(e.bound.map_or(c, |b| b.min(c))),
+            Reach::Cost(c) | Reach::NextHop(c) => {
+                e.bound = Some(e.bound.map_or(c, |b| b.min(c)));
+                e.missing_vertex |= matches!(reach, Reach::Cost(_));
+            }
             Reach::Prefixes(p) => e.prefixes.extend(p),
         }
     }
@@ -748,7 +754,7 @@ fn p2p_hops(
                     &format!(
                         "the link from {root} to {far} is unnumbered, and its link data {own} is an interface index"
                     ),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
                 return Hops::new();
             }
@@ -765,7 +771,7 @@ fn p2p_hops(
                     far,
                     Some(area),
                     &format!("the link back of router {far} to {root} has no interface address"),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
                 return Hops::new();
             }
@@ -806,7 +812,7 @@ fn p2p_hops(
                             "routers {root} and {far} share {} point-to-point links in area {area}, and no stub link pairs {own} with one of them",
                             addrs.len()
                         ),
-                        Reach::Cost(bound),
+                        Reach::NextHop(bound),
                     );
                     return Hops::new();
                 }
@@ -829,7 +835,7 @@ fn p2p_hops(
                         &format!(
                             "the link back of router {far} to {root} is unnumbered, and its link data {a} is an interface index"
                         ),
-                        Reach::Cost(bound),
+                        Reach::NextHop(bound),
                     );
                 } else {
                     numbered.push(a);
@@ -883,7 +889,7 @@ fn v3_hops(
                     "the link back of router {far} to {} has no interface ID",
                     cx.root
                 ),
-                Reach::Cost(bound),
+                Reach::NextHop(bound),
             );
             continue;
         };
@@ -902,7 +908,7 @@ fn v3_hops(
                     "the link-local address of router {far} on its link to {}",
                     cx.root
                 ),
-                Reach::Cost(bound),
+                Reach::NextHop(bound),
             );
             continue;
         };
@@ -960,7 +966,7 @@ fn direct_hops(
                         "the link of router {far} to network {} has no interface address",
                         key.lsid()
                     ),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
             }
             hops
@@ -1013,7 +1019,8 @@ fn changed(a: &BTreeMap<Prefix, NetEntry>, b: &BTreeMap<Prefix, NetEntry>) -> BT
 /// adjacency to each other end at the cost of the first end. Of 2 or more
 /// adjacencies, each gap also gets each prefix that differs only with the
 /// links of all adjacencies. With a gap of `Database::beyond_gaps` that is
-/// not one of these adjacencies, a gap of an adjacency gets the reach
+/// neither one of these adjacencies nor an external prefix gap, a gap
+/// of an adjacency gets the reach
 /// `FromCost` with the least cost of an end in `routers` plus the cost of
 /// its link, and it is `None` with no end in `routers`. A gap of an
 /// adjacency in an area that is not attached is `None`.
@@ -1035,6 +1042,9 @@ fn adjacency_reach(
     }
     let foreign = db.beyond_gaps.iter().any(|g| match (&g.reach, g.area) {
         (GapReach::Adjacency(ends), Some(area)) => !groups.contains_key(&(area, ends.clone())),
+        // A missing external prefix cannot change the path to its ASBR.
+        // Keep its cause on that prefix even if the adjacency is uncertain.
+        (GapReach::Prefixes(_), _) if g.lsa_type == LsaType::External => false,
         _ => true,
     });
     if foreign {
@@ -1903,6 +1913,7 @@ fn lsa_rank(e: &NetEntry) -> (u8, Reverse<u32>) {
 fn externals(
     cx: &Cx<'_>,
     out: &mut Out,
+    abr: bool,
     attached: &[AreaId],
     table: &mut BTreeMap<Prefix, NetEntry>,
     routers: &RouterTable,
@@ -1944,6 +1955,15 @@ fn externals(
             continue;
         };
         if lsa.adv_router == cx.root || lsa.expired() || *metric >= LS_INFINITY {
+            continue;
+        }
+        // RFC 3101 2.5 step 3. A border router must not learn a
+        // non-propagating default from another border router.
+        if abr
+            && lsa.lsa_type == LsaType::NssaExternal
+            && prefix.len() == 0
+            && (!*p_bit || lsa.area.is_some_and(|a| cx.db.no_summary.contains(&a)))
+        {
             continue;
         }
         if table
@@ -2183,8 +2203,77 @@ fn tables(
     for area in summary_areas {
         inter_area(cx, out, area, &mut table, &mut routers);
     }
-    externals(cx, out, attached, &mut table, &routers);
+    if abr && !cx.db.virtual_link_endpoints.is_empty() {
+        let transit = cx
+            .db
+            .virtual_link_endpoints
+            .iter()
+            .filter_map(|(a, rid)| {
+                (*a != BACKBONE && trees.get(a)?.router(*rid).is_some()).then_some(*a)
+            })
+            .collect::<BTreeSet<_>>();
+        transit_summaries(cx, &transit, &mut table, &mut routers);
+    }
+    externals(cx, out, abr, attached, &mut table, &routers);
     (table, routers, abr)
+}
+
+/// RFC 2328 16.3. A transit area can improve a route through the
+/// backbone. It cannot change the path type or introduce a destination.
+fn transit_summaries(
+    cx: &Cx<'_>,
+    transit: &BTreeSet<AreaId>,
+    table: &mut BTreeMap<Prefix, NetEntry>,
+    routers: &mut RouterTable,
+) {
+    for lsa in cx.db.iter_lsas() {
+        let Some(area) = lsa.area else { continue };
+        if !transit.contains(&area) || lsa.adv_router == cx.root || lsa.expired() {
+            continue;
+        }
+        let Some(border) = routers
+            .get(&lsa.adv_router)
+            .and_then(|paths| paths.get(&area))
+            .cloned()
+        else {
+            continue;
+        };
+        match &lsa.body {
+            Body::Summary { prefix, metric } if *metric < LS_INFINITY => {
+                let Some(path) = table.get_mut(prefix) else {
+                    continue;
+                };
+                let cost = border.cost.saturating_add(*metric);
+                if path.area != Some(BACKBONE) || cost > path.cost {
+                    continue;
+                }
+                if cost < path.cost {
+                    path.cost = cost;
+                    path.hops.clear();
+                    path.direct = false;
+                    path.advertising_router = Some(lsa.adv_router);
+                }
+                path.hops.extend(border.hops);
+                path.spans.insert(lsa.span.clone());
+            }
+            Body::AsbrSummary { router, metric } if *metric < LS_INFINITY => {
+                let Some(path) = routers
+                    .get_mut(router)
+                    .and_then(|paths| paths.get_mut(&BACKBONE))
+                else {
+                    continue;
+                };
+                let cost = border.cost.saturating_add(*metric);
+                if cost < path.cost {
+                    path.cost = cost;
+                    path.hops = border.hops;
+                } else if cost == path.cost {
+                    path.hops.extend(border.hops);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The context of the calculation of the router `router_id` over `db`.
@@ -2270,8 +2359,33 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         }
     }
     let mut gaps = out.gap_list();
+    if db.gaps.iter().any(|g| {
+        matches!(g.reach, GapReach::Adjacency(_)) && g.area.is_some_and(|a| attached.contains(&a))
+    }) {
+        gaps.extend(
+            db.beyond_gaps
+                .iter()
+                .filter(|g| {
+                    g.lsa_type == LsaType::External && matches!(g.reach, GapReach::Prefixes(_))
+                })
+                .cloned(),
+        );
+    }
     gaps.extend(db_gaps.into_iter().flatten());
     let all = gaps.iter().find(|g| g.reach == GapReach::All);
+    // A missing vertex can conceal an intra-area route, which wins
+    // over an inter-area or external route regardless of cost. Missing
+    // first-hop addresses leave the graph and its distances intact.
+    let vertex = out
+        .gaps
+        .values()
+        .position(|g| g.missing_vertex)
+        .map(|i| &gaps[i])
+        .or_else(|| {
+            gaps[out.gaps.len()..]
+                .iter()
+                .find(|g| matches!(g.reach, GapReach::FromCost(_)))
+        });
     let bound = gaps
         .iter()
         .filter_map(|g| match g.reach {
@@ -2300,17 +2414,23 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                         })
                     })
             }
-            path_type => bound.map(|(_, g)| g).or_else(|| {
-                gaps.iter().find(|g| match &g.reach {
-                    GapReach::Prefixes(p) => p.contains(&prefix),
-                    GapReach::InterArea => true,
-                    GapReach::External => path_type != PathType::InterArea,
-                    GapReach::Import(range) => {
-                        path_type != PathType::InterArea && range.includes(prefix)
-                    }
-                    GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+            path_type => vertex
+                .or_else(|| {
+                    bound
+                        .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
+                        .map(|(_, g)| g)
                 })
-            }),
+                .or_else(|| {
+                    gaps.iter().find(|g| match &g.reach {
+                        GapReach::Prefixes(p) => p.contains(&prefix),
+                        GapReach::InterArea => true,
+                        GapReach::External => path_type != PathType::InterArea,
+                        GapReach::Import(range) => {
+                            path_type != PathType::InterArea && range.includes(prefix)
+                        }
+                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+                    })
+                }),
         });
         if !e.advertisers.is_empty() {
             calc.external_advertisers

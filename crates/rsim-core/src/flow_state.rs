@@ -34,7 +34,16 @@ pub struct Session {
 type Slot = (DeviceId, u32);
 type Suspended = BTreeMap<Option<Arc<HeaderScope>>, Arc<FlowState>>;
 type Writers = BTreeMap<HeaderField, Slot>;
-type Pools = BTreeMap<(HeaderField, Option<Slot>), (FunctionId, bool)>;
+type Pools = BTreeMap<(HeaderField, Option<Slot>), Pool>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Pool {
+    function: FunctionId,
+    reply: bool,
+    /// Network bits replaced since allocation. The executor separates
+    /// distinct input networks before a rewrite can erase their identity.
+    network: u8,
+}
 
 /// The last writer of each field on the two sides of a binding. The session
 /// flow sets restrict the correspondence to the originals of this branch.
@@ -134,23 +143,18 @@ impl FlowState {
     /// The same allocation must have the same header scope and writer
     /// on the common path before a flood and on the selected copy.
     pub fn shares_pool(&self, other: &Self, field: HeaderField) -> bool {
-        let writer = |state: &Self| {
-            if state.writes.contains(&field) {
-                None
-            } else {
-                state.writers.get(&field).cloned()
-            }
-        };
-        let before = writer(self);
-        let after = writer(other);
+        let before = self.pool_writer(field);
+        let after = other.pool_writer(field);
         // The allocating function may precede the flood while its commit
         // follows it. A committed writer never changes slots.
         self.active == other.active
             && (before.is_none() || before == after)
-            && self
-                .pools
-                .get(&(field, before))
-                .is_some_and(|pool| other.pools.get(&(field, after)) == Some(pool))
+            && self.pools.get(&(field, before)).is_some_and(|pool| {
+                other
+                    .pools
+                    .get(&(field, after))
+                    .is_some_and(|next| pool.function == next.function && pool.reply == next.reply)
+            })
     }
 
     /// Replace the suspended inner bindings after selecting a subset of
@@ -185,13 +189,56 @@ impl FlowState {
 
     /// Records a symbolic allocation without changing the port writers.
     pub fn allocate_address(&mut self, field: HeaderField, function: FunctionId) {
-        self.pools.insert((field, None), (function, false));
+        self.pools.insert(
+            (field, None),
+            Pool {
+                function,
+                reply: false,
+                network: 0,
+            },
+        );
         self.writes.insert(field);
     }
 
+    fn pool_writer(&self, field: HeaderField) -> Option<Slot> {
+        if self.writes.contains(&field) {
+            None
+        } else {
+            self.writers.get(&field).cloned()
+        }
+    }
+
+    /// The network bits outside the allocation key of this writer.
+    pub fn pool_network(&self, field: HeaderField) -> u8 {
+        self.pools
+            .get(&(field, self.pool_writer(field)))
+            .map_or(0, |p| p.network)
+    }
+
+    fn pool_field(&self, current: HeaderField) -> Option<HeaderField> {
+        self.address_pools().find_map(|(field, _, reply)| {
+            let address = if reply {
+                crate::bits::reply_field(field)
+            } else {
+                field
+            };
+            (address == current).then_some(field)
+        })
+    }
+
+    /// A prefix rewrite retains the host bits of the current allocation.
+    pub fn rewrite_pool_prefix(&mut self, current: HeaderField, length: u8) {
+        if let Some(field) = self.pool_field(current) {
+            let writer = self.pool_writer(field);
+            if let Some(pool) = self.pools.get_mut(&(field, writer)) {
+                pool.network = pool.network.max(length);
+            }
+        }
+    }
+
     /// A fixed translation displaces the pool writer until the inverse.
-    pub fn fix_address(&mut self, field: HeaderField) {
-        if self.address_pools().any(|(active, _, _)| active == field) {
+    pub fn fix_address(&mut self, current: HeaderField) {
+        if let Some(field) = self.pool_field(current) {
             self.pools.remove(&(field, None));
             self.writes.insert(field);
         }
@@ -200,17 +247,15 @@ impl FlowState {
     /// The active writer is pending until commit. A matched session restores
     /// the writers of the opposite side at the appropriate hooks.
     pub fn address_pools(&self) -> impl Iterator<Item = (HeaderField, &FunctionId, bool)> {
-        self.pools
-            .iter()
-            .filter_map(move |((field, slot), (id, reply))| {
-                let active = match slot {
-                    None => self.writes.contains(field),
-                    Some(writer) => {
-                        !self.writes.contains(field) && self.writers.get(field) == Some(writer)
-                    }
-                };
-                active.then_some((*field, id, *reply))
-            })
+        self.pools.iter().filter_map(move |((field, slot), pool)| {
+            let active = match slot {
+                None => self.writes.contains(field),
+                Some(writer) => {
+                    !self.writes.contains(field) && self.writers.get(field) == Some(writer)
+                }
+            };
+            active.then_some((*field, &pool.function, pool.reply))
+        })
     }
 
     /// A port written by NAT has a single value throughout an ordered
@@ -232,8 +277,8 @@ impl FlowState {
         for binding in Arc::make_mut(&mut self.bindings).values_mut() {
             binding.reversed = true;
         }
-        for (_, reply) in self.pools.values_mut() {
-            *reply = true;
+        for pool in self.pools.values_mut() {
+            pool.reply = true;
         }
         for state in Arc::make_mut(&mut self.inactive).values_mut() {
             Arc::make_mut(state).start_reply();
@@ -255,6 +300,7 @@ impl FlowState {
         let Some(writer) = self.writers.get(&field) else {
             return next;
         };
+        let network = self.pool_network(field);
         // A later device may still hold the uncommitted lookup side.
         if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
             &mut ctx.session
@@ -264,9 +310,9 @@ impl FlowState {
                 (HeaderField::DstIp, true) => HeaderField::SrcIp,
                 _ => field,
             };
-            *entry = entry.intersect(&packets.project_with_original(&[current]));
+            *entry = entry.intersect(&packets.project_allocations(&[(current, network)]));
         }
-        let selection = packets.address_binding(field, reply);
+        let selection = packets.address_binding(field, reply, network);
         let keys = selection.flow_keys();
         let restrict = |s: &PacketSet| s.difference(&keys).union(&s.intersect(&selection));
         for ((device, index), binding) in self.bindings.iter() {
@@ -404,7 +450,7 @@ impl FlowState {
         })
     }
 
-    fn preserved_addresses(&self, slot: &Slot, dir: SessionDirection) -> Vec<HeaderField> {
+    fn preserved_addresses(&self, slot: &Slot, dir: SessionDirection) -> Vec<(HeaderField, u8)> {
         let Some(binding) = self.bindings.get(slot) else {
             return Vec::new();
         };
@@ -412,15 +458,15 @@ impl FlowState {
             .entry
             .iter()
             .filter_map(|(&field, writer)| {
-                if binding.commit.get(&field) != Some(writer)
-                    || !self.pools.contains_key(&(field, Some(writer.clone())))
-                {
+                if binding.commit.get(&field) != Some(writer) {
                     return None;
                 }
-                Some(match dir {
+                let pool = self.pools.get(&(field, Some(writer.clone())))?;
+                let current = match dir {
                     SessionDirection::Forward => field,
                     SessionDirection::Reply => crate::bits::reply_field(field),
-                })
+                };
+                Some((current, pool.network))
             })
             .collect()
     }

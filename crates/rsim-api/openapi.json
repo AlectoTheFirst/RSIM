@@ -3111,6 +3111,18 @@
               "absent",
               "original"
             ]
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "translated": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "translated"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3276,6 +3288,32 @@
             "type": "string"
           }
         ]
+      },
+      "ForwardingChange": {
+        "description": "Forwarding changes for a distinct query, named by its first assertion",
+        "properties": {
+          "assertion": {
+            "type": "string"
+          },
+          "changes": {
+            "description": "Null when the forwarding comparison exceeded its limit",
+            "items": {
+              "$ref": "#/components/schemas/ImpactKind"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "suite": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "assertion"
+        ],
+        "type": "object"
       },
       "ForwardingGroupJson": {
         "description": "Original requests and the listed forward branches that carry them.\nA singleton can be one of several alternatives for the same requests.",
@@ -3897,6 +3935,13 @@
           },
           "confirmed": {
             "$ref": "#/components/schemas/Confirmed"
+          },
+          "forwarding": {
+            "description": "Changes to suite flows independent of the assertion results",
+            "items": {
+              "$ref": "#/components/schemas/ForwardingChange"
+            },
+            "type": "array"
           },
           "kind": {
             "type": "string"
@@ -9231,6 +9276,13 @@
             },
             "type": "array"
           },
+          "forwarding": {
+            "description": "Forwarding changes across all compared packets",
+            "items": {
+              "$ref": "#/components/schemas/ImpactKind"
+            },
+            "type": "array"
+          },
           "incomplete": {
             "description": "Evidence missing from the comparison",
             "items": {
@@ -10649,7 +10701,7 @@
       "name": "Apache-2.0"
     },
     "title": "rsim",
-    "version": "0.1.21-json2"
+    "version": "0.1.22-json2"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",

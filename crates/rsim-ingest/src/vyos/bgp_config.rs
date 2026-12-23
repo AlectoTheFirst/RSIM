@@ -268,7 +268,7 @@ fn settings_of(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
     }
     if let Some(fams) = s.get("address-family") {
         for f in fams.children() {
-            let Some(fam) = unicast_of(&f.key) else {
+            let Some(fam) = crate::bgp_config::family_of(&f.key) else {
                 continue;
             };
             let mut a = AfSettings::default();
@@ -338,6 +338,21 @@ fn prefix_lists(policy: &Stanza, set: &mut PolicySet) {
                 }
             }
             if ok {
+                // Sagitta emits a description even without a rule. The FRR
+                // 9.1 CLI creates that list and prefix_list_apply_ext permits
+                // every prefix when the list exists and its count is zero.
+                if entries.is_empty()
+                    && let [description] = list.children()
+                    && description.key == "description"
+                    && description.text().is_some_and(|s| !s.trim().is_empty())
+                {
+                    let any = if v6 {
+                        Prefix::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0)
+                    } else {
+                        Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+                    };
+                    entries.push(PrefixListEntry::new(0, true, any, Some(0), None, None));
+                }
                 let name = if v6 { "ipv6" } else { "ip" };
                 set.prefix_lists
                     .insert(format!("{name} {}", list.key), PrefixList::new(entries));
@@ -366,8 +381,42 @@ fn regex_rule(rule: &Stanza) -> Option<(u32, bool, String)> {
     Some((seq, permit, rule.get("regex")?.text()?.to_string()))
 }
 
-/// The community lists, which FRR holds as expanded lists, and the AS-path
-/// lists. A rule that is not read is an unhandled line.
+/// The words of a standard community list or a community set action.
+/// Reject an unread array member instead of applying only part of a set.
+fn communities(node: &Stanza) -> Option<Vec<Community>> {
+    let texts = node.texts();
+    if texts.is_empty() || (node.text().is_none() && texts.len() != node.children().len()) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for text in texts {
+        if text.trim().is_empty() {
+            return None;
+        }
+        for word in text.split_whitespace() {
+            values.push(word.parse().ok()?);
+        }
+    }
+    Some(values)
+}
+
+/// Sagitta emits a numbered list without a type and other lists as
+/// expanded. FRR 9.1 bgp_vty.c selects the style by number.
+fn community_rule(name: &str, rule: &Stanza) -> Option<CommunityLine> {
+    let (seq, permit, text) = regex_rule(rule)?;
+    match name.parse::<u32>() {
+        Ok(1..=99) => Some(CommunityLine {
+            seq,
+            permit,
+            term: rsim_routing::bgp::CommunityTerm::All(communities(rule.get("regex")?)?),
+        }),
+        Ok(501..) => None,
+        _ => Some(CommunityLine::frr_expanded(seq, permit, &text)),
+    }
+}
+
+/// The community lists and AS-path lists. A rule that is not read is an
+/// unhandled line.
 fn regex_lists(policy: &Stanza, set: &mut PolicySet) {
     for list in policy
         .get("community-list")
@@ -376,8 +425,8 @@ fn regex_lists(policy: &Stanza, set: &mut PolicySet) {
     {
         let mut out = Vec::new();
         for rule in list.get("rule").map(Stanza::children).unwrap_or_default() {
-            out.push(match regex_rule(rule) {
-                Some((seq, permit, re)) => CommunityLine::expanded(seq, permit, &re),
+            out.push(match community_rule(&list.key, rule) {
+                Some(line) => line,
                 None => CommunityLine {
                     seq: rule.key.parse().unwrap_or(0),
                     permit: false,
@@ -475,9 +524,6 @@ fn match_terms(m: &Stanza, rule: &str) -> Vec<MatchTerm> {
 fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
     let mut out = Vec::new();
     let unhandled = |what: &str| SetAction::Unhandled(format!("{rule} set {what}"));
-    let communities = |t: &str| -> Option<Vec<Community>> {
-        t.split_whitespace().map(|c| c.parse().ok()).collect()
-    };
     for c in s.children() {
         let t = c.text();
         let action = match c.key.as_str() {
@@ -497,11 +543,8 @@ fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
             "community" => match c.children() {
                 [x] => match x.key.as_str() {
                     "none" => Some(SetAction::CommunityReplace(Vec::new())),
-                    "add" => x.text().and_then(communities).map(SetAction::CommunityAdd),
-                    "replace" => x
-                        .text()
-                        .and_then(communities)
-                        .map(SetAction::CommunityReplace),
+                    "add" => communities(x).map(SetAction::CommunityAdd),
+                    "replace" => communities(x).map(SetAction::CommunityReplace),
                     _ => None,
                 },
                 _ => None,
@@ -1188,9 +1231,64 @@ fn process(
     out.processes.push(p);
 }
 
+/// VyOS Sagitta and Circinus build FRR 9.1. A rolling image name alone
+/// cannot identify its FRR branch or the multipath build limit.
+pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Collected) {
+    let Some((release, span)) = &col.vyos_version else {
+        return;
+    };
+    let mut parts = release.split('.');
+    if !matches!((parts.next(), parts.next()), (Some("1"), Some("4" | "5")))
+        || !parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return;
+    }
+    for p in &mut device.processes {
+        p.options.frr_release = Some((9, 1));
+        // VyOS FRR builds, including 9.1.2, use --enable-multipath=256
+        // (FRRouting/frr issue 18542). An explicit family setting wins.
+        p.options.frr_build_limit = Some(256);
+        p.spans.push(span.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_released_vyos_build_supplies_the_path_limit_when_the_configuration_does_not() {
+        use crate::collected::Collected;
+        for (release, expected) in [
+            ("1.4.2", Some(256)),
+            ("1.5.0", Some(256)),
+            ("1.5-rolling", None),
+        ] {
+            let mut device = lowered_from(
+                r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"}}}}"#,
+            );
+            let col = Collected {
+                vyos_version: Some((release.into(), rsim_core::SourceSpan::line("version", 1))),
+                ..Default::default()
+            };
+            apply_release(&mut device, &col);
+            let p = &mut device.processes[0];
+            let profile = p.profile().unwrap();
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ebgp, &p.options),
+                expected
+            );
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ibgp, &p.options),
+                expected
+            );
+            p.options.maximum_paths_ebgp = Some(2);
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ebgp, &p.options),
+                Some(2)
+            );
+        }
+    }
 
     #[test]
     fn the_collected_bgp_routes_of_each_vrf_are_kept_apart() {
@@ -1300,6 +1398,43 @@ mod tests {
             match_reads: rsim_routing::bgp::MatchReads::Output,
         };
         evaluate(&set.policies[name], &key, &p, &ctx)
+    }
+
+    #[test]
+    fn vyos_on_match_next_requires_a_match_in_the_remaining_clauses() {
+        let (device, _) = lowered();
+        let process = &device.processes[0];
+        let address: IpAddr = "198.51.100.2".parse().unwrap();
+        let neighbor = &process.neighbors[&address];
+        let peer = Peer {
+            address: Some(address),
+            router_id: Some("198.51.100.2".parse().unwrap()),
+            asn: Asn(64501),
+            kind: SessionKind::Ebgp,
+        };
+        let key = RouteKey::unicast("203.0.113.64/26".parse().unwrap());
+        let mut path = BgpPath::new(peer, Some(address), AsPath::sequence(&[64502]));
+        let apply = |input: &BgpPath| {
+            rsim_routing::bgp::neighbor_policy(
+                process,
+                neighbor,
+                Direction::Import,
+                &key,
+                input,
+                process.profile().as_ref(),
+            )
+        };
+        assert_eq!(apply(&path), PolicyResult::Deny);
+        path.communities.insert("64500:100".parse().unwrap());
+        let PolicyResult::Permit(permitted) = apply(&path) else {
+            panic!("rule 30 permits a matching community");
+        };
+        assert_eq!(permitted.local_pref, Some(200));
+        assert!(
+            permitted
+                .communities
+                .contains(&"64500:200".parse().unwrap())
+        );
     }
 
     #[test]
@@ -1420,6 +1555,55 @@ mod tests {
     }
 
     #[test]
+    fn a_vyos_evpn_reflector_client_does_not_change_the_ipv4_session() {
+        let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
+                "ipv4-unicast":{},"l2vpn-evpn":{"route-reflector-client":{}}}}}}}}"#;
+        let d = lowered_from(cfg);
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        let peer = &d.processes[0].neighbors[&"192.0.2.11".parse::<IpAddr>().unwrap()];
+        assert!(!peer.client_in(Family::Ipv4Unicast));
+        assert!(peer.client_in(Family::EvpnMacIp));
+        assert!(peer.client_in(Family::EvpnIpPrefix));
+    }
+
+    #[test]
+    fn a_neighbour_setting_of_the_evpn_family_is_lowered_or_a_gap() {
+        let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
+                "l2vpn-evpn":{"route-reflector-client":{}}}}}}}}"#;
+        let d = lowered_from(cfg);
+        let peer = &d.processes[0].neighbors[&"192.0.2.11".parse::<IpAddr>().unwrap()];
+        assert!(peer.activated.contains(&Family::EvpnIpPrefix));
+        assert!(peer.route_reflector_client);
+    }
+
+    #[test]
+    fn vyos_expanded_community_lists_match_frr_well_known_names() {
+        let held = BTreeSet::from(["no-export".parse().unwrap()]);
+        for (pattern, matched) in [
+            ("^65535:65281$", false),
+            ("^no-export$", true),
+            ("^no-advertise$", false),
+            ("^64500:100$", false),
+        ] {
+            let cfg = CONFIG.replace(
+                "\"regex\": \"64500:100\"",
+                &format!("\"regex\": \"{pattern}\""),
+            );
+            let d = lowered_from(&cfg);
+            let keep = &d.processes[0].policy.community_lists["KEEP"];
+            assert_eq!(keep.permits(&held), Some(matched), "{pattern}");
+        }
+        let (d, _) = lowered();
+        let keep = &d.processes[0].policy.community_lists["KEEP"];
+        assert_eq!(
+            keep.permits(&BTreeSet::from(["64500:100".parse().unwrap()])),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn vyos_enables_reflected_policy_only_with_the_parameter() {
         let d = lowered_from(
             r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"route-reflector-allow-outbound-policy":{}}}}}"#,
@@ -1521,6 +1705,131 @@ mod tests {
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         let d = super::read(&doc.root, &bgp, "v1/config".into(), &mut read);
         assert_eq!(d.processes[0].options.ebgp_requires_policy, Some(false));
+    }
+
+    fn received(
+        policy: serde_json::Value,
+        prefix: &str,
+        values: &[&str],
+    ) -> rsim_routing::bgp::Offer {
+        let mut cfg: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        cfg["policy"] = policy;
+        let device = lowered_from(&cfg.to_string());
+        let process = &device.processes[0];
+        let address: IpAddr = "198.51.100.2".parse().unwrap();
+        let neighbor = &process.neighbors[&address];
+        let peer = Peer {
+            address: Some(address),
+            router_id: Some("198.51.100.2".parse().unwrap()),
+            asn: Asn(64501),
+            kind: SessionKind::Ebgp,
+        };
+        let sender = peer.router_id;
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let mut path = BgpPath::new(peer, Some(address), AsPath::sequence(&[64501]));
+        path.communities = values.iter().map(|v| v.parse().unwrap()).collect();
+        rsim_routing::bgp::receive(process, neighbor, sender, &key, &path)
+    }
+
+    #[test]
+    fn a_numbered_community_list_from_1_to_99_is_a_standard_list() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        for name in ["1", "50", "99", "100", "150", "KEEP"] {
+            let standard = matches!(name, "1" | "50" | "99");
+            let apply = |regex, held: &[&str]| {
+                let policy = json!({
+                    "community-list": {(name): {"rule": {"10": {
+                        "action": "permit", "regex": regex
+                    }}}},
+                    "route-map": {"IN": {"rule": {
+                        "10": {"action": "permit", "match": {"community": {"community-list": name}},
+                               "set": {"local-preference": "200"}},
+                        "20": {"action": "permit"}
+                    }}}
+                });
+                let Offer::Path(p) = received(policy, "203.0.113.0/24", held) else {
+                    panic!("list {name} has a permit fallback");
+                };
+                p.local_pref.unwrap_or(100)
+            };
+            assert_eq!(
+                apply("64500:10", &["64500:100"]),
+                if standard { 100 } else { 200 },
+                "{name}"
+            );
+            assert_eq!(apply("64500:10", &["64500:10"]), 200);
+            assert_eq!(apply("64500:10", &["64500:2"]), 100);
+            let held = ["64500:10", "64500:20", "64500:30"];
+            assert_eq!(
+                apply("64500:10 64500:30", &held),
+                if standard { 200 } else { 100 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_vyos_prefix_list_description_creates_an_empty_frr_list() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        let check = |lists| {
+            let policy = json!({
+                "prefix-list": lists,
+                "route-map": {"IN": {"rule": {"10": {
+                    "action": "permit", "match": {"ip": {"address": {"prefix-list": "LAN"}}}
+                }}}}
+            });
+            received(policy, "198.51.100.0/24", &[])
+        };
+        assert!(matches!(
+            check(json!({"LAN": {"description": "later"}})),
+            Offer::Path(_)
+        ));
+        assert!(matches!(check(json!({})), Offer::Unknown(_)));
+        let populated = json!({"LAN": {"description": "later", "rule": {
+            "10": {"action": "permit", "prefix": "203.0.113.0/24"}
+        }}});
+        assert_eq!(check(populated), Offer::None);
+        let invalid = json!({"LAN": {"description": "later", "rule": {
+            "10": {"action": "permit", "prefix": "invalid"}
+        }}});
+        assert!(matches!(check(invalid), Offer::Unknown(_)));
+    }
+
+    #[test]
+    fn a_set_community_with_2_values_is_lowered() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        let apply = |action| {
+            let policy = json!({"route-map": {"IN": {"rule": {"10": {
+                "action": "permit", "set": {"community": action}
+            }}}}});
+            received(policy, "203.0.113.0/24", &["64500:3"])
+        };
+        for (action, expected) in [
+            (json!({"add": ["64500:1", "64500:2"]}), vec![1, 2, 3]),
+            (json!({"replace": ["64500:1", "64500:2"]}), vec![1, 2]),
+            (json!({"add": "64500:1"}), vec![1, 3]),
+            (json!({"none": {}}), vec![]),
+        ] {
+            let Offer::Path(p) = apply(action) else {
+                panic!("known community action");
+            };
+            let wanted = expected
+                .into_iter()
+                .map(|n| Community::new(64500, n))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(p.communities, wanted);
+        }
+        for invalid in [
+            json!({"add": ["64500:1", {}]}),
+            json!({"replace": ["64500:2", "bad"]}),
+        ] {
+            assert!(matches!(apply(invalid), Offer::Unknown(_)));
+        }
     }
 
     #[test]

@@ -425,7 +425,13 @@ impl State {
                         .get(id)
                         .cloned()
                 };
-                stored.filter(|text| qid::of(text) == id).ok_or_else(bad)?
+                stored.filter(|text| qid::of(text) == id).ok_or_else(|| {
+                    problem(
+                        404,
+                        "no_such_query",
+                        "The stored query is no longer available.".into(),
+                    )
+                })?
             }
             _ => return Err(bad()),
         };
@@ -910,6 +916,20 @@ fn route(
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
+            if rest == ["topology"]
+                && req.method == "GET"
+                && let Some((key, _)) = req.query.iter().find(|(key, _)| {
+                    !crate::openapi::TOPOLOGY_QUERY
+                        .iter()
+                        .any(|(name, _)| *name == key.as_str())
+                })
+            {
+                return Err(problem(
+                    422,
+                    "invalid_query",
+                    format!("{key} is not a parameter of {}", req.path),
+                ));
+            }
             if !down.is_empty() && !crate::openapi::takes_layers(rest) {
                 return Err(problem(
                     422,
@@ -1912,14 +1932,54 @@ fn mcp(
 
 #[cfg(test)]
 mod tests {
-    use super::{LongQueries, MAX_LONG_QUERY_BYTES};
+    use super::{MAX_LONG_QUERY_BYTES, Request, Settings, State, handle};
+    use serde_json::{Value, json};
 
     #[test]
     fn the_oldest_long_query_is_removed_above_the_byte_limit() {
-        let mut m = LongQueries::default();
+        let state = State::new(Settings {
+            listen: ([127, 0, 0, 1], 8787).into(),
+            store: None,
+            allow_origins: Vec::new(),
+            max_body: 64 * 1024,
+            public_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
+        });
+        let query = json!({
+            "mode":"set",
+            "source.ip":vec!["10.1.0.10"; 120].join(","),
+            "destination.ip":"10.2.0.10",
+            "network.transport":"tcp",
+            "destination.port":443
+        });
+        let create = Request {
+            method: "POST".into(),
+            path: "/v1/twins/builtin.leaf-spine/queries".into(),
+            headers: [("host".into(), "127.0.0.1:8787".into())].into(),
+            body: query.to_string().into_bytes(),
+            ..Default::default()
+        };
+        let response = handle(&state, &create);
+        assert_eq!(response.status, 303);
+        let url = response.header("location").unwrap();
+        assert!(url.contains("/queries/h"));
+        let fetch = Request {
+            method: "GET".into(),
+            path: url.into(),
+            headers: create.headers.clone(),
+            ..Default::default()
+        };
+        let first = handle(&state, &fetch);
+        assert_eq!(first.status, 200);
+        // Fill the same in-memory store without repeatedly posting large
+        // requests. The second insert evicts the original query.
+        let mut m = state.long_queries.lock().unwrap();
         let half = "x".repeat(MAX_LONG_QUERY_BYTES / 2);
         m.insert("ha".into(), &half);
+        let id = url.rsplit('/').next().unwrap();
+        assert!(m.get(id).is_some());
         m.insert("hb".into(), &half);
+        assert!(m.get(id).is_none());
         m.insert("hb".into(), &half);
         assert!(m.get("ha").is_some());
         assert_eq!(m.bytes, MAX_LONG_QUERY_BYTES);
@@ -1929,5 +1989,18 @@ mod tests {
         assert_eq!(m.get("hc").map(String::as_str), Some("y"));
         assert_eq!(m.bytes, MAX_LONG_QUERY_BYTES / 2 + 1);
         assert_eq!(m.order.len(), 2);
+        drop(m);
+        let lost = handle(&state, &fetch);
+        assert_eq!(lost.status, 404);
+        let problem: Value = serde_json::from_slice(&lost.body).unwrap();
+        assert_eq!(problem["code"], "no_such_query");
+        assert_eq!(
+            problem["detail"],
+            "The stored query is no longer available."
+        );
+        let resubmitted = handle(&state, &create);
+        assert_eq!(resubmitted.status, 303);
+        assert_eq!(resubmitted.header("location"), Some(url));
+        assert_eq!(handle(&state, &fetch).body, first.body);
     }
 }

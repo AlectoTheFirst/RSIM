@@ -64,6 +64,8 @@ pub enum StateReason {
     NotCollected,
     /// The state of a WAN link of the tunnels to the far end is not known.
     LinkStateNotKnown,
+    /// The WAN settings do not identify a usable tunnel attachment.
+    Attachment,
     /// The peer row of the far end has no path count.
     PathsNotCollected,
     /// The live paths of the far end differ from the tunnels whose links
@@ -170,7 +172,14 @@ impl OverlaySelect {
                     .unknown(
                         set,
                         ReasonCode::NotCollected,
-                        format!("tunnel state to {} not collected", self.far),
+                        if kept
+                            .iter()
+                            .any(|t| t.state_reason == Some(StateReason::Attachment))
+                        {
+                            format!("WAN attachment to {} unresolved", self.far)
+                        } else {
+                            format!("tunnel state to {} not collected", self.far)
+                        },
                         ctx,
                         state,
                     )

@@ -143,6 +143,8 @@ pub struct State {
     /// The VRFs whose IPv6 route table is in `rib`.
     pub ipv6_vrfs: BTreeSet<String>,
     pub lldp: Section<Vec<Neighbour>>,
+    /// First source line of each LLDP record the parser could not read.
+    pub lldp_unread: Vec<usize>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
     pub vrrp: Section<Vec<HsrpRow>>,
@@ -282,6 +284,79 @@ fn section<T>(
     Some(parse(command(name), bytes, file).and_then(|p| read(&p)))
 }
 
+/// Keep the public template strict. IOS XR can print a colon-delimited
+/// chassis MAC, which identifies the same chassis. Convert that one field
+/// without changing source lines. On a malformed block keep other records.
+fn lldp_section(
+    bytes: &[u8],
+    file: &str,
+    names: &Names,
+    unread: &mut Vec<usize>,
+) -> Result<Vec<Neighbour>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    if text
+        .lines()
+        .any(|line| line.trim() == "% LLDP is not enabled")
+    {
+        return Err("LLDP not enabled on the device".into());
+    }
+    let mut body = String::new();
+    let mut blocks = Vec::new();
+    for (offset, line) in text.lines().enumerate() {
+        if line.starts_with("--------------") {
+            blocks.push((offset, body.len()));
+        }
+        if let Some(id) = line.strip_prefix("Chassis id:").map(str::trim)
+            && id.contains(':')
+            && mac(id).is_some()
+        {
+            let digits = id.replace(':', "");
+            body.push_str(&format!(
+                "Chassis id: {}.{}.{}",
+                &digits[..4],
+                &digits[4..8],
+                &digits[8..]
+            ));
+        } else {
+            body.push_str(line);
+        }
+        body.push('\n');
+    }
+    if blocks.is_empty()
+        && text
+            .lines()
+            .any(|line| line.trim() == "Total entries displayed: 0")
+    {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    if let Ok(p) = parse(command("lldp"), body.as_bytes(), file) {
+        records = lldp(&p, names);
+        if !records.is_empty() && records.len() == blocks.len() {
+            return Ok(records);
+        }
+        records.clear();
+    }
+    for (i, &(offset, start)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map_or(body.len(), |b| b.1);
+        let mut rows = parse(command("lldp"), &body.as_bytes()[start..end], file)
+            .map(|mut p| {
+                p.shift(offset);
+                lldp(&p, names)
+            })
+            .unwrap_or_default();
+        if rows.len() == 1 {
+            records.append(&mut rows);
+        } else {
+            unread.push(offset + 1);
+        }
+    }
+    if records.is_empty() {
+        return Err("no readable LLDP records or explicit empty table".into());
+    }
+    Ok(records)
+}
+
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
@@ -294,6 +369,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         ))
     });
     let ipv6_vrfs = super::ipv6::merge(&mut rib, ipv6);
+    let mut lldp_unread = Vec::new();
+    let lldp = sections
+        .get("lldp")
+        .map(|(bytes, file)| lldp_section(bytes, file, names, &mut lldp_unread));
     State {
         interfaces: section(sections, "interfaces", |p| Ok(interfaces(p, names))),
         vrfs: section(sections, "vrfs", |p| Ok(vrfs(p, names))),
@@ -303,12 +382,128 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
             super::ipv6::neighbours(&String::from_utf8_lossy(bytes), file, names)
         }),
-        lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
+        lldp,
+        lldp_unread,
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
         vrrp: section(sections, "vrrp", |p| hsrp(p, names)),
         bundles: bundles(sections, &super::profile::BUNDLE, names),
     }
+}
+
+/// IOS XR ASR 9000 show bundle reports the local active bandwidth
+/// in kbps. A configured interface bandwidth is not a member speed.
+#[derive(Clone)]
+pub(crate) struct BundleCapacity {
+    minimum: u64,
+    speeds: Option<BTreeMap<String, u64>>,
+}
+
+impl BundleCapacity {
+    pub(crate) fn survives(&self, down: &BTreeSet<String>) -> Option<bool> {
+        let speeds = self.speeds.as_ref()?;
+        if !speeds.keys().any(|port| down.contains(port)) {
+            return None;
+        }
+        let remaining = speeds
+            .iter()
+            .filter(|(port, _)| !down.contains(*port))
+            .try_fold(0_u64, |sum, (_, kbps)| sum.checked_add(*kbps))?;
+        Some(remaining >= self.minimum)
+    }
+}
+
+/// A standby member can replace a failed member. An inferred local sum
+/// is insufficient for those bundles or a partner-selected threshold.
+pub(crate) fn bundle_capacities(
+    cfg: &super::Config,
+    state: &State,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, BundleCapacity> {
+    let mut out: BTreeMap<_, _> = cfg
+        .interfaces
+        .iter()
+        .filter_map(|i| {
+            Some((
+                i.name.clone(),
+                BundleCapacity {
+                    minimum: i.min_bandwidth?,
+                    speeds: None,
+                },
+            ))
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let (Some(Ok(members)), Some((bytes, _))) = (&state.bundles, sections.get("bundle_members"))
+    else {
+        return out;
+    };
+    let names = super::names(cfg);
+    let mut rates = BTreeMap::new();
+    let mut disputed = BTreeSet::new();
+    let mut current = String::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Bundle-Ether") {
+            current = format!("Bundle-Ether{}", id.trim());
+        } else if line.starts_with("Minimum active links / bandwidth:") {
+            if let Some(limit) = out.get(&current) {
+                let words: Vec<_> = line.split_whitespace().collect();
+                let confirmed = matches!(words.as_slice(), [.., "/", n, "kbps"]
+                    if n.parse().ok() == Some(limit.minimum));
+                if !confirmed {
+                    disputed.insert(current.clone());
+                }
+            }
+        } else {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if let [port, "Local", "Active", _, _, kbps] = words.as_slice() {
+                let rate = kbps.parse::<u64>().ok().filter(|x| *x > 0);
+                rates
+                    .entry(names.resolve(port))
+                    .and_modify(|prior| {
+                        if *prior != rate {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(rate);
+            }
+        }
+    }
+    let mut configured = BTreeMap::<_, BTreeSet<_>>::new();
+    for i in &cfg.interfaces {
+        if let Some((id, _)) = i.bundle {
+            configured
+                .entry(format!("Bundle-Ether{id}"))
+                .or_default()
+                .insert(i.name.clone());
+        }
+    }
+    for (name, cap) in &mut out {
+        let Some(ports) = configured.get(name) else {
+            continue;
+        };
+        if disputed.contains(name)
+            || members
+                .iter()
+                .any(|(port, m)| m.aggregate == *name && !ports.contains(port))
+        {
+            continue;
+        }
+        cap.speeds = ports
+            .iter()
+            .map(|port| {
+                let m = members.get(port)?;
+                if m.aggregate != *name || m.bundled != Some(true) {
+                    return None;
+                }
+                Some((port.clone(), rates.get(port).copied().flatten()?))
+            })
+            .collect();
+    }
+    out
 }
 
 /// The members of the section `bundle_members` by the rules `rules`.
@@ -414,8 +609,19 @@ fn rib_section(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) ->
         .map(|(b, _)| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     section(sections, "rib", |p| {
-        let mut r = rib(p, names);
-        r.tables = vrf_headers(&text);
+        let headers = vrf_headers(&text);
+        // As with IPv6, global routes can precede the named VRFs.
+        // Never reinterpret an unlabelled block as a second global table.
+        let first = rsim_textfsm::split_lines(&text)
+            .position(|line| line.starts_with("VRF:"))
+            .map_or(usize::MAX, |i| i + 1);
+        let before = if headers.contains(super::profile::DEFAULT_VRF) {
+            0
+        } else {
+            first
+        };
+        let mut r = rib(p, names, before);
+        r.tables = headers;
         Ok(r)
     })
 }
@@ -620,7 +826,8 @@ pub(crate) fn prefix_on(line: &str) -> Option<Prefix> {
     })
 }
 
-fn rib(p: &Parsed, names: &Names) -> Rib {
+fn rib(p: &Parsed, names: &Names, before: usize) -> Rib {
+    let global = |line: usize| (line < before).then(|| super::profile::DEFAULT_VRF.to_string());
     let mut out = Rib::default();
     // The VRF and the prefix of the record that ends on each line.
     let mut ends: BTreeMap<usize, (Option<String>, Option<Prefix>)> = BTreeMap::new();
@@ -629,7 +836,9 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         let prefix = format!("{}/{}", p.text(r, "NETWORK"), p.text(r, "PREFIX_LENGTH"))
             .parse::<Prefix>()
             .ok();
-        let vrf = (!vrf.is_empty()).then(|| vrf.to_string());
+        let vrf = (!vrf.is_empty())
+            .then(|| vrf.to_string())
+            .or_else(|| global(*last));
         ends.insert(*last, (vrf.clone(), prefix));
         let hop = p.text(r, "NEXT_HOP");
         let gateway = hop.parse::<IpAddr>().ok();
@@ -686,7 +895,8 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         let vrf = vrf_col
             .and_then(|i| u.values.get(i))
             .filter(|v| !v.is_empty())
-            .cloned();
+            .cloned()
+            .or_else(|| global(u.line));
         let prefix = prefix_on(&u.text).or_else(|| {
             if !u.text.starts_with(char::is_whitespace) || u.line < 2 {
                 return None;

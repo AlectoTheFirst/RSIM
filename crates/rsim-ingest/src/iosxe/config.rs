@@ -79,7 +79,9 @@ pub struct Interface {
     pub second_dot1q: Option<u16>,
     /// The port-channel of a member port, from `channel-group`.
     pub channel_group: Option<(u32, Lines)>,
-    /// Configured `port-channel min-links <N>` on a port-channel interface.
+    /// LACP active or passive, independent of static or PAgP channels.
+    pub lacp: bool,
+    /// Catalyst `port-channel min-links` or IOS XE router `lacp min-bundle`.
     pub min_links: Option<u32>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
     /// `no switchport`, and `None` with neither.
@@ -161,6 +163,8 @@ pub struct Config {
     pub vlans: Vec<Vlan>,
     /// The masked `vlan` lines whose list the handler cannot read.
     pub unreadable_vlans: Vec<String>,
+    /// A disabled VLAN tree cannot supply bridge roles in a scenario.
+    pub disabled_trees: Vec<(u16, u16, Lines)>,
     /// The VLANs of the `vlan filter` lines, which the lowering does not
     /// model. A list that the handler cannot read gives each VLAN.
     pub filtered_vlans: Vec<(u16, u16)>,
@@ -243,6 +247,12 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         let w = words(&s.key);
         match w.as_slice() {
             ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
+            ["no", "spanning-tree", "vlan", list] => {
+                let ranges = vlan_list(list).unwrap_or_else(|| vec![(1, 4094)]);
+                cfg.disabled_trees
+                    .extend(ranges.into_iter().map(|(a, b)| (a, b, lines_of(s))));
+                r.mark(s);
+            }
             ["hostname", name] => cfg.hostname = Some((*name).to_string()),
             ["router", "bgp", _] => {
                 let table = r.table;
@@ -638,6 +648,9 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
     match words(&c.key).as_slice() {
         // The spanning tree reader applies these settings per VLAN.
         ["spanning-tree", ..] => {}
+        // The scenario applies the effective SVI setting in Plan::svi_down.
+        ["autostate"] | ["no", "autostate"] if crate::nxos::layer2::svi_vlan(&i.name).is_some() => {
+        }
         ["shutdown"] => i.admin_up = Some(false),
         ["no", "shutdown"] => i.admin_up = Some(true),
         ["description", ..] => {
@@ -715,11 +728,16 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             },
             _ => return false,
         },
-        ["channel-group", n, ..] => match n.parse() {
-            Ok(n) => i.channel_group = Some((n, lines)),
+        ["channel-group", n, options @ ..] => match n.parse() {
+            Ok(n) => {
+                i.channel_group = Some((n, lines));
+                i.lacp = options
+                    .windows(2)
+                    .any(|w| matches!(w, ["mode", "active" | "passive"]));
+            }
             Err(_) => return false,
         },
-        ["port-channel", "min-links", n] => match n.parse::<u32>() {
+        ["port-channel", "min-links", n] | ["lacp", "min-bundle", n] => match n.parse::<u32>() {
             Ok(n) if n > 0 => i.min_links = Some(n),
             _ => return false,
         },
@@ -882,7 +900,10 @@ fn sequence(acl: &Acl, explicit: Option<&str>) -> Option<String> {
         Some(e) => e.seq.parse::<u64>().ok()?,
         None => 0,
     };
-    Some(last.checked_add(10)?.to_string())
+    Some(
+        last.checked_add(super::profile::ACL_SEQUENCE_STEP)?
+            .to_string(),
+    )
 }
 
 /// Reads an entry with its action and its words after the action, and adds

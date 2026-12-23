@@ -327,7 +327,9 @@ fn lsas(
 /// Reads one line of an LSA.
 fn line_of_lsa(t: &str, r: &mut RawLsa) {
     let first = |s: &str| s.split_whitespace().next().map(str::to_string);
-    if let Some(v) = field(t, "Options:") {
+    if t.eq_ignore_ascii_case("Virtual Link Endpoint") {
+        r.virtual_link_endpoint = true;
+    } else if let Some(v) = field(t, "Options:") {
         if (!v.contains("No Type 7/5 translation") && v.contains("Type 7/5 translation"))
             || v.contains("NP")
             || v.contains("N/P")

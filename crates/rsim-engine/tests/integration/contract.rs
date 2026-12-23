@@ -2960,6 +2960,7 @@ fn a_broadcast_always_floods_even_with_a_learned_entry() {
         for name in ["p1", "p2", "p3"] {
             let port = PortId::new(name);
             b.add(PortEgress {
+                transparent: false,
                 meta: sw.meta(name, 3, 3),
                 port: port.clone(),
                 native: Some(bd.clone()),

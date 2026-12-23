@@ -48,7 +48,7 @@ Complete:
 - the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
 - BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
 - redistribution, VRF leaking and the EVPN import
-- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/specs/twin/benchmarks.md`
+- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/benchmarks.md`
 
 ## Step 5
 
@@ -57,7 +57,7 @@ Complete:
 - the unnamed scenario of a snapshot with the layer `link-down`, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`
 - part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE
 - part W2: the layers `merge-snippet` and `patch-stanza` on VyOS, NX-OS, IOS-XR and IOS-XE with the stack of the source layers of a device, the preview of each source layer with its impact domains, the layer `link-override` with the MTU, and the filter check of the BGP sessions, the OSPFv2 adjacencies and BFD. The layer `ha-active` is refused, because the twin holds no HA pair.
-- Spanning tree changes apply within the affected bridge domains. Switches flush learned MAC entries on surviving bridge links. After link loss, a blocked port can become forwarding, so its flood copy gives `Unknown`. After a link addition or a topology edit, flood copies to bridge-facing ports give `Unknown`.
+- After a link failure, link addition or topology edit, switches flush learned transit MACs in affected bridge domains. Scenarios calculate stable roles for validated point-to-point STP, RSTP, PVST+ and Rapid PVST+ instances. A decision that needs an unsupported MST calculation or lacks proof of port eligibility gives `Unknown`. The vPC link model does not cover multi-chassis spanning tree elections.
 - part W3: the named scenarios in scenario files of a scenario folder, with layers of 1 or more edits, titles, toggles, revisions, the revert, the clone and the rebase with the layer conflict; the routes `/v1/scenarios` and the scenario twins of `rsim-api`; the scenario tools of `rsim-mcp`; the commands `rsim scenario` and the options `--scenario` and `--scenarios` of `rsim-cli`
 - part W4: the control-plane summary of a twin, the query claims `reachable`, `isolated` and `stateful-symmetry`, the guardrail suites with the command `rsim suite`, the routes `/v1/suites` and the tools `list_suites` and `run_suite`, and the impact report with the buckets confirmed, uncertain by cause and unchanged: the command `rsim impact` with its exit code as a gate, the route `/v1/twins/{twin}/impact` and the tool `impact_report`
 - part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with shared functions (including NX-OS VXLAN underlay lookups), per-prefix-group BGP reuse (`compute_on`), base host attachment preservation across uplink failures, coverage reuse, and the benchmark `cargo bench -p rsim-collect --bench delta`
@@ -102,4 +102,4 @@ Complete:
 - part U3 of `rsim-tui`: the device panel, the minimap and the keys of the neighbours and the hops of the topology view
 - part U4 of `rsim-tui`: the sidebar of the table groups, the row panel below the table, the bars of `summarize` and `unique`, the claim results with the evidence, and the signs of the changes
 
-The Cargo workspace has 18 crates. The other crates of `../rsim-project/specs/twin/steps.md` come with their steps.
+The workspace manifest lists 19 crates. The build brief gives the implementation steps.

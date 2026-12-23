@@ -273,6 +273,12 @@ pub const TABLES: &[TableDef] = &[
                 "source_span",
                 "Source spans",
             ),
+            col(
+                "reason",
+                ColumnType::Text,
+                "reason",
+                "Why the route cannot be resolved",
+            ),
         ],
         verbs: &["show", "summarize", "unique", "top", "lpm", "export"],
         needs: "the twin",

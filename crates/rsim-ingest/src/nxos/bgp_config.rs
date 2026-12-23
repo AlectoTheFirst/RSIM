@@ -127,6 +127,14 @@ pub fn push_entries(t: &mut Table) {
     let tree =
         |t: &mut Table, levels: &[&str]| t.push_levels(levels, State::Handled, Reach::Subtree);
     let p = "router bgp *";
+    for line in [
+        "undefined-policy any action permit",
+        "undefined-policy any default-action permit",
+        "no undefined-policy any action permit",
+        "no undefined-policy any default-action permit",
+    ] {
+        tree(t, &[p, line]);
+    }
     for scope in [vec![p], vec![p, "vrf *"]] {
         let at = |extra: &[&str]| -> Vec<String> {
             scope
@@ -151,6 +159,8 @@ pub fn push_entries(t: &mut Table) {
             stanzas.push("template peer *");
         }
         for stanza in stanzas {
+            push(t, at(&[stanza, "disable-connected-check"]));
+            push(t, at(&[stanza, "ebgp-multihop *"]));
             for line in REMOVE_PRIVATE_LINES {
                 push(t, at(&[stanza, line]));
             }
@@ -161,6 +171,11 @@ pub fn push_entries(t: &mut Table) {
             }
         }
         if scope.len() == 1 {
+            push(
+                t,
+                at(&["template peer-session *", "disable-connected-check"]),
+            );
+            push(t, at(&["template peer-session *", "ebgp-multihop *"]));
             for line in AF_LINES {
                 push(t, at(&["template peer-policy *", line]));
             }
@@ -214,6 +229,9 @@ pub fn policies_with_format(
     let mut prefixes: BTreeMap<String, (Vec<PrefixListEntry>, bool)> = BTreeMap::new();
     let mut communities: BTreeMap<String, Vec<CommunityLine>> = BTreeMap::new();
     let mut paths: BTreeMap<String, Vec<AsPathLine>> = BTreeMap::new();
+    // Keep only an ordinal and the masked text in the policy. Borrow the
+    // input while reading to recognise a repeated unsupported predicate.
+    let mut predicates = BTreeMap::<&str, usize>::new();
     for s in doc.root.children() {
         let w = words(s);
         match w.as_slice() {
@@ -231,7 +249,10 @@ pub fn policies_with_format(
                 c.spans.push(span(file, lines(s)));
                 for l in s.children() {
                     read.insert(l.first_line);
-                    clause_line(&mut c, &words(l), &mask(&l.key));
+                    clause_line(&mut c, &words(l), &mask(&l.key), || {
+                        let next = predicates.len();
+                        *predicates.entry(&l.key).or_insert(next)
+                    });
                 }
                 clauses.entry((*name).to_string()).or_default().push(c);
             }
@@ -349,7 +370,7 @@ fn reconcile_clauses(list: &mut Vec<Clause>) {
 }
 
 /// Reads one line of a route map clause into the clause.
-fn clause_line(c: &mut Clause, w: &[&str], text: &str) {
+fn clause_line(c: &mut Clause, w: &[&str], text: &str, predicate: impl FnOnce() -> usize) {
     match w {
         ["description", ..] => {}
         ["continue"] => c.continue_to = Some(Continue::Next),
@@ -357,9 +378,13 @@ fn clause_line(c: &mut Clause, w: &[&str], text: &str) {
             Ok(n) => c.continue_to = Some(Continue::Seq(n)),
             Err(_) => c.sets.push(SetAction::Unhandled(text.to_string())),
         },
-        ["match", rest @ ..] => c
-            .matches
-            .push(match_term(rest).unwrap_or_else(|| MatchTerm::Unhandled(text.to_string()))),
+        ["match", rest @ ..] => {
+            c.matches
+                .push(match_term(rest).unwrap_or_else(|| MatchTerm::Opaque {
+                    id: predicate(),
+                    text: text.to_string(),
+                }))
+        }
         ["set", rest @ ..] => c
             .sets
             .push(set_action(rest).unwrap_or_else(|| SetAction::Unhandled(text.to_string()))),
@@ -701,11 +726,11 @@ impl Reader<'_> {
             own.fill(&p);
         }
         for c in s.children() {
-            if let ["inherit", "peer", name] = words(c).as_slice() {
-                let key = format!("peer {name}");
+            if let ["inherit", kind @ ("peer" | "peer-session"), name] = words(c).as_slice() {
+                let key = format!("{kind} {name}");
                 if let Some(t) = self
                     .templates
-                    .get(&("peer".to_string(), (*name).to_string()))
+                    .get(&((*kind).to_string(), (*name).to_string()))
                     && !path.contains(&key)
                 {
                     path.push(key);
@@ -768,14 +793,18 @@ impl Reader<'_> {
         multihop: &mut Option<(u8, u32)>,
         ttl_gaps: &mut Vec<GapLine>,
     ) {
+        let mut inherited = Vec::new();
+        let mut bypass = None;
         for c in s.children() {
             let w = words(c);
             if let ["ebgp-multihop", value] = w.as_slice()
-                && path.is_empty()
                 && multihop.is_none()
                 && let Ok(ttl @ 2..=255) = value.parse::<u8>()
             {
                 *multihop = Some((ttl, c.first_line));
+            } else if w.as_slice() == ["disable-connected-check"] {
+                // A loopback peer on the adjacent router still uses TTL 1.
+                bypass = Some((1, c.first_line));
             } else if matches!(
                 w.as_slice(),
                 ["ebgp-multihop" | "ttl-security", ..]
@@ -793,9 +822,32 @@ impl Reader<'_> {
                     && !path.contains(&key)
                 {
                     path.push(key);
-                    self.session_gaps(t, path, gaps, multihop, ttl_gaps);
+                    let mut parent = None;
+                    self.session_gaps(t, path, gaps, &mut parent, ttl_gaps);
+                    if let Some(setting) = parent {
+                        inherited.push(setting);
+                    }
                     path.pop();
                 }
+            }
+        }
+        // A command on this neighbor or template overrides an inherited
+        // value irrespective of text order. Disabling the connected check
+        // alone does not reset a configured multihop TTL.
+        if multihop.is_none() {
+            for (ttl, line) in inherited {
+                if ttl == 1 {
+                    bypass.get_or_insert((ttl, line));
+                } else if let Some((previous, _)) = *multihop {
+                    if previous != ttl {
+                        ttl_gaps.push((format!("ebgp-multihop {ttl}"), (line, line)));
+                    }
+                } else {
+                    *multihop = Some((ttl, line));
+                }
+            }
+            if multihop.is_none() {
+                *multihop = bypass;
             }
         }
     }
@@ -929,14 +981,21 @@ pub fn read(
             ctx.scope(c, v, None, read, &mut out);
         }
     }
-    // Awareness is a global BGP setting on NX-OS.
-    let aware = out
+    // Both commands apply at the router level, across all VRFs.
+    let (aware, permit_undefined) = out
         .processes
         .iter()
         .find(|p| p.vrf == DEFAULT_VRF)
-        .and_then(|p| p.options.graceful_shutdown_aware);
+        .map(|p| {
+            (
+                p.options.graceful_shutdown_aware,
+                p.options.permit_undefined_policy,
+            )
+        })
+        .unwrap_or_default();
     for p in &mut out.processes {
         p.options.graceful_shutdown_aware = aware;
+        p.options.permit_undefined_policy = permit_undefined;
     }
     let mut gaps = Vec::new();
     for p in out.processes.iter_mut().filter(|p| p.vrf != DEFAULT_VRF) {
@@ -1407,6 +1466,24 @@ impl Scope<'_, '_> {
                         }
                     }
                 }
+                // The 10.6(3) command reference spells this "action" and
+                // the BGP guide "default-action". The negation restores deny.
+                [
+                    "undefined-policy",
+                    "any",
+                    "action" | "default-action",
+                    "permit",
+                ]
+                | [
+                    "no",
+                    "undefined-policy",
+                    "any",
+                    "action" | "default-action",
+                    "permit",
+                ] if top => {
+                    options.permit_undefined_policy = w[0] != "no";
+                    read.insert(c.first_line);
+                }
                 ["graceful-shutdown", "aware"] if top => {
                     options.graceful_shutdown_aware = Some(true);
                     read.insert(c.first_line);
@@ -1496,7 +1573,8 @@ impl Scope<'_, '_> {
                 }
             }
             let result = lowered(&p, n, asn, &af, file);
-            if !ttl_gaps.is_empty() {
+            let unresolved_ttl = !ttl_gaps.is_empty();
+            if unresolved_ttl {
                 let families = result.as_ref().map_or(&UNICAST[..], |nb| {
                     crate::bgp_config::transport_families(&p, nb)
                 });
@@ -1506,9 +1584,14 @@ impl Scope<'_, '_> {
             }
             match result {
                 Ok(mut nb) => {
+                    nb.connected_check_unknown |= unresolved_ttl;
                     if let Some((ttl, line)) = multihop {
                         read.insert(line);
-                        nb.ebgp_multihop = Some(ttl);
+                        if !unresolved_ttl
+                            && p.session_kind(&nb) == rsim_routing::bgp::SessionKind::Ebgp
+                        {
+                            nb.ebgp_multihop = Some(ttl);
+                        }
                         nb.spans.push(span(file, (line, line)));
                     }
                     p.neighbors.insert(nb.address, nb);
@@ -1643,6 +1726,36 @@ vrf context RED
     }
 
     #[test]
+    fn two_exact_match_lines_stay_distinct_unknown_terms() {
+        let config = "\
+route-map RM deny 10
+  match community FIRST_LIST exact-match
+route-map RM permit 20
+  match community SECOND_LIST exact-match
+";
+        for mask in [crate::nxos::mask as fn(&str) -> String, crate::iosxe::mask] {
+            for same in [false, true] {
+                let config = if same {
+                    config.replace("SECOND_LIST", "FIRST_LIST")
+                } else {
+                    config.to_string()
+                };
+                let doc = crate::stanza::read_indented(&config);
+                let set = policies(&doc, "n1/config".into(), &mask, &mut BTreeSet::new());
+                let result = run(&set, "RM", "203.0.113.0/24", &[64501]);
+                if same {
+                    assert_eq!(result, PolicyResult::Deny);
+                } else {
+                    assert!(matches!(result, PolicyResult::Unknown(_)));
+                }
+                let rendered = format!("{set:?} {result:?}");
+                assert!(rendered.contains("<secret>"));
+                assert!(!rendered.contains("FIRST_LIST") && !rendered.contains("SECOND_LIST"));
+            }
+        }
+    }
+
+    #[test]
     fn a_route_map_with_continue_sets_the_local_preference_and_reaches_its_target() {
         let (d, _) = lowered();
         let set = &d.processes[0].policy;
@@ -1695,6 +1808,29 @@ vrf context RED
             "{:?}",
             d.gaps
         );
+    }
+
+    #[test]
+    fn remove_private_as_is_inherited_from_a_session_template() {
+        let (d, _) = lowered_from(
+            "router bgp 64500
+  router-id 192.0.2.11
+  template peer-session EBGP
+    remote-as 64999
+    remove-private-as
+  neighbor 198.51.100.2
+    inherit peer-session EBGP
+    address-family ipv4 unicast
+  neighbor 198.51.100.6
+    inherit peer-session EBGP
+    remove-private-as replace-as
+    address-family ipv4 unicast
+",
+        );
+        let peers = &d.processes[0].neighbors;
+        let setting = |ip: &str| peers[&ip.parse::<IpAddr>().unwrap()].remove_private_as;
+        assert_eq!(setting("198.51.100.2"), RemovePrivateAs::Plain);
+        assert_eq!(setting("198.51.100.6"), RemovePrivateAs::ReplaceAs);
     }
 
     #[test]
@@ -2169,6 +2305,46 @@ router bgp 64500
     }
 
     #[test]
+    fn nxos_session_templates_supply_the_nearest_outbound_ttl_in_either_text_order() {
+        for (extra, expected) in [("", 2), ("    ebgp-multihop 9\n", 9)] {
+            for before in [true, false] {
+                let (prior, later) = if before { (extra, "") } else { ("", extra) };
+                let config = format!(
+                    "router bgp 64500
+  template peer-session DEFAULTS
+    ebgp-multihop 5
+  template peer-session REMOTE
+    inherit peer-session DEFAULTS
+    ebgp-multihop 2
+  neighbor 192.0.2.2
+    remote-as 64501
+{prior}    inherit peer-session REMOTE
+{later}    address-family ipv4 unicast
+  neighbor 192.0.2.3
+    remote-as 64501
+    inherit peer-session DEFAULTS
+    address-family ipv4 unicast
+"
+                );
+                let (d, read) = lowered_from(&config);
+                assert!(d.gaps.is_empty(), "{config} {:?}", d.gaps);
+                let p = &d.processes[0];
+                for (peer, ttl) in [("192.0.2.2", expected), ("192.0.2.3", 5)] {
+                    let n = &p.neighbors[&peer.parse::<IpAddr>().unwrap()];
+                    assert_eq!(n.ebgp_multihop, Some(ttl), "{config}");
+                    let line = config
+                        .lines()
+                        .position(|l| l.trim() == format!("ebgp-multihop {ttl}"))
+                        .unwrap() as u32
+                        + 1;
+                    assert!(read.contains(&line));
+                    assert!(n.spans.contains(&span("n1/config".into(), (line, line))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hop_limit_gaps_keep_the_command_source_and_possible_families() {
         let both = BTreeSet::from(UNICAST);
         for (af, families) in [
@@ -2183,6 +2359,7 @@ router bgp 64500
             for (inherited, duplicate, command) in [
                 (true, false, "ttl-security hops 1"),
                 (true, false, "ebgp-multihop 5"),
+                (true, false, "ebgp-multihop invalid"),
                 (false, true, "ebgp-multihop 7"),
                 (false, false, "no ttl-security hops 1"),
                 (false, false, "no ebgp-multihop 5"),
@@ -2213,6 +2390,21 @@ router bgp 64500
                 );
                 let line = config.lines().position(|s| s.trim() == command).unwrap() as u32 + 1;
                 let (d, read) = lowered_from(&config);
+                if command == "ebgp-multihop 5" {
+                    assert!(d.gaps.is_empty(), "{config} {:?}", d.gaps);
+                    assert!(read.contains(&line));
+                    let p = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+                    let n = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
+                    assert_eq!(n.ebgp_multihop, Some(5));
+                    assert_eq!(
+                        crate::bgp_config::transport_families(p, n)
+                            .iter()
+                            .copied()
+                            .collect::<BTreeSet<_>>(),
+                        families
+                    );
+                    continue;
+                }
                 assert_eq!(d.gaps.len(), 1, "{config} {:?}", d.gaps);
                 let gap = &d.gaps[0];
                 assert_eq!(gap.vrf, "RED");

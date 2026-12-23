@@ -1,9 +1,9 @@
 ---
 paths:
   - "crates/rsim-ingest/src/unifi/**"
-  - "crates/rsim-ingest/tests/unifi*.rs"
+  - "crates/rsim-ingest/tests/integration/pve_estate.rs"
   - "crates/rsim-ingest/tests/fixtures/unifi/**"
-  - "crates/rsim-ingest/tests/estate.rs"
+  - "crates/rsim-ingest/tests/integration/estate.rs"
 ---
 
 # `rsim-ingest`, UniFi

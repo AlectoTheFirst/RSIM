@@ -433,6 +433,33 @@ fn an_index_that_is_not_in_the_answer_is_no_such_step() {
 }
 
 #[test]
+fn unknown_topology_devices_reject_the_whole_cli_filter() {
+    let view = |devices: &str| {
+        rsim(&[
+            "leaf-spine",
+            "topology",
+            "--layer",
+            "physical",
+            "--device",
+            devices,
+            "--format",
+            "json",
+        ])
+    };
+    let one = view("leaf1");
+    assert!(one.status.success(), "{one:?}");
+    let graph = json_of(&one);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["nodes"][0]["id"], "leaf1");
+    for devices in ["missing", "leaf1,missing"] {
+        let output = view(devices);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(json_of(&output)["error"]["code"], "invalid_filter");
+    }
+    assert_eq!(json_of(&view("leaf1")), graph);
+}
+
+#[test]
 fn query_errors_give_the_error_object_and_exit_code_1() {
     let base = ["--destination.ip", "203.0.113.10"];
     let src = ["--source.ip", "198.51.100.7"];

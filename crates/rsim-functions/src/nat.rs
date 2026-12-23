@@ -442,11 +442,14 @@ fn nat_apply(
                             rebound.as_ref().unwrap_or(state),
                         );
                         // A shorter prefix preserves any upstream choice of host bits.
+                        let address = match side {
+                            Side::Source => HeaderField::SrcIp,
+                            Side::Destination => HeaderField::DstIp,
+                        };
                         if prefix == Prefix::host(prefix.addr()) {
-                            branch.state.fix_address(match side {
-                                Side::Source => HeaderField::SrcIp,
-                                Side::Destination => HeaderField::DstIp,
-                            });
+                            branch.state.fix_address(address);
+                        } else {
+                            branch.state.rewrite_pool_prefix(address, prefix.len());
                         }
                         branch
                     }

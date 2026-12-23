@@ -391,3 +391,61 @@ fn a_device_delivery_with_no_vrf_or_no_route_lookup_of_the_vrf_gives_a_reply_tha
         assert_eq!(r, Some(&ReplyResult::NotRun(why.to_string())));
     }
 }
+
+#[test]
+fn a_second_lookup_for_a_forwarded_prefix_does_not_replace_the_device_reply_table() {
+    // A redirect on a different network shares the VRF with the main table.
+    // The device itself replies over the connected LAN in the main table.
+    let mut b = TwinBuilder::new();
+    let r = Dev::new("r2", nxos());
+    b.add(r.ingress("eth0", "vrf", 1));
+    b.add(r.vrf(&[], "route", 2));
+    b.add(r.routes(
+        "default",
+        &[
+            ("10.1.0.1/32", RouteKind::Local, &[]),
+            (
+                "10.1.0.0/24",
+                RouteKind::Connected,
+                &[("eth0", None, "nexthop")],
+            ),
+            (
+                "192.0.2.0/24",
+                RouteKind::Static,
+                &[("eth1", None, "redirect")],
+            ),
+        ],
+        3,
+    ));
+    b.add(RouteLookup {
+        meta: r.meta("redirect", 6, 6),
+        ..r.routes("default", &[], 6)
+    });
+    b.add(r.nexthop(
+        &[("10.1.0.10", "eth0", Target::Endpoint("h1"))],
+        &["eth0"],
+        7,
+    ));
+    b.add(r.egress("eth0", EgressMode::Routed, None, 8));
+    add_host(&mut b, endpoint("h1", "10.1.0.10", fid("r2/in/eth0")));
+    let t = b.build().unwrap();
+    for a in answers(&t, &ping("10.1.0.1")) {
+        assert_eq!(
+            a.branches().map(|b| b.verdict).collect::<Vec<_>>(),
+            [&to_r2()]
+        );
+        let answer = reply(&a);
+        assert_eq!(
+            answer.branches().map(|b| b.verdict).collect::<Vec<_>>(),
+            [&to_h1()]
+        );
+        assert_eq!(functions(answer)[0][0], "r2/route");
+    }
+    for a in answers(&t, &ping("192.0.2.5")) {
+        assert_eq!(
+            a.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Drop
+        );
+        assert_eq!(functions(&a)[0].last().unwrap(), "r2/redirect");
+    }
+}

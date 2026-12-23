@@ -40,7 +40,7 @@ const DEVICE_SETTINGS: Rows = &[
     ("segments/*/bgp/neighbors/*/localIp", H, N),
     ("segments/*/bgp/neighbors/*/neighborTag", I, N),
     ("segments/*/vpn", H, N),
-    ("segments/*/vpn/enabled", H, N),
+    ("segments/*/vpn/enabled", I, N),
     ("segments/*/vpn/edgeToEdgeDetail", H, N),
     ("segments/*/vpn/edgeToEdgeDetail/vpnHubs", H, S),
     ("segments/*/vpn/backHaulEdges", H, S),
@@ -75,13 +75,45 @@ const DEVICE_SETTINGS: Rows = &[
     ("lan/networks/*/netmask", H, N),
     ("lan/networks/*/segmentId", H, N),
     ("lan/networks/*/disabled", H, N),
-    ("snmp", I, S),
+    ("snmp", H, N),
+    ("snmp/*", H, N),
+    ("snmp/*/enabled", H, N),
+    ("snmp/*/port", H, N),
+    ("snmp/*/portNumber", H, N),
+    ("snmp/*/allowAnyIp", H, N),
+    ("snmp/*/allowAnyIps", H, N),
+    ("snmp/*/allowedIps", H, S),
+    ("snmp/*/allowSelectedIp", H, S),
+    ("snmp/*/community", I, S),
 ];
+
+const WAN_FIELDS: Rows = &[
+    ("*/WAN/data/links/*/logicalId", H, N),
+    ("*/WAN/data/links/*/internalId", H, N),
+    ("*/WAN/data/links/*/name", H, N),
+    ("*/WAN/data/links/*/mode", H, N),
+    ("*/WAN/data/links/*/type", H, N),
+    ("*/WAN/data/links/*/isp", H, N),
+    ("*/WAN/data/links/*/nextHopIpAddress", H, N),
+    ("*/WAN/data/links/*/privateNetwork", H, S),
+    ("*/WAN/data/links/*/mplsNetwork", H, S),
+    ("*/WAN/data/links/*/upstreamMbps", I, N),
+    ("*/WAN/data/links/*/downstreamMbps", I, N),
+    ("*/WAN/data/links/*/MTU", H, N),
+    ("*/WAN/data/links/*/interfaces", H, S),
+    ("*/WAN/data/links/*/vlanId", H, N),
+];
+
+pub(super) fn wan_field(key: &str) -> bool {
+    WAN_FIELDS
+        .iter()
+        .any(|(path, _, _)| path.rsplit('/').next() == Some(key))
+}
 
 /// The fields of an `addressing` object.
 const ADDRESSING: Rows = &[
     ("", H, N),
-    ("type", H, N),
+    ("type", I, N),
     ("cidrIp", H, N),
     ("cidrPrefix", H, N),
     ("netmask", H, N),
@@ -100,7 +132,7 @@ const STATIC: Rows = &[
     ("*/subinterfaceId", H, N),
     ("*/cost", H, N),
     ("*/preferred", H, N),
-    ("*/advertise", H, N),
+    ("*/advertise", I, N),
     ("*/description", I, N),
 ];
 
@@ -119,11 +151,11 @@ const ROUTE_ACTION: Rows = &[
     ("", H, N),
     ("routePolicy", H, N),
     ("linkPolicy", H, N),
-    ("serviceGroup", H, N),
+    ("serviceGroup", I, N),
     ("wanlink", H, N),
     ("linkInternalLogicalId", H, N),
     ("interface", H, N),
-    ("vlanId", H, N),
+    ("vlanId", I, N),
     ("linkOuterDscpTag", H, N),
     ("linkInnerDscpTag", H, N),
     ("routeCfg", H, N),
@@ -132,7 +164,7 @@ const ROUTE_ACTION: Rows = &[
 
 /// The fields of the action of a business rule.
 const BUSINESS_ACTION: Rows = &[
-    ("routeType", H, N),
+    ("routeType", I, N),
     ("QoS", H, N),
     ("QoS/type", H, N),
     ("QoS/txScheduler", H, N),
@@ -196,16 +228,16 @@ const EXIT: Rows = &[
     ("*", H, N),
     ("*/type", H, N),
     ("*/exitType", H, N),
-    ("*/entity", H, N),
+    ("*/entity", I, N),
     ("*/state", H, N),
-    ("*/protocol", H, N),
-    ("*/routeType", H, N),
+    ("*/protocol", I, N),
+    ("*/routeType", I, N),
     ("*/cost", H, N),
     ("*/metric", H, N),
     ("*/segmentId", H, N),
     ("*/edgeId", H, N),
     ("*/edgeLogicalId", H, N),
-    ("*/interface", H, N),
+    ("*/interface", I, N),
     ("*/neighborIp", H, N),
     ("*/nextHopIp", H, N),
     ("*/filtered", H, N),
@@ -298,6 +330,9 @@ fn modules(t: &mut Table, base: &str, body: &str) {
 /// The classification table of a section.
 pub fn table(section: &str) -> Table {
     let mut t = Table::new(&[]);
+    if section == "edge_modules" {
+        add(&mut t, "", WAN_FIELDS);
+    }
     match section {
         "aggregates" => add(
             &mut t,
@@ -383,18 +418,18 @@ pub fn table(section: &str) -> Table {
                 ("*/*", I, S),
                 ("*/logicalId", H, N),
                 ("*/edgeState", H, N),
-                ("*/haState", H, N),
+                ("*/haState", I, N),
                 ("*/ha", H, N),
                 ("*/ha/data", H, N),
-                ("*/ha/data/haState", H, N),
+                ("*/ha/data/haState", I, N),
                 ("*/links", H, N),
                 ("*/links/*", H, N),
                 ("*/links/*/logicalId", H, N),
                 ("*/links/*/internalId", H, N),
                 ("*/links/*/state", H, N),
-                ("*/links/*/linkMode", H, N),
-                ("*/links/*/vpnState", H, N),
-                ("*/links/*/backupState", H, N),
+                ("*/links/*/linkMode", I, N),
+                ("*/links/*/vpnState", I, N),
+                ("*/links/*/backupState", I, N),
             ],
         ),
         "profiles" => {
@@ -475,19 +510,9 @@ pub fn table(section: &str) -> Table {
                 ("*/WAN/type", I, N),
                 ("*/WAN/data", H, N),
                 ("*/WAN/data/links", H, N),
+                ("*/WAN/data/networks", I, S),
+                ("*/controlPlane/data/routingConfiguration", I, S),
                 ("*/WAN/data/links/*", H, N),
-                ("*/WAN/data/links/*/logicalId", H, N),
-                ("*/WAN/data/links/*/internalId", H, N),
-                ("*/WAN/data/links/*/name", H, N),
-                ("*/WAN/data/links/*/mode", H, N),
-                ("*/WAN/data/links/*/type", H, N),
-                ("*/WAN/data/links/*/isp", H, N),
-                ("*/WAN/data/links/*/nextHopIpAddress", H, N),
-                ("*/WAN/data/links/*/privateNetwork", H, S),
-                ("*/WAN/data/links/*/mplsNetwork", H, S),
-                ("*/WAN/data/links/*/upstreamMbps", I, N),
-                ("*/WAN/data/links/*/downstreamMbps", I, N),
-                ("*/WAN/data/links/*/MTU", H, N),
                 ("*/controlPlane", H, N),
                 ("*/controlPlane/version", I, N),
                 ("*/controlPlane/type", I, N),

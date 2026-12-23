@@ -406,3 +406,26 @@ fn iosxe_and_iosxr_read_the_ipv6_summaries_into_the_scope_of_ipv6_unicast() {
     assert_eq!(s.outcome.scope, ipv4(&["default"]));
     assert!(s.outcome.detail.unwrap().contains("default ipv6-unicast"));
 }
+
+#[test]
+fn iosxr_policy_marker_does_not_change_the_session_state() {
+    let text = "\
+BGP router identifier 192.0.2.1, local AS number 64502
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+198.51.100.1      0 64501     120     118        7    0    0 01:02:03         5!
+198.51.100.2      0 64501       0       0        0    0    0 never          Idle!
+198.51.100.3      0 64501     120     118        7    0    0 01:02:03          0
+";
+    let s = bgp::iosxr(fresh(text), Answer::NotCollected);
+    let up = row(&s, "default", "198.51.100.1");
+    assert_eq!((up.established, up.prefixes_received), (true, Some(5)));
+    assert_eq!(up.span.first_line, 3);
+    let idle = row(&s, "default", "198.51.100.2");
+    assert_eq!((idle.established, idle.prefixes_received), (false, None));
+    assert_eq!(idle.state, "Idle!");
+    let empty = row(&s, "default", "198.51.100.3");
+    assert_eq!(
+        (empty.established, empty.prefixes_received),
+        (true, Some(0))
+    );
+}

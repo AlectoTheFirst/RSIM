@@ -383,6 +383,8 @@ fn frr_links(lsa: &Stanza, version: Version) -> Vec<RawLink> {
 fn frr_attached(lsa: &Stanza) -> Vec<String> {
     let Some(a) = lsa
         .get("attachedRouters")
+        // FRR 9.1 ospfd spells this key "attchedRouters" in network LSAs.
+        .or_else(|| lsa.get("attchedRouters"))
         .or_else(|| lsa.get("attachedRouter"))
     else {
         return Vec::new();
@@ -415,6 +417,7 @@ fn frr_lsa(
         Version::V2 => {
             r.lsid = first(lsa, &["lsId", "linkStateId"]);
             r.adv = first(lsa, &["advertisedRouter", "advertisingRouter"]);
+            r.virtual_link_endpoint = scalar(lsa, "vlEndpoint").is_some_and(|x| truthy(&x));
             r.seq = first(lsa, &["lsaSeqNumber", "sequenceNumber"]).map(|s| {
                 if s.starts_with("0x") {
                     s
@@ -426,7 +429,10 @@ fn frr_lsa(
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
             r.metric_type = first(lsa, &["metricType"]);
-            r.forwarding = first(lsa, &["forwardAddress", "forwardingAddress"]);
+            r.forwarding = first(
+                lsa,
+                &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
+            );
             r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x))
                 || first(lsa, &["options", "lsaOptions"])
@@ -479,11 +485,15 @@ fn frr_walk(
     file: &str,
     out: &mut Vec<RawLsa>,
 ) {
-    let adv_key = match version {
-        Version::V2 => "advertisedRouter",
-        Version::V3 => "advertisingRouter",
-    };
-    if s.get(adv_key).is_some() {
+    // FRR 9.1 ospfd/ospf_vty.c, show_ip_ospf_database_header.
+    // The per-type detail output uses the same advertisingRouter
+    // spelling as OSPFv3. Keep rows missing an ID for Build::add to
+    // diagnose, including malformed entries among other valid LSAs.
+    if s.get("advertisingRouter").is_some()
+        || s.get("linkStateId").is_some()
+        || version == Version::V2
+            && (s.get("advertisedRouter").is_some() || s.get("lsId").is_some())
+    {
         out.push(frr_lsa(s, version, vrf, area, iface, file));
         return;
     }
@@ -496,7 +506,17 @@ fn frr_walk(
         } else {
             area.clone()
         };
-        frr_walk(c, version, vrf, a, iface.clone(), file, out);
+        let n = out.len();
+        frr_walk(c, version, vrf, a.clone(), iface.clone(), file, out);
+        // An empty area has an empty LSA array. A scalar or an
+        // unreadable object in its place cannot establish absence.
+        if out.len() == n
+            && version == Version::V2
+            && (matches!(s.body, Body::Array(_))
+                || areas_object && !matches!(c.body, Body::Array(_)))
+        {
+            out.push(frr_lsa(c, version, vrf, a, iface.clone(), file));
+        }
     }
 }
 

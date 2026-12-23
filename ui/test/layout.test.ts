@@ -18,6 +18,7 @@ import {
   nameParts,
   notStated,
   answerNotes,
+  exitNotice,
   noteLabel,
   rewritesOf,
   ribNotChecked,
@@ -322,6 +323,18 @@ describe("the query fields", () => {
 });
 
 describe("answer notes", () => {
+  it("explains external handoffs even when only an unlisted path exits", () => {
+    const answer = golden("mini-enterprise").answer;
+    expect(exitNotice(answer)).toBeNull();
+    const part = answer.summary[0]!;
+    const result = { kind: "depends_on_path", verdict: null, verdict_kind: null, verdict_kinds: ["deliver", "exit"] };
+    const cut = { ...answer, summary: [{ ...part, result }], branches_cut: { listed: 1, total: 2 } };
+    const notice = "Delivery beyond the exit is unverified.";
+    expect(exitNotice(cut)).toBe(notice);
+    expect(exitNotice({ ...answer, replies: [{ ...answer.replies[0]!, answer: cut }] })).toBe(notice);
+    expect(exitNotice({ ...cut, summary: [{ ...part, result: { ...result, verdict_kinds: ["deliver", "unknown"] } }] })).toBeNull();
+  });
+
   it("gives the notes of a path answer as they are, and none for a set answer or a path answer with no notes", () => {
     const a = golden("mini-enterprise");
     expect(answerNotes({ ...a, notes: undefined })).toEqual([]);
@@ -335,4 +348,38 @@ describe("note label", () => {
     expect(noteLabel("defaults: dscp 0, ecn 0, no VLAN, tcp syn, source.port 49152-65535")).toBe("defaults");
     expect(noteLabel("no colon")).toBe("no colon");
   });
+});
+
+it("keeps the translation prefix visible in an address rewrite", () => {
+  for (const prefix of ["198.51.100.0/24", "10.1.0.0/16"]) {
+    expect(fieldText({ translated: prefix }, "destination.ip", true)).toEqual({
+      known: true, text: `translated to ${prefix}`,
+    });
+  }
+});
+
+it("keeps the deciding ACL cause and its source line separate from an unrelated deny", () => {
+  const a = golden("ecmp").answer;
+  const branch = a.branches[0]!;
+  for (const [kind, code, detail, line] of [
+    ["unknown", "match_unknown", "rule members not known: address group OFFICE", 6],
+    ["unknown", "match_unknown", "rule members not known: wildcard 192.0.2.0 0.0.255.0", 6],
+    ["unknown", "unhandled_stanza", "match option not supported: time-range, rule members not known: address group OFFICE", 6],
+    ["drop", "denied", "denied, ACL leaf1:acl:C rule C/30", 7],
+  ] as const) {
+    const reason = { code, detail };
+    const step: TraceStep = {
+      ...branch.steps[0]!, device: "leaf1", function: "leaf1/acl-in/Vlan30", reason, outcome: { kind },
+      provenance: [
+        { file: "leaf1/config@123", first_line: 5, last_line: 7 },
+        { file: "leaf1/config@123", first_line: line, last_line: line },
+      ],
+    };
+    const path = { ...branch, steps: [step], verdict: { kind, reason } };
+    const row = ladder({ ...a, branches: [path], replies: [] }, "function", FWD).rows[0]!;
+    expect(row.reason).toBe(detail);
+    expect(row.source).toBe(`config:${line}`);
+    expect(row.steps[0]!.reason.code).toBe(code);
+    expect(row.end).toBe(kind);
+  }
 });

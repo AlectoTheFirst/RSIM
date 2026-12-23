@@ -4492,3 +4492,272 @@ fn gateway_peer_reports_without_lldp() {
         }
     }
 }
+
+#[test]
+fn a_global_bpdu_guard_default_keeps_switch_ports_decided() {
+    for line in [
+        "spanning-tree portfast bpduguard default",
+        "spanning-tree pathcost method long",
+        "spanning-tree loopguard default",
+        "spanning-tree logging",
+    ] {
+        let config = String::from_utf8(acc1_clean()).unwrap().replace(
+            "spanning-tree extend system-id",
+            &format!("spanning-tree extend system-id\n{line}"),
+        );
+        let t = with_host(campus_with(config.as_bytes()));
+        let (verdict, steps) = only(&query(
+            &t,
+            "acc1",
+            "GigabitEthernet1/0/2",
+            "192.0.2.50",
+            "198.51.100.1",
+        ));
+        assert_eq!(verdict, VerdictKind::Deliver, "{line}: {steps:#?}");
+    }
+}
+
+#[test]
+fn an_iosxe_hsrp_router_with_equal_priority_does_not_preempt() {
+    let mut inputs = gateway_pairs();
+    for input in inputs.iter_mut().take(2) {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let row = &mut sections.get_mut("hsrp").unwrap().0;
+        let mut text = String::from_utf8(row.clone())
+            .unwrap()
+            .replace("110 P", "100  ");
+        if name == "acc1" {
+            *config = String::from_utf8(config.clone())
+                .unwrap()
+                .replace("192.0.2.1 255.", "192.0.2.3 255.")
+                .into_bytes();
+            text = text.replace("local           192.0.2.2", "192.0.2.2       local");
+        } else {
+            text = text.replace("local           192.0.2.2", "local           192.0.2.3");
+        }
+        *row = text.into_bytes();
+    }
+    for (priority, holder) in [(100, "acc2"), (101, "acc1")] {
+        let layers = [Layer::Source(SourcePatch::MergeSnippet {
+            device: "acc1".into(),
+            section: "config".into(),
+            text: format!("interface Vlan10\n standby 1 preempt\n standby 1 priority {priority}\n"),
+        })];
+        let e =
+            assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+        for d in ["acc1", "acc2", "acc3", "acc4"] {
+            assert!(
+                !e.notes[d]
+                    .iter()
+                    .any(|n| n.contains("active router not known")),
+                "{:?}",
+                e.notes[d]
+            );
+        }
+        // Inject on the switch being checked. The fixed host fixture
+        // attaches to acc1 only, even when acc2 is the incumbent.
+        let a = frame(e, holder, 10, GROUP_MAC);
+        assert!(owns_gateway(&a, holder), "{:?}", show(&a));
+    }
+}
+
+#[test]
+fn a_standby_attachment_and_two_active_routers_keep_the_gateway_internal() {
+    use rsim_ingest::collected::{NeighbourRow, RouteRow, row_span};
+    for dual in [false, true] {
+        let mut pair = gateway_pairs();
+        pair.truncate(2);
+        for (index, input) in pair.iter_mut().enumerate() {
+            let Input::Iosxe { name, sections, .. } = input else {
+                unreachable!()
+            };
+            let (state, active, standby) = match (dual, index) {
+                (true, _) => ("Active", "local", "unknown"),
+                (false, 0) => ("Standby", "192.0.2.2", "local"),
+                _ => ("Active", "local", "192.0.2.1"),
+            };
+            let text = format!(
+                "Interface   Grp  Pri P State   Active          Standby         Virtual IP\nVl10        1    100   {state:<7} {active:<15} {standby:<15} 192.0.2.126\n"
+            );
+            sections.insert("hsrp".into(), (text.into_bytes(), format!("{name}/hsrp")));
+        }
+        let a = frame(assemble(pair.clone()), "acc1", 10, GROUP_MAC);
+        assert_eq!(owns_gateway(&a, "acc1"), dual, "{:?}", show(&a));
+        if !dual {
+            assert!(
+                owns_gateway(&a, "acc2")
+                    || a.branches().all(|b| matches!(
+                        b.verdict.kind(),
+                        VerdictKind::Unknown | VerdictKind::Drop
+                    )),
+                "{:?}",
+                show(&a)
+            );
+        }
+        // A separate router learned a gateway MAC on its untraced WAN.
+        // No switch handoff is proven there. Its next hop can still be
+        // identified as internal even while both switches claim it.
+        for (ip, mac, kind) in [
+            ("192.0.2.126", GROUP_MAC, VerdictKind::Unknown),
+            ("192.0.2.125", "00:00:5e:00:53:ed", VerdictKind::Exit),
+        ] {
+            let mut inputs = pair.clone();
+            let mut collected = Collected::default();
+            collected.routes.push(RouteRow {
+                vrf: "default".into(),
+                prefix: "0.0.0.0/0".into(),
+                protocol: "static".into(),
+                selected: true,
+                next_hop: Some(ip.into()),
+                interface: Some("eth1".into()),
+                kind: Some("forward".into()),
+                active: Some(true),
+                distance: Some(1),
+                metric: Some(0),
+                span: row_span("wan", "routes", "b1", 0),
+            });
+            collected.neighbours.push(NeighbourRow {
+                interface: "eth1".into(),
+                ip: ip.into(),
+                mac: Some(mac.into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("wan", "neighbours", "b2", 0),
+            });
+            inputs.push(Input::Vyos{name:"wan".into(),file:"wan/config".into(),collected,
+                config:br#"{"interfaces":{"ethernet":{"eth0":{"address":["198.18.0.1/24"]},"eth1":{"address":["192.0.2.120/25"]}}}}"#.to_vec()});
+            let t = twin_of(assemble(inputs));
+            let (actual, steps) = only(&query(&t, "wan", "eth0", "198.18.0.4", "203.0.113.1"));
+            assert_eq!(actual, kind, "dual active {dual}, {ip}: {steps:?}");
+            assert!(has(&steps, "wan/out/eth1"), "{steps:?}");
+        }
+    }
+}
+
+/// IOS XE 17.x routers use 'lacp min-bundle'. A Catalyst uses
+/// 'port-channel min-links'. Both count active bundled links only.
+#[test]
+fn the_iosxe_lacp_minimum_withdraws_a_routed_channel_after_a_cable_loss() {
+    for (mode, minimum, failed) in [
+        ("active", " lacp min-bundle 2\n", true),
+        ("passive", " lacp min-bundle 2\n", true),
+        ("active", " port-channel min-links 2\n", true),
+        ("active", " lacp min-bundle 1\n", false),
+        ("on", "", false),
+    ] {
+        let config = format!(
+            "hostname edge
+ip routing
+interface Port-channel1
+{minimum} ip address 198.51.100.1 255.255.255.252
+ no shutdown
+!
+interface GigabitEthernet0/0/0
+ channel-group 1 mode {mode}
+ no shutdown
+!
+interface GigabitEthernet0/0/1
+ channel-group 1 mode {mode}
+ no shutdown
+!
+interface GigabitEthernet0/0/2
+ ip address 192.0.2.1 255.255.255.0
+ no shutdown
+!
+"
+        );
+        let interfaces = [
+            ("Port-channel1", 3),
+            ("GigabitEthernet0/0/0", 0),
+            ("GigabitEthernet0/0/1", 1),
+            ("GigabitEthernet0/0/2", 2),
+        ]
+        .map(|(name, n)| {
+            format!(
+                "{name} is up, line protocol is up (connected)
+  Hardware is Gigabit Ethernet, address is 0000.5e00.531{n} (bia 0000.5e00.531{n})
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            )
+        })
+        .join("");
+        let protocol = if mode == "on" { "-" } else { "LACP" };
+        let members = format!(
+            "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(RU)         {protocol}      Gi0/0/0(P)     Gi0/0/1(P)\n"
+        );
+        let rib = "Gateway of last resort is not set\n\nC        198.51.100.0/30 is directly connected, Port-channel1\nL        198.51.100.1/32 is directly connected, Port-channel1\nC        192.0.2.0/24 is directly connected, GigabitEthernet0/0/2\nL        192.0.2.1/32 is directly connected, GigabitEthernet0/0/2\n";
+        let input = xe(
+            "edge",
+            config.as_bytes(),
+            text_sections(
+                "edge",
+                &[
+                    ("interfaces", &interfaces),
+                    ("bundle_members", &members),
+                    ("rib_global", rib),
+                ],
+            ),
+        );
+        for loss in [false, true] {
+            let layers = if loss {
+                vec![Layer::link_down("edge:GigabitEthernet0/0/0").unwrap()]
+            } else {
+                vec![]
+            };
+            let e = assemble_scenario(
+                vec![input.clone()],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            assert_eq!(
+                e.channel_min_links
+                    .get(&("edge".into(), "Port-channel1".into()))
+                    .copied()
+                    .unwrap_or(1),
+                if failed { 2 } else { 1 },
+                "{mode} {minimum}"
+            );
+            let t = twin_of(e);
+            let ask = |dst| only(&query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst));
+            let (verdict, steps) = ask("198.51.100.1");
+            assert_eq!(
+                verdict,
+                if loss && failed {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Deliver
+                },
+                "{mode} {minimum} {steps:?}"
+            );
+            assert_eq!(ask("192.0.2.1").0, VerdictKind::Deliver);
+        }
+    }
+}
+
+#[test]
+fn iosxe_lldp_disabled_and_empty_differ_even_with_a_cdp_table() {
+    for (reply, comparable) in [
+        ("% LLDP is not enabled\n", false),
+        ("Total entries displayed: 0\n", true),
+    ] {
+        let mut sections = fixtures("edge1", "");
+        sections.insert(
+            "lldp".into(),
+            (reply.as_bytes().to_vec(), "edge1/lldp".into()),
+        );
+        let sum = summary_of("edge1", EDGE1, &sections);
+        assert!(sum.neighbour_protocols.contains("cdp"));
+        assert_eq!(sum.neighbour_protocols.contains("lldp"), comparable);
+        assert!(sum.neighbours.iter().all(|n| !n.span.file.contains("lldp")));
+    }
+}

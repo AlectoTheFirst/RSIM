@@ -407,7 +407,7 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
 
 /// The management traffic subject to Edge Access. Echo replies and ICMP
 /// errors have separate session semantics.
-fn access_matches(e: &Edge) -> [(&'static str, MatchFields); 5] {
+fn access_matches(e: &Edge) -> Vec<(&'static str, MatchFields, Option<u16>)> {
     use super::profile::{LOCAL_UI_PORT, SNMP_PORT, SSH_PORT};
     let web = match &e.firewall {
         Policy::Read(fw) => fw.local_ui_port,
@@ -423,29 +423,78 @@ fn access_matches(e: &Edge) -> [(&'static str, MatchFields); 5] {
         icmp_type: ValueCond::one(kind),
         ..MatchFields::any()
     };
-    [
-        ("localUi", service(PROTO_TCP, web)),
-        ("ssh", service(PROTO_TCP, Some(SSH_PORT))),
-        ("snmp", service(PROTO_UDP, Some(SNMP_PORT))),
-        ("icmp", echo(PROTO_ICMP, 8)),
-        ("icmp", echo(PROTO_ICMPV6, 128)),
-    ]
+    let mut matches = vec![
+        ("localUi", service(PROTO_TCP, web), web),
+        ("ssh", service(PROTO_TCP, Some(SSH_PORT)), Some(SSH_PORT)),
+        ("icmp", echo(PROTO_ICMP, 8), None),
+        ("icmp", echo(PROTO_ICMPV6, 128), None),
+    ];
+    let ports: BTreeSet<_> = e
+        .snmp
+        .iter()
+        .map(|a| a.port)
+        .chain([Some(SNMP_PORT)])
+        .collect();
+    for port in ports.into_iter().rev() {
+        matches.push(("snmp", service(PROTO_UDP, port), port));
+    }
+    matches
 }
 
 fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
     let mut rules = Vec::new();
-    for (name, fields) in access_matches(e) {
+    for (name, fields, port) in access_matches(e) {
         let within = RulePredicate::exact(fields.clone());
+        let agents: Vec<_> = e
+            .snmp
+            .iter()
+            .filter(|a| name == "snmp" && (a.port == port || a.port.is_none()))
+            .collect();
+        let managed = name == "snmp" && !e.snmp.is_empty();
+        // A missing Edge Access list cannot enable a disabled agent,
+        // restore a moved port, or admit a source that no agent accepts.
+        let possible = || {
+            let active = agents.iter().filter(|a| a.enabled != Some(false));
+            if !managed || active.clone().any(|a| a.any || a.incomplete) {
+                return Some(within.clone());
+            }
+            let ips: Vec<_> = active
+                .flat_map(|a| a.sources.iter().copied().map(Prefix::host))
+                .collect();
+            (!ips.is_empty()).then(|| {
+                RulePredicate::exact(MatchFields {
+                    src_ip: AddrCond::In(ips),
+                    ..fields.clone()
+                })
+            })
+        };
+        let deny = |span: &SourceSpan| {
+            let mut rule = FRule::new(
+                format!("{name} access denied"),
+                within.clone(),
+                RuleAction::Deny,
+            )
+            .with_span(span.clone());
+            if managed {
+                rule.spans.extend(e.snmp.iter().map(|a| a.span.clone()));
+            }
+            rule
+        };
         let setting = match &e.firewall {
             Policy::Read(fw) => fw.services.get(name).map(|service| (fw, service)),
             Policy::NotRead(_) => None,
         };
         let Some((fw, service)) = setting else {
-            rules.push(FRule::unhandled_within(
-                format!("{name} access not collected"),
-                within,
-                e.span.clone(),
-            ));
+            if let Some(bounds) = possible() {
+                rules.push(FRule::unhandled_within(
+                    format!("{name} access not collected"),
+                    bounds,
+                    e.span.clone(),
+                ));
+            }
+            if managed {
+                rules.push(deny(&e.span));
+            }
             continue;
         };
         let span = &service.span;
@@ -457,32 +506,79 @@ fn access_rules(e: &Edge) -> Vec<FRule<RuleAction>> {
             ));
             continue;
         }
-        if service.enabled == Some(true) && !service.allowed.is_empty() {
-            let from = MatchFields {
-                src_ip: AddrCond::In(service.allowed.iter().copied().map(Prefix::host).collect()),
-                ..fields
-            };
-            rules.push(
-                FRule::new(
-                    format!("{name} allowed source"),
-                    RulePredicate::exact(from),
-                    RuleAction::Permit,
-                )
-                .with_span(span.clone()),
-            );
+        let mut allowed = Vec::new();
+        let mut undecided = Vec::new();
+        if service.enabled == Some(true) {
+            for &ip in &service.allowed {
+                if !managed
+                    || agents.iter().any(|a| {
+                        a.enabled == Some(true)
+                            && a.port.is_some()
+                            && (a.any || a.sources.contains(&ip))
+                    })
+                {
+                    allowed.push(Prefix::host(ip));
+                } else if agents.iter().any(|a| {
+                    a.enabled != Some(false) && (a.any || a.incomplete || a.sources.contains(&ip))
+                }) {
+                    undecided.push(Prefix::host(ip));
+                }
+            }
         }
-        if service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete) {
+        let from = |ips| {
+            RulePredicate::exact(MatchFields {
+                src_ip: AddrCond::In(ips),
+                ..fields.clone()
+            })
+        };
+        if !allowed.is_empty() {
+            let mut rule = FRule::new(
+                format!("{name} allowed source"),
+                from(allowed),
+                RuleAction::Permit,
+            )
+            .with_span(span.clone());
+            rule.spans.extend(agents.iter().map(|a| a.span.clone()));
+            rules.push(rule);
+        }
+        if !undecided.is_empty() {
             rules.push(FRule::unhandled_within(
-                format!("{name} access incomplete"),
-                within,
+                "SNMP agent access incomplete",
+                from(undecided),
                 span.clone(),
             ));
-        } else {
-            rules.push(
-                FRule::new(format!("{name} access denied"), within, RuleAction::Deny)
-                    .with_span(span.clone()),
-            );
         }
+        if (service.enabled.is_none() || (service.enabled == Some(true) && service.incomplete))
+            && let Some(bounds) = possible()
+        {
+            rules.push(FRule::unhandled_within(
+                format!("{name} access incomplete"),
+                bounds,
+                span.clone(),
+            ));
+            if !managed {
+                continue;
+            }
+        }
+        rules.push(deny(span));
+    }
+    if let Policy::Read(fw) = &e.firewall
+        && fw
+            .local_ui_port
+            .is_some_and(|p| p != super::profile::LOCAL_UI_PORT)
+    {
+        rules.push(
+            FRule::new(
+                "web UI port moved",
+                RulePredicate::exact(MatchFields {
+                    protocol: ValueCond::one(PROTO_TCP),
+                    dst_port: PortCond::one(super::profile::LOCAL_UI_PORT),
+                    ..MatchFields::any()
+                }),
+                RuleAction::Deny,
+            )
+            .with_span(e.span.clone()),
+        );
     }
     rules
 }
@@ -560,6 +656,7 @@ type States = (
 /// A route of one prefix of a segment, with its place in the route order.
 struct Candidate {
     class: RouteClass,
+    cost: Option<i64>,
     route: Route,
 }
 
@@ -818,9 +915,9 @@ impl<'a> L<'a> {
             meta,
             tables,
             fallback: None,
-            local: Some(self.id("local")),
+            local: Some(self.id("edge-access")),
         });
-        self.local_access(&lan);
+        self.local_access();
         let meta = self.meta("deliver", self.span());
         self.add(DeviceDelivery { meta });
 
@@ -1087,6 +1184,7 @@ impl<'a> L<'a> {
                     .or_default()
                     .push(Candidate {
                         class: RouteClass::LocalConnected,
+                        cost: None,
                         route: Route::new(
                             RouteKind::Connected,
                             vec![self.nh(&i.name, None, self.lan_next(i))],
@@ -1108,11 +1206,25 @@ impl<'a> L<'a> {
             };
             cands.entry(st.prefix).or_default().push(Candidate {
                 class: st.class(),
+                cost: st.cost,
                 route,
             });
         }
         let mut own = 0;
         if let Some(t) = &ent.overlay {
+            for (p, segment, cause, span) in &t.incomplete {
+                if segment.is_none_or(|id| id == s.id) {
+                    cands.entry(*p).or_default().push(Candidate {
+                        class: RouteClass::NotKnown,
+                        cost: None,
+                        route: Route::unknown(
+                            RouteKind::Learned(RouteProtocol::Overlay),
+                            format!("preferred exit of {p}: {cause}"),
+                            vec![span.clone()],
+                        ),
+                    });
+                }
+            }
             for row in t.rows.iter().filter(|r| r.segment == s.id) {
                 if row.edge.as_deref() == Some(e.logical_id.as_str()) {
                     own += 1;
@@ -1127,6 +1239,7 @@ impl<'a> L<'a> {
                     };
                     cands.entry(row.prefix).or_default().push(Candidate {
                         class: row.class(&e.logical_id),
+                        cost: row.cost,
                         route: Route::unknown(kind, reason, spans),
                     });
                     continue;
@@ -1137,6 +1250,18 @@ impl<'a> L<'a> {
                         format!("edge {far_edge} not in the enterprise"),
                         spans,
                     ),
+                    Some(fe)
+                        if [e, fe].iter().any(|edge| {
+                            matches!(edge.modules, super::reader::Modules::Read { stale: true })
+                        }) =>
+                    {
+                        Route::unknown_with(
+                            kind,
+                            ReasonCode::NotCollected,
+                            "stale edge modules, overlay paths unavailable",
+                            spans,
+                        )
+                    }
                     Some(_) if lan => {
                         Route::unknown_with(kind, ReasonCode::NotCollected, LAN_LEARNED, spans)
                     }
@@ -1160,6 +1285,7 @@ impl<'a> L<'a> {
                 };
                 cands.entry(row.prefix).or_default().push(Candidate {
                     class: row.class(&e.logical_id),
+                    cost: row.cost,
                     route,
                 });
             }
@@ -1656,6 +1782,12 @@ impl<'a> L<'a> {
             .collect();
         let (states, paths, peer_spans) = self.states(far, &links);
         for ((l, fl, peer, transport), (state, state_reason)) in pairs.into_iter().zip(states) {
+            let (state, state_reason) =
+                if state != TunnelState::Down && (l.attachment_gap || fl.attachment_gap) {
+                    (TunnelState::NotCollected, Some(StateReason::Attachment))
+                } else {
+                    (state, state_reason)
+                };
             let far_link = format!("{far}:{}", fl.logical_id);
             let name = format!("vcmp/{}~{far_link}", l.logical_id);
             self.encaps
@@ -1705,6 +1837,11 @@ impl<'a> L<'a> {
             let links: Vec<_> = public.iter().map(|l| TunnelLinks::wan(l)).collect();
             let (states, paths, peer_spans) = self.states(&g.id, &links);
             for (l, (state, state_reason)) in public.iter().zip(states) {
+                let (state, state_reason) = if state != TunnelState::Down && (l.attachment_gap) {
+                    (TunnelState::NotCollected, Some(StateReason::Attachment))
+                } else {
+                    (state, state_reason)
+                };
                 let far_link = format!("gateway/{}", g.id);
                 let name = format!("vcmp/{}~{far_link}", l.logical_id);
                 self.encaps
@@ -2013,7 +2150,8 @@ impl<'a> L<'a> {
                     });
                     let name = format!("outbound/{}", r.id);
                     let outside = outside_host(r).filter(|_| {
-                        segment.is_some()
+                        r.matches.bounds.is_empty()
+                            && segment.is_some()
                             && fw.unknown_tail.is_none()
                             && a.outbound == Some(true)
                             && !a.invalid_scope
@@ -2099,6 +2237,13 @@ impl<'a> L<'a> {
         for l in self.wan.clone() {
             let iface = wan_iface(l);
             let (target, owner) = match self.refused(l) {
+                // A public WAN address can be the address after provider
+                // NAT. It identifies neither the gateway nor its owner.
+                // Keep this check off the separate VCMP underlay path.
+                None if l.gateway.is_none() && self.link(&iface).is_none() => {
+                    let why = format!("direct WAN gateway of {iface} not collected");
+                    (self.refused_target(&iface, &why, &l.spans), iface.clone())
+                }
                 Some((g, _)) => (
                     self.id(&format!("wan/unknown/{iface}")),
                     format!("gateway {g}"),
@@ -2127,7 +2272,8 @@ impl<'a> L<'a> {
             let iface = wan_iface(l);
             let meta = self.meta(&format!("exit/{iface}"), l.spans.clone());
             let link = self.link(&iface);
-            let exit = link.is_none().then_some(ExitMark::AccessLink);
+            let exit = (link.is_none() && l.gateway.is_some() && self.refused(l).is_none())
+                .then_some(ExitMark::AccessLink);
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
                 mtu: None,
@@ -2153,23 +2299,10 @@ impl<'a> L<'a> {
         )
     }
 
-    /// Only LAN ingress uses Edge Access at the segment's local route.
-    /// The WAN side checks plain packets before committing a session.
-    fn local_access(&mut self, lan: &[(&Interface, &EdgeSegment)]) {
-        let access = self.id("edge-access");
+    /// Local routes after LAN ingress or overlay decapsulation use the
+    /// same service settings as plain WAN traffic.
+    fn local_access(&mut self) {
         let object = ObjectId::new(format!("{}:firewall:services", self.e.device));
-        let lan_ports = lan.iter().map(|(i, _)| InterfaceId::new(&i.name)).collect();
-        let routes = vec![(
-            Some(lan_ports),
-            FRule::new("LAN ingress", RulePredicate::exact(Match::any()), access)
-                .with_span(self.e.span.clone()),
-        )];
-        self.add(PolicyRoute::new(
-            self.meta("local", self.span()),
-            object.clone(),
-            routes,
-            self.id("deliver"),
-        ));
         self.add(AclMatch {
             meta: self.meta("edge-access", self.span()),
             acl: object,
@@ -2191,9 +2324,10 @@ impl<'a> L<'a> {
             && fw.enabled != Some(false)
         {
             for r in fw.inbound.iter().chain(&fw.inbound_v6) {
-                if matches!(r.action.kind, Word::Known(InboundKind::OneToOneNat))
-                    && let Some(addr) = outside_host(r)
-                    && r.action.interface.is_some()
+                if matches!(
+                    r.action.kind,
+                    Word::Known(InboundKind::OneToOneNat | InboundKind::PortForwarding)
+                ) && let Some(addr) = outside_host(r)
                     && wan
                         .iter()
                         .any(|link| applies_to_wan(&r.action, &wan_iface(link)))
@@ -2360,12 +2494,14 @@ impl<'a> L<'a> {
     }
 
     /// The inbound rules of the firewall: port forwarding and 1:1 NAT of
-    /// the packets with no VCMP encapsulation, into the Global Segment. With
+    /// packets with no VCMP encapsulation into the selected LAN segment. With
     /// no inbound rule, the packets go to Edge Access. An enabled firewall
     /// denies other new packets that miss every configured inbound rule.
     fn inbound(&mut self) -> Option<FunctionId> {
         let e = self.e;
         let global = e.segments.iter().find(|s| s.global)?;
+        let mut segment_rules = Vec::new();
+        let mut targets = BTreeMap::new();
         let mut rules: Vec<FRule<NatAction>> = Vec::new();
         let mut scopes = Vec::new();
         match &e.firewall {
@@ -2373,11 +2509,19 @@ impl<'a> L<'a> {
                 rules.push(FRule::unhandled(format!("firewall, {r}"), e.span.clone()));
                 scopes.push(None);
             }
+            Policy::Read(fw) if fw.enabled == Some(false) => return None,
             Policy::Read(fw) => {
                 for r in fw.inbound.iter().chain(&fw.inbound_v6) {
                     let action = &r.action;
                     let mut eligible = inbound_action(action);
-                    if action.invalid_scope || action.segment.is_some_and(|id| id != global.id) {
+                    let segment = e
+                        .segments
+                        .iter()
+                        .find(|s| s.id == action.segment.unwrap_or(global.id));
+                    if action.invalid_scope
+                        || segment.is_none()
+                        || (action.interface.is_none() && outside_host(r).is_some())
+                    {
                         eligible = None;
                     }
                     let mut iface = action.interface.clone();
@@ -2392,7 +2536,23 @@ impl<'a> L<'a> {
                             eligible = None;
                         }
                     }
-                    scopes.push(iface.map(|i| BTreeSet::from([InterfaceId::new(i)])));
+                    let scope = iface.map(|i| BTreeSet::from([InterfaceId::new(i)]));
+                    // Classify the original tuple before looking up a session.
+                    // Preserve the order of every rule, including earlier
+                    // global rules that overlap an explicit LAN segment.
+                    let target = match segment {
+                        Some(s) if eligible.is_some() && s.id != global.id => {
+                            targets.insert(s.id, s);
+                            self.id(&format!("inbound/vrf/{}", s.id))
+                        }
+                        _ => self.id("inbound/vrf"),
+                    };
+                    segment_rules.push((
+                        scope.clone(),
+                        FRule::new(r.id.clone(), predicate(&r.matches), target)
+                            .with_span(r.span.clone()),
+                    ));
+                    scopes.push(scope);
                     match eligible {
                         Some(a) => rules.push(
                             FRule::new(r.id.clone(), predicate(&r.matches), a)
@@ -2417,24 +2577,21 @@ impl<'a> L<'a> {
                 }
             }
         }
-        if rules.is_empty() {
-            return None;
-        }
         if matches!(&e.firewall, Policy::Read(fw) if fw.enabled != Some(false)) {
-            // The configured translations have priority. Only a service
-            // on an address of the edge can pass the inbound default.
-            for (name, mut fields) in access_matches(e) {
-                fields.dst_ip = self.wan_addresses();
-                rules.push(
-                    FRule::new(
-                        format!("local {name}"),
-                        RulePredicate::exact(fields),
-                        NatAction::NoTranslate,
-                    )
-                    .with_span(e.span.clone()),
-                );
-                scopes.push(None);
-            }
+            // The inbound firewall applies to transit. After explicit
+            // translations, the edge's own addresses go to Edge Access.
+            rules.push(
+                FRule::new(
+                    "local edge",
+                    RulePredicate::exact(MatchFields {
+                        dst_ip: self.wan_addresses(),
+                        ..MatchFields::any()
+                    }),
+                    NatAction::NoTranslate,
+                )
+                .with_span(e.span.clone()),
+            );
+            scopes.push(None);
             rules.push(
                 FRule::new(
                     "inbound default",
@@ -2444,6 +2601,9 @@ impl<'a> L<'a> {
                 .with_span(e.span.clone()),
             );
             scopes.push(None);
+        }
+        if rules.is_empty() {
+            return None;
         }
         let meta = self.meta("inbound/vrf", self.span());
         self.add(VrfSelection {
@@ -2488,7 +2648,30 @@ impl<'a> L<'a> {
             next: self.id("route"),
             keep_untranslated: true,
         });
-        Some(self.id("inbound/vrf"))
+        if targets.is_empty() {
+            return Some(self.id("inbound/vrf"));
+        }
+        for (id, segment) in targets {
+            let session = format!("inbound/session/{id}");
+            self.add(VrfSelection {
+                meta: self.meta(&format!("inbound/vrf/{id}"), self.span()),
+                by_interface: BTreeMap::new(),
+                default_vrf: Some(vrf_of(segment)),
+                next: self.id(&session),
+            });
+            self.add(SessionLookup {
+                meta: self.meta(&session, self.span()),
+                next: self.id("inbound/dnat"),
+                states: super::profile::session_states(self.segment_stateful(segment)),
+            });
+        }
+        self.add(PolicyRoute::new(
+            self.meta("inbound/segment", self.span()),
+            ObjectId::new(format!("{}:firewall:inbound", e.device)),
+            segment_rules,
+            self.id("inbound/vrf"),
+        ));
+        Some(self.id("inbound/segment"))
     }
 }
 
@@ -2514,8 +2697,7 @@ fn outside_host(r: &Rule<Inbound>) -> Option<IpAddr> {
     let [AddrEntry::Prefix(p)] = entries.as_slice() else {
         return None;
     };
-    (r.matches.bounds.is_empty() && *p == Prefix::host(p.addr()) && p.is_ipv4() == inside.is_ipv4())
-        .then_some(p.addr())
+    (*p == Prefix::host(p.addr()) && p.is_ipv4() == inside.is_ipv4()).then_some(p.addr())
 }
 
 /// The translation of an inbound rule: port forwarding to the LAN address
@@ -2545,10 +2727,23 @@ fn inbound_action(a: &Inbound) -> Option<NatAction> {
 /// candidates of the same place. A pair of candidates whose order is not
 /// known gives a route whose packets are unknown.
 fn winner(p: Prefix, cs: &[Candidate]) -> Route {
+    // Route class comes first. Within a class, compare advertised
+    // metrics before joining equal-cost next hops.
+    let compare = |a: &Candidate, b: &Candidate| {
+        let rank = order((p, a.class), (p, b.class))?;
+        if rank != Ordering::Equal || a.class != b.class {
+            return Some(rank);
+        }
+        match (a.cost, b.cost) {
+            (Some(x), Some(y)) => Some(x.cmp(&y)),
+            (None, None) => Some(Ordering::Equal),
+            _ => None,
+        }
+    };
     let beaten = |i: usize| {
         cs.iter()
             .enumerate()
-            .any(|(j, o)| j != i && order((p, o.class), (p, cs[i].class)) == Some(Ordering::Less))
+            .any(|(j, o)| j != i && compare(o, &cs[i]) == Some(Ordering::Less))
     };
     let best: Vec<&Candidate> = cs
         .iter()
@@ -2561,10 +2756,9 @@ fn winner(p: Prefix, cs: &[Candidate]) -> Route {
         return one.route.clone();
     }
     let equal = !best.is_empty()
-        && best.iter().all(|a| {
-            best.iter()
-                .all(|b| order((p, a.class), (p, b.class)) == Some(Ordering::Equal))
-        });
+        && best
+            .iter()
+            .all(|a| best.iter().all(|b| compare(a, b) == Some(Ordering::Equal)));
     if !equal {
         let spans = cs.iter().flat_map(|c| c.route.spans.clone()).collect();
         return Route::unknown(

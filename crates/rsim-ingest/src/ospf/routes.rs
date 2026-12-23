@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rsim_core::Prefix;
 use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
 use rsim_routing::bgp::OspfRouteType;
+use rsim_routing::ospf::build::{ProcessKey, RouterInput};
 use rsim_routing::ospf::{
     Body, Calculation, Database, GapReach, LinkKind, LsaType, OspfProfile, PathType, RouterId,
     Version, compute, compute_all, mask_len, threads_for,
@@ -128,9 +129,252 @@ fn db_prefixes(
     reach: &GapReach,
     gap_area: Option<rsim_routing::ospf::AreaId>,
 ) -> Vec<(Prefix, rsim_core::SourceSpan)> {
+    prefixes_matching(db, reach, gap_area, false)
+}
+
+/// Cost evidence for a single flooding area. The key distinguishes parallel
+/// links of one advertiser, including OSPFv3 interface IDs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MetricKey {
+    lsa: rsim_routing::ospf::LsaKey,
+    kind: LinkKind,
+    id: std::net::Ipv4Addr,
+    data: Option<std::net::Ipv4Addr>,
+    interface: Option<u32>,
+    neighbor: Option<u32>,
+}
+
+impl MetricKey {
+    fn new(lsa: rsim_routing::ospf::LsaKey, link: &rsim_routing::ospf::RouterLink) -> Self {
+        Self {
+            lsa,
+            kind: link.kind,
+            id: link.id,
+            data: link.data,
+            interface: link.interface_id,
+            neighbor: link.neighbor_interface_id,
+        }
+    }
+}
+
+type Metrics = BTreeMap<MetricKey, u32>;
+
+fn metrics(db: &Database, area: rsim_routing::ospf::AreaId) -> Metrics {
+    let mut out = Metrics::new();
+    for lsa in db
+        .iter_lsas()
+        .filter(|l| !l.expired() && l.area == Some(area))
+    {
+        if let Body::Router { links } = &lsa.body {
+            for link in links {
+                out.insert(MetricKey::new(lsa.key(), link), link.metric);
+            }
+        }
+    }
+    out
+}
+
+/// Each distinct collected set of conflicting metrics is a separate
+/// hypothesis. Never compose conflicting observations into a third graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CostGuard {
+    base: Metrics,
+    alternatives: BTreeSet<Metrics>,
+}
+
+impl CostGuard {
+    pub(crate) fn compare(
+        &mut self,
+        area: rsim_routing::ospf::AreaId,
+        configured: &Database,
+        observed: &Database,
+    ) {
+        let base = metrics(configured, area);
+        let mut delta = metrics(observed, area);
+        delta.retain(|key, cost| base.get(key).is_some_and(|old| *old != *cost));
+        if !delta.is_empty() {
+            self.base = base;
+            self.alternatives.insert(delta);
+        }
+    }
+}
+
+/// Test cost disagreements on a private rebuild of the edited graph. An
+/// ABR can change a summary even if the receiving router has no changed
+/// links. Only the conflicting winners are returned to the forwarding
+/// guard. No alternate route or LSA is installed in the scenario.
+pub(crate) fn check_costs(
+    devices: &mut BTreeMap<String, crate::scenario::DeviceScenario>,
+    input: &BTreeMap<String, RouterInput>,
+    built: &BTreeMap<ProcessKey, &Database>,
+) {
+    // All members of the same flooding area share one set of observations.
+    let mut groups = BTreeMap::new();
+    for (device, scenario) in devices.iter() {
+        for (vrf, scope) in scenario.ospf_differs.iter() {
+            let Some(scope) = scope else {
+                continue;
+            };
+            let (Some((version, process)), Some(area)) = (&scope.process, scope.area) else {
+                continue;
+            };
+            if !scope.costs.alternatives.is_empty() {
+                groups
+                    .entry((area, scope.costs.clone()))
+                    .or_insert_with(Vec::new)
+                    .push((device.clone(), vrf.clone(), *version, process.clone()));
+            }
+        }
+    }
+    for ((area, guard), members) in groups {
+        let area_dbs: Vec<_> = members
+            .iter()
+            .filter_map(|key| built.get(key).map(|db| (key, *db)))
+            .collect();
+        if !area_dbs.iter().any(|(_, db)| {
+            metrics(db, area)
+                .iter()
+                .any(|(key, value)| guard.base.get(key).is_some_and(|cost| value < cost))
+        }) {
+            continue;
+        }
+        for delta in &guard.alternatives {
+            let mut probe = input.clone();
+            let mut adjusted = false;
+            for (key, db) in &area_dbs {
+                let Some(root) = db.router_id else {
+                    continue;
+                };
+                let Some(router) = probe.get_mut(&key.0) else {
+                    continue;
+                };
+                let Some(process) = router
+                    .config
+                    .processes
+                    .iter_mut()
+                    .find(|p| p.vrf == key.1 && p.version == key.2 && p.process == key.3)
+                else {
+                    continue;
+                };
+                for (metric, cost) in delta {
+                    if metric.lsa.adv_router != root {
+                        continue;
+                    }
+                    // The configuration of the scenario takes precedence
+                    // where its cost has changed since the base.
+                    let Some(link) = db.interfaces.iter().find(|f| {
+                        f.area == Some(area)
+                            && f.cost.as_ref() == guard.base.get(metric)
+                            && metric.on(f)
+                    }) else {
+                        continue;
+                    };
+                    if let Some(iface) = process
+                        .interfaces
+                        .iter_mut()
+                        .find(|i| i.name == link.name && i.area == area)
+                    {
+                        iface.cost = Some(*cost);
+                        adjusted = true;
+                    }
+                }
+            }
+            if !adjusted {
+                continue;
+            }
+            let alternate = rsim_routing::ospf::build::build(&probe);
+            for (key, db) in built {
+                let Some(scenario) = devices.get_mut(&key.0) else {
+                    continue;
+                };
+                if !scenario.ospf_differs.iter().any(|(vrf, s)| {
+                    vrf == &key.1
+                        && s.as_ref().is_some_and(|scope| {
+                            scope
+                                .process
+                                .as_ref()
+                                .is_some_and(|(version, name)| *version == key.2 && name == &key.3)
+                        })
+                }) {
+                    continue;
+                }
+                let (Some(root), Some(other), Some(router)) = (
+                    db.router_id,
+                    alternate.databases.get(key),
+                    input.get(&key.0),
+                ) else {
+                    continue;
+                };
+                let profile = OspfProfile::of(router.platform);
+                let primary = compute(db, root, &profile);
+                let trial = compute(other, root, &profile);
+                let by_prefix: BTreeMap<_, _> =
+                    trial.routes.iter().map(|r| (r.prefix, r)).collect();
+                for route in &primary.routes {
+                    if matches!(route.path_type, PathType::IntraArea | PathType::InterArea)
+                        && by_prefix.get(&route.prefix).is_none_or(|other| {
+                            other.next_hops != route.next_hops
+                                || other.path_type != route.path_type
+                                || other.unknown != route.unknown
+                        })
+                    {
+                        Arc::make_mut(&mut scenario.ospf_cost_conflicts)
+                            .entry(key.1.clone())
+                            .or_default()
+                            .insert(route.prefix);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl MetricKey {
+    fn on(&self, iface: &rsim_routing::ospf::Interface) -> bool {
+        if let Some(id) = self.interface {
+            return iface.interface_id == Some(id);
+        }
+        if self.kind == LinkKind::Stub {
+            let Some(len) = self.data.and_then(mask_len) else {
+                return false;
+            };
+            let network = Prefix::new(IpAddr::V4(self.id), len);
+            return iface
+                .address
+                .is_some_and(|(ip, bits)| bits == Some(len) && network.contains(ip));
+        }
+        self.data
+            .is_some_and(|address| iface.address.is_some_and(|(a, _)| a == IpAddr::V4(address)))
+    }
+}
+
+/// A non-backbone area contributes its own networks to summary routes.
+/// The backbone also carries summaries received from other areas.
+pub(crate) fn summary_sources(
+    db: &Database,
+    area: rsim_routing::ospf::AreaId,
+) -> impl Iterator<Item = Prefix> {
+    prefixes_matching(db, &GapReach::All, Some(area), true)
+        .into_iter()
+        .map(|(prefix, _)| prefix)
+}
+
+fn prefixes_matching(
+    db: &Database,
+    reach: &GapReach,
+    gap_area: Option<rsim_routing::ospf::AreaId>,
+    summary: bool,
+) -> Vec<(Prefix, rsim_core::SourceSpan)> {
     let mut out = Vec::new();
     for lsa in db.iter_lsas() {
         if lsa.expired() {
+            continue;
+        }
+        if summary
+            && (matches!(lsa.lsa_type, LsaType::External | LsaType::NssaExternal)
+                || (lsa.lsa_type == LsaType::Summary
+                    && !lsa.area.is_some_and(|a| a.is_unspecified())))
+        {
             continue;
         }
         let area_match = gap_area.is_none() || lsa.area.is_none() || lsa.area == gap_area;
@@ -225,6 +469,7 @@ fn assemble(
                         GapReach::Prefixes(affected) => {
                             let spans: Vec<_> = db
                                 .iter_lsas()
+                                .chain(db.beyond.iter().flat_map(|store| store.lsas().values()))
                                 .filter(|l| {
                                     l.lsa_type == LsaType::Router && l.adv_router == gap.lsid
                                 })
@@ -463,7 +708,8 @@ impl OspfRoutes {
     }
 
     /// The prefixes of the computed routes of the VRF `vrf` in an area of
-    /// `differs`, and of each external route when `differs` has the VRF.
+    /// `differs`, of summaries that could cross that area, and of
+    /// each external route when `differs` has the VRF.
     pub fn in_areas(
         &self,
         differs: &crate::scenario::OspfDiffers,
@@ -484,7 +730,20 @@ impl OspfRoutes {
                     for route in &calc.routes {
                         let external =
                             matches!(route.path_type, PathType::External1 | PathType::External2);
+                        // A type 3's area is where the ABR flooded it. The
+                        // advertised cost can depend on a different area.
+                        let summary = route.path_type == PathType::InterArea
+                            && scope.as_ref().is_some_and(|s| {
+                                // Prefixes sort by address, then length. The
+                                // first at or after this summary is the first
+                                // possible covered source.
+                                s.summary_prefixes
+                                    .range(route.prefix..)
+                                    .next()
+                                    .is_some_and(|net| route.prefix.contains(net.addr()))
+                            });
                         if external
+                            || summary
                             || route.area.is_some()
                                 && route.area == scope.as_ref().and_then(|s| s.area)
                         {
@@ -495,6 +754,20 @@ impl OspfRoutes {
             }
         }
         out
+    }
+
+    /// The selected metric when a single process computes the route.
+    pub(crate) fn metric(&self, prefix: Prefix) -> Option<u32> {
+        let version = if prefix.is_ipv4() {
+            Version::V2
+        } else {
+            Version::V3
+        };
+        let [(calc, index)] = self.0.by_prefix.get(&version)?.get(&prefix)?.as_slice() else {
+            return None;
+        };
+        let route = &self.0.by_version.get(&version)?.as_ref().ok()?[*calc].routes[*index];
+        route.unknown.is_none().then_some(route.metric)
     }
 
     /// The metric of each computed route of each version that is computed,

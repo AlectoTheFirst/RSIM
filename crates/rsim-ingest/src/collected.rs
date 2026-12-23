@@ -457,9 +457,33 @@ pub struct MacRow {
     pub span: SourceSpan,
 }
 
+/// Collection state is separate from row validity. Partial extracts can
+/// still provide complete paths for individual prefixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    Partial,
+    Stale,
+    Missing,
+    Absent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionHealth {
+    pub state: Freshness,
+    pub collected_at: Option<u64>,
+    pub blob: Option<String>,
+}
+
 /// The collected state of one device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collected {
+    pub sections: BTreeMap<String, SectionHealth>,
+    /// Only a fresh version observation may select a NAT generator.
+    pub vyos_version: Option<(String, SourceSpan)>,
+    /// Historical addresses can disqualify an external gateway. Never add
+    /// these addresses to an interface, route, or active ownership table.
+    pub retained_addresses: BTreeSet<IpAddr>,
     pub addresses: Vec<AddressRow>,
     /// The routes. Empty if the device has no collected RIB.
     pub routes: Vec<RouteRow>,
@@ -485,6 +509,8 @@ pub struct Collected {
     /// The LLDP neighbours of a VyOS router from its section `lldp`, or
     /// the error of a section that is not read. `None` with no section.
     pub lldp: Option<Result<Vec<crate::links::Neighbour>, String>>,
+    /// Discovery protocol per row when lldpd receives other protocols.
+    pub lldp_via: BTreeMap<SourceSpan, &'static str>,
     /// The OSPF databases of the device, if its vendor reads OSPF.
     pub ospf: Option<crate::ospf::DeviceOspf>,
 }
@@ -791,7 +817,10 @@ impl<'a> Cols<'a> {
 /// True if the gate of the interface `gate` applies to the interface
 /// `iface`: the same interface, or a sub-interface `<gate>.<tag>`.
 pub fn gates_interface(gate: &str, iface: &str) -> bool {
-    gate == iface || iface.split_once('.').is_some_and(|(p, _)| p == gate)
+    gate == iface
+        || iface
+            .strip_prefix(gate)
+            .is_some_and(|tail| tail.starts_with('.'))
 }
 
 /// A row of a table, or the row with no value in a required column.
@@ -836,7 +865,7 @@ fn rows<T>(
     table: &TableSchema,
     only: Option<&str>,
     words: &mut Words,
-    f: impl Fn(&mut Cols, &mut Words) -> Result<Vec<T>, StoreError>,
+    mut f: impl FnMut(&mut Cols, &mut Words) -> Result<Vec<T>, StoreError>,
 ) -> Result<BTreeMap<String, Vec<T>>, StoreError> {
     let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
     let keep = |d: &str| only.is_none_or(|x| x == d);
@@ -852,30 +881,21 @@ fn rows<T>(
 /// Interface identifiers and potential gateway addresses of devices whose
 /// configuration failed to refresh. Historical rows only identify where
 /// the trace must stop. No routes, status or MACs come from these rows.
-pub(crate) fn retained_ports(
-    store: &Store,
-    snapshot: &Snapshot,
-    devices: &mut BTreeMap<String, crate::estate::Unavailable>,
+fn retain_identity(
+    cols: &mut Cols,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
 ) -> Result<(), StoreError> {
-    if devices.is_empty() {
+    let Some(device) = unavailable.get_mut(cols.device) else {
         return Ok(());
-    }
-    for table in [&ADDRESSES, &LINKS] {
-        for (d, batch) in store.read_table_of(snapshot, table, |n| devices.contains_key(n))? {
-            let Some(device) = devices.get_mut(&d) else {
-                continue;
-            };
-            let mut cols = Cols::new(&batch, &d, table.name)?;
-            let ports = cols.text("interface")?;
-            let prefixes = cols.text("prefix")?;
-            for i in 0..batch.num_rows() {
-                if let Some(port) = ports.get(i) {
-                    device.port(port, cols.span(i));
-                }
-                if let Some(prefix) = prefixes.get(i) {
-                    device.address(prefix);
-                }
-            }
+    };
+    let ports = cols.text("interface")?;
+    let prefixes = cols.text("prefix")?;
+    for i in 0..cols.batch.num_rows() {
+        if let Some(port) = ports.get(i) {
+            device.port(port, cols.span(i));
+        }
+        if let Some(prefix) = prefixes.get(i) {
+            device.address(prefix);
         }
     }
     Ok(())
@@ -1009,6 +1029,7 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreEr
     let mut out = Vec::with_capacity(c.batch.num_rows());
     for i in 0..c.batch.num_rows() {
         if c.is_stale(i) {
+            out.push(Err(c.unread(interface.get(i).map(|name| w.get(name)), i)));
             continue;
         }
         let Some(n) = interface.get(i) else {
@@ -1077,27 +1098,82 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError
 
 /// Reads the collected state of a device at a snapshot.
 pub fn read(store: &Store, snapshot: &Snapshot, device: &str) -> Result<Collected, StoreError> {
-    let mut all = collect(store, snapshot, Some(device))?;
+    let mut all = collect(store, snapshot, Some(device), &mut BTreeMap::new())?;
     Ok(all.remove(device).unwrap_or_default())
 }
 
 /// Reads the collected state of each device at a snapshot. Each table is
-/// read once. A device with none of the tables has no entry.
+/// read once. A router with no rows retains its section health.
 pub fn read_all(
     store: &Store,
     snapshot: &Snapshot,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
-    collect(store, snapshot, None)
+    collect(store, snapshot, None, &mut BTreeMap::new())
+}
+
+/// Share the estate's table scan with the historical identity reader.
+/// Only port names and potential addresses survive a failed configuration.
+pub(crate) fn read_for_estate(
+    store: &Store,
+    snapshot: &Snapshot,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
+) -> Result<BTreeMap<String, Collected>, StoreError> {
+    collect(store, snapshot, None, unavailable)
 }
 
 fn collect(
     store: &Store,
     snapshot: &Snapshot,
     only: Option<&str>,
+    unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
     let mut out: BTreeMap<String, Collected> = BTreeMap::new();
     let mut w = Words::default();
-    for (d, v) in rows(store, snapshot, &ADDRESSES, only, &mut w, address_rows)? {
+    for (device, manifest) in &snapshot.devices {
+        if only.is_some_and(|d| d != device)
+            || !crate::scenario::VENDORS.contains(&manifest.vendor.as_str())
+        {
+            continue;
+        }
+        let col = out.entry(device.clone()).or_default();
+        for entry in &manifest.sections {
+            let state = match entry.status {
+                SectionStatus::Fresh if entry.partial() => Freshness::Partial,
+                SectionStatus::Fresh => Freshness::Fresh,
+                SectionStatus::Old { .. } => Freshness::Stale,
+                SectionStatus::Missing { .. } => Freshness::Missing,
+                SectionStatus::Absent { .. } => Freshness::Absent,
+            };
+            col.sections.insert(
+                entry.name.clone(),
+                SectionHealth {
+                    state,
+                    collected_at: entry.collected_at,
+                    blob: entry.blob.map(|b| b.to_string()),
+                },
+            );
+        }
+    }
+    let addresses = |c: &mut Cols<'_>, w: &mut Words| {
+        retain_identity(c, unavailable)?;
+        if !c.stale.is_empty() {
+            let prefixes = c.text("prefix")?;
+            let col = out.entry(c.device.to_string()).or_default();
+            for i in 0..c.batch.num_rows() {
+                if c.is_stale(i)
+                    && let Some(prefix) = prefixes.get(i)
+                    && let Some(ip) = prefix
+                        .split('/')
+                        .next()
+                        .and_then(|a| a.parse::<IpAddr>().ok())
+                {
+                    col.retained_addresses.insert(ip);
+                }
+            }
+        }
+        address_rows(c, w)
+    };
+    for (d, v) in rows(store, snapshot, &ADDRESSES, only, &mut w, addresses)? {
         let c = out.entry(d).or_default();
         split(v, &mut c.addresses, &mut c.unread_rows);
     }
@@ -1121,7 +1197,11 @@ fn collect(
         let c = out.entry(d).or_default();
         split(v, &mut c.neighbours, &mut c.unread_rows);
     }
-    for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, link_rows)? {
+    let links = |c: &mut Cols<'_>, w: &mut Words| {
+        retain_identity(c, unavailable)?;
+        link_rows(c, w)
+    };
+    for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, links)? {
         let col = out.entry(d).or_default();
         let mut links = Vec::new();
         split(v, &mut links, &mut col.unread_rows);

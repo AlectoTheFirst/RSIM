@@ -305,6 +305,8 @@ pub struct Summary {
     pub neighbour_section: bool,
     /// The discovery protocols with a readable section, including empty tables.
     pub neighbour_protocols: BTreeSet<&'static str>,
+    /// Wire protocols for records where the collector can combine several.
+    pub discovery_via: BTreeMap<SourceSpan, &'static str>,
     /// The ports whose neighbour record is an uplink record.
     pub uplink_records: BTreeSet<String>,
     /// The chassis MAC of the device in its LLDP frames.
@@ -397,6 +399,8 @@ pub struct Summary {
     pub descriptions: BTreeMap<String, (String, SourceSpan)>,
     /// The Fabric ports of a provider device.
     pub fabric_ports: Vec<FabricPortName>,
+    /// Fabric ports whose state explicitly rules out aggregation.
+    pub unbundled_fabric: BTreeSet<String>,
     /// The addresses and the declared MACs behind each uplink port.
     pub behind: BTreeMap<String, Behind>,
     /// The MACs that the device sees on its ports.
@@ -719,6 +723,8 @@ pub struct VpcSummary {
     pub down: BTreeSet<u32>,
     /// The vPC ids whose member port channel is up.
     pub up: BTreeSet<u32>,
+    /// The member command and observations proving each active vPC.
+    pub up_sources: BTreeMap<u32, Vec<SourceSpan>>,
     /// The MAC of each SVI.
     pub svi_macs: BTreeMap<String, Mac>,
     /// The peer-link port channel.
@@ -732,16 +738,27 @@ pub struct VpcPeer {
     pub down: BTreeSet<u32>,
     /// The vPC ids whose member port channel is up on the peer.
     pub up: BTreeSet<u32>,
+    /// Peer-side evidence by vPC id, independent of the local port name.
+    pub up_sources: BTreeMap<u32, Vec<SourceSpan>>,
     /// The MAC of each SVI of the peer.
     pub svi_macs: BTreeMap<String, Mac>,
 }
 
 impl Summary {
-    fn requires_reply(&self, evidence: &[SourceSpan]) -> bool {
+    fn wire_protocol(&self, span: &SourceSpan) -> Option<&'static str> {
+        self.discovery_via
+            .get(span)
+            .copied()
+            .or_else(|| protocol(span))
+    }
+
+    fn requires_reply(&self, source: &Summary, evidence: &[SourceSpan]) -> bool {
         self.neighbour_section
             && (self.neighbour_protocols.is_empty()
-                || evidence.iter().all(|span| {
-                    protocol(span).is_none_or(|p| self.neighbour_protocols.contains(p))
+                || evidence.iter().any(|span| {
+                    source
+                        .wire_protocol(span)
+                        .is_none_or(|p| self.neighbour_protocols.contains(p))
                 }))
     }
 
@@ -1013,6 +1030,11 @@ impl VpcProof {
 #[derive(Clone, Default)]
 pub struct Joined {
     pub devices: BTreeMap<String, External>,
+    /// A neighbour observation can identify an internal device without
+    /// proving its port. It cannot create a link or prove an outside exit.
+    pub(crate) internal_peers: BTreeMap<String, BTreeMap<String, &'static str>>,
+    /// Unambiguous physical endpoints of confirmed logical links.
+    pub member_links: BTreeMap<(String, String), (String, String)>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with one, each configured
     /// neighbour with a peer address with its far end.
@@ -1048,8 +1070,8 @@ pub struct SeenNeighbour {
 
 /// `lldp` or `cdp` for a span of a section of that name, `<device>/<section>@<blob>`.
 fn protocol(span: &SourceSpan) -> Option<&'static str> {
-    let (_, rest) = span.file.split_once('/')?;
-    let section = rest.split('@').next()?;
+    let (_, rest) = span.file.rsplit_once('/')?;
+    let section = rest.split(['@', '#']).next()?;
     match section {
         "lldp" => Some("lldp"),
         "cdp" => Some("cdp"),
@@ -1061,12 +1083,7 @@ fn protocol(span: &SourceSpan) -> Option<&'static str> {
 /// CDP section: a file `<device>/<section>` that can go on with `@<blob>`
 /// or the row mark.
 pub(crate) fn from_neighbour_record(peer: &Peer) -> bool {
-    peer.provenance.iter().any(|s| {
-        s.file
-            .split_once('/')
-            .and_then(|(_, rest)| rest.split(['@', '#']).next())
-            .is_some_and(|section| matches!(section, "lldp" | "cdp"))
-    })
+    peer.provenance.iter().any(|s| protocol(s).is_some())
 }
 
 fn target(devices: &BTreeMap<String, Summary>, end: &End) -> Option<FunctionId> {
@@ -1197,20 +1214,14 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         }
     }
     let mut by_name: BTreeMap<&str, &str> = BTreeMap::new();
-    let device_of = |by_name: &BTreeMap<&str, &str>, x: &str| -> Option<String> {
-        if name_owners.contains_key(x) {
-            return by_name.get(x).map(|d| (*d).to_string());
-        }
-        let list: BTreeSet<&str> = short_owners
-            .get(&short(x))?
-            .iter()
+    let short_matches = |x: &str| -> BTreeSet<&str> {
+        short_owners
+            .get(&short(x))
+            .into_iter()
+            .flatten()
             .filter(|(_, domain)| !domain || !x.contains('.'))
             .map(|(d, _)| *d)
-            .collect();
-        match list.len() {
-            1 => list.first().map(|d| (*d).to_string()),
-            _ => None,
-        }
+            .collect()
     };
     for (n, list) in &name_owners {
         match list.as_slice() {
@@ -1264,6 +1275,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
 
     // The far end that each switch port names.
     let mut named: BTreeMap<End, (Option<End>, Vec<SourceSpan>)> = BTreeMap::new();
+    let mut member_rows = BTreeMap::<End, BTreeMap<Option<End>, Vec<SourceSpan>>>::new();
     let mut vpc_named: BTreeMap<End, (Vec<End>, VpcProof)> = BTreeMap::new();
     // The ports with a neighbour record.
     let mut with_rows: BTreeSet<End> = BTreeSet::new();
@@ -1276,12 +1288,23 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             let mut router_notes: Vec<String> = Vec::new();
             let mut far: BTreeMap<Option<End>, Vec<SourceSpan>> = BTreeMap::new();
             for n in &list {
+                let mut ambiguous = false;
                 let sw = n
                     .name
                     .as_deref()
-                    .and_then(|x| device_of(&by_name, x))
-                    .filter(|x| x != d);
-                let sw = sw.as_ref();
+                    .and_then(|name| {
+                        if name_owners.contains_key(name) {
+                            return by_name.get(name).copied();
+                        }
+                        let matches = short_matches(name);
+                        ambiguous = matches.len() > 1;
+                        if matches.len() == 1 {
+                            matches.first().copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|x| *x != d.as_str());
                 // True when a name, a port MAC or a chassis MAC names a
                 // device of the twin, with or without its port.
                 let mut identified = sw.is_some();
@@ -1294,14 +1317,14 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         let named = n.remote_port.as_deref().map(|rp| o.port(rp));
                         match named {
                             Some(p) if o.entries.contains_key(&p) => {
-                                Some(End((*other).to_string(), p))
+                                Some(End(other.to_string(), p))
                             }
                             _ => n
                                 .port_mac
                                 .and_then(port_of_mac)
                                 .filter(|(dev, _)| dev == other)
                                 .map(|(dev, p)| End(dev, p))
-                                .or_else(|| named.map(|p| End((*other).to_string(), p))),
+                                .or_else(|| named.map(|p| End(other.to_string(), p))),
                         }
                     }
                     None => {
@@ -1339,8 +1362,33 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         }
                     }
                 };
+                if identified
+                    || ambiguous
+                    || n.name
+                        .as_deref()
+                        .is_some_and(|name| name_owners.contains_key(name))
+                {
+                    let why = if !s.port_macs.contains_key(&port) && !s.entries.contains_key(&port)
+                    {
+                        "internal neighbour observed, no MAC for the local port"
+                    } else {
+                        "internal neighbour observed, link unresolved"
+                    };
+                    out.internal_peers
+                        .entry(d.clone())
+                        .or_default()
+                        .insert(port.clone(), why);
+                }
                 if !identified
-                    && let (Some(name), Some(protocol)) = (n.name.as_deref(), protocol(&n.span))
+                    && ambiguous
+                    && let Some(name) = &n.name
+                {
+                    router_notes.push(format!(
+                        "{port}: short name {name} on more than one device, no neighbour"
+                    ));
+                } else if !identified
+                    && let (Some(name), Some(protocol)) =
+                        (n.name.as_deref(), s.wire_protocol(&n.span))
                     && !name_owners.contains_key(name)
                     && !switches.contains_key(name)
                 {
@@ -1352,6 +1400,23 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         protocol,
                         span: n.span.clone(),
                     });
+                }
+                if !s.channel.is_empty() {
+                    let local = s.names.resolve(&n.port);
+                    if s.channel.contains_key(&local) {
+                        let member = end.as_ref().and_then(|End(device, aggregate)| {
+                            let remote = &switches[device];
+                            let name = remote.names.resolve(n.remote_port.as_deref()?);
+                            (remote.channel.get(&name) == Some(aggregate))
+                                .then(|| End(device.clone(), name))
+                        });
+                        member_rows
+                            .entry(End(d.clone(), local))
+                            .or_default()
+                            .entry(member)
+                            .or_default()
+                            .push(n.span.clone());
+                    }
                 }
                 far.entry(end).or_default().push(n.span.clone());
             }
@@ -1413,7 +1478,9 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         if vpc_named.get(far).is_some_and(|(e, _)| e.contains(here)) {
             continue;
         }
-        let confirmed = if !with_rows.contains(far) && !switches[&far.0].requires_reply(spans) {
+        let confirmed = if !with_rows.contains(far)
+            && !switches[&far.0].requires_reply(&switches[&here.0], spans)
+        {
             true
         } else {
             match named.get(far) {
@@ -1646,7 +1713,12 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
         let confirmed = paired
             && ends.iter().all(|f| {
-                (!with_rows.contains(f) && !switches[&f.0].requires_reply(spans.for_member(f)))
+                (!with_rows.contains(f)
+                    && !switches[&f.0].requires_reply(&switches[&here.0], spans.for_member(f)))
+                    || vpc_named.get(f).is_some_and(|(back, _)| {
+                        back.contains(here)
+                            && pairs.contains(&(back[0].0.clone(), back[1].0.clone()))
+                    })
                     || matches!(named.get(f), Some((Some(back), _)) if back == here)
             });
         if !confirmed {
@@ -1661,6 +1733,15 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         }
         let mut spans = spans.clone();
         for f in ends {
+            if let Some((_, back)) = vpc_named.get(f) {
+                let proof = back.for_member(here);
+                spans.all.extend_from_slice(proof);
+                spans
+                    .members
+                    .entry(f.clone())
+                    .or_default()
+                    .extend_from_slice(proof);
+            }
             if let Some((_, back)) = named.get(f) {
                 spans.all.extend(back.iter().cloned());
                 spans
@@ -1682,7 +1763,10 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     let mut toward: BTreeMap<&End, Vec<usize>> = BTreeMap::new();
     for (i, (a, b, spans)) in links.iter().enumerate() {
         for here in [a, b] {
-            if !with_rows.contains(here) && !switches[&here.0].requires_reply(spans) {
+            if !with_rows.contains(here)
+                && !switches[&here.0]
+                    .requires_reply(&switches[if a == here { &b.0 } else { &a.0 }], spans)
+            {
                 toward.entry(here).or_default().push(i);
             }
         }
@@ -1903,7 +1987,18 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         lowered
     });
     vpc_links.retain(|(a, ends, _)| {
-        target(switches, a).is_some() && ends.iter().all(|e| target(switches, e).is_some())
+        let mut lowered = true;
+        for end in std::iter::once(a).chain(ends) {
+            if target(switches, end).is_none() {
+                add_note(
+                    &mut out.notes,
+                    &end.0,
+                    format!("{}: link end not a lowered port, no link", end.1),
+                );
+                lowered = false;
+            }
+        }
+        lowered
     });
 
     // An end that 2 links claim gets no link.
@@ -1912,10 +2007,18 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         *claims.entry(a).or_default() += 1;
         *claims.entry(b).or_default() += 1;
     }
+    // In a double-sided vPC each participating switch names a pair.
+    // The matching reverse report confirms that link, not a second claim.
+    let paired: BTreeMap<_, _> = vpc_links
+        .iter()
+        .map(|(a, ends, _)| (a.clone(), ends.clone()))
+        .collect();
     for (a, ends, _) in &vpc_links {
         *claims.entry(a).or_default() += 1;
         for b in ends {
-            *claims.entry(b).or_default() += 1;
+            if !paired.get(b).is_some_and(|back| back.contains(a)) {
+                *claims.entry(b).or_default() += 1;
+            }
         }
     }
     let doubled: BTreeSet<End> = claims
@@ -2020,6 +2123,57 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         &mut out.notes,
     );
 
+    // Keep the cable separate from the logical forwarding edge. A match
+    // between aggregates alone cannot identify the failed remote member.
+    // One fresh report can identify both member ports if the other
+    // device has no comparable table. A competing claim on either end
+    // invalidates the pairing even if the aggregate names still agree.
+    let mut claimed = BTreeMap::<&End, &End>::new();
+    let mut ambiguous = BTreeSet::new();
+    for (here, rows) in &member_rows {
+        for far in rows.keys().flatten() {
+            if claimed.insert(far, here).is_some() {
+                ambiguous.insert(far);
+            }
+        }
+    }
+    for (here, rows) in &member_rows {
+        let Some((Some(far), spans)) = rows.first_key_value().filter(|_| rows.len() == 1) else {
+            continue;
+        };
+        if ambiguous.contains(here)
+            || ambiguous.contains(far)
+            || claimed.get(here).is_some_and(|other| *other != far)
+        {
+            continue;
+        }
+        let confirmed = match member_rows.get(far) {
+            Some(back) => {
+                back.len() == 1 && back.keys().next().and_then(Option::as_ref) == Some(here)
+            }
+            None => !switches[&far.0].requires_reply(&switches[&here.0], spans),
+        };
+        if !confirmed {
+            continue;
+        }
+        let logical = |e: &End| End(e.0.clone(), switches[&e.0].channel[&e.1].clone());
+        let (a, b) = (logical(here), logical(far));
+        let shared = paired.get(&a).is_some_and(|ends| ends.contains(&b))
+            || paired.get(&b).is_some_and(|ends| ends.contains(&a));
+        if (shared || (far_of.get(&a) == Some(&b) && far_of.get(&b) == Some(&a)))
+            && [&a, &b].into_iter().all(|e| {
+                !doubled.contains(e) && !differ.contains(e) && target(switches, e).is_some()
+            })
+        {
+            for (from, to) in [(here, far), (far, here)] {
+                out.member_links.insert(
+                    (from.0.clone(), from.1.clone()),
+                    (to.0.clone(), to.1.clone()),
+                );
+            }
+        }
+    }
+
     let mut l2_far: L2Far = BTreeMap::new();
     let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
     for (a, b, spans) in links {
@@ -2084,6 +2238,9 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             continue;
         };
         for (e, t) in ends.iter().zip(tb) {
+            if e < &a && paired.get(e).is_some_and(|back| back.contains(&a)) {
+                continue;
+            }
             let spans = spans.for_member(e).to_vec();
             out.devices
                 .entry(d.clone())
@@ -2201,6 +2358,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         out.devices.entry(a.clone()).or_default().vpc_peer = Some(VpcPeer {
             down: v.down.clone(),
             up: v.up.clone(),
+            up_sources: v.up_sources.clone(),
             svi_macs: v.svi_macs.clone(),
         });
     }

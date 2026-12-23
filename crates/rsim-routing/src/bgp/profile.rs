@@ -186,8 +186,12 @@
 //!   due to: ... NEXTHOP is our own address" of a Cisco Community thread
 //!   (https://community.cisco.com/t5/routing/ebgp-peer-returning-update-message-back-upstream/m-p/4431141)
 //!   shows the same rule on IOS-XE. Each platform drops such a path.
-//! - The redistribution defaults come from HST `simul/platforms.py`: the
-//!   result of an undefined route-map, the OSPF route types that
+//! - NX-OS 10.6(x), BGP, Undefined Policies, denies redistribution,
+//!   network origination and neighbor updates for a missing route map.
+//!   The optional process-wide permit action starts at 10.6(3).
+//!   https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/unicast-routing-configuration/cisco-nexus-9000-series-nx-os-unicast-routing-configuration-guide/configuring-bgp.html
+//! - Other redistribution defaults come from HST `simul/platforms.py`.
+//!   These include the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
 //!   redistribution leaves out. The default route rule of FRR is not
 //!   known. The iBGP rule of a redistribution of BGP into an IGP comes from
@@ -195,9 +199,9 @@
 //!   redistribute-internal`. FRR offers the iBGP routes. These rules are
 //!   not confirmed against a device.
 
-use super::SessionKind;
 use super::decision::DecisionStep;
 use super::process::BgpOptions;
+use super::{Community, SessionKind};
 use crate::platform::{Origin, Platform};
 
 /// The result of a neighbour policy name that no policy defines.
@@ -399,6 +403,7 @@ pub enum EbgpMed {
 /// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
 /// only under [`GshutReceive::LowestPreference`].
 pub const DECISION_ORDER: &[DecisionStep] = &[
+    DecisionStep::RedistributionDistance,
     DecisionStep::GracefulShutdown,
     DecisionStep::Weight,
     DecisionStep::LocalPreference,
@@ -468,7 +473,79 @@ pub struct BgpProfile {
     pub ebgp_med: EbgpMed,
 }
 
+/// FRR 9.1 bgp_community.h and set_community_string in bgp_community.c.
+pub(super) fn frr_community_name(c: Community) -> Option<&'static str> {
+    Some(match c {
+        Community::GRACEFUL_SHUTDOWN => "graceful-shutdown",
+        Community(0xFFFF_0001) => "accept-own",
+        Community(0xFFFF_0002) => "route-filter-translated-v4",
+        Community(0xFFFF_0003) => "route-filter-v4",
+        Community(0xFFFF_0004) => "route-filter-translated-v6",
+        Community(0xFFFF_0005) => "route-filter-v6",
+        Community(0xFFFF_0006) => "llgr-stale",
+        Community(0xFFFF_0007) => "no-llgr",
+        Community(0xFFFF_0008) => "accept-own-nexthop",
+        Community(0xFFFF_029A) => "blackhole",
+        Community::NO_EXPORT => "no-export",
+        Community::NO_ADVERTISE => "no-advertise",
+        Community::NO_EXPORT_SUBCONFED => "local-AS",
+        Community(0xFFFF_FF04) => "no-peer",
+        _ => return None,
+    })
+}
+
 impl BgpProfile {
+    /// Cisco document 213402 distinguishes IOS from NX-OS for a
+    /// static or IGP next hop of a route advertised to an internal peer.
+    pub(super) fn keep_network_gateway(&self) -> bool {
+        self.platform == Platform::Iosxe
+    }
+
+    /// FRR also keeps the gateway on redistribution to an internal peer.
+    pub(super) fn keep_redistributed_gateway(&self) -> bool {
+        self.keep_network_gateway()
+            || matches!(
+                self.platform,
+                Platform::FrrTraditional | Platform::FrrDatacenter
+            )
+    }
+
+    /// FRR checks the receiving AS even on internal sessions.
+    pub(super) fn check_ibgp_as_loop(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
+    /// Only FRR can compare a redistribution distance before weight.
+    pub(super) fn frr_distance_order(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
+    pub(super) fn internal_set_med(&self) -> bool {
+        matches!(self.platform, Platform::Nxos | Platform::Iosxr)
+    }
+
+    pub(super) fn frr_multipath(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
+    /// FRR 9.1 route_map_apply_ext clears a pending permit on a miss.
+    /// route_set_aspath_prepend reads only a leading AS_SEQUENCE.
+    pub(super) fn frr_route_map(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on a session of `kind`.
     pub fn send_community(&self, kind: SessionKind) -> (bool, bool) {
@@ -547,10 +624,6 @@ impl BgpProfile {
                     as_path_match_order_known: true,
                 },
                 gshut_receive: GshutReceive::LowestPreference,
-                redistribute: RedistributeDefaults {
-                    undefined_permits: true,
-                    ..base.redistribute
-                },
                 ..base
             },
             Platform::Iosxr => BgpProfile {
@@ -655,13 +728,17 @@ impl BgpProfile {
     /// when the platform default is a build value and the config sets
     /// none. A local path has no multipath.
     pub fn maximum_paths(&self, kind: SessionKind, options: &BgpOptions) -> Option<u32> {
-        match kind {
+        let configured = match kind {
             SessionKind::Ebgp => options.maximum_paths_ebgp.or(self.maximum_paths_ebgp),
+            SessionKind::ConfedEbgp if self.frr_multipath() => {
+                options.maximum_paths_ebgp.or(self.maximum_paths_ebgp)
+            }
             SessionKind::Ibgp | SessionKind::ConfedEbgp => {
                 options.maximum_paths_ibgp.or(self.maximum_paths_ibgp)
             }
             SessionKind::Local(_) => Some(1),
-        }
+        };
+        configured.or(options.frr_build_limit.filter(|_| self.frr_multipath()))
     }
 
     /// The local preference of a path with none under `options`.

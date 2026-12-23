@@ -390,7 +390,7 @@ fn a_line_that_is_not_read_goes_to_the_unhandled_lines() {
     for want in [
         "router ospf */max-metric router-lsa",
         "router ospf */network non-broadcast",
-        "router ospf */area */range 198.51.100.0/24",
+        "router ospf */area */range 198.51.100.0~124",
         "router ospf */area */interface */mpls ldp sync",
     ] {
         assert!(paths.contains(&want), "{want} is not in {paths:?}");

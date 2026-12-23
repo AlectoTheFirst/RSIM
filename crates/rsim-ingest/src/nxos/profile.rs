@@ -115,6 +115,9 @@ pub const TUNNEL_TAKES_UNTAGGED: bool = false;
 /// The platform of the NX-OS text sections in the index of `rsim-textfsm`.
 pub const PLATFORM: &str = "cisco_nxos";
 
+// Cisco NX-OS 10.6(x), Configuring Rapid PVST+, Port Priority.
+pub(crate) const STP_PRIORITY_STEP: u16 = 32;
+
 /// The port state words of `show spanning-tree` of a port that forwards, in
 /// lower case: the rows `FWD` under the header `Role Sts` of the example
 /// output of `show spanning-tree vlan 10`, heading "show spanning-tree vlan
@@ -127,11 +130,11 @@ pub const PLATFORM: &str = "cisco_nxos";
 /// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/layer-2-switching/cisco-nexus-9000-series-nx-os-layer-2-switching-configuration-guide-106x/m-configuring-rapid-pvst.html>).
 pub const STP_FORWARDING: &[&str] = &["fwd"];
 
-/// The port state words of `show spanning-tree` of a port that does not
-/// forward. No Cisco example output shows the word of a state that does
-/// not forward, so each word other than [`STP_FORWARDING`] is a state that
-/// is not known.
-pub const STP_NOT_FORWARDING: &[&str] = &[];
+/// Cisco documents `Altn BLK` as a blocked alternate on NX-OS. See
+/// Nexus 9000 NX-OS 9.3(x), Configuring Multi-Homing, Layer 2 Gateway
+/// STP, and the Rapid PVST+ CLI example on page 14 of
+/// <https://www.cisco.com/c/dam/en/us/products/collateral/switches/nexus-7000-series-switches/C07-572830-00_Agg_Dsgn_Config_DG.pdf>.
+pub const STP_NOT_FORWARDING: &[&str] = &["blk"];
 
 /// The start of the header of an MST instance in `show spanning-tree`, for
 /// example `MST0000`. The section does not give the VLANs of an instance.
@@ -179,6 +182,7 @@ pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
 /// NX-OS Security Configuration Guide, Release 10.4(x)), makes the entry an
 /// unhandled rule for its packets.
 pub const ACE_WORDS: AceWords = AceWords {
+    bare_flags_any: false,
     // The default match of a transport condition depends on the chassis.
     permit_later: false,
     narrow: &[
@@ -332,6 +336,8 @@ pub const MERGE: MergeRules = MergeRules {
             "interface */spanning-tree vlan * port-priority *",
             LineRule::Replace(4),
         ),
+        ("interface */channel-group ..", LineRule::Replace(1)),
+        ("interface */lacp min-links *", LineRule::Replace(2)),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
@@ -388,6 +394,8 @@ pub const MERGE: MergeRules = MergeRules {
         ("route-map */set weight ..", LineRule::Replace(2)),
     ],
     kept_negations: &[
+        "no autostate",
+        "no system default interface-vlan autostate",
         "no shutdown",
         "no switchport",
         "no ip redirects",
@@ -430,7 +438,16 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */ipv6 traffic-filter ..", &[Filter]),
     ("vlan ..", &[L2Topology]),
     ("interface */switchport ..", &[L2Topology]),
+    (
+        "system default interface-vlan autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "no system default interface-vlan autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
     ("spanning-tree ..", &[L2Topology]),
+    ("no spanning-tree vlan *", &[L2Topology]),
     ("interface */spanning-tree ..", &[L2Topology]),
     ("interface */channel-group ..", &[L2Topology]),
     ("interface */vpc ..", &[L2Topology]),
@@ -442,6 +459,7 @@ pub const IMPACT: &ImpactTable = &[
         "interface */encapsulation ..",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
+    ("interface */lacp min-links *", &[L2Topology]),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),
     ("interface */duplex ..", &[LinkAttributes]),
@@ -449,6 +467,14 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */vrf member ..", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interface */autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "interface */no autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
     (
         "interface */shutdown",
         &[ForwardingOnly, L2Topology, Igp, Bgp],
@@ -649,6 +675,11 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// "Configuring Control Plane Policing"). An empty `control-plane` stanza
 /// is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    // The policy definition cannot affect other interfaces. The QoS
+    // model forwards even when the class and marking are not evaluated.
+    ("class-map ..", Scope::None),
+    ("policy-map ..", Scope::None),
+    ("system qos", Scope::None),
     ("copp ..", Scope::LocalInput),
     ("control-plane/..", Scope::LocalInput),
     ("ip ospf ..", Scope::None),
@@ -708,6 +739,23 @@ pub const ACL6_IMPLICIT_N7K: &[(u8, bool)] = &[(133, true), (134, true), (135, t
 pub(super) enum LaterMatch {
     Permit,
     PortPermit { limited_ipv6_egress: bool },
+}
+
+/// The Nexus 9000 releases whose Security Configuration Guides document
+/// permit-all for undefined and empty interface ACLs and whose Interfaces
+/// Configuration Guides exclude fragmented PAT and dynamic NAT.
+pub(super) fn documented_n9k(chassis: &str, version: &str) -> bool {
+    let Some((train, build)) = version.trim().split_once('(') else {
+        return false;
+    };
+    let Some((patch, _)) = build.split_once(')') else {
+        return false;
+    };
+    let chassis = chassis.to_ascii_lowercase();
+    (chassis.contains("nexus9000") || chassis.contains("nexus 9") || chassis.contains("n9k"))
+        && matches!(train, "9.3" | "10.4" | "10.5" | "10.6")
+        && !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The implicit ICMPv6 rules and later fragment handling from `show version`.

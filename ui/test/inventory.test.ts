@@ -766,3 +766,13 @@ describe("origins of the settings in a panel", () => {
     expect(inheritedChoiceText("default", "exec")).toBe("default (exec)");
   });
 });
+
+it("keeps the affected section visible without rendering parser messages", () => {
+  const rows = factsByName(["device", "collection_state", "failed_sections"], [
+    ["r1", "partial", ["vlans", { detail: "PRIVATE-PARSER-MARKER" }]],
+    ["r2", "fresh", []],
+  ]);
+  expect(rows.get("r1")?.collection?.sections).toEqual(["vlans"]);
+  expect(JSON.stringify(rows.get("r1"))).not.toContain("PRIVATE-PARSER-MARKER");
+  expect(rows.get("r2")?.collection).toBeUndefined();
+});

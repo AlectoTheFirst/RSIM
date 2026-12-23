@@ -1040,3 +1040,83 @@ fn cable_identity_is_checked_even_when_one_record_is_malformed() {
         assert_only_leaf1_forwards(e);
     }
 }
+
+#[test]
+fn a_port_channel_with_one_traced_cable_names_the_member_without_evidence() {
+    let complete = fabric(&Opts::default());
+    let endpoint = ("acc1".into(), "Ethernet1/2".into());
+    assert_eq!(
+        complete.member_links.get(&endpoint),
+        Some(&("leaf2".into(), "Ethernet1/20".into()))
+    );
+    let partial = fabric(&Opts {
+        edit: |cables, _| cables.retain(|c| c["id"] != "c-acc-2"),
+        ..Opts::default()
+    });
+    assert_eq!(
+        partial
+            .member_links
+            .get(&("acc1".into(), "Ethernet1/1".into())),
+        Some(&("leaf1".into(), "Ethernet1/20".into()))
+    );
+    assert!(!partial.member_links.contains_key(&endpoint));
+    assert!(
+        partial.notes["acc1"]
+            .iter()
+            .any(|n| n.contains("Ethernet1/2") && n.contains("port-channel30")),
+        "{:?}",
+        partial.notes["acc1"]
+    );
+    assert_only_leaf1_forwards(partial);
+}
+
+#[test]
+fn a_branch_cannot_cable_same_named_switches_at_another_inventory_site() {
+    for site in ["waw-1", "ktw-1"] {
+        let mut inventory = branch(
+            &[("c1", ("spine1", "Ethernet1/1"), ("spine2", "Ethernet1/1"))],
+            |_, _| {},
+        );
+        let Input::Infrahub { sections: docs, .. } = &mut inventory else {
+            unreachable!()
+        };
+        docs.get_mut("locations").unwrap().0 = json!([{
+            "id":"site", "source_kind":"LocationFacility", "role":"site", "shortname":"ktw-1"
+        }])
+        .to_string()
+        .into_bytes();
+        let data = &mut docs.get_mut("devices").unwrap().0;
+        let mut rows: Value = serde_json::from_slice(data).unwrap();
+        for row in rows.as_array_mut().unwrap() {
+            row["deployment_location_id"] = json!("site");
+        }
+        *data = rows.to_string().into_bytes();
+        let mut inputs = vec![inventory];
+        for name in ["spine1", "spine2"] {
+            inputs.push(Input::Nxos {
+                name: name.into(),
+                config: spine(name, 10).into_bytes(),
+                file: format!("{name}/config"),
+                collected: Collected::default(),
+                sections: sections(
+                    name,
+                    &[],
+                    &["Ethernet1/1", "Ethernet1/2", "Ethernet1/3"],
+                    &[],
+                    &[],
+                ),
+            });
+            inputs.push(Input::Site {
+                name: name.into(),
+                site: site.into(),
+            });
+        }
+        let e = assemble(inputs);
+        assert_eq!(
+            far(&e, "spine1", "Ethernet1/1").is_empty(),
+            site == "waw-1",
+            "{:?}",
+            e.notes
+        );
+    }
+}

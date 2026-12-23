@@ -999,3 +999,676 @@ fn each_vpc_alternative_has_only_its_own_neighbour_proof() {
         assert!(!proof.contains(&SourceSpan::row(format!("{other}/lldp"), 2)));
     }
 }
+
+fn paired_inputs() -> Vec<Input> {
+    let o = Opts {
+        hsrp: false,
+        ..Opts::default()
+    };
+    let mut inputs = Vec::new();
+    for (name, addr, peer, far, mac) in [
+        (
+            "vpca",
+            "192.0.2.2",
+            "vpcb",
+            "Ethernet1/1",
+            "00:00:5e:00:53:1a",
+        ),
+        (
+            "vpcb",
+            "192.0.2.3",
+            "vpca",
+            "Ethernet1/2",
+            "00:00:5e:00:53:1b",
+        ),
+    ] {
+        inputs.push(Input::Nxos {
+            name: name.into(),
+            config: leaf(name, addr, &o).into_bytes(),
+            file: format!("{name}/config"),
+            collected: Collected {
+                routes: vec![route(name)],
+                links: vec![link(name, "Vlan10", mac)],
+                neighbours: vec![
+                    arp(name, "Vlan10", "192.0.2.40", HOST, 0),
+                    arp(name, "Vlan10", "192.0.2.41", ORPHAN, 1),
+                    arp(name, "Vlan10", "192.0.2.43", LOOPED, 2),
+                ],
+                macs: vec![
+                    mac_row(name, HOST, "Po20", 0),
+                    mac_row(
+                        name,
+                        ORPHAN,
+                        if name == "vpca" { "Eth1/5" } else { "Po1" },
+                        1,
+                    ),
+                    mac_row(name, LOOPED, if name == "vpca" { "Po20" } else { "Po1" }, 2),
+                ],
+                ..Collected::default()
+            },
+            sections: sections(
+                name,
+                &[("Eth1/53", peer, "Ethernet1/53"), ("Eth1/20", "acc1", far)],
+                UP,
+                &[("vpc", vpc_section())],
+            ),
+        });
+    }
+    inputs.push(Input::Nxos {
+        name: "acc1".into(),
+        config: ACC1.as_bytes().to_vec(),
+        file: "acc1/config".into(),
+        collected: Collected {
+            macs: vec![
+                mac_row("acc1", HOST, "Eth1/3", 0),
+                mac_row("acc1", ORPHAN, "Po30", 1),
+                mac_row("acc1", LOOPED, "Eth1/3", 2),
+            ],
+            ..Collected::default()
+        },
+        sections: sections(
+            "acc1",
+            &[
+                ("Eth1/1", "vpca", "Ethernet1/20"),
+                ("Eth1/2", "vpcb", "Ethernet1/20"),
+            ],
+            &[
+                "port-channel30",
+                "Ethernet1/1",
+                "Ethernet1/2",
+                "Ethernet1/3",
+            ],
+            &[],
+        ),
+    });
+    inputs
+}
+
+fn cut_vpc(inputs: Vec<Input>, edits: &[&str]) -> Estate {
+    let layers: Vec<_> = edits
+        .iter()
+        .map(|edit| rsim_ingest::scenario::Layer::parse(edit).unwrap())
+        .collect();
+    rsim_test_support::delta::assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .unwrap()
+}
+
+#[test]
+fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
+    let port = ("acc1".into(), "port-channel30".into());
+    let a = "link-down vpca:port-channel20";
+    let b = "link-down vpcb:port-channel20";
+    let legs = |edits: &[&str]| {
+        let e = cut_vpc(paired_inputs(), edits);
+        e.links.get(&port).cloned().unwrap_or_default()
+    };
+    assert_eq!(legs(&[]).len(), 2);
+    for (lost, kept) in [
+        (a, "vpcb"),
+        (b, "vpca"),
+        ("device-down vpca", "vpcb"),
+        ("device-down vpcb", "vpca"),
+    ] {
+        assert_eq!(
+            legs(&[lost]),
+            [(kept.into(), "port-channel20".into())],
+            "{lost}"
+        );
+    }
+    for both in [
+        [a, b],
+        [b, a],
+        ["device-down vpca", "device-down vpcb"],
+        ["device-down vpcb", "device-down vpca"],
+    ] {
+        let e = cut_vpc(paired_inputs(), &both);
+        assert!(!e.links.contains_key(&port), "{both:?}");
+        assert!(!e.bridge_ports.contains_key(&port), "{both:?}");
+    }
+    assert_eq!(legs(&[]).len(), 2);
+}
+
+#[test]
+fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
+    let t = cut_vpc(paired_inputs(), &["link-down vpcb:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let all: Vec<_> = routed_by_b(&t, "192.0.2.43")
+        .into_iter()
+        .flat_map(|branch| branch.1)
+        .collect();
+    assert!(!has(&all, "vpc/loop"), "{all:#?}");
+    assert!(has(&all, "vpca/port/port-channel20/out"), "{all:#?}");
+
+    let t = cut_vpc(paired_inputs(), &["link-down vpca:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let branches = show(&run(&t, "192.0.2.41"));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "vpcb/port/port-channel1/out"),
+        "{branches:#?}"
+    );
+}
+
+fn double_sided_vpc() -> Vec<Input> {
+    let o = Opts {
+        hsrp: false,
+        ..Opts::default()
+    };
+    let mut inputs = Vec::new();
+    for (n, name, peer, left, right, remote, domain) in [
+        (2, "a1", "a2", "b1", "b2", "Ethernet1/20", "10"),
+        (3, "a2", "a1", "b1", "b2", "Ethernet1/21", "10"),
+        (4, "b1", "b2", "a1", "a2", "Ethernet1/20", "11"),
+        (5, "b2", "b1", "a1", "a2", "Ethernet1/21", "11"),
+    ] {
+        let mut cfg = leaf(name, &format!("192.0.2.{n}"), &o)
+            .replace("vpc domain 10", &format!("vpc domain {domain}"));
+        cfg.push_str("interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  channel-group 20 mode active\n  no shutdown\n");
+        let vpc = vpc_section().replace("\"10\"", &format!("\"{domain}\""));
+        let mut up = UP.to_vec();
+        up.push("Ethernet1/21");
+        inputs.push(Input::Nxos {
+            name: name.into(),
+            config: cfg.into_bytes(),
+            file: format!("{name}/config"),
+            collected: Collected::default(),
+            sections: sections(
+                name,
+                &[
+                    ("Eth1/53", peer, "Ethernet1/53"),
+                    ("Eth1/20", left, remote),
+                    ("Eth1/21", right, remote),
+                ],
+                &up,
+                &[("vpc", &vpc)],
+            ),
+        });
+    }
+    inputs
+}
+
+#[test]
+fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
+    let ch = |name: &str| (name.to_string(), "port-channel20".to_string());
+    let e = assemble(double_sided_vpc());
+    for (local, far) in [(["a1", "a2"], ["b1", "b2"]), (["b1", "b2"], ["a1", "a2"])] {
+        for name in local {
+            assert_eq!(
+                e.links.get(&ch(name)),
+                Some(&far.map(ch).to_vec()),
+                "{name}: {:?}",
+                e.notes
+            );
+        }
+    }
+}
+
+/// Two standalone switches joined by a 20 Gbit/s channel and a separate
+/// trunk. A root cost of 1,500 separates 20 and 10 Gbit/s in long mode.
+fn parallel_nxos_trunks(explicit: bool) -> Vec<Input> {
+    [("vpca","vpcb",1),("vpcb","vpca",2)].into_iter().map(|(name,peer,id)| {
+        let explicit = if explicit {"  spanning-tree vlan 10 cost 1000\n"} else {""};
+        let config = format!("hostname {name}
+feature interface-vlan
+feature lldp
+feature lacp
+spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
+vlan 10
+interface Vlan10
+  ip address 192.0.2.{id}/26
+  no shutdown
+interface port-channel1
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+{explicit}  no shutdown
+interface Ethernet1/1
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  channel-group 1 mode active
+  no shutdown
+interface Ethernet1/4
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  channel-group 1 mode active
+  no shutdown
+interface Ethernet1/2
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10
+  spanning-tree vlan 10 cost 1500
+  no shutdown
+");
+        let (root, po, other) = if id==1 {("This bridge is the root","Desg FWD","Desg FWD")}
+            else {("Cost        1000\n             Port        4096 (port-channel1)","Root FWD","Altn BLK")};
+        let tree = format!("VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.5310
+             {root}
+  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)
+             Address     0000.5e00.53{id}0
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Po1                 {po} 1000      128.4096   P2p
+Eth1/2              {other} 1500      128.2      P2p
+");
+        let members = "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(SU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n";
+        let mut sec=sections(name,&[("Eth1/1",peer,"Ethernet1/1"),("Eth1/2",peer,"Ethernet1/2"),("Eth1/4",peer,"Ethernet1/4")],
+            &["Vlan10","port-channel1","Ethernet1/1","Ethernet1/2","Ethernet1/4"],
+            &[("spanning_tree", &tree),("bundle_members",members),
+                ("mac_table", r#"{"TABLE_mac_address":{"ROW_mac_address":[]}}"#)]);
+        let interfaces=&mut sec.get_mut("interfaces").unwrap().0;
+        let mut rows:serde_json::Value=serde_json::from_slice(interfaces).unwrap();
+        for row in rows["TABLE_interface"]["ROW_interface"].as_array_mut().unwrap() {
+            let kbps=if row["interface"]=="port-channel1"{20_000_000}else{10_000_000};
+            row["eth_bw"]=kbps.into();
+        }
+        *interfaces=serde_json::to_vec(&rows).unwrap();
+        Input::Nxos { name:name.into(), config:config.into_bytes(), file:format!("{name}/config"),
+            collected:Collected {
+                routes:vec![route(name)], links:vec![link(name,"Vlan10",&format!("00:00:5e:00:53:{id}0"))],
+                neighbours:vec![arp(name,"Vlan10","192.0.2.43", LOOPED, 0)],
+                ..Collected::default()
+            }, sections:sec }
+    }).collect()
+}
+
+#[test]
+fn a_single_10g_member_moves_the_nxos_root_port_only_for_automatic_cost() {
+    for explicit in [false, true] {
+        for edits in [
+            vec![],
+            vec!["link-down vpca:Ethernet1/4"],
+            vec!["link-down vpcb:Ethernet1/4"],
+        ] {
+            let e = cut_vpc(parallel_nxos_trunks(explicit), &edits);
+            let changed = !explicit && !edits.is_empty();
+            if changed {
+                assert_eq!(
+                    e.spanning_tree.calculated, 1,
+                    "{:?} {:?}",
+                    e.spanning_tree, e.notes
+                );
+            }
+            let t = e.builder.build().unwrap();
+            let steps: Vec<_> = routed_by_b(&t, "192.0.2.43")
+                .into_iter()
+                .flat_map(|b| b.1)
+                .collect();
+            assert_eq!(
+                has(&steps, "vpcb/port/port-channel1/out"),
+                !changed,
+                "{steps:?}"
+            );
+            assert_eq!(
+                has(&steps, "vpcb/port/Ethernet1/2/out"),
+                changed,
+                "{steps:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_two_ends_of_a_double_sided_vpc_cable_remove_the_same_leg() {
+    let po = |d: &str| (d.to_owned(), "port-channel20".to_owned());
+    let member = |d: &str, n: u8| (d.to_owned(), format!("Ethernet1/{n}"));
+    let inputs = double_sided_vpc();
+    let base = assemble(inputs.clone());
+    for d in ["a1", "a2", "b1", "b2"] {
+        for p in [20, 21] {
+            assert!(
+                base.member_links.contains_key(&member(d, p)),
+                "{:?}",
+                base.notes
+            );
+        }
+    }
+    for endpoint in ["a1", "b1"] {
+        let edit = format!("link-down {endpoint}:Ethernet1/20");
+        let e = cut_vpc(inputs.clone(), &[&edit]);
+        for (local, far) in [("a1", "b2"), ("b1", "a2")] {
+            assert_eq!(e.links[&po(local)], [po(far)], "{:?}", e.notes);
+            assert!(!e.channels.contains_key(&member(local, 20)));
+            assert_eq!(e.channels[&member(local, 21)], "port-channel20");
+        }
+        assert_eq!(e.links[&po("b2")].len(), 2);
+        assert_eq!(e.links[&po("a2")].len(), 2);
+    }
+    // A logical LLDP port ID still proves the aggregate adjacency, but
+    // cannot identify the physical member at the far end of this cable.
+    let mut partial = inputs;
+    for input in &mut partial {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        if name != "a1" && name != "b1" {
+            continue;
+        }
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        *lldp = String::from_utf8_lossy(lldp)
+            .replacen(
+                "\"port_id\":\"Ethernet1/20\"",
+                "\"port_id\":\"port-channel20\"",
+                1,
+            )
+            .into_bytes();
+    }
+    let e = assemble(partial);
+    for d in ["a1", "b1"] {
+        assert!(!e.member_links.contains_key(&member(d, 20)));
+        assert!(e.member_links.contains_key(&member(d, 21)));
+        assert_eq!(e.links[&po(d)].len(), 2);
+        assert!(
+            e.notes[d]
+                .iter()
+                .any(|n| n.contains("member Ethernet1/20 has no confirmed far member")),
+            "{:?}",
+            e.notes
+        );
+    }
+}
+
+#[test]
+fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
+    let o = Opts {
+        acc_routed: true,
+        ..Opts::default()
+    };
+    let mut inputs = paired_inputs();
+    for input in &mut inputs {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            collected,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if name == "acc1" {
+            *config = format!("{ACC1_ROUTED}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\nip route 0.0.0.0/0 192.0.2.1\n").into_bytes();
+            *collected = Collected {
+                links: vec![
+                    link(name, "port-channel30", "00:00:5e:00:53:30"),
+                    link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
+                ],
+                routes: vec![
+                    RouteRow {
+                        interface: Some("port-channel30".into()),
+                        ..route(name)
+                    },
+                    RouteRow {
+                        prefix: "198.51.100.0/30".into(),
+                        interface: Some("Ethernet1/3".into()),
+                        ..route(name)
+                    },
+                    RouteRow {
+                        prefix: "0.0.0.0/0".into(),
+                        protocol: "static".into(),
+                        next_hop: Some("192.0.2.1".into()),
+                        interface: Some("port-channel30".into()),
+                        distance: Some(1),
+                        ..route(name)
+                    },
+                ],
+                neighbours: vec![arp(
+                    name,
+                    "port-channel30",
+                    "192.0.2.1",
+                    "00:00:0c:9f:f0:0a",
+                    0,
+                )],
+                ..Collected::default()
+            };
+        } else {
+            let (svi, role) = if name == "vpca" {
+                ("192.0.2.2", "Active")
+            } else {
+                ("192.0.2.3", "Standby")
+            };
+            *config = leaf(name, svi, &o).into_bytes();
+            sections.insert(
+                "hsrp".into(),
+                (hsrp(role, true).into_bytes(), format!("{name}/hsrp")),
+            );
+        }
+    }
+    let a = "device-down vpca";
+    let b = "device-down vpcb";
+    let loss_a = "link-down vpca:port-channel20";
+    let loss_b = "link-down vpcb:port-channel20";
+    for edits in [
+        vec![],
+        vec![a],
+        vec![b],
+        vec![a, b],
+        vec![b, a],
+        vec![loss_a, loss_b],
+        vec![loss_b, loss_a],
+        vec![],
+    ] {
+        let estate = cut_vpc(inputs.clone(), &edits);
+        let port = ("acc1".into(), "port-channel30".into());
+        let peers = estate.links.get(&port).map_or(0, Vec::len);
+        assert_eq!(peers, 2 - edits.len(), "{edits:?} {:?}", estate.notes);
+        let t = estate.builder.build().unwrap();
+        let probe = |dst| {
+            let h = Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("acc1", "Ethernet1/3")
+                        .without_reply(),
+                )
+                .unwrap()
+        };
+        let local = probe("198.51.100.1");
+        assert_eq!(
+            local.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Deliver
+        );
+        let remote = probe("10.9.9.9");
+        let branches = show(&remote);
+        assert_eq!(branches.len(), peers.max(1), "{edits:?} {branches:?}");
+        for (verdict, steps) in branches {
+            assert_eq!(verdict, VerdictKind::Drop, "{edits:?} {steps:?}");
+            assert_eq!(
+                has(&steps, "acc1/out/port-channel30"),
+                peers > 0,
+                "{edits:?} {steps:?}"
+            );
+            if peers > 0 {
+                assert!(
+                    has(&steps, "vpca/route") || has(&steps, "vpcb/route"),
+                    "{edits:?} {steps:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_vpc_loop_drop_cites_its_member_command_and_the_matching_peer_row() {
+    use rsim_core::SourceSpan;
+
+    for reversed in [false, true] {
+        let mut options = Opts::default();
+        if reversed {
+            options.b_up.reverse();
+        }
+        let peer_row = |port: &str| {
+            let at = options.b_up.iter().position(|p| *p == port).unwrap();
+            SourceSpan::row("vpcb/interfaces", u32::try_from(at + 1).unwrap())
+        };
+        let t = estate_with(&options).builder.build().unwrap();
+        let h = Header::request(ip("192.0.2.40"), ip("192.0.2.43"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("vpcb", "Vlan10")
+                    .without_reply(),
+            )
+            .unwrap();
+        let branch = a.branches().next().unwrap();
+        assert_eq!(branch.verdict.kind(), VerdictKind::Drop);
+        let step = branch
+            .steps
+            .iter()
+            .find(|step| step.function.as_str() == "vpca/vpc/loop/port-channel20")
+            .unwrap();
+        let proof = &step.provenance;
+        for (dev, ip) in [("vpca", "192.0.2.2"), ("vpcb", "192.0.2.3")] {
+            let config = leaf(dev, ip, &options);
+            let line = config.lines().position(|s| s.trim() == "vpc 20").unwrap();
+            assert!(
+                proof.contains(&SourceSpan::line(
+                    format!("{dev}/config"),
+                    u32::try_from(line + 1).unwrap()
+                )),
+                "{proof:?}"
+            );
+            assert!(
+                proof.contains(&SourceSpan::row(format!("{dev}/vpc"), 1)),
+                "{proof:?}"
+            );
+        }
+        assert!(proof.contains(&peer_row("port-channel20")), "{proof:?}");
+        assert!(!proof.contains(&peer_row("port-channel1")));
+        assert!(!proof.contains(&peer_row("Ethernet1/20")));
+    }
+}
+
+#[test]
+fn the_last_vpc_leg_withdraws_only_the_svi_with_autostate() {
+    use rsim_core::VrfId;
+    use rsim_functions::{RouteKind, RouteLookup};
+    let disabled = "no system default interface-vlan autostate\n";
+    for (system, option, keep) in [
+        ("", "", false),
+        ("", "  no autostate\n", true),
+        (disabled, "", true),
+        (disabled, "  autostate\n", false),
+    ] {
+        let mut inputs = paired_inputs();
+        let Input::Nxos {
+            name,
+            config,
+            sections: state,
+            collected,
+            ..
+        } = inputs.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(name, "acc1");
+        // The channel is the only bridge port carrying VLAN 10. The
+        // independent routed Ethernet1/3 remains a usable ingress.
+        let base = ACC1.split_once("interface Ethernet1/3").unwrap().0;
+        *config = format!("feature interface-vlan\nfeature lacp\nfeature lldp\n{system}{base}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\ninterface Vlan10\n{option}  ip address 192.0.2.50/26\n  no shutdown\n").into_bytes();
+        *state = sections(
+            name,
+            &[
+                ("Eth1/1", "vpca", "Ethernet1/20"),
+                ("Eth1/2", "vpcb", "Ethernet1/20"),
+            ],
+            &[
+                "port-channel30",
+                "Ethernet1/1",
+                "Ethernet1/2",
+                "Ethernet1/3",
+                "Vlan10",
+            ],
+            &[],
+        );
+        *collected = Collected {
+            links: vec![
+                link(name, "Vlan10", "00:00:5e:00:53:30"),
+                link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
+            ],
+            routes: vec![
+                route(name),
+                RouteRow {
+                    prefix: "198.51.100.0/30".into(),
+                    interface: Some("Ethernet1/3".into()),
+                    ..route(name)
+                },
+            ],
+            ..Default::default()
+        };
+        let a = "device-down vpca";
+        let b = "device-down vpcb";
+        let left = "link-down vpca:port-channel20";
+        let right = "link-down vpcb:port-channel20";
+        for edits in [
+            vec![],
+            vec![a],
+            vec![b],
+            vec![left],
+            vec![right],
+            vec![a, b],
+            vec![b, a],
+            vec![left, right],
+            vec![right, left],
+            vec![],
+        ] {
+            let e = cut_vpc(inputs.clone(), &edits);
+            let port = ("acc1".into(), "port-channel30".into());
+            let up = keep || edits.len() < 2;
+            assert_eq!(
+                e.bridge_ports.contains_key(&port),
+                edits.len() < 2,
+                "{edits:?} {:?}",
+                e.notes
+            );
+            let t = e.builder.build().unwrap();
+            let f = t.function(&FunctionId::new("acc1/route")).unwrap();
+            let any: &dyn std::any::Any = f.as_ref();
+            let lookup = any.downcast_ref::<RouteLookup>().unwrap();
+            let table = &lookup.tables[&VrfId::new("default")];
+            for (p, expected) in [("198.51.100.0/30", true), ("192.0.2.0/26", up)] {
+                assert_eq!(
+                    table
+                        .get(&p.parse().unwrap())
+                        .is_some_and(|r| r.kind == RouteKind::Connected),
+                    expected,
+                    "{p} {keep} {edits:?}"
+                );
+            }
+            let h = Header::request(ip("198.51.100.2"), ip("192.0.2.50"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let answer = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("acc1", "Ethernet1/3")
+                        .without_reply(),
+                )
+                .unwrap();
+            assert_eq!(
+                answer.single_summary().unwrap().kind(),
+                Some(if up {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                }),
+                "{keep} {edits:?} {:?}",
+                show(&answer)
+            );
+        }
+    }
+}

@@ -34,6 +34,7 @@ pub(crate) enum Kind {
     Missing,
     Contradiction,
     Unsupported,
+    UnsupportedMst,
     Limit,
 }
 
@@ -55,6 +56,7 @@ fn issue(kind: Kind, detail: &'static str, spans: &[SourceSpan]) -> Issue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Port {
     pub(crate) id: u16,
+    number_mask: u16,
     pub(crate) cost: u32,
     pub(crate) role: Role,
     pub(crate) forwarding: bool,
@@ -82,6 +84,7 @@ pub(crate) struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Evidence {
+    pub(super) long_cost: bool,
     pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
     interfaces: BTreeMap<String, Vec<Setting>>,
     removed: BTreeMap<u16, BTreeMap<String, Issue>>,
@@ -141,6 +144,18 @@ fn settings(lines: &[Setting], id: u16, is_mst: bool, interface: bool) -> Result
         let w: Vec<_> = line.words.split_whitespace().collect();
         let scoped = matches!(w.first(), Some(&"vlan" | &"mst"));
         let args = match w.as_slice() {
+            ["no", "spanning-tree", "vlan", list] if !interface && !is_mst => {
+                if nxos::config::vlan_list(list)
+                    .is_some_and(|ranges| !ranges.iter().any(|&(a, b)| a <= id && id <= b))
+                {
+                    continue;
+                }
+                return Err(issue(
+                    Unsupported,
+                    "spanning tree disabled for VLAN",
+                    std::slice::from_ref(&line.span),
+                ));
+            }
             ["vlan", list, rest @ ..] => {
                 if is_mst {
                     continue;
@@ -204,7 +219,15 @@ fn settings(lines: &[Setting], id: u16, is_mst: bool, interface: bool) -> Result
                     return Err(conflict());
                 }
             }
-            ["extend", "system-id"] if !interface && !scoped => {}
+            // The collected cost already reflects the path cost method.
+            // PortFast guard acts on edge ports. Such a port cannot become
+            // an inter-switch link without a fresh operational observation.
+            ["extend", "system-id"]
+            | ["logging"]
+            | ["pathcost", "method", "long" | "short"]
+            | ["portfast", "bpduguard", "default"]
+            | ["loopguard", "default"]
+                if !interface && !scoped => {}
             ["priority", value] if !interface => {
                 let p = value
                     .parse::<u16>()
@@ -268,9 +291,19 @@ impl Port {
     fn apply(&mut self, settings: Settings, scenario: bool) -> Result<(), Issue> {
         self.spans.extend(settings.spans);
         let cost = settings.cost.unwrap_or(self.cost);
-        let id = settings
+        if settings
             .priority
-            .map_or(self.id, |priority| (priority << 8) | (self.id & 0xfff));
+            .is_some_and(|p| (p << 8) & self.number_mask != 0)
+        {
+            return Err(issue(
+                Kind::Unsupported,
+                "invalid spanning tree port priority",
+                &self.spans,
+            ));
+        }
+        let id = settings.priority.map_or(self.id, |priority| {
+            (priority << 8) | (self.id & self.number_mask)
+        });
         if (!scenario && (cost != self.cost || id != self.id)) || (settings.edge && !self.edge) {
             return Err(issue(
                 Kind::Contradiction,
@@ -444,7 +477,7 @@ impl Evidence {
             }
             if let Some(old) = &mut donor {
                 old.spans.extend_from_slice(&port.spans);
-                if old.id & 0xfff != port.id & 0xfff
+                if old.id & old.number_mask != port.id & port.number_mask
                     || (settings.priority.is_none() && old.id != port.id)
                     || (settings.cost.is_none() && old.cost != port.cost)
                 {
@@ -466,6 +499,7 @@ impl Evidence {
 }
 
 struct Profile {
+    priority_step: u16,
     forwarding: &'static [&'static str],
     blocked: &'static [&'static str],
     default_mode: Option<Mode>,
@@ -487,6 +521,7 @@ pub(crate) fn read(
             iosxe::read_text(config),
             iosxe::INTERFACE_TYPES,
             Profile {
+                priority_step: iosxe::profile::STP_PRIORITY_STEP,
                 forwarding: iosxe::profile::STP_FORWARDING,
                 blocked: iosxe::profile::STP_NOT_FORWARDING,
                 default_mode: None,
@@ -496,6 +531,7 @@ pub(crate) fn read(
             nxos::read_text(config),
             nxos::names::TYPES,
             Profile {
+                priority_step: nxos::profile::STP_PRIORITY_STEP,
                 forwarding: nxos::profile::STP_FORWARDING,
                 blocked: nxos::profile::STP_NOT_FORWARDING,
                 default_mode: Some(Mode::RapidPvst),
@@ -508,6 +544,9 @@ pub(crate) fn read(
     let mut mst_region: Option<MstRegion> = None;
     for line in doc.root.children() {
         let lower = line.key.to_ascii_lowercase();
+        if lower == "spanning-tree pathcost method long" {
+            evidence.long_cost = true;
+        }
         if let Some(name) = line.key.strip_prefix("interface ") {
             let rows = evidence
                 .interfaces
@@ -891,7 +930,7 @@ impl Block<'_> {
             let Some(port) = ports.get(name) else {
                 return Err(issue(Missing, "root port observation missing", &spans));
             };
-            if port.id & 0xfff != *id || port.role != Role::Root {
+            if port.id & port.number_mask != *id || port.role != Role::Root {
                 spans.extend_from_slice(&port.spans);
                 return Err(issue(
                     Contradiction,
@@ -978,11 +1017,15 @@ impl Block<'_> {
         let (priority, number) = id.split_once('.').ok_or_else(bad)?;
         let priority = priority.parse::<u16>().map_err(|_| bad())?;
         let number = number.parse::<u16>().map_err(|_| bad())?;
-        if priority > 240 || !priority.is_multiple_of(16) || !(1..=4095).contains(&number) {
+        let step = self.profile.priority_step;
+        let number_mask = (step << 8) - 1;
+        if priority > 255 || !priority.is_multiple_of(step) || !(1..=number_mask).contains(&number)
+        {
             return Err(bad());
         }
         let mut port = Port {
             id: (priority << 8) | number,
+            number_mask,
             cost: path_cost(cost).ok_or_else(bad)?,
             role,
             forwarding,
@@ -1220,6 +1263,44 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
     }
 
     #[test]
+    fn nxos_port_channel_rows_give_a_13_bit_port_number() {
+        let base =
+            "spanning-tree mode rapid-pvst\ninterface port-channel20\ninterface Ethernet1/5\n";
+        for number in [4096u16, 4115] {
+            let tree = TREE
+                .replace(
+                    "42 (GigabitEthernet1/0/1)",
+                    &format!("{number} (port-channel20)"),
+                )
+                .replace("Gi1/0/1", "Po20")
+                .replace("Gi1/0/5", "Eth1/5")
+                .replace("128.42", &format!("128.{number}"))
+                .replace("Altn BLK", "Desg FWD");
+            let section = (tree.into_bytes(), "stp".into());
+            for (priority, edit) in [(128u16, ""), (64, "  spanning-tree port-priority 64\n")] {
+                let cfg = base.replace("interface Ethernet", &format!("{edit}interface Ethernet"));
+                let e = read(
+                    "nxos",
+                    cfg.as_bytes(),
+                    "config",
+                    Some(&section),
+                    !edit.is_empty(),
+                );
+                let obs = e.vlans[&10].as_ref().unwrap();
+                assert_eq!(obs.ports["port-channel20"].id, (priority << 8) | number);
+            }
+            let xe = TREE.replace("128.42", &format!("128.{number}"));
+            assert_eq!(
+                observe(XE, &xe, false).vlans[&10]
+                    .as_ref()
+                    .unwrap_err()
+                    .kind,
+                Kind::Unsupported
+            );
+        }
+    }
+
+    #[test]
     fn nxos_resolves_interface_names_and_rejects_unconfirmed_state_words() {
         let config =
             b"spanning-tree mode rapid-pvst\ninterface Ethernet1/1\ninterface Ethernet1/5\n";
@@ -1235,8 +1316,15 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
                 false,
             )
         };
+        let blocked = nx(&tree);
+        let port = &blocked.vlans[&10].as_ref().unwrap().ports["Ethernet1/5"];
+        assert_eq!(port.role, Role::Alternate);
+        assert!(!port.forwarding);
         assert_eq!(
-            nx(&tree).vlans[&10].as_ref().unwrap_err().kind,
+            nx(&tree.replace("Altn BLK", "Altn LRN")).vlans[&10]
+                .as_ref()
+                .unwrap_err()
+                .kind,
             Kind::Unsupported
         );
         let valid = nx(&tree.replace("Altn BLK", "Desg FWD"));

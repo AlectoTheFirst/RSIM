@@ -38,6 +38,9 @@ pub struct Estate {
     pub builder: TwinBuilder,
     pub coverage: BTreeMap<String, Coverage>,
     pub unread: BTreeMap<String, Vec<String>>,
+    /// Collected sections the parser could read only partly or not at all.
+    /// Only known section names, never a collector or parser message.
+    pub unread_sections: BTreeMap<String, BTreeSet<String>>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with a BGP neighbour, a listen
     /// range or an observed peer.
@@ -85,6 +88,9 @@ pub struct Estate {
     access_ports: BTreeMap<SwitchPort, Membership>,
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
+    /// Confirmed physical member cables in both directions.
+    pub member_links: BTreeMap<SwitchPort, SwitchPort>,
+    capacities: BTreeMap<SwitchPort, iosxr::state::BundleCapacity>,
     /// Configured `min-links` threshold of each port channel, by device and
     /// channel name (default 1 when absent).
     pub channel_min_links: BTreeMap<(String, String), u32>,
@@ -105,6 +111,9 @@ pub struct Estate {
     /// The preview of each source layer of a scenario, in the order of the
     /// layers.
     pub previews: Vec<Preview>,
+    /// Devices whose final source tree differs from the snapshot after
+    /// applying all source layers, including devices added by a layer.
+    pub source_changes: BTreeSet<String>,
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
     pub base: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
@@ -186,6 +195,7 @@ enum Plan {
 
 /// The BGP calculations of a pass, in order.
 struct BgpCalls<'a> {
+    paths: crate::bgp_build::TransportPaths<'a>,
     budget: rsim_routing::bgp::RoundBudget,
     scenario: Option<crate::bgp_build::Scenario<'a>>,
     /// True if the pass keeps what each calculation reads.
@@ -326,6 +336,7 @@ impl BgpCalls<'_> {
             self.call == 0,
             self.scenario.as_ref(),
             held,
+            Some(&self.paths),
             &mut self.budget,
         );
         let taken = held
@@ -556,6 +567,7 @@ impl Plan {
         device: &str,
         doc: &Document,
         names: impl Iterator<Item = &'a String>,
+        default_autostate: bool,
         overlay: impl Fn(u16) -> bool,
     ) {
         let Self::Scenario(sc) = self else { return };
@@ -572,17 +584,30 @@ impl Plan {
             if !vlans.contains(&vlan) || overlay(vlan) {
                 continue;
             }
-            if doc.root.children().iter().any(|s| {
-                s.key
-                    .strip_prefix("interface ")
-                    .is_some_and(|i| i.eq_ignore_ascii_case(name))
-                    && s.children()
-                        .iter()
-                        .any(|line| line.key.eq_ignore_ascii_case("no autostate"))
-            }) {
-                continue;
+            // NX-OS 9.3(x) gives the individual SVI setting precedence
+            // over the system default, in either direction.
+            let autostate = doc
+                .root
+                .children()
+                .iter()
+                .filter(|s| {
+                    s.key
+                        .strip_prefix("interface ")
+                        .is_some_and(|i| i.eq_ignore_ascii_case(name))
+                })
+                .flat_map(|s| s.children())
+                .fold(default_autostate, |current, line| {
+                    if line.key.eq_ignore_ascii_case("no autostate") {
+                        false
+                    } else if line.key.eq_ignore_ascii_case("autostate") {
+                        true
+                    } else {
+                        current
+                    }
+                });
+            if autostate {
+                change.down.insert(name.clone());
             }
-            change.down.insert(name.clone());
         }
     }
 
@@ -605,9 +630,6 @@ impl Plan {
         root: &Stanza,
         has_down: bool,
     ) {
-        if matches!(self, Plan::Snapshot) {
-            return;
-        }
         let groups = crate::scenario::fhrp::device_groups(root);
         if groups.is_empty() {
             return;
@@ -844,7 +866,13 @@ impl Plan {
                 let d = f.device().and_then(|d| sc.devices.get(d.as_str()));
                 let down = d.map_or(&empty, |s| &s.down);
                 let uncertain = d.map_or(&empty, |s| &s.uncertain);
-                crate::scenario::not_recomputed(f, down, uncertain, &sc.spans)
+                crate::scenario::not_recomputed(
+                    f,
+                    down,
+                    uncertain,
+                    &sc.spans,
+                    d.is_none_or(|s| s.routing),
+                )
             }
             _ => f,
         }
@@ -882,6 +910,7 @@ struct Router {
 mod unavailable;
 pub use unavailable::Unavailable;
 
+mod bfd;
 /// The sections of one device.
 #[derive(Clone)]
 pub enum Input {
@@ -956,11 +985,13 @@ pub enum Input {
         name: String,
         other_names: Vec<String>,
     },
+    /// The geographic site of a network device at collection time.
+    Site { name: String, site: String },
     /// The HA setting of a device in the inventory, from its manifest. The
     /// lowering of a VeloCloud enterprise takes the setting of its store
     /// device for a hub of a cluster that is not collected.
     Ha { name: String, ha: HaSetting },
-    /// A router or switch with a failed configuration read.
+    /// A device with a failed configuration or inventory read.
     Unavailable(Unavailable),
     /// A device skipped by the lowering, with known addresses.
     Skipped {
@@ -976,16 +1007,27 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
+    for (device, manifest) in &snap.devices {
+        if let Some(identity) = Unavailable::read(store, manifest)? {
+            unavailable.insert(device.clone(), identity);
+        }
+    }
     let mut states = if snap
         .devices
         .values()
         .any(|m| matches!(m.vendor.as_str(), "vyos" | "nxos" | "iosxr" | "iosxe"))
     {
-        collected::read_all(store, snap)?
+        collected::read_for_estate(store, snap, &mut unavailable)?
     } else {
         BTreeMap::new()
     };
     for (device, m) in &snap.devices {
+        if let Some(site) = snap.manifest.sites.get(device) {
+            out.push(Input::Site {
+                name: device.clone(),
+                site: site.clone(),
+            });
+        }
         if !m.other_names.is_empty() {
             out.push(Input::Names {
                 name: device.clone(),
@@ -998,9 +1040,13 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 ha: m.ha,
             });
         }
-        if let Some(device_state) = Unavailable::read(store, m)? {
-            unavailable.insert(device.clone(), device_state);
+        if unavailable.contains_key(device) {
             continue;
+        }
+        for child in Unavailable::children(store, m)? {
+            if !snap.devices.contains_key(&child.name) {
+                unavailable.insert(child.name.clone(), child);
+            }
         }
         let mut stale = Vec::new();
         let mut section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
@@ -1040,6 +1086,7 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 addresses.push(addr);
             }
             if let Some(col) = states.remove(device) {
+                addresses.extend(col.retained_addresses);
                 for a in &col.addresses {
                     if let Some(ip) = a.prefix.split('/').next().and_then(|s| s.parse().ok()) {
                         addresses.push(ip);
@@ -1055,8 +1102,17 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
             "vyos" => match section("config")? {
                 Some((config, file)) => {
                     let mut collected = states.remove(device).unwrap_or_default();
-                    collected.lldp =
-                        section(vyos::lldp::SECTION)?.map(|(b, f)| vyos::lldp::read(&b, &f));
+                    if let Some((bytes, file)) = section("version")?
+                        && let facts::Fact::Known {
+                            value,
+                            span: Some(span),
+                        } = facts::vyos_release(&String::from_utf8_lossy(&bytes), &file)
+                    {
+                        collected.vyos_version = Some((value, span));
+                    }
+                    collected.lldp = section(vyos::lldp::SECTION)?.map(|(b, f)| {
+                        vyos::lldp::read_with_protocols(&b, &f, &mut collected.lldp_via)
+                    });
                     let [ipv4, ipv6] = vyos::ROUTE_SECTIONS;
                     if let Some((b, _)) = section(ipv4)? {
                         collected.route_vrfs.extend(vyos::route_vrfs(&b));
@@ -1217,7 +1273,6 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         }
         skipped.extend(stale);
     }
-    collected::retained_ports(store, snap, &mut unavailable)?;
     out.extend(unavailable.into_values().map(Input::Unavailable));
     Ok((out, skipped))
 }
@@ -1494,6 +1549,8 @@ struct BaseParts {
     bridge_ports: BTreeMap<SwitchPort, Membership>,
     access_ports: BTreeMap<SwitchPort, Membership>,
     channels: BTreeMap<(String, String), String>,
+    member_links: BTreeMap<SwitchPort, SwitchPort>,
+    capacities: BTreeMap<SwitchPort, iosxr::state::BundleCapacity>,
     channel_min_links: BTreeMap<(String, String), u32>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     unifi_routers: BTreeMap<String, unifi::RouterFacts>,
@@ -1536,6 +1593,19 @@ impl BaseParts {
                 .any(|(p, peers)| p != port && carries(p) && peers.iter().any(carries))
         };
         self.links.get(end).is_some_and(|peers| {
+            // A downstream switch with only one bridge path sees a vPC
+            // as one logical link. Its local cost cannot select a different
+            // uplink. The two peer switches may have independent paths.
+            if peers.len() > 1
+                && self
+                    .bridge_ports
+                    .range((end.0.clone(), String::new())..)
+                    .take_while(|(p, _)| p.0 == end.0)
+                    .all(|(p, _)| p == end || !carries(p))
+                && !other_link(end)
+            {
+                return false;
+            }
             peers.iter().any(|peer| {
                 carries(peer) && (peers.len() > 1 || other_link(end) || other_link(peer))
             })
@@ -1554,6 +1624,8 @@ impl BaseParts {
             bridge_ports: e.bridge_ports,
             access_ports: e.access_ports,
             channels: e.channels,
+            member_links: e.member_links,
+            capacities: e.capacities,
             channel_min_links: e.channel_min_links,
             endpoints: e.endpoints,
             unifi_routers: e.unifi_routers,
@@ -1768,11 +1840,15 @@ fn assemble_layers(
         vendors: base.vendors.clone(),
         links: base.links.clone(),
     };
+    for (near, far) in &base.member_links {
+        topo.links.insert(near.clone(), vec![far.clone()]);
+    }
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
     // The devices with a layer that changes a filter.
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
+    let mut routing_sources = BTreeSet::new();
     let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
     let mut fhrp_changed = BTreeSet::new();
     let mut stp = StpScope::default();
@@ -1857,11 +1933,21 @@ fn assemble_layers(
         };
         let candidate =
             rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
+        if matches!(
+            patch,
+            SourcePatch::ReplaceSection { .. } | SourcePatch::AddDevice { .. }
+        ) && let Some((read, rules)) = stack.rules
+        {
+            rules
+                .check_order(&read(now), &read(&candidate))
+                .map_err(|e| format!("{l}: {e}"))?;
+        }
         stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
         stack.texts.push(candidate);
         stack.layers.push((n, l.file(&labels[n])));
     }
     at.set(None);
+    let mut bundles_changed = false;
     for (device, stack) in &stacks {
         let docs: Vec<Document> = stack
             .texts
@@ -1872,6 +1958,33 @@ fn assemble_layers(
         let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
         let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
         let last = files.last().expect("a stack has a layer").clone();
+        let final_root = roots[roots.len() - 1];
+        let effective = preview::diff(roots[0], final_root);
+        // A state layer acts on the final source image. Compare the endpoints
+        // of the stack so an edit followed by its inverse does no extra work.
+        bundles_changed |= effective.leaves.iter().any(|path| {
+            path.iter().any(|line| {
+                matches!(
+                    line.split_whitespace().next(),
+                    Some("channel-group" | "bundle" | "lacp" | "port-channel")
+                )
+            })
+        });
+        let affects_routes = added_devices.contains(device)
+            || effective.leaves.iter().any(|path| {
+                let domains = preview::domains(stack.impact, path);
+                domains
+                    .iter()
+                    .any(|d| !matches!(d, ImpactDomain::ForwardingOnly | ImpactDomain::Filter))
+                    && !preview::independent_acl(roots[0], final_root, path)
+            });
+        if affects_routes {
+            routing_sources.insert(device.clone());
+        }
+        let filter_edit = effective
+            .leaves
+            .iter()
+            .any(|path| preview::domains(stack.impact, path).contains(&ImpactDomain::Filter));
         for (i, (n, _)) in stack.layers.iter().enumerate() {
             let d = preview::diff(roots[i], roots[i + 1]);
             let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
@@ -1882,7 +1995,7 @@ fn assemble_layers(
                 .iter()
                 .flat_map(|p| preview::domains(stack.impact, p))
                 .collect();
-            if domains.contains(&ImpactDomain::L2Topology) {
+            if affects_routes && domains.contains(&ImpactDomain::L2Topology) {
                 stp.source(device, *n);
                 if d.leaves.iter().any(|path| {
                     preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
@@ -1904,7 +2017,7 @@ fn assemble_layers(
                     );
                 }
             }
-            if domains.contains(&ImpactDomain::Filter) {
+            if filter_edit && domains.contains(&ImpactDomain::Filter) {
                 let has =
                     |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
                 let rules = stack.filters;
@@ -1932,6 +2045,12 @@ fn assemble_layers(
                 },
             );
         }
+        if effective == preview::Diff::default() && !added_devices.contains(device) {
+            // Keep each preview but restore snapshot spans and observations.
+            tunnel_changed.remove(device);
+            fhrp_changed.retain(|(d, _)| d != device);
+            continue;
+        }
         patches.insert(
             device.clone(),
             crate::source::stacked_map(&stack.file, files, &roots),
@@ -1943,6 +2062,41 @@ fn assemble_layers(
             }
         }
     }
+    // Keep the original snapshot for guard comparison. Only membership,
+    // thresholds and link placement come from the edited source pass.
+    let mut edited = (bundles_changed
+        && flat.iter().any(|(_, l)| {
+            matches!(
+                l,
+                Layer::State(
+                    StateOp::LinkDown { .. } | StateOp::LinkAdd { .. } | StateOp::DeviceDown { .. }
+                )
+            )
+        }))
+    .then(|| {
+        BaseParts::of(
+            assemble_pass(
+                inputs.clone(),
+                sessions,
+                Plan::Base(added_devices.clone()),
+                &patches,
+                Reuse {
+                    keep: false,
+                    ..reuse.clone()
+                },
+            )
+            .0,
+        )
+    });
+    let effective = if let Some((now, _)) = &edited {
+        topo.links.clone_from(&now.links);
+        for (near, far) in &now.member_links {
+            topo.links.insert(near.clone(), vec![far.clone()]);
+        }
+        now
+    } else {
+        parts
+    };
     let spans: Vec<SourceSpan> = layers
         .iter()
         .zip(labels)
@@ -1970,12 +2124,15 @@ fn assemble_layers(
             if let Some((d, p)) = far_ends(&topo, end).into_iter().next() {
                 return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
             }
-            let key = base.channels.get(end).map(|p| (end.0.clone(), p.clone()));
+            let key = effective
+                .channels
+                .get(end)
+                .map(|p| (end.0.clone(), p.clone()));
             let key = key.as_ref().unwrap_or(end);
-            if let Some(vlans) = base
+            if let Some(vlans) = effective
                 .bridge_ports
                 .get(key)
-                .or_else(|| base.access_ports.get(key))
+                .or_else(|| effective.access_ports.get(key))
             {
                 stp.change(&end.0, vlans, true, n);
             }
@@ -1996,12 +2153,29 @@ fn assemble_layers(
             span: spans[n].clone(),
         });
     }
-    let Downs {
-        downs,
-        derived: far,
-        partial,
-        first,
-    } = layer_downs(&topo, &base.channels, &base.channel_min_links, &flat, at)?;
+    let mut loss = layer_downs(
+        &topo,
+        &effective.channels,
+        &effective.channel_min_links,
+        &flat,
+        at,
+    )?;
+    let mut uncertain = BTreeSet::new();
+    let mut failed = Vec::new();
+    for (port, &n) in &loss.partial {
+        let Some(cap) = effective.capacities.get(port) else {
+            continue;
+        };
+        match loss.downs.get(&port.0).and_then(|down| cap.survives(down)) {
+            Some(true) => {}
+            Some(false) => failed.push((port.clone(), n)),
+            None => {
+                uncertain.insert(port.clone());
+                uncertain.extend(far_ends(&topo, port));
+            }
+        }
+    }
+    loss.take_channels_down(&topo, failed);
     at.set(None);
     let disabled: BTreeMap<_, _> = flat
         .iter()
@@ -2010,21 +2184,44 @@ fn assemble_layers(
             _ => None,
         })
         .collect();
+    // A logical port shared by a vPC pair loses carrier when its final
+    // confirmed peer disappears. It stays live after losing one chassis.
+    let mut shared_down = Vec::new();
+    for (end, peers) in &effective.links {
+        if peers.len() > 1
+            && peers
+                .iter()
+                .all(|p| disabled.contains_key(&p.0) || loss.first.contains_key(p))
+            && let Some(last) = peers
+                .iter()
+                .filter_map(|p| loss.first.get(p).or_else(|| disabled.get(&p.0)))
+                .max()
+        {
+            shared_down.push((end.clone(), *last));
+        }
+    }
+    loss.take_channels_down(&topo, shared_down);
+    let Downs {
+        downs,
+        derived: far,
+        partial,
+        first,
+    } = loss;
     let gone = |(d, p): &SwitchPort| {
         disabled.contains_key(d) || downs.get(d).is_some_and(|ports| ports.contains(p))
     };
-    for (end, vlans) in &base.bridge_ports {
+    for (end, vlans) in &effective.bridge_ports {
         if let Some(&layer) = partial.get(end) {
             let affected = vlans.as_ref().map(|vs| {
                 vs.iter()
                     .copied()
-                    .filter(|&v| base.channel_cost_matters(end, v))
+                    .filter(|&v| effective.channel_cost_matters(end, v))
                     .collect()
             });
             stp.change(&end.0, &affected, true, layer);
         }
         if gone(end)
-            && base
+            && effective
                 .links
                 .get(end)
                 .is_none_or(|far| far.is_empty() || far.iter().any(gone))
@@ -2034,11 +2231,12 @@ fn assemble_layers(
         }
     }
     let membership = |end: &SwitchPort| {
-        base.bridge_ports
+        effective
+            .bridge_ports
             .get(end)
-            .or_else(|| base.access_ports.get(end))
+            .or_else(|| effective.access_ports.get(end))
     };
-    for (end, peers) in &base.links {
+    for (end, peers) in &effective.links {
         if let Some(left) = membership(end) {
             for peer in peers {
                 if let Some(right) = membership(peer) {
@@ -2057,7 +2255,7 @@ fn assemble_layers(
             lost_vlans.entry(end.0.clone()).or_default().extend(vlans);
         }
     }
-    for (end, member) in base.bridge_ports.iter().chain(&base.access_ports) {
+    for (end, member) in effective.bridge_ports.iter().chain(&effective.access_ports) {
         if let Some(lost) = lost_vlans.get_mut(&end.0)
             && !gone(end)
         {
@@ -2069,7 +2267,7 @@ fn assemble_layers(
     }
     lost_vlans.retain(|d, vlans| {
         !vlans.is_empty()
-            && !stacks.contains_key(d)
+            && (edited.is_some() || !stacks.contains_key(d))
             && !added.iter().any(|a| &a.near.0 == d || &a.far.0 == d)
     });
     let named = flat
@@ -2096,7 +2294,7 @@ fn assemble_layers(
         base_pve_segments: parts.pve_segments.clone(),
         base_pve_seen: parts.pve_seen.clone(),
         base_contradicted: parts.ospf_contradicted.clone(),
-        sourced: stacks.keys().cloned().collect(),
+        sourced: routing_sources,
         tunnel_changed,
         fhrp_changed,
         added,
@@ -2119,17 +2317,24 @@ fn assemble_layers(
                 &own_twin
             }
         };
-        let source = assemble_pass(
-            inputs.clone(),
-            sessions,
-            Plan::Base(plan.added_devices.clone()),
-            &patches,
-            Reuse {
-                keep: false,
-                ..reuse.clone()
-            },
-        );
-        let now = build(source.0.builder, "with the source layers")?;
+        let (source_bgp, source) = match edited.take() {
+            Some((parts, builder)) => (parts.bgp, builder),
+            None => {
+                let estate = assemble_pass(
+                    inputs.clone(),
+                    sessions,
+                    Plan::Base(plan.added_devices.clone()),
+                    &patches,
+                    Reuse {
+                        keep: false,
+                        ..reuse.clone()
+                    },
+                )
+                .0;
+                (estate.bgp_routing.map(std::sync::Arc::new), estate.builder)
+            }
+        };
+        let now = build(source, "with the source layers")?;
         let rules = |d: &str| topo.vendors.get(d).and_then(|v| filter_rules(v));
         // True if the base config or a config after a layer of the device
         // has the word, or a config is not read.
@@ -2167,7 +2372,7 @@ fn assemble_layers(
             now: &now,
             changed: &filters,
             igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
-            now_igp: source.0.bgp_routing.as_ref().map_or(&no_tables, |b| &b.igp),
+            now_igp: source_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
             rules: &rules,
             word: &word,
             bfd: &bfd,
@@ -2178,9 +2383,7 @@ fn assemble_layers(
             .map(|b| &b.input.sessions[..])
             .unwrap_or_default();
         let mut checked = check.sessions(sessions);
-        let new: Vec<rsim_routing::bgp::Session> = source
-            .0
-            .bgp_routing
+        let new: Vec<rsim_routing::bgp::Session> = source_bgp
             .iter()
             .flat_map(|b| &b.input.sessions)
             .filter(|s| !sessions.contains(s))
@@ -2351,15 +2554,22 @@ fn assemble_layers(
     at.set(None);
     // A link-override layer on an OSPF interface can change the OSPF
     // adjacencies of its segment.
-    let routing = layers.iter().any(|l| {
-        !matches!(
-            l,
-            Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
-        )
-    }) || plan
-        .mtu
-        .iter()
-        .any(|(end, _)| base.ospf_active.contains(end));
+    let routing = !plan.sourced.is_empty()
+        || !plan.filters.is_empty()
+        || !plan.cleared.is_empty()
+        || !plan.ospf.is_empty()
+        || !plan.ospf_gaps.is_empty()
+        || flat.iter().any(|(_, l)| {
+            !matches!(
+                l,
+                Layer::Source(_)
+                    | Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
+            )
+        })
+        || plan
+            .mtu
+            .iter()
+            .any(|(end, _)| base.ospf_active.contains(end));
     plan.devices = topo
         .vendors
         .keys()
@@ -2376,11 +2586,17 @@ fn assemble_layers(
                     added_device: plan.added_devices.contains(d),
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
+                    ospf_cost_conflicts: Default::default(),
                 },
             )
         })
         .collect();
     for (device, port) in partial.keys() {
+        if uncertain.contains(&(device.clone(), port.clone()))
+            && let Some(change) = plan.devices.get_mut(device)
+        {
+            change.uncertain.insert(port.clone());
+        }
         if let Some(change) = plan.devices.get_mut(device)
             && base
                 .bridge_ports
@@ -2440,6 +2656,7 @@ fn assemble_layers(
             }
         }
     }
+    e.source_changes = patches.keys().cloned().collect();
     e.previews = previews.into_values().collect();
     Ok(e)
 }
@@ -2585,7 +2802,11 @@ impl Stack {
 
     fn read(&self, bytes: &[u8]) -> Result<Document, String> {
         match self.rules {
-            Some((read, _)) => Ok(read(bytes)),
+            Some((read, rules)) => {
+                let mut doc = read(bytes);
+                rules.comparison_keys(&mut doc);
+                Ok(doc)
+            }
             None => read_json(bytes),
         }
     }
@@ -2647,8 +2868,8 @@ fn ospf_ends(
 ///
 /// - `drain-device` gives the cost [`OSPF_COST_MAX`] on each OSPF interface
 ///   of the device that is up and not passive in the base, and a
-///   session-down layer for each BGP neighbour of the device that is not
-///   shut down in the base.
+///   `bgp-graceful-shutdown` layer for each BGP neighbour of the device
+///   that is not shut down in the base. Active sessions stay up.
 /// - `fail-selector devices` gives a device-down layer for each device.
 /// - `fail-selector links` gives a link-down layer for each port of the
 ///   first device with a far end on the second device.
@@ -2839,6 +3060,18 @@ fn layer_downs(
                 named.insert((device, interface));
                 device_exists(base, l, device)?;
                 let key = (device.clone(), interface.clone());
+                // A failed logical leg also loses its proven physical
+                // cables. The remote shared channel may keep other legs.
+                for (member, group) in channels {
+                    if &member.0 == device
+                        && group == interface
+                        && let Some(peers) = base.links.get(member)
+                    {
+                        for (d, port) in peers {
+                            add(d.clone(), port.clone());
+                        }
+                    }
+                }
                 let mut far = far_of(&key);
                 let vlan = interface
                     .rsplit_once('.')
@@ -2920,47 +3153,129 @@ fn layer_downs(
         if up_count == 0 || up_count < req {
             gone.push((key, n));
         } else {
-            for port in std::iter::once(key.clone()).chain(far_ends(base, &key)) {
+            // The loss of a cable to one chassis does not reduce a
+            // different chassis's bundle. On a shared port the physical
+            // pairing, when known, already removes the actual far member.
+            let peers = far_ends(base, &key);
+            let one = (peers.len() == 1).then_some(peers).into_iter().flatten();
+            for port in std::iter::once(key.clone()).chain(one) {
                 let first_loss = partial.entry(port).or_insert(n);
                 *first_loss = (*first_loss).min(n);
             }
         }
     }
-    for (key, n) in gone {
-        for (d, port) in far_of(&key) {
-            first.entry((d.clone(), port.clone())).or_insert(n);
-            downs.entry(d).or_default().insert(port);
-        }
-        first.entry(key.clone()).or_insert(n);
-        downs.entry(key.0).or_default().insert(key.1);
-    }
-    partial
-        .retain(|(device, name), _| !downs.get(device).is_some_and(|ports| ports.contains(name)));
-    Ok(Downs {
+    let mut loss = Downs {
         first,
         downs,
         derived,
         partial,
-    })
+    };
+    loss.take_channels_down(base, gone);
+    Ok(loss)
 }
 
-/// The bridge port a routed interface reaches, or the local switch of an SVI.
-#[derive(Clone, PartialEq, Eq)]
-struct BridgeEnd {
-    switch: String,
-    vlan: u16,
-    island: Option<(u16, String)>,
+impl Downs {
+    fn take_channels_down(&mut self, base: &Topology, gone: Vec<(SwitchPort, usize)>) {
+        for (key, n) in gone {
+            let mut lost = far_ends(base, &key);
+            lost.retain(|f| base.links.get(f).is_none_or(|ends| ends.len() <= 1));
+            lost.insert(key);
+            for (d, port) in lost {
+                self.first.entry((d.clone(), port.clone())).or_insert(n);
+                self.downs.entry(d).or_default().insert(port);
+            }
+        }
+        self.partial.retain(|(device, name), _| {
+            !self
+                .downs
+                .get(device)
+                .is_some_and(|ports| ports.contains(name))
+        });
+    }
 }
 
-/// Map a routed interface to the VLAN on the other end of its wire.
-/// An untagged frame enters the native VLAN of the switch port. For a
-/// sub-interface the wire tag comes from the collected encapsulation.
-fn routed_bridge_ends(
-    devices: &BTreeMap<String, DeviceScenario>,
+/// A missing entry is a routed interface with no known bridge. A mapped
+/// interface with no island has an unproven bridge path.
+pub(crate) type BridgeEnds = BTreeMap<SwitchPort, Option<(u16, String)>>;
+
+/// Two routers can be collected without discovery. Each must actually
+/// select a gateway owned by the opposite interface in this VRF. This
+/// establishes a routed next hop, never a cable or a shared VLAN.
+fn reciprocal_gateways(
+    interfaces: &BTreeMap<String, InterfaceAddresses>,
+    owners: &crate::bgp_build::GatewayOwners,
+    selected: &BTreeSet<(String, String, String, IpAddr)>,
+    summaries: &BTreeMap<String, Summary>,
+    links: &BTreeMap<SwitchPort, Vec<SwitchPort>>,
+    bridges: &BridgeEnds,
+) -> crate::bgp_build::GatewayPaths {
+    let mut discovered = BTreeSet::new();
+    for (device, summary) in summaries {
+        for row in &summary.neighbours {
+            let port = summary.names.resolve(&row.port);
+            let name = summary.channel.get(&port).unwrap_or(&port);
+            discovered.insert((device.clone(), name.clone()));
+        }
+    }
+    let unmapped = |key: &SwitchPort| {
+        !links.contains_key(key) && !bridges.contains_key(key) && !discovered.contains(key)
+    };
+    let mut paths = crate::bgp_build::GatewayPaths::new();
+    for (device, vrf, port, gateway) in selected {
+        let here = (device.clone(), port.clone());
+        let Some(Some(far)) = owners.get(&(vrf.clone(), *gateway)) else {
+            continue;
+        };
+        if far.0 == *device || !unmapped(&here) || !unmapped(far) {
+            continue;
+        }
+        let Some((local_vrf, addresses)) = interfaces.get(device).and_then(|i| i.get(port)) else {
+            continue;
+        };
+        if vrf == local_vrf
+            && addresses.iter().any(|&a| {
+                a.is_ipv4() == gateway.is_ipv4()
+                    && owners.get(&(vrf.clone(), a)).and_then(Option::as_ref) == Some(&here)
+                    && selected.contains(&(far.0.clone(), vrf.clone(), far.1.clone(), a))
+            })
+        {
+            paths.insert((here, *gateway), far.clone());
+        }
+    }
+    paths
+}
+
+fn bridge_attachments(
+    plan: &Plan,
+    base: &crate::stp::Network,
     summaries: &BTreeMap<String, Summary>,
     joined: &crate::links::Joined,
-) -> BTreeMap<SwitchPort, BridgeEnd> {
-    let mut ends = BTreeMap::<SwitchPort, BridgeEnd>::new();
+    svis: &BTreeSet<(u16, String)>,
+) -> BridgeEnds {
+    let island = |device: &str, vlan: u16, port: Option<&str>| {
+        if let Plan::Scenario(sc) = plan {
+            if let Some(change) = sc.devices.get(device).filter(|c| c.stp.has(vlan)) {
+                let tree = change.stp.tree(vlan)?.as_ref().ok()?;
+                if let Some(name) = port
+                    && !tree
+                        .routed
+                        .contains_key(&(device.to_owned(), name.to_owned()))
+                {
+                    return None;
+                }
+                return change.stp.island(vlan);
+            }
+            return sc.tree_base.island(device, vlan, port);
+        }
+        base.island(device, vlan, port)
+    };
+    let mut ends = BridgeEnds::new();
+    for (vlan, device) in svis {
+        ends.insert(
+            (device.clone(), format!("Vlan{vlan}")),
+            island(device, *vlan, None),
+        );
+    }
     for (device, sum) in summaries {
         let Some(ext) = joined.devices.get(device) else {
             continue;
@@ -2974,81 +3289,203 @@ fn routed_bridge_ends(
             };
             for peer in peers {
                 let (switch, port) = &peer.far;
-                let Some(change) = devices.get(switch).filter(|c| !c.stp.is_empty()) else {
+                let Some(membership) = summaries.get(switch).and_then(|s| s.ports.get(port)) else {
                     continue;
                 };
-                let Some(Some(p)) = summaries.get(switch).and_then(|s| s.ports.get(port)) else {
-                    continue;
-                };
-                let vlan = match a.vlan {
-                    None => p.native,
-                    Some(tag) => p.tagged.contains(&tag).then_some(tag),
-                };
-                let Some(vlan) = vlan.filter(|v| change.stp.has(*v)) else {
-                    continue;
-                };
-                let mut island = change.stp.island(vlan);
-                if peers.len() != 1
-                    || !change.stp.tree(vlan).is_some_and(|t| {
-                        t.as_ref()
-                            .is_ok_and(|tree| tree.routed.contains_key(&peer.far))
+                let id = membership
+                    .as_ref()
+                    .filter(|_| peers.len() == 1)
+                    .and_then(|p| match a.vlan {
+                        None => p.native,
+                        Some(tag) => p.tagged.contains(&tag).then_some(tag),
                     })
-                {
-                    island = None;
-                }
-                let end = BridgeEnd {
-                    switch: switch.clone(),
-                    vlan,
-                    island,
-                };
+                    .and_then(|vlan| island(switch, vlan, Some(port)));
                 ends.entry((device.clone(), interface.clone()))
                     .and_modify(|prior| {
-                        if *prior != end {
-                            prior.island = None;
+                        if *prior != id {
+                            *prior = None
                         }
                     })
-                    .or_insert(end);
+                    .or_insert(id);
             }
         }
     }
     ends
 }
 
-fn bridge_end(
-    devices: &BTreeMap<String, DeviceScenario>,
-    routed: &BTreeMap<SwitchPort, BridgeEnd>,
-    device: &str,
-    name: &str,
-) -> Option<BridgeEnd> {
-    if let Some(vlan) = nxos::layer2::svi_vlan(name) {
-        let change = devices.get(device)?;
-        change.stp.has(vlan).then(|| BridgeEnd {
-            switch: device.to_owned(),
-            vlan,
-            island: change.stp.island(vlan),
-        })
-    } else {
-        routed.get(&(device.to_owned(), name.to_owned())).cloned()
+/// The OSPF neighbour or selected OSPF gateway of an interface corroborates
+/// its attachment when the collector has no cable mapping.
+type OspfPeers = BTreeSet<(String, String, String, IpAddr)>;
+
+/// A peer can be identified by router ID alone in an FRR neighbour row.
+/// Bind it to this process and port through the local router LSA. OSPFv3
+/// uses interface IDs, not the global addresses of the link.
+fn observed_router_ids(
+    db: &rsim_routing::ospf::Database,
+) -> BTreeMap<(rsim_routing::ospf::AreaId, String), BTreeSet<rsim_routing::ospf::RouterId>> {
+    use rsim_routing::ospf::{Body, LinkKind, Version};
+    let mut result = BTreeMap::new();
+    for lsa in db
+        .iter_lsas()
+        .filter(|l| Some(l.adv_router) == db.router_id)
+    {
+        let (Some(area), Body::Router { links }) = (lsa.area, &lsa.body) else {
+            continue;
+        };
+        for link in links.iter().filter(|l| l.kind == LinkKind::PointToPoint) {
+            let mut matching = db.interfaces.iter().filter(|i| {
+                i.area == Some(area)
+                    && match db.version {
+                        Version::V2 => link.data.is_some_and(|a| {
+                            i.address
+                                .is_some_and(|(address, _)| address == IpAddr::V4(a))
+                        }),
+                        Version::V3 => {
+                            link.interface_id.is_some() && link.interface_id == i.interface_id
+                        }
+                    }
+            });
+            let Some(port) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_none()
+                && db.neighbors.iter().any(|n| {
+                    n.router_id == link.id
+                        && n.state.is_some()
+                        && neighbour_up(n.state.as_deref())
+                        && n.interface.as_ref().is_none_or(|i| i == &port.name)
+                })
+            {
+                result
+                    .entry((area, port.name.clone()))
+                    .or_insert_with(BTreeSet::new)
+                    .insert(link.id);
+            }
+        }
     }
+    result
 }
 
-/// A subnet match cannot establish an adjacency across a bridge split.
-/// The first bridge of each validated component identifies the island.
+/// A single tagged trunk with no alternate VLAN port can corroborate an
+/// observed SVI peer even when neither switch supplies a tree. A known
+/// tree, a changed tree or any unplaced port precludes this inference.
+fn single_svi_trunks(
+    plan: &Plan,
+    base: &crate::stp::Network,
+    summaries: &BTreeMap<String, Summary>,
+    joined: &crate::links::Joined,
+    svis: &BTreeSet<(u16, String)>,
+) -> BTreeMap<SwitchPort, SwitchPort> {
+    let mut result = BTreeMap::new();
+    for (vlan, device) in svis {
+        let tree = match plan {
+            Plan::Scenario(sc) => {
+                if sc.devices.get(device).is_some_and(|d| d.stp.has(*vlan)) {
+                    continue;
+                }
+                &*sc.tree_base
+            }
+            _ => base,
+        };
+        if tree.observed(device) {
+            continue;
+        }
+        let Some(summary) = summaries.get(device) else {
+            continue;
+        };
+        let mut ports = summary.ports.iter().filter(|(_, vlans)| {
+            vlans
+                .as_ref()
+                .is_none_or(|v| v.native == Some(*vlan) || v.tagged.contains(vlan))
+        });
+        let Some((name, Some(member))) = ports.next() else {
+            continue;
+        };
+        if !member.tagged.contains(vlan) || ports.next().is_some() {
+            continue;
+        }
+        let Some([peer]) = joined
+            .devices
+            .get(device)
+            .and_then(|d| d.peers.get(name))
+            .map(Vec::as_slice)
+        else {
+            continue;
+        };
+        let far = &peer.far.0;
+        if svis.contains(&(*vlan, far.clone())) {
+            let interface = format!("Vlan{vlan}");
+            result.insert(
+                (device.clone(), interface.clone()),
+                (far.clone(), interface),
+            );
+        }
+    }
+    result
+}
+
+struct OspfEnd {
+    key: SwitchPort,
+    address: IpAddr,
+    rid: Option<rsim_routing::ospf::RouterId>,
+    neighbors: BTreeSet<rsim_routing::ospf::RouterId>,
+}
+
 fn check_bridge_adjacencies(
-    devices: &BTreeMap<String, DeviceScenario>,
-    routed: &BTreeMap<SwitchPort, BridgeEnd>,
+    bridges: &BridgeEnds,
+    observed: &OspfPeers,
+    collected: &BTreeMap<String, crate::ospf::DeviceOspf>,
+    trunks: &BTreeMap<SwitchPort, SwitchPort>,
+    joined: &crate::links::Joined,
     routers: &mut BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
 ) {
     let mut segments = BTreeMap::new();
     for (device, router) in routers.iter() {
         for process in &router.config.processes {
+            let scope = (
+                process.vrf.clone(),
+                process.version,
+                process.process.clone(),
+            );
+            let rid = process
+                .router_id
+                .or_else(|| router.collected.get(&scope)?.router_id);
+            let database = collected
+                .get(device)
+                .filter(|o| o.neighbor_tables.contains(&scope))
+                .and_then(|o| {
+                    o.databases.iter().find(|db| {
+                        db.vrf == process.vrf
+                            && db.version == process.version
+                            && db.process == process.process
+                            && db.router_id == rid
+                    })
+                });
+            let mut ids = database.map(observed_router_ids).unwrap_or_default();
+            if let Some(db) = database {
+                for n in db
+                    .neighbors
+                    .iter()
+                    .filter(|n| neighbour_up(n.state.as_deref()))
+                {
+                    if let Some(name) = &n.interface
+                        && let Some(iface) = process.interfaces.iter().find(|f| f.name == *name)
+                    {
+                        ids.entry((iface.area, name.clone()))
+                            .or_default()
+                            .insert(n.router_id);
+                    }
+                }
+            }
+
             for iface in &process.interfaces {
-                if !iface.up || iface.passive {
+                if !iface.up
+                    || iface.passive
+                    || iface.loopback
+                    || router.added_links.contains_key(&iface.name)
+                {
                     continue;
                 }
-                let Some(end) = bridge_end(devices, routed, device, &iface.name) else {
-                    continue;
-                };
                 let Some((addr, len)) = iface.address else {
                     continue;
                 };
@@ -3059,126 +3496,89 @@ fn check_bridge_adjacencies(
                     process.vrf.clone(),
                     process.version,
                     iface.area,
+                    iface.network,
                     Prefix::new(addr, len),
                 );
-                segments.entry(key).or_insert_with(Vec::new).push((
-                    device.clone(),
-                    iface.name.clone(),
-                    end,
-                ));
+                segments.entry(key).or_insert_with(Vec::new).push(OspfEnd {
+                    key: (device.clone(), iface.name.clone()),
+                    address: addr,
+                    rid,
+                    neighbors: ids
+                        .get(&(iface.area, iface.name.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
+                });
             }
         }
     }
-    for ((_, version, _, prefix), ends) in segments {
+    for ((vrf, version, _, _, prefix), ends) in segments {
+        // A proven bridge can carry an adjacency between different local
+        // VRF names. Keep the mapping even for a singleton in this VRF.
+        for end in &ends {
+            let (device, name) = &end.key;
+            let Some(input) = routers.get_mut(device) else {
+                continue;
+            };
+            if let Some(Some(island)) = bridges.get(&end.key) {
+                input
+                    .bridge_islands
+                    .insert((version, name.clone()), island.clone());
+            }
+            if !end.neighbors.is_empty() {
+                input
+                    .interface_peers
+                    .insert((version, name.clone()), end.neighbors.clone());
+            }
+        }
         if ends.len() < 2 {
             continue;
         }
-        let validated = ends.iter().all(|end| end.2.island.is_some());
-        if validated && ends.iter().all(|end| end.2.island == ends[0].2.island) {
-            continue;
-        }
-        for (device, name, end) in ends {
-            let Some(input) = routers.get_mut(&device) else {
+        let switched = ends.iter().any(|end| bridges.contains_key(&end.key));
+        let sees = |a: &OspfEnd, b: &OspfEnd| {
+            a.key.0 != b.key.0
+                && a.address != b.address
+                && (observed.contains(&(a.key.0.clone(), vrf.clone(), a.key.1.clone(), b.address))
+                    || b.rid.is_some_and(|id| a.neighbors.contains(&id)))
+        };
+        let pair = match ends.as_slice() {
+            [a, b] if switched => {
+                trunks.get(&a.key) == Some(&b.key)
+                    && trunks.get(&b.key) == Some(&a.key)
+                    && sees(a, b)
+                    && sees(b, a)
+            }
+            [a, b] => sees(a, b) || sees(b, a),
+            _ => false,
+        };
+        for end in &ends {
+            let key = &end.key;
+            let (device, name) = key;
+            let Some(input) = routers.get_mut(device) else {
                 continue;
             };
-            if validated && let Some(id) = end.island {
-                input.bridge_islands.insert((version, name), id);
+            if matches!(bridges.get(key), Some(Some(_))) {
                 continue;
             }
-            let change = &devices[&end.switch];
-            let reasons = input.undecided.entry((version, name.clone())).or_default();
-            for index in change.stp.causes(end.vlan) {
-                let span = &change.spans[index];
-                reasons.push(format!(
-                    "adjacency on {name}: no proven bridge path across {prefix} at {} line {}",
-                    span.file, span.first_line
-                ));
+            if pair || input.far_ports.contains_key(name) {
+                continue;
+            }
+            let wired = joined.devices.get(device).and_then(|ext| ext.peers.get(name))
+                .is_some_and(|links| matches!(links.as_slice(), [p] if ends.iter().any(|end| end.key == p.far)));
+            let confirmed = !switched && ends.iter().any(|other| sees(end, other));
+            if !wired && !confirmed {
+                input
+                    .undecided
+                    .entry((version, name.clone()))
+                    .or_default()
+                    .push(format!(
+                        "adjacency on {name}: no proven bridge path across {prefix}"
+                    ));
             }
         }
     }
 }
 
-/// True if the parsed config tree `root` enables BFD for `scope` (either on
-/// the named BGP neighbor / OSPF interface, or process-wide for BGP/OSPF).
-fn stanza_has_bfd(root: &crate::Stanza, scope: &crate::session_check::BfdScope) -> bool {
-    fn has_word_in(s: &crate::Stanza, word: &str) -> bool {
-        s.key.split_whitespace().any(|w| w == word)
-            || s.children().iter().any(|c| has_word_in(c, word))
-    }
-    fn walk_bgp(s: &crate::Stanza, peer: &str) -> bool {
-        let mut w = s.key.split_whitespace();
-        match (w.next(), w.next()) {
-            // Covers IOS-XE `neighbor <p> fall-over bfd`, NX-OS/IOS-XR
-            // `neighbor <p> / bfd [fast-detect]`, VyOS `neighbor / <p> / bfd`.
-            (Some("neighbor"), Some(p)) | (Some(p), None) if p == peer && has_word_in(s, "bfd") => {
-                return true;
-            }
-            (Some("bfd"), Some("all-interfaces")) => return true,
-            _ => {}
-        }
-        s.children().iter().any(|c| walk_bgp(c, peer))
-    }
-    fn walk_ospf_proc(s: &crate::Stanza, iface: &str) -> bool {
-        let mut w = s.key.split_whitespace();
-        match (w.next(), w.next()) {
-            (Some("bfd"), Some("all-interfaces")) => return true,
-            (Some("interface"), Some(n)) | (Some(n), None)
-                if n.eq_ignore_ascii_case(iface) && has_word_in(s, "bfd") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        s.children().iter().any(|c| walk_ospf_proc(c, iface))
-    }
-    match scope {
-        crate::session_check::BfdScope::BgpNeighbor(addr) => {
-            let peer = addr.to_string();
-            for c in root.children() {
-                if c.key.starts_with("router bgp ") || c.key == "router bgp" {
-                    if walk_bgp(c, &peer) {
-                        return true;
-                    }
-                } else if c.key == "protocols" {
-                    for p in c.children() {
-                        if p.key == "bgp" && walk_bgp(p, &peer) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        crate::session_check::BfdScope::OspfInterface(iface) => {
-            for c in root.children() {
-                if let Some(name) = c.key.strip_prefix("interface ")
-                    && name.trim().eq_ignore_ascii_case(iface)
-                    && c.children().iter().any(|l| {
-                        let words: Vec<&str> = l.key.split_whitespace().collect();
-                        words.contains(&"bfd")
-                            && words
-                                .iter()
-                                .any(|w| *w == "ospf" || *w == "ospfv3" || *w == "bfd")
-                    })
-                {
-                    return true;
-                }
-                if c.key.starts_with("router ospf") || c.key.starts_with("ipv6 router ospf") {
-                    if walk_ospf_proc(c, iface) {
-                        return true;
-                    }
-                } else if c.key == "protocols" {
-                    for p in c.children() {
-                        if (p.key == "ospf" || p.key == "ospfv3") && walk_ospf_proc(p, iface) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-    }
-}
+use bfd::stanza_has_bfd;
 
 /// The OSPF gaps of the link-override layers with the ends `ends`, on the
 /// OSPF interfaces of a scenario pass. When every OSPF router on a segment
@@ -3301,7 +3701,9 @@ fn assemble_pass(
         builder,
         coverage: BTreeMap::new(),
         previews: Vec::new(),
+        source_changes: BTreeSet::new(),
         unread: BTreeMap::new(),
+        unread_sections: BTreeMap::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),
         bgp_coverage: BTreeMap::new(),
@@ -3321,6 +3723,8 @@ fn assemble_pass(
         bridge_ports: BTreeMap::new(),
         access_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
+        member_links: BTreeMap::new(),
+        capacities: BTreeMap::new(),
         channel_min_links: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         unifi_routers: BTreeMap::new(),
@@ -3353,6 +3757,7 @@ fn assemble_pass(
     // added by a layer, with no interface down and with no port of an added
     // link. The first lowering of each reads only its input.
     let mut gateway_groups = BTreeMap::new();
+    let mut unavailable_gateways = BTreeSet::new();
     let mut pristine: BTreeSet<String> = BTreeSet::new();
     #[allow(clippy::type_complexity)]
     let mut switches: BTreeMap<
@@ -3366,6 +3771,7 @@ fn assemble_pass(
     > = BTreeMap::new();
     let mut xr: BTreeMap<String, (iosxr::Config, String, Sections)> = BTreeMap::new();
     let mut xe: BTreeMap<String, (iosxe::Config, String, Sections)> = BTreeMap::new();
+    let mut inventory_sites = BTreeMap::new();
     let mut sites = Vec::new();
     let mut enterprises: Vec<(String, Sections)> = Vec::new();
     let mut accounts: Vec<(String, Sections)> = Vec::new();
@@ -3380,6 +3786,7 @@ fn assemble_pass(
     // Devices skipped from lowering (missing config or unlowered vendor) and
     // any addresses known for them.
     let mut skipped_addresses: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut gateway_causes = BTreeMap::new();
     let mut unavailable = BTreeMap::new();
     // The interfaces of each device that are administratively or
     // operationally down: of a VyOS router and an NX-OS switch from the
@@ -3421,10 +3828,16 @@ fn assemble_pass(
             for (interface, m) in &collected.link_mtu {
                 link_mtu.insert((name.clone(), interface.clone()), *m);
             }
+            if matches!(collected.lldp, Some(Err(_))) {
+                e.unread_sections
+                    .entry(name.clone())
+                    .or_default()
+                    .insert("lldp".into());
+            }
         }
     }
     let mut tree = match &plan {
-        Plan::Base(_) => Some(crate::stp::Network::read(
+        Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
             &inputs,
             patches,
             None,
@@ -3474,18 +3887,38 @@ fn assemble_pass(
                 collected: mut col,
                 ..
             } => {
+                // A fresh kernel address can be a DHCP lease absent from
+                // the config. Even a port without enough state to forward
+                // still identifies an internal next hop.
+                skipped_addresses.extend(
+                    col.addresses
+                        .iter()
+                        .filter_map(|row| address_of(&row.prefix)),
+                );
+                for &ip in &col.retained_addresses {
+                    skipped_addresses.insert(ip);
+                    gateway_causes.insert(ip, format!("{name}: address observation is stale"));
+                }
                 let p = match parsed {
                     Some(Ok(p)) => p,
-                    Some(Err(err)) => {
+                    Some(Err(_)) => {
+                        let failed = Unavailable::malformed(&name, &col);
+                        for &ip in &failed.addresses {
+                            skipped_addresses.insert(ip);
+                            gateway_causes.insert(ip, failed.detail.clone());
+                        }
                         e.notes
-                            .entry(name)
+                            .entry(name.clone())
                             .or_default()
-                            .push(format!("config not JSON: {err}"));
+                            .push(failed.detail.clone());
+                        e.vendors.insert(name.clone(), failed.vendor.clone());
+                        unavailable.insert(name, failed);
                         continue;
                     }
                     None => continue,
                 };
                 let (doc, table) = (&p.doc, &p.table);
+                skipped_addresses.extend(unavailable::vrrp_addresses(&doc.root));
                 let hidden = match covered.held(patches, &name) {
                     Some(c) => c.hidden,
                     None => {
@@ -3591,6 +4024,7 @@ fn assemble_pass(
                     p.default_seeds(&plan),
                     p.bandwidths.clone(),
                 );
+                vyos::ospf_config::apply_timers(doc, &mut input);
                 input
                     .default_route_unknown
                     .extend(p.defaults_unknown.iter().cloned());
@@ -3653,9 +4087,13 @@ fn assemble_pass(
                     .entry(name.clone())
                     .or_default()
                     .extend(col.unread_notes());
-                plan.svi_down(&name, doc, cfg.interfaces.iter().map(|i| &i.name), |v| {
-                    cfg.segments.contains_key(&v)
-                });
+                plan.svi_down(
+                    &name,
+                    doc,
+                    cfg.interfaces.iter().map(|i| &i.name),
+                    cfg.default_autostate.unwrap_or(true),
+                    |v| cfg.segments.contains_key(&v),
+                );
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
@@ -3852,9 +4290,13 @@ fn assemble_pass(
                         );
                     }
                 }
-                plan.svi_down(&name, doc, cfg.interfaces.iter().map(|i| &i.name), |_| {
-                    false
-                });
+                plan.svi_down(
+                    &name,
+                    doc,
+                    cfg.interfaces.iter().map(|i| &i.name),
+                    true,
+                    |_| false,
+                );
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
@@ -3949,6 +4391,9 @@ fn assemble_pass(
                 sections,
                 facts,
             } => branches.push((name, sections, facts)),
+            Input::Site { name, site } => {
+                inventory_sites.insert(name, site);
+            }
             Input::Names {
                 name,
                 other_names: names,
@@ -3958,18 +4403,28 @@ fn assemble_pass(
             Input::Ha { name, ha } => {
                 ha_settings.insert(name, ha);
             }
-            Input::Unavailable(device) => {
+            Input::Unavailable(mut device) => {
                 let name = device.name.clone();
+                if !device.groups.is_empty() && !matches!(plan, Plan::Snapshot) {
+                    unavailable_gateways.insert(name.clone());
+                    gateway_groups.insert(name.clone(), std::mem::take(&mut device.groups));
+                }
                 skipped_addresses.extend(device.addresses.iter().copied());
                 e.notes
                     .entry(name.clone())
                     .or_default()
                     .push(device.detail.clone());
                 e.vendors.insert(name.clone(), device.vendor.clone());
-                unavailable.insert(name, device.lower(&mut e.builder));
+                for &ip in &device.addresses {
+                    gateway_causes.insert(ip, device.detail.clone());
+                }
+                unavailable.insert(name, device);
             }
-            Input::Skipped { name: _, addresses } => {
-                skipped_addresses.extend(addresses);
+            Input::Skipped { name, addresses } => {
+                for ip in addresses {
+                    skipped_addresses.insert(ip);
+                    gateway_causes.insert(ip, format!("{name}: configuration unavailable"));
+                }
             }
         }
     }
@@ -3991,6 +4446,7 @@ fn assemble_pass(
             ParsedConfig::Iosxe(_, st) => _ = vendor_states.iosxe.insert(d, st.clone()),
         }
     }
+    vendor_states.unread_sections(&mut e.unread_sections);
 
     // The OSPF databases of the twin from the router configs. The collected
     // database of each device is the reference of the database guard, and
@@ -4052,11 +4508,34 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
                 };
+                if let Some((cfg, ..)) = switches.get(device)
+                    && let Some(rate) = nxos::state::surviving_rate(
+                        cfg,
+                        &vendor_states.nxos[device],
+                        &input.bandwidths,
+                        channel,
+                        &sc.devices[device].down,
+                    )
+                {
+                    // OSPF gives a configured bandwidth or cost priority
+                    // over this reconstructed operational bandwidth.
+                    input.bandwidths.insert(channel.clone(), Some(rate.kbps));
+                    if let Some(network) = &mut tree {
+                        network
+                            .reduced_rates
+                            .insert((device.clone(), channel.clone()), rate);
+                    }
+                    continue;
+                }
                 for process in &input.config.processes {
                     for iface in &process.interfaces {
+                        let unknown_state = sc
+                            .devices
+                            .get(device)
+                            .is_some_and(|change| change.uncertain.contains(channel));
+                        let automatic = iface.cost.is_none() && iface.bandwidth_kbps.is_none();
                         if !iface.up
-                            || iface.cost.is_some()
-                            || iface.bandwidth_kbps.is_some()
+                            || !(automatic || unknown_state)
                             || !(iface.name == *channel
                                 || iface
                                     .name
@@ -4065,7 +4544,9 @@ fn assemble_pass(
                         {
                             continue;
                         }
-                        input.bandwidths.remove(&iface.name);
+                        if automatic {
+                            input.bandwidths.remove(&iface.name);
+                        }
                         if let Some(change) = sc.devices.get_mut(device) {
                             change.uncertain.insert(iface.name.clone());
                         }
@@ -4327,7 +4808,7 @@ fn assemble_pass(
     // NX-OS switch join the set, and the summaries give the links and the
     // places of the endpoints.
     let nx_profile = nxos::profile();
-    let mut summaries: BTreeMap<String, crate::links::Summary> = unavailable;
+    let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     let held_summaries = reuse.summaries.as_deref();
     // The summary of the base for a device whose parsed input is the input
     // of the base. Gateway ownership is applied after the port join.
@@ -4374,7 +4855,14 @@ fn assemble_pass(
     }
     // The first lowering of each IOS-XR router gives its summary.
     let xr_profile = iosxr::profile();
-    for (d, (cfg, file, _)) in &xr {
+    for (d, (cfg, file, sections)) in &xr {
+        if matches!(plan, Plan::Base(_)) {
+            for (name, cap) in
+                iosxr::state::bundle_capacities(cfg, &vendor_states.iosxr[d], sections)
+            {
+                e.capacities.insert((d.clone(), name), cap);
+            }
+        }
         if let Some((sum, _)) = held_summary(d) {
             summaries.insert(d.clone(), sum);
             continue;
@@ -4662,6 +5150,27 @@ fn assemble_pass(
         };
         parsed.push((device.clone(), site, files));
     }
+    let mut labels = BTreeMap::<String, usize>::new();
+    for (_, site, _) in &parsed {
+        for d in &site.devices {
+            *labels.entry(d.name.clone()).or_default() += 1;
+        }
+    }
+    for (site_device, site, _) in &mut parsed {
+        for d in &mut site.devices {
+            if labels[&d.name] > 1
+                || e.vendors.contains_key(&d.name)
+                || summaries.contains_key(&d.name)
+            {
+                let name = unifi::site::scoped_name(site_device, &d.mac);
+                e.notes
+                    .entry(site_device.clone())
+                    .or_default()
+                    .push(format!("duplicate device label {}, using {name}", d.name));
+                d.name = name;
+            }
+        }
+    }
     for (site_device, site, files) in &parsed {
         let site_off = plan.off(site_device);
         for d in &site.devices {
@@ -4726,6 +5235,28 @@ fn assemble_pass(
         ));
         pve_clusters.push(cluster);
     }
+    // A current discovery row can supply the far port even at cold start.
+    // These are terminal ingresses only. Normal join ambiguity checks apply.
+    if !unavailable.is_empty() {
+        for row in summaries.values().flat_map(|s| &s.neighbours) {
+            if let (Some(name), Some(port)) = (&row.name, &row.remote_port)
+                && let Some(device) = unavailable.get_mut(name)
+                && !port.is_empty()
+            {
+                device.port(port, row.span.clone());
+            }
+        }
+        for (name, device) in unavailable {
+            let summary = device.lower(&mut e.builder);
+            found.extend(
+                summary
+                    .entries
+                    .keys()
+                    .map(|port| (name.clone(), port.clone())),
+            );
+            summaries.insert(name, summary);
+        }
+    }
     if let Plan::Scenario(sc) = &plan {
         for (d, s) in &sc.devices {
             for i in &s.down {
@@ -4768,13 +5299,11 @@ fn assemble_pass(
     // know, by device.
     let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     let mut peer_addresses = Vec::new();
+    let mut transport_interfaces = BTreeMap::new();
+    let check_paths = bgp_devices.values().any(|d| !d.bgp.processes.is_empty());
     let mut gone = |d: &str, all: &InterfaceAddresses| {
-        if let Plan::Scenario(sc) = &plan
-            && !sc.stp.is_empty()
-            && bgp_devices
-                .get(d)
-                .is_some_and(|x| !x.bgp.processes.is_empty())
-        {
+        if check_paths {
+            transport_interfaces.insert(d.to_owned(), all.clone());
             for (name, (vrf, addresses)) in all {
                 for &address in addresses {
                     peer_addresses.push(((d.to_owned(), vrf.clone(), address), name.clone()));
@@ -4872,6 +5401,7 @@ fn assemble_pass(
                     source(patches, &d, &router.file),
                     read,
                 );
+                vyos::bgp_config::apply_release(&mut b, &router.col);
                 crate::bgp_config::unread_route_gaps(&mut b, &router.col);
                 b
             }
@@ -4963,16 +5493,24 @@ fn assemble_pass(
     }
     // The cable links of each Infrahub branch, on the summary of the device
     // of their near port. A device of the twin that a device of the branch
-    // matches is a device of a cable source. The match has no site of the
-    // inventory.
+    // matches is a device of a cable source. An older snapshot without
+    // inventory sites still uses the available identity evidence.
     for (d, s) in &mut summaries {
         s.down_ports = down_ports.remove(d).unwrap_or_default();
     }
+    let mut traced_members = BTreeMap::<SwitchPort, BTreeSet<SwitchPort>>::new();
     for (device, sections, facts) in &branches {
         let branch = crate::infrahub::read(device, &velocloud::Parsed::new(sections));
         let twins: Vec<crate::infrahub::TwinDevice> = summaries
             .iter()
-            .map(|(d, s)| crate::infrahub::TwinDevice::of(d, s, facts.get(d), None))
+            .map(|(d, s)| {
+                crate::infrahub::TwinDevice::of(
+                    d,
+                    s,
+                    facts.get(d),
+                    inventory_sites.get(d).map(String::as_str),
+                )
+            })
             .collect();
         let found = crate::infrahub::cables(&branch, &twins, &summaries);
         e.notes
@@ -4985,6 +5523,23 @@ fn assemble_pass(
             }
         }
         for link in found.links {
+            let member = |d: &str, p: &str| {
+                let name = &found.devices.get(d)?.device;
+                let s = summaries.get(name)?;
+                let p = s.names.resolve(p);
+                s.channel.contains_key(&p).then(|| (name.clone(), p))
+            };
+            for cable in &link.cables {
+                if let Some(a) = member(&cable.a.device, &cable.a.interface)
+                    && let Some(b) = member(&cable.b.device, &cable.b.interface)
+                {
+                    traced_members
+                        .entry(a.clone())
+                        .or_default()
+                        .insert(b.clone());
+                    traced_members.entry(b).or_default().insert(a);
+                }
+            }
             let (near, port) = link.a;
             let Some(s) = summaries.get_mut(&near) else {
                 continue;
@@ -5201,7 +5756,13 @@ fn assemble_pass(
             e.reused.joined = false;
         }
     }
-    let mut routed = BTreeMap::new();
+    let svis: BTreeSet<_> = e
+        .ospf_active
+        .iter()
+        .map(|(d, name)| (d, name))
+        .chain(peer_addresses.iter().map(|((d, _, _), name)| (d, name)))
+        .filter_map(|(d, name)| Some((nxos::layer2::svi_vlan(name)?, d.clone())))
+        .collect();
     if let Some(mut network) = tree.take() {
         network.connect(&summaries, &joined);
         if let Plan::Scenario(sc) = &mut plan {
@@ -5211,9 +5772,8 @@ fn assemble_pass(
                 &sc.opaque_topology,
                 &mut e.spanning_tree,
             );
-            routed = routed_bridge_ends(&sc.devices, &summaries, &joined);
-            check_bridge_adjacencies(&sc.devices, &routed, &mut ospf_in);
         } else {
+            network.validate_islands(&svis);
             e.tree_base = std::sync::Arc::new(network);
         }
     }
@@ -5237,7 +5797,8 @@ fn assemble_pass(
                 Plan::Scenario(sc) => &sc.opaque_topology,
                 _ => &none,
             };
-            let view = View::read(&gateway_groups, &network, &off, opaque);
+            let mut view = View::read(&gateway_groups, &network, &off, opaque);
+            view.profiles(&e.vendors, &unavailable_gateways);
             if let Plan::Scenario(sc) = &mut plan {
                 sc.fhrp = sc.gateways.elections(&view, &sc.fhrp_changed);
             } else {
@@ -5311,19 +5872,22 @@ fn assemble_pass(
             plan.attach_hosts(d, sum, x);
         }
     }
+    let bridges = bridge_attachments(&plan, &e.tree_base, &summaries, &joined, &svis);
     let mut bridge_ends = BTreeMap::new();
-    if let Plan::Scenario(sc) = &plan {
-        for (key, interface) in peer_addresses {
-            if let Some(end) = bridge_end(&sc.devices, &routed, &key.0, &interface) {
-                // Duplicate ownership cannot prove which interface is in use.
-                bridge_ends
-                    .entry(key)
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some(crate::bgp_build::BridgeInterface {
-                        interface,
-                        island: end.island,
-                    }));
-            }
+    let mut owners = crate::bgp_build::GatewayOwners::new();
+    for (key, interface) in peer_addresses {
+        owners
+            .entry((key.1.clone(), key.2))
+            .and_modify(|owner| *owner = None)
+            .or_insert(Some((key.0.clone(), interface.clone())));
+        if let Some(island) = bridges.get(&(key.0.clone(), interface.clone())) {
+            bridge_ends
+                .entry(key)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(crate::bgp_build::BridgeInterface {
+                    interface,
+                    island: island.clone(),
+                }));
         }
     }
     let scenario = match &plan {
@@ -5527,6 +6091,51 @@ fn assemble_pass(
     for (d, notes) in std::mem::take(&mut joined.notes) {
         e.notes.entry(d).or_default().extend(notes);
     }
+    // Carry a cable through aggregation only when its logical link survived
+    // the guard. Reject conflicting member pairings even on the same bundle.
+    let aggregate = |p: &SwitchPort| Some((p.0.clone(), e.channels.get(p)?.clone()));
+    let rejected: BTreeSet<_> = joined
+        .cable_guard
+        .iter()
+        .filter(|r| r.status == crate::links::CableStatus::Differ)
+        .map(|r| (r.device.clone(), r.port.clone()))
+        .collect();
+    for (a, candidates) in &mut traced_members {
+        candidates.retain(|b| {
+            let (Some(a), Some(b)) = (aggregate(a), aggregate(b)) else {
+                return false;
+            };
+            !rejected.contains(&a)
+                && !rejected.contains(&b)
+                && e.links.get(&a).is_some_and(|peers| peers.contains(&b))
+        });
+    }
+    for (a, b) in std::mem::take(&mut joined.member_links) {
+        if e.channels.contains_key(&a) && e.channels.contains_key(&b) {
+            traced_members.entry(a).or_default().insert(b);
+        }
+    }
+    for (a, candidates) in &traced_members {
+        if candidates.len() == 1
+            && let Some(b) = candidates.first()
+            && traced_members
+                .get(b)
+                .is_some_and(|ends| ends.len() == 1 && ends.contains(a))
+        {
+            e.member_links.insert(a.clone(), b.clone());
+        }
+    }
+    let paired: BTreeSet<_> = e.member_links.keys().filter_map(aggregate).collect();
+    for (member, channel) in &e.channels {
+        if !e.member_links.contains_key(member)
+            && paired.contains(&(member.0.clone(), channel.clone()))
+        {
+            e.notes.entry(member.0.clone()).or_default().push(format!(
+                "{channel}: member {} has no confirmed far member",
+                member.1
+            ));
+        }
+    }
     // The BGP peers with their far ends; a peer outside the twin is a
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
@@ -5575,6 +6184,115 @@ fn assemble_pass(
             }
         }
     }
+    let mut observed = OspfPeers::new();
+    let mut selected = BTreeSet::new();
+    for (device, ospf) in &collected_ospf {
+        for database in &ospf.databases {
+            if !ospf.neighbor_tables.contains(&(
+                database.vrf.clone(),
+                database.version,
+                database.process.clone(),
+            )) {
+                continue;
+            }
+            for n in &database.neighbors {
+                if neighbour_up(n.state.as_deref())
+                    && let (Some(interface), Some(address)) = (&n.interface, n.address)
+                {
+                    observed.insert((
+                        device.clone(),
+                        database.vrf.clone(),
+                        interface.clone(),
+                        address,
+                    ));
+                }
+            }
+        }
+    }
+    for (device, state) in vendor_states.iosxr.iter().chain(
+        vendor_states
+            .iosxe
+            .iter()
+            .map(|(device, state)| (device, &state.l3)),
+    ) {
+        if let Some(Ok(rib)) = &state.rib {
+            for r in &rib.paths {
+                if !r.backup
+                    && r.other_vrf.is_none()
+                    && let (Some(interface), Some(gateway)) = (&r.interface, r.gateway)
+                {
+                    let protocol = r.protocol.split_whitespace().next();
+                    if protocol == Some("O") {
+                        observed.insert((
+                            device.clone(),
+                            r.vrf.clone(),
+                            interface.clone(),
+                            gateway,
+                        ));
+                    }
+                    if check_paths && matches!(protocol, Some("O" | "S" | "S*")) {
+                        selected.insert((
+                            device.clone(),
+                            r.vrf.clone(),
+                            interface.clone(),
+                            gateway,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (device, data) in routers
+        .iter()
+        .map(|(d, r)| (d, &r.col))
+        .chain(switches.iter().map(|(d, (_, data, ..))| (d, data)))
+    {
+        for r in &data.routes {
+            if r.selected
+                && r.active != Some(false)
+                && let (Some(interface), Some(gateway)) =
+                    (&r.interface, r.next_hop.as_ref().and_then(Typed::value))
+            {
+                let protocol = r.protocol.as_str();
+                if protocol.starts_with("ospf") {
+                    observed.insert((
+                        device.clone(),
+                        r.vrf.to_string(),
+                        interface.to_string(),
+                        gateway,
+                    ));
+                }
+                if check_paths && (protocol.starts_with("ospf") || protocol == "static") {
+                    selected.insert((
+                        device.clone(),
+                        r.vrf.to_string(),
+                        interface.to_string(),
+                        gateway,
+                    ));
+                }
+            }
+        }
+    }
+    let reciprocal = reciprocal_gateways(
+        &transport_interfaces,
+        &owners,
+        &selected,
+        &summaries,
+        &e.links,
+        &bridges,
+    );
+    for ((device, port), gateway) in reciprocal.keys() {
+        let (vrf, _) = &transport_interfaces[device][port];
+        observed.insert((device.clone(), vrf.clone(), port.clone(), *gateway));
+    }
+    check_bridge_adjacencies(
+        &bridges,
+        &observed,
+        &collected_ospf,
+        &single_svi_trunks(&plan, &e.tree_base, &summaries, &joined, &svis),
+        &joined,
+        &mut ospf_in,
+    );
     let mut ospf_calls = OspfCalls {
         held: reuse.ospf.clone().filter(|_| scenario_pass),
         kept: reuse.keep.then(Vec::new),
@@ -5604,6 +6322,14 @@ fn assemble_pass(
     // The BGP calculation over the sessions of the join. The base pass of
     // a scenario keeps what each calculation reads.
     let mut calls = BgpCalls {
+        paths: crate::bgp_build::TransportPaths {
+            links: &e.links,
+            reciprocal: &reciprocal,
+            attachments: &bridges,
+            owners: &owners,
+            interfaces: &transport_interfaces,
+            bridges: &bridge_ends,
+        },
         budget: Default::default(),
         scenario,
         keep: matches!(plan, Plan::Base(_)),
@@ -5820,6 +6546,43 @@ fn assemble_pass(
             }) {
                 continue;
             }
+            // An ABR advertises an area's costs beyond the area where
+            // the LSAs differ. Retain the source prefixes for the AS
+            // component only, with each process's own VRF and ID.
+            let mut prefixes = BTreeSet::new();
+            let mut costs = crate::ospf::routes::CostGuard::default();
+            for key in &members {
+                let Some(areas) = differences.get(key) else {
+                    continue;
+                };
+                let (device, vrf, version, process) = key;
+                let built = routers
+                    .get(device)
+                    .and_then(|r| r.col.ospf.as_ref())
+                    .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
+                    .or_else(|| ios_ospf.get(device));
+                if let Some(area) = area {
+                    if areas.contains(&Some(area))
+                        && let Some(base) = built
+                            .and_then(|o| o.of(*version, vrf).find(|db| db.process == *process))
+                        && let Some(observed) = collected_ospf
+                            .get(device)
+                            .and_then(|o| o.of(*version, vrf).find(|db| db.process == *process))
+                    {
+                        costs.compare(area, base, observed);
+                    }
+                    continue;
+                }
+                for o in built.into_iter().chain(collected_ospf.get(device)) {
+                    for db in o.of(*version, vrf).filter(|db| db.process == *process) {
+                        for source in areas.iter().flatten() {
+                            prefixes.extend(crate::ospf::routes::summary_sources(db, *source));
+                        }
+                    }
+                }
+            }
+            let costs = std::sync::Arc::new(costs);
+            let summary_prefixes = std::sync::Arc::new(prefixes);
             for (device, vrf, version, process) in members {
                 let scopes = e.ospf_differs.entry(device).or_default();
                 std::sync::Arc::make_mut(scopes).insert((
@@ -5827,6 +6590,8 @@ fn assemble_pass(
                     Some(crate::scenario::OspfScope {
                         process: Some((version, process)),
                         area,
+                        summary_prefixes: summary_prefixes.clone(),
+                        costs: costs.clone(),
                     }),
                 ));
             }
@@ -5837,6 +6602,7 @@ fn assemble_pass(
         .chain(switches.keys())
         .chain(ios_ospf.keys())
         .collect();
+    let mut cost_databases = BTreeMap::new();
     for device in ospf_devices {
         let built = routers
             .get(device)
@@ -5844,6 +6610,24 @@ fn assemble_pass(
             .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
             .or_else(|| ios_ospf.get(device));
         if let Some(b) = built {
+            if let Plan::Scenario(sc) = &plan
+                && sc
+                    .devices
+                    .get(device)
+                    .is_some_and(|s| !s.ospf_differs.is_empty())
+            {
+                for db in &b.databases {
+                    cost_databases.insert(
+                        (
+                            device.clone(),
+                            db.vrf.clone(),
+                            db.version,
+                            db.process.clone(),
+                        ),
+                        db,
+                    );
+                }
+            }
             // External LSAs reach OSPF-only devices as well. Use the
             // receiving database's VRF and flooding scope.
             if let Some(build) = &mut bgp_build {
@@ -5865,6 +6649,11 @@ fn assemble_pass(
                 .adjacencies
                 .extend(crate::control::adjacencies(device, &b.databases));
         }
+    }
+    if let Plan::Scenario(sc) = &mut plan
+        && !cost_databases.is_empty()
+    {
+        crate::ospf::routes::check_costs(&mut sc.devices, &ospf_in, &cost_databases);
     }
     e.control.adjacencies.sort();
     e.control.adjacencies.dedup();
@@ -6113,13 +6902,65 @@ fn assemble_pass(
     let profile = vyos::profile();
     let mut twin_addresses = device_addresses(&summaries);
     twin_addresses.extend(skipped_addresses);
-    let twin_read = routers
-        .values()
-        .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
+    // Election states decide forwarding. A configured virtual address is
+    // internal even when no router can currently be identified as active.
+    for (group, _) in gateway_groups.values().flatten() {
+        twin_addresses.extend(group.vips.iter().copied());
+    }
+    // A failed address observation is local to the interface. An ARP
+    // response from a known port remains internal even if DHCP is stale.
+    let mut unresolved_macs = BTreeMap::new();
+    for (name, router) in &routers {
+        let col = &router.col;
+        for link in &col.links {
+            if let Some(mac) = link.mac.as_ref().and_then(|m| m.value())
+                && (col
+                    .unread_of(rsim_store::ADDRESSES.name)
+                    .any(|row| row.interface.as_ref().is_none_or(|i| i == &link.interface))
+                    || col.sections.get("addresses").is_some_and(|s| {
+                        matches!(
+                            s.state,
+                            collected::Freshness::Stale | collected::Freshness::Missing
+                        )
+                    }))
+            {
+                unresolved_macs.insert(
+                    mac,
+                    format!("{name}: address of {} was not read", link.interface),
+                );
+            }
+        }
+    }
+    if !unresolved_macs.is_empty() {
+        for summary in summaries.values() {
+            for (_, ip, mac, _) in &summary.arp {
+                if let Some(detail) = unresolved_macs.get(mac) {
+                    twin_addresses.insert(*ip);
+                    gateway_causes.entry(*ip).or_insert_with(|| detail.clone());
+                }
+            }
+        }
+    }
     // VyOS and Cisco routers use the same address set to classify exits.
-    let same_addresses = reuse.join.as_deref().is_some_and(|h| {
-        h.twin_read == twin_read && (e.reused.joined || h.addresses == twin_addresses)
-    });
+    let same_addresses = reuse
+        .join
+        .as_deref()
+        .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
+    let same_gateway_evidence = |device: &str, held: &Lowering| {
+        // Only the local port's neighbour can invalidate a gateway mark.
+        // A pure bridge has no routed handoff to invalidate at all.
+        (same_addresses
+            && reuse.join.as_deref().is_some_and(|h| {
+                h.result.internal_peers.get(device) == joined.internal_peers.get(device)
+            }))
+            || !held.added.functions.iter().any(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                any.downcast_ref::<rsim_functions::Egress>()
+                    .is_some_and(|out| {
+                        out.mode == rsim_functions::EgressMode::Routed && out.links.is_empty()
+                    })
+            })
+    };
     if let Some((next_hops, result)) = original {
         e.join = Some(std::sync::Arc::new(HeldJoin {
             summaries,
@@ -6128,7 +6969,7 @@ fn assemble_pass(
             macs_unknown,
             result,
             addresses: twin_addresses.clone(),
-            twin_read,
+            gateway_causes: gateway_causes.clone(),
         }));
     }
     for (device, r) in routers {
@@ -6168,7 +7009,7 @@ fn assemble_pass(
                 .filter(|i| i.kind == vyos::config::Kind::Wireguard)
         };
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&pass, false)
                 && h.bgp == bgp_routes
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
@@ -6180,7 +7021,7 @@ fn assemble_pass(
             h.added.clone().put(&mut e, device);
             continue;
         }
-        let low = vyos::lower_in(
+        let mut low = vyos::lower_in(
             device,
             source(patches, device, &r.file),
             &profile,
@@ -6188,10 +7029,19 @@ fn assemble_pass(
             &col,
             &links,
             &twin_addresses,
-            twin_read,
+            true,
             &pass,
             &bgp_routes,
             added_neighbours,
+        );
+        mark_gateways(
+            &mut low,
+            &profile,
+            &twin_addresses,
+            &gateway_causes,
+            None,
+            Some(&col),
+            joined.internal_peers.get(device),
         );
         let steady = low.steady;
         let added = add_lowering(&mut e, device, low);
@@ -6224,7 +7074,7 @@ fn assemble_pass(
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
@@ -6245,9 +7095,15 @@ fn assemble_pass(
             &ext,
         );
         let ospf = col.ospf.clone();
-        if twin_read {
-            mark_cisco_exits(&mut low, &nx_profile, &twin_addresses);
-        }
+        mark_gateways(
+            &mut low,
+            &nx_profile,
+            &twin_addresses,
+            &gateway_causes,
+            Some(&ext),
+            Some(col),
+            joined.internal_peers.get(device),
+        );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
 
@@ -6261,7 +7117,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, false)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
@@ -6281,9 +7137,15 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        if twin_read {
-            mark_cisco_exits(&mut low, &xr_profile, &twin_addresses);
-        }
+        mark_gateways(
+            &mut low,
+            &xr_profile,
+            &twin_addresses,
+            &gateway_causes,
+            Some(&ext),
+            None,
+            joined.internal_peers.get(device),
+        );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
 
@@ -6297,7 +7159,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
@@ -6317,9 +7179,15 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        if twin_read {
-            mark_cisco_exits(&mut low, &xe_profile, &twin_addresses);
-        }
+        mark_gateways(
+            &mut low,
+            &xe_profile,
+            &twin_addresses,
+            &gateway_causes,
+            Some(&ext),
+            None,
+            joined.internal_peers.get(device),
+        );
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
 
@@ -6369,7 +7237,7 @@ fn assemble_pass(
                 .into(),
             &joined.devices,
             &twin_addresses,
-            twin_read,
+            true,
         );
         for (d, notes) in low.notes {
             e.notes.entry(d).or_default().extend(notes);
@@ -6428,6 +7296,11 @@ fn assemble_pass(
     }
     let changed = bgp_build.as_ref().map(|b| b.changed.as_slice());
     e.control.sessions = crate::control::sessions(&e.bgp, changed.unwrap_or_default(), &off);
+    if !scenario_pass {
+        for session in &mut e.control.sessions {
+            session.layer = false;
+        }
+    }
     e.control.convergence = bgp_build
         .as_ref()
         .map(crate::control::convergence)
@@ -6487,7 +7360,9 @@ impl GuestSegments<'_> {
                 if !declared.contains(&mac) {
                     continue;
                 }
-                let Some(d) = site.device(sw) else { continue };
+                let Some(d) = site.device(sw).filter(|d| !d.disconnected) else {
+                    continue;
+                };
                 let Some(p) = d.ports.iter().find(|p| p.idx == *idx && p.forwarding()) else {
                     continue;
                 };
@@ -6674,8 +7549,8 @@ impl GuestSegments<'_> {
         None
     }
 
-    /// A reused next hop needs one matching neighbour on the routing
-    /// interface in the route's VRF and a joined path to the same NIC.
+    /// A guest needs a joined path in the route's VRF. When the address
+    /// is reused, only a matching neighbour can select the right NIC.
     fn owner<'a>(
         &self,
         guests: &'a [GuestNic<'a>],
@@ -6685,29 +7560,55 @@ impl GuestSegments<'_> {
         col: &Collected,
     ) -> Option<(&'a GuestNic<'a>, Vec<SourceSpan>)> {
         let mut spans = vec![row.span.clone()];
-        if let [only] = guests {
-            return Some((only, spans));
-        }
         let sum = self.summaries.get(device)?;
         let mut neighbours = BTreeSet::new();
+        let in_scope = |interface: &str| {
+            row.interface
+                .as_ref()
+                .is_none_or(|i| sum.names.resolve(i) == interface)
+                && sum.port_addresses.iter().any(|a| {
+                    a.interface.as_deref() == Some(interface)
+                        && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF)
+                            == row.vrf.as_ref()
+                })
+        };
         for n in col.read_neighbours().filter(|n| n.ip.value() == Some(hop)) {
             let interface = sum.names.resolve(&n.interface);
-            if row
-                .interface
-                .as_ref()
-                .is_some_and(|i| sum.names.resolve(i) != interface)
-                || n.state
-                    .as_deref()
-                    .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
-            {
+            if !in_scope(&interface) {
                 continue;
             }
-            if sum.port_addresses.iter().any(|a| {
-                a.interface.as_deref() == Some(&interface)
-                    && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF) == row.vrf.as_ref()
-            }) {
-                neighbours.insert((interface, n.mac.as_ref()?.value()?));
-                spans.push(n.span.clone());
+            if n.state
+                .as_deref()
+                .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
+            {
+                return None;
+            }
+            neighbours.insert((interface, n.mac.as_ref()?.value()?));
+            spans.push(n.span.clone());
+        }
+        if neighbours.is_empty()
+            && let [only] = guests
+        {
+            // A selected connected route plus the observed guest on that
+            // segment suffices even before the router has an ARP entry.
+            let mut candidates = BTreeSet::new();
+            for connected in &col.routes {
+                if connected.selected
+                    && connected.active != Some(false)
+                    && connected.vrf == row.vrf
+                    && matches!(connected.protocol.as_str(), "connected" | "direct")
+                    && connected.prefix.value().is_some_and(|p| p.contains(hop))
+                    && let Some(i) = &connected.interface
+                {
+                    let i = sum.names.resolve(i);
+                    if in_scope(&i) {
+                        candidates.insert(i);
+                        spans.push(connected.span.clone());
+                    }
+                }
+            }
+            if candidates.len() == 1 {
+                neighbours.insert((candidates.pop_first()?, only.mac));
             }
         }
         if neighbours.len() != 1 {
@@ -6897,8 +7798,6 @@ fn collected_default(
         })
 }
 
-/// The prefixes whose installed BGP state differs across `states`, by
-/// `(device, vrf)`.
 /// Adds to `changed` each prefix of each device and VRF whose installed
 /// route, unknown flag or next hops differ between `prev` and `next`.
 fn add_changed(
@@ -6911,6 +7810,8 @@ fn add_changed(
     }
 }
 
+/// The prefixes whose installed BGP state differs across `states`, by
+/// `(device, vrf)`.
 fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
     states: &[S],
 ) -> BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> {
@@ -7139,17 +8040,6 @@ fn mark_oscillating(
             }
         }
     }
-    for (device, vrf) in &gap_vrfs {
-        let text = if vrf == "default" {
-            format!("bgp gap: {why} on {device}")
-        } else {
-            format!("bgp gap: {why} in vrf {vrf} on {device}")
-        };
-        let list = build.gaps.entry(device.clone()).or_default();
-        if !list.contains(&text) {
-            list.push(text);
-        }
-    }
     if oscillating.is_empty() {
         return;
     }
@@ -7206,6 +8096,20 @@ fn mark_oscillating(
         let expanded = std::sync::Arc::new(expanded);
         for member in members {
             affected_by_vrf.insert(member, std::sync::Arc::clone(&expanded));
+        }
+    }
+    for dv @ (device, vrf) in &gap_vrfs {
+        if !affected_by_vrf.contains_key(dv) {
+            continue;
+        }
+        let text = if vrf == "default" {
+            format!("bgp gap: {why} on {device}")
+        } else {
+            format!("bgp gap: {why} in vrf {vrf} on {device}")
+        };
+        let list = build.gaps.entry(device.clone()).or_default();
+        if !list.contains(&text) {
+            list.push(text);
         }
     }
     // A repeat of the outer synchronous rounds does not prove that the
@@ -7562,6 +8466,76 @@ struct States {
 }
 
 impl States {
+    /// Keep a parser failure distinct from an absent or collected empty
+    /// section. No diagnostic string is used to infer a section name.
+    fn unread_sections(&self, out: &mut BTreeMap<String, BTreeSet<String>>) {
+        fn unread<T>(v: &Option<Result<T, String>>) -> bool {
+            matches!(v, Some(Err(_)))
+        }
+        let mut add = |d: &String, sections: &[(&str, bool)]| {
+            for &(section, failed) in sections {
+                if failed {
+                    out.entry(d.clone())
+                        .or_default()
+                        .insert(section.to_string());
+                }
+            }
+        };
+        for (d, s) in self
+            .iosxr
+            .iter()
+            .chain(self.iosxe.iter().map(|(d, s)| (d, &s.l3)))
+        {
+            add(
+                d,
+                &[
+                    ("interfaces", unread(&s.interfaces)),
+                    ("vrfs", unread(&s.vrfs)),
+                    ("rib", unread(&s.rib)),
+                    ("arp", unread(&s.arp)),
+                    ("ipv6_neighbors", unread(&s.nd)),
+                    ("lldp", unread(&s.lldp) || !s.lldp_unread.is_empty()),
+                    ("cdp", unread(&s.cdp)),
+                    ("hsrp", unread(&s.hsrp)),
+                    ("vrrp", unread(&s.vrrp)),
+                    ("bundle_members", unread(&s.bundles)),
+                ],
+            );
+        }
+        for (d, s) in &self.iosxe {
+            add(
+                d,
+                &[
+                    ("acls", unread(&s.acls)),
+                    ("vrrp", unread(&s.vrrp)),
+                    ("hsrp_detail", unread(&s.hsrp_detail)),
+                    ("vrrp_detail", unread(&s.vrrp_detail)),
+                    ("mac_table", unread(&s.mac_table)),
+                    ("spanning_tree", unread(&s.stp)),
+                    ("vlans", unread(&s.vlans)),
+                    ("arp_vrfs", unread(&s.arp_vrfs)),
+                    ("ipv6_neighbors_vrfs", unread(&s.nd_vrfs)),
+                ],
+            );
+        }
+        for (d, s) in &self.nxos {
+            add(
+                d,
+                &[
+                    ("bundle_members", unread(&s.bundles)),
+                    ("spanning_tree", s.stp_unread.is_some()),
+                    ("lldp", s.neighbour_unread.contains("lldp")),
+                    ("cdp", s.neighbour_unread.contains("cdp")),
+                    ("vlans", unread(&s.vlan_ports)),
+                    ("nve_peers", unread(&s.nve_peers)),
+                    ("nve_vnis", unread(&s.nve_vnis)),
+                    ("nve_ir", unread(&s.nve_ir)),
+                    ("mroutes", unread(&s.mroutes)),
+                ],
+            );
+        }
+    }
+
     /// A frame to a routed peer needs no spanning tree row when the
     /// device has no spanning tree section.
     fn forwarding(&self, device: &str, port: &str, vlan: u16, bridge: bool) -> Option<bool> {
@@ -7657,7 +8631,7 @@ struct HeldJoin {
     macs_unknown: Vec<crate::links::UnknownMac>,
     result: crate::links::Joined,
     addresses: BTreeSet<IpAddr>,
-    twin_read: bool,
+    gateway_causes: BTreeMap<IpAddr, String>,
 }
 
 struct VyosInputs {
@@ -7705,6 +8679,9 @@ impl Lowering {
         d.down.is_empty()
             && d.far.is_empty()
             && d.uncertain.is_empty()
+            // An unchanged summary at this router can have a different
+            // winning ABR under a disputed metric in its source area.
+            && d.ospf_cost_conflicts.is_empty()
             && !d.added_device
             && (!stp || d.stp.is_empty())
             // Only a scenario applies the gaps of unenumerated imports.
@@ -7735,17 +8712,86 @@ fn add_lowering(e: &mut Estate, device: &str, low: vyos::Lowered) -> Added {
     .put(e, device)
 }
 
+/// The exact next hop of an observed, installed main-table default.
+/// For a recursive default the selected row can lack its output interface.
+/// Require the covering path to resolve to this same immediate gateway.
+fn observed_gateway(
+    col: &Collected,
+    vrf: &str,
+    prefix: Prefix,
+    table: &rsim_functions::Fib,
+    hop: &rsim_functions::RouteNextHop,
+    ip: IpAddr,
+    nxos: bool,
+) -> bool {
+    col.routes.iter().any(|r| {
+        if !r.selected
+            || r.active == Some(false)
+            || r.vrf.as_ref() != vrf
+            || r.prefix.value() != Some(prefix)
+            || r.kind.as_deref().is_some_and(|k| k != "forward")
+        {
+            return false;
+        }
+        let Some(gateway) = r.next_hop.as_ref().and_then(|n| {
+            n.value().or_else(|| {
+                let text = n.text();
+                let (addr, suffix) = text.split_once('%')?;
+                if !nxos || suffix != vrf {
+                    return None;
+                }
+                addr.parse().ok()
+            })
+        }) else {
+            return false;
+        };
+        let interface = hop.interface.as_str();
+        if let Some(port) = r.interface.as_deref()
+            && port != interface
+            && (!nxos || nxos::names::new([interface]).resolve(port) != interface)
+        {
+            return false;
+        }
+        if gateway == ip && r.interface.is_some() {
+            return true;
+        }
+        // A selected row can omit its interface. A direct gateway then
+        // needs a connected covering path on this interface. A recursive
+        // gateway must resolve through this same immediate neighbour.
+        gateway.is_ipv4() == ip.is_ipv4()
+            && table.lookup(gateway).is_some_and(|(p, group)| {
+                p.len() != 0
+                    && group.next_hops.iter().any(|h| {
+                        h.interface == hop.interface
+                            && if gateway == ip {
+                                group.kind == rsim_functions::RouteKind::Connected
+                                    && h.gateway.is_none()
+                            } else {
+                                h.gateway == Some(ip)
+                            }
+                    })
+            })
+    })
+}
+
 /// Only a gateway of the installed main default can identify an external exit.
-fn mark_cisco_exits(
+/// IOS-XE and IOS-XR supply the operational RIB directly. VyOS and NX-OS
+/// can also produce a configuration-only FIB, so check the observed rows.
+fn mark_gateways(
     low: &mut vyos::Lowered,
     profile: &rsim_functions::VendorProfile,
     addresses: &BTreeSet<IpAddr>,
+    causes: &BTreeMap<IpAddr, String>,
+    ext: Option<&crate::links::External>,
+    col: Option<&Collected>,
+    internal_peers: Option<&BTreeMap<String, &'static str>>,
 ) {
     use rsim_functions::{Egress, EgressMode, ExitMark, RouteLookup};
     let Some(vrf) = &profile.default_vrf else {
         return;
     };
     let mut gateways: BTreeMap<rsim_core::InterfaceId, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut refused: BTreeMap<rsim_core::InterfaceId, BTreeMap<IpAddr, String>> = BTreeMap::new();
     for f in &low.functions {
         let any: &dyn std::any::Any = f.as_ref();
         let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
@@ -7757,8 +8803,9 @@ fn mark_cisco_exits(
         let Some(table) = lookup.tables.get(vrf) else {
             continue;
         };
-        for prefix in ["0.0.0.0/0", "::/0"] {
-            let Some(route) = table.get(&prefix.parse::<Prefix>().expect("default prefix")) else {
+        for text in ["0.0.0.0/0", "::/0"] {
+            let prefix = text.parse::<Prefix>().expect("default prefix");
+            let Some(route) = table.get(&prefix) else {
                 continue;
             };
             for hop in route.next_hops() {
@@ -7767,7 +8814,26 @@ fn mark_cisco_exits(
                     IpAddr::V4(a) => a.is_link_local(),
                     IpAddr::V6(a) => a.is_unicast_link_local(),
                 };
-                if !local && !addresses.contains(&ip) {
+                if local || prefix.addr().is_ipv4() != ip.is_ipv4() {
+                    continue;
+                }
+                let cause = if let Some(cause) = causes.get(&ip) {
+                    Some(cause.clone())
+                } else if col.is_some_and(|c| {
+                    !observed_gateway(c, vrf.as_str(), prefix, table, hop, ip, ext.is_some())
+                }) {
+                    Some(format!(
+                        "default route not observed in VRF {vrf} via this next hop"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(cause) = cause {
+                    refused
+                        .entry(hop.interface.clone())
+                        .or_default()
+                        .insert(ip, cause);
+                } else if !addresses.contains(&ip) {
                     gateways
                         .entry(hop.interface.clone())
                         .or_default()
@@ -7776,20 +8842,59 @@ fn mark_cisco_exits(
             }
         }
     }
-    if gateways.is_empty() {
-        return;
-    }
     for f in &mut low.functions {
         let any: &dyn std::any::Any = f.as_ref();
         if let Some(out) = any.downcast_ref::<Egress>()
             && out.mode == EgressMode::Routed
             && out.links.is_empty()
-            && let Some(gateways) = gateways.get(&out.interface)
+            && !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
+            && (out.exit.is_some()
+                || gateways.contains_key(&out.interface)
+                || refused.contains_key(&out.interface))
         {
             let mut out = out.clone();
-            out.exit = Some(ExitMark::DefaultRoute {
-                gateways: gateways.clone(),
+            let mut external = gateways.get(&out.interface).cloned().unwrap_or_default();
+            let mut unavailable = refused.get(&out.interface).cloned().unwrap_or_default();
+            let interface = out.interface.as_str();
+            let parent = interface
+                .split_once('.')
+                .map_or(interface, |(port, _)| port);
+            let internal = [interface, parent].into_iter().find_map(|port| {
+                internal_peers
+                    .and_then(|ports| ports.get(port))
+                    .copied()
+                    .or_else(|| {
+                        ext.is_some_and(|e| {
+                            e.peers.get(port).is_some_and(|v| !v.is_empty())
+                                || e.bridge_links.contains(port)
+                        })
+                        .then_some("internal neighbour observed, link unresolved")
+                    })
             });
+            if let Some(why) = internal {
+                let cause = format!("{interface}: {why}");
+                for ip in std::mem::take(&mut external) {
+                    unavailable.insert(ip, cause.clone());
+                }
+            } else if ext.is_none() {
+                // Keep the VyOS reader's exclusions for local addresses,
+                // WireGuard and other interfaces without a default edge.
+                external.retain(|ip| matches!(&out.exit, Some(ExitMark::DefaultRoute { gateways }) if gateways.contains(ip)));
+            }
+            for (ip, why) in &unavailable {
+                low.notes.push(format!(
+                    "{interface}: gateway {ip} cannot prove an external handoff, {why}"
+                ));
+            }
+            out.exit = if external.is_empty() && unavailable.is_empty() {
+                None
+            } else {
+                Some(ExitMark::GatewayEvidence {
+                    vrf: vrf.clone(),
+                    external,
+                    unavailable,
+                })
+            };
             *f = std::sync::Arc::new(out);
         }
     }
@@ -8073,6 +9178,7 @@ impl Parsed {
                 let ospf = vyos::ospf_config::read(&doc, src);
                 let mut bgp =
                     vyos::bgp_config::read(&doc.root, &cfg.bgp, src, &mut BTreeSet::new());
+                vyos::bgp_config::apply_release(&mut bgp, col);
                 crate::bgp_config::unread_route_gaps(&mut bgp, col);
                 let defaults_unknown = unknown_defaults(
                     col,
@@ -8107,7 +9213,15 @@ impl Parsed {
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos_tables.get(tables);
-                let cfg = nxos::read(&doc, &table);
+                let mut cfg = nxos::read(&doc, &table);
+                let st = nxos::lower::state_of(&cfg, col, sections);
+                // Running config omits defaults. Feed OSPF the same
+                // observed administrative state as interface lowering.
+                for i in &mut cfg.interfaces {
+                    if i.admin_up.is_none() {
+                        i.admin_up = st.interfaces.get(&i.name).and_then(|s| s.admin_up);
+                    }
+                }
                 let src = source(patches, name, file);
                 let ospf = nxos::ospf_config::read(&doc, &cfg, src);
                 let mut bgp = nxos::bgp_config::read(
@@ -8122,7 +9236,6 @@ impl Parsed {
                     col,
                     ospf.processes.iter().map(|p| (p.vrf.clone(), p.version)),
                 );
-                let st = nxos::lower::state_of(&cfg, col, sections);
                 Parsed {
                     name: name.clone(),
                     ospf,
@@ -8420,6 +9533,7 @@ fn igp_tables(
                 fib.through_default,
                 crate::bgp_build::bgp_distance(platform),
             );
+            t.platform = Some(platform);
             t.ospf = routes.metrics().into_iter().collect();
             t.ospf_types = routes.route_types().into_iter().collect();
             t.ospf_tags = routes.tags().into_iter().collect();
@@ -8458,9 +9572,22 @@ pub fn hides_peers(path: &str) -> bool {
     if !p.split(['/', ' ']).any(|w| w == "bgp") {
         return false;
     }
-    let segs: Vec<&str> = p.split('/').collect();
+    // Read the original, unescaped reports too. A prefix length is part
+    // of the neighbour key, never a setting below that neighbour.
+    let mut segs: Vec<&str> = p.split('/').collect();
+    if let [.., key, len] = segs.as_slice()
+        && let Some(ip) = key.split_whitespace().last()
+        && format!("{ip}/{len}").parse::<Prefix>().is_ok()
+    {
+        segs.pop();
+    }
     let mut last = segs.last().copied().unwrap_or_default();
-    if matches!(last, "*" | "..") && segs.len() > 1 {
+    let value = last.replace("~1", "/").replace("~0", "~");
+    if (matches!(last, "*" | "..")
+        || value.parse::<Prefix>().is_ok()
+        || value.parse::<IpAddr>().is_ok())
+        && segs.len() > 1
+    {
         last = segs[segs.len() - 2];
     }
     let words: Vec<&str> = last.split_whitespace().collect();
@@ -8721,15 +9848,18 @@ fn vyos_statics(routes: &[vyos::config::StaticRoute]) -> Vec<ospf_inputs::Static
         let Ok(prefix) = r.prefix.parse::<Prefix>() else {
             continue;
         };
-        let hop = |key: String, gateway, interface, discard| ospf_inputs::StaticHop {
-            vrf: "default".to_string(),
-            prefix,
-            gateway,
-            interface,
-            distance: r.distances.get(&key).copied().unwrap_or(1),
-            discard,
-            unread: !r.unhandled.is_empty(),
-        };
+        let hop =
+            |key: String, gateway, interface, discard| ospf_inputs::StaticHop {
+                vrf: "default".to_string(),
+                prefix,
+                gateway,
+                interface,
+                distance: r.distances.get(&key).copied().unwrap_or_else(|| {
+                    vyos::lower::PLATFORM.distance(rsim_routing::Origin::Static)
+                }),
+                discard,
+                unread: !r.unhandled.is_empty(),
+            };
         let before = out.len();
         for g in &r.gateways {
             let gateway = g.parse().ok();
@@ -8778,8 +9908,6 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<ospf_inputs::Stati
         .collect()
 }
 
-/// The `(vrf, version)` pairs whose collected route table has a selected
-/// default route that is not from OSPF.
 /// True for a collected OSPF neighbour state FULL or 2WAY, in each form of
 /// the vendors, such as `FULL/DR`, `2-Way/DROther`, `2WAY/DROTHER`,
 /// `Twoway` and `TWOWAY`, and for a neighbour with no state.
@@ -8881,6 +10009,8 @@ fn unknown_defaults(
         .collect()
 }
 
+/// The `(vrf, version)` pairs whose collected route table has a selected
+/// default route that is not from OSPF.
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()
@@ -10347,6 +11477,9 @@ mod layer_tests {
         };
         assert_eq!(at("r3"), Some(why));
         assert_eq!(at("r5"), None);
+        assert!(build.gaps.contains_key("r1"));
+        assert!(build.gaps.contains_key("r3"));
+        assert!(!build.gaps.contains_key("r5"));
     }
 }
 
@@ -10454,6 +11587,134 @@ mod collected_route_tests {
                 span: row_span("r1", "routes", "b1", 9),
             }],
             ..Collected::default()
+        }
+    }
+
+    #[test]
+    fn a_default_without_an_interface_requires_a_matching_resolved_path() {
+        use rsim_core::{FunctionId, InterfaceId};
+        use rsim_functions::{Fib, Route, RouteKind, RouteNextHop};
+        let ip = "198.51.100.2".parse().unwrap();
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("Ethernet1/2"),
+            gateway: Some(ip),
+            next: FunctionId::new("leaf/out/Ethernet1/2"),
+        };
+        let observed = |gateway: &str, table: &Fib| {
+            observed_gateway(
+                &Collected {
+                    routes: vec![row("default", "0.0.0.0/0", "static", Some(gateway), 0)],
+                    ..Default::default()
+                },
+                "default",
+                "0.0.0.0/0".parse().unwrap(),
+                table,
+                &hop,
+                ip,
+                true,
+            )
+        };
+        let mut table = Fib::new();
+        assert!(!observed("198.51.100.2", &table));
+        table.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            Route::new(RouteKind::Static, vec![hop.clone()], vec![]),
+        );
+        assert!(!observed("192.0.2.1", &table));
+        for (port, matches) in [("Ethernet1/3", false), ("Ethernet1/2", true)] {
+            let path = RouteNextHop {
+                interface: InterfaceId::new(port),
+                ..hop.clone()
+            };
+            table.insert(
+                "198.51.100.0/30".parse().unwrap(),
+                Route::new(
+                    RouteKind::Connected,
+                    vec![RouteNextHop {
+                        gateway: None,
+                        ..path.clone()
+                    }],
+                    vec![],
+                ),
+            );
+            table.insert(
+                "192.0.2.1/32".parse().unwrap(),
+                Route::new(RouteKind::Static, vec![path], vec![]),
+            );
+            assert_eq!(observed("198.51.100.2", &table), matches);
+            assert_eq!(observed("192.0.2.1", &table), matches);
+        }
+    }
+
+    #[test]
+    fn only_a_selected_default_on_the_same_interface_can_identify_the_gateway() {
+        let ip = "198.51.100.2".parse().unwrap();
+        let prefix = "0.0.0.0/0".parse().unwrap();
+        let hop = rsim_functions::RouteNextHop {
+            interface: rsim_core::InterfaceId::new("Ethernet1/2"),
+            gateway: Some(ip),
+            next: rsim_core::FunctionId::new("r1/out/Ethernet1/2"),
+        };
+        let observed = |record| {
+            observed_gateway(
+                &Collected {
+                    routes: vec![record],
+                    ..Default::default()
+                },
+                "default",
+                prefix,
+                &rsim_functions::Fib::new(),
+                &hop,
+                ip,
+                true,
+            )
+        };
+        let mut record = row("default", "0.0.0.0/0", "static", Some("198.51.100.2"), 0);
+        record.interface = Some("Eth1/2".into());
+        assert!(observed(record.clone()));
+        for wrong in [
+            RouteRow {
+                vrf: "BLUE".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                prefix: "::/0".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                prefix: "198.18.0.0/15".into(),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: Some("198.51.100.3".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: Some("198.51.100.2%BLUE".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                next_hop: None,
+                ..record.clone()
+            },
+            RouteRow {
+                interface: Some("Eth1/3".into()),
+                ..record.clone()
+            },
+            RouteRow {
+                selected: false,
+                ..record.clone()
+            },
+            RouteRow {
+                active: Some(false),
+                ..record.clone()
+            },
+            RouteRow {
+                kind: Some("blackhole".into()),
+                ..record
+            },
+        ] {
+            assert!(!observed(wrong.clone()), "{wrong:?}");
         }
     }
 

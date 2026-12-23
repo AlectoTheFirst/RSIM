@@ -420,6 +420,30 @@ pub struct BgpResult {
 }
 
 impl BgpResult {
+    /// A complete set of stable assignments bounds the distance even
+    /// when the next hop differs. A partial set cannot exclude eBGP.
+    pub fn unknown_distance(&self, at: RouteAt, profile: &super::BgpProfile) -> u8 {
+        let minimum = profile.distance(super::SessionKind::Ebgp);
+        if self.routes.resolve(at).is_err() {
+            return minimum;
+        }
+        let group = &self.groups[self.routes.table_of[at.key as usize] as usize];
+        let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+            return minimum;
+        };
+        if group.outcome_count() != Some(outcomes.len()) {
+            return minimum;
+        }
+        outcomes
+            .iter()
+            .filter_map(|outcome| match outcome.routes.get(&at)? {
+                RouteState::Selected(s) => Some(profile.distance(s.best.peer.kind)),
+                RouteState::Unknown(_) => Some(minimum),
+            })
+            .min()
+            .unwrap_or(minimum)
+    }
+
     /// Resolve a diagnostic position in the group that produced it.
     pub fn position(
         &self,
@@ -4560,6 +4584,20 @@ fn solve_group_recording(
             },
         },
     };
+    // Only exhaustive witnesses justify keeping invariant selections.
+    // Equality includes all exported attributes and multipath members.
+    if let Convergence::MultipleStableOutcomes { outcomes } = &convergence
+        && total == Some(outcomes.len())
+        && let Some(first) = outcomes.first()
+    {
+        for (at, row) in &first.routes {
+            if matches!(row, RouteState::Selected(_))
+                && outcomes.iter().all(|o| o.routes.get(at) == Some(row))
+            {
+                routes.insert(*at, row.clone());
+            }
+        }
+    }
     if searched_any {
         events.push(Event::Search {
             group: gi,
@@ -5783,6 +5821,12 @@ fn compute_with_workers(
 pub struct RoundBudget(WorkBudget<false>);
 
 impl RoundBudget {
+    /// Whether a second solve of these groups fits without displacing any
+    /// prefix. Only the subsequent solve consumes the allowance.
+    pub fn can_repeat(&self, result: &BgpResult) -> bool {
+        Self(self.0.clone()).admit_cached(result)
+    }
+
     /// A failed replay must leave the entire allowance for a fresh solve.
     pub fn admit_cached(&mut self, result: &BgpResult) -> bool {
         let mut trial = self.0.clone();
@@ -6338,8 +6382,8 @@ fn lowest_ebgp() -> u8 {
 /// redistributed path gives no candidate. An EVPN IP prefix route that a
 /// VRF imports gives no candidate here, and [`overlay_candidates`] gives
 /// it. A path that a VRF leaks from another VRF gives an unknown BGP route
-/// with the distance of the profile. An unknown route gives an unknown BGP
-/// route with the lowest eBGP distance of any platform.
+/// with the distance of the profile. A complete set of stable outcomes
+/// bounds the distance of an unknown route. Otherwise eBGP is possible.
 pub fn install_candidates(
     result: &BgpResult,
     processes: &[BgpProcess],
@@ -6423,7 +6467,7 @@ pub fn install_candidates(
             }
             RouteState::Unknown(u) => Candidate::new(
                 prefix,
-                lowest,
+                profile.map_or(lowest, |p| result.unknown_distance(position.indices(), p)),
                 Route::unknown(
                     RouteKind::Learned(RouteProtocol::Bgp),
                     u.to_string(),
@@ -7544,6 +7588,33 @@ mod tests {
     }
 
     #[test]
+    fn an_optional_incumbent_pass_cannot_displace_unrelated_groups_at_the_budget_limit() {
+        let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
+        let result = compute(&input, &FlatIgp).unwrap();
+        let mut trial = RoundBudget::default();
+        assert!(trial.admit_cached(&result));
+        let needed = DOMAIN_BYTES - trial.0.bytes;
+        for (visits, bytes, fits) in [
+            (1, needed, false),
+            (2, needed - 1, false),
+            (2, needed, true),
+        ] {
+            let mut budget = RoundBudget(WorkBudget { visits, bytes });
+            assert_eq!(budget.can_repeat(&result), fits);
+            assert_eq!((budget.0.visits, budget.0.bytes), (visits, bytes));
+            if fits {
+                assert_eq!(
+                    budget
+                        .compute(&input, &FlatIgp, &ComputeOptions::default(), None)
+                        .unwrap(),
+                    result
+                );
+                assert!(!budget.can_repeat(&result));
+            }
+        }
+    }
+
+    #[test]
     fn outer_rounds_charge_cached_and_fresh_groups_identically() {
         let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
         let options = ComputeOptions::default();
@@ -7663,6 +7734,22 @@ mod tests {
                 assert!(admit_group(1, &mut budget));
             }
         }
+    }
+
+    #[test]
+    fn prefix_admission_at_the_default_pass_limit_charges_every_round() {
+        // Charge both rounds of 500,000 independent prefixes, including
+        // per-group queue storage. No route allocations are needed here.
+        let mut budget = RoundBudget::default();
+        for left in [500_000, 0] {
+            for _ in 0..500_000 {
+                assert!(admit_group(1, &mut budget.0));
+            }
+            assert_eq!(budget.0.visits, left);
+        }
+        let bytes = budget.0.bytes;
+        assert!(!admit_group(1, &mut budget.0));
+        assert_eq!(budget.0.bytes, bytes);
     }
 
     #[test]

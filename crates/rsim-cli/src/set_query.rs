@@ -213,6 +213,14 @@ impl SetInput {
     /// its attached addresses: the addresses of its attachment records, or
     /// the networks of its edge interface.
     pub fn spec(&self, twin: &Twin) -> SetSpec {
+        let ingress = self
+            .ingress
+            .as_ref()
+            .and_then(|i| crate::query::resolve_ingress(twin, i).ok());
+        self.spec_at(twin, ingress.as_ref())
+    }
+
+    fn spec_at(&self, twin: &Twin, ingress: Option<&(DeviceId, InterfaceId)>) -> SetSpec {
         let protocol = match (&self.iana_number, &self.transport) {
             (None, None) => None,
             (Some(r), None) => Some(r.u8s()),
@@ -228,9 +236,10 @@ impl SetInput {
             ),
         };
         let source = self.source_ip.clone().or_else(|| {
-            let i = self.ingress.as_ref()?;
-            let at =
-                |d: &DeviceId, f: &InterfaceId| d.as_str() == i.device && f.as_str() == i.interface;
+            self.ingress.as_ref()?;
+            let at = |d: &DeviceId, f: &InterfaceId| {
+                ingress.is_some_and(|(dev, iface)| d == dev && f == iface)
+            };
             let hosts: Vec<Prefix> = twin
                 .attachments()
                 .iter()
@@ -293,7 +302,12 @@ impl SetInput {
                 format!("{name} is given and network.vlan.id is not"),
             ));
         }
-        let spec = self.spec(twin);
+        let ingress = self
+            .ingress
+            .as_ref()
+            .map(|i| crate::query::resolve_ingress(twin, i))
+            .transpose()?;
+        let spec = self.spec_at(twin, ingress.as_ref());
         if self.reply_tcp_flags.is_some()
             && (self.reply == Some(false)
                 || spec.protocol.as_ref().is_none_or(|ranges| {
@@ -312,29 +326,17 @@ impl SetInput {
                 "reply_tcp_flags requires a TCP query with a reply and a TCP header",
             ));
         }
-        let ingress = if let Some(i) = &self.ingress {
-            let (d, f) = (DeviceId::new(&i.device), InterfaceId::new(&i.interface));
-            if twin.ingress(&d, &f).is_none() {
-                return Err(QueryError::new(
-                    ErrorCode::UnknownIngress,
-                    format!(
-                        "{}/{} is not an interface with an ingress function",
-                        i.device, i.interface
-                    ),
-                ));
-            }
-            if self.source_ip.is_none() && spec.src_ip.as_ref().is_some_and(Vec::is_empty) {
-                return Err(QueryError::new(
-                    ErrorCode::InvalidQuery,
-                    format!(
-                        "source.ip is required at {d}/{f} because the ingress has no attached hosts or edge networks"
-                    ),
-                ));
-            }
-            Some((d, f))
-        } else {
-            None
-        };
+        if let Some((d, f)) = &ingress
+            && self.source_ip.is_none()
+            && spec.src_ip.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                format!(
+                    "source.ip is required at {d}/{f} because the ingress has no attached hosts or edge networks"
+                ),
+            ));
+        }
         let arena = twin.arena(None);
         let packets = PacketSet::from_query_spec(
             &arena,
@@ -369,6 +371,32 @@ mod tests {
     use super::*;
     use rsim_core::AddrField;
     use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface};
+
+    #[test]
+    fn unstated_all_leaves_a_path_unfragmented_and_a_set_open_to_each_fragment() {
+        let twin = rsim_topologies::leaf_spine().build().unwrap();
+        let input = serde_json::json!({
+            "topology":"leaf-spine", "source.ip":"10.1.0.10",
+            "destination.ip":"10.2.0.10", "network.transport":"tcp", "unstated":"all"
+        });
+        let path = crate::args::query(input.as_object().unwrap(), &[]).unwrap();
+        let set = crate::args::set_query(input.as_object().unwrap(), &[]).unwrap();
+        let allows = |q: &Query, fragment| {
+            let spec = SetSpec {
+                fragment: Some(vec![fragment]),
+                ..SetSpec::default()
+            };
+            let packets = PacketSet::from_spec(q.packets.arena(), &spec);
+            !q.packets.intersect(&packets).is_empty()
+        };
+        let all = set.to_query(&twin).unwrap();
+        let one = path.to_query(&twin).unwrap();
+        for fragment in [Fragment::Unfragmented, Fragment::First, Fragment::Later] {
+            assert!(allows(&all, fragment));
+            assert_eq!(allows(&one, fragment), fragment == Fragment::Unfragmented);
+        }
+    }
+
     #[test]
     fn ingress_sources_prefer_hosts_then_networks_and_require_a_transit_source() {
         let input = SetInput {
@@ -424,6 +452,103 @@ mod tests {
                 }
                 let q = SetInput::default().to_query(&twin).unwrap();
                 assert!(select(&q, "::/0") && select(&q, "0.0.0.0/0"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ingress_names {
+    use super::*;
+    use rsim_engine::{EdgeInterface, TwinBuilder};
+    use rsim_topologies::{Dev, generic_router};
+
+    #[test]
+    fn long_ingress_names_only_consider_existing_device_and_interface_pairs() {
+        let mut builder = TwinBuilder::new();
+        for (device, interface) in [
+            ("Core/SW1/rack", "Ethernet1/3/4"),
+            ("site/node/host", "tap/0"),
+            ("site/edge/router", "GE/2"),
+            ("Core", "Ethernet1/1"),
+        ] {
+            let d = Dev::new(device, generic_router());
+            builder.add(d.ingress(interface, "vrf", 1));
+            builder.add(d.vrf(&[], "route", 2));
+            builder.add(d.routes("default", &[], 3));
+        }
+        let twin = builder.build().unwrap();
+        let resolve = |text: &str| crate::query::resolve_ingress(&twin, &text.parse().unwrap());
+        for (name, device, interface) in [
+            (
+                "Core/SW1/rack/Ethernet1/3/4",
+                "Core/SW1/rack",
+                "Ethernet1/3/4",
+            ),
+            (
+                "Core%2FSW1%2Frack/Ethernet1/3/4",
+                "Core/SW1/rack",
+                "Ethernet1/3/4",
+            ),
+            ("site/node/host/tap/0", "site/node/host", "tap/0"),
+            ("site/edge/router/GE/2", "site/edge/router", "GE/2"),
+            ("Core/Ethernet1/1", "Core", "Ethernet1/1"),
+        ] {
+            assert_eq!(resolve(name).unwrap(), (device.into(), interface.into()));
+        }
+        let unknown = format!("Core/SW1/{}Ethernet1/3", "rack/".repeat(16_384));
+        assert_eq!(
+            resolve(&unknown).unwrap_err().code,
+            ErrorCode::UnknownIngress
+        );
+    }
+
+    #[test]
+    fn path_and_set_queries_require_one_matching_ingress_split() {
+        for ambiguous in [false, true] {
+            let mut builder = TwinBuilder::new();
+            for (device, interface) in [("Core/SW1", "port/4"), ("Core", "SW1/port/4")] {
+                if device == "Core" && !ambiguous {
+                    continue;
+                }
+                let d = Dev::new(device, generic_router());
+                builder.add(d.ingress(interface, "vrf", 1));
+                builder.add(d.vrf(&[], "route", 2));
+                builder.add(d.routes("default", &[], 3));
+                builder.edge_interface(EdgeInterface {
+                    device: device.into(),
+                    interface: interface.into(),
+                    networks: vec!["192.0.2.0/24".parse().unwrap()],
+                    provenance: vec![],
+                });
+            }
+            let twin = builder.build().unwrap();
+            let raw = "Core/SW1/port/4";
+            let explicit = IngressRef {
+                device: "Core/SW1".into(),
+                interface: "port/4".into(),
+            };
+            for ingress in [serde_json::json!(raw), serde_json::json!(explicit)] {
+                let body = serde_json::json!({"topology":"lab", "ingress":ingress,
+                    "source.ip":"192.0.2.1", "destination.ip":"198.51.100.1",
+                    "network.transport":"tcp", "destination.port":443});
+                let path = crate::args::query(body.as_object().unwrap(), &[]).unwrap();
+                let mut set = crate::args::set_query(body.as_object().unwrap(), &[]).unwrap();
+                set.source_ip = None;
+                for result in [path.to_query(&twin), set.to_query(&twin)] {
+                    if ambiguous && ingress == raw {
+                        let e = result.unwrap_err();
+                        assert_eq!(e.code, ErrorCode::InvalidQuery);
+                        assert!(e.detail.contains("ambiguous"));
+                    } else {
+                        let q = result.unwrap();
+                        assert_eq!(q.ingress, Some(("Core/SW1".into(), "port/4".into())));
+                        assert!(q.packets.within_prefix(
+                            rsim_core::AddrField::Src,
+                            &"192.0.2.0/24".parse().unwrap()
+                        ));
+                    }
+                }
             }
         }
     }

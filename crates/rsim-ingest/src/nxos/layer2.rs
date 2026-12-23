@@ -1165,6 +1165,11 @@ impl L<'_> {
                         })
                         .collect();
                     let open = *edge && !ext.peers.contains_key(name);
+                    // The join records a far MAC only for a routed peer.
+                    // That peer cannot relay BPDUs or offer another root
+                    // path. Keep the port's own observed state even when a
+                    // different link in this VLAN is lost.
+                    let routed_peer = ext.far_macs.contains_key(name);
                     let mut blocked = BTreeMap::new();
                     use rsim_functions::layer2::BridgePortDecision;
                     let mut decisions = BTreeMap::new();
@@ -1173,6 +1178,25 @@ impl L<'_> {
                     let mut stale_topo = Vec::new();
                     for &v in native.iter().chain(tagged.iter()) {
                         let key = (name.clone(), v);
+                        // A disabled tree leaves this VLAN without a
+                        // validated forwarding graph. Keep other VLANs
+                        // on the same trunk independent.
+                        if let Some((_, _, line)) = cfg
+                            .disabled_trees
+                            .iter()
+                            .find(|&&(a, b, _)| a <= v && v <= b)
+                        {
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding: None,
+                                    reason: format!("{name}: spanning tree disabled for VLAN {v}"),
+                                    spans: vec![self.span(*line)],
+                                },
+                            );
+                            copies.push((v, true));
+                            continue;
+                        }
                         if let Some(rows) = st.stp_conflicts.get(&key) {
                             let why =
                                 format!("{name}: conflicting spanning tree states in VLAN {v}");
@@ -1189,6 +1213,7 @@ impl L<'_> {
                         }
                         let state = st.stp.as_ref().and_then(|m| m.get(&key));
                         if !open
+                            && !routed_peer
                             && let Pass::Scenario(sc) = &ext.pass
                             && sc.stp.has(v)
                         {
@@ -1224,7 +1249,12 @@ impl L<'_> {
                                     spans,
                                 },
                             );
-                            if matches!(state, Some((Some(_), _))) {
+                            // A row with an unread state already has a
+                            // VLAN-specific cause. An MST instance has no
+                            // per-VLAN row, so keep the calculation's cause.
+                            if matches!(state, Some((Some(_), _)))
+                                || matches!(tree, Some(Err(issue)) if issue.is_mst_instance())
+                            {
                                 stale.push((v, row.clone()));
                             } else {
                                 copies.push((v, false));
@@ -1334,6 +1364,7 @@ impl L<'_> {
                     let peer = ext.peers.get(name);
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        transparent: false,
                         stacked: egress_stacked,
                         mtu: None,
                         meta,
@@ -1544,6 +1575,7 @@ impl L<'_> {
                     let handoff = format!("handoff/{name}");
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        transparent: false,
                         stacked: Default::default(),
                         mtu: None,
                         meta,
@@ -1743,6 +1775,17 @@ impl L<'_> {
         for v in missing {
             self.note(format!("VLAN {v} in the MAC table, not in the config"));
         }
+        // A vPC id, rather than the port-channel number, names the same
+        // member on both switches. Keep only the proof for this member.
+        let mut member_sources = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if matches!(i.vpc, Some(VpcPort::Member(_))) {
+                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
+                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
+                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
+                member_sources.insert(i.name.clone(), spans);
+            }
+        }
         // A frame from the peer link does not leave on a vPC member port,
         // unless the member port of that vPC is down on the peer: the vPC
         // loop avoidance rule. It has its own MAC lookup and flood.
@@ -1813,14 +1856,18 @@ impl L<'_> {
             for p in &blocked {
                 let f = format!("vpc/loop/{p}");
                 let span = SourceSpan::line(VPC_GUIDE, 7);
+                let mut sources = member_sources[p].clone();
+                if let Some(remote) = peer.up_sources.get(&members[p]) {
+                    sources.extend_from_slice(remote);
+                }
                 let rule = FRule::new(
                     "vPC loop avoidance",
                     RulePredicate::exact(Match::any()),
                     RuleAction::Deny,
                 )
-                .with_span(span.clone());
+                .with_span(span);
                 self.add(AclMatch {
-                    meta: self.meta(&f, vec![span]),
+                    meta: self.meta(&f, sources),
                     acl: ObjectId::new(format!("{}:vpc:loop", self.dev)),
                     rules: vec![rule],
                     default: RuleAction::Deny,
@@ -1910,6 +1957,17 @@ impl L<'_> {
             }));
         }
         if let Some(d) = &cfg.vpc_domain {
+            let up_sources: BTreeMap<_, _> = members
+                .iter()
+                .filter(|(p, _)| {
+                    !inactive.contains(p.as_str())
+                        && st
+                            .interfaces
+                            .get(*p)
+                            .is_some_and(|s| s.oper_up == Some(true) && s.admin_up == Some(true))
+                })
+                .map(|(p, n)| (*n, member_sources[p].clone()))
+                .collect();
             sum.vpc = Some(VpcSummary {
                 domain: d.id,
                 ok: vpc_ok,
@@ -1922,20 +1980,14 @@ impl L<'_> {
                     .iter()
                     .filter(|(p, _)| {
                         let st = st.interfaces.get(*p);
-                        st.and_then(|s| s.oper_up) == Some(false)
+                        inactive.contains(p.as_str())
+                            || st.and_then(|s| s.oper_up) == Some(false)
                             || st.and_then(|s| s.admin_up) == Some(false)
                     })
                     .map(|(_, n)| *n)
                     .collect(),
-                up: members
-                    .iter()
-                    .filter(|(p, _)| {
-                        let st = st.interfaces.get(*p);
-                        st.and_then(|s| s.oper_up) == Some(true)
-                            && st.and_then(|s| s.admin_up) == Some(true)
-                    })
-                    .map(|(_, n)| *n)
-                    .collect(),
+                up: up_sources.keys().copied().collect(),
+                up_sources,
                 svi_macs: svis.iter().map(|(n, (_, m, _))| (n.clone(), *m)).collect(),
                 peer_link: peer_links.iter().next().cloned(),
             });

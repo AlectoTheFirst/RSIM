@@ -291,6 +291,19 @@ fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
         assert_eq!(m.result, "changed", "{}", m.layer);
         assert_eq!(m.changed_total, 1, "{}", m.layer);
     }
+    // Both destinations initially share a next hop, so the step reason
+    // names both routes. Once BGP is unknown, the surviving direct path
+    // names just its OSPF route. Only loss of r1-r2 moves it via r3.
+    let changes = |m: &rsim_contract::blast::SweepMember| {
+        serde_json::to_value(m).unwrap()["forwarding"].clone()
+    };
+    assert_eq!(changes(&o.members[0]), json!(["rerouted", "changed"]));
+    for member in &o.members[1..] {
+        assert_eq!(changes(member), json!(["reason_changed", "changed"]));
+    }
+    let text = rsim_cli::text::sweep(&o);
+    assert_eq!(text.matches("  rerouted\n").count(), 1);
+    assert_eq!(text.matches("  reason changed\n").count(), 2);
     stored("sweep-triangle.json", &o);
 
     // The links of a device, and a limit below the count of the links.
@@ -487,4 +500,108 @@ fn pinned_revision() {
     assert!(commands::load_layered_on(&topology, &options, &first).is_err());
     let (_, current, _, _) = commands::load_for_sweep(&topology, &options).unwrap();
     assert_eq!(current.identity.id, base);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn sweep_previews_and_refuses_before_execution_through_the_binary() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "sweep-contract-{}",
+        u64::from_le_bytes(fixture_store::random())
+    ));
+    fixture_store::write_sweep_links(&dir);
+    let topology = format!("store:{}", dir.display());
+    for c in fixture_store::sweep_cases(64, 1024) {
+        let mut args = vec![
+            "sweep",
+            &topology,
+            "--format",
+            "json",
+            "--unit",
+            c.unit,
+            "--ingress",
+            c.ingress(),
+            "--source.ip",
+            "203.0.113.10",
+            "--destination.ip",
+            "203.0.113.74",
+            "--network.transport",
+            "tcp",
+            "--destination.port",
+            "22",
+        ];
+        if c.scope {
+            args.extend(["--link", "r1:port-channel10"]);
+        }
+        if c.preview {
+            args.push("--preview");
+        }
+        let depth = c.depth.map(|n| n.to_string());
+        let members = c.members.map(|n| n.to_string());
+        if let Some(depth) = &depth {
+            args.extend(["--depth", depth.as_str()]);
+        }
+        if let Some(members) = &members {
+            args.extend(["--members", members.as_str()]);
+        }
+        let o = rsim(&args);
+        let v = json_of(&o);
+        match c.expected {
+            Err(why) => {
+                assert_eq!(o.status.code(), Some(1), "{args:?} {v}");
+                assert_eq!(v["error"]["code"], "invalid_query");
+                assert!(
+                    v["error"]["detail"].as_str().unwrap().contains(&why),
+                    "{args:?} {v}"
+                );
+                assert!(v.get("members").is_none());
+            }
+            Ok(count) => {
+                assert_eq!(o.status.code(), Some(0), "{args:?} {v}");
+                let rows = v["members"].as_array().unwrap();
+                if c.preview {
+                    assert!(rows.is_empty());
+                    assert_eq!(v["combinations"], count, "{args:?} {v}");
+                } else {
+                    assert_eq!(rows.len(), count);
+                    assert_ne!(rows[0]["result"], "refused", "{v}");
+                    if c.depth == Some(2) {
+                        assert_eq!(
+                            rows[0]["layers"],
+                            json!(["link-down r1:Ethernet1/4", "link-down r1:Ethernet1/5"])
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sweep_separates_a_reroute_from_a_verdict_change() {
+    let (folder, base, _) = twins("sweep-reroute", "r1:Ethernet1/1");
+    let v = json!({
+        "topology": TOPOLOGY, "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10", "destination.ip": "203.0.113.74",
+        "network.transport": "tcp", "destination.port": "22",
+    });
+    let query = args::set_query(v.as_object().unwrap(), &[]).unwrap();
+    let sweep = blast::sweep(
+        &query,
+        &base,
+        &base,
+        &folder,
+        &Layers::default(),
+        &Selector::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let v = serde_json::to_value(&sweep).unwrap();
+    let r = &v["members"][0];
+    assert_eq!(r["result"], "changed");
+    assert_eq!(r["changed_total"], 0);
+    assert_eq!(r["forwarding"], json!(["rerouted"]));
+    assert!(rsim_cli::text::sweep(&sweep).contains("rerouted"));
 }

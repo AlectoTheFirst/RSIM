@@ -1259,3 +1259,50 @@ fn a_unique_unicast_in_a_larger_group_uses_only_the_matching_member() {
         }
     }
 }
+
+#[test]
+fn a_down_interface_of_a_network_edge_device_whose_items_differ_is_unknown() {
+    for reverse in [false, true] {
+        let mut devices = edge_devices();
+        let mut other = devices[0].clone();
+        other["interfaces"][1]["operationStatus"] = json!("DOWN");
+        devices.as_array_mut().unwrap().push(other);
+        if reverse {
+            devices.as_array_mut().unwrap().reverse();
+        }
+        for group in [false, true] {
+            let (links, circuits) = if group {
+                (
+                    json!([{"uuid":"g-two","groupName":"lab-two","status":"PROVISIONED",
+                    "linkDevices":[member(FW,2),member(HUB,3)]}]),
+                    json!([]),
+                )
+            } else {
+                (
+                    json!([]),
+                    json!([circuit("c-ne", vd(FW, json!({"id":2})), colo(830))]),
+                )
+            };
+            let l = equinix::lower(
+                &account_of(devices.clone(), links, circuits),
+                &equinix::profile(),
+                &BTreeMap::new(),
+            );
+            let out = apply_lowered(
+                &l,
+                &format!("{ACCT}/ne-{FW}/2/in"),
+                &frame_of("00:00:5e:00:53:34"),
+                &Context::default(),
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].outcome, rsim_core::Outcome::Unknown);
+            assert!(
+                out[0].reason.detail.contains(&format!(
+                    "the 2 items of the Network Edge device {FW} differ"
+                )),
+                "{}",
+                out[0].reason.detail
+            );
+        }
+    }
+}

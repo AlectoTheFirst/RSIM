@@ -998,7 +998,7 @@ function isPositiveVerdict(kind: string): boolean {
 }
 
 function isFailureVerdict(kind: string): boolean {
-  return kind === "drop" || kind === "blackhole" || kind === "loop" || kind === "ttl_exceeded" || kind === "none";
+  return kind === "drop" || kind === "blackhole" || kind === "loop" || kind === "ttl_exceeded";
 }
 
 function isUnknownVerdict(kind: string): boolean {
@@ -1007,13 +1007,12 @@ function isUnknownVerdict(kind: string): boolean {
 
 /** Classifies a verdict transition into a blast-radius impact severity. */
 export function impactKindOf(before: string, after: string): ImpactKind {
-  if (before === after) return before === "unknown" ? "evidence_changed" : "reason_changed";
   if (isPositiveVerdict(before)) {
     if (isFailureVerdict(after)) return "broken";
     if (isUnknownVerdict(after)) return "unverified";
     return "changed";
   }
-  if (isPositiveVerdict(after)) return "recovered";
+  if (after === "deliver" && (isFailureVerdict(before) || before === "unknown" || before === "none")) return "recovered";
   return "changed";
 }
 
@@ -1031,17 +1030,21 @@ export interface GroupedResultChange {
 
 /** Groups `ResultChange` rows by verdict transition, ordered by impact severity. */
 export function groupResultChanges(compared: PacketSetJson, changed: readonly ResultChange[]): GroupedResultChange[] {
-  const buckets = new Map<string, ResultChange[]>();
+  const buckets = new Map<string, {impact: ImpactKind; items: ResultChange[]}>();
   for (const item of changed) {
     const bk = summaryResultKind(item.before);
     const ak = summaryResultKind(item.after);
-    const key = `${bk}\0${ak}`;
-    const list = buckets.get(key);
-    if (list) list.push(item);
-    else buckets.set(key, [item]);
+    const b = item.before?.verdict?.reason;
+    const a = item.after?.verdict?.reason;
+    const impact = bk === ak && (b?.code !== a?.code || b?.detail !== a?.detail)
+      ? "reason_changed" : impactKindOf(bk, ak);
+    const key = `${bk}\0${ak}\0${impact}`;
+    const bucket = buckets.get(key);
+    if (bucket) bucket.items.push(item);
+    else buckets.set(key, {impact, items: [item]});
   }
   const out: GroupedResultChange[] = [];
-  for (const [key, items] of buckets) {
+  for (const [key, {impact, items}] of buckets) {
     const first = items[0]!;
     const beforeKind = summaryResultKind(first.before);
     const afterKind = summaryResultKind(first.after);
@@ -1056,7 +1059,7 @@ export function groupResultChanges(compared: PacketSetJson, changed: readonly Re
       afterKind,
       beforeText,
       afterText,
-      impact: impactKindOf(beforeKind, afterKind),
+      impact,
       items,
       packetsSummary,
     });

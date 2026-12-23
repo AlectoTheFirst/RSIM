@@ -24,6 +24,7 @@ import {
   answerNotes,
   autoStep,
   destinationOf,
+  exitNotice,
   functionLabel,
   functionNames,
   functionWidth,
@@ -155,10 +156,11 @@ function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFil
     <div>
       <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
       <span class="t-index muted"> {dir} paths {listing(answer)}</span>
-      {resultRows(answer, filter).map(({ index, kind, verdict, packets }) => (
+      {resultRows(answer, filter).map(({ index, kind, outcomes, verdict, packets }) => (
         <details key={index}>
           <summary>
             {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
+            {outcomes ? <span class="t-value"> ({outcomes})</span> : null}
             {verdict?.reason ? <span class="t-value"> {verdict.reason.code}</span> : null}
           </summary>
           <OriginalPackets packets={packets} />
@@ -635,6 +637,7 @@ export function TraceView(props: {
     ) : null;
 
   const notes = out ? answerNotes(out) : [];
+  const boundary = answer && exitNotice(answer);
   const fwdItem = fwd ? fwdAll[pathIndex(fwdAll, fwd)] : undefined;
 
   const headline = answer ? (
@@ -724,6 +727,7 @@ export function TraceView(props: {
                   {answer.replies.some((r) => r.answer?.branches_cut || r.answer?.branches_overflow) ? (
                     <div class="outcome-line"><Pill tone="unknown">Partial reply paths</Pill></div>
                   ) : null}
+                  {boundary ? <div class="outcome-line muted">{boundary}</div> : null}
                   {notes.length || noIngress(answer) ? (
                     <div class="outcome-line">
                       {notes.map((n) => (

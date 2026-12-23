@@ -335,3 +335,60 @@ fn two_runs_of_a_search_give_the_same_bytes() {
         assert_eq!(run(), run(), "{twin} {q}");
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn safe_section_and_rule_diagnostics_reach_the_cli() {
+    use serde_json::json;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-rule-diagnostic");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_triangle_unread(&dir);
+    let topology = format!("store:{}", dir.display());
+    let t = commands::load(&topology).unwrap();
+    let devices = commands::devices(&topology, &t);
+    assert!(
+        !serde_json::to_string(&devices)
+            .unwrap()
+            .contains("PRIVATE-PARSER-MARKER")
+    );
+    let collection = devices
+        .devices
+        .iter()
+        .find(|d| d.device == "r1")
+        .unwrap()
+        .collection
+        .as_ref()
+        .unwrap();
+    assert_eq!(collection.state, "partial");
+    assert!(
+        collection
+            .failed_sections
+            .iter()
+            .any(|s| s.section == "vlans" && s.state == "unread")
+    );
+    for protocol in ["tcp", "udp"] {
+        let q = json!({
+            "topology":topology,"ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
+            "destination.ip":"203.0.113.65","network.transport":protocol,
+            "source.port":40000,"destination.port":22,"reply":false,
+        });
+        let input = rsim_cli::args::query(q.as_object().unwrap(), &[]).unwrap();
+        let answer = commands::path(&input, &t).unwrap();
+        let text = serde_json::to_string(&answer).unwrap();
+        assert!(!text.contains("PRIVATE-PARSER-MARKER"));
+        assert_eq!(text.contains("address group OFFICE"), protocol == "tcp");
+        assert_eq!(text.contains("CLIENT-IN/20"), protocol == "udp");
+        let step = answer.answer.branches[0]
+            .steps
+            .iter()
+            .find(|s| s.function == "r1/acl-in/Ethernet1/3")
+            .unwrap();
+        assert!(
+            step.provenance
+                .iter()
+                .any(|p| p.file.starts_with("r1/config@"))
+        );
+    }
+    drop(t);
+    std::fs::remove_dir_all(dir).unwrap();
+}

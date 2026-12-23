@@ -60,6 +60,10 @@ pub const CHANNEL_NOT_KNOWN: &str = "port channel state not known after a member
 pub struct OspfScope {
     pub process: Option<(rsim_routing::ospf::Version, String)>,
     pub area: Option<rsim_routing::ospf::AreaId>,
+    /// Prefixes from a differing area that an ABR can advertise into
+    /// another area of this flooding domain.
+    pub summary_prefixes: Arc<BTreeSet<Prefix>>,
+    pub costs: Arc<crate::ospf::routes::CostGuard>,
 }
 
 impl std::str::FromStr for OspfScope {
@@ -68,6 +72,8 @@ impl std::str::FromStr for OspfScope {
         Ok(Self {
             process: None,
             area: Some(area.parse()?),
+            summary_prefixes: Arc::default(),
+            costs: Arc::default(),
         })
     }
 }
@@ -313,13 +319,14 @@ pub struct DeviceScenario {
     /// True if this device was added by an `add-device` layer (so it has no
     /// collected state and uses configured admin state and synthetic MACs).
     pub added_device: bool,
-    /// True if a layer of the scenario can change a route: each layer other
-    /// than `link-override` and `ha-active`, and a `link-override` layer on
-    /// an OSPF interface that is up and not passive in the base.
+    /// True when the effective edits can change routing, including a
+    /// filter that can disrupt a session or change routing policy.
     pub routing: bool,
     /// The VRFs and areas of the database guard of the base, of each device,
     /// with an LSA that differs.
     pub ospf_differs: Arc<OspfDiffers>,
+    /// A lower cost changed the winner only under observed link metrics.
+    pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
 }
 
 impl Pass {
@@ -787,10 +794,18 @@ pub(crate) fn finish<'a>(
                     let mut doubt = ospf.in_areas(&s.ospf_differs, vrf);
                     doubt.extend(b.ospf.in_areas(&s.ospf_differs, vrf));
                     forward_with_attributes(
-                        t, b, &computed, &s.down, &s.spans, s.routing, &doubt, sides,
+                        t,
+                        b,
+                        &computed,
+                        &s.down,
+                        &s.spans,
+                        s.routing,
+                        &doubt,
+                        s.ospf_cost_conflicts.get(vrf),
+                        sides,
                     )
                 }
-                None => fallback(t, &s.down, &s.spans),
+                None => fallback_for(t, &s.down, &s.spans, s.routing),
             };
             let new = if s.uncertain.is_empty() {
                 new
@@ -1037,6 +1052,8 @@ fn kept(
 /// the class of each collected route, and `computed` the computed table of
 /// the scenario. For each prefix in order:
 ///
+/// - An unaffected collected route with a usable egress keeps its guard
+///   when the calculation does not cover its protocol.
 /// - A collected BGP route that the calculation of the base does not give
 ///   is unknown with the reason [`BGP_NOT_COMPUTED`] and the reason of the
 ///   base.
@@ -1091,6 +1108,7 @@ pub fn forward(
         spans,
         routing,
         doubt,
+        None,
         &rsim_guard::Sides::default(),
     )
 }
@@ -1104,6 +1122,7 @@ fn forward_with_attributes(
     spans: &[SourceSpan],
     routing: bool,
     doubt: &BTreeSet<Prefix>,
+    cost_conflicts: Option<&BTreeSet<Prefix>>,
     sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
@@ -1162,14 +1181,38 @@ fn forward_with_attributes(
     for p in prefixes {
         let col = mine.get(&p);
         let (b, s) = (was.get(&p), now.get(&p));
-        let unchanged = base.unchanged(p, b, s, sides);
+        // A cost edit can change the winner without changing the model's
+        // next hop when a competing path has a different advertised cost.
+        // Compare metrics before reusing the guard of the snapshot.
+        let metric_changed = routing
+            && b.is_some_and(|r| r.kind == OSPF)
+            && s.is_some_and(|r| r.kind == OSPF)
+            && matches!(
+                (base.ospf.metric(p), sides.computed.get(&p).map(|a| &a.metric)),
+                (Some(old), Some(rsim_guard::Value::One(new))) if u64::from(old) != *new
+            );
+        let competing = b.is_some_and(|r| r.kind == OSPF)
+            && cost_conflicts.is_some_and(|affected| affected.contains(&p));
+        let unchanged = !competing && !metric_changed && base.unchanged(p, b, s, sides);
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
+            (Some(Class::NotComputed(_)), Some(c))
+                if !routing
+                    && unchanged
+                    && known(col)
+                    && !c.next_hops().is_empty()
+                    && view(base.collected.get(&p).as_ref()) == view(col) =>
+            {
+                Some(kept(c, flag, down, spans))
+            }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),
                 flag,
             )),
+            (Some(Class::NotComputed(why)), Some(c)) if c.kind == OSPF => {
+                Some((unknown(c, why, spans), flag))
+            }
             (Some(Class::NotComputed(_)), Some(c)) => {
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }
@@ -1224,7 +1267,7 @@ fn forward_with_attributes(
             _ if unchanged && known(b) && (!routing || matches(p)) => {
                 col.map(|c| kept(c, flag, down, spans))
             }
-            _ if doubt.contains(&p)
+            _ if (competing || doubt.contains(&p))
                 && !unchanged
                 && !s
                     .is_some_and(|r| matches!(r.kind, RouteKind::Connected | RouteKind::Local)) =>
@@ -1267,10 +1310,16 @@ fn forward_with_attributes(
 /// and each other route with a next hop on a down interface is unknown with
 /// the reason [`GUARD_MISMATCH`].
 pub fn fallback(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan]) -> Fib {
+    fallback_for(t, down, spans, true)
+}
+
+fn fallback_for(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan], routing: bool) -> Fib {
     let mut out = Fib::new();
     for (p, r) in t.entries() {
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
-        let (r, f) = if matches!(r.kind, RouteKind::Learned(_)) {
+        let (r, f) = if matches!(r.kind, RouteKind::Learned(_))
+            && (routing || r.next_hops().is_empty() && r.unknown_reason().is_none())
+        {
             (unknown(&r, NOT_RECOMPUTED, spans), flag)
         } else {
             kept(&r, flag, down, spans)
@@ -1289,6 +1338,7 @@ pub(crate) fn not_recomputed(
     down: &BTreeSet<String>,
     uncertain: &BTreeSet<String>,
     spans: &[SourceSpan],
+    routing: bool,
 ) -> Arc<dyn NetFunction> {
     let lookup = {
         let any: &dyn std::any::Any = f.as_ref();
@@ -1297,7 +1347,7 @@ pub(crate) fn not_recomputed(
     match lookup {
         Some(mut r) => {
             for t in r.tables.values_mut() {
-                let mut new = fallback(t, down, spans);
+                let mut new = fallback_for(t, down, spans, routing);
                 if !uncertain.is_empty() {
                     new = through_uncertain(&new, uncertain, spans);
                 }

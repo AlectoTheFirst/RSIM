@@ -101,13 +101,13 @@ impl FromStr for IngressRef {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // A managed node or edge has three device components. The
+        // A managed node, edge or transport has three device components. The
         // interface can itself contain slashes, e.g. Ethernet1/3.
         let split = s.split_once('/').and_then(|(owner, rest)| {
             if owner.is_empty() {
                 return None;
             }
-            if let Some(("node" | "edge", suffix)) = rest.split_once('/') {
+            if let Some(("node" | "edge" | "transport", suffix)) = rest.split_once('/') {
                 let (id, interface) = suffix.split_once('/')?;
                 return (!id.is_empty())
                     .then_some((&s[..s.len() - interface.len() - 1], interface));
@@ -116,7 +116,10 @@ impl FromStr for IngressRef {
         });
         match split {
             Some((d, i)) if !d.is_empty() && !i.is_empty() => Ok(IngressRef {
-                device: d.to_string(),
+                device: d
+                    .replace("%2F", "/")
+                    .replace("%2f", "/")
+                    .replace("%25", "%"),
                 interface: i.to_string(),
             }),
             _ => Err(format!("ingress {s:?} is not <device>/<interface>")),
@@ -126,7 +129,19 @@ impl FromStr for IngressRef {
 
 impl Serialize for IngressRef {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format!("{}/{}", self.device, self.interface))
+        let mut device = self.device.replace('%', "%25");
+        if self.device.contains('/') {
+            let mut parts = self.device.split('/');
+            let managed = matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(owner), Some("node" | "edge" | "transport"), Some(id), None)
+                    if !owner.is_empty() && !id.is_empty()
+            );
+            if !managed {
+                device = device.replace('/', "%2F");
+            }
+        }
+        s.serialize_str(&format!("{device}/{}", self.interface))
     }
 }
 
@@ -263,4 +278,16 @@ fn ingress_round_trip() {
         assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
     }
     assert!("lab/node/pve1".parse::<IngressRef>().is_err());
+}
+
+#[test]
+fn an_ingress_of_a_device_id_with_a_slash_round_trips() {
+    for device in ["Core/SW1", "ent/transport/public", "A%2FB/C"] {
+        let input = IngressRef {
+            device: device.into(),
+            interface: "port/4".into(),
+        };
+        let encoded = serde_json::to_string(&input).unwrap();
+        assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
+    }
 }

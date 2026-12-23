@@ -123,7 +123,7 @@ fn result_changes(s: &mut String, list: &[rsim_contract::blast::ResultChange], t
     }
 }
 
-fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
+pub fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
     match impact {
         rsim_contract::blast::ImpactKind::Broken => "broken",
         rsim_contract::blast::ImpactKind::Unverified => "unverified",
@@ -231,6 +231,9 @@ pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
         }
         for item in &m.incomplete {
             let _ = writeln!(s, "  Incomplete comparison of {item}");
+        }
+        for &change in &m.forwarding {
+            let _ = writeln!(s, "  {}", impact_word(change));
         }
         result_changes(&mut s, &m.changed, m.changed_total);
         if m.paths != Default::default() {
@@ -450,11 +453,21 @@ fn branch(s: &mut String, b: &BranchJson, ind: &str) {
 }
 
 fn summary(r: &SummaryResultJson) -> String {
-    match (&r.verdict, &r.verdict_kind) {
+    let mut line = match (&r.verdict, &r.verdict_kind) {
         (Some(v), _) => format!("same on each path, {}", verdict(v)),
         (None, Some(k)) => format!("{k} on each path, with different details"),
+        (None, None) if !r.verdict_kinds.is_empty() => {
+            format!("depends on the path ({})", r.verdict_kinds.join(" or "))
+        }
         (None, None) => "depends on the path".to_string(),
+    };
+    if r.verdict_kind.as_deref() == Some("exit")
+        || r.verdict.as_ref().is_some_and(|v| v.kind == "exit")
+        || r.verdict_kinds.iter().any(|kind| kind == "exit")
+    {
+        line.push_str(", delivery beyond the exit is unverified");
     }
+    line
 }
 
 fn verdict(v: &VerdictJson) -> String {
@@ -523,6 +536,7 @@ fn packets(p: &PacketSetJson) -> String {
 fn field<T: std::fmt::Display>(f: &FieldJson<T>) -> String {
     match f {
         FieldJson::Known(v) => v.to_string(),
+        FieldJson::Translated(prefix) => format!("translated to {prefix}"),
         FieldJson::In(vs) => {
             let items: Vec<String> = vs
                 .iter()
@@ -557,6 +571,7 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
     fn pick<T: std::fmt::Display>(c: &FieldJson<T>, o: &FieldJson<T>) -> String {
         match c {
             FieldJson::Original => field(o),
+            FieldJson::Translated(prefix) => format!("{} mapped to {prefix}", field(o)),
             c => field(c),
         }
     }
@@ -651,5 +666,104 @@ mod tests {
             "{}",
             &s[s.len() - 200..]
         );
+    }
+}
+
+#[cfg(test)]
+mod path_summary_tests {
+    use super::*;
+    use crate::json::FromEngine;
+    use rsim_core::VerdictKind;
+
+    #[test]
+    fn an_exit_summary_keeps_the_interface_and_marks_delivery_unverified() {
+        let mut result = SummaryResultJson {
+            kind: "same".into(),
+            verdict: Some(VerdictJson {
+                kind: "exit".into(),
+                destination: None,
+                reason: Some(rsim_contract::json::ReasonJson {
+                    code: "exited".into(),
+                    detail: "r1 eth1".into(),
+                }),
+            }),
+            verdict_kind: Some("exit".into()),
+            verdict_kinds: vec![],
+        };
+        assert!(summary(&result).contains("exited: r1 eth1"));
+        assert!(summary(&result).contains("delivery beyond the exit is unverified"));
+        result.verdict = None;
+        result.verdict_kind = None;
+        result.kind = "depends_on_path".into();
+        result.verdict_kinds = vec!["deliver".into(), "exit".into()];
+        assert!(summary(&result).contains("delivery beyond the exit is unverified"));
+        result.verdict_kinds[1] = "drop".into();
+        assert!(!summary(&result).contains("unverified"));
+    }
+
+    #[test]
+    fn path_summaries_keep_all_outcomes_after_a_cut() {
+        use rsim_core::{FunctionId, MatchFields, ObjectId, RulePredicate, SourceSpan};
+        use rsim_functions::{AclMatch, Meta, Rule, RuleAction};
+        use std::sync::Arc;
+
+        // The first leg fans out into 1,024 delivering paths. The other
+        // leg hits an ACL before the fan, on both request and reply.
+        for (kind, word) in [
+            (VerdictKind::Drop, "drop"),
+            (VerdictKind::Unknown, "unknown"),
+        ] {
+            let mut builder = rsim_topologies::fan_stages(11, 2);
+            builder.replace(|f| {
+                if f.id().as_str() != "p0-1" {
+                    return None;
+                }
+                let span = SourceSpan::line("filter", 12);
+                let rule = if kind == VerdictKind::Drop {
+                    Rule::new(
+                        "deny",
+                        RulePredicate::exact(MatchFields::any()),
+                        RuleAction::Deny,
+                    )
+                    .with_span(span)
+                } else {
+                    Rule::unhandled("unread", span)
+                };
+                Some(Arc::new(AclMatch {
+                    meta: Meta::new("p0-1", "r1", &rsim_topologies::generic_router()),
+                    acl: ObjectId::new("filter"),
+                    rules: vec![rule],
+                    default: RuleAction::Permit,
+                    next: FunctionId::new("s1"),
+                    skips_local: false,
+                }))
+            });
+            let twin = builder.build().unwrap();
+            let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+            assert_eq!(a.branches().nth(1024).unwrap().verdict.kind(), kind);
+            let rendered = AnswerJson::new(&a);
+            assert_eq!(rendered.branches_cut.unwrap().listed, 1024);
+            assert_eq!(rendered.branches_cut.unwrap().total, 1025);
+            assert!(
+                rendered
+                    .branches
+                    .iter()
+                    .all(|b| b.verdict.kind == "deliver")
+            );
+            assert_eq!(rendered.summary[0].result.verdict_kinds, ["deliver", word]);
+            assert_eq!(rendered.replies.len(), 1024);
+            for (n, record) in rendered.replies.iter().enumerate() {
+                let reply = record.answer.as_ref().unwrap();
+                assert_eq!(reply.branches.len(), if n == 0 { 1024 } else { 0 });
+                assert_eq!(reply.branches_cut.unwrap().total, 1025);
+                assert_eq!(reply.summary[0].result.verdict_kinds, ["deliver", word]);
+            }
+            let mut s = String::new();
+            answer(&mut s, &rendered, "");
+            let line = s.lines().find(|line| line.starts_with("summary ")).unwrap();
+            assert!(line.contains("deliver") && line.contains(word), "{line}");
+        }
     }
 }

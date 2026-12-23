@@ -348,6 +348,18 @@ fn unknown_parts(a: &Answer, prefix: &str) -> impl Iterator<Item = Evidence> {
     })
 }
 
+fn reset_reply(subject: String) -> Evidence {
+    Evidence {
+        subject,
+        result: ClaimResult::Confirmed,
+        expected: Some(json!("no reply")),
+        observed: Some(json!("no reply")),
+        reason: "tcp_reset".into(),
+        detail: ReplyResult::TCP_RESET.into(),
+        provenance: Vec::new(),
+    }
+}
+
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
     if let Some(row) = evidence_limit(a) {
         // A single counterexample settles this universal claim even
@@ -393,6 +405,9 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
         let subject = format!("{prefix}reply of branch {i}");
         match r {
             ReplyResult::Ran(x) => no_unknown(x, &format!("{subject} "), out),
+            ReplyResult::NotRun(why) if why == ReplyResult::TCP_RESET => {
+                out.push(reset_reply(subject));
+            }
             ReplyResult::NotRun(why) => out.push(Evidence {
                 subject,
                 result: ClaimResult::Unknown,
@@ -638,6 +653,10 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
         };
         let x = match a.reply_for(&b) {
             Some(ReplyResult::Ran(x)) => x,
+            Some(ReplyResult::NotRun(why)) if why == ReplyResult::TCP_RESET => {
+                out.push(reset_reply(format!("branch {}", b.index)));
+                continue;
+            }
             Some(ReplyResult::NotRun(why)) => {
                 let d = format!("the reply did not run: {why}");
                 out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
@@ -807,8 +826,8 @@ pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
         .unwrap_or_default()
 }
 
-/// The state of the rows of [`symmetry`]: `reply fails`, `asymmetric`,
-/// `unknown` or `symmetric`, the first that a row has. `None` with no row.
+/// A failed or uncertain return takes precedence over a successful reply.
+/// A set of resets has no return path to compare.
 fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
     let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
     Some(if rows.is_empty() {
@@ -819,6 +838,8 @@ fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
         "asymmetric"
     } else if has("unknown") {
         "unknown"
+    } else if rows.iter().all(|e| e.reason == "tcp_reset") {
+        "no reply expected"
     } else {
         "symmetric"
     })
@@ -1623,6 +1644,91 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
 mod tests {
     use super::*;
     use rsim_ingest::control::{Control, Session, SessionState};
+
+    #[test]
+    fn only_a_proven_gateway_exit_refutes_isolation_and_leaves_delivery_unverified() {
+        use rsim_engine::{Executor, Query};
+        use rsim_ingest::collected::{Collected, NeighbourRow, RouteRow, row_span};
+        use rsim_ingest::estate::{Input, assemble};
+        let config = br#"{
+            "interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]},"eth1":{"address":["203.0.113.1/24"]}}},
+            "protocols":{"static":{"route":{"0.0.0.0/0":{"next-hop":{"203.0.113.2":{}}}}}}
+        }"#;
+        for (installed, internal) in [(true, false), (false, false), (true, true)] {
+            let mut collected = Collected::default();
+            if installed {
+                collected.routes.push(RouteRow {
+                    vrf: "default".into(),
+                    prefix: "0.0.0.0/0".into(),
+                    protocol: "static".into(),
+                    selected: true,
+                    next_hop: Some("203.0.113.2".into()),
+                    interface: Some("eth1".into()),
+                    kind: Some("forward".into()),
+                    active: Some(true),
+                    distance: Some(1),
+                    metric: Some(0),
+                    span: row_span("r1", "routes", "b1", 0),
+                });
+            }
+            collected.neighbours.push(NeighbourRow {
+                interface: "eth1".into(),
+                ip: "203.0.113.2".into(),
+                mac: Some("00:00:5e:00:53:40".into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("r1", "neighbours", "b2", 0),
+            });
+            let mut inputs = vec![Input::Vyos {
+                name: "r1".into(),
+                config: config.to_vec(),
+                file: "r1/config".into(),
+                collected,
+            }];
+            if internal {
+                inputs.push(Input::Skipped {
+                    name: "r2".into(),
+                    addresses: vec!["203.0.113.2".parse().unwrap()],
+                });
+            }
+            let twin = assemble(inputs).builder.build().unwrap();
+            let header = rsim_topologies::tcp("192.0.2.20", 40000, "198.51.100.9", 443);
+            let q = Query::path(&twin, &header)
+                .with_ingress("r1", "eth0")
+                .without_reply();
+            let answer = Executor::new(&twin).run(&q).unwrap();
+            let exits = installed && !internal;
+            let terminal = answer.branches().next().unwrap();
+            let last = terminal.steps.last().unwrap();
+            assert_eq!(last.function.as_str(), "r1/out/eth1", "{:?}", last.reason);
+            assert_eq!(
+                terminal.verdict.kind(),
+                if exits {
+                    VerdictKind::Exit
+                } else {
+                    VerdictKind::Unknown
+                },
+                "{:?}",
+                last.reason
+            );
+            let mut reach = vec![];
+            verdicts(&answer, true, &mut reach);
+            assert_eq!(claim::combine(&reach).0, ClaimResult::Unknown);
+            assert_eq!(
+                reach[0].reason,
+                if exits { "left_estate" } else { "unknown" }
+            );
+            let mut isolation = vec![];
+            verdicts(&answer, false, &mut isolation);
+            assert_eq!(
+                claim::combine(&isolation).0,
+                if exits {
+                    ClaimResult::Refuted
+                } else {
+                    ClaimResult::Unknown
+                }
+            );
+        }
+    }
 
     #[test]
     fn equal_stateful_devices_require_a_verified_return_to_the_sender() {
@@ -2461,3 +2567,55 @@ mod tests {
 
 #[cfg(test)]
 mod held;
+
+#[cfg(all(test, feature = "test-fixtures"))]
+mod reply_tests {
+    use super::*;
+    use crate::json::{FromEngine, PacketSetJson};
+
+    #[test]
+    fn reset_claims_distinguish_expected_absence_from_a_missing_reply() {
+        let twin = rsim_topologies::leaf_spine().build().unwrap();
+        let run = |flags: &str, explicit: bool| {
+            let mut query = json!({
+                "topology":"leaf-spine", "source.ip":"10.1.0.10", "destination.ip":"10.2.0.10",
+                "network.transport":"tcp", "source.port":40000, "destination.port":22,
+                "tcp_flags":flags
+            });
+            if explicit {
+                query["reply_tcp_flags"] = json!(["ack"]);
+            }
+            let input = crate::args::set_query(query.as_object().unwrap(), &[]).unwrap();
+            commands::run_set(&input, &twin).unwrap()
+        };
+        let check = |a: &Answer, expected| {
+            let mut rows = Vec::new();
+            no_unknown(a, "", &mut rows);
+            assert_eq!(claim::combine(&rows).0, expected, "{rows:?}");
+            let rows = symmetry(a);
+            assert_eq!(claim::combine(&rows).0, expected, "{rows:?}");
+        };
+        for (flags, explicit, reply) in [
+            ("syn", false, 18),
+            ("syn+ack", false, 16),
+            ("rst,syn", false, 18),
+            ("rst", true, 16),
+        ] {
+            let a = run(flags, explicit);
+            let rs = a.reply_of(0).expect("a reply");
+            let input = PacketSetJson::new(&rs.input);
+            assert_eq!(
+                json!(input.members[0].original.tcp_flags),
+                json!({"known":reply})
+            );
+            check(&a, ClaimResult::Confirmed);
+        }
+        let mut a = run("rst", false);
+        assert!(matches!(&a.replies[0].result,
+            ReplyResult::NotRun(why) if why == "no reply to a TCP reset"));
+        check(&a, ClaimResult::Confirmed);
+        assert_eq!(symmetry_state(&a, &symmetry(&a)), "no reply expected");
+        a.replies[0].result = ReplyResult::NotRun("reply run limit 1 reached".into());
+        check(&a, ClaimResult::Unknown);
+    }
+}

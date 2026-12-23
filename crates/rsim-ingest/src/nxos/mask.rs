@@ -75,6 +75,20 @@ const SECRET_WORDS: &[&str] = &[
 /// The text that takes the place of the masked words.
 const MASKED: &str = "<secret>";
 
+/// An OSPFv3 ESP key precedes the authentication clause. Keep the SPI
+/// and recognised AES parameters. Mask an unknown algorithm with its key.
+fn esp_secret_start(words: &[&str]) -> Option<usize> {
+    let start = words.windows(4).position(|w| {
+        w[0].eq_ignore_ascii_case("ipsec")
+            && w[1].eq_ignore_ascii_case("spi")
+            && w[3].eq_ignore_ascii_case("esp")
+    })? + 4;
+    Some(match &words[start..] {
+        [algo, "128" | "192" | "256", ..] if algo.eq_ignore_ascii_case("aes") => start + 2,
+        _ => start,
+    })
+}
+
 /// The report form of a line of an NX-OS config. The words up to the first
 /// secret word stay, and the rest becomes `<secret>`, by
 /// `crate::mask::cisco_secret_start`. In a line of
@@ -88,6 +102,7 @@ pub fn mask(line: &str) -> String {
     let words: Vec<&str> = line.split_whitespace().collect();
     let keep = crate::mask::cisco_kept_words(&words)
         .unwrap_or_else(|| crate::mask::cisco_secret_start(&words, SECRET_WORDS));
+    let keep = esp_secret_start(&words[..keep]).unwrap_or(keep);
     let mut out: Vec<String> = words[..keep]
         .iter()
         .map(|w| {

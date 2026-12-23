@@ -551,6 +551,7 @@ fn xr_bgp_installation_controls_the_external_lsa_and_ospf_reimport() {
             );
             lab.input.igp_routes.push(IgpRoute {
                 device: "remote".into(),
+                distance: None,
                 vrf: "default".into(),
                 prefix,
                 source: IgpSource::Ospf {
@@ -880,6 +881,67 @@ fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
         "{:#?}",
         d.own_gaps
     );
+}
+
+#[test]
+fn an_frr_passive_backbone_without_speed_loses_only_its_stub_metric() {
+    let mut passive = lan("eth0", BACKBONE, "192.0.2.1/30");
+    passive.passive = true;
+    passive.cost = None;
+    let mut users = lan("eth2", AREA2, "198.51.100.1/24");
+    users.passive = true;
+    users.cost = Some(8);
+    let loopback = lo(BACKBONE, "203.0.113.1/32");
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let speaker = |id, interfaces| {
+            RouterInput::new(
+                RouterConfig {
+                    processes: vec![process(Version::V2, Some(id), interfaces)],
+                },
+                platform,
+            )
+        };
+        for mut backbone in [passive.clone(), loopback.clone()] {
+            for up in [true, false, true] {
+                backbone.up = up;
+                let x = speaker(
+                    "203.0.113.1",
+                    vec![
+                        backbone.clone(),
+                        p2p("eth1", AREA1, "192.0.2.5/30"),
+                        users.clone(),
+                    ],
+                );
+                let i = speaker("203.0.113.2", vec![p2p("eth0", AREA1, "192.0.2.6/30")]);
+                let other = speaker("203.0.113.3", vec![lo(BACKBONE, "203.0.113.3/32")]);
+                let built = twin(vec![("i", i), ("x", x), ("other", other)]);
+                let receiver = db(&built, "i", Version::V2);
+                let routes = compute(receiver, ip("203.0.113.2"), &OspfProfile::of(platform));
+                let advertised = summaries(receiver, "203.0.113.1");
+                let dest = "198.51.100.0/24";
+                if up {
+                    assert_eq!(advertised.get(&pfx(dest)), Some(&8), "{backbone:?}");
+                    assert_eq!(
+                        route(&routes, dest),
+                        (PathType::InterArea, 18, vec!["192.0.2.5 on eth0".into()])
+                    );
+                    if backbone.loopback {
+                        assert_eq!(advertised.get(&pfx("203.0.113.1/32")), Some(&0));
+                        assert_eq!(route(&routes, "203.0.113.1/32").1, 10);
+                    } else {
+                        assert!(routes.absent_gap(pfx("192.0.2.0/30")).is_some());
+                        assert!(routes.absent_gap(pfx("198.51.101.0/24")).is_none());
+                    }
+                } else {
+                    assert!(advertised.is_empty());
+                    assert!(routes.route(pfx(dest)).is_none());
+                    assert!(routes.absent_gap(pfx(dest)).is_none());
+                }
+                let isolated = db(&built, "other", Version::V2);
+                assert!(isolated.gaps.is_empty(), "{:?}", isolated.gaps);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2122,6 +2184,78 @@ fn a_left_out_process_with_no_neighbour_is_a_gap_of_its_prefixes_in_its_areas_an
 }
 
 #[test]
+fn an_frr_area_border_router_gives_a_default_summary_into_each_nssa() {
+    for platform in [
+        Platform::FrrTraditional,
+        Platform::FrrDatacenter,
+        Platform::Iosxe,
+    ] {
+        for kind in [AreaType::Nssa, AreaType::Stub] {
+            for no_summary in [false, true] {
+                let mut routers = chain(kind, no_summary);
+                routers[2].1.platform = platform;
+                let built = twin(routers);
+                let d4 = db(&built, "r4", Version::V2);
+                let lsas = summaries(d4, "203.0.113.3");
+                let routes = calc(&built, "r4", "203.0.113.4");
+                let default = pfx("0.0.0.0/0");
+                if platform == Platform::Iosxe && kind == AreaType::Nssa && !no_summary {
+                    assert!(!lsas.contains_key(&default));
+                    assert!(routes.route(default).is_none());
+                } else {
+                    assert_eq!(lsas.get(&default), Some(&7), "{platform:?} {kind:?}");
+                    assert_eq!(
+                        route(&routes, "0.0.0.0/0"),
+                        (PathType::InterArea, 17, vec!["192.0.2.9 on eth0".into()])
+                    );
+                }
+                assert_eq!(lsas.contains_key(&pfx("203.0.113.1/32")), !no_summary);
+                assert!(find(d4, LsaType::NssaExternal, "203.0.113.3").is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn frr_originates_and_translates_a_type_seven_default_from_inside_an_nssa() {
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let mut routers = chain(AreaType::Nssa, false);
+        routers[2].1.platform = platform;
+        routers[3].1.platform = platform;
+        let inside = &mut routers[3].1.config.processes[0];
+        inside.interfaces.retain(|f| !f.loopback);
+        inside.default_originate = Some(DefaultOriginate {
+            always: true,
+            metric: Some(5),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("default", 1),
+        });
+        let built = twin(routers);
+        let d3 = db(&built, "r3", Version::V2);
+        let d2 = db(&built, "r2", Version::V2);
+        for (database, kind, speaker, bit) in [
+            (d3, LsaType::NssaExternal, "203.0.113.4", true),
+            (d2, LsaType::External, "203.0.113.3", false),
+        ] {
+            let lsas = find(database, kind, speaker);
+            assert_eq!(lsas.len(), 1);
+            assert!(
+                matches!(lsas[0].body,
+                    Body::External { prefix, p_bit, forwarding: Some(fa), metric: 5, .. }
+                    if prefix == pfx("0.0.0.0/0") && p_bit == bit && fa == IpAddr::V4(ip("192.0.2.10"))
+                ),
+                "{lsas:?}"
+            );
+        }
+        assert_eq!(
+            route(&calc(&built, "r2", "203.0.113.2"), "0.0.0.0/0"),
+            (PathType::External2, 5, vec!["192.0.2.6 on eth1".into()])
+        );
+    }
+}
+
+#[test]
 fn the_nssa_default_route_is_not_translated() {
     let mut rs = asbr_routers(AreaType::Nssa);
     rs[3].1.config.processes[0].default_originate = Some(DefaultOriginate {
@@ -2301,6 +2435,80 @@ fn an_asbr_with_no_address_in_the_nssa_is_a_gap_of_its_external_prefixes() {
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
     assert!(c.absent_gap(pfx("203.0.113.128/25")).is_some());
+}
+
+#[test]
+fn a_loopback_in_the_backbone_makes_an_area_border_router_that_announces_its_intra_area_routes() {
+    let active = p2p("eth0", BACKBONE, "192.0.2.2/30");
+    let mut passive = active.clone();
+    passive.passive = true;
+    let mut down = active.clone();
+    down.up = false;
+    let loopback = lo(BACKBONE, "203.0.113.1/32");
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let speaker =
+            |id, interfaces| router(platform, vec![process(Version::V2, Some(id), interfaces)]);
+        for (backbone, neighbor, attached) in [
+            (loopback.clone(), false, true),
+            (passive.clone(), false, true),
+            (active.clone(), false, true),
+            (active.clone(), true, true),
+            (down.clone(), false, false),
+        ] {
+            let mut routers = vec![
+                (
+                    "x",
+                    speaker(
+                        "203.0.113.1",
+                        vec![
+                            backbone.clone(),
+                            p2p("eth1", AREA1, "192.0.2.5/30"),
+                            p2p("eth2", AREA2, "192.0.2.9/30"),
+                        ],
+                    ),
+                ),
+                (
+                    "i1",
+                    speaker("203.0.113.3", vec![p2p("eth0", AREA1, "192.0.2.6/30")]),
+                ),
+                (
+                    "i2",
+                    speaker(
+                        "203.0.113.4",
+                        vec![
+                            p2p("eth0", AREA2, "192.0.2.10/30"),
+                            lo(AREA2, "198.51.100.2/32"),
+                        ],
+                    ),
+                ),
+            ];
+            if neighbor {
+                routers.push((
+                    "b",
+                    speaker("203.0.113.2", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]),
+                ));
+            }
+            let built = twin(routers);
+            let receiver = db(&built, "i1", Version::V2);
+            let advertised = summaries(receiver, "203.0.113.1");
+            let routes = compute(receiver, ip("203.0.113.3"), &OspfProfile::of(platform));
+            let destination = "198.51.100.2/32";
+            if attached {
+                assert_eq!(advertised.get(&pfx(destination)), Some(&11), "{backbone:?}");
+                assert_eq!(
+                    route(&routes, destination),
+                    (PathType::InterArea, 21, vec!["192.0.2.5 on eth0".into()])
+                );
+                if backbone.loopback {
+                    assert_eq!(advertised.get(&pfx("203.0.113.1/32")), Some(&1));
+                    assert_eq!(route(&routes, "203.0.113.1/32").1, 11);
+                }
+            } else {
+                assert!(advertised.is_empty());
+                assert!(routes.route(pfx(destination)).is_none());
+            }
+        }
+    }
 }
 
 #[test]
@@ -3853,5 +4061,264 @@ fn conditional_default_depends_on_the_permitted_bgp_import_range() {
                 .any(|g| matches!(&g.reach, GapReach::Prefixes(ps) if ps.contains(&prefix))),
             gap
         );
+    }
+}
+
+#[test]
+fn an_interface_with_no_island_on_a_subnet_with_islands_is_a_gap_of_its_adjacencies() {
+    let mut routers = Vec::new();
+    for (n, name) in [(1, "r1"), (2, "r2"), (3, "r3")] {
+        let mut router = v2(
+            &format!("203.0.113.{n}"),
+            vec![lan("eth0", BACKBONE, &format!("198.51.100.{n}/29"))],
+        );
+        if n != 3 {
+            router
+                .bridge_islands
+                .insert((Version::V2, "eth0".into()), (10, format!("sw{n}")));
+        }
+        routers.push((name, router));
+    }
+    let split = twin(routers[..2].to_vec());
+    for name in ["r1", "r2"] {
+        let database = db(&split, name, Version::V2);
+        assert!(database.neighbors.is_empty());
+        assert!(database.gaps.is_empty(), "{:?}", database.gaps);
+    }
+    let mixed = twin(routers);
+    for name in ["r1", "r2", "r3"] {
+        let database = db(&mixed, name, Version::V2);
+        assert!(database.neighbors.is_empty());
+        assert!(
+            database
+                .gaps
+                .iter()
+                .any(|g| matches!(g.reach, GapReach::Adjacency(_))
+                    && g.detail.contains("bridge path")),
+            "{name}: {:?}",
+            database.gaps
+        );
+    }
+}
+
+fn repeated_transit(
+    network: NetworkType,
+    physical: bool,
+    tables: bool,
+) -> Vec<(&'static str, RouterInput)> {
+    [
+        ("a1", "a2", 1, 2),
+        ("a2", "a1", 2, 1),
+        ("b1", "b2", 3, 4),
+        ("b2", "b1", 4, 3),
+    ]
+    .into_iter()
+    .map(|(name, peer, id, far)| {
+        let mut r = v2(
+            &format!("203.0.113.{id}"),
+            vec![
+                iface(
+                    "eth0",
+                    BACKBONE,
+                    if id % 2 == 1 {
+                        "192.0.2.1/30"
+                    } else {
+                        "192.0.2.2/30"
+                    },
+                    network,
+                ),
+                lo(BACKBONE, &format!("198.51.100.{id}/32")),
+            ],
+        );
+        if physical {
+            r.far_ports
+                .insert("eth0".into(), (peer.into(), "eth0".into()));
+            r.direct.insert("eth0".into(), peer.into());
+        }
+        if tables {
+            r.neighbors.insert(
+                ("default".into(), Version::V2, "1".into()),
+                BTreeSet::from([ip(&format!("203.0.113.{far}"))]),
+            );
+        }
+        (name, r)
+    })
+    .collect()
+}
+
+#[test]
+fn direct_links_or_neighbor_tables_separate_reused_ospf_transit_prefixes() {
+    for network in [NetworkType::Broadcast, NetworkType::PointToPoint] {
+        for (physical, tables) in [(true, false), (false, true), (true, true)] {
+            let built = twin(repeated_transit(network, physical, tables));
+            assert!(built.contradicted.is_empty(), "{:?}", built.notes);
+            for (name, id, far, other) in [
+                ("a1", 1, 2, 4),
+                ("a2", 2, 1, 3),
+                ("b1", 3, 4, 2),
+                ("b2", 4, 3, 1),
+            ] {
+                let db = db(&built, name, Version::V2);
+                assert_eq!(
+                    db.neighbors.len(),
+                    1,
+                    "{network:?} {name} {:?}",
+                    db.neighbors
+                );
+                assert_eq!(db.neighbors[0].router_id, ip(&format!("203.0.113.{far}")));
+                assert_eq!(db.neighbors[0].state.as_deref(), Some("FULL"));
+                let c = calc(&built, name, &format!("203.0.113.{id}"));
+                assert_eq!(route(&c, &format!("198.51.100.{far}/32")).1, 11);
+                assert!(c.route(pfx(&format!("198.51.100.{other}/32"))).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_contradicted_peer_is_absent_from_ospf_neighbors_on_both_sides() {
+    let mut routers = repeated_transit(NetworkType::Broadcast, true, true);
+    routers[0].1.neighbors.values_mut().next().unwrap().clear();
+    let built = twin(routers);
+    for name in ["a1", "a2"] {
+        assert!(db(&built, name, Version::V2).neighbors.is_empty(), "{name}");
+    }
+    assert_eq!(db(&built, "b1", Version::V2).neighbors.len(), 1);
+    assert_eq!(
+        route(&calc(&built, "b1", "203.0.113.3"), "198.51.100.4/32").1,
+        11
+    );
+}
+
+#[test]
+fn a_shared_bridge_island_allows_distinct_local_vrf_names() {
+    for same_island in [true, false] {
+        let mut a = v2("203.0.113.1", vec![lan("eth0", BACKBONE, "192.0.2.1/30")]);
+        let mut b = v2("203.0.113.2", vec![lan("eth0", BACKBONE, "192.0.2.2/30")]);
+        b.config.processes[0].vrf = "inside".into();
+        a.bridge_islands
+            .insert((Version::V2, "eth0".into()), (10, "sw1".into()));
+        b.bridge_islands.insert(
+            (Version::V2, "eth0".into()),
+            (10, if same_island { "sw1" } else { "sw2" }.into()),
+        );
+        let built = twin(vec![("a", a), ("b", b)]);
+        let far = &built.databases[&("b".into(), "inside".into(), Version::V2, "1".into())];
+        for d in [db(&built, "a", Version::V2), far] {
+            assert_eq!(d.neighbors.len(), usize::from(same_island));
+        }
+    }
+}
+
+#[test]
+fn duplicate_ospf_router_ids_have_a_gap_only_in_the_colliding_area_instance() {
+    let mut routers = repeated_transit(NetworkType::PointToPoint, true, false);
+    routers[1].1.config.processes[0].router_id = Some(ip("203.0.113.1"));
+    let built = twin(routers);
+    for name in ["a1", "a2"] {
+        let db = db(&built, name, Version::V2);
+        assert!(
+            db.gaps
+                .iter()
+                .chain(&db.own_gaps)
+                .any(|g| g.lsa_type == LsaType::Router && g.detail.contains("another process")),
+            "{name}: {:?}",
+            built.notes
+        );
+        assert!(db.neighbors.is_empty());
+    }
+    assert_eq!(
+        route(&calc(&built, "b1", "203.0.113.3"), "198.51.100.4/32").1,
+        11
+    );
+}
+
+#[test]
+fn a_collected_ospf_neighbor_outside_the_model_has_an_area_gap() {
+    let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+    r.neighbors.insert(
+        ("default".into(), Version::V2, "1".into()),
+        BTreeSet::from([ip("203.0.113.9")]),
+    );
+    let built = twin(vec![("r", r)]);
+    let d = db(&built, "r", Version::V2);
+    assert!(d.neighbors.is_empty());
+    assert!(
+        d.gaps
+            .iter()
+            .chain(&d.own_gaps)
+            .any(|g| g.area == Some(BACKBONE) && g.detail.contains("203.0.113.9"))
+    );
+    assert!(
+        calc(&built, "r", "203.0.113.1")
+            .absent_gap(pfx("198.51.100.9/32"))
+            .is_some()
+    );
+}
+
+#[test]
+fn an_ospfv3_interface_with_no_global_address_keeps_the_process() {
+    let node = |i: u8| {
+        let mut link = p2p("eth0", BACKBONE, "2001:db8::1/64");
+        link.address = None;
+        let mut r = v3_router(
+            &format!("203.0.113.{i}"),
+            vec![link, lo(BACKBONE, &format!("2001:db8:ffff::{i}/128"))],
+            &[("eth0", &format!("fe80::{i}"))],
+        );
+        r.far_ports
+            .insert("eth0".into(), (format!("r{}", 3 - i), "eth0".into()));
+        r
+    };
+    let built = twin(vec![("r1", node(1)), ("r2", node(2))]);
+    let db = db(&built, "r1", Version::V3);
+    let calc = compute(db, ip("203.0.113.1"), &OspfProfile::of(Platform::Iosxe));
+    let remote = calc
+        .routes
+        .iter()
+        .find(|r| r.prefix == pfx("2001:db8:ffff::2/128"))
+        .unwrap();
+    assert!(remote.unknown.is_none());
+    assert_eq!(remote.next_hops[0].gateway.to_string(), "fe80::2");
+}
+
+#[test]
+fn explicit_circuits_exchange_ospf_routes_across_different_local_vrf_names() {
+    // The existing different-VRF control has a prefix alone. Here a
+    // reciprocal physical circuit or a validated bridge island proves
+    // the shared medium, even when both sites reuse the transit prefix.
+    for direct in [true, false] {
+        for network in [NetworkType::Broadcast, NetworkType::PointToPoint] {
+            let mut routers = repeated_transit(network, direct, false);
+            routers[1].1.config.processes[0].vrf = "inside".into();
+            if !direct {
+                for (name, r) in &mut routers {
+                    let bridge = if name.starts_with('a') { "sw1" } else { "sw2" };
+                    r.bridge_islands
+                        .insert((Version::V2, "eth0".into()), (10, bridge.into()));
+                }
+            }
+            let built = twin(routers);
+            for (device, vrf, local, peer, excluded) in [
+                ("a1", "default", 1, 2, 4),
+                ("a2", "inside", 2, 1, 3),
+                ("b1", "default", 3, 4, 2),
+                ("b2", "default", 4, 3, 1),
+            ] {
+                let d = &built.databases[&(device.into(), vrf.into(), Version::V2, "1".into())];
+                assert_eq!(d.neighbors.len(), 1, "{device} {:?}", built.notes);
+                let computed = compute(
+                    d,
+                    ip(&format!("203.0.113.{local}")),
+                    &OspfProfile::of(Platform::Iosxe),
+                );
+                assert_eq!(route(&computed, &format!("198.51.100.{peer}/32")).1, 11);
+                assert!(
+                    computed
+                        .route(pfx(&format!("198.51.100.{excluded}/32")))
+                        .is_none()
+                );
+            }
+        }
     }
 }

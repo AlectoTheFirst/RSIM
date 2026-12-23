@@ -61,8 +61,8 @@ async fn replay_nxos_spanning_tree() {
     let (bytes, expected) = capture(
         "SPANNING_TREE",
         include_bytes!("../fixtures/nxos/spanning_tree.txt"),
-        // The NX-OS profile recognizes FWD and leaves BLK unknown.
-        json!([["Eth1/1", 10, true], ["Eth1/2", 10, null]]),
+        // The alternate port is blocked in this VLAN.
+        json!([["Eth1/1", 10, true], ["Eth1/2", 10, false]]),
     );
     let state = nxos_state("spanning_tree", bytes).await;
     let rows: Vec<_> = state

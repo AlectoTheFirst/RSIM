@@ -9,11 +9,14 @@
 //! next hops by gateway and interface.
 
 pub mod build;
+// Database edits are legacy test oracles. Production scenarios rebuild
+// the database from their effective interfaces and adjacencies.
+#[cfg(test)]
 mod change;
 pub mod config;
 mod spf;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, OnceLock};
@@ -406,6 +409,11 @@ pub struct Database {
     /// The area types that the process states. An area that holds an NSSA
     /// LSA is an NSSA.
     pub area_types: BTreeMap<AreaId, AreaType>,
+    /// Non-backbone areas with an active router LSA carrying the V bit.
+    /// SPF still needs a path to the endpoint in that specific area.
+    pub virtual_link_endpoints: BTreeSet<(AreaId, RouterId)>,
+    /// Areas where this router suppresses type 3 summary imports.
+    pub no_summary: BTreeSet<AreaId>,
     pub interfaces: Vec<Interface>,
     pub neighbors: Vec<Neighbor>,
     pub lsas: BTreeMap<LsaKey, Lsa>,
@@ -442,6 +450,8 @@ impl Database {
             process: process.to_string(),
             router_id: None,
             area_types: BTreeMap::new(),
+            virtual_link_endpoints: BTreeSet::new(),
+            no_summary: BTreeSet::new(),
             interfaces: Vec::new(),
             neighbors: Vec::new(),
             lsas: BTreeMap::new(),
@@ -613,6 +623,16 @@ pub enum ForwardingRule {
 }
 
 impl OspfProfile {
+    /// The OSPFv2 daemon of FRR. Its ABR and NSSA rules are independent
+    /// of the OSPFv3 daemon.
+    pub(super) fn frr_ospfd(&self, version: Version) -> bool {
+        version == Version::V2
+            && matches!(
+                self.platform,
+                Platform::FrrTraditional | Platform::FrrDatacenter
+            )
+    }
+
     /// The OSPF defaults of a platform.
     pub fn of(platform: Platform) -> OspfProfile {
         let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds, forwarding_address) =

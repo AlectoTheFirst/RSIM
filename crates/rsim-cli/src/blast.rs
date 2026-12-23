@@ -476,6 +476,7 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, packets: PacketSet) -> Log
 
 fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
     a.flood == b.flood
+        && a.devices == b.devices
         && a.sources == b.sources
         && a.entry_point == b.entry_point
         && verdict_key(&a.verdict) == verdict_key(&b.verdict)
@@ -666,7 +667,8 @@ fn collapse_answer(
                 let mut flow = branch_flow(&entry_point, winner, packets);
                 flow.flood_drops = meaningful_flood_drops(winners.iter().map(|&i| &group[i].0));
                 let reason = ReasonJson {
-                    code: "flood".into(),
+                    code: verdict_code(&flow.verdict)
+                        .unwrap_or_else(|| flow.steps[index].reason.code.clone()),
                     detail: flood_summary_detail(ports, &flow.flood_drops),
                 };
                 flow.steps.truncate(index + 1);
@@ -707,20 +709,13 @@ fn is_fail(v: &str) -> bool {
 }
 
 fn impact_kind(before: &str, after: &str) -> ImpactKind {
-    if before == after {
-        return if before == "unknown" {
-            ImpactKind::EvidenceChanged
-        } else {
-            ImpactKind::ReasonChanged
-        };
-    }
     if is_pass(before) && is_fail(after) {
         return ImpactKind::Broken;
     }
     if is_pass(before) && after == "unknown" {
         return ImpactKind::Unverified;
     }
-    if is_pass(after) && (is_fail(before) || matches!(before, "unknown" | "none")) {
+    if after == "deliver" && (is_fail(before) || matches!(before, "unknown" | "none")) {
         return ImpactKind::Recovered;
     }
     ImpactKind::Changed
@@ -894,12 +889,11 @@ fn record_pair(
             .eq(a.steps.iter().map(|s| &s.function))
     {
         ImpactKind::Rerouted
-    } else if b.verdict.kind == "unknown"
-        || (verdict_key(&b.verdict) == verdict_key(&a.verdict)
-            && b.steps
-                .iter()
-                .zip(&a.steps)
-                .all(|(p, q)| p.reason.code == q.reason.code && p.reason.detail == q.reason.detail))
+    } else if verdict_key(&b.verdict) == verdict_key(&a.verdict)
+        && b.steps
+            .iter()
+            .zip(&a.steps)
+            .all(|(p, q)| p.reason.code == q.reason.code && p.reason.detail == q.reason.detail)
     {
         ImpactKind::EvidenceChanged
     } else {
@@ -1011,12 +1005,11 @@ fn record_removed(acc: &mut BTreeMap<CauseKey, CauseAcc>, b: &LogicalFlow, packe
 /// Pairs collapsed logical flows of `before` and `after` by original packet
 /// set (same entry point first, then cross-entry-point for leftover packets)
 /// and groups forwarding changes by divergence cause.
-pub fn causes(
+fn group_causes(
     before: &Answer,
     after: &Answer,
     arena: &Arc<SetArena>,
-    limit: usize,
-) -> Result<(Vec<BlastCause>, usize), QueryError> {
+) -> Result<BTreeMap<CauseKey, CauseAcc>, QueryError> {
     if before.branch_count().max(after.branch_count()) > MAX_FLOWS {
         return Err(invalid(CAUSE_LIMIT.into()));
     }
@@ -1128,7 +1121,36 @@ pub fn causes(
         return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
     }
 
-    let mut out: Vec<BlastCause> = acc
+    Ok(acc)
+}
+
+/// Compare the same forwarding causes as blast without rendering packet sets.
+/// A bounded comparison that cannot finish never establishes equality.
+pub(crate) fn forwarding(
+    before: &Answer,
+    after: &Answer,
+    twin: &Loaded,
+) -> Result<Option<Vec<ImpactKind>>, QueryError> {
+    match group_causes(before, after, &arena(twin)) {
+        Ok(groups) => {
+            // Impact is the leading field of the ordered CauseKey.
+            let mut kinds: Vec<_> = groups.keys().map(|k| k.impact).collect();
+            kinds.dedup();
+            Ok(Some(kinds))
+        }
+        Err(e) if e.detail == CAUSE_LIMIT => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Render the grouped causes of changes to the forwarding paths.
+pub fn causes(
+    before: &Answer,
+    after: &Answer,
+    arena: &Arc<SetArena>,
+    limit: usize,
+) -> Result<(Vec<BlastCause>, usize), QueryError> {
+    let mut out: Vec<BlastCause> = group_causes(before, after, arena)?
         .into_iter()
         .map(|(k, v)| {
             let entry_points_total = v.entry_points.len();
@@ -1412,6 +1434,7 @@ pub struct SweepOptions {
 fn targets(
     links: &BTreeMap<Port, Vec<Port>>,
     channels: &BTreeMap<Port, String>,
+    cables: &BTreeMap<Port, Port>,
     unit: SweepUnit,
 ) -> Vec<Vec<Port>> {
     let groups = link_groups(links);
@@ -1422,13 +1445,20 @@ fn targets(
         .iter()
         .map(|(port, channel)| (port.0.clone(), channel.clone()))
         .collect();
+    let channel = |port: &Port| Some((port.0.clone(), channels.get(port)?.clone()));
+    let pairs: BTreeSet<_> = cables
+        .iter()
+        .filter_map(|(a, b)| Some((channel(a)?, channel(b)?)))
+        .collect();
     let mut physical = BTreeMap::new();
     for group in &groups {
         let bundled = group.iter().any(|port| bundles.contains(port));
         // Each spoke can lose its own leg while the hub stays up.
         if group.len() > 2 {
             for spoke in &group[1..] {
-                physical.insert(spoke.clone(), vec![spoke.clone(), group[0].clone()]);
+                if !pairs.contains(&(spoke.clone(), group[0].clone())) {
+                    physical.insert(spoke.clone(), vec![spoke.clone(), group[0].clone()]);
+                }
             }
         } else if !bundled && unit == SweepUnit::Physical {
             physical.insert(group[0].clone(), group.clone());
@@ -1436,9 +1466,18 @@ fn targets(
     }
     // A configured member can fail even without a resolved far end.
     for member in channels.keys() {
-        physical
-            .entry(member.clone())
-            .or_insert_with(|| vec![member.clone()]);
+        if let Some(peer) = cables
+            .get(member)
+            .filter(|p| cables.get(*p) == Some(member))
+        {
+            if member < peer {
+                physical.insert(member.clone(), vec![member.clone(), peer.clone()]);
+            }
+        } else {
+            physical
+                .entry(member.clone())
+                .or_insert_with(|| vec![member.clone()]);
+        }
     }
     let mut out = if unit == SweepUnit::Both {
         groups
@@ -1562,7 +1601,12 @@ pub fn sweep_with_cap(
 ) -> Result<SweepOut, QueryError> {
     let members = limit_of(members, default_members, max_members)?;
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
-    let groups = targets(&twin.links, &twin.channels, options.unit);
+    let groups = targets(
+        &twin.links,
+        &twin.channels,
+        &twin.member_links,
+        options.unit,
+    );
     let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());
     out.links_total = groups.len();
     let groups = select.select_targets(groups, &twin.channels, options.unit)?;
@@ -1601,6 +1645,7 @@ pub fn sweep_with_cap(
             interface,
             far: group[1..].iter().map(|(d, i)| format!("{d}:{i}")).collect(),
             result: "refused".into(),
+            forwarding: Vec::new(),
             incomplete: Vec::new(),
             detail: None,
             changed: Vec::new(),
@@ -1621,7 +1666,12 @@ pub fn sweep_with_cap(
                 let after = commands::run_set(input, &member)?;
                 let (_, changed) = changes(&answer, &after, &arena(&member))?;
                 let (changed, total) = changes_json(&changed, limit)?;
-                let paths = path_diff(&lines, &brief(&after)?);
+                let mut paths = path_diff(&lines, &brief(&after)?);
+                if let Some(changes) = forwarding(&answer, &after, &member)? {
+                    row.forwarding = changes;
+                } else {
+                    paths.incomplete.push("forwarding causes".into());
+                }
                 let count_changed = answer.checked_branch_count() != after.checked_branch_count();
                 Ok((
                     changed,
@@ -1635,9 +1685,18 @@ pub fn sweep_with_cap(
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
                 row.incomplete.extend_from_slice(&symmetry.incomplete);
+                for &i in &selection {
+                    if let [(d, p)] = groups[i].as_slice()
+                        && twin.channels.contains_key(&groups[i][0])
+                    {
+                        row.incomplete.push(format!(
+                            "{d}:{p} has no proven far member. Only the local port was failed."
+                        ));
+                    }
+                }
                 row.result = member_result(
                     total,
-                    count_changed,
+                    count_changed || !row.forwarding.is_empty(),
                     &paths.counts,
                     &symmetry,
                     &row.incomplete,
@@ -1656,6 +1715,60 @@ pub fn sweep_with_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_unknown_verdicts_distinguish_reasons_from_evidence() {
+        use rsim_core::{Outcome, Reason, ReasonCode, SourceSpan, Verdict};
+
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let answer = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let variant = |detail, line| {
+            let mut answer = answer.clone();
+            let rsim_engine::RunBody::Walked(nodes) = &mut answer.runs[0].body else {
+                panic!()
+            };
+            let edge = &mut nodes[0].edges[0];
+            edge.step.provenance = vec![SourceSpan::line("r1.cfg", line)];
+            edge.step.outcome = Outcome::Unknown;
+            edge.step.reason = Reason::new(ReasonCode::MatchUnknown, detail);
+            edge.end.as_mut().unwrap().verdict = Verdict::Unknown(edge.step.reason.clone());
+            answer
+        };
+        let base = variant("missing group OFFICE", 10);
+        let arena = twin.arena(None);
+        for (next, expected) in [
+            (
+                variant("missing group SALES", 10),
+                ImpactKind::ReasonChanged,
+            ),
+            (
+                variant("missing group OFFICE", 20),
+                ImpactKind::EvidenceChanged,
+            ),
+        ] {
+            for (b, a) in [(&base, &next), (&next, &base)] {
+                let (causes, count) = causes(b, a, &arena, 1).unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(causes[0].impact, expected);
+            }
+        }
+        assert_eq!(causes(&base, &base, &arena, 1).unwrap().1, 0);
+    }
+
+    #[test]
+    fn collapsed_flood_keeps_the_winning_verdict_reason_code() {
+        let before_twin = l2_l3_site(true, true);
+        let after_twin = l2_l3_site(false, false);
+        let (before, after) = (run_site(&before_twin), run_site(&after_twin));
+        let (list, total) = causes(&before, &after, &after_twin.arena(None), 50).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(list[0].flood.as_ref().unwrap().ports, 5);
+        assert_eq!(list[0].after_step.as_ref().unwrap().reason.code, "no_link");
+    }
 
     #[test]
     fn a_cut_cannot_hide_a_difference_or_establish_equality() {
@@ -1827,12 +1940,15 @@ mod tests {
             (port("a", "e1"), "po1".to_string()),
             (port("a", "e2"), "po1".to_string()),
         ]);
-        let physical = targets(&links, &members, SweepUnit::Physical);
+        let physical = targets(&links, &members, &BTreeMap::new(), SweepUnit::Physical);
         assert_eq!(physical.len(), 4);
         assert!(physical.contains(&vec![b, a.clone()]));
         assert!(physical.contains(&vec![c, a]));
         assert!(physical.contains(&vec![port("a", "e2")]));
-        assert_eq!(targets(&links, &members, SweepUnit::Both).len(), 5);
+        assert_eq!(
+            targets(&links, &members, &BTreeMap::new(), SweepUnit::Both).len(),
+            5
+        );
     }
 
     #[test]
@@ -1850,7 +1966,11 @@ mod tests {
         };
         let selected = |unit| {
             selector
-                .select_targets(targets(&links, &members, unit), &members, unit)
+                .select_targets(
+                    targets(&links, &members, &BTreeMap::new(), unit),
+                    &members,
+                    unit,
+                )
                 .unwrap()
         };
         assert_eq!(
@@ -1859,6 +1979,73 @@ mod tests {
         );
         assert_eq!(selected(SweepUnit::Logical), link_groups(&links));
         assert_eq!(selected(SweepUnit::Both).len(), 3);
+    }
+
+    #[test]
+    fn a_physical_sweep_counts_a_proven_cable_once_from_either_end() {
+        let links = BTreeMap::from([(port("a", "po1"), vec![port("b", "po2")])]);
+        let members = BTreeMap::from([
+            (port("a", "e1"), "po1".to_string()),
+            (port("b", "e2"), "po2".to_string()),
+            (port("a", "e3"), "po1".to_string()),
+        ]);
+        let cables = BTreeMap::from([
+            (port("a", "e1"), port("b", "e2")),
+            (port("b", "e2"), port("a", "e1")),
+        ]);
+        let targets_for = |unit| targets(&links, &members, &cables, unit);
+        let physical = targets_for(SweepUnit::Physical);
+        let cable = vec![port("a", "e1"), port("b", "e2")];
+        assert_eq!(physical, [cable.clone(), vec![port("a", "e3")]]);
+        for selector in ["a:e1", "b:e2", "b:po2"] {
+            let select = Selector {
+                links: vec![selector.into()],
+                ..Default::default()
+            };
+            let rows = select
+                .select_targets(physical.clone(), &members, SweepUnit::Physical)
+                .unwrap();
+            assert_eq!(rows, std::slice::from_ref(&cable));
+            assert_eq!(combination_count(rows.len(), 1).unwrap(), 1);
+        }
+        assert_eq!(targets_for(SweepUnit::Both).len(), 3);
+        assert_eq!(targets_for(SweepUnit::Logical).len(), 1);
+    }
+
+    #[test]
+    fn double_sided_vpc_sweeps_count_channels_cables_and_unpaired_members() {
+        let mut links = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        let mut cables = BTreeMap::new();
+        for (i, a) in ["a1", "a2"].into_iter().enumerate() {
+            for (j, b) in ["b1", "b2"].into_iter().enumerate() {
+                let left = port(a, "po20");
+                let right = port(b, "po20");
+                links
+                    .entry(left.clone())
+                    .or_insert_with(Vec::new)
+                    .push(right.clone());
+                links.entry(right).or_insert_with(Vec::new).push(left);
+                let from = port(a, &format!("e{j}"));
+                let to = port(b, &format!("e{i}"));
+                members.insert(from.clone(), "po20".to_string());
+                members.insert(to.clone(), "po20".to_string());
+                cables.insert(from.clone(), to.clone());
+                cables.insert(to, from);
+            }
+        }
+        let count = |pairs: &BTreeMap<_, _>| {
+            [SweepUnit::Logical, SweepUnit::Physical, SweepUnit::Both]
+                .map(|unit| targets(&links, &members, pairs, unit).len())
+        };
+        assert_eq!(count(&cables), [4, 4, 8]);
+        cables.remove(&port("a1", "e0"));
+        cables.remove(&port("b1", "e0"));
+        assert_eq!(count(&cables), [4, 5, 9]);
+        let partial = targets(&links, &members, &cables, SweepUnit::Physical);
+        assert!(partial.contains(&vec![port("a1", "e0")]));
+        assert!(partial.contains(&vec![port("b1", "e0")]));
+        assert_eq!(count(&BTreeMap::new()), [4, 8, 12]);
     }
 
     #[test]
@@ -1934,18 +2121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_is_not_a_recovered_delivery_and_a_removed_flow_is_not_broken() {
+        for before in ["drop", "unknown", "none"] {
+            assert_eq!(impact_kind(before, "exit"), ImpactKind::Changed);
+            assert_eq!(impact_kind(before, "deliver"), ImpactKind::Recovered);
+        }
+        for before in ["exit", "deliver"] {
+            assert_eq!(impact_kind(before, "none"), ImpactKind::Changed);
+            assert_eq!(impact_kind(before, "drop"), ImpactKind::Broken);
+        }
+    }
+
+    #[test]
     fn impact_classifies_verdict_transitions() {
         assert_eq!(impact_kind("deliver", "drop"), ImpactKind::Broken);
         assert_eq!(impact_kind("exit", "drop"), ImpactKind::Broken);
         assert_eq!(impact_kind("exit", "unknown"), ImpactKind::Unverified);
         assert_eq!(impact_kind("deliver", "unknown"), ImpactKind::Unverified);
-        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::ReasonChanged);
-        assert_eq!(
-            impact_kind("unknown", "unknown"),
-            ImpactKind::EvidenceChanged
-        );
+        // A kind alone cannot say whether the path, reason or evidence changed.
+        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::Changed);
+        assert_eq!(impact_kind("unknown", "unknown"), ImpactKind::Changed);
         assert_eq!(impact_kind("drop", "deliver"), ImpactKind::Recovered);
-        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Recovered);
+        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Changed);
         assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);
         assert_eq!(impact_kind("drop", "unknown"), ImpactKind::Changed);
         assert_eq!(impact_kind("deliver", "exit"), ImpactKind::Changed);
@@ -2065,6 +2262,7 @@ mod tests {
                 next: FunctionId::new("sw1/mac"),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(out_id.as_str(), "sw1"),
@@ -2143,6 +2341,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(&format!("{ap}/port/1/out"), ap),
@@ -2162,6 +2361,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(&format!("{ap}/wlan/corp/out"), ap),

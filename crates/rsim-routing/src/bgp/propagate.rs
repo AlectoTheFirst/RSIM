@@ -27,7 +27,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::decision::{Decision, decide, multipath_for, order_winners};
 use super::leak::{LeakKind, evpn_export, evpn_import, vrf_leak};
-use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
+use super::policy::{Direction, PolicyContext, PolicyResult, evaluate_with, policy_reads};
 use super::process::{Aggregate, BgpProcess, MacIp, Network};
 use super::profile::{BgpProfile, UndefinedPolicy};
 use super::redistribute::{IgpRoute, redistribute_offer};
@@ -75,6 +75,11 @@ pub enum NetworkRoute {
     /// The route with its IGP metric, `None` when the metric is not known.
     Present {
         metric: Option<u32>,
+    },
+    /// A specific IGP next hop of the originating route.
+    Via {
+        metric: Option<u32>,
+        gateway: IpAddr,
     },
     Absent,
     /// It is not known whether the table holds the route.
@@ -338,13 +343,18 @@ pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> 
     };
     let unchecked = process.options.network_import_check == Some(false);
     let metric = match route {
-        NetworkRoute::Present { metric } => metric,
+        NetworkRoute::Present { metric } | NetworkRoute::Via { metric, .. } => metric,
         NetworkRoute::Absent if unchecked => Some(0),
         NetworkRoute::Absent => return Offer::None,
         NetworkRoute::Unknown if unchecked => None,
         NetworkRoute::Unknown => return not_known(""),
     };
     let mut path = local_path(process, LocalOrigin::Network, &n.spans);
+    if profile.keep_network_gateway()
+        && let NetworkRoute::Via { gateway, .. } = route
+    {
+        path.next_hop = Some(gateway);
+    }
     path.med = match (profile.network_med, metric) {
         (super::profile::NetworkMed::Fixed(m), _) => Some(m),
         (super::profile::NetworkMed::FromIgp, Some(m)) => Some(m),
@@ -369,7 +379,7 @@ pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> 
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    match evaluate(policy, &n.key, &path, &ctx) {
+    match evaluate_with(policy, &n.key, &path, &ctx, Some(&profile)).0 {
         PolicyResult::Permit(p) => Offer::Path(p),
         PolicyResult::Deny => Offer::None,
         PolicyResult::Unknown(u) => Offer::Unknown(u),
@@ -1489,7 +1499,7 @@ impl<'a> Net<'a> {
     }
 }
 
-/// The source of a candidate at a variable, in the order of the decision.
+/// Candidate identity. The group gathers leaks before session paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Source {
     Network,
@@ -2009,7 +2019,7 @@ impl<'n, 'a> Group<'n, 'a> {
         let p = self.net.procs[self.vars[w].0];
         let non_client = |address| {
             let n = &p.neighbors[&address];
-            p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+            p.session_kind(n) == SessionKind::Ibgp && !n.client_in(self.vars[w].1.family)
         };
         self.network[w].is_none()
             && !self.has_aggregate[w]
@@ -2126,7 +2136,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     Err(err) => return Offer::Unknown(err),
                 }
                 if (sender.session_kind(n) == SessionKind::Ibgp
-                    && !n.route_reflector_client
+                    && !n.client_in(key.family)
                     && self.ibgp_only(w))
                     || self.only_from(w, link.from_neighbor)
                 {
@@ -2533,8 +2543,8 @@ impl<'n, 'a> Group<'n, 'a> {
         best
     }
 
-    /// The selection of `v` from `cands` with no use of the collected
-    /// selection.
+    /// Decide before the final collected tie-break. A unique mark still
+    /// matters when only some tied candidates have known communities.
     pub fn choose_unobserved(&self, v: usize, cands: &[Cand]) -> Choice {
         if cands.is_empty() {
             return Choice::None;

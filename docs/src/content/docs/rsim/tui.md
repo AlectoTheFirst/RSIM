@@ -9,7 +9,9 @@ description: The terminal UI client rsim-tui for rsim-api.
 cargo run -p rsim-tui -- --env-file <env file>
 ```
 
-The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` for unrestricted fields.
+The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
+
+An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
 
 For a local server with no sign-in, set `RSIM_URL` directly:
 

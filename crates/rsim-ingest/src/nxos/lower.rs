@@ -71,6 +71,7 @@ pub(crate) struct L<'a> {
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
     nxos_later: Option<super::profile::LaterMatch>,
+    n9k_release: Vec<SourceSpan>,
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     pub(crate) gates: Vec<(String, SourceSpan)>,
@@ -104,6 +105,7 @@ impl<'a> L<'a> {
             cfg,
             acl6_implicit: cfg.acl6_implicit,
             nxos_later: None,
+            n9k_release: Vec::new(),
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
@@ -623,9 +625,21 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
     let mut l = L::new(device, file, profile, cfg);
+    for protocol in &st.neighbour_unread {
+        l.note(format!(
+            "section {protocol} not fully read, no link disproved by a missing row"
+        ));
+    }
     let (implicit, later) = super::profile::acl_profile(st.chassis_id.as_deref());
     l.acl6_implicit = implicit;
     l.nxos_later = Some(later);
+    if ["config", "version"].iter().all(|name| {
+        col.sections
+            .get(*name)
+            .is_none_or(|s| s.state == crate::collected::Freshness::Fresh)
+    }) {
+        l.n9k_release.clone_from(&st.n9k_release);
+    }
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
@@ -834,8 +848,22 @@ pub fn lower_state(
             .insert(i.name.clone(), (port.to_string(), tag));
         sum.fhrp.insert((port.to_string(), tag), facts);
     }
+    // NX-OS accepts the command on a static aggregate but only enforces
+    // it on an LACP channel.
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| i.channel_group)
+        .collect();
     for i in &cfg.interfaces {
-        if let Some(m) = i.min_links {
+        if let Some(m) = i.min_links
+            && i.name
+                .to_ascii_lowercase()
+                .strip_prefix("port-channel")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|group| lacp.contains(&group))
+        {
             sum.min_links.insert(i.name.clone(), m);
         }
         if let Some((text, lines)) = &i.description
@@ -875,10 +903,16 @@ pub fn lower_state(
         )),
         super::vxlan::Plan::None => None,
     };
+    let proved_empty = !l.n9k_release.is_empty();
+    let filtering = |bound: &Option<(String, Lines)>, v6: bool| {
+        bound
+            .as_ref()
+            .is_some_and(|(name, _)| !proved_empty || !empty_interface_acl(cfg, name, v6))
+    };
     let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
         let (underlay, to_end) = to_tunnel_end.as_ref()?;
         (vrf_of(i) == underlay.as_str()
-            && (i.acl_in.is_some() || i.acl6_in.is_some() || i.nat.is_some()))
+            && (filtering(&i.acl_in, false) || filtering(&i.acl6_in, true) || i.nat.is_some()))
         .then(|| to_end.clone())
     };
 
@@ -887,13 +921,7 @@ pub fn lower_state(
     let acl_ifs = |out: bool| -> BTreeSet<InterfaceId> {
         active
             .iter()
-            .filter(|i| {
-                if out {
-                    i.acl_out.is_some()
-                } else {
-                    i.acl_in.is_some()
-                }
-            })
+            .filter(|i| filtering(if out { &i.acl_out } else { &i.acl_in }, false))
             .map(|i| InterfaceId::new(&i.name))
             .collect()
     };
@@ -2029,6 +2057,15 @@ enum AclUse {
     Nat,
 }
 
+/// Missing and empty lists have the same interface behaviour on selected
+/// Nexus releases. An unread entry cannot prove an empty list.
+fn empty_interface_acl(cfg: &Config, name: &str, v6: bool) -> bool {
+    let lists = if v6 { &cfg.acls6 } else { &cfg.acls };
+    lists.get(name).is_none_or(|acl| {
+        acl.entries.is_empty() && acl.unreadable.is_empty() && acl.fragment_default.is_none()
+    })
+}
+
 /// The prefix of an address with a wildcard mask, if the mask is
 /// contiguous.
 fn wildcard_prefix(addr: &str, wildcard: &str) -> Option<Prefix> {
@@ -2142,7 +2179,10 @@ impl L<'_> {
         use super::profile::LaterMatch;
         use rsim_core::{FlagsCond, Fragment, FragmentCond};
         let v6 = usage == AclUse::Ipv6;
-        let mut problems: Vec<String> = e.unhandled.clone();
+        let mut problems = Vec::new();
+        // The first unsupported option is a known keyword. Do not copy
+        // arbitrary values from the config into a public reason.
+        let mut unsupported = e.unhandled.first().map(String::as_str);
         let mut upper = if v6 { ipv6() } else { ipv4() };
         let number = if v6 {
             protocol_number6(&e.protocol)
@@ -2152,7 +2192,7 @@ impl L<'_> {
         match number {
             Ok(Some(n)) => upper.protocol = ValueCond::one(n),
             Ok(None) => {}
-            Err(x) => problems.push(x),
+            Err(_) => problems.push("protocol".into()),
         }
         for (side, target) in [(&e.source, 0), (&e.destination, 1)] {
             match self.addr(side, 0) {
@@ -2162,7 +2202,13 @@ impl L<'_> {
                 Ok(Some(v)) if target == 0 => upper.src_ip = AddrCond::In(v),
                 Ok(Some(v)) => upper.dst_ip = AddrCond::In(v),
                 Ok(None) => {}
-                Err(x) => problems.push(x),
+                Err(_) => problems.push(match side {
+                    AddrSpec::Group(g) => crate::rule_group("address group", g),
+                    // The reader has parsed both numbers as IPv4 addresses.
+                    AddrSpec::Wildcard(a, w) => format!("wildcard {a} {w}"),
+                    _ if target == 0 => "source address".into(),
+                    _ => "destination address".into(),
+                }),
             }
         }
         if let Some(value) = e.dscp {
@@ -2178,14 +2224,9 @@ impl L<'_> {
         if e.fragments {
             upper.fragment = later;
             if has_transport {
-                problems.push("fragments with a transport condition".into());
+                unsupported = Some("fragments with a transport condition");
             }
-            return vec![self.ace_bound(
-                name,
-                upper,
-                &problems,
-                !e.unhandled.is_empty() || has_transport,
-            )];
+            return vec![self.ace_bound(name, upper, &problems, unsupported)];
         }
         let behavior = self
             .nxos_later
@@ -2210,7 +2251,7 @@ impl L<'_> {
                     && !has_fragment_default
                     && (behavior == LaterMatch::Permit || port_permit) =>
                 {
-                    matches.push(self.ace_bound(name, ip, &problems, !e.unhandled.is_empty()));
+                    matches.push(self.ace_bound(name, ip, &problems, unsupported));
                 }
                 LaterMatch::Permit => {}
                 LaterMatch::PortPermit { .. } => {
@@ -2233,7 +2274,11 @@ impl L<'_> {
                 Ok(Some(v)) if target == 0 => upper.src_port = PortCond::In(v),
                 Ok(Some(v)) => upper.dst_port = PortCond::In(v),
                 Ok(None) => {}
-                Err(x) => problems.push(x),
+                Err(_) => problems.push(match side {
+                    PortSpec::Group(g) => crate::rule_group("port group", g),
+                    _ if target == 0 => "source port".into(),
+                    _ => "destination port".into(),
+                }),
             }
         }
         if let Some((t, code)) = &e.icmp {
@@ -2246,28 +2291,27 @@ impl L<'_> {
                         upper.icmp_code = ValueCond::one(c);
                     }
                 }
-                None => problems.push(format!("icmp {t}")),
+                None => problems.push("ICMP type".into()),
             }
         }
-        let flags = if e.established {
-            if !e.tcp_flags.is_empty() {
-                problems.push("established with other TCP flags".into());
+        let mut flags = e.tcp_flags.clone();
+        if e.established {
+            if !flags.is_empty() {
+                unsupported = Some("established with other TCP flags");
             }
             // An established packet has ACK or RST set (Cisco IOS XE 17,
             // Creating an IP Access List and Applying It to an Interface).
-            vec![
+            flags.extend([
                 FlagsCond::Bits {
                     mask: 16,
                     value: 16,
                 },
                 FlagsCond::Bits { mask: 4, value: 4 },
-            ]
-        } else if e.tcp_flags.is_empty() {
-            vec![FlagsCond::Any]
-        } else {
-            e.tcp_flags.clone()
-        };
-        let unsupported = !e.unhandled.is_empty() || (e.established && !e.tcp_flags.is_empty());
+            ]);
+        }
+        if flags.is_empty() {
+            flags.push(FlagsCond::Any);
+        }
         for flag in flags {
             upper.tcp_flags = flag;
             matches.push(self.ace_bound(name, upper.clone(), &problems, unsupported));
@@ -2280,61 +2324,75 @@ impl L<'_> {
         name: &str,
         upper: MatchFields,
         problems: &[String],
-        unsupported: bool,
+        unsupported: Option<&str>,
     ) -> RulePredicate {
-        if problems.is_empty() {
+        if problems.is_empty() && unsupported.is_none() {
             return RulePredicate::exact(upper);
         }
-        self.note(format!("{name}: match bounds for {}", problems.join(", ")));
+        let causes = unsupported
+            .into_iter()
+            .chain(problems.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        self.note(format!("{name}: match bounds for {}", causes.join(", ")));
         let nothing = MatchFields {
             src_ip: AddrCond::In(Vec::new()),
             ..MatchFields::any()
         };
-        let predicate = RulePredicate::bounded(nothing, upper);
-        if unsupported {
-            predicate.with_unsupported_option(problems.join(", "))
-        } else {
-            predicate
+        let mut predicate = RulePredicate::bounded(nothing, upper);
+        if let Some(option) = unsupported {
+            predicate = predicate.with_unsupported_option(option.into());
         }
+        if !problems.is_empty() {
+            predicate = predicate.with_unknown_members(problems.join(", "));
+        }
+        predicate
     }
 
-    /// The rules of an IPv4 ACL, without its implicit rules. An ACL that the
-    /// config does not have or that has no entry, or a line that the handler
-    /// cannot read, gives an unhandled rule. With no `deny` action, each deny
-    /// entry is an unhandled rule.
-    fn acl_rules<A: Clone>(
+    /// An ACL selects the packets to translate. An unresolved target affects
+    /// only its permits. A trailing deny in an intermediate list is equivalent
+    /// to the implicit deny, so the packet reaches the next ACL or NAT rule.
+    /// An earlier deny can exclude a later permit of this same list.
+    fn nat_acl_rules(
         &mut self,
         name: &str,
         bind: Lines,
-        permit: A,
-        deny: Option<A>,
-    ) -> Vec<FRule<A>> {
-        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, None)
-    }
-
-    /// The rules of [`L::acl_rules`] for an ACL of the route map of a NAT
-    /// rule. With no `deny` action, the deny entries after the last permit
-    /// entry give no rule, because their packets go on to the next ACL or
-    /// the next NAT rule. A deny entry with a word that the lowering does
-    /// not read keeps its unhandled rule.
-    fn route_map_acl_rules<A: Clone>(
-        &mut self,
-        name: &str,
-        bind: Lines,
-        permit: A,
-        deny: Option<A>,
-    ) -> Vec<FRule<A>> {
+        permit: Option<NatAction>,
+        deny: Option<NatAction>,
+    ) -> Vec<FRule<NatAction>> {
         let tail = if deny.is_none() {
-            self.cfg.acls.get(name).map(|acl| {
-                acl.entries
-                    .iter()
-                    .rposition(|e| e.action == AclAction::Permit || !e.other.is_empty())
-                    .map_or(0, |i| i + 1)
-            })
+            self.cfg
+                .acls
+                .get(name)
+                .filter(|acl| !matches!(acl.fragment_default, Some((AclAction::Permit, _))))
+                .map(|acl| {
+                    acl.entries
+                        .iter()
+                        .rposition(|e| e.action == AclAction::Permit || !e.other.is_empty())
+                        .map_or(0, |i| i + 1)
+                })
         } else {
             None
         };
-        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, tail)
+        let rules = self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, tail);
+        if self.n9k_release.is_empty() {
+            return rules;
+        }
+        let mut out = Vec::new();
+        for rule in rules {
+            if let rsim_functions::RuleBody::Handled {
+                predicate,
+                action: NatAction::Translate { .. } | NatAction::TranslatePool { .. },
+            } = &rule.body
+            {
+                out.extend(self.n9k_fragment_gaps(
+                    &rule.name,
+                    &predicate.upper().fields(),
+                    &rule.spans,
+                ));
+            }
+            out.push(rule);
+        }
+        out
     }
 
     /// The rules of an interface or NAT ACL up to the optional tail.
@@ -2342,7 +2400,7 @@ impl L<'_> {
         &mut self,
         name: &str,
         bind: Lines,
-        permit: A,
+        permit: Option<A>,
         deny: Option<A>,
         usage: AclUse,
         tail: Option<usize>,
@@ -2361,6 +2419,25 @@ impl L<'_> {
         } else {
             format!("ACL {name}")
         };
+        if usage != AclUse::Nat
+            && !self.n9k_release.is_empty()
+            && empty_interface_acl(self.cfg, name, v6)
+            && let Some(action) = permit.as_ref()
+        {
+            let acl = lists.get(name);
+            let state = if acl.is_some() { "empty" } else { "undefined" };
+            let mut rule = FRule::new(
+                format!("{label} {state}"),
+                RulePredicate::exact(if v6 { ipv6() } else { ipv4() }),
+                action.clone(),
+            )
+            .with_span(self.span(bind));
+            if let Some(acl) = acl {
+                rule = rule.with_span(self.span(acl.lines));
+            }
+            rule.spans.extend(self.n9k_release.iter().cloned());
+            return vec![rule];
+        }
         let Some(acl) = lists.get(name).cloned() else {
             let msg = format!("{label} does not exist");
             self.note(msg.clone());
@@ -2390,7 +2467,9 @@ impl L<'_> {
                 Err(format!("{rname}: {} not lowered", e.other.join(" ")))
             } else {
                 match (e.action, &deny) {
-                    (AclAction::Permit, _) => Ok(&permit),
+                    (AclAction::Permit, _) => permit
+                        .as_ref()
+                        .ok_or_else(|| format!("{rname}: translation target not known")),
                     (AclAction::Deny, Some(d)) => Ok(d),
                     (AclAction::Deny, None) => Err(format!(
                         "{rname}: a deny of a NAT ACL before another NAT rule"
@@ -2417,14 +2496,16 @@ impl L<'_> {
             });
             let span = self.span(lines);
             let name = format!("{name}/fragments");
-            out.push(match (action, deny) {
-                (AclAction::Permit, _) => FRule::new(name, p, permit).with_span(span),
-                (AclAction::Deny, Some(d)) => FRule::new(name, p, d).with_span(span),
-                (AclAction::Deny, None) => FRule::unhandled_within(
-                    format!("{name}: a deny of a NAT ACL before another NAT rule"),
+            out.push(match (action, permit, deny) {
+                (AclAction::Permit, Some(a), _) | (AclAction::Deny, _, Some(a)) => {
+                    FRule::new(name, p, a).with_span(span)
+                }
+                (AclAction::Permit, None, _) => FRule::unhandled_within(
+                    format!("{name}: translation target not known"),
                     p,
                     span,
                 ),
+                (AclAction::Deny, _, None) => return out,
             });
         }
         out
@@ -2500,7 +2581,7 @@ impl L<'_> {
             rules.extend(self.acl_rules_in(
                 name,
                 *lines,
-                RuleAction::Permit,
+                Some(RuleAction::Permit),
                 Some(RuleAction::Deny),
                 AclUse::Ipv4,
                 None,
@@ -2508,6 +2589,7 @@ impl L<'_> {
         }
         if let Some((name, lines)) = bound6 {
             if dir == "out"
+                && (self.n9k_release.is_empty() || !empty_interface_acl(self.cfg, name, true))
                 && matches!(
                     self.nxos_later,
                     Some(super::profile::LaterMatch::PortPermit {
@@ -2533,7 +2615,7 @@ impl L<'_> {
             rules.extend(self.acl_rules_in(
                 name,
                 *lines,
-                RuleAction::Permit,
+                Some(RuleAction::Permit),
                 Some(RuleAction::Deny),
                 AclUse::Ipv6,
                 None,
@@ -2685,20 +2767,28 @@ impl L<'_> {
                                 ));
                                 FRule::unhandled(name, span)
                             }
-                            Ok((m, addr, port)) => FRule::new(
-                                name.clone(),
-                                self.static_predicate(
+                            Ok((m, addr, port)) => {
+                                let fields = MatchFields {
+                                    dst_ip: m.0,
+                                    dst_port: m.1,
+                                    ..m.2
+                                };
+                                for gap in self.static_fragment_gaps(
                                     &name,
-                                    uncertain,
-                                    MatchFields {
-                                        dst_ip: m.0,
-                                        dst_port: m.1,
-                                        ..m.2
-                                    },
-                                ),
-                                NatAction::Translate { addr, port },
-                            )
-                            .with_span(span),
+                                    &fields,
+                                    &span,
+                                    r.vrf.is_some(),
+                                ) {
+                                    rules.push(gap);
+                                    scopes.push(scope.clone());
+                                }
+                                FRule::new(
+                                    name.clone(),
+                                    self.static_predicate(&name, uncertain, fields),
+                                    NatAction::Translate { addr, port },
+                                )
+                                .with_span(span)
+                            }
                             Err(x) => {
                                 self.note(format!("{name}: {x}"));
                                 FRule::unhandled(name, span)
@@ -2767,6 +2857,76 @@ impl L<'_> {
             to_ip,
             pt,
         ))
+    }
+
+    /// Nexus 9000 Interfaces Configuration Guides, restrictions for static
+    /// PAT, VRF-aware NAT and dynamic NAT. Fragment translation is unsupported.
+    /// Keep a first fragment's transport conditions. A later fragment has
+    /// only the IP conditions and the same interface and VRF scope.
+    fn n9k_fragment_gaps(
+        &self,
+        name: &str,
+        fields: &MatchFields,
+        spans: &[SourceSpan],
+    ) -> Vec<FRule<NatAction>> {
+        use rsim_core::{FlagsCond, Fragment, FragmentCond};
+        let mut gaps = Vec::new();
+        for part in [Fragment::First, Fragment::Later] {
+            if let FragmentCond::In(allowed) = &fields.fragment
+                && !allowed.contains(&part)
+            {
+                continue;
+            }
+            let mut within = fields.clone();
+            within.fragment = FragmentCond::In(BTreeSet::from([part]));
+            if part == Fragment::Later {
+                within.src_port = PortCond::Any;
+                within.dst_port = PortCond::Any;
+                within.tcp_flags = FlagsCond::Any;
+                within.icmp_type = ValueCond::Any;
+                within.icmp_code = ValueCond::Any;
+            }
+            gaps.push(FRule {
+                name: format!(
+                    "{name}: fragmented translation is unsupported on this Nexus 9000 release"
+                ),
+                body: rsim_functions::RuleBody::UnhandledWithin {
+                    within: RulePredicate::exact(within),
+                },
+                spans: spans.iter().chain(&self.n9k_release).cloned().collect(),
+            });
+        }
+        gaps
+    }
+
+    fn static_fragment_gaps(
+        &self,
+        name: &str,
+        fields: &MatchFields,
+        span: &SourceSpan,
+        vrf_aware: bool,
+    ) -> Vec<FRule<NatAction>> {
+        let pat = fields.src_port != PortCond::Any || fields.dst_port != PortCond::Any;
+        if !self.n9k_release.is_empty() && (pat || vrf_aware) {
+            return self.n9k_fragment_gaps(name, fields, std::slice::from_ref(span));
+        }
+        // IOS XE 17.x, Virtual Fragmentation Reassembly. NAT enables virtual
+        // reassembly on both sides. A later fragment alone does not tell us
+        // which port of this protocol the first fragment carried.
+        if self.profile.name != "iosxe" || !pat {
+            return Vec::new();
+        }
+        let later = MatchFields {
+            src_port: PortCond::Any,
+            dst_port: PortCond::Any,
+            fragment: rsim_core::FragmentCond::In(BTreeSet::from([rsim_core::Fragment::Later])),
+            ..fields.clone()
+        };
+        vec![FRule::unhandled_within(
+            format!("{name}: later fragment without the port of the first fragment"),
+            RulePredicate::exact(later),
+            span.clone(),
+        )]
     }
 
     /// The predicate of a static rule: exact, or with no definite match
@@ -2876,20 +3036,27 @@ impl L<'_> {
                     let name = nat_name(&r.kind);
                     let rule =
                         match self.static_parts(protocol, local, local_port, global, global_port) {
-                            Ok((m, addr, port)) => FRule::new(
-                                name.clone(),
-                                self.static_predicate(
+                            Ok((m, addr, port)) => {
+                                let fields = MatchFields {
+                                    src_ip: m.0,
+                                    src_port: m.1,
+                                    ..m.2
+                                };
+                                for gap in self.static_fragment_gaps(
                                     &name,
-                                    uncertain,
-                                    MatchFields {
-                                        src_ip: m.0,
-                                        src_port: m.1,
-                                        ..m.2
-                                    },
-                                ),
-                                NatAction::Translate { addr, port },
-                            )
-                            .with_span(span),
+                                    &fields,
+                                    &span,
+                                    r.vrf.is_some(),
+                                ) {
+                                    out.push((scope.clone(), gap));
+                                }
+                                FRule::new(
+                                    name.clone(),
+                                    self.static_predicate(&name, uncertain, fields),
+                                    NatAction::Translate { addr, port },
+                                )
+                                .with_span(span)
+                            }
                             Err(x) => {
                                 self.note(format!("{name}: {x}"));
                                 FRule::unhandled(name, span)
@@ -2903,13 +3070,9 @@ impl L<'_> {
                     overload,
                 } => {
                     let name = nat_name(&r.kind);
-                    let Some(translate) = self.list_translation(&name, active, target, *overload)
-                    else {
-                        out.push((scope, FRule::unhandled(name, span)));
-                        continue;
-                    };
+                    let translate = self.list_translation(&name, active, target, *overload);
                     let deny = last_list[index].then_some(NatAction::NoTranslate);
-                    for mut rule in self.acl_rules(acl, r.lines, translate, deny) {
+                    for mut rule in self.nat_acl_rules(acl, r.lines, translate, deny) {
                         rule = rule.with_span(span.clone());
                         out.push((scope.clone(), rule));
                     }
@@ -2940,15 +3103,11 @@ impl L<'_> {
                             continue;
                         }
                     };
-                    let Some(translate) = self.list_translation(&name, active, target, *overload)
-                    else {
-                        out.push((scope, with_map(FRule::unhandled(name, span.clone()))));
-                        continue;
-                    };
+                    let translate = self.list_translation(&name, active, target, *overload);
                     for (k, acl) in acls.iter().enumerate() {
                         let deny = (last_list[index] && k + 1 == acls.len())
                             .then_some(NatAction::NoTranslate);
-                        for rule in self.route_map_acl_rules(acl, r.lines, translate, deny) {
+                        for rule in self.nat_acl_rules(acl, r.lines, translate, deny) {
                             out.push((scope.clone(), with_map(rule.with_span(span.clone()))));
                         }
                     }
@@ -3371,12 +3530,20 @@ impl L<'_> {
         }
         if let Some(paths) = vx.st.unread_paths.get(vrf) {
             for (&prefix, spans) in paths {
-                self.note(format!(
-                    "route {prefix} in VRF {vrf} has an unreadable ROW_path"
-                ));
+                let detail = vx
+                    .st
+                    .path_counts
+                    .get(&(vrf.to_string(), prefix))
+                    .map_or_else(
+                        || "unreadable ROW_path".to_string(),
+                        |(expected, count)| {
+                            format!("ucast-nhops {expected}, selected ROW_path count {count}")
+                        },
+                    );
+                self.note(format!("route {prefix} in VRF {vrf}: {detail}"));
                 t.insert(
                     prefix,
-                    Route::unknown(RouteKind::Static, "unreadable ROW_path", spans.clone()),
+                    Route::unknown(RouteKind::Static, detail, spans.clone()),
                 );
             }
         }

@@ -93,8 +93,6 @@ const RULE_OPTIONS: &[(&str, State, Reach)] = &[
     ("outbound-interface", Handled, Node),
     ("outbound-interface/name", Handled, Subtree),
     ("outbound-interface/group", Handled, Subtree),
-    ("icmp", Handled, Node),
-    ("icmp/type-name", Handled, Subtree),
     ("translation", Handled, Node),
     ("translation/address", Handled, Subtree),
     ("translation/port", Handled, Subtree),
@@ -106,6 +104,7 @@ const ENTRIES: &[Entry] = &[
     e("firewall", Handled, Node),
     e("firewall/zone", Handled, Node),
     e("firewall/zone/*", Handled, Node),
+    e("firewall/zone/*/interface", Handled, Subtree),
     e("firewall/zone/*/member", Handled, Node),
     e("firewall/zone/*/member/interface", Handled, Subtree),
     e("firewall/zone/*/member/vrf", Unhandled, Subtree),
@@ -334,7 +333,9 @@ const ENTRIES: &[Entry] = &[
     e("system/ipv6", Handled, Node),
     e("system/ipv6/neighbor", Irrelevant, Subtree),
     e("system/sysctl", Unhandled, Subtree),
-    e("system/conntrack", Unhandled, Subtree),
+    // Classify each child. Capacity settings cannot change the path of a
+    // fresh flow. Modules and TCP tracking settings remain unhandled.
+    e("system/conntrack", Irrelevant, Node),
     e("system/conntrack/table-size", Irrelevant, Subtree),
     e("system/conntrack/hash-size", Irrelevant, Subtree),
     e("system/conntrack/expect-table-size", Irrelevant, Subtree),
@@ -476,10 +477,18 @@ pub fn table(tables: &RouteTables) -> Table {
         "nat/destination/rule/*",
     ];
     for rule in rules {
+        let nat = rule.starts_with("nat/");
+        if !nat {
+            let key = if rule.starts_with("firewall/ipv6/") {
+                "icmpv6"
+            } else {
+                "icmp"
+            };
+            t.push(&format!("{rule}/{key}"), Handled, Node);
+            t.push(&format!("{rule}/{key}/type-name"), Handled, Subtree);
+        }
         for (opt, state, reach) in RULE_OPTIONS {
-            if (opt.starts_with("translation") && !rule.starts_with("nat/"))
-                || (opt.starts_with("icmp") && rule.starts_with("firewall/ipv6/"))
-            {
+            if opt.starts_with("translation") && !nat {
                 continue;
             }
             t.push(&format!("{rule}/{opt}"), *state, *reach);

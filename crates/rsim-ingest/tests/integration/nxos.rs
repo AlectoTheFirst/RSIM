@@ -296,6 +296,74 @@ fn no_secret_reaches_the_coverage_or_the_notes() {
 }
 
 #[test]
+fn ospfv3_esp_keys_are_absent_from_masked_lines_and_diagnostics() {
+    let safe = "encryption ipsec spi 444 esp aes 128";
+    for (scope, kind) in [
+        ("ospfv3 ", ""),
+        ("area 0.0.0.1 ", "0 "),
+        ("", "3 "),
+        ("area 1 virtual-link 192.0.2.1 ", "7 "),
+    ] {
+        let line = format!("{scope}{safe} {kind}FAKEESP authentication sha1 FAKEAUTH");
+        let masked = format!("{scope}{safe} <secret>");
+        assert_eq!(nxos::mask(&line), masked);
+        assert_eq!(
+            nxos::mask(&line.to_uppercase()),
+            format!("{} <secret>", format!("{scope}{safe}").to_uppercase())
+        );
+    }
+    assert_eq!(
+        nxos::mask("encryption ipsec spi 444 esp other 3 FAKEESP"),
+        "encryption ipsec spi 444 esp <secret>"
+    );
+    assert_eq!(nxos::mask("10 permit esp any any"), "10 permit esp any any");
+    let line = format!("  ospfv3 {safe} 7 FAKEESP authentication null");
+    let config = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace("interface Vlan30\n", &format!("interface Vlan30\n{line}\n"));
+    let n = line_of(&config, &line);
+    let masked = format!("ospfv3 {safe} <secret>");
+    let lines = rsim_ingest::mask::section_lines(
+        "nxos",
+        "config",
+        rsim_store::Format::Text,
+        config.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(lines[n as usize - 1], format!("  {masked}"));
+    let estate = estate_of(config.as_bytes(), collected());
+    let paths = estate.coverage["leaf1"].ranked();
+    assert!(paths.iter().any(|(path, _, _)| path.contains(&masked)));
+    assert!(has(&estate.notes["leaf1"], &masked));
+    for surface in [
+        lines.join("\n"),
+        format!("{paths:?}"),
+        format!("{:?}", estate.notes),
+        format!("{:?}", estate.unread),
+    ] {
+        assert!(!surface.contains("FAKEESP"));
+    }
+    let twin = estate.builder.build().unwrap();
+    let answer = run(
+        &twin,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    );
+    let (verdict, steps) = only(&answer);
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, &masked));
+    assert!(!has(&steps, "FAKEESP"));
+    assert!(
+        config_lines(&answer, "leaf1/acl-in/Vlan30")
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&n))
+    );
+}
+
+#[test]
 fn without_a_route_table_the_routing_protocols_are_unhandled() {
     let doc = nxos::read_text(CONFIG);
     let cov = classify(
@@ -384,6 +452,94 @@ fn the_acl_permits_and_the_interface_nat_translates_the_source() {
         53,
     ));
     assert!(has(&steps, "rule FROM30/30"));
+}
+
+#[test]
+fn the_nxos_acl_bounds_include_each_flag_and_keep_the_dscp_condition() {
+    let text = std::str::from_utf8(CONFIG).unwrap().replace(
+        "  20 permit tcp 192.0.2.128/26 any eq 443\n",
+        "  20 permit tcp 192.0.2.128/26 any ack rst dscp ef\n",
+    );
+    let t = estate_of(text.as_bytes(), collected())
+        .builder
+        .build()
+        .unwrap();
+    for (bits, dscp, expected) in [
+        (4, 46, VerdictKind::Unknown),
+        (16, 46, VerdictKind::Unknown),
+        (2, 46, VerdictKind::Drop),
+        (4, 0, VerdictKind::Drop),
+    ] {
+        let h = Header::request(ip("192.0.2.130"), ip("203.0.113.200"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(bits)
+            .with_dscp(dscp);
+        let answer = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("leaf1", "Vlan30")
+                    .without_reply(),
+            )
+            .unwrap();
+        let (kind, steps) = only(&answer);
+        assert_eq!(kind, expected);
+        assert!(has(&steps, "acl-in/Vlan30"));
+    }
+}
+
+#[test]
+fn an_absent_or_empty_nxos_acl_has_a_distinct_cause() {
+    for (extra, cause, state) in [
+        ("", "ACL MISSING does not exist", "undefined"),
+        (
+            "ip access-list MISSING\n",
+            "ACL MISSING has no entry",
+            "empty",
+        ),
+    ] {
+        let text = std::str::from_utf8(CONFIG)
+            .unwrap()
+            .replace("ip access-group FROM30 in", "ip access-group MISSING in");
+        let text = format!("{extra}{text}");
+        let t = estate_of(text.as_bytes(), collected())
+            .builder
+            .build()
+            .unwrap();
+        let (_, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+        assert!(has(&steps, &format!("ACL MISSING {state}")), "{steps:#?}");
+        // Without show version the target chassis cannot be established.
+        let mut sections = sections();
+        sections.remove("version");
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: text.into_bytes(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Unknown);
+        assert!(has(&steps, cause));
+    }
 }
 
 #[test]
@@ -767,13 +923,13 @@ fn a_qos_policy_forwards_and_a_missing_admin_state_gives_unknown() {
 }
 
 #[test]
-fn an_empty_acl_gives_unknown() {
+fn an_empty_acl_on_nexus_9000_9_3_permits_the_packet() {
     let t = small_with(
         &[],
         "  ip access-group EMPTY in\n",
         "ip access-list EMPTY\n",
     );
-    let (verdict, steps) = only(&run(
+    let (_, steps) = only(&run(
         &t,
         "Vlan30",
         "192.0.2.130",
@@ -781,8 +937,10 @@ fn an_empty_acl_gives_unknown() {
         PROTO_TCP,
         443,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown);
-    assert!(has(&steps, "ACL EMPTY has no entry"), "{steps:#?}");
+    // NX-OS 9.3(8) treats an empty interface ACL as permit-all. The
+    // unlinked final hop cannot independently prove delivery.
+    assert!(has(&steps, "ACL EMPTY empty"), "{steps:#?}");
+    assert!(has(&steps, "leaf1/out/Ethernet1/2"), "{steps:#?}");
 }
 
 fn run_reply(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
@@ -1016,11 +1174,12 @@ fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlan_of_the_downed_port
     .expect("the twin builds");
     let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
     let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
-    // The state BLK is not known.
+    // The loss can unblock an alternate. This incomplete topology
+    // cannot determine the new tree.
     assert!(
         has(
             &all,
-            "port-channel10: spanning tree state not known in VLAN 10"
+            "port-channel10: spanning tree state not known after link down in VLAN 10"
         ),
         "{all:#?}"
     );
@@ -1032,13 +1191,8 @@ fn the_spanning_tree_state_decides_the_flood_copy_to_the_trunk() {
     assert!(!has(&fwd, "port/port-channel10/stp"), "{fwd:#?}");
     assert!(has(&fwd, "flood copy to port port-channel10"), "{fwd:#?}");
     let blk = flood_with_stp(&stp_text("Altn BLK"));
-    assert!(
-        has(
-            &blk,
-            "port-channel10: spanning tree state not known in VLAN 10"
-        ),
-        "{blk:#?}"
-    );
+    assert!(!has(&blk, "flood copy to port port-channel10"), "{blk:#?}");
+    assert!(!has(&blk, "port/port-channel10/stp"), "{blk:#?}");
     let other = flood_with_stp(&stp_text("Desg BKN*"));
     assert!(
         has(
@@ -4232,8 +4386,8 @@ fn a_transport_match_on_later_fragments_depends_on_the_nexus_chassis() {
 }
 
 #[test]
-fn a_blocking_spanning_tree_state_is_not_known() {
-    let blk = flood_with_stp(&stp_text("Altn BLK"));
+fn a_contradictory_designated_blocked_row_is_not_known() {
+    let blk = flood_with_stp(&stp_text("Desg BLK"));
     assert!(
         has(
             &blk,
@@ -4476,23 +4630,37 @@ fn ipv6_acl_implicit_icmpv6_follows_nexus_platform_from_version_section() {
 }
 
 #[test]
-fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unknown() {
+fn an_undefined_ipv6_access_list_requires_the_platform_rule() {
     let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
         "  ip access-group FROM30 in\n",
         "  ip access-group FROM30 in\n  ipv6 traffic-filter NONE in\n",
     );
     let mut sections = sections();
     sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
-    let t = assemble(vec![Input::Nxos {
-        name: "leaf1".into(),
-        config: config.into_bytes(),
-        file: "leaf1/config@000000000000".into(),
-        collected: collected(),
-        sections,
-    }])
-    .builder
-    .build()
-    .expect("the twin builds");
+    let build = |sections| {
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .expect("the twin builds")
+    };
+    let (_, steps) = only(&run(
+        &build(sections.clone()),
+        "Vlan30",
+        "2001:db8::1",
+        "2001:db8:0:2::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+    assert!(has(&steps, "IPv6 ACL NONE undefined"), "{steps:#?}");
+    sections.remove("version");
+    let t = build(sections);
     let (verdict, steps) = only(&run(
         &t,
         "Vlan30",
@@ -4989,6 +5157,536 @@ interface Ethernet1/8
         assert!(has(&reply, &format!("VRF {vrf}")), "{reply:?}");
         if vrf == "RED" {
             delta::same_path(&path(&snapshot), &answer);
+        }
+    }
+}
+
+#[test]
+fn an_hsrp_bfd_line_is_no_group() {
+    for option in ["hsrp bfd", "hsrp use-bia"] {
+        let config = std::str::from_utf8(CONFIG)
+            .unwrap()
+            .replace("  hsrp version 2", &format!("  {option}\n  hsrp version 2"));
+        let e = estate_of(config.as_bytes(), collected());
+        assert!(
+            !has(&e.notes["leaf1"], "4294967295"),
+            "{:?}",
+            e.notes["leaf1"]
+        );
+        let answer = run_reply(
+            &e.builder.build().unwrap(),
+            "192.0.2.130",
+            "192.0.2.10",
+            443,
+        );
+        assert_eq!(only(&answer).0, VerdictKind::Deliver, "{:?}", show(&answer));
+        let (verdict, steps) = only_reply(&answer);
+        assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(&steps, "acl-in/Vlan10 denied"), "{steps:#?}");
+    }
+}
+
+#[test]
+fn a_qos_class_map_and_policy_map_do_not_gate_the_switch() {
+    for qos in [
+        "class-map type qos match-all C1\n  match dscp 46\npolicy-map type qos Q1\n  class C1\n    set qos-group 1\n",
+        "system qos\n  service-policy type network-qos default-nq-policy\n",
+    ] {
+        let t = small(&["B"], qos);
+        let (_, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        let policy = steps
+            .iter()
+            .position(|s| s.starts_with("leaf1/qos-out/Ethernet1/2"));
+        let out = steps
+            .iter()
+            .position(|s| s.starts_with("leaf1/out/Ethernet1/2"));
+        assert!(policy.is_some() && policy < out, "{steps:#?}");
+        assert!(!has(&steps, "not lowered"), "{steps:#?}");
+        let (_, unrelated) = only(&run(
+            &t,
+            "Vlan40",
+            "192.0.2.200",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&unrelated, "admin state not known"), "{unrelated:#?}");
+    }
+}
+
+#[test]
+fn an_uncertain_ace_names_the_unread_member_and_its_source() {
+    use rsim_core::ReasonCode;
+    for (selector, fact, unsupported) in [
+        ("addrgroup G any", "address group G", false),
+        (
+            "192.0.2.0 0.0.255.0 any",
+            "wildcard 192.0.2.0 0.0.255.0",
+            false,
+        ),
+        ("addrgroup G any time-range HOURS", "address group G", true),
+    ] {
+        let config = format!(
+            "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  ip access-group C in\nip access-list C\n  20 permit tcp {selector}\n  30 deny ip any any\n"
+        );
+        let t = estate_of(config.as_bytes(), collected())
+            .builder
+            .build()
+            .unwrap();
+        let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.200", PROTO_TCP, 443);
+        let (kind, steps) = only(&a);
+        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            has(&steps, &format!("rule members not known: {fact}")),
+            "{steps:#?}"
+        );
+        assert_eq!(
+            has(&steps, "match option not supported: time-range"),
+            unsupported
+        );
+        assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(6, 6)));
+        let step = a
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .into_iter()
+            .find(|s| s.function.to_string() == "leaf1/acl-in/Vlan30")
+            .unwrap();
+        assert_eq!(
+            step.reason.code,
+            if unsupported {
+                ReasonCode::UnhandledStanza
+            } else {
+                ReasonCode::MatchUnknown
+            }
+        );
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.200",
+            PROTO_UDP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(&steps, "C/30") && !has(&steps, fact));
+    }
+}
+
+#[test]
+fn a_nexus_9000_unpopulated_interface_acl_permits_only_on_known_releases() {
+    for version in ["9.3(8)", "10.4(3)F", "10.5(1)", "10.6(1)", "unread"] {
+        for family in ["ip", "ipv6"] {
+            let v6 = family == "ipv6";
+            let (src, dst, bind) = if v6 {
+                (
+                    "2001:db8::1",
+                    "2001:db8:0:2::1",
+                    "ipv6 traffic-filter TEST in",
+                )
+            } else {
+                ("192.0.2.130", "192.0.2.129", "ip access-group TEST in")
+            };
+            for body in [
+                None,
+                Some(""),
+                Some("  10 permit udp any any\n"),
+                Some("  10 permit tcp\n"),
+            ] {
+                let mut config = format!(
+                    "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  {bind}\n"
+                );
+                if let Some(lines) = body {
+                    config.push_str(&format!("{family} access-list TEST\n{lines}"));
+                }
+                let mut secs = sections();
+                let info =
+                    serde_json::json!({"nxos_ver_str":version,"chassis_id":"Nexus9000 C93180YC"});
+                secs.insert(
+                    "version".into(),
+                    (info.to_string().into_bytes(), "leaf1/version".into()),
+                );
+                secs.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+                let mut col = collected();
+                col.routes.push(route(
+                    "default",
+                    "2001:db8:0:2::1/128",
+                    "local",
+                    "Eth1/2",
+                    None,
+                ));
+                let t = assemble(vec![Input::Nxos {
+                    name: "leaf1".into(),
+                    config: config.into_bytes(),
+                    file: "leaf1/config".into(),
+                    collected: col,
+                    sections: secs,
+                }])
+                .builder
+                .build()
+                .unwrap();
+                let a = run(&t, "Vlan30", src, dst, PROTO_TCP, 443);
+                let (kind, steps) = only(&a);
+                match body {
+                    Some("  10 permit udp any any\n") => {
+                        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}")
+                    }
+                    Some("  10 permit tcp\n") => {
+                        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}")
+                    }
+                    _ if version == "unread" => {
+                        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}")
+                    }
+                    _ => {
+                        assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+                        assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(4, 4)));
+                        assert!(a.branches().next().unwrap().steps.iter().any(|s| {
+                            s.provenance
+                                .iter()
+                                .any(|p| p.file.as_ref() == "leaf1/version")
+                        }));
+                        if !v6 {
+                            assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_nexus_fragment_translation_stops_only_on_a_matching_nat_rule() {
+    use rsim_core::Fragment;
+    let pat = "ip nat inside source static tcp 192.0.2.140 80 198.51.100.9 8080";
+    let static_ip = "ip nat inside source static 192.0.2.141 198.51.100.10";
+    let dynamic = "ip nat inside source list DYNAMIC pool WAN";
+    let config = format!(
+        "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  ip nat inside\n\
+         interface Ethernet1/2\n  no switchport\n  no shutdown\n  ip address 198.51.100.1/30\n  ip nat outside\n\
+         ip access-list DYNAMIC\n  10 permit ip host 192.0.2.142 any\n\
+         ip nat pool WAN 198.51.100.13 198.51.100.13 prefix-length 30\n{pat}\n{static_ip}\n{dynamic}\n"
+    );
+    for version in ["9.3(8)", "10.4(3)F", "10.5(1)", "10.6(1)"] {
+        let mut sections = sections();
+        let info = serde_json::json!({"nxos_ver_str":version,"chassis_id":"Nexus9000 C93180YC-EX"});
+        sections.insert(
+            "version".into(),
+            (info.to_string().into_bytes(), "leaf1/version".into()),
+        );
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        for (ingress, src, sport, dst, dport, proto, rule, translated) in [
+            (
+                "Ethernet1/2",
+                "203.0.113.200",
+                40000,
+                "198.51.100.9",
+                8080,
+                PROTO_TCP,
+                Some(pat),
+                "192.0.2.140",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.140",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                Some(pat),
+                "198.51.100.9",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.142",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                Some(dynamic),
+                "198.51.100.13",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.141",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                None,
+                "198.51.100.10",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.140",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_UDP,
+                None,
+                "192.0.2.140",
+            ),
+            (
+                "Vlan30",
+                "192.0.2.143",
+                80,
+                "203.0.113.200",
+                40000,
+                PROTO_TCP,
+                None,
+                "192.0.2.143",
+            ),
+        ] {
+            let outside = ingress == "Ethernet1/2";
+            let hook = if outside { "leaf1/dnat" } else { "leaf1/snat" };
+            let mut first = Header::request(ip(src), ip(dst), proto)
+                .with_src_port(sport)
+                .with_dst_port(dport);
+            first.fragment = FieldValue::Known(Fragment::First);
+            let mut cases = vec![
+                (
+                    Header::request(ip(src), ip(dst), proto)
+                        .with_src_port(sport)
+                        .with_dst_port(dport),
+                    None,
+                    translated,
+                ),
+                (first.clone(), rule, translated),
+                (first.clone().as_later_fragment(), rule, translated),
+            ];
+            if outside {
+                cases.push((first.with_dst_port(8081), None, dst));
+            }
+            for (header, expected_gap, current) in cases {
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &header)
+                            .with_ingress("leaf1", ingress)
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let path = a.branches().next().unwrap();
+                let step = path
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == hook)
+                    .unwrap();
+                if let Some(binding) = expected_gap {
+                    assert_eq!(
+                        path.verdict.kind(),
+                        VerdictKind::Unknown,
+                        "{:?}",
+                        step.reason
+                    );
+                    assert!(
+                        step.reason.detail.contains("fragmented"),
+                        "{:?}",
+                        step.reason
+                    );
+                    let line = line_of(&config, binding);
+                    assert!(step.provenance.iter().any(|s| s.first_line == line));
+                    assert!(
+                        step.provenance
+                            .iter()
+                            .any(|s| s.file.as_ref() == "leaf1/version")
+                    );
+                } else {
+                    let h = step.output.witness().unwrap().current;
+                    assert_eq!(
+                        if outside { h.dst_ip } else { h.src_ip },
+                        FieldValue::Known(ip(current)),
+                        "{:?}",
+                        step.reason
+                    );
+                    assert!(!step.reason.detail.contains("fragmented"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
+    let a = "ip nat inside source list A pool ONE overload";
+    let b = "ip nat inside source list B pool TWO overload";
+    for (first, next, permitted) in [(a, b, "198.51.100.9"), (b, a, "198.51.100.10")] {
+        let t = small(
+            &[],
+            &format!(
+                "ip nat pool ONE 198.51.100.9 198.51.100.9 prefix-length 30\nip nat pool TWO 198.51.100.10 198.51.100.10 prefix-length 30\n{first}\n{next}\n"
+            ),
+        );
+        for host in ["192.0.2.130", "192.0.2.131"] {
+            let answer = run(&t, "Vlan30", host, "203.0.113.200", PROTO_TCP, 443);
+            let path = answer.branches().next().unwrap();
+            let s = path
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "leaf1/snat")
+                .unwrap();
+            if first == a && host.ends_with(".131") {
+                assert_eq!(path.verdict.kind(), VerdictKind::Unknown);
+                assert!(
+                    s.reason
+                        .detail
+                        .contains("a deny of a NAT ACL before another NAT rule")
+                );
+            } else {
+                let w = s.output.witness().unwrap();
+                assert_eq!(w.original.src_ip, FieldValue::Known(ip(host)));
+                assert_eq!(w.current.src_ip, FieldValue::Known(ip(permitted)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
+    let config = b"hostname leaf1\n\
+        interface Ethernet1/5\n  no switchport\n  ip address 192.0.2.129/26\n  no shutdown\n\
+        interface Ethernet1/2\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\n\
+        ip route 0.0.0.0/0 198.51.100.2\n";
+    for installed in [false, true] {
+        let mut col = Collected {
+            neighbours: vec![arp("Ethernet1/2", "198.51.100.2", "00:00:5e:00:53:02", 0)],
+            ..Default::default()
+        };
+        if installed {
+            col.routes.push(route(
+                "default",
+                "0.0.0.0/0",
+                "static",
+                "Eth1/2",
+                Some("198.51.100.2"),
+            ));
+        }
+        let t = estate_of(config, col).builder.build().unwrap();
+        let (kind, steps) = only(&run(
+            &t,
+            "Ethernet1/5",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&steps, "via 198.51.100.2 on Ethernet1/2"), "{steps:?}");
+        if installed {
+            assert_eq!(kind, VerdictKind::Exit, "{steps:?}");
+        } else {
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "default route not observed"), "{steps:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tcp_publication_on_8080_reaches_80_and_restores_the_reply_tuple() {
+    use rsim_engine::ReplyResult;
+    let binding = "ip nat inside source static tcp 192.0.2.5 80 198.51.100.5 8080";
+    let config = format!(
+        "feature interface-vlan\nfeature nat\nvlan 1,10,50\n\
+         interface Vlan10\n  no shutdown\n  ip address 192.0.2.2/26\n  ip nat inside\n\
+         interface Vlan50\n  no shutdown\n  ip address 203.0.113.1/25\n  ip nat outside\n\
+         interface Ethernet1/6\n  switchport\n  switchport access vlan 10\n  no shutdown\n\
+         interface Ethernet1/7\n  switchport\n  switchport access vlan 50\n  no shutdown\n{binding}\n"
+    );
+    let collected = Collected {
+        routes: vec![
+            route("default", "192.0.2.0/26", "direct", "Vlan10", None),
+            route("default", "203.0.113.0/25", "direct", "Vlan50", None),
+        ],
+        neighbours: vec![
+            arp("Vlan10", "192.0.2.5", "00:00:5e:00:53:a3", 0),
+            arp("Vlan50", "203.0.113.50", "00:00:5e:00:53:a4", 1),
+        ],
+        macs: vec![
+            mac_row(10, "00:00:5e:00:53:a3", "Eth1/6", 0),
+            mac_row(50, "00:00:5e:00:53:a4", "Eth1/7", 1),
+        ],
+        links: vec![
+            link("Vlan10", "00:00:5e:00:53:10"),
+            link("Vlan50", "00:00:5e:00:53:50"),
+        ],
+        ..Default::default()
+    };
+    let mut sections = sections();
+    sections.retain(|name, _| matches!(name.as_str(), "interfaces" | "version"));
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected,
+        sections,
+    }])
+    .builder
+    .build()
+    .unwrap();
+    let a = run_reply(&t, "203.0.113.50", "198.51.100.5", 8080);
+    let (kind, steps) = only(&a);
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "on port Ethernet1/6"), "{steps:#?}");
+    let line = line_of(&config, binding);
+    assert!(config_lines(&a, "leaf1/dnat").contains(&(line, line)));
+    let forward = a.branches().next().unwrap().packets.witness().unwrap();
+    assert_eq!(
+        forward.original.dst_ip,
+        FieldValue::Known(ip("198.51.100.5"))
+    );
+    assert_eq!(forward.original.dst_port, FieldValue::Known(8080));
+    assert_eq!(forward.current.dst_ip, FieldValue::Known(ip("192.0.2.5")));
+    assert_eq!(forward.current.dst_port, FieldValue::Known(80));
+    let (kind, steps) = only_reply(&a);
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "session-lookup session 0, reply, translated"));
+    assert!(has(&steps, "on port Ethernet1/7"), "{steps:#?}");
+    let ReplyResult::Ran(reply) = &a.replies[0].result else {
+        unreachable!()
+    };
+    let back = reply.branches().next().unwrap().packets.witness().unwrap();
+    assert_eq!(back.current.src_ip, forward.original.dst_ip);
+    assert_eq!(back.current.src_port, forward.original.dst_port);
+    assert_eq!(back.current.dst_ip, forward.original.src_ip);
+    assert_eq!(back.current.dst_port, forward.original.src_port);
+    let other = run_reply(&t, "203.0.113.50", "198.51.100.5", 8081);
+    let (kind, steps) = only(&other);
+    assert!(has(&steps, "dnat not translated"), "{steps:#?}");
+    assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+}
+
+#[test]
+fn an_unread_nxos_lldp_row_does_not_refute_an_independently_reported_link() {
+    let one = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[{"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/1"}]}}"#;
+    let partial = one.replace("]}}", r#",{"sys_name":"leaf1","port_id":"Ethernet1/2"}]}}"#);
+    for (lldp, complete) in [(one, true), (partial.as_str(), false)] {
+        let e = two_switches(lldp, &[]);
+        let has_port = |port: &str| e.links.contains_key(&("leaf2".into(), port.into()));
+        assert!(has_port("port-channel20"), "{:?}", e.notes);
+        assert_eq!(has_port("Ethernet1/50"), !complete, "{:?}", e.notes);
+        assert_eq!(
+            e.unread_sections
+                .get("leaf2")
+                .is_some_and(|s| s.contains("lldp")),
+            !complete
+        );
+        if !complete {
+            assert!(has(&e.notes["leaf2"], "section lldp not fully read"));
         }
     }
 }

@@ -318,8 +318,19 @@ impl NetFunction for RouteLookup {
             });
         }
         let mut uncertain = mcast.uncertain;
-        if !mcast.unmatched.is_empty() {
-            let (groups, unmatched, route_uncertain) = table.split(&mcast.unmatched, SAMPLE);
+        let different = table.computed_difference(&mcast.unmatched);
+        let rest = match &different {
+            Some(set) => mcast.unmatched.difference(set),
+            None => mcast.unmatched,
+        };
+        for (packets, differs) in
+            std::iter::once((rest, false)).chain(different.map(|set| (set, true)))
+        {
+            if packets.is_empty() {
+                continue;
+            }
+            let first = out.len();
+            let (groups, unmatched, route_uncertain) = table.split(&packets, SAMPLE);
             for g in groups {
                 self.route_branches(&mut out, vrf, g, ctx, state);
             }
@@ -341,6 +352,11 @@ impl NetFunction for RouteLookup {
                 ),
             };
             push_nonempty(&mut out, no_route);
+            if differs {
+                for branch in &mut out[first..] {
+                    branch.rib_guard = Some(RibGuardFlag::DiffersFromCollected);
+                }
+            }
             if !route_uncertain.is_empty() {
                 uncertain = if uncertain.is_empty() {
                     route_uncertain
@@ -593,19 +609,12 @@ impl RouteLookup {
     }
 }
 
-/// The RIB guard result of a group. It is `DiffersFromCollected` if a route
-/// of the sample differs. It is `MatchesCollected` if the sample holds each
-/// route of the group and each route matches. Else it is `NotChecked`.
+/// The comparison covers all longest matches in the group, including
+/// those omitted from the bounded list of prefixes shown in the trace.
 fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
     if g.differs {
-        return RibGuardFlag::DiffersFromCollected;
-    }
-    let whole = g.exact && g.count == g.guards.len() && !g.guards.is_empty();
-    if whole
-        && g.guards
-            .iter()
-            .all(|f| *f == RibGuardFlag::MatchesCollected)
-    {
+        RibGuardFlag::DiffersFromCollected
+    } else if g.matches_collected {
         RibGuardFlag::MatchesCollected
     } else {
         RibGuardFlag::NotChecked

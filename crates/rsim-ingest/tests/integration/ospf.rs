@@ -627,6 +627,37 @@ mod estate_paths {
         ]
     }
 
+    #[test]
+    fn a_timer_line_of_an_ospf_interface_keeps_the_lsas_of_the_process() {
+        for hello in [5, 10] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |cfg, _| {
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] = json!("5");
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["retransmit-interval"] = json!("7");
+                cfg["interfaces"]["ethernet"]["eth1"] = json!({});
+                cfg["protocols"]["ospf"]["interface"]["eth1"] = json!({"area":"0","cost":"10"});
+            });
+            edit(&mut inputs[1], |cfg, _| {
+                cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] =
+                    json!(hello.to_string());
+                cfg["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
+                cfg["protocols"]["ospf"]["interface"]["eth1"] =
+                    json!({"area":"0","cost":"3","passive":{}});
+            });
+            observe_pair(&mut inputs, None, None);
+            let e = assemble(inputs);
+            let router = e.ospf_guard["a"]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::Router)
+                .unwrap();
+            assert_eq!(
+                router.category == rsim_guard::ospf::Category::Match,
+                hello == 5,
+                "{router:?}"
+            );
+        }
+    }
+
     fn query(t: &Twin, dst: &str) -> Answer {
         let src = if dst.contains(':') {
             "2001:db8:9::2"
@@ -845,6 +876,9 @@ mod estate_paths {
             s.routes.push(route(LAN, "ospf", "192.0.2.2", "eth0", 20));
         });
         edit(&mut inputs[1], |c, _| {
+            // The gap identifies the ASBR by router ID. Keep that ID distinct
+            // from the gateway so the trace detects only actual forwarding.
+            c["protocols"]["ospf"]["parameters"]["router-id"] = json!("10.0.0.2");
             c["protocols"]["static"]["route"][LAN]["next-hop"]["198.51.100.2"] = json!({});
             c["protocols"]["ospf"]["redistribute"]["static"] = json!({});
         });
@@ -861,7 +895,7 @@ mod estate_paths {
             after.branches().next().unwrap().verdict.kind(),
             VerdictKind::Unknown
         );
-        assert!(!trace(&after).contains("192.0.2.2"));
+        assert!(!trace(&after).contains("192.0.2.2"), "{}", trace(&after));
     }
 
     #[test]
@@ -1291,5 +1325,150 @@ fn a_missing_external_in_another_process_makes_the_route_unknown() {
                 .iter()
                 .any(|(p, t)| *p == prefix && t.is_err())
         );
+    }
+}
+
+#[test]
+fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
+    let parse = |rows: serde_json::Value| {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{"0.0.0.0":rows}}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        ospf::read("vyos", &s)
+    };
+    let valid = serde_json::json!({"lsaAge":100,"lsaType":"router-LSA","linkStateId":"198.51.100.1","advertisingRouter":"198.51.100.1","lsaSeqNumber":"80000001","routerLinks":{"link0":{"linkType":"a Stub Network","networkAddress":"192.0.2.0","networkMask":"255.255.255.0","tos0Metric":10}}});
+    let d = parse(serde_json::json!([valid]));
+    assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+    let links: Vec<_> = d
+        .of(Version::V2, "default")
+        .flat_map(|db| db.lsas.values())
+        .filter_map(|lsa| match &lsa.body {
+            Body::Router { links } => Some(links),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].len(), 1);
+    assert_eq!(links[0][0].metric, 10);
+    for rows in [
+        serde_json::json!([{"linkStateId":"198.51.100.1"}]),
+        serde_json::json!([valid,{"bad":"row"}]),
+    ] {
+        let d = parse(rows);
+        assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Partial);
+    }
+    let empty = parse(serde_json::json!([]));
+    assert_eq!(empty.outcomes[&Version::V2].outcome, Outcome::Complete);
+    assert!(
+        empty
+            .of(Version::V2, "default")
+            .all(|db| db.lsas.values().all(|l| l.lsa_type != LsaType::Router))
+    );
+}
+
+#[test]
+fn the_frr_network_members_and_nssa_forwarding_address_survive_the_detail_read() {
+    // ospfd 9.1 uses these spellings in its detailed OSPFv2 database.
+    let mut s = sections("vyos");
+    for (name, old, new) in [
+        ("ospf_lsdb_network", "attachedRouters", "attchedRouters"),
+        (
+            "ospf_lsdb_nssa_external",
+            "forwardAddress",
+            "nssaForwardAddress",
+        ),
+    ] {
+        let body = String::from_utf8(fixture("vyos", name))
+            .unwrap()
+            .replace(old, new)
+            .replace("advertisedRouter", "advertisingRouter")
+            .replace("lsId", "linkStateId");
+        assert!(body.contains(new));
+        s.insert(
+            name.into(),
+            Collected::Fresh(body.into_bytes(), format!("r1/{name}")),
+        );
+    }
+    let d = ospf::read("vyos", &s);
+    assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+    let db = d.of(Version::V2, "default").next().unwrap();
+    let body = |kind| &db.lsas.values().find(|l| l.lsa_type == kind).unwrap().body;
+    let Body::Network { attached, .. } = body(LsaType::Network) else {
+        panic!()
+    };
+    assert_eq!(attached.len(), 2);
+    let Body::External {
+        forwarding,
+        metric_type,
+        ..
+    } = body(LsaType::NssaExternal)
+    else {
+        panic!()
+    };
+    assert_eq!(*forwarding, Some("192.0.2.10".parse().unwrap()));
+    assert_eq!(*metric_type, Some(2));
+}
+
+#[test]
+fn the_frr_virtual_link_bit_belongs_only_to_the_live_router_lsa_in_its_area() {
+    // The V bit belongs to a specific router and area. A flush or a
+    // fresher instance without the bit must retire the old observation.
+    let area = "0.0.0.1";
+    let rid = "198.51.100.1";
+    let row = |seq: &str, age, endpoint| {
+        serde_json::json!({
+            "linkStateId":rid,"advertisingRouter":rid,"lsaSeqNumber":seq,
+            "lsaAge":age,"vlEndpoint":endpoint,"routerLinks":{}
+        })
+    };
+    let enabled = row("80000001", 100, true);
+    for (rows, present) in [
+        (vec![enabled.clone()], true),
+        (vec![enabled.clone(), row("80000002", 1, false)], false),
+        (vec![row("80000002", 1, false), enabled.clone()], false),
+        (vec![enabled, row("80000002", 3600, true)], false),
+    ] {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{
+            "0.0.0.1":rows, "0.0.0.0":[row("80000001", 10, false)]
+        }}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        let d = ospf::read("vyos", &s);
+        assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+        let db = d.of(Version::V2, "default").next().unwrap();
+        assert_eq!(db.virtual_link_endpoints.len(), usize::from(present));
+        assert_eq!(
+            db.virtual_link_endpoints
+                .contains(&(area.parse().unwrap(), rid.parse().unwrap())),
+            present
+        );
+    }
+}
+
+#[test]
+fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
+    for (rows, expected) in [
+        (serde_json::json!([]), Outcome::Complete),
+        (serde_json::json!(null), Outcome::Partial),
+        (serde_json::json!({"error":"truncated"}), Outcome::Partial),
+    ] {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{"0.0.0.0":rows}}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        let d = ospf::read("vyos", &s);
+        let result = &d.outcomes[&Version::V2];
+        assert_eq!(result.outcome, expected);
+        if expected == Outcome::Partial {
+            assert!(result.detail.as_ref().unwrap().contains("ospf_lsdb_router"));
+        }
     }
 }

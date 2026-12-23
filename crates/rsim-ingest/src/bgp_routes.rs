@@ -475,7 +475,8 @@ fn text_tables(text: &str, file: &str) -> Vec<Table> {
 
 /// Validate every reported total. A missing counter is distinct from a
 /// malformed counter or two answers that disagree.
-fn check_totals(body: &str, prefixes: usize, paths: usize) -> Result<(), String> {
+fn check_totals(body: &str, prefixes: usize, paths: usize) -> Result<bool, String> {
+    let mut counted = false;
     for line in body.lines().map(str::trim) {
         let mut words = line.split_whitespace();
         let malformed = || format!("invalid BGP table counter in {line}");
@@ -509,13 +510,14 @@ fn check_totals(body: &str, prefixes: usize, paths: usize) -> Result<(), String>
             }
             _ => continue,
         };
+        counted = true;
         if n != prefixes {
             return Err(format!(
                 "the answer states {n} prefixes and its table has {prefixes} ({line})"
             ));
         }
     }
-    Ok(())
+    Ok(counted)
 }
 
 /// One text answer. `offset` is the line of the section before the first
@@ -572,10 +574,12 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
         return failed(vrf, peer, d, "no path row of the answer is read");
     }
     let prefixes: BTreeSet<Prefix> = rows.iter().map(|r| r.prefix).collect();
-    if let Err(why) = check_totals(body, prefixes.len() + unread, rows.len() + unread) {
-        return failed(vrf, peer, d, why);
-    }
-    let (outcome, detail) = outcome(rows.len(), unread);
+    let (outcome, detail) = match check_totals(body, prefixes.len() + unread, rows.len() + unread) {
+        Err(why) => return failed(vrf, peer, d, why),
+        Ok(false) if rows.is_empty() => return failed(vrf, peer, d, "BGP table counter missing"),
+        Ok(false) if unread == 0 => (Outcome::Partial, Some("BGP table counter missing".into())),
+        Ok(_) => outcome(rows.len(), unread),
+    };
     Table {
         vrf: vrf.to_string(),
         peer,
@@ -778,7 +782,8 @@ fn nxos_table(
                                         _ => AttributeEvidence::Unread,
                                     },
                                 },
-                                best: truth(path.get("best")),
+                                best: truth(path.get("best"))
+                                    || text(path.get("best")) == Some("bestpath"),
                                 span: SourceSpan::row(file, n),
                             });
                         }
@@ -837,17 +842,27 @@ fn frr_problem(o: &serde_json::Map<String, Value>, d: Direction) -> Option<Strin
             table.len()
         ));
     }
-    match num(o.get(counter)) {
-        None if o.contains_key(counter) => Some(format!("invalid {counter} in the {key} answer")),
-        None if table.is_empty() && d != Direction::Accepted => Some(format!(
-            "the {key} table is empty and the answer states no {counter}"
-        )),
-        Some(n) if usize::try_from(n).ok() != Some(table.len()) => Some(format!(
-            "the answer states {counter} {n} and its {key} table has {} prefixes",
-            table.len()
-        )),
-        _ => None,
+    let alternate = (d == Direction::Accepted).then_some("totalPrefixCounter");
+    for counter in std::iter::once(counter).chain(alternate) {
+        if !o.contains_key(counter) {
+            continue;
+        }
+        let Some(n) = num(o.get(counter)) else {
+            return Some(format!("invalid {counter} in the {key} answer"));
+        };
+        if usize::try_from(n).ok() != Some(table.len()) {
+            return Some(format!(
+                "the answer states {counter} {n} and its {key} table has {} prefixes",
+                table.len()
+            ));
+        }
     }
+    if table.is_empty() && d != Direction::Accepted && !o.contains_key(counter) {
+        return Some(format!(
+            "the {key} table is empty and the answer states no {counter}"
+        ));
+    }
+    None
 }
 
 /// Distinguish an omitted column from an explicitly malformed address.
@@ -1061,7 +1076,10 @@ mod tests {
                 (" *>  198.51.".to_owned(), Outcome::Failed),
                 (format!("{row}\n *>  198.51."), Outcome::Partial),
                 (" *>  2001:db8:".to_owned(), Outcome::Failed),
-                (row.clone(), Outcome::Complete),
+                (
+                    format!("{row}\nTotal number of prefixes 1"),
+                    Outcome::Complete,
+                ),
                 (
                     "Total number of prefixes 0".to_owned(),
                     Outcome::CompleteEmpty,
@@ -1094,6 +1112,33 @@ mod tests {
     }
 
     #[test]
+    fn a_text_table_with_rows_and_no_counter_is_not_complete() {
+        use crate::bgp_table::{HEADER, print_row};
+        let row = print_row(
+            " *>",
+            "198.51.100.0/24",
+            "192.0.2.1",
+            "0",
+            "",
+            "0",
+            "64500 i",
+        );
+        for (vendor, total) in [
+            ("iosxe", "Total number of prefixes 1"),
+            ("iosxr", "Processed 1 prefix, 1 path"),
+        ] {
+            let input = format!("NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{row}\n");
+            let cut = read(vendor, Answer::Fresh(input.as_bytes(), "routes"));
+            assert_eq!(cut[0].outcome, Outcome::Partial);
+            assert_eq!(cut[0].rows.len(), 1);
+            let complete = format!("{input}{total}\n");
+            let ok = read(vendor, Answer::Fresh(complete.as_bytes(), "routes"));
+            assert_eq!(ok[0].outcome, Outcome::Complete);
+            assert_eq!(cut[0].rows, ok[0].rows);
+        }
+    }
+
+    #[test]
     fn text_coverage_distinguishes_cut_rows_from_wrapped_rows() {
         use crate::bgp_table::{HEADER, print_row};
         let wrapped = print_row(
@@ -1111,7 +1156,10 @@ mod tests {
                 Outcome::Partial,
             ),
             (" *>  2001:db8:1::/64".to_string(), Outcome::Failed),
-            (wrapped, Outcome::Complete),
+            (
+                format!("{wrapped}\nProcessed 1 prefix, 1 path"),
+                Outcome::Complete,
+            ),
         ] {
             let text = format!("NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{body}\n");
             let tables = read("iosxr", Answer::Fresh(text.as_bytes(), "routes"));

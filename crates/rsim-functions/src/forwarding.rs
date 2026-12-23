@@ -380,15 +380,30 @@ pub enum ExitMark {
     /// which are outside the twin. Only the packets whose next hop is one
     /// of them leave the twin.
     DefaultRoute { gateways: BTreeSet<IpAddr> },
+    /// Evidence for a main-table default on this interface. A policy or
+    /// another VRF can select the same IP without inheriting that evidence.
+    GatewayEvidence {
+        vrf: VrfId,
+        external: BTreeSet<IpAddr>,
+        unavailable: BTreeMap<IpAddr, String>,
+    },
     /// The owner marks the interface as an edge.
     Owner,
 }
 
 impl ExitMark {
+    pub fn has_exit(&self) -> bool {
+        match self {
+            Self::GatewayEvidence { external, .. } => !external.is_empty(),
+            Self::DefaultRoute { gateways } => !gateways.is_empty(),
+            Self::Owner | Self::AccessLink => true,
+        }
+    }
+
     fn text(&self) -> &'static str {
         match self {
             ExitMark::AccessLink => "access link",
-            ExitMark::DefaultRoute { .. } => "default route",
+            ExitMark::DefaultRoute { .. } | ExitMark::GatewayEvidence { .. } => "default route",
             ExitMark::Owner => "owner mark",
         }
     }
@@ -399,7 +414,10 @@ impl ExitMark {
     fn exit_family(&self, next_hop: &Attr<NextHop>) -> Option<Option<bool>> {
         match self {
             ExitMark::AccessLink | ExitMark::Owner => Some(None),
-            ExitMark::DefaultRoute { gateways } => match next_hop {
+            ExitMark::DefaultRoute { gateways }
+            | ExitMark::GatewayEvidence {
+                external: gateways, ..
+            } => match next_hop {
                 Attr::Known(NextHop::Gateway(g)) if gateways.contains(g) => Some(Some(g.is_ipv6())),
                 _ => None,
             },
@@ -499,6 +517,32 @@ impl Egress {
     /// The packets of an interface with no link: they leave the twin at an
     /// edge, else they are unknown.
     fn no_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if let Some(ExitMark::GatewayEvidence { vrf, .. }) = &self.exit
+            && ctx.vrf.known() != Some(vrf)
+        {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::NoLink,
+                format!(
+                    "no external handoff on {} outside VRF {vrf}",
+                    self.interface
+                ),
+                ctx,
+                state,
+            )];
+        }
+        if let Some(ExitMark::GatewayEvidence { unavailable, .. }) = &self.exit
+            && let Attr::Known(NextHop::Gateway(ip)) = &ctx.next_hop
+            && let Some(detail) = unavailable.get(ip)
+        {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::NotCollected,
+                format!("gateway {ip} on {}: {detail}", self.interface),
+                ctx,
+                state,
+            )];
+        }
         match self
             .exit
             .as_ref()
@@ -622,8 +666,14 @@ impl NetFunction for Egress {
             EgressMode::Routed => vec![ContextAttr::NeighbourTarget],
             EgressMode::Transparent => Vec::new(),
         };
-        if matches!(self.exit, Some(ExitMark::DefaultRoute { .. })) {
+        if matches!(
+            self.exit,
+            Some(ExitMark::DefaultRoute { .. } | ExitMark::GatewayEvidence { .. })
+        ) {
             req.push(ContextAttr::NextHop);
+        }
+        if matches!(self.exit, Some(ExitMark::GatewayEvidence { .. })) {
+            req.push(ContextAttr::Vrf);
         }
         req
     }

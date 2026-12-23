@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::links::Neighbour;
 use crate::nxos::state::{mac, neighbour_name};
+use std::collections::BTreeMap;
 
 /// The name of the section.
 pub const SECTION: &str = "lldp";
@@ -58,6 +59,17 @@ fn id(v: &Value) -> Result<(Option<&str>, Option<&str>), String> {
 /// neighbour with no chassis id or no port id are not read. The chassis id
 /// and the port id are mandatory TLVs of LLDP (IEEE 802.1AB).
 pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
+    read_with_protocols(bytes, file, &mut BTreeMap::new())
+}
+
+/// lldpd reports legacy CDP in the same section as native LLDP. Keep the
+/// actual wire protocol separate from the section name in the source span.
+pub fn read_with_protocols(
+    bytes: &[u8],
+    file: &str,
+    via: &mut BTreeMap<SourceSpan, &'static str>,
+) -> Result<Vec<Neighbour>, String> {
+    via.clear();
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
     if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "lldp")) {
         return Err(format!("the answer has the member {k}"));
@@ -98,6 +110,18 @@ pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("{port}: the port has no id"))?;
         let index = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+        let protocol = match i
+            .get("via")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("cdp" | "cdpv1" | "cdpv2") => "cdp",
+            Some("lldp") | None => "lldp",
+            _ => return Err(format!("{port}: unsupported discovery protocol")),
+        };
+        let span = SourceSpan::row(file, index);
+        via.insert(span.clone(), protocol);
         out.push(Neighbour {
             port: port.to_string(),
             name: name.and_then(neighbour_name),
@@ -106,7 +130,7 @@ pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
                 .then_some(chassis_id)
                 .and_then(mac),
             port_mac: (port_type == Some("mac")).then_some(port_id).and_then(mac),
-            span: SourceSpan::row(file, index),
+            span,
         });
     }
     Ok(out)
