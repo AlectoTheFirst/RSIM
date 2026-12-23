@@ -213,7 +213,8 @@ fn settings(lines: &[Setting], id: u16, is_mst: bool, interface: bool) -> Result
             | ["logging"]
             | ["pathcost", "method", "long" | "short"]
             | ["portfast", "bpduguard", "default"]
-            | ["loopguard", "default"] if !interface && !scoped => {}
+            | ["loopguard", "default"]
+                if !interface && !scoped => {}
             ["priority", value] if !interface => {
                 let p = value
                     .parse::<u16>()
@@ -277,12 +278,19 @@ impl Port {
     fn apply(&mut self, settings: Settings, scenario: bool) -> Result<(), Issue> {
         self.spans.extend(settings.spans);
         let cost = settings.cost.unwrap_or(self.cost);
-        if settings.priority.is_some_and(|p| (p << 8) & self.number_mask != 0) {
-            return Err(issue(Kind::Unsupported, "invalid spanning tree port priority", &self.spans));
-        }
-        let id = settings
+        if settings
             .priority
-            .map_or(self.id, |priority| (priority << 8) | (self.id & self.number_mask));
+            .is_some_and(|p| (p << 8) & self.number_mask != 0)
+        {
+            return Err(issue(
+                Kind::Unsupported,
+                "invalid spanning tree port priority",
+                &self.spans,
+            ));
+        }
+        let id = settings.priority.map_or(self.id, |priority| {
+            (priority << 8) | (self.id & self.number_mask)
+        });
         if (!scenario && (cost != self.cost || id != self.id)) || (settings.edge && !self.edge) {
             return Err(issue(
                 Kind::Contradiction,
@@ -995,7 +1003,8 @@ impl Block<'_> {
         let number = number.parse::<u16>().map_err(|_| bad())?;
         let step = self.profile.priority_step;
         let number_mask = (step << 8) - 1;
-        if priority > 255 || !priority.is_multiple_of(step) || !(1..=number_mask).contains(&number) {
+        if priority > 255 || !priority.is_multiple_of(step) || !(1..=number_mask).contains(&number)
+        {
             return Err(bad());
         }
         let mut port = Port {
@@ -1239,10 +1248,14 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
 
     #[test]
     fn nxos_port_channel_rows_give_a_13_bit_port_number() {
-        let base = "spanning-tree mode rapid-pvst\ninterface port-channel20\ninterface Ethernet1/5\n";
+        let base =
+            "spanning-tree mode rapid-pvst\ninterface port-channel20\ninterface Ethernet1/5\n";
         for number in [4096u16, 4115] {
             let tree = TREE
-                .replace("42 (GigabitEthernet1/0/1)", &format!("{number} (port-channel20)"))
+                .replace(
+                    "42 (GigabitEthernet1/0/1)",
+                    &format!("{number} (port-channel20)"),
+                )
                 .replace("Gi1/0/1", "Po20")
                 .replace("Gi1/0/5", "Eth1/5")
                 .replace("128.42", &format!("128.{number}"))
@@ -1250,12 +1263,24 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
             let section = (tree.into_bytes(), "stp".into());
             for (priority, edit) in [(128u16, ""), (64, "  spanning-tree port-priority 64\n")] {
                 let cfg = base.replace("interface Ethernet", &format!("{edit}interface Ethernet"));
-                let e = read("nxos", cfg.as_bytes(), "config", Some(&section), !edit.is_empty());
+                let e = read(
+                    "nxos",
+                    cfg.as_bytes(),
+                    "config",
+                    Some(&section),
+                    !edit.is_empty(),
+                );
                 let obs = e.vlans[&10].as_ref().unwrap();
                 assert_eq!(obs.ports["port-channel20"].id, (priority << 8) | number);
             }
             let xe = TREE.replace("128.42", &format!("128.{number}"));
-            assert_eq!(observe(XE, &xe, false).vlans[&10].as_ref().unwrap_err().kind, Kind::Unsupported);
+            assert_eq!(
+                observe(XE, &xe, false).vlans[&10]
+                    .as_ref()
+                    .unwrap_err()
+                    .kind,
+                Kind::Unsupported
+            );
         }
     }
 

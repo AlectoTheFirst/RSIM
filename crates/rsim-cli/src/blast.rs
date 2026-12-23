@@ -1412,6 +1412,7 @@ pub struct SweepOptions {
 fn targets(
     links: &BTreeMap<Port, Vec<Port>>,
     channels: &BTreeMap<Port, String>,
+    cables: &BTreeMap<Port, Port>,
     unit: SweepUnit,
 ) -> Vec<Vec<Port>> {
     let groups = link_groups(links);
@@ -1422,13 +1423,20 @@ fn targets(
         .iter()
         .map(|(port, channel)| (port.0.clone(), channel.clone()))
         .collect();
+    let channel = |port: &Port| Some((port.0.clone(), channels.get(port)?.clone()));
+    let pairs: BTreeSet<_> = cables
+        .iter()
+        .filter_map(|(a, b)| Some((channel(a)?, channel(b)?)))
+        .collect();
     let mut physical = BTreeMap::new();
     for group in &groups {
         let bundled = group.iter().any(|port| bundles.contains(port));
         // Each spoke can lose its own leg while the hub stays up.
         if group.len() > 2 {
             for spoke in &group[1..] {
-                physical.insert(spoke.clone(), vec![spoke.clone(), group[0].clone()]);
+                if !pairs.contains(&(spoke.clone(), group[0].clone())) {
+                    physical.insert(spoke.clone(), vec![spoke.clone(), group[0].clone()]);
+                }
             }
         } else if !bundled && unit == SweepUnit::Physical {
             physical.insert(group[0].clone(), group.clone());
@@ -1436,9 +1444,18 @@ fn targets(
     }
     // A configured member can fail even without a resolved far end.
     for member in channels.keys() {
-        physical
-            .entry(member.clone())
-            .or_insert_with(|| vec![member.clone()]);
+        if let Some(peer) = cables
+            .get(member)
+            .filter(|p| cables.get(*p) == Some(member))
+        {
+            if member < peer {
+                physical.insert(member.clone(), vec![member.clone(), peer.clone()]);
+            }
+        } else {
+            physical
+                .entry(member.clone())
+                .or_insert_with(|| vec![member.clone()]);
+        }
     }
     let mut out = if unit == SweepUnit::Both {
         groups
@@ -1562,7 +1579,12 @@ pub fn sweep_with_cap(
 ) -> Result<SweepOut, QueryError> {
     let members = limit_of(members, default_members, max_members)?;
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
-    let groups = targets(&twin.links, &twin.channels, options.unit);
+    let groups = targets(
+        &twin.links,
+        &twin.channels,
+        &twin.member_links,
+        options.unit,
+    );
     let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());
     out.links_total = groups.len();
     let groups = select.select_targets(groups, &twin.channels, options.unit)?;
@@ -1635,6 +1657,15 @@ pub fn sweep_with_cap(
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
                 row.incomplete.extend_from_slice(&symmetry.incomplete);
+                for &i in &selection {
+                    if let [(d, p)] = groups[i].as_slice()
+                        && twin.channels.contains_key(&groups[i][0])
+                    {
+                        row.incomplete.push(format!(
+                            "{d}:{p} has no proven far member. Only the local port was failed."
+                        ));
+                    }
+                }
                 row.result = member_result(
                     total,
                     count_changed,
@@ -1827,12 +1858,15 @@ mod tests {
             (port("a", "e1"), "po1".to_string()),
             (port("a", "e2"), "po1".to_string()),
         ]);
-        let physical = targets(&links, &members, SweepUnit::Physical);
+        let physical = targets(&links, &members, &BTreeMap::new(), SweepUnit::Physical);
         assert_eq!(physical.len(), 4);
         assert!(physical.contains(&vec![b, a.clone()]));
         assert!(physical.contains(&vec![c, a]));
         assert!(physical.contains(&vec![port("a", "e2")]));
-        assert_eq!(targets(&links, &members, SweepUnit::Both).len(), 5);
+        assert_eq!(
+            targets(&links, &members, &BTreeMap::new(), SweepUnit::Both).len(),
+            5
+        );
     }
 
     #[test]
@@ -1850,7 +1884,11 @@ mod tests {
         };
         let selected = |unit| {
             selector
-                .select_targets(targets(&links, &members, unit), &members, unit)
+                .select_targets(
+                    targets(&links, &members, &BTreeMap::new(), unit),
+                    &members,
+                    unit,
+                )
                 .unwrap()
         };
         assert_eq!(
@@ -1859,6 +1897,37 @@ mod tests {
         );
         assert_eq!(selected(SweepUnit::Logical), link_groups(&links));
         assert_eq!(selected(SweepUnit::Both).len(), 3);
+    }
+
+    #[test]
+    fn a_physical_sweep_counts_a_proven_cable_once_from_either_end() {
+        let links = BTreeMap::from([(port("a", "po1"), vec![port("b", "po2")])]);
+        let members = BTreeMap::from([
+            (port("a", "e1"), "po1".to_string()),
+            (port("b", "e2"), "po2".to_string()),
+            (port("a", "e3"), "po1".to_string()),
+        ]);
+        let cables = BTreeMap::from([
+            (port("a", "e1"), port("b", "e2")),
+            (port("b", "e2"), port("a", "e1")),
+        ]);
+        let targets_for = |unit| targets(&links, &members, &cables, unit);
+        let physical = targets_for(SweepUnit::Physical);
+        let cable = vec![port("a", "e1"), port("b", "e2")];
+        assert_eq!(physical, [cable.clone(), vec![port("a", "e3")]]);
+        for selector in ["a:e1", "b:e2", "b:po2"] {
+            let select = Selector {
+                links: vec![selector.into()],
+                ..Default::default()
+            };
+            let rows = select
+                .select_targets(physical.clone(), &members, SweepUnit::Physical)
+                .unwrap();
+            assert_eq!(rows, [cable.clone()]);
+            assert_eq!(combination_count(rows.len(), 1).unwrap(), 1);
+        }
+        assert_eq!(targets_for(SweepUnit::Both).len(), 3);
+        assert_eq!(targets_for(SweepUnit::Logical).len(), 1);
     }
 
     #[test]

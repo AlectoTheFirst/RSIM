@@ -161,7 +161,16 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                 crate::iosxr::ipv6::neighbours(&text, file, names)
             }),
             arp: section(sections, "arp", |p, _| Ok(arp(p, names))),
-            lldp: section(sections, "lldp", |p, _| Ok(lldp(p, names))),
+            lldp: section(sections, "lldp", |p, text| {
+                if text
+                    .lines()
+                    .any(|line| line.trim() == "% LLDP is not enabled")
+                {
+                    Err("LLDP not enabled on the device".into())
+                } else {
+                    Ok(lldp(p, names))
+                }
+            }),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
             hsrp: section(sections, "hsrp", |p, _| hsrp(p, names)),
             bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),

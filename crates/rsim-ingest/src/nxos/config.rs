@@ -1056,7 +1056,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
-            ["hsrp", "version", _] => true,
+            ["hsrp", "version", _] | ["hsrp", "bfd" | "use-bia"] => true,
             ["description", ..] => {
                 i.description = Some((description_text(&c.key), lines));
                 true
@@ -1073,6 +1073,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             [kind @ ("hsrp" | "vrrp"), n] => {
+                let Ok(group) = n.parse() else {
+                    i.unhandled.push(r.table.report_key(&c.key));
+                    continue;
+                };
                 let kind = if *kind == "hsrp" {
                     FhrpKind::Hsrp
                 } else {
@@ -1080,7 +1084,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 };
                 let mut g = Fhrp {
                     kind,
-                    group: n.parse().unwrap_or(u32::MAX),
+                    group,
                     vip: None,
                     lines,
                 };

@@ -133,6 +133,9 @@ pub struct RouterInput {
     /// neighbours in the state FULL or 2WAY. A process with no entry has no
     /// collected neighbour table.
     pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
+    /// Confirmed neighbor IDs by version and interface from the snapshot.
+    /// These distinguish segments that reuse a prefix in later scenarios.
+    pub interface_peers: BTreeMap<(Version, String), BTreeSet<RouterId>>,
     /// By interface name: the device at the far end of the link of the
     /// port of the interface, when the link join links the port to exactly
     /// 1 routed port of another router. That device is then the only other
@@ -220,6 +223,7 @@ impl RouterInput {
             link_local_spans: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
+            interface_peers: BTreeMap::new(),
             direct: BTreeMap::new(),
             far_ports: BTreeMap::new(),
             added_links: BTreeMap::new(),
@@ -564,6 +568,9 @@ struct Builder<'a> {
     asbrs: BTreeSet<usize>,
     /// The gaps of each area instance and of each AS.
     area_gaps: BTreeMap<usize, Vec<Gap>>,
+    /// A duplicate identity or absent peer affects even the originating router.
+    area_conflicts: BTreeMap<usize, Vec<Gap>>,
+    rejected_peers: BTreeSet<(usize, usize)>,
     as_gaps: BTreeMap<usize, Vec<Gap>>,
     /// The gaps of each AS that stay in the database of each router of the
     /// AS, also of the router of the link-state ID of the gap.
@@ -740,6 +747,8 @@ impl<'a> Builder<'a> {
             link_store: BTreeMap::new(),
             asbrs: BTreeSet::new(),
             area_gaps: BTreeMap::new(),
+            area_conflicts: BTreeMap::new(),
+            rejected_peers: BTreeSet::new(),
             as_gaps: BTreeMap::new(),
             as_wide_gaps: BTreeMap::new(),
             unsettled: Vec::new(),
@@ -954,6 +963,7 @@ impl<'a> Builder<'a> {
                 by_rid.entry((p.version(), rid)).or_default().push(pi);
             }
         }
+        let mut outside = Vec::new();
         let mut hits: Vec<(usize, usize, String)> = Vec::new();
         for (pi, p) in self.procs.iter().enumerate() {
             let Some(rid) = p.rid else { continue };
@@ -997,6 +1007,31 @@ impl<'a> Builder<'a> {
                 } else {
                     same_vrf
                 };
+                if targets.is_empty() {
+                    let mut areas = BTreeMap::<AreaId, u32>::new();
+                    let known = p.ifs.iter().any(|f| {
+                        p.input
+                            .interface_peers
+                            .get(&(p.version(), f.cfg.name.clone()))
+                            .is_some_and(|peers| peers.contains(peer))
+                    });
+                    for f in p.ifs.iter().filter(|f| !f.cfg.passive && !f.cfg.loopback) {
+                        if known
+                            && !p
+                                .input
+                                .interface_peers
+                                .get(&(p.version(), f.cfg.name.clone()))
+                                .is_some_and(|peers| peers.contains(peer))
+                        {
+                            continue;
+                        }
+                        areas
+                            .entry(f.cfg.area)
+                            .and_modify(|cost| *cost = (*cost).min(f.cost))
+                            .or_insert(f.cost);
+                    }
+                    outside.push((pi, *peer, areas));
+                }
                 for q in targets {
                     hits.push((
                         pi,
@@ -1008,8 +1043,25 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        for (pi, peer, areas) in outside {
+            let detail =
+                format!("collected OSPF neighbour {peer} has no router process in the twin");
+            self.note(pi, "ospf-neighbour-outside", detail.clone());
+            for (area, cost) in areas {
+                if let Some(inst) = self.inst(pi, area) {
+                    self.area_conflicts.entry(inst).or_default().push(Gap {
+                        area: Some(area),
+                        lsa_type: LsaType::Router,
+                        lsid: peer,
+                        reach: GapReach::FromCost(cost),
+                        detail: detail.clone(),
+                    });
+                }
+            }
+        }
         let mut out = BTreeSet::new();
         for (pi, q, detail) in hits {
+            self.rejected_peers.extend([(pi, q), (q, pi)]);
             for x in [pi, q] {
                 self.procs[x].left_out = true;
                 out.insert(self.procs[x].key.clone());
@@ -1489,6 +1541,39 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// On a reused prefix, complete neighbor tables can identify disjoint
+    /// LANs even without discovery. Each group must agree on every member.
+    /// Leave inconsistent reports for the contradiction check.
+    fn observed_segments(&self, members: &[Ref]) -> Option<Vec<Vec<Ref>>> {
+        if members.len() < 3 {
+            return None;
+        }
+        let ids: BTreeSet<_> = members.iter().map(|r| self.rid(*r)).collect();
+        if ids.len() != members.len() {
+            return None;
+        }
+        let mut groups = BTreeMap::<BTreeSet<RouterId>, Vec<Ref>>::new();
+        for &r in members {
+            let p = &self.procs[r.0];
+            let seen = p
+                .input
+                .interface_peers
+                .get(&(p.version(), self.iface(r).cfg.name.clone()))
+                .or_else(|| {
+                    p.input
+                        .neighbors
+                        .get(&(p.cfg.vrf.clone(), p.version(), p.cfg.process.clone()))
+                })?;
+            let mut segment: BTreeSet<_> = seen.intersection(&ids).copied().collect();
+            segment.insert(self.rid(r));
+            groups.entry(segment).or_default().push(r);
+        }
+        if groups.len() < 2 || groups.iter().any(|(ids, rows)| ids.len() != rows.len()) {
+            return None;
+        }
+        Some(groups.into_values().collect())
+    }
+
     /// The neighbours of each interface and the designated routers.
     fn adjacencies(&mut self) {
         let (pairs, unsettled, refused) = self.added_link_pairs();
@@ -1537,9 +1622,9 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             }
-            let same_vrf = self.procs[a.0].cfg.vrf == self.procs[b.0].cfg.vrf;
-            let same_prefix = self.iface(a).prefix == self.iface(b).prefix;
-            if !same_vrf || (ver == Version::V3 && !same_prefix) {
+            // A proven routed cable defines a segment even when another
+            // site configures the very same transit prefix and VRF name.
+            if !self.iface(a).cfg.unnumbered && !self.iface(b).cfg.unnumbered {
                 direct_used.insert(a);
                 direct_used.insert(b);
                 direct_pairs.push([a, b]);
@@ -1574,8 +1659,14 @@ impl<'a> Builder<'a> {
                         .get(&(p.version(), f.cfg.name.clone()))
                         .map_or(Segment::Subnet, |(v, d)| Segment::Island(*v, d.clone()))
                 };
+                let vrf = if matches!(segment, Segment::Island(..)) {
+                    // A VRF label has local significance only.
+                    String::new()
+                } else {
+                    p.cfg.vrf.clone()
+                };
                 segments
-                    .entry((p.cfg.vrf.clone(), p.version(), prefix, segment))
+                    .entry((vrf, p.version(), prefix, segment))
                     .or_default()
                     .push((pi, ii));
             }
@@ -1584,12 +1675,14 @@ impl<'a> Builder<'a> {
         // Keep adjacencies within each island and record the missing edges
         // across the whole affected segment.
         let mut mixed = BTreeMap::<_, Vec<Ref>>::new();
-        for ((vrf, version, prefix, segment), members) in &segments {
+        for ((_, version, prefix, segment), members) in &segments {
             if matches!(segment, Segment::Island(..)) {
-                mixed
-                    .entry((vrf.clone(), *version, *prefix))
-                    .or_default()
-                    .extend(members);
+                for &r in members {
+                    mixed
+                        .entry((self.procs[r.0].cfg.vrf.clone(), *version, *prefix))
+                        .or_default()
+                        .push(r);
+                }
             }
         }
         for ((vrf, version, prefix), mut placed) in mixed {
@@ -1659,7 +1752,7 @@ impl<'a> Builder<'a> {
                 .extend(pair);
             next_seg += 1;
         }
-        for ((_, _, prefix, _), members) in segments {
+        for ((_, _, prefix, segment), members) in segments {
             let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
             for r in members {
                 let f = self.iface(r);
@@ -1695,6 +1788,18 @@ impl<'a> Builder<'a> {
                     );
                 }
             }
+            let parts = parts
+                .into_iter()
+                .flat_map(|(key, refs)| {
+                    let split = matches!(segment, Segment::Subnet)
+                        .then(|| self.observed_segments(&refs))
+                        .flatten();
+                    split
+                        .unwrap_or_else(|| vec![refs])
+                        .into_iter()
+                        .map(move |part| (key, part))
+                })
+                .collect::<Vec<_>>();
             for ((area, network, _), refs) in parts {
                 if refs.len() < 2 {
                     continue;
@@ -1978,6 +2083,17 @@ impl<'a> Builder<'a> {
                 "{} is also originated by another process, and the second is left out",
                 lsa.describe(self.procs[pi].version())
             );
+            let reach = match &lsa.body {
+                Body::Summary { prefix, .. } => GapReach::Prefixes(vec![*prefix]),
+                _ => GapReach::All,
+            };
+            self.area_conflicts.entry(inst).or_default().push(Gap {
+                lsa_type: lsa.lsa_type,
+                lsid: lsa.lsid,
+                area: Some(area),
+                reach,
+                detail: detail.clone(),
+            });
             self.note(pi, "ospf-duplicate-lsa", detail);
             return;
         }
@@ -3308,6 +3424,21 @@ impl<'a> Builder<'a> {
             });
             let elected = |r: Ref| Some(r) == dr || Some(r) == bdr;
             for r in others.iter().copied().filter(|r| *r != (pi, ii)) {
+                let remote = &self.procs[r.0];
+                if remote.rid == p.rid
+                    || self.rejected_peers.contains(&(pi, r.0))
+                    || p.input
+                        .direct
+                        .get(&f.cfg.name)
+                        .is_some_and(|d| d != &remote.key.0)
+                    || remote
+                        .input
+                        .direct
+                        .get(&self.iface(r).cfg.name)
+                        .is_some_and(|d| d != &p.key.0)
+                {
+                    continue;
+                }
                 let full = dr.is_none() || elected(r) || elected((pi, ii));
                 let address = match version {
                     Version::V2 => self.iface(r).addr,
@@ -3398,6 +3529,14 @@ impl<'a> Builder<'a> {
             db.gaps.drain(..).partition(|g| Some(g.lsid) == p.rid);
         db.gaps = others;
         db.own_gaps = own;
+        for area in areas {
+            if let Some(gaps) = self
+                .inst(pi, *area)
+                .and_then(|i| self.area_conflicts.get(&i))
+            {
+                db.gaps.extend(gaps.iter().cloned());
+            }
+        }
         if externals
             && normal
             && let Some(gaps) = self.as_wide_gaps.get(&self.as_of(pi))
@@ -3944,8 +4083,8 @@ fn nssa_reachability(
 pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let mut b = Builder::new(routers);
     b.adjacencies();
-    let contradicted = b.check_neighbors();
     b.scopes();
+    let contradicted = b.check_neighbors();
     b.link_gaps();
     b.adjacency_gaps();
     b.originate_intra();
@@ -3966,8 +4105,8 @@ pub fn flooding_domains(
 ) -> Vec<(Option<AreaId>, Vec<ProcessKey>)> {
     let mut b = Builder::new(routers);
     b.adjacencies();
-    b.check_neighbors();
     b.scopes();
+    b.check_neighbors();
     let mut groups = BTreeMap::new();
     for (pi, p) in b.procs.iter().enumerate() {
         groups

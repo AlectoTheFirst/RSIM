@@ -5121,3 +5121,123 @@ interface Ethernet1/8
         }
     }
 }
+
+#[test]
+fn an_hsrp_bfd_line_is_no_group() {
+    for option in ["hsrp bfd", "hsrp use-bia"] {
+        let config = std::str::from_utf8(CONFIG)
+            .unwrap()
+            .replace("  hsrp version 2", &format!("  {option}\n  hsrp version 2"));
+        let e = estate_of(config.as_bytes(), collected());
+        assert!(
+            !has(&e.notes["leaf1"], "4294967295"),
+            "{:?}",
+            e.notes["leaf1"]
+        );
+        let answer = run_reply(
+            &e.builder.build().unwrap(),
+            "192.0.2.130",
+            "192.0.2.10",
+            443,
+        );
+        assert_eq!(only(&answer).0, VerdictKind::Deliver, "{:?}", show(&answer));
+        let (verdict, steps) = only_reply(&answer);
+        assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(&steps, "acl-in/Vlan10 denied"), "{steps:#?}");
+    }
+}
+
+#[test]
+fn a_qos_class_map_and_policy_map_do_not_gate_the_switch() {
+    for qos in [
+        "class-map type qos match-all C1\n  match dscp 46\npolicy-map type qos Q1\n  class C1\n    set qos-group 1\n",
+        "system qos\n  service-policy type network-qos default-nq-policy\n",
+    ] {
+        let t = small(&["B"], qos);
+        let (_, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        let policy = steps
+            .iter()
+            .position(|s| s.starts_with("leaf1/qos-out/Ethernet1/2"));
+        let out = steps
+            .iter()
+            .position(|s| s.starts_with("leaf1/out/Ethernet1/2"));
+        assert!(policy.is_some() && policy < out, "{steps:#?}");
+        assert!(!has(&steps, "not lowered"), "{steps:#?}");
+        let (_, unrelated) = only(&run(
+            &t,
+            "Vlan40",
+            "192.0.2.200",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&unrelated, "admin state not known"), "{unrelated:#?}");
+    }
+}
+
+#[test]
+fn an_uncertain_ace_names_the_unread_member_and_its_source() {
+    use rsim_core::ReasonCode;
+    for (selector, fact, unsupported) in [
+        ("addrgroup G any", "address group G", false),
+        (
+            "192.0.2.0 0.0.255.0 any",
+            "wildcard 192.0.2.0 0.0.255.0",
+            false,
+        ),
+        ("addrgroup G any time-range HOURS", "address group G", true),
+    ] {
+        let config = format!(
+            "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  ip access-group C in\nip access-list C\n  20 permit tcp {selector}\n  30 deny ip any any\n"
+        );
+        let t = estate_of(config.as_bytes(), collected())
+            .builder
+            .build()
+            .unwrap();
+        let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.200", PROTO_TCP, 443);
+        let (kind, steps) = only(&a);
+        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            has(&steps, &format!("rule members not known: {fact}")),
+            "{steps:#?}"
+        );
+        assert_eq!(
+            has(&steps, "match option not supported: time-range"),
+            unsupported
+        );
+        assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(6, 6)));
+        let step = a
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .into_iter()
+            .find(|s| s.function.to_string() == "leaf1/acl-in/Vlan30")
+            .unwrap();
+        assert_eq!(
+            step.reason.code,
+            if unsupported {
+                ReasonCode::UnhandledStanza
+            } else {
+                ReasonCode::MatchUnknown
+            }
+        );
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.200",
+            PROTO_UDP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(&steps, "C/30") && !has(&steps, fact));
+    }
+}

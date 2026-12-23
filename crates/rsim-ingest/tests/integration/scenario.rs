@@ -3272,12 +3272,27 @@ fn the_edited_far_minimum_controls_a_member_failure() {
     let inputs = |min: u8| {
         let mut inputs = lag_inputs(&[1, 4]);
         for input in inputs.iter_mut().take(2) {
-            let Input::Nxos { name, config, sections, .. } = input else { unreachable!() };
-            let mut text = std::str::from_utf8(config).unwrap()
-                .replace("feature ospf\n", "feature ospf\nfeature lacp\nfeature lldp\n")
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let mut text = std::str::from_utf8(config)
+                .unwrap()
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
                 .replace("channel-group 1\n", "channel-group 1 mode active\n");
             if name == "r2" && min > 1 {
-                text = text.replace("interface port-channel1\n", &format!("interface port-channel1\n  lacp min-links {min}\n"));
+                text = text.replace(
+                    "interface port-channel1\n",
+                    &format!("interface port-channel1\n  lacp min-links {min}\n"),
+                );
             }
             *config = text.into_bytes();
             sections.insert("bundle_members".into(), (
@@ -3290,7 +3305,8 @@ fn the_edited_far_minimum_controls_a_member_failure() {
     let change = merge("r2", "interface port-channel1\n  lacp min-links 2\n");
     let down = Layer::link_down("r1:Ethernet1/4").unwrap();
     let build = |min, edits: &[Layer]| {
-        let (e, reused) = delta::held_scenario(inputs(min), &BTreeMap::new(), &BTreeMap::new(), edits).unwrap();
+        let (e, reused) =
+            delta::held_scenario(inputs(min), &BTreeMap::new(), &BTreeMap::new(), edits).unwrap();
         assert!(reused.is_some());
         twin(e)
     };
@@ -3298,12 +3314,57 @@ fn the_edited_far_minimum_controls_a_member_failure() {
     assert_eq!(path(&before).0, ["r1", "r2"]);
     let full = run(&build(2, std::slice::from_ref(&down)), "203.0.113.74");
     assert_eq!(path(&full).0, ["r1", "r3", "r2"]);
-    for edits in [[change.clone(),down.clone()], [down.clone(),change]] {
+    for edits in [[change.clone(), down.clone()], [down.clone(), change]] {
         let t = build(1, &edits);
         let forward = run(&t, "203.0.113.74");
         assert_eq!(path(&forward), path(&full), "{:?}", text(&forward));
         assert_eq!(last_reason(&forward), LAN_EGRESS);
-        assert_eq!(path(&run_from(&t, "r2", "203.0.113.74", "203.0.113.10")).0, ["r2","r3","r1"]);
+        assert_eq!(
+            path(&run_from(&t, "r2", "203.0.113.74", "203.0.113.10")).0,
+            ["r2", "r3", "r1"]
+        );
     }
     delta::same_path(&before, &run(&build(1, &[down]), "203.0.113.74"));
+}
+
+#[test]
+fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() {
+    let build = |admin: Option<&str>| {
+        let mut inputs = lag_inputs(&[1, 4]);
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replacen("  no shutdown\n", "", 1)
+            .into_bytes();
+        if let Some(state) = admin {
+            let section = serde_json::json!({"TABLE_interface":{"ROW_interface":[{"interface":"port-channel1","admin_state":state,"state":state}]}});
+            sections.insert(
+                "interfaces".into(),
+                (section.to_string().into_bytes(), "r1/interfaces".into()),
+            );
+        }
+        inputs
+    };
+    let e = assemble(build(Some("up")));
+    let unhandled = |e: &Estate| {
+        e.notes["r1"]
+            .iter()
+            .any(|s| s.contains("port-channel1") && s.contains("admin state not known"))
+    };
+    assert!(!unhandled(&e), "{:?}", e.notes["r1"]);
+    let row = e.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.64/26")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+    let down = [Layer::link_down("r1:Ethernet1/2").unwrap()];
+    let t = ospf_scenario(build(Some("up")), &down);
+    assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r2"]);
+    assert!(!unhandled(&assemble(build(Some("down")))));
+    assert!(unhandled(&assemble(build(None))));
 }

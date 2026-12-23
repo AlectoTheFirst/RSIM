@@ -656,6 +656,11 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// "Configuring Control Plane Policing"). An empty `control-plane` stanza
 /// is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    // The policy definition cannot affect other interfaces. The QoS
+    // model forwards even when the class and marking are not evaluated.
+    ("class-map ..", Scope::None),
+    ("policy-map ..", Scope::None),
+    ("system qos", Scope::None),
     ("copp ..", Scope::LocalInput),
     ("control-plane/..", Scope::LocalInput),
     ("ip ospf ..", Scope::None),

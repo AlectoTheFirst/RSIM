@@ -702,7 +702,16 @@ pub fn install_with_distances(
     candidates: Vec<Candidate>,
     through_default: impl Into<DefaultRules>,
 ) -> (Fib, BTreeMap<Prefix, u8>) {
-    let (fib, priorities) = install_ranked(candidates, through_default.into(), false);
+    install_with_null_static_distances(candidates, through_default.into(), false)
+}
+
+/// Retain the winning distances under the platform's static recursion rule.
+pub fn install_with_null_static_distances(
+    candidates: Vec<Candidate>,
+    through_default: DefaultRules,
+    static_through_null: bool,
+) -> (Fib, BTreeMap<Prefix, u8>) {
+    let (fib, priorities) = install_ranked(candidates, through_default, static_through_null);
     (
         fib,
         priorities
@@ -718,11 +727,20 @@ pub fn install_with_sources(
     candidates: Vec<Candidate>,
     through_default: impl Into<DefaultRules>,
 ) -> (Fib, BTreeMap<Prefix, InstalledSource>) {
+    install_with_null_static_sources(candidates, through_default.into(), false)
+}
+
+/// Retain the selected sources under the platform's static recursion rule.
+pub fn install_with_null_static_sources(
+    candidates: Vec<Candidate>,
+    through_default: DefaultRules,
+    static_through_null: bool,
+) -> (Fib, BTreeMap<Prefix, InstalledSource>) {
     let mut sources = BTreeMap::new();
     let (fib, _) = install_recording(
         candidates,
-        through_default.into(),
-        false,
+        through_default,
+        static_through_null,
         |p, kind, choice, deps| {
             sources.insert(
                 p,

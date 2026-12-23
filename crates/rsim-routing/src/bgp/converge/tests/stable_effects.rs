@@ -336,3 +336,26 @@ fn tiny_unread_exit_survives_recovery_marks_reuse_and_worker_orders() {
         }
     }
 }
+
+#[test]
+fn equal_routes_of_each_outcome_stay_known() {
+    let (input, _) = tiny_line(["a", "b", "c"], 2);
+    let result = compute(&input, &FlatIgp).unwrap();
+    let mut checked = 0;
+    for group in &result.groups {
+        let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+            continue;
+        };
+        assert_eq!(group.outcome_count(), Some(outcomes.len()));
+        for (at, row) in &outcomes[0].routes {
+            if outcomes
+                .iter()
+                .all(|other| other.routes.get(at) == Some(row))
+            {
+                checked += 1;
+                assert_eq!(result.routes.get(*at).as_deref(), Some(row));
+            }
+        }
+    }
+    assert!(checked > 0);
+}

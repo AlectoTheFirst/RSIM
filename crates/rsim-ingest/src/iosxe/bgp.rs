@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::profile::BGP_DEFAULT_IPV4_UNICAST;
-use crate::bgp::IPV4_UNICAST;
+use crate::bgp::{IPV4_UNICAST, IPV6_UNICAST};
 use crate::bgp_peers::{
     BgpConfig, Confederation, DEFAULT_VRF, LocalAs, Neighbour, Parent, Process, Settings, Sourced,
     Template, Templates, family, parse_asn, peer_of, remote_as, resolve,
@@ -364,6 +364,10 @@ pub fn read(s: &Stanza, read: &mut BTreeSet<u32>, mask: &dyn Fn(&str) -> String)
                 r.read.insert(c.first_line);
                 let (vrf, fam) = af_scope(rest);
                 let ipv4 = fam.as_deref() == Some(IPV4_UNICAST);
+                // A VRF can originate or import routes without a neighbour.
+                if ipv4 || fam.as_deref() == Some(IPV6_UNICAST) {
+                    r.entries.entry(vrf.clone()).or_default();
+                }
                 r.unread_family = fam.is_none().then(|| mask(&rest.join(" ")));
                 for l in c.children() {
                     r.line(l, &vrf, fam.as_deref(), ipv4);

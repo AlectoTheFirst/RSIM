@@ -1927,7 +1927,8 @@ impl L<'_> {
                     .iter()
                     .filter(|(p, _)| {
                         let st = st.interfaces.get(*p);
-                        inactive.contains(p.as_str()) || st.and_then(|s| s.oper_up) == Some(false)
+                        inactive.contains(p.as_str())
+                            || st.and_then(|s| s.oper_up) == Some(false)
                             || st.and_then(|s| s.admin_up) == Some(false)
                     })
                     .map(|(_, n)| *n)
@@ -1936,7 +1937,8 @@ impl L<'_> {
                     .iter()
                     .filter(|(p, _)| {
                         let st = st.interfaces.get(*p);
-                        !inactive.contains(p.as_str()) && st.and_then(|s| s.oper_up) == Some(true)
+                        !inactive.contains(p.as_str())
+                            && st.and_then(|s| s.oper_up) == Some(true)
                             && st.and_then(|s| s.admin_up) == Some(true)
                     })
                     .map(|(_, n)| *n)

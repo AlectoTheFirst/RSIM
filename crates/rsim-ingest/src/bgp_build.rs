@@ -87,6 +87,8 @@ pub struct IgpTable {
     /// The rules of the vendor profile for a next hop whose longest match
     /// is a default route.
     pub through_default: rsim_routing::DefaultRules,
+    /// FRR resolves a recursive static through a discard to another discard.
+    pub static_through_null: bool,
     /// The lowest BGP distance of the platform.
     pub bgp_distance: u8,
     /// The installed routes of `cands` and of the BGP prefixes, after
@@ -156,8 +158,11 @@ impl IgpTable {
     /// Keep the next hops of the previous BGP winners even when the
     /// underlying table has a less preferred route of the same prefix.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
-        let (fib, sources) =
-            rsim_routing::install_with_sources(self.cands.clone(), self.through_default);
+        let (fib, sources) = rsim_routing::install_with_null_static_sources(
+            self.cands.clone(),
+            self.through_default,
+            self.static_through_null,
+        );
         self.plain = fib.entries().into_iter().collect();
         self.plain_sources = sources;
         self.bgp_hops = held
@@ -177,10 +182,14 @@ impl IgpTable {
                 Route::unknown(BGP, format!("bgp route {q}"), Vec::new()),
             )
         }));
-        self.routes = rsim_routing::install(all, self.through_default)
-            .entries()
-            .into_iter()
-            .collect();
+        self.routes = rsim_routing::install_with_null_static(
+            all,
+            self.through_default,
+            self.static_through_null,
+        )
+        .entries()
+        .into_iter()
+        .collect();
     }
 
     /// Longest forwarding match, before BGP next-hop policy. An unresolved
@@ -1192,6 +1201,10 @@ enum ActiveOpen {
 fn active_open(process: &BgpProcess, neighbor: &Neighbor, table: Option<&IgpTable>) -> ActiveOpen {
     match process.platform {
         Some(Platform::FrrTraditional | Platform::FrrDatacenter) => {}
+        // NX-OS performs a connected check for single-hop eBGP.
+        Some(Platform::Nxos)
+            if process.session_kind(neighbor) == SessionKind::Ebgp
+                && neighbor.ebgp_multihop.is_none() => {}
         None => return ActiveOpen::Unknown,
         _ => return ActiveOpen::Allowed,
     }
@@ -1225,9 +1238,7 @@ fn active_open(process: &BgpProcess, neighbor: &Neighbor, table: Option<&IgpTabl
 fn incompatible_as(near: &BgpPeerFact, far: &BgpPeerFact) -> bool {
     use crate::links::AsnValue;
     match (&near.peer_asn.value, &far.local_asn.value) {
-        (AsnValue::Known(want), AsnValue::Known(sent)) => {
-            !want.iter().any(|a| sent.contains(a))
-        }
+        (AsnValue::Known(want), AsnValue::Known(sent)) => !want.iter().any(|a| sent.contains(a)),
         _ => false,
     }
 }
@@ -1704,8 +1715,11 @@ fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> 
             Route::unknown(BGP, "tunnel resolution pending", overlay.spans.clone()),
         )
     }));
-    let (combined, distances) =
-        rsim_routing::install_with_distances(candidates, table.through_default);
+    let (combined, distances) = rsim_routing::install_with_null_static_distances(
+        candidates,
+        table.through_default,
+        table.static_through_null,
+    );
     // Both a static discard and a BGP aggregate install as Null.
     // Retain the origin of settled discards at their winning distance.
     let mut discards = BTreeMap::new();
@@ -1786,7 +1800,10 @@ fn installed(
                     kind != SessionKind::Ebgp,
                 ),
             },
-            RouteState::Unknown(_) => (lowest(), false),
+            RouteState::Unknown(_) => (
+                profile.map_or_else(lowest, |p| result.unknown_distance(at, p)),
+                false,
+            ),
         };
         let prefix = at_key.prefix;
         let key = (at_device.to_string(), at_vrf.to_string());
@@ -1985,6 +2002,38 @@ pub(crate) fn build_round(
                 && let Some(n) = processes[i].neighbors.get_mut(a)
             {
                 n.local_address = Some(local);
+            }
+            // An unpaired peer that cannot send routes must not join two
+            // calculation components or invalidate a working session.
+            if let BgpFar::Device { side, .. } = far
+                && !matches!(side, FarSide::Paired(_))
+                && !f.sessions.iter().any(|r| r.established)
+            {
+                let reason = if f.shutdown == Some(true) {
+                    Some("neighbor administratively shut down")
+                } else if matches!(side, FarSide::Absent { read: true }) {
+                    Some("no configured or dynamic neighbor at the far end")
+                } else {
+                    None
+                };
+                let end = SessionEnd {
+                    device: d.clone(),
+                    vrf: f.vrf.clone(),
+                    neighbor: *a,
+                };
+                if let Some(why) = reason {
+                    mark(
+                        &mut changed,
+                        &[&end],
+                        crate::control::SessionState::Down,
+                        why,
+                    );
+                    continue;
+                }
+                if let Some(state) = not_established(f) {
+                    collected_down.push((end, state));
+                    continue;
+                }
             }
             // An Established transport demonstrates that its configured
             // TTL sufficed at collection. It says nothing about a new path.
@@ -2531,7 +2580,16 @@ pub(crate) fn build_round(
                     asn: n.remote_as,
                     kind,
                 };
-                let next_hop = r.next_hop.filter(|h| !h.is_unspecified()).or(Some(nh));
+                let Some(next_hop) = r.next_hop.filter(|h| !h.is_unspecified()) else {
+                    // A route reflector or third-party next hop can differ
+                    // from the session address. Preserve that missing fact.
+                    restricted
+                        .entry((i, r.prefix, nh))
+                        .or_default()
+                        .push(("next hop not collected", &r.span));
+                    continue;
+                };
+                let next_hop = Some(next_hop);
                 let as_path = r.as_path.clone().unwrap_or_default();
                 let mut path = BgpPath::new(peer, next_hop, as_path);
                 if let Some(o) = r.origin {
@@ -3073,6 +3131,21 @@ pub(crate) fn build_round(
                     &ends,
                     crate::control::SessionState::Down,
                     "AS mismatch",
+                );
+                return false;
+            }
+            if ends.iter().all(|end| {
+                let key = (end.device.clone(), end.vrf.clone());
+                let p = &processes[index[&key]];
+                p.platform == Some(Platform::Nxos)
+                    && active_open(p, &p.neighbors[&end.neighbor], igp.get(&key))
+                        == ActiveOpen::Blocked(OpenGate::Connected)
+            }) {
+                mark(
+                    &mut changed,
+                    &ends,
+                    crate::control::SessionState::Down,
+                    "single-hop eBGP requires connected reachability",
                 );
                 return false;
             }
@@ -3710,9 +3783,10 @@ pub(crate) fn build_round(
                 && let Some(base) = sc.base
                 && !sc.down_addresses.contains_key(&p.device)
                 && !sc.uncertain_addresses.contains_key(&p.device)
-                && !sc.sessions.iter().any(|e| {
-                    e.device == p.device && e.vrf == p.vrf && e.neighbor == peer
-                })
+                && !sc
+                    .sessions
+                    .iter()
+                    .any(|e| e.device == p.device && e.vrf == p.vrf && e.neighbor == peer)
                 && let Some(old) = was.get(&(p.device.as_str(), p.vrf.as_str()))
                 && let Some(before) = old.neighbors.get(&peer)
                 && !before.shutdown

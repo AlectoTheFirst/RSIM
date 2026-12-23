@@ -1174,3 +1174,78 @@ fn the_decision_stage_reads_multipath_limits_from_the_nlri_family() {
         }
     }
 }
+
+#[test]
+fn a_dominant_path_with_no_graceful_shutdown_is_best() {
+    let mut a = ebgp("192.0.2.1", &[64500]);
+    let mut b = ebgp("192.0.2.2", &[64501]);
+    let c = ebgp("192.0.2.3", &[64502]);
+    a.local_pref = Some(300);
+    b.local_pref = Some(200);
+    b.communities
+        .insert(rsim_routing::bgp::Community::GRACEFUL_SHUTDOWN);
+    let mut paths = [a, b, c];
+    for _ in 0..3 {
+        let result = best_of(&paths, &BgpOptions::default(), Platform::Nxos);
+        let Decision::Best { best, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(paths[best].next_hop, Some(ip("192.0.2.1")));
+        paths.rotate_left(1);
+    }
+}
+
+#[test]
+fn frr_confederation_external_paths_use_the_external_limit() {
+    let c = ["192.0.2.1", "192.0.2.2"].map(|a| path(SessionKind::ConfedEbgp, a, &[64500]));
+    let options = BgpOptions {
+        maximum_paths_ebgp: Some(2),
+        maximum_paths_ibgp: Some(1),
+        compare_routerid: true,
+        ..Default::default()
+    };
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let result = best_of(&c, &options, platform);
+        let Decision::Best { multipath, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(multipath, [0, 1]);
+    }
+}
+
+#[test]
+fn frr_multipath_cut_at_the_limit_is_unknown_when_the_release_rules_differ() {
+    let mut c = ["192.0.2.30", "192.0.2.20", "192.0.2.10"].map(|a| ibgp(a, &[64500]));
+    for (p, id) in c.iter_mut().zip(["192.0.2.1", "192.0.2.2", "192.0.2.3"]) {
+        p.peer.router_id = Some(v4(id));
+    }
+    let decide = |limit| {
+        best_of(
+            &c,
+            &BgpOptions {
+                maximum_paths_ibgp: Some(limit),
+                ..Default::default()
+            },
+            Platform::FrrTraditional,
+        )
+    };
+    assert!(matches!(decide(2), Decision::Unknown(u) if u.reason == Reason::VendorRuleNotKnown));
+    assert!(matches!(decide(3), Decision::Best { multipath, .. } if multipath.len() == 3));
+    assert!(matches!(decide(1), Decision::Best { best: 0, .. }));
+}
+
+#[test]
+fn a_leading_as_set_belongs_to_the_internal_med_group_on_xr_and_nxos() {
+    let mut paths = [ibgp("192.0.2.1", &[]), ibgp("192.0.2.2", &[])];
+    for (p, med) in paths.iter_mut().zip([20, 10]) {
+        p.as_path.segments.push(AsSegment {
+            kind: SegmentKind::Set,
+            asns: vec![Asn(64500), Asn(64501)],
+        });
+        p.med = Some(med);
+    }
+    for platform in [Platform::Iosxr, Platform::Nxos] {
+        let d = best_of(&paths, &BgpOptions::default(), platform);
+        assert!(matches!(d, Decision::Best { best: 1, .. }), "{d:?}");
+    }
+}

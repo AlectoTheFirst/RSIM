@@ -3461,7 +3461,12 @@ fn a_port_with_lldp_and_cdp_rows_needs_the_reply_of_a_protocol_that_the_far_devi
         a.neighbours.push(lldp);
         let (links, notes) = peers(&devices);
         assert!(links.is_empty(), "{name}: {links:?}");
-        assert!(notes.iter().any(|n| n.contains("p1: link not reported back")), "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("p1: link not reported back")),
+            "{notes:?}"
+        );
         devices.get_mut("b").unwrap().neighbour_section = false;
         assert_eq!(peers(&devices).0.len(), 2);
     }
@@ -3483,7 +3488,11 @@ fn a_short_name_of_2_devices_gives_a_note_and_no_seen_record() {
     ]);
     let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
     assert!(j.seen.is_empty());
-    assert!(j.notes["sw1"].iter().any(|n| n.contains("core1 on more than one device")));
+    assert!(
+        j.notes["sw1"]
+            .iter()
+            .any(|n| n.contains("core1 on more than one device"))
+    );
 }
 
 #[test]
@@ -3491,16 +3500,56 @@ fn a_vpc_link_with_an_end_that_is_not_lowered_gives_a_note() {
     let mut c = device(
         "c",
         &[("cpo", "00:00:5e:00:53:30")],
-        &[("cpo", Some("a"), "po10", None), ("cpo", Some("b"), "po10", None)],
+        &[
+            ("cpo", Some("a"), "po10", None),
+            ("cpo", Some("b"), "po10", None),
+        ],
         true,
     );
     c.entries.remove("cpo");
     let devices = BTreeMap::from([
-        ("a".into(), vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11")),
-        ("b".into(), vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21")),
+        (
+            "a".into(),
+            vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11"),
+        ),
+        (
+            "b".into(),
+            vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21"),
+        ),
         ("c".into(), c),
     ]);
     let (links, notes) = peers(&devices);
     assert!(!links.contains_key("c:cpo"));
-    assert!(notes.iter().any(|n| n.contains("cpo: link end not a lowered port")), "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("cpo: link end not a lowered port")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn the_vyos_via_field_selects_the_comparable_far_table() {
+    for via in ["CDPv2", "CDPv1", "CDP", "LLDP"] {
+        let mut r = device("edge", &[("eth1", "00:00:5e:00:53:11")], &[], true);
+        let mut sw = device("core", &[("q1", "00:00:5e:00:53:12")], &[], true);
+        sw.neighbour_protocols.insert("cdp");
+        let text = serde_json::json!({"lldp":[{"interface":[{
+            "name":"eth1", "via":via,
+            "chassis":[{"id":[{"type":"local","value":"core"}],"name":[{"value":"core"}]}],
+            "port":[{"id":[{"type":"ifname","value":"q1"}]}]
+        }]}]});
+        r.neighbours = rsim_ingest::vyos::lldp::read_with_protocols(
+            text.to_string().as_bytes(),
+            "site/edge/lldp@b1",
+            &mut r.discovery_via,
+        )
+        .unwrap();
+        assert_eq!(
+            r.neighbours[0].span,
+            SourceSpan::row("site/edge/lldp@b1", 1)
+        );
+        let devices = BTreeMap::from([("edge".to_string(), r), ("core".to_string(), sw)]);
+        assert_eq!(peers(&devices).0.is_empty(), via != "LLDP", "{via}");
+    }
 }

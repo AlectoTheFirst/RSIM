@@ -710,6 +710,7 @@ mod tests {
             control,
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }

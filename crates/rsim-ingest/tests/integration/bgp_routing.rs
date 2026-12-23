@@ -3971,7 +3971,7 @@ Total entries displayed: 1
 }
 
 #[test]
-fn same_position_observation_expires_when_an_unrelated_session_changes() {
+fn same_position_observation_survives_when_an_unrelated_session_changes() {
     use rsim_routing::bgp::{Convergence, Reason, RouteKey, RouteState};
     let prefix = "198.51.100.128/25";
     let key = RouteKey::unicast(prefix.parse().unwrap());
@@ -4062,9 +4062,17 @@ fn same_position_observation_expires_when_an_unrelated_session_changes() {
     check(&snapshot, true);
     let twin = snapshot.builder.build().unwrap();
     let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let withdrawn = scenario_of(
+        devices.clone(),
+        &tables,
+        &["session-down bgp n1 default 203.0.113.5"],
+    ).unwrap();
+    let b = withdrawn.bgp_routing.as_ref().unwrap();
+    assert!(!b.input.observed.iter().any(|o| o.device == "n1" && o.key == key));
+    assert!(!b.input.seeds.iter().any(|seed| seed.neighbor == ip("203.0.113.5")));
     for (layer, observed) in [
         ("ospf-cost x2:TenGigE0/0/0/0 10", true),
-        ("session-down bgp x1 default 192.0.2.2", false),
+        ("session-down bgp x1 default 192.0.2.2", true),
     ] {
         let layers = [Layer::parse(layer).unwrap()];
         let full =
@@ -7622,4 +7630,35 @@ fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
             .iter()
             .any(|s| s.layer && s.cause.contains("transport"))
     );
+}
+
+#[test]
+fn the_igp_view_of_an_frr_router_installs_a_static_route_through_a_discard_route() {
+    use serde_json::json;
+    let config = json!({
+        "interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}},
+        "protocols":{
+            "static":{"route":{
+                "198.51.100.0/24":{"blackhole":{}},
+                "203.0.113.0/24":{"next-hop":{"198.51.100.1":{}}}
+            }},
+            "bgp":{
+                "system-as":"64501","parameters":{"router-id":"192.0.2.1"},
+                "address-family":{"ipv4-unicast":{"network":{"203.0.113.0/24":{}}}}
+            }
+        }
+    });
+    let estate = assemble(vec![Input::Vyos {
+        name: "v".into(),
+        file: "v/config".into(),
+        config: config.to_string().into_bytes(),
+        collected: Collected::default(),
+    }]);
+    let table = &estate.bgp_routing.as_ref().unwrap().igp[&pair("v", "default")];
+    let route = "203.0.113.0/24".parse().unwrap();
+    let resolver = "198.51.100.0/24".parse().unwrap();
+    assert_eq!(table.plain[&resolver].kind, RouteKind::Null);
+    assert_eq!(table.plain[&route].kind, RouteKind::Null);
+    assert_eq!(table.has_route(route), Some(true));
+    assert_eq!(table.plain_sources[&route].kind, RouteKind::Null);
 }

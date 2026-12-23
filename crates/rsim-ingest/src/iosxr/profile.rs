@@ -451,6 +451,10 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/security/79x/b-system-security-cg-cisco8000-79x/implementing-management-plane-protection.html).
 /// An empty `control-plane` is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    // The policy definition cannot affect other interfaces. The QoS
+    // model forwards even when the class and marking are not evaluated.
+    ("class-map ..", Scope::None),
+    ("policy-map ..", Scope::None),
     ("lpts ..", Scope::LocalInput),
     ("control-plane/..", Scope::LocalInput),
     ("bfd ..", Scope::None),

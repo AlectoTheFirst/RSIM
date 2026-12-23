@@ -34,6 +34,7 @@ export type UniqueOut = S["UniqueOut"];
 /** One header field value of the JSON output. */
 export type FieldValue =
   | { known: string | number }
+  | { translated: string }
   | { in: unknown[] }
   | "unknown"
   | "absent"

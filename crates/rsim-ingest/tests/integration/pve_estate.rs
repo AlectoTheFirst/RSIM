@@ -175,6 +175,7 @@ fn collected() -> Collected {
         route_vrfs_ipv6: Default::default(),
         unread_routes: Vec::new(),
         unread_rows: Vec::new(),
+        ..Default::default()
     }
 }
 

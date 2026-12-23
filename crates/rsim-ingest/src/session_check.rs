@@ -69,7 +69,7 @@ const NOT_KNOWN: &str = "the result of the filters is not known";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BfdScope {
     BgpNeighbor(IpAddr),
-    OspfInterface(String),
+    OspfInterface { name: String, ipv4: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,7 +436,7 @@ impl Check<'_> {
             stateless: now.drops.iter().all(stateless),
             base: base.kind,
             now: now.kind,
-            touched: at.is_empty() || !devices.is_empty(),
+            touched: !devices.is_empty(),
             devices,
         }
     }
@@ -767,8 +767,20 @@ impl Check<'_> {
         let (at_x, at_y) = (at(x), at(y));
         match self.bfd_changed(
             [
-                (&x.device, BfdScope::OspfInterface(x.interface.clone())),
-                (&y.device, BfdScope::OspfInterface(y.interface.clone())),
+                (
+                    &x.device,
+                    BfdScope::OspfInterface {
+                        name: x.interface.clone(),
+                        ipv4: x.address.is_ipv4(),
+                    },
+                ),
+                (
+                    &y.device,
+                    BfdScope::OspfInterface {
+                        name: y.interface.clone(),
+                        ipv4: y.address.is_ipv4(),
+                    },
+                ),
             ],
             [(&x.device, x.address), (&y.device, y.address)],
             [&at_y, &at_x],

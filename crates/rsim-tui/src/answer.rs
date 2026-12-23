@@ -259,8 +259,13 @@ fn results(
                 kind: kind.clone(),
                 // A complete path list already shows every outcome. A cut
                 // or an unlisted outcome needs the full set in the summary.
-                verdict_kinds: if cut.is_some() || overflow
-                    || p.result.verdict_kinds.iter().any(|k| !branches.iter().any(|b| b.kind == *k)) {
+                verdict_kinds: if cut.is_some()
+                    || overflow
+                    || p.result
+                        .verdict_kinds
+                        .iter()
+                        .any(|k| !branches.iter().any(|b| b.kind == *k))
+                {
                     p.result.verdict_kinds.clone()
                 } else {
                     Vec::new()
@@ -664,6 +669,9 @@ pub fn field_text(name: &str, v: &Value) -> FieldText {
         Value::String(s) if s == "unknown" => FieldText::NotKnown,
         Value::String(s) => FieldText::Text(s.clone()),
         Value::Object(m) => {
+            if let Some(prefix) = m.get("translated").and_then(Value::as_str) {
+                return FieldText::Text(format!("translated to {prefix}"));
+            }
             if let Some(k) = m.get("known") {
                 return FieldText::Text(one(k));
             }
@@ -845,11 +853,17 @@ mod path_summary_tests {
                     verdict_kinds: vec!["deliver".into(), other.into()],
                 },
             };
-            let cut = Some(BranchesCutJson { listed: 0, total: 2 });
+            let cut = Some(BranchesCutJson {
+                listed: 0,
+                total: 2,
+            });
             let row = &results(&[part], &[], cut, None, Some(0))[0];
             assert_eq!(row.kind, "depends_on_path");
             let label = row.label();
-            assert!(label.contains("deliver") && label.contains(other), "{label}");
+            assert!(
+                label.contains("deliver") && label.contains(other),
+                "{label}"
+            );
         }
     }
 }

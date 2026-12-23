@@ -54,6 +54,17 @@ pub struct SectionEntry {
     pub collected_at: Option<u64>,
 }
 
+impl SectionEntry {
+    /// A partial extract retains usable rows. The collector withholds the
+    /// change hash so a later complete answer cannot reuse the partial one.
+    pub fn partial(&self) -> bool {
+        self.status == SectionStatus::Fresh
+            && self.blob.is_some()
+            && self.change_hash.is_none()
+            && self.class != Class::Volatile
+    }
+}
+
 /// The rows of one device in one table file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableRef {

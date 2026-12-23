@@ -1081,3 +1081,29 @@ async fn unselected_rows_cannot_supply_a_positive_unicast_count() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_readable_path_count_mismatch_reports_both_counts() {
+    use serde_json::json;
+    let mut e = env();
+    let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+    rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] = json!([
+        {"ipprefix":"203.0.113.0/24","ucast-nhops":2,"TABLE_path":{"ROW_path":[
+            {"ubest":true,"ifname":"Null0","clientname":"static"},
+            {"ubest":false,"ifname":"Ethernet1/2","clientname":"static"}
+        ]}}
+    ]);
+    set(&e.t, "rib", &rib.to_string());
+    let report = e.c.run_cycle().await.unwrap();
+    let (code, why, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
+    assert_eq!(code, rsim_core::ReasonCode::IncompleteTable);
+    assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+    let detail = "ucast-nhops 2, selected ROW_path count 1";
+    assert!(why.contains(detail), "{why}");
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, d)| s == "rib" && d.contains(detail))
+    );
+}

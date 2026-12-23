@@ -1001,28 +1001,57 @@ fn each_vpc_alternative_has_only_its_own_neighbour_proof() {
 }
 
 fn paired_inputs() -> Vec<Input> {
-    let o = Opts { hsrp: false, ..Opts::default() };
+    let o = Opts {
+        hsrp: false,
+        ..Opts::default()
+    };
     let mut inputs = Vec::new();
     for (name, addr, peer, far, mac) in [
-        ("vpca","192.0.2.2","vpcb","Ethernet1/1","00:00:5e:00:53:1a"),
-        ("vpcb","192.0.2.3","vpca","Ethernet1/2","00:00:5e:00:53:1b"),
+        (
+            "vpca",
+            "192.0.2.2",
+            "vpcb",
+            "Ethernet1/1",
+            "00:00:5e:00:53:1a",
+        ),
+        (
+            "vpcb",
+            "192.0.2.3",
+            "vpca",
+            "Ethernet1/2",
+            "00:00:5e:00:53:1b",
+        ),
     ] {
         inputs.push(Input::Nxos {
             name: name.into(),
-            config: leaf(name,addr,&o).into_bytes(),
+            config: leaf(name, addr, &o).into_bytes(),
             file: format!("{name}/config"),
             collected: Collected {
                 routes: vec![route(name)],
-                links: vec![link(name,"Vlan10",mac)],
-                neighbours: vec![arp(name,"Vlan10","192.0.2.40",HOST,0),arp(name,"Vlan10","192.0.2.41",ORPHAN,1),arp(name,"Vlan10","192.0.2.43",LOOPED,2)],
+                links: vec![link(name, "Vlan10", mac)],
+                neighbours: vec![
+                    arp(name, "Vlan10", "192.0.2.40", HOST, 0),
+                    arp(name, "Vlan10", "192.0.2.41", ORPHAN, 1),
+                    arp(name, "Vlan10", "192.0.2.43", LOOPED, 2),
+                ],
                 macs: vec![
-                    mac_row(name,HOST,"Po20",0),
-                    mac_row(name,ORPHAN, if name == "vpca" {"Eth1/5"} else {"Po1"},1),
-                    mac_row(name,LOOPED,if name == "vpca" {"Po20"} else {"Po1"},2)
+                    mac_row(name, HOST, "Po20", 0),
+                    mac_row(
+                        name,
+                        ORPHAN,
+                        if name == "vpca" { "Eth1/5" } else { "Po1" },
+                        1,
+                    ),
+                    mac_row(name, LOOPED, if name == "vpca" { "Po20" } else { "Po1" }, 2),
                 ],
                 ..Collected::default()
             },
-            sections: sections(name,&[("Eth1/53",peer,"Ethernet1/53"),("Eth1/20","acc1",far)],UP,&[("vpc",vpc_section())])
+            sections: sections(
+                name,
+                &[("Eth1/53", peer, "Ethernet1/53"), ("Eth1/20", "acc1", far)],
+                UP,
+                &[("vpc", vpc_section())],
+            ),
         });
     }
     inputs.push(Input::Nxos {
@@ -1031,21 +1060,37 @@ fn paired_inputs() -> Vec<Input> {
         file: "acc1/config".into(),
         collected: Collected {
             macs: vec![
-                mac_row("acc1",HOST,"Eth1/3",0),
-                mac_row("acc1",ORPHAN,"Po30",1),
-                mac_row("acc1",LOOPED,"Eth1/3",2)
+                mac_row("acc1", HOST, "Eth1/3", 0),
+                mac_row("acc1", ORPHAN, "Po30", 1),
+                mac_row("acc1", LOOPED, "Eth1/3", 2),
             ],
             ..Collected::default()
         },
-        sections: sections("acc1", &[("Eth1/1","vpca","Ethernet1/20"),("Eth1/2","vpcb","Ethernet1/20")],
-            &["port-channel30","Ethernet1/1","Ethernet1/2","Ethernet1/3"], &[]),
+        sections: sections(
+            "acc1",
+            &[
+                ("Eth1/1", "vpca", "Ethernet1/20"),
+                ("Eth1/2", "vpcb", "Ethernet1/20"),
+            ],
+            &[
+                "port-channel30",
+                "Ethernet1/1",
+                "Ethernet1/2",
+                "Ethernet1/3",
+            ],
+            &[],
+        ),
     });
     inputs
 }
 
 fn cut_vpc(inputs: Vec<Input>, edits: &[&str]) -> Estate {
-    let layers: Vec<_> = edits.iter().map(|edit| rsim_ingest::scenario::Layer::parse(edit).unwrap()).collect();
-    rsim_test_support::delta::assemble_scenario(inputs,&BTreeMap::new(),&BTreeMap::new(),&layers).unwrap()
+    let layers: Vec<_> = edits
+        .iter()
+        .map(|edit| rsim_ingest::scenario::Layer::parse(edit).unwrap())
+        .collect();
+    rsim_test_support::delta::assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .unwrap()
 }
 
 #[test]
@@ -1058,10 +1103,24 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
         e.links.get(&port).cloned().unwrap_or_default()
     };
     assert_eq!(legs(&[]).len(), 2);
-    for (lost, kept) in [(a,"vpcb"),(b,"vpca"),("device-down vpca","vpcb"),("device-down vpcb","vpca")] {
-        assert_eq!(legs(&[lost]), [(kept.into(),"port-channel20".into())], "{lost}");
+    for (lost, kept) in [
+        (a, "vpcb"),
+        (b, "vpca"),
+        ("device-down vpca", "vpcb"),
+        ("device-down vpcb", "vpca"),
+    ] {
+        assert_eq!(
+            legs(&[lost]),
+            [(kept.into(), "port-channel20".into())],
+            "{lost}"
+        );
     }
-    for both in [[a,b],[b,a],["device-down vpca","device-down vpcb"],["device-down vpcb","device-down vpca"]] {
+    for both in [
+        [a, b],
+        [b, a],
+        ["device-down vpca", "device-down vpcb"],
+        ["device-down vpcb", "device-down vpca"],
+    ] {
         let e = cut_vpc(paired_inputs(), &both);
         assert!(!e.links.contains_key(&port), "{both:?}");
         assert!(!e.bridge_ports.contains_key(&port), "{both:?}");
@@ -1071,29 +1130,45 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
 
 #[test]
 fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
-    let t = cut_vpc(paired_inputs(), &["link-down vpcb:port-channel20"]).builder.build().unwrap();
-    let all: Vec<_> = routed_by_b(&t,"192.0.2.43").into_iter().flat_map(|branch| branch.1).collect();
+    let t = cut_vpc(paired_inputs(), &["link-down vpcb:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let all: Vec<_> = routed_by_b(&t, "192.0.2.43")
+        .into_iter()
+        .flat_map(|branch| branch.1)
+        .collect();
     assert!(!has(&all, "vpc/loop"), "{all:#?}");
-    assert!(has(&all,"vpca/port/port-channel20/out"),"{all:#?}");
+    assert!(has(&all, "vpca/port/port-channel20/out"), "{all:#?}");
 
-    let t = cut_vpc(paired_inputs(), &["link-down vpca:port-channel20"]).builder.build().unwrap();
-    let branches = show(&run(&t,"192.0.2.41"));
+    let t = cut_vpc(paired_inputs(), &["link-down vpca:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let branches = show(&run(&t, "192.0.2.41"));
     assert_eq!(branches.len(), 1, "{branches:#?}");
     assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
-    assert!(has(&branches[0].1, "vpcb/port/port-channel1/out"), "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "vpcb/port/port-channel1/out"),
+        "{branches:#?}"
+    );
 }
 
 #[test]
 fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
-    let o = Opts { hsrp: false, ..Opts::default() };
+    let o = Opts {
+        hsrp: false,
+        ..Opts::default()
+    };
     let mut inputs = Vec::new();
     for (n, name, peer, left, right, remote, domain) in [
-        (2,"a1","a2","b1","b2","Ethernet1/20","10"),
-        (3,"a2","a1","b1","b2","Ethernet1/21","10"),
-        (4,"b1","b2","a1","a2","Ethernet1/20","11"),
-        (5,"b2","b1","a1","a2","Ethernet1/21","11"),
+        (2, "a1", "a2", "b1", "b2", "Ethernet1/20", "10"),
+        (3, "a2", "a1", "b1", "b2", "Ethernet1/21", "10"),
+        (4, "b1", "b2", "a1", "a2", "Ethernet1/20", "11"),
+        (5, "b2", "b1", "a1", "a2", "Ethernet1/21", "11"),
     ] {
-        let mut cfg = leaf(name, &format!("192.0.2.{n}"), &o).replace("vpc domain 10", &format!("vpc domain {domain}"));
+        let mut cfg = leaf(name, &format!("192.0.2.{n}"), &o)
+            .replace("vpc domain 10", &format!("vpc domain {domain}"));
         cfg.push_str("interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  channel-group 20 mode active\n  no shutdown\n");
         let vpc = vpc_section().replace("\"10\"", &format!("\"{domain}\""));
         let mut up = UP.to_vec();
@@ -1103,14 +1178,28 @@ fn the_4_member_cables_of_a_double_sided_vpc_join_both_pairs() {
             config: cfg.into_bytes(),
             file: format!("{name}/config"),
             collected: Collected::default(),
-            sections: sections(name, &[("Eth1/53",peer,"Ethernet1/53"),("Eth1/20",left,remote),("Eth1/21",right,remote)], &up, &[("vpc",&vpc)]),
+            sections: sections(
+                name,
+                &[
+                    ("Eth1/53", peer, "Ethernet1/53"),
+                    ("Eth1/20", left, remote),
+                    ("Eth1/21", right, remote),
+                ],
+                &up,
+                &[("vpc", &vpc)],
+            ),
         });
     }
-    let ch = |name: &str| (name.to_string(),"port-channel20".to_string());
+    let ch = |name: &str| (name.to_string(), "port-channel20".to_string());
     let e = assemble(inputs);
-    for (local, far) in [(["a1","a2"], ["b1","b2"]), (["b1","b2"],["a1","a2"])] {
+    for (local, far) in [(["a1", "a2"], ["b1", "b2"]), (["b1", "b2"], ["a1", "a2"])] {
         for name in local {
-            assert_eq!(e.links.get(&ch(name)), Some(&far.map(ch).to_vec()), "{name}: {:?}",e.notes);
+            assert_eq!(
+                e.links.get(&ch(name)),
+                Some(&far.map(ch).to_vec()),
+                "{name}: {:?}",
+                e.notes
+            );
         }
     }
 }

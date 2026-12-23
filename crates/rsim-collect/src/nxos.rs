@@ -948,12 +948,17 @@ fn selected_path(path: &Value) -> bool {
     text(path, "ubest").is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1")
 }
 
-fn unread_paths(prefix: &Value) -> bool {
+fn path_problem(prefix: &Value) -> Option<String> {
     let paths = rows(prefix, "path");
-    (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
-        || (number(prefix, &["ucast-nhops"])
-            .is_some_and(|n| n > paths.iter().filter(|p| selected_path(p)).count() as u64))
+    if (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
         || paths.iter().any(|path| !path.is_object())
+    {
+        return Some("unreadable ROW_path".into());
+    }
+    let expected = number(prefix, &["ucast-nhops"])?;
+    let count = paths.iter().filter(|p| selected_path(p)).count();
+    (expected > count as u64)
+        .then(|| format!("ucast-nhops {expected}, selected ROW_path count {count}"))
 }
 
 fn rib_rows<'a>(parent: &'a Value, table: &str) -> Result<&'a [Value], String> {
@@ -988,11 +993,8 @@ fn validate_rib(v: &Value) -> Result<(), String> {
             for p in rib_rows(af, "prefix")? {
                 let prefix = route_prefix(p)
                     .ok_or_else(|| format!("vrf {}: a route has no prefix", vrf(vr)))?;
-                if unread_paths(p) {
-                    return Err(format!(
-                        "VRF {}, route {prefix} has an unreadable ROW_path",
-                        vrf(vr)
-                    ));
+                if let Some(why) = path_problem(p) {
+                    return Err(format!("VRF {}, route {prefix}: {why}", vrf(vr)));
                 }
             }
         }
@@ -1031,7 +1033,7 @@ fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
                 let Some(prefix) = route_prefix(p) else {
                     continue;
                 };
-                if partial && unread_paths(p) {
+                if partial && path_problem(p).is_some() {
                     continue;
                 }
                 for path in rows(p, "path") {

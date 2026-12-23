@@ -526,6 +526,7 @@ fn packets(p: &PacketSetJson) -> String {
 fn field<T: std::fmt::Display>(f: &FieldJson<T>) -> String {
     match f {
         FieldJson::Known(v) => v.to_string(),
+        FieldJson::Translated(prefix) => format!("translated to {prefix}"),
         FieldJson::In(vs) => {
             let items: Vec<String> = vs
                 .iter()
@@ -560,6 +561,7 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
     fn pick<T: std::fmt::Display>(c: &FieldJson<T>, o: &FieldJson<T>) -> String {
         match c {
             FieldJson::Original => field(o),
+            FieldJson::Translated(prefix) => format!("{} mapped to {prefix}", field(o)),
             c => field(c),
         }
     }
@@ -670,8 +672,12 @@ mod path_summary_tests {
         let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
         let mut a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
         // Keep the listed paths identical while changing the unlisted outcome.
-        for (kind, word) in [(VerdictKind::Drop, "drop"), (VerdictKind::Unknown, "unknown")] {
-            a.summary[0].summary = rsim_engine::Summary::DependsOnPath([VerdictKind::Deliver, kind].into());
+        for (kind, word) in [
+            (VerdictKind::Drop, "drop"),
+            (VerdictKind::Unknown, "unknown"),
+        ] {
+            a.summary[0].summary =
+                rsim_engine::Summary::DependsOnPath([VerdictKind::Deliver, kind].into());
             let rendered = AnswerJson::new(&a);
             assert_eq!(rendered.branches_cut.unwrap().listed, 1024);
             assert_eq!(rendered.summary[0].result.verdict_kinds, ["deliver", word]);

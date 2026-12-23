@@ -429,16 +429,20 @@ pub fn of_snapshot(
     for (name, m) in &snap.devices {
         let mut s = Sections::new();
         for section in sections(&m.vendor) {
-            if let Some(b) = m
-                .section(section)
-                .filter(|e| e.status == SectionStatus::Fresh)
-                .and_then(|e| e.blob)
+            if let Some(entry) = m.section(section)
+                && let Some(b) = entry.blob
             {
                 let short: String = b.to_string().chars().take(12).collect();
-                s.insert(
-                    (*section).to_string(),
-                    (store.read_blob(&b)?, format!("{name}/{section}@{short}")),
-                );
+                let file = format!("{name}/{section}@{short}");
+                let source = match entry.status {
+                    SectionStatus::Fresh => file,
+                    SectionStatus::Old { .. } => match entry.collected_at {
+                        Some(ms) => format!("{file} (stale, collected at {ms} ms UTC)"),
+                        None => format!("{file} (stale, collection time unavailable)"),
+                    },
+                    _ => continue,
+                };
+                s.insert((*section).to_string(), (store.read_blob(&b)?, source));
             }
         }
         out.extend(device(

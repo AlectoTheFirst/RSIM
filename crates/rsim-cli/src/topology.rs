@@ -84,10 +84,12 @@ fn device_nodes(t: &Loaded) -> BTreeMap<String, TopoNode> {
             if any.is::<TransportLookup>() {
                 networks.insert(d.to_string());
             }
-            if any
-                .downcast_ref::<Egress>()
-                .is_some_and(|e| e.exit.is_some() && e.links.iter().all(|l| l.peer.is_none()))
-            {
+            if any.downcast_ref::<Egress>().is_some_and(|e| {
+                e.exit
+                    .as_ref()
+                    .is_some_and(rsim_functions::ExitMark::has_exit)
+                    && e.links.iter().all(|l| l.peer.is_none())
+            }) {
                 edges.insert(d.to_string());
             }
             if any.is::<RouteLookup>() {
@@ -1279,6 +1281,7 @@ mod tests {
             control: Default::default(),
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }
@@ -1332,6 +1335,7 @@ mod tests {
             control: Default::default(),
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }

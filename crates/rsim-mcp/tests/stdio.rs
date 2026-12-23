@@ -676,16 +676,76 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
+fn safe_section_and_rule_diagnostics_reach_stdio() {
+    let dir = empty_dir("safe-rule-diagnostic");
+    let data = dir.join("data");
+    fixture_store::write_triangle_unread(&data);
+    let messages = [
+        request(1, "server/discover", json!({}), true),
+        call(2, "list_devices", json!({"topology":"store"}), true),
+        call(
+            3,
+            "path_query",
+            json!({
+                "topology":"store","ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
+                "destination.ip":"203.0.113.65","network.transport":"tcp","source.port":40000,
+                "destination.port":22,"reply":false,"form":"full",
+            }),
+            true,
+        ),
+    ];
+    let r = session_with(&dir, &["--store", &data.display().to_string()], &messages);
+    assert!(
+        !serde_json::to_string(&r)
+            .unwrap()
+            .contains("PRIVATE-PARSER-MARKER")
+    );
+    let devices = &by_id(&r, 2)["result"]["structuredContent"];
+    assert_eq!(devices["freshness"]["failed_devices"], 1);
+    let r1 = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "r1")
+        .unwrap();
+    assert_eq!(r1["collection"]["failed_sections"][0]["state"], "unread");
+    assert_eq!(r1["collection"]["failed_sections"][0]["section"], "vlans");
+    let answer = &by_id(&r, 3)["result"]["structuredContent"];
+    assert!(answer.to_string().contains("address group OFFICE"));
+    assert!(answer.to_string().contains("r1/config@"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn catalog_tools_reject_unknown_arguments_over_stdio() {
     let dir = empty_dir("catalog-arguments");
-    let responses = session(&dir, &[
-        call(1, "list_tables", json!({"topology":"leaf-spine","device":"leaf1"}), true),
-        call(2, "list_claims", json!({"x":1}), true),
-        call(3, "list_tables", json!({}), true),
-        call(4, "list_claims", json!({}), true),
-        call(5, "get_topology", json!({"topology":"leaf-spine", "devices":["leaf1"]}), true),
-        call(6, "get_topology", json!({"topology":"leaf-spine", "device":["leaf1"]}), true),
-    ]);
+    let responses = session(
+        &dir,
+        &[
+            call(
+                1,
+                "list_tables",
+                json!({"topology":"leaf-spine","device":"leaf1"}),
+                true,
+            ),
+            call(2, "list_claims", json!({"x":1}), true),
+            call(3, "list_tables", json!({}), true),
+            call(4, "list_claims", json!({}), true),
+            call(
+                5,
+                "get_topology",
+                json!({"topology":"leaf-spine", "devices":["leaf1"]}),
+                true,
+            ),
+            call(
+                6,
+                "get_topology",
+                json!({"topology":"leaf-spine", "device":["leaf1"]}),
+                true,
+            ),
+        ],
+    );
     remove_dir(&dir);
     for id in [3, 4, 5] {
         let r = &by_id(&responses, id)["result"];

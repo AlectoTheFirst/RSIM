@@ -305,6 +305,8 @@ pub struct Summary {
     pub neighbour_section: bool,
     /// The discovery protocols with a readable section, including empty tables.
     pub neighbour_protocols: BTreeSet<&'static str>,
+    /// Wire protocols for records where the collector can combine several.
+    pub discovery_via: BTreeMap<SourceSpan, &'static str>,
     /// The ports whose neighbour record is an uplink record.
     pub uplink_records: BTreeSet<String>,
     /// The chassis MAC of the device in its LLDP frames.
@@ -737,11 +739,20 @@ pub struct VpcPeer {
 }
 
 impl Summary {
-    fn requires_reply(&self, evidence: &[SourceSpan]) -> bool {
+    fn wire_protocol(&self, span: &SourceSpan) -> Option<&'static str> {
+        self.discovery_via
+            .get(span)
+            .copied()
+            .or_else(|| protocol(span))
+    }
+
+    fn requires_reply(&self, source: &Summary, evidence: &[SourceSpan]) -> bool {
         self.neighbour_section
             && (self.neighbour_protocols.is_empty()
                 || evidence.iter().any(|span| {
-                    protocol(span).is_none_or(|p| self.neighbour_protocols.contains(p))
+                    source
+                        .wire_protocol(span)
+                        .is_none_or(|p| self.neighbour_protocols.contains(p))
                 }))
     }
 
@@ -1269,14 +1280,22 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             let mut far: BTreeMap<Option<End>, Vec<SourceSpan>> = BTreeMap::new();
             for n in &list {
                 let mut ambiguous = false;
-                let sw = n.name.as_deref().and_then(|name| {
-                    if name_owners.contains_key(name) {
-                        return by_name.get(name).copied();
-                    }
-                    let matches = short_matches(name);
-                    ambiguous = matches.len() > 1;
-                    if matches.len() == 1 { matches.first().copied() } else { None }
-                }).filter(|x| *x != d.as_str());
+                let sw = n
+                    .name
+                    .as_deref()
+                    .and_then(|name| {
+                        if name_owners.contains_key(name) {
+                            return by_name.get(name).copied();
+                        }
+                        let matches = short_matches(name);
+                        ambiguous = matches.len() > 1;
+                        if matches.len() == 1 {
+                            matches.first().copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|x| *x != d.as_str());
                 // True when a name, a port MAC or a chassis MAC names a
                 // device of the twin, with or without its port.
                 let mut identified = sw.is_some();
@@ -1334,12 +1353,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         }
                     }
                 };
-                if !identified && ambiguous && let Some(name) = &n.name {
+                if !identified
+                    && ambiguous
+                    && let Some(name) = &n.name
+                {
                     router_notes.push(format!(
                         "{port}: short name {name} on more than one device, no neighbour"
                     ));
                 } else if !identified
-                    && let (Some(name), Some(protocol)) = (n.name.as_deref(), protocol(&n.span))
+                    && let (Some(name), Some(protocol)) =
+                        (n.name.as_deref(), s.wire_protocol(&n.span))
                     && !name_owners.contains_key(name)
                     && !switches.contains_key(name)
                 {
@@ -1427,7 +1450,9 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         if vpc_named.get(far).is_some_and(|(e, _)| e.contains(here)) {
             continue;
         }
-        let confirmed = if !with_rows.contains(far) && !switches[&far.0].requires_reply(spans) {
+        let confirmed = if !with_rows.contains(far)
+            && !switches[&far.0].requires_reply(&switches[&here.0], spans)
+        {
             true
         } else {
             match named.get(far) {
@@ -1660,9 +1685,11 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
         let confirmed = paired
             && ends.iter().all(|f| {
-                (!with_rows.contains(f) && !switches[&f.0].requires_reply(spans.for_member(f)))
+                (!with_rows.contains(f)
+                    && !switches[&f.0].requires_reply(&switches[&here.0], spans.for_member(f)))
                     || vpc_named.get(f).is_some_and(|(back, _)| {
-                        back.contains(here) && pairs.contains(&(back[0].0.clone(), back[1].0.clone()))
+                        back.contains(here)
+                            && pairs.contains(&(back[0].0.clone(), back[1].0.clone()))
                     })
                     || matches!(named.get(f), Some((Some(back), _)) if back == here)
             });
@@ -1681,7 +1708,11 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             if let Some((_, back)) = vpc_named.get(f) {
                 let proof = back.for_member(here);
                 spans.all.extend_from_slice(proof);
-                spans.members.entry(f.clone()).or_default().extend_from_slice(proof);
+                spans
+                    .members
+                    .entry(f.clone())
+                    .or_default()
+                    .extend_from_slice(proof);
             }
             if let Some((_, back)) = named.get(f) {
                 spans.all.extend(back.iter().cloned());
@@ -1704,7 +1735,10 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     let mut toward: BTreeMap<&End, Vec<usize>> = BTreeMap::new();
     for (i, (a, b, spans)) in links.iter().enumerate() {
         for here in [a, b] {
-            if !with_rows.contains(here) && !switches[&here.0].requires_reply(spans) {
+            if !with_rows.contains(here)
+                && !switches[&here.0]
+                    .requires_reply(&switches[if a == here { &b.0 } else { &a.0 }], spans)
+            {
                 toward.entry(here).or_default().push(i);
             }
         }
@@ -1928,7 +1962,11 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         let mut lowered = true;
         for end in std::iter::once(a).chain(ends) {
             if target(switches, end).is_none() {
-                add_note(&mut out.notes, &end.0, format!("{}: link end not a lowered port, no link", end.1));
+                add_note(
+                    &mut out.notes,
+                    &end.0,
+                    format!("{}: link end not a lowered port, no link", end.1),
+                );
                 lowered = false;
             }
         }
@@ -1943,7 +1981,10 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     }
     // In a double-sided vPC each participating switch names a pair.
     // The matching reverse report confirms that link, not a second claim.
-    let paired: BTreeMap<_,_> = vpc_links.iter().map(|(a, ends, _)| (a.clone(), ends.clone())).collect();
+    let paired: BTreeMap<_, _> = vpc_links
+        .iter()
+        .map(|(a, ends, _)| (a.clone(), ends.clone()))
+        .collect();
     for (a, ends, _) in &vpc_links {
         *claims.entry(a).or_default() += 1;
         for b in ends {
@@ -2072,9 +2113,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             || paired.get(&b).is_some_and(|ends| ends.contains(&a));
         if (shared || (far_of.get(&a) == Some(&b) && far_of.get(&b) == Some(&a)))
             && [&a, &b].into_iter().all(|e| {
-                !doubled.contains(e)
-                    && !differ.contains(e)
-                    && target(switches, e).is_some()
+                !doubled.contains(e) && !differ.contains(e) && target(switches, e).is_some()
             })
         {
             out.member_links.insert(

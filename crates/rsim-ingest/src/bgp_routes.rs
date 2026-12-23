@@ -838,17 +838,27 @@ fn frr_problem(o: &serde_json::Map<String, Value>, d: Direction) -> Option<Strin
             table.len()
         ));
     }
-    match num(o.get(counter)) {
-        None if o.contains_key(counter) => Some(format!("invalid {counter} in the {key} answer")),
-        None if table.is_empty() && d != Direction::Accepted => Some(format!(
-            "the {key} table is empty and the answer states no {counter}"
-        )),
-        Some(n) if usize::try_from(n).ok() != Some(table.len()) => Some(format!(
-            "the answer states {counter} {n} and its {key} table has {} prefixes",
-            table.len()
-        )),
-        _ => None,
+    let alternate = (d == Direction::Accepted).then_some("totalPrefixCounter");
+    for counter in std::iter::once(counter).chain(alternate) {
+        if !o.contains_key(counter) {
+            continue;
+        }
+        let Some(n) = num(o.get(counter)) else {
+            return Some(format!("invalid {counter} in the {key} answer"));
+        };
+        if usize::try_from(n).ok() != Some(table.len()) {
+            return Some(format!(
+                "the answer states {counter} {n} and its {key} table has {} prefixes",
+                table.len()
+            ));
+        }
     }
+    if table.is_empty() && d != Direction::Accepted && !o.contains_key(counter) {
+        return Some(format!(
+            "the {key} table is empty and the answer states no {counter}"
+        ));
+    }
+    None
 }
 
 /// Distinguish an omitted column from an explicitly malformed address.

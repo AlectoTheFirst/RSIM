@@ -417,3 +417,34 @@ fn triangle_updates(
     }
     updates
 }
+
+/// Fresh observations with one unread section and one unresolved ACL
+/// group on r1. The other two devices and the UDP path are controls.
+#[allow(clippy::disallowed_methods)]
+pub fn write_triangle_unread(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut updates = triangle_updates(&store, None, None);
+    let r1 = updates.iter_mut().find(|u| u.device == "r1").unwrap();
+    let mut config = triangle_config("r1").replace(
+        "interface Ethernet1/3\n",
+        "interface Ethernet1/3\n  ip access-group CLIENT-IN in\n",
+    );
+    config.push_str(
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup OFFICE any\n  20 permit ip any any\n",
+    );
+    let blob = store.put_blob(config.as_bytes(), &mut Os).unwrap();
+    let section = r1.sections.iter_mut().find(|s| s.name == "config").unwrap();
+    section.change_hash = Some(blob);
+    section.blob = Some(blob);
+    let invalid = store
+        .put_blob(br#"{"detail":"PRIVATE-PARSER-MARKER"}"#, &mut Os)
+        .unwrap();
+    r1.sections
+        .push(entry("vlans", invalid, Class::Observation));
+    let mut cycle = store.begin(TIME).unwrap();
+    for update in updates {
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}

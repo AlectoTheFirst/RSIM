@@ -663,7 +663,11 @@ fn rows_of(
 ) {
     if let [(name, batches)] = tables {
         for (device, batch) in batches {
+            let stale = rsim_ingest::collected::stale_blobs(snapshot, device);
             for row in 0..batch.num_rows() {
+                if stale_row(&stale, batch, row) {
+                    continue;
+                }
                 let values: Vec<Owned> = def
                     .columns
                     .iter()
@@ -688,7 +692,7 @@ fn rows_of(
         for (device, batch) in batches {
             let stale = rsim_ingest::collected::stale_blobs(snapshot, device);
             for row in 0..batch.num_rows() {
-                if *name == rsim_store::LINKS.name && stale_row(&stale, batch, row) {
+                if stale_row(&stale, batch, row) {
                     continue;
                 }
                 let k = key
@@ -1512,6 +1516,7 @@ mod tests {
             control: Default::default(),
             links: Default::default(),
             channels: Default::default(),
+            member_links: Default::default(),
             scenario_base: Default::default(),
         }
     }

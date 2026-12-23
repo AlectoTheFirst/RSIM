@@ -476,6 +476,8 @@ pub struct MemberJson {
 #[derive(Clone, Debug)]
 pub enum FieldJson<T> {
     Known(T),
+    /// Network prefix with the original host bits.
+    Translated(String),
     In(Vec<serde_json::Value>),
     Unknown,
     Absent,
@@ -492,6 +494,13 @@ impl<T: Serialize> Serialize for FieldJson<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             FieldJson::Known(v) => KnownWrap { known: v }.serialize(s),
+            FieldJson::Translated(prefix) => {
+                #[derive(Serialize)]
+                struct Mapping<'a> {
+                    translated: &'a str,
+                }
+                Mapping { translated: prefix }.serialize(s)
+            }
             FieldJson::In(v) => InWrap { values: v }.serialize(s),
             FieldJson::Unknown => s.serialize_str("unknown"),
             FieldJson::Absent => s.serialize_str("absent"),
@@ -661,6 +670,9 @@ enum FieldRepr<T> {
     Known {
         known: T,
     },
+    Translated {
+        translated: String,
+    },
     In {
         #[serde(rename = "in")]
         values: Vec<serde_json::Value>,
@@ -672,6 +684,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for FieldJson<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match FieldRepr::<T>::deserialize(d)? {
             FieldRepr::Known { known } => Ok(FieldJson::Known(known)),
+            FieldRepr::Translated { translated } => Ok(FieldJson::Translated(translated)),
             FieldRepr::In { values } => Ok(FieldJson::In(values)),
             FieldRepr::Word(w) => match w.as_str() {
                 "unknown" => Ok(FieldJson::Unknown),
@@ -691,9 +704,7 @@ impl<T: JsonSchema> JsonSchema for FieldJson<T> {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let known = generator.subschema_for::<T>();
-        json_schema!({
-            "description": "Header field value",
-            "oneOf": [
+        let mut choices = serde_json::json!([
                 {
                     "type": "object",
                     "properties": {"known": known},
@@ -707,8 +718,14 @@ impl<T: JsonSchema> JsonSchema for FieldJson<T> {
                     "additionalProperties": false
                 },
                 {"enum": ["unknown", "absent", "original"]}
-            ]
-        })
+        ]);
+        if T::schema_name() == String::schema_name() {
+            choices.as_array_mut().unwrap().push(serde_json::json!({
+                "type":"object","properties":{"translated":{"type":"string"}},
+                "required":["translated"],"additionalProperties":false
+            }));
+        }
+        json_schema!({"description": "Header field value", "oneOf": choices})
     }
 }
 

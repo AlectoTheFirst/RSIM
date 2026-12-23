@@ -411,6 +411,7 @@ pub(super) fn confed_group(profile: &BgpProfile, p: &BgpPath) -> Option<Neighbou
 /// `Set`.
 pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> NeighbourAs {
     match (p.as_path.neighbour_as(), profile.confed_med) {
+        (NeighbourAs::Set, _) if profile.internal_set_med() => NeighbourAs::Local,
         (NeighbourAs::Confed(_), ConfedMed::Local) => NeighbourAs::Local,
         (NeighbourAs::Confed(_), ConfedMed::Knob) if med_confed => {
             NeighbourAs::Confed(super::Asn(0))
@@ -420,20 +421,16 @@ pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> Neighbo
     }
 }
 
-/// `Unknown` when the step `GracefulShutdown` compares and a path with the
-/// GRACEFUL_SHUTDOWN community ranks above a path with none by the weight,
-/// or by the local preference at the same weight. The place of the step
-/// against these 2 steps is not known.
+/// A disputed placement of GRACEFUL_SHUTDOWN matters only when
+/// a draining path could outrank the best non-draining path.
 fn gshut_order(cmp: &Comparator<'_>, c: &[BgpPath]) -> Option<Unknown> {
     if !cmp.gshut_lowest {
         return None;
     }
     let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
     let rank = |p: &BgpPath| (p.weight, p.local_pref.unwrap_or(cmp.default_lp));
-    let above = c
-        .iter()
-        .filter(|&g| gshut(g))
-        .any(|g| c.iter().filter(|&n| !gshut(n)).any(|n| rank(g) > rank(n)));
+    let best = |draining| c.iter().filter(|p| gshut(p) == draining).map(rank).max();
+    let above = best(true).zip(best(false)).is_some_and(|(g, n)| g > n);
     above.then(|| {
         Unknown::new(
             Reason::VendorRuleNotKnown,
@@ -916,6 +913,7 @@ fn multipath(
     let b = &c[base];
     let class = |k: SessionKind| match k {
         SessionKind::Ebgp => Some(0),
+        SessionKind::ConfedEbgp if cmp.profile.frr_multipath() => Some(0),
         SessionKind::Ibgp | SessionKind::ConfedEbgp => Some(1),
         SessionKind::Local(_) => None,
     };
@@ -930,14 +928,14 @@ fn multipath(
                 && cmp.equal_through_igp(b, &c[j])
                 && (if options.multipath_relax {
                     c[j].as_path.len() == b.as_path.len()
-                } else if cmp.profile.ebgp_multipath_by_peer_as && b.peer.kind == SessionKind::Ebgp
-                {
+                } else if cmp.profile.ebgp_multipath_by_peer_as && class(b.peer.kind) == Some(0) {
                     c[j].peer.asn == b.peer.asn
                 } else {
                     c[j].as_path == b.as_path
                 })
         })
         .collect();
+    let path_count = eligible.len() + 1;
     eligible.sort_by_key(|&j| {
         let p = &c[j];
         (router_id(p), p.cluster_list.len(), p.peer.address, j)
@@ -950,6 +948,14 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
+        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() {
+            // FRR 9.1 cuts a next-hop ordered list. Newer builds can
+            // count path records before eliminating duplicate next hops.
+            return Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                "FRR release and path order at maximum-paths limit",
+            ));
+        }
         if n > 1 && out.len() > n {
             if out[1..]
                 .iter()

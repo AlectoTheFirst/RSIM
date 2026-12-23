@@ -1073,6 +1073,7 @@ pub fn read(
         }
         out.processes.push(p);
     }
+    out.scope_vpn_gaps();
     out
 }
 
@@ -1334,6 +1335,41 @@ vrf definition RED
         assert!(red.neighbors.contains_key(&addr("203.0.113.9")));
         assert!(p.policy.community_lists.contains_key("10"));
         assert!(p.policy.as_path_lists.contains_key("5"));
+    }
+
+    #[test]
+    fn a_vrf_originates_connected_routes_without_a_neighbour() {
+        let config = CONFIG.replace(
+            "  neighbor 203.0.113.9 remote-as 64510\n  neighbor 203.0.113.9 activate\n",
+            "  redistribute connected\n",
+        );
+        let (d, _) = lowered_from(&config);
+        let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+        assert!(red.neighbors.is_empty());
+        assert_eq!(red.redistributions[0].source, RedistSource::Connected);
+        assert!(!red.targets.import.is_empty());
+    }
+
+    #[test]
+    fn a_vpnv4_gap_reaches_an_ipv4_importer() {
+        let cfg = CONFIG.replace(
+            " address-family ipv4 vrf RED",
+            " address-family vpnv4\n exit-address-family\n address-family ipv4 vrf RED",
+        );
+        let (d, _) = lowered_from(&cfg);
+        let gaps: Vec<_> = d
+            .gaps
+            .iter()
+            .filter(|g| g.text == "address-family vpnv4")
+            .collect();
+        assert!(
+            gaps.iter()
+                .any(|g| g.vrf == "RED" && g.families == BTreeSet::from([Family::Ipv4Unicast]))
+        );
+        assert!(
+            gaps.iter()
+                .all(|g| g.vrf != "default" || g.families.is_empty())
+        );
     }
 
     #[test]

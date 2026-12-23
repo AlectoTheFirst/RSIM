@@ -42,6 +42,7 @@ function one(x: unknown, f: string | null): string {
 export function fieldText(v: FieldValue, f: string | null, set = false): Shown {
   if (v === "absent") return { known: true, text: "absent" };
   if (v === "unknown" || v === "original") return { known: false, text: v };
+  if ("translated" in v) return { known: true, text: `translated to ${v.translated}` };
   if (f === "tcp_flags") {
     return "known" in v ? { known: true, text: flagText([v.known]) } : { known: set, text: flagText(v.in) };
   }

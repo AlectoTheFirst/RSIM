@@ -1162,6 +1162,7 @@ pub fn read(
             p.targets.spans.extend(spans.iter().cloned());
         }
     }
+    out.scope_vpn_gaps();
     out
 }
 

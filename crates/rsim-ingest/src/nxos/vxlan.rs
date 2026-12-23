@@ -87,8 +87,13 @@ impl Tunnel {
     /// replication list and operational peer state.
     fn ingress_copies(&self, x: &L2Vni) -> Result<Vec<IpAddr>, String> {
         let mut copies = Vec::new();
-        let up: BTreeSet<_> = self.peers.as_ref().map_err(Clone::clone)?
-            .iter().map(|(p, _)| *p).collect();
+        let up: BTreeSet<_> = self
+            .peers
+            .as_ref()
+            .map_err(Clone::clone)?
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
         let mut include = |p: &IpAddr| {
             if up.contains(p) {
                 copies.push(*p);
@@ -443,7 +448,8 @@ pub(super) fn plan(
         Some(Err(why)) => Err(why.clone()),
         Some(Ok(ps)) => match ps.iter().find(|p| p.up.is_none()) {
             Some(p) => Err(format!("state of NVE peer {} not known", p.address)),
-            None => Ok(ps.iter()
+            None => Ok(ps
+                .iter()
                 .filter(|p| p.up == Some(true))
                 .map(|p| (p.address, p.span.clone()))
                 .collect()),
@@ -616,7 +622,8 @@ pub(super) fn summary(
                     let copies = match &x.replication {
                         Replication::Ingress | Replication::Static(_) => {
                             if x.replication == Replication::Ingress
-                                && let Ok(rows) = ir_peers(&t.ir, x.vni) {
+                                && let Ok(rows) = ir_peers(&t.ir, x.vni)
+                            {
                                 spans.extend(rows.iter().map(|(_, s)| s.clone()));
                             }
                             t.ingress_copies(x)

@@ -409,11 +409,15 @@ fn reset_claims_stay_decided_in_a_suite_and_after_a_reroute() {
     let (root, topology) = folders("rsim-reset-claims");
     let mut rst = query("203.0.113.65");
     rst["tcp_flags"] = json!(["rst"]);
-    let file = suite(&root, "resets", json!([
-        {"name":"delivery", "claim":"reachable", "query":rst},
-        {"name":"known", "claim":"no-unknown", "query":rst},
-        {"name":"return", "claim":"stateful-symmetry", "query":rst},
-    ]));
+    let file = suite(
+        &root,
+        "resets",
+        json!([
+            {"name":"delivery", "claim":"reachable", "query":rst},
+            {"name":"known", "claim":"no-unknown", "query":rst},
+            {"name":"return", "claim":"stateful-symmetry", "query":rst},
+        ]),
+    );
     for action in ["suite", "impact", "suite"] {
         let mut args = vec![action, &topology, "--suite", &file, "--format", "json"];
         if action == "impact" {

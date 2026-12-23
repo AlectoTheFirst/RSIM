@@ -130,6 +130,7 @@ fn inputs_from(
         route_vrfs_ipv6: Default::default(),
         unread_routes: Vec::new(),
         unread_rows: Vec::new(),
+        ..Default::default()
     };
     let sections: BTreeMap<String, (Vec<u8>, String)> =
         ["networks", "wlans", "devices", "clients", "port_profiles"]

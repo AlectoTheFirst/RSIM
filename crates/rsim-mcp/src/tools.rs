@@ -1231,7 +1231,8 @@ impl Tools {
                 })
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
-            "list_suites" => self.suites()
+            "list_suites" => self
+                .suites()
                 .and_then(|s| s.list())
                 .map(|o| answer(&o, freshness.get())),
             "run_suite" => serde_json::from_value::<rsim_contract::suite::SuiteArgs>(

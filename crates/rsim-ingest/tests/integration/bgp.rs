@@ -424,5 +424,8 @@ Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
     assert_eq!((idle.established, idle.prefixes_received), (false, None));
     assert_eq!(idle.state, "Idle!");
     let empty = row(&s, "default", "198.51.100.3");
-    assert_eq!((empty.established, empty.prefixes_received), (true, Some(0)));
+    assert_eq!(
+        (empty.established, empty.prefixes_received),
+        (true, Some(0))
+    );
 }

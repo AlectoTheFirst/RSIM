@@ -2677,7 +2677,9 @@ export interface components {
             known: string;
         } | {
             in: unknown[];
-        } | ("unknown" | "absent" | "original");
+        } | ("unknown" | "absent" | "original") | {
+            translated: string;
+        };
         /** @description Header field value */
         Field_uint16: {
             /** Format: uint16 */

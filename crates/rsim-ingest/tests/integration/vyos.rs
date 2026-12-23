@@ -488,6 +488,7 @@ mod twin {
             route_vrfs_ipv6: Default::default(),
             unread_routes: Vec::new(),
             unread_rows: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -2547,6 +2548,43 @@ mod twin {
             kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn a_missing_group_names_its_role_without_copying_invalid_members() {
+        use serde_json::json;
+        for (destination, fact) in [
+            (
+                json!({"group":{"port-group":"OFFICE"}}),
+                "port group OFFICE",
+            ),
+            (json!({"port":"not-a-port-TEST-MARKER"}), "destination port"),
+        ] {
+            let config = edited(|v| {
+                put(
+                    v,
+                    &[
+                        "firewall",
+                        "ipv4",
+                        "name",
+                        "GUEST-LAN",
+                        "rule",
+                        "10",
+                        "destination",
+                    ],
+                    destination,
+                );
+            });
+            let (t, _) = build_from(&config);
+            let a = run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123));
+            let (detail, code, _) = step(&a, "r1/policy");
+            assert_eq!(code, ReasonCode::MatchUnknown);
+            assert!(
+                detail.contains(&format!("rule members not known: {fact}")),
+                "{detail}"
+            );
+            assert!(!detail.contains("TEST-MARKER"));
+        }
     }
 
     #[test]

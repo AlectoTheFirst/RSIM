@@ -15,7 +15,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (data, device) = (&args[1], &args[2]);
     let keys = std::fs::read_to_string(format!("{data}/keys")).expect("the key file is readable");
-    let store = Store::open(
+    let store = Store::open_read(
         format!("{data}/store"),
         Keys::from_hex(&keys).expect("valid keys"),
     )
@@ -26,6 +26,10 @@ fn main() {
         .expect("a snapshot exists");
     let m = &snap.devices[device.as_str()];
     let cfg_entry = m.section("config").expect("a config section");
+    if cfg_entry.status != rsim_store::SectionStatus::Fresh {
+        eprintln!("{device}: the snapshot has no current configuration");
+        std::process::exit(1);
+    }
     let blob = cfg_entry.blob.expect("the config has a blob");
     let bytes = store.read_blob(&blob).expect("the blob reads");
     let doc = read_json(&bytes).expect("the config is JSON");

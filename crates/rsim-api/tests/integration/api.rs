@@ -2208,17 +2208,24 @@ fn layered_tools_and_http_routes_match_the_published_operations() {
 fn catalog_tools_reject_unknown_arguments_over_http() {
     let s = state(None);
     for (name, invalid) in [
-        ("list_tables", json!({"topology":"leaf-spine", "device":"leaf1"})),
+        (
+            "list_tables",
+            json!({"topology":"leaf-spine", "device":"leaf1"}),
+        ),
         ("list_claims", json!({"x":1})),
     ] {
         for (arguments, rejected) in [(json!({}), false), (invalid, true)] {
             let body = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
                 "params":{"_meta":meta(), "name":name, "arguments":arguments}});
-            let response = mcp(&s, &body, &[
-                ("mcp-protocol-version", "2026-07-28"),
-                ("mcp-method", "tools/call"),
-                ("mcp-name", name),
-            ]);
+            let response = mcp(
+                &s,
+                &body,
+                &[
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", name),
+                ],
+            );
             let r = &json(&response)["result"];
             assert_eq!(r["isError"], rejected, "{name}");
             if rejected {
@@ -2238,7 +2245,13 @@ fn query_links_distinguish_expired_ids_at_the_inline_boundary() {
             "network.transport":"tcp", "destination.port":443});
         // Each comma and address takes ten bytes, or eleven for .100.
         let bytes = size + 1 - body.to_string().len();
-        let ips = (0..bytes / 10).map(|i| if i < bytes % 10 { "10.1.0.100" } else { "10.1.0.10" });
+        let ips = (0..bytes / 10).map(|i| {
+            if i < bytes % 10 {
+                "10.1.0.100"
+            } else {
+                "10.1.0.10"
+            }
+        });
         body["source.ip"] = json!(ips.collect::<Vec<_>>().join(","));
         assert_eq!(body.to_string().len(), size);
         let posted = post(&s, path, &body);
@@ -2247,7 +2260,10 @@ fn query_links_distinguish_expired_ids_at_the_inline_boundary() {
         let id = loc.rsplit('/').next().unwrap();
         assert!(id.starts_with(if size == 1024 { 'q' } else { 'h' }));
         assert_eq!(get(&s, loc).status, 200);
-        let other = get(&restarted, &loc.replace("builtin.leaf-spine", "builtin.nothing"));
+        let other = get(
+            &restarted,
+            &loc.replace("builtin.leaf-spine", "builtin.nothing"),
+        );
         assert_eq!(other.status, 404);
         assert_eq!(json(&other)["code"], "unknown_twin");
         let replay = get(&restarted, loc);
@@ -2260,7 +2276,60 @@ fn query_links_distinguish_expired_ids_at_the_inline_boundary() {
             assert_eq!(r.status, 404);
             assert_eq!(json(r)["code"], "no_such_query");
         }
-        assert!(json(&malformed)["detail"].as_str().unwrap().contains("not a query identifier"));
-        assert!(json(&replay)["detail"].as_str().unwrap().contains("no longer available"));
+        assert!(
+            json(&malformed)["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not a query identifier")
+        );
+        assert!(
+            json(&replay)["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no longer available")
+        );
     }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn safe_section_and_rule_diagnostics_reach_http() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-rule-diagnostic");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_triangle_unread(&dir);
+    let s = state(Some(dir.display().to_string()));
+    let body = json!({
+        "ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10","destination.ip":"203.0.113.65",
+        "network.transport":"tcp","source.port":40000,"destination.port":22,"reply":false,
+    });
+    let r = post(&s, "/v1/twins/store/queries", &body);
+    assert_eq!(r.status, 303);
+    let at = r.header("location").unwrap();
+    let answer = json(&get(&s, &format!("{at}?form=full")));
+    let step = answer["answer"]["branches"][0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["function"] == "r1/acl-in/Ethernet1/3")
+        .unwrap();
+    assert_eq!(step["reason"]["code"], "match_unknown");
+    assert!(
+        step["reason"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("address group OFFICE")
+    );
+    assert!(step["provenance"].to_string().contains("r1/config@"));
+    let id = at.split('/').nth(3).unwrap();
+    let table = json(&get(
+        &s,
+        &format!(
+            "/v1/twins/{id}/tables/devices/rows?device=r1&columns=device,collection_state,failed_sections"
+        ),
+    ));
+    assert_eq!(table["rows"], json!([["r1", "partial", ["vlans"]]]));
+    assert!(!table.to_string().contains("PRIVATE-PARSER-MARKER"));
+    assert!(!answer.to_string().contains("PRIVATE-PARSER-MARKER"));
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
 }

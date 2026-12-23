@@ -451,22 +451,6 @@ pub struct BgpProfile {
     pub confed_med: ConfedMed,
     /// Prefer a confederation peer to an internal peer before IGP cost.
     pub prefer_confed_external: bool,
-    /// FRR keeps the gateway on redistribution to an internal peer.
-    pub(super) fn keep_redistributed_gateway(&self) -> bool {
-        matches!(
-            self.platform,
-            Platform::FrrTraditional | Platform::FrrDatacenter
-        )
-    }
-
-    /// FRR checks the receiving AS even on internal sessions.
-    pub(super) fn check_ibgp_as_loop(&self) -> bool {
-        matches!(
-            self.platform,
-            Platform::FrrTraditional | Platform::FrrDatacenter
-        )
-    }
-
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on an iBGP or a confederation session.
     pub send_community_ibgp: (bool, bool),
@@ -506,7 +490,34 @@ pub(super) fn frr_community_name(c: Community) -> Option<&'static str> {
 }
 
 impl BgpProfile {
+    /// FRR keeps the gateway on redistribution to an internal peer.
+    pub(super) fn keep_redistributed_gateway(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
+    /// FRR checks the receiving AS even on internal sessions.
+    pub(super) fn check_ibgp_as_loop(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     /// FRR 9.1 route_map_apply_ext clears a pending permit on a miss.
+    pub(super) fn internal_set_med(&self) -> bool {
+        matches!(self.platform, Platform::Nxos | Platform::Iosxr)
+    }
+
+    pub(super) fn frr_multipath(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     /// route_set_aspath_prepend reads only a leading AS_SEQUENCE.
     pub(super) fn frr_route_map(&self) -> bool {
         matches!(
@@ -703,6 +714,9 @@ impl BgpProfile {
     pub fn maximum_paths(&self, kind: SessionKind, options: &BgpOptions) -> Option<u32> {
         match kind {
             SessionKind::Ebgp => options.maximum_paths_ebgp.or(self.maximum_paths_ebgp),
+            SessionKind::ConfedEbgp if self.frr_multipath() => {
+                options.maximum_paths_ebgp.or(self.maximum_paths_ebgp)
+            }
             SessionKind::Ibgp | SessionKind::ConfedEbgp => {
                 options.maximum_paths_ibgp.or(self.maximum_paths_ibgp)
             }

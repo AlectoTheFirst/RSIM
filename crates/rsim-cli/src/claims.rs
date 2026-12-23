@@ -2510,11 +2510,18 @@ mod reply_tests {
             let rows = symmetry(a);
             assert_eq!(claim::combine(&rows).0, expected, "{rows:?}");
         };
-        for (flags, explicit, reply) in [("syn", false, 18), ("rst,syn", false, 18), ("rst", true, 16)] {
+        for (flags, explicit, reply) in [
+            ("syn", false, 18),
+            ("rst,syn", false, 18),
+            ("rst", true, 16),
+        ] {
             let a = run(flags, explicit);
             let rs = a.reply_of(0).expect("a reply");
             let input = PacketSetJson::new(&rs.input);
-            assert_eq!(json!(input.members[0].original.tcp_flags), json!({"known":reply}));
+            assert_eq!(
+                json!(input.members[0].original.tcp_flags),
+                json!({"known":reply})
+            );
             check(&a, ClaimResult::Confirmed);
         }
         let mut a = run("rst", false);

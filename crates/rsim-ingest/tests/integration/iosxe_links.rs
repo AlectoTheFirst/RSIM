@@ -4507,8 +4507,69 @@ fn a_global_bpdu_guard_default_keeps_switch_ports_decided() {
         );
         let t = with_host(campus_with(config.as_bytes()));
         let (verdict, steps) = only(&query(
-            &t, "acc1", "GigabitEthernet1/0/2", "192.0.2.50", "198.51.100.1",
+            &t,
+            "acc1",
+            "GigabitEthernet1/0/2",
+            "192.0.2.50",
+            "198.51.100.1",
         ));
         assert_eq!(verdict, VerdictKind::Deliver, "{line}: {steps:#?}");
+    }
+}
+
+#[test]
+fn an_iosxe_hsrp_router_with_equal_priority_does_not_preempt() {
+    let mut inputs = gateway_pairs();
+    for input in inputs.iter_mut().take(2) {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let row = &mut sections.get_mut("hsrp").unwrap().0;
+        let mut text = String::from_utf8(row.clone())
+            .unwrap()
+            .replace("110 P", "100  ");
+        if name == "acc1" {
+            *config = String::from_utf8(config.clone())
+                .unwrap()
+                .replace("192.0.2.1 255.", "192.0.2.3 255.")
+                .into_bytes();
+            text = text.replace("local           192.0.2.2", "192.0.2.2       local");
+        } else {
+            text = text.replace("local           192.0.2.2", "local           192.0.2.3");
+        }
+        *row = text.into_bytes();
+    }
+    for (priority, holder) in [(100, "acc2"), (101, "acc1")] {
+        let layers = [Layer::Source(SourcePatch::MergeSnippet {
+            device: "acc1".into(),
+            section: "config".into(),
+            text: format!("interface Vlan10\n standby 1 preempt\n standby 1 priority {priority}\n"),
+        })];
+        let e =
+            assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+        for d in ["acc1", "acc2", "acc3", "acc4"] {
+            assert!(
+                !e.notes[d]
+                    .iter()
+                    .any(|n| n.contains("active router not known")),
+                "{:?}",
+                e.notes[d]
+            );
+        }
+        let t = with_host_to(e, GROUP_MAC);
+        let a = query(
+            &t,
+            holder,
+            "GigabitEthernet1/0/2",
+            "192.0.2.50",
+            "198.51.100.1",
+        );
+        assert!(owns_gateway(&a, holder), "{:?}", show(&a));
     }
 }

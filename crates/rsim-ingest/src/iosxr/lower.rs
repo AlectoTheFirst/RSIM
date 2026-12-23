@@ -45,6 +45,7 @@ pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
+    pub(crate) oper_up: Option<bool>,
     /// The VLAN of `encapsulation dot1q` of a sub-interface with one tag.
     pub(crate) dot1q: Option<u16>,
     /// The outer tag and the inner tag of a sub-interface with
@@ -521,6 +522,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         active.push(Port {
             i: p,
             state: s.map(|s| s.span.clone()),
+            oper_up: s.and_then(|s| s.oper_up),
             dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
             qinq,
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
@@ -675,6 +677,11 @@ pub fn lower_state(
         if let Some(e) = e {
             l.note(format!("section {name} not read: {e}"));
         }
+    }
+    for offset in &st.lldp_unread {
+        l.note(format!(
+            "section lldp partially read: entry starting at line {offset} not read"
+        ));
     }
     let active = active_ports(&mut l, cfg, &st);
     cross_check(&mut l, cfg, &st);
@@ -1180,8 +1187,10 @@ pub(crate) fn routed_summary(
     }
     for (protocol, n) in [("lldp", &st.lldp), ("cdp", &st.cdp)] {
         if let Some(Ok(rows)) = n {
-            sum.neighbour_section = true;
-            sum.neighbour_protocols.insert(protocol);
+            if protocol != "lldp" || st.lldp_unread.is_empty() {
+                sum.neighbour_section = true;
+                sum.neighbour_protocols.insert(protocol);
+            }
             sum.neighbours.extend(rows.iter().cloned());
         }
     }
@@ -2293,19 +2302,48 @@ pub(crate) fn fib(
     let mut locals = Vec::new();
     let mut local = |prefix, route| locals.push((prefix, route));
     for p in active.iter().filter(|p| p.vrf() == vrf) {
+        let local_route = |ip, len, lines| {
+            let host = Prefix::host(ip);
+            let mut spans = vec![l.span(lines)];
+            // Configured XR physical addresses become local only when
+            // the port is live. A selected local or connected row on the
+            // same port is independent evidence if show interfaces failed.
+            if hops.platform == Platform::Iosxr
+                && !added
+                && p.oper_up != Some(true)
+                && !p.i.name.to_ascii_lowercase().starts_with("loopback")
+            {
+                let proof = rib.and_then(|rib| {
+                    rib.paths.iter().find(|r| {
+                        !r.backup
+                            && r.vrf == vrf
+                            && r.interface.as_deref() == Some(p.i.name.as_str())
+                            && ((code(&r.protocol) == LOCAL_CODE && r.prefix == host)
+                                || (code(&r.protocol) == CONNECTED_CODE
+                                    && r.prefix == Prefix::new(ip, len)))
+                    })
+                });
+                if let Some(row) = proof {
+                    spans.push(row.span.clone());
+                } else {
+                    spans.extend(p.state.clone());
+                    return Route::unknown_with(
+                        RouteKind::Local,
+                        rsim_core::ReasonCode::NotCollected,
+                        format!("interface state of {} not collected", p.i.name),
+                        spans,
+                    );
+                }
+            }
+            Route::new(RouteKind::Local, Vec::new(), spans)
+        };
         for a in &p.i.addresses {
-            if let Some((ip, _)) = iface_addr(&a.prefix) {
-                local(
-                    Prefix::host(ip),
-                    Route::new(RouteKind::Local, Vec::new(), vec![l.span(a.lines)]),
-                );
+            if let Some((ip, len)) = iface_addr(&a.prefix) {
+                local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, _) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
-            local(
-                Prefix::host(ip),
-                Route::new(RouteKind::Local, Vec::new(), vec![l.span(p.i.lines)]),
-            );
+        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+            local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
     }
     for v in vips.iter().filter(|v| v.vrf == vrf) {

@@ -20,6 +20,8 @@ pub enum Values {
     /// In the current header or the inner header: the value of the same
     /// field of the original request.
     Original,
+    /// Replace the network bits of the original address and retain its host bits.
+    Translated(Prefix),
     /// Inclusive ranges of a number field, in increasing order.
     Ranges(Vec<(u128, u128)>),
     /// The prefixes of an address field, in increasing order.
@@ -177,9 +179,28 @@ impl PacketSet {
         self.describe_here()
     }
 
+    /// The exact members, with host-preserving prefix translations. Returns
+    /// `None` if a complete description exceeds the member or range limit.
+    pub fn try_describe_bounded(&self, limit: usize) -> Result<Option<Vec<Member>>, DdError> {
+        if self.arena().budget().is_some() {
+            return self
+                .copy_to(&self.arena().scratch(None))
+                .describe_with_limit(Some(limit));
+        }
+        self.describe_with_limit(Some(limit))
+    }
+
     fn describe_here(&self) -> Result<Vec<Member>, DdError> {
+        Ok(self.describe_with_limit(None)?.expect("no limit"))
+    }
+
+    fn describe_with_limit(&self, limit: Option<usize>) -> Result<Option<Vec<Member>>, DdError> {
         self.arena()
-            .run(|ops| describe_edge(ops, self.edge()))
+            .run(|ops| match describe_edge(ops, self.edge(), limit) {
+                Ok(members) => Ok(Some(members)),
+                Err(DescriptionError::Limit) => Ok(None),
+                Err(DescriptionError::Diagram(e)) => Err(e),
+            })
             .ok_or_else(|| {
                 self.arena()
                     .fault()
@@ -295,14 +316,41 @@ pub(crate) fn build_desc_base(
     ))
 }
 
-fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
+enum DescriptionError {
+    Diagram(DdError),
+    Limit,
+}
+
+impl From<DdError> for DescriptionError {
+    fn from(e: DdError) -> Self {
+        Self::Diagram(e)
+    }
+}
+
+struct Description {
+    v6: Families,
+    limit: Option<usize>,
+}
+
+impl Description {
+    fn check(&self, count: usize) -> Result<(), DescriptionError> {
+        if self.limit.is_some_and(|max| count > max) {
+            return Err(DescriptionError::Limit);
+        }
+        Ok(())
+    }
+}
+
+fn describe_edge(
+    ops: &mut Ops<'_>,
+    s: Edge,
+    limit: Option<usize>,
+) -> Result<Vec<Member>, DescriptionError> {
     let mut out = Vec::new();
     let mut rest = s;
     while rest != Edge::FALSE {
         let Some(path) = ops.dd.pick_one(rest)? else {
-            return Err(DdError::InvariantBroken(
-                "nonempty member has no witness".into(),
-            ));
+            return Err(DdError::InvariantBroken("nonempty member has no witness".into()).into());
         };
         let value = |l: u32| {
             path.binary_search_by_key(&l, |&(x, _)| x)
@@ -344,7 +392,9 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
             false,
             inner && flag(bits::AF, Bank::Inner),
         ];
-        for row in decompose(ops, cubes, r, 0, inner, &absent, &v6)? {
+        let desc = Description { v6, limit };
+        for row in decompose(ops, cubes, r, 0, inner, &absent, &desc)? {
+            desc.check(out.len() + 1)?;
             let mut current = header(&row, Bank::Current, &flag);
             if inner {
                 current.inner = Some(Box::new(header(&row, Bank::Inner, &flag)));
@@ -480,8 +530,8 @@ fn decompose(
     i: usize,
     inner: bool,
     absent: &[bool],
-    v6: &Families,
-) -> Result<Vec<Vec<Cell>>, DdError> {
+    desc: &Description,
+) -> Result<Vec<Vec<Cell>>, DescriptionError> {
     if i == VALUE_FIELDS.len() {
         return Ok(vec![Vec::new()]);
     }
@@ -491,7 +541,7 @@ fn decompose(
         let residual = ops.dd.exists(r, cube_f)?;
         let inner_cell = (inner && has_inner(f)).then_some(Values::Absent);
         let cell: Cell = (Values::Absent, Values::Absent, inner_cell);
-        return Ok(decompose(ops, cubes, residual, i + 1, inner, absent, v6)?
+        return Ok(decompose(ops, cubes, residual, i + 1, inner, absent, desc)?
             .into_iter()
             .map(|t| {
                 let mut row = vec![cell.clone()];
@@ -520,8 +570,9 @@ fn decompose(
         let proj = ops.dd.exists(rem, cube_rest)?;
         let group = ops.dd.diff(proj, bad)?;
         rem = ops.dd.diff(rem, group)?;
-        let tails = decompose(ops, cubes, residual, i + 1, inner, absent, v6)?;
-        for cell in field_values(ops, cubes, group, i, inner && has_inner(f), v6)? {
+        let tails = decompose(ops, cubes, residual, i + 1, inner, absent, desc)?;
+        for cell in field_values(ops, cubes, group, i, inner && has_inner(f), desc)? {
+            desc.check(out.len() + tails.len())?;
             for t in &tails {
                 let mut row = vec![cell.clone()];
                 row.extend(t.iter().cloned());
@@ -542,10 +593,10 @@ fn field_values(
     g: Edge,
     i: usize,
     inner: bool,
-    v6: &Families,
-) -> Result<Vec<Cell>, DdError> {
+    desc: &Description,
+) -> Result<Vec<Cell>, DescriptionError> {
     if inner {
-        return field_values_inner(ops, cubes, g, i, v6);
+        return field_values_inner(ops, cubes, g, i, desc);
     }
     let f = VALUE_FIELDS[i];
     let co = cubes.co[i];
@@ -553,28 +604,45 @@ fn field_values(
     let o = ops.dd.exists(g, cc)?;
     let c = ops.dd.exists(g, co)?;
     let product = ops.dd.and(o, c)?;
-    let c_vals = ranges(ops, c, f, Bank::Current, v6)?;
+    let c_vals = ranges(ops, c, f, Bank::Current, desc)?;
     if product == g && c_vals.single().is_some() {
-        return Ok(vec![(ranges(ops, o, f, Bank::Original, v6)?, c_vals, None)]);
+        return Ok(vec![(
+            ranges(ops, o, f, Bank::Original, desc)?,
+            c_vals,
+            None,
+        )]);
     }
     let eq = eq_original(ops, f, Bank::Current)?;
     let same = ops.dd.and(o, eq)?;
     if same == g {
         return Ok(vec![(
-            ranges(ops, o, f, Bank::Original, v6)?,
+            ranges(ops, o, f, Bank::Original, desc)?,
             Values::Original,
             None,
         )]);
     }
     if product == g {
-        return Ok(vec![(ranges(ops, o, f, Bank::Original, v6)?, c_vals, None)]);
+        return Ok(vec![(
+            ranges(ops, o, f, Bank::Original, desc)?,
+            c_vals,
+            None,
+        )]);
+    }
+    if let Some((translated, relation)) = translation(ops, f, Bank::Current, &c_vals, desc)?
+        && ops.dd.and(o, relation)? == g
+    {
+        return Ok(vec![(
+            ranges(ops, o, f, Bank::Original, desc)?,
+            translated,
+            None,
+        )]);
     }
     // Group the original values by the set of their current values.
     let mut out = Vec::new();
-    for (og, c0) in group_by(ops, g, &cubes.orig_levels[i], co, cc)? {
+    for (og, c0) in group_by(ops, g, &cubes.orig_levels[i], co, cc, desc)? {
         out.push((
-            ranges(ops, og, f, Bank::Original, v6)?,
-            ranges(ops, c0, f, Bank::Current, v6)?,
+            ranges(ops, og, f, Bank::Original, desc)?,
+            ranges(ops, c0, f, Bank::Current, desc)?,
             None,
         ));
     }
@@ -587,8 +655,8 @@ fn field_values_inner(
     cubes: &DescCubes,
     g: Edge,
     i: usize,
-    v6: &Families,
-) -> Result<Vec<Cell>, DdError> {
+    desc: &Description,
+) -> Result<Vec<Cell>, DescriptionError> {
     let f = VALUE_FIELDS[i];
     let co = cubes.co[i];
     let cc = cubes.cc[i];
@@ -601,14 +669,17 @@ fn field_values_inner(
     let inn = ops.dd.exists(g, coc)?;
     let mut forms = Vec::new();
     for (e, bank) in [(c, Bank::Current), (inn, Bank::Inner)] {
-        let vals = ranges(ops, e, f, bank, v6)?;
+        let vals = ranges(ops, e, f, bank, desc)?;
         let eq = eq_original(ops, f, bank)?;
         // A single value first, then the original value, then a product.
-        forms.push(if vals.single().is_some() {
-            [(vals, e), (Values::Original, eq)]
+        let translated = translation(ops, f, bank, &vals, desc)?;
+        let mut choices = if vals.single().is_some() {
+            vec![(vals, e), (Values::Original, eq)]
         } else {
-            [(Values::Original, eq), (vals, e)]
-        });
+            vec![(Values::Original, eq), (vals, e)]
+        };
+        choices.extend(translated);
+        forms.push(choices);
     }
     for (cv, ce) in &forms[0] {
         for (iv, ie) in &forms[1] {
@@ -616,7 +687,7 @@ fn field_values_inner(
             let r = ops.dd.and(r, *ie)?;
             if r == g {
                 return Ok(vec![(
-                    ranges(ops, o, f, Bank::Original, v6)?,
+                    ranges(ops, o, f, Bank::Original, desc)?,
                     cv.clone(),
                     Some(iv.clone()),
                 )]);
@@ -626,17 +697,58 @@ fn field_values_inner(
     // Group the original values by the relation of their current and inner
     // values, and then the current values by the set of their inner values.
     let mut out = Vec::new();
-    for (og, r0) in group_by(ops, g, &cubes.orig_levels[i], co, cci)? {
-        let ov = ranges(ops, og, f, Bank::Original, v6)?;
-        for (cg, i0) in group_by(ops, r0, &cubes.cur_levels[i], cc, ci)? {
+    for (og, r0) in group_by(ops, g, &cubes.orig_levels[i], co, cci, desc)? {
+        let ov = ranges(ops, og, f, Bank::Original, desc)?;
+        for (cg, i0) in group_by(ops, r0, &cubes.cur_levels[i], cc, ci, desc)? {
+            desc.check(out.len() + 1)?;
             out.push((
                 ov.clone(),
-                ranges(ops, cg, f, Bank::Current, v6)?,
-                Some(ranges(ops, i0, f, Bank::Inner, v6)?),
+                ranges(ops, cg, f, Bank::Current, desc)?,
+                Some(ranges(ops, i0, f, Bank::Inner, desc)?),
             ));
         }
     }
     Ok(out)
+}
+
+/// The longest common prefix of the output is a candidate mapping. The
+/// caller compares the whole relation, including the original domain.
+fn translation(
+    ops: &mut Ops<'_>,
+    f: FieldBits,
+    bank: Bank,
+    values: &Values,
+    desc: &Description,
+) -> Result<Option<(Values, Edge)>, DdError> {
+    let v6 = desc.v6[bank as usize];
+    if desc.limit.is_none()
+        || (f != bits::SRC_IP && f != bits::DST_IP)
+        || v6 != desc.v6[Bank::Original as usize]
+    {
+        return Ok(None);
+    }
+    let Values::Ranges(rs) = values else {
+        return Ok(None);
+    };
+    let (Some(&(lo, _)), Some(&(_, hi))) = (rs.first(), rs.last()) else {
+        return Ok(None);
+    };
+    let len = (lo ^ hi).leading_zeros() - if v6 { 0 } else { 96 };
+    if lo == hi || len == 0 {
+        return Ok(None);
+    }
+    let prefix = Prefix::new(bits::bits_ip(v6, lo), len as u8);
+    let mut b = ops.builder();
+    let mut same = Edge::TRUE;
+    for x in f.value_bits().skip(len as usize).rev() {
+        same = b.eq_bit(x, Bank::Original, bank, same)?;
+    }
+    // The address family is already fixed by the outer flag partition.
+    let literals: Vec<_> = (0..prefix.len())
+        .map(|i| (level(f.bit(u32::from(i)), bank), prefix.bit(i)))
+        .collect();
+    let network = b.dd.literals(&literals)?;
+    Ok(Some((Values::Translated(prefix), b.dd.and(network, same)?)))
 }
 
 /// The relation "the bits of `f` in `bank` equal the original request".
@@ -661,10 +773,12 @@ fn group_by(
     a: &[u32],
     ca: Edge,
     cb: Edge,
-) -> Result<Vec<(Edge, Edge)>, DdError> {
+    desc: &Description,
+) -> Result<Vec<(Edge, Edge)>, DescriptionError> {
     let mut out = Vec::new();
     let mut rem = rel;
     while rem != Edge::FALSE {
+        desc.check(out.len() + 1)?;
         let Some(path) = ops.dd.pick_one(rem)? else {
             break;
         };
@@ -693,9 +807,9 @@ fn ranges(
     e: Edge,
     f: FieldBits,
     bank: Bank,
-    v6: &Families,
-) -> Result<Values, DdError> {
-    let v4 = (f == bits::SRC_IP || f == bits::DST_IP) && !v6[bank as usize];
+    desc: &Description,
+) -> Result<Values, DescriptionError> {
+    let v4 = (f == bits::SRC_IP || f == bits::DST_IP) && !desc.v6[bank as usize];
     let (width, rest) = if v4 {
         let pad: Vec<(u32, bool)> = bits::v4_padding(f)
             .map(|b| (level(b, bank), false))
@@ -719,6 +833,7 @@ fn ranges(
             } else {
                 lo | ((1u128 << left) - 1)
             };
+            desc.check(out.len() + 1)?;
             out.push((lo, hi));
             continue;
         }
@@ -729,7 +844,8 @@ fn ranges(
             _ => {
                 return Err(DdError::InvariantBroken(
                     "a field value set reads a level outside its field".to_string(),
-                ));
+                )
+                .into());
             }
         };
         // The 1 child first on the stack, so the 0 child comes out first.
@@ -984,5 +1100,51 @@ mod tests {
         assert!(a.fault().is_none());
         assert_eq!(set.try_describe().unwrap(), expected);
         assert!(set.empty().try_describe().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod description_limits {
+    use super::*;
+    use crate::{AddrField, FieldValue, Header, HeaderField, PROTO_TCP, Rewrite, SetArena};
+
+    #[test]
+    fn a_non_prefix_relation_never_returns_a_partial_description() {
+        let arena = SetArena::standalone();
+        let host = |dst: &str| {
+            PacketSet::single(
+                &arena,
+                &Header::request(
+                    "203.0.113.1".parse().unwrap(),
+                    dst.parse().unwrap(),
+                    PROTO_TCP,
+                )
+                .untagged()
+                .with_src_port(40000)
+                .with_dst_port(443),
+            )
+        };
+        let map = |s: PacketSet, dst: &str| {
+            s.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(dst.parse().unwrap())),
+                ..Default::default()
+            })
+        };
+        let crossed =
+            map(host("192.0.2.0"), "198.51.100.1").union(&map(host("192.0.2.1"), "198.51.100.0"));
+        assert!(crossed.try_describe_bounded(1).unwrap().is_none());
+        let exact = crossed.try_describe_bounded(2).unwrap().unwrap();
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact, crossed.describe());
+        let translated = host("192.0.2.0")
+            .union(&host("192.0.2.1"))
+            .rewrite_prefix(AddrField::Dst, "198.51.100.0/31".parse().unwrap());
+        let members = translated.try_describe_bounded(1).unwrap().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            members[0].current.get(HeaderField::DstIp),
+            &Values::Translated("198.51.100.0/31".parse().unwrap())
+        );
+        assert!(arena.fault().is_none());
     }
 }

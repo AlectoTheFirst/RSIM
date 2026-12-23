@@ -711,11 +711,11 @@ impl Reader<'_> {
             own.fill(&p);
         }
         for c in s.children() {
-            if let ["inherit", "peer", name] = words(c).as_slice() {
-                let key = format!("peer {name}");
+            if let ["inherit", kind @ ("peer" | "peer-session"), name] = words(c).as_slice() {
+                let key = format!("{kind} {name}");
                 if let Some(t) = self
                     .templates
-                    .get(&("peer".to_string(), (*name).to_string()))
+                    .get(&((*kind).to_string(), (*name).to_string()))
                     && !path.contains(&key)
                 {
                     path.push(key);
@@ -1735,6 +1735,29 @@ route-map RM permit 20
             "{:?}",
             d.gaps
         );
+    }
+
+    #[test]
+    fn remove_private_as_is_inherited_from_a_session_template() {
+        let (d, _) = lowered_from(
+            "router bgp 64500
+  router-id 192.0.2.11
+  template peer-session EBGP
+    remote-as 64999
+    remove-private-as
+  neighbor 198.51.100.2
+    inherit peer-session EBGP
+    address-family ipv4 unicast
+  neighbor 198.51.100.6
+    inherit peer-session EBGP
+    remove-private-as replace-as
+    address-family ipv4 unicast
+",
+        );
+        let peers = &d.processes[0].neighbors;
+        let setting = |ip: &str| peers[&ip.parse::<IpAddr>().unwrap()].remove_private_as;
+        assert_eq!(setting("198.51.100.2"), RemovePrivateAs::Plain);
+        assert_eq!(setting("198.51.100.6"), RemovePrivateAs::ReplaceAs);
     }
 
     #[test]

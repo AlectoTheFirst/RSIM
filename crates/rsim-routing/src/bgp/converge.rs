@@ -420,6 +420,30 @@ pub struct BgpResult {
 }
 
 impl BgpResult {
+    /// A complete set of stable assignments bounds the distance even
+    /// when the next hop differs. A partial set cannot exclude eBGP.
+    pub fn unknown_distance(&self, at: RouteAt, profile: &super::BgpProfile) -> u8 {
+        let minimum = profile.distance(super::SessionKind::Ebgp);
+        if self.routes.resolve(at).is_err() {
+            return minimum;
+        }
+        let group = &self.groups[self.routes.table_of[at.key as usize] as usize];
+        let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+            return minimum;
+        };
+        if group.outcome_count() != Some(outcomes.len()) {
+            return minimum;
+        }
+        outcomes
+            .iter()
+            .filter_map(|outcome| match outcome.routes.get(&at)? {
+                RouteState::Selected(s) => Some(profile.distance(s.best.peer.kind)),
+                RouteState::Unknown(_) => Some(minimum),
+            })
+            .min()
+            .unwrap_or(minimum)
+    }
+
     /// Resolve a diagnostic position in the group that produced it.
     pub fn position(
         &self,
@@ -4560,6 +4584,20 @@ fn solve_group_recording(
             },
         },
     };
+    // Only exhaustive witnesses justify keeping invariant selections.
+    // Equality includes all exported attributes and multipath members.
+    if let Convergence::MultipleStableOutcomes { outcomes } = &convergence
+        && total == Some(outcomes.len())
+        && let Some(first) = outcomes.first()
+    {
+        for (at, row) in &first.routes {
+            if matches!(row, RouteState::Selected(_))
+                && outcomes.iter().all(|o| o.routes.get(at) == Some(row))
+            {
+                routes.insert(*at, row.clone());
+            }
+        }
+    }
     if searched_any {
         events.push(Event::Search {
             group: gi,
@@ -6338,8 +6376,8 @@ fn lowest_ebgp() -> u8 {
 /// redistributed path gives no candidate. An EVPN IP prefix route that a
 /// VRF imports gives no candidate here, and [`overlay_candidates`] gives
 /// it. A path that a VRF leaks from another VRF gives an unknown BGP route
-/// with the distance of the profile. An unknown route gives an unknown BGP
-/// route with the lowest eBGP distance of any platform.
+/// with the distance of the profile. A complete set of stable outcomes
+/// bounds the distance of an unknown route. Otherwise eBGP is possible.
 pub fn install_candidates(
     result: &BgpResult,
     processes: &[BgpProcess],
@@ -6423,7 +6461,7 @@ pub fn install_candidates(
             }
             RouteState::Unknown(u) => Candidate::new(
                 prefix,
-                lowest,
+                profile.map_or(lowest, |p| result.unknown_distance(position.indices(), p)),
                 Route::unknown(
                     RouteKind::Learned(RouteProtocol::Bgp),
                     u.to_string(),

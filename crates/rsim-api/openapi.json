@@ -3111,6 +3111,18 @@
               "absent",
               "original"
             ]
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "translated": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "translated"
+            ],
+            "type": "object"
           }
         ]
       },

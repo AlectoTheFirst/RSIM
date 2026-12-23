@@ -182,7 +182,7 @@ function sourceRanges(ps: PacketSet): Range[] | null {
   const ranges: Range[] = [];
   for (const { original } of ps.members) {
     const source = original["source.ip"];
-    if (typeof source === "string") return null;
+    if (typeof source === "string" || "translated" in source) return null;
     const values = "known" in source ? [source.known] : source.in;
     if (!values.length) return null;
     for (const value of values) {

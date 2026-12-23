@@ -1521,3 +1521,29 @@ fn shared_cycles_and_wheels_match_separate_searches_after_group_renumbering() {
         }
     }
 }
+
+#[test]
+fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
+    use rsim_functions::{Route, RouteKind, RouteProtocol};
+    use rsim_routing::{Candidate, install};
+    let case = med_cycle(None);
+    let result = case.run();
+    let installed = rsim_routing::bgp::install_candidates(&result, &case.input.processes);
+    let mut candidates = installed[&("r1".to_string(), "default".to_string())].clone();
+    assert_eq!(candidates[0].distance, 200);
+    let ospf = RouteKind::Learned(RouteProtocol::Ospf);
+    let via = rsim_functions::RouteNextHop {
+        interface: rsim_core::InterfaceId::new("eth1"),
+        gateway: Some(ip("192.0.2.1")),
+        next: rsim_core::FunctionId::new("r1/eth1"),
+    };
+    candidates.push(Candidate::new(
+        pfx(SPP_PREFIX),
+        110,
+        Route::new(ospf, vec![via], vec![]),
+    ));
+    let fib = install(candidates, false);
+    let (_, route) = fib.lookup(ip("203.0.113.42")).unwrap();
+    assert_eq!(route.kind, ospf);
+    assert!(route.unknown.is_none());
+}

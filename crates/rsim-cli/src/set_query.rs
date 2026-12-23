@@ -213,7 +213,10 @@ impl SetInput {
     /// its attached addresses: the addresses of its attachment records, or
     /// the networks of its edge interface.
     pub fn spec(&self, twin: &Twin) -> SetSpec {
-        let ingress = self.ingress.as_ref().and_then(|i| crate::query::resolve_ingress(twin, i).ok());
+        let ingress = self
+            .ingress
+            .as_ref()
+            .and_then(|i| crate::query::resolve_ingress(twin, i).ok());
         self.spec_at(twin, ingress.as_ref())
     }
 
@@ -234,7 +237,9 @@ impl SetInput {
         };
         let source = self.source_ip.clone().or_else(|| {
             self.ingress.as_ref()?;
-            let at = |d: &DeviceId, f: &InterfaceId| ingress.is_some_and(|(dev, iface)| d == dev && f == iface);
+            let at = |d: &DeviceId, f: &InterfaceId| {
+                ingress.is_some_and(|(dev, iface)| d == dev && f == iface)
+            };
             let hosts: Vec<Prefix> = twin
                 .attachments()
                 .iter()
@@ -297,7 +302,11 @@ impl SetInput {
                 format!("{name} is given and network.vlan.id is not"),
             ));
         }
-        let ingress = self.ingress.as_ref().map(|i| crate::query::resolve_ingress(twin, i)).transpose()?;
+        let ingress = self
+            .ingress
+            .as_ref()
+            .map(|i| crate::query::resolve_ingress(twin, i))
+            .transpose()?;
         let spec = self.spec_at(twin, ingress.as_ref());
         if self.reply_tcp_flags.is_some()
             && (self.reply == Some(false)
@@ -318,13 +327,15 @@ impl SetInput {
             ));
         }
         if let Some((d, f)) = &ingress
-            && self.source_ip.is_none() && spec.src_ip.as_ref().is_some_and(Vec::is_empty) {
-                return Err(QueryError::new(
-                    ErrorCode::InvalidQuery,
-                    format!(
-                        "source.ip is required at {d}/{f} because the ingress has no attached hosts or edge networks"
-                    ),
-                ));
+            && self.source_ip.is_none()
+            && spec.src_ip.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                format!(
+                    "source.ip is required at {d}/{f} because the ingress has no attached hosts or edge networks"
+                ),
+            ));
         }
         let arena = twin.arena(None);
         let packets = PacketSet::from_query_spec(
@@ -430,7 +441,7 @@ mod ingress_names {
     fn path_and_set_queries_require_one_matching_ingress_split() {
         for ambiguous in [false, true] {
             let mut builder = TwinBuilder::new();
-            for (device, interface) in [("Core/SW1","port/4"), ("Core","SW1/port/4")] {
+            for (device, interface) in [("Core/SW1", "port/4"), ("Core", "SW1/port/4")] {
                 if device == "Core" && !ambiguous {
                     continue;
                 }
@@ -439,13 +450,18 @@ mod ingress_names {
                 builder.add(d.vrf(&[], "route", 2));
                 builder.add(d.routes("default", &[], 3));
                 builder.edge_interface(EdgeInterface {
-                    device: device.into(), interface: interface.into(),
-                    networks: vec!["192.0.2.0/24".parse().unwrap()], provenance: vec![]
+                    device: device.into(),
+                    interface: interface.into(),
+                    networks: vec!["192.0.2.0/24".parse().unwrap()],
+                    provenance: vec![],
                 });
             }
             let twin = builder.build().unwrap();
             let raw = "Core/SW1/port/4";
-            let explicit = IngressRef { device:"Core/SW1".into(), interface:"port/4".into() };
+            let explicit = IngressRef {
+                device: "Core/SW1".into(),
+                interface: "port/4".into(),
+            };
             for ingress in [serde_json::json!(raw), serde_json::json!(explicit)] {
                 let body = serde_json::json!({"topology":"lab", "ingress":ingress,
                     "source.ip":"192.0.2.1", "destination.ip":"198.51.100.1",
@@ -460,8 +476,11 @@ mod ingress_names {
                         assert!(e.detail.contains("ambiguous"));
                     } else {
                         let q = result.unwrap();
-                        assert_eq!(q.ingress, Some(("Core/SW1".into(),"port/4".into())));
-                        assert!(q.packets.within_prefix(rsim_core::AddrField::Src, &"192.0.2.0/24".parse().unwrap()));
+                        assert_eq!(q.ingress, Some(("Core/SW1".into(), "port/4".into())));
+                        assert!(q.packets.within_prefix(
+                            rsim_core::AddrField::Src,
+                            &"192.0.2.0/24".parse().unwrap()
+                        ));
                     }
                 }
             }

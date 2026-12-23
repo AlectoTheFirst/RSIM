@@ -759,6 +759,14 @@ impl Match {
     }
 }
 
+/// An unsupported match operation and unread members are distinct facts.
+/// A single rule can depend on both.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MatchGaps {
+    option: Option<Box<str>>,
+    members: Option<Box<str>>,
+}
+
 /// A predicate with match bounds: the definite match set `M-` and the upper
 /// match bound `M+`. For a fully known predicate the two are equal and
 /// the predicate is `Exact`. A bounded predicate may also have an unsupported
@@ -767,7 +775,7 @@ impl Match {
 pub enum RulePredicate {
     Exact(Match),
     /// The definite match and the upper match, which differ.
-    Bounded(Box<(Match, Match, Option<Box<str>>)>),
+    Bounded(Box<(Match, Match, MatchGaps)>),
 }
 
 impl PartialEq for RulePredicate {
@@ -792,28 +800,45 @@ impl PartialOrd for RulePredicate {
 
 impl std::hash::Hash for RulePredicate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.definite().hash(state);
-        self.upper().hash(state);
-        self.unsupported_option().hash(state);
+        self.key().hash(state);
     }
 }
 
 impl RulePredicate {
-    fn key(&self) -> (&Match, &Match, Option<&str>) {
-        (self.definite(), self.upper(), self.unsupported_option())
+    fn key(&self) -> (&Match, &Match, Option<&MatchGaps>) {
+        let gaps = match self {
+            Self::Bounded(bounds) => Some(&bounds.2),
+            Self::Exact(_) => None,
+        };
+        (self.definite(), self.upper(), gaps)
     }
 
     /// The option responsible for the gap between the bounds, if any.
     pub fn unsupported_option(&self) -> Option<&str> {
         match self {
-            Self::Bounded(bounds) => bounds.2.as_deref(),
+            Self::Bounded(bounds) => bounds.2.option.as_deref(),
             Self::Exact(_) => None,
         }
     }
 
     pub fn with_unsupported_option(mut self, option: String) -> Self {
         if let Self::Bounded(bounds) = &mut self {
-            bounds.2 = Some(option.into_boxed_str());
+            bounds.2.option = Some(option.into_boxed_str());
+        }
+        self
+    }
+
+    /// The group or field whose members could not be established.
+    pub fn unknown_members(&self) -> Option<&str> {
+        match self {
+            Self::Bounded(bounds) => bounds.2.members.as_deref(),
+            Self::Exact(_) => None,
+        }
+    }
+
+    pub fn with_unknown_members(mut self, members: String) -> Self {
+        if let Self::Bounded(bounds) = &mut self {
+            bounds.2.members = Some(members.into_boxed_str());
         }
         self
     }
@@ -830,7 +855,7 @@ impl RulePredicate {
         if definite == upper {
             RulePredicate::Exact(definite)
         } else {
-            RulePredicate::Bounded(Box::new((definite, upper, None)))
+            RulePredicate::Bounded(Box::new((definite, upper, MatchGaps::default())))
         }
     }
 

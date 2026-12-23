@@ -2156,7 +2156,10 @@ impl L<'_> {
         use super::profile::LaterMatch;
         use rsim_core::{FlagsCond, Fragment, FragmentCond};
         let v6 = usage == AclUse::Ipv6;
-        let mut problems: Vec<String> = e.unhandled.clone();
+        let mut problems = Vec::new();
+        // The first unsupported option is a known keyword. Do not copy
+        // arbitrary values from the config into a public reason.
+        let mut unsupported = e.unhandled.first().map(String::as_str);
         let mut upper = if v6 { ipv6() } else { ipv4() };
         let number = if v6 {
             protocol_number6(&e.protocol)
@@ -2166,7 +2169,7 @@ impl L<'_> {
         match number {
             Ok(Some(n)) => upper.protocol = ValueCond::one(n),
             Ok(None) => {}
-            Err(x) => problems.push(x),
+            Err(_) => problems.push("protocol".into()),
         }
         for (side, target) in [(&e.source, 0), (&e.destination, 1)] {
             match self.addr(side, 0) {
@@ -2176,7 +2179,13 @@ impl L<'_> {
                 Ok(Some(v)) if target == 0 => upper.src_ip = AddrCond::In(v),
                 Ok(Some(v)) => upper.dst_ip = AddrCond::In(v),
                 Ok(None) => {}
-                Err(x) => problems.push(x),
+                Err(_) => problems.push(match side {
+                    AddrSpec::Group(g) => crate::rule_group("address group", g),
+                    // The reader has parsed both numbers as IPv4 addresses.
+                    AddrSpec::Wildcard(a, w) => format!("wildcard {a} {w}"),
+                    _ if target == 0 => "source address".into(),
+                    _ => "destination address".into(),
+                }),
             }
         }
         if let Some(value) = e.dscp {
@@ -2192,14 +2201,9 @@ impl L<'_> {
         if e.fragments {
             upper.fragment = later;
             if has_transport {
-                problems.push("fragments with a transport condition".into());
+                unsupported = Some("fragments with a transport condition");
             }
-            return vec![self.ace_bound(
-                name,
-                upper,
-                &problems,
-                !e.unhandled.is_empty() || has_transport,
-            )];
+            return vec![self.ace_bound(name, upper, &problems, unsupported)];
         }
         let behavior = self
             .nxos_later
@@ -2224,7 +2228,7 @@ impl L<'_> {
                     && !has_fragment_default
                     && (behavior == LaterMatch::Permit || port_permit) =>
                 {
-                    matches.push(self.ace_bound(name, ip, &problems, !e.unhandled.is_empty()));
+                    matches.push(self.ace_bound(name, ip, &problems, unsupported));
                 }
                 LaterMatch::Permit => {}
                 LaterMatch::PortPermit { .. } => {
@@ -2247,7 +2251,11 @@ impl L<'_> {
                 Ok(Some(v)) if target == 0 => upper.src_port = PortCond::In(v),
                 Ok(Some(v)) => upper.dst_port = PortCond::In(v),
                 Ok(None) => {}
-                Err(x) => problems.push(x),
+                Err(_) => problems.push(match side {
+                    PortSpec::Group(g) => crate::rule_group("port group", g),
+                    _ if target == 0 => "source port".into(),
+                    _ => "destination port".into(),
+                }),
             }
         }
         if let Some((t, code)) = &e.icmp {
@@ -2260,13 +2268,13 @@ impl L<'_> {
                         upper.icmp_code = ValueCond::one(c);
                     }
                 }
-                None => problems.push(format!("icmp {t}")),
+                None => problems.push("ICMP type".into()),
             }
         }
         let mut flags = e.tcp_flags.clone();
         if e.established {
             if !flags.is_empty() {
-                problems.push("established with other TCP flags".into());
+                unsupported = Some("established with other TCP flags");
             }
             // An established packet has ACK or RST set (Cisco IOS XE 17,
             // Creating an IP Access List and Applying It to an Interface).
@@ -2281,7 +2289,6 @@ impl L<'_> {
         if flags.is_empty() {
             flags.push(FlagsCond::Any);
         }
-        let unsupported = !e.unhandled.is_empty() || (e.established && !e.tcp_flags.is_empty());
         for flag in flags {
             upper.tcp_flags = flag;
             matches.push(self.ace_bound(name, upper.clone(), &problems, unsupported));
@@ -2294,22 +2301,28 @@ impl L<'_> {
         name: &str,
         upper: MatchFields,
         problems: &[String],
-        unsupported: bool,
+        unsupported: Option<&str>,
     ) -> RulePredicate {
-        if problems.is_empty() {
+        if problems.is_empty() && unsupported.is_none() {
             return RulePredicate::exact(upper);
         }
-        self.note(format!("{name}: match bounds for {}", problems.join(", ")));
+        let causes = unsupported
+            .into_iter()
+            .chain(problems.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        self.note(format!("{name}: match bounds for {}", causes.join(", ")));
         let nothing = MatchFields {
             src_ip: AddrCond::In(Vec::new()),
             ..MatchFields::any()
         };
-        let predicate = RulePredicate::bounded(nothing, upper);
-        if unsupported {
-            predicate.with_unsupported_option(problems.join(", "))
-        } else {
-            predicate
+        let mut predicate = RulePredicate::bounded(nothing, upper);
+        if let Some(option) = unsupported {
+            predicate = predicate.with_unsupported_option(option.into());
         }
+        if !problems.is_empty() {
+            predicate = predicate.with_unknown_members(problems.join(", "));
+        }
+        predicate
     }
 
     /// An ACL selects the packets to translate. An unresolved target affects
@@ -3402,12 +3415,20 @@ impl L<'_> {
         }
         if let Some(paths) = vx.st.unread_paths.get(vrf) {
             for (&prefix, spans) in paths {
-                self.note(format!(
-                    "route {prefix} in VRF {vrf} has an unreadable ROW_path"
-                ));
+                let detail = vx
+                    .st
+                    .path_counts
+                    .get(&(vrf.to_string(), prefix))
+                    .map_or_else(
+                        || "unreadable ROW_path".to_string(),
+                        |(expected, count)| {
+                            format!("ucast-nhops {expected}, selected ROW_path count {count}")
+                        },
+                    );
+                self.note(format!("route {prefix} in VRF {vrf}: {detail}"));
                 t.insert(
                     prefix,
-                    Route::unknown(RouteKind::Static, "unreadable ROW_path", spans.clone()),
+                    Route::unknown(RouteKind::Static, detail, spans.clone()),
                 );
             }
         }

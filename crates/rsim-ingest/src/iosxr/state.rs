@@ -143,6 +143,8 @@ pub struct State {
     /// The VRFs whose IPv6 route table is in `rib`.
     pub ipv6_vrfs: BTreeSet<String>,
     pub lldp: Section<Vec<Neighbour>>,
+    /// First source line of each LLDP record the parser could not read.
+    pub lldp_unread: Vec<usize>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
     pub vrrp: Section<Vec<HsrpRow>>,
@@ -282,6 +284,79 @@ fn section<T>(
     Some(parse(command(name), bytes, file).and_then(|p| read(&p)))
 }
 
+/// Keep the public template strict. IOS XR can print a colon-delimited
+/// chassis MAC, which identifies the same chassis. Convert that one field
+/// without changing source lines. On a malformed block keep other records.
+fn lldp_section(
+    bytes: &[u8],
+    file: &str,
+    names: &Names,
+    unread: &mut Vec<usize>,
+) -> Result<Vec<Neighbour>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    if text
+        .lines()
+        .any(|line| line.trim() == "% LLDP is not enabled")
+    {
+        return Err("LLDP not enabled on the device".into());
+    }
+    let mut body = String::new();
+    let mut blocks = Vec::new();
+    for (offset, line) in text.lines().enumerate() {
+        if line.starts_with("--------------") {
+            blocks.push((offset, body.len()));
+        }
+        if let Some(id) = line.strip_prefix("Chassis id:").map(str::trim)
+            && id.contains(':')
+            && mac(id).is_some()
+        {
+            let digits = id.replace(':', "");
+            body.push_str(&format!(
+                "Chassis id: {}.{}.{}",
+                &digits[..4],
+                &digits[4..8],
+                &digits[8..]
+            ));
+        } else {
+            body.push_str(line);
+        }
+        body.push('\n');
+    }
+    if blocks.is_empty()
+        && text
+            .lines()
+            .any(|line| line.trim() == "Total entries displayed: 0")
+    {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    if let Ok(p) = parse(command("lldp"), body.as_bytes(), file) {
+        records = lldp(&p, names);
+        if !records.is_empty() && records.len() == blocks.len() {
+            return Ok(records);
+        }
+        records.clear();
+    }
+    for (i, &(offset, start)) in blocks.iter().enumerate() {
+        let end = blocks.get(i + 1).map_or(body.len(), |b| b.1);
+        let mut rows = parse(command("lldp"), &body.as_bytes()[start..end], file)
+            .map(|mut p| {
+                p.shift(offset);
+                lldp(&p, names)
+            })
+            .unwrap_or_default();
+        if rows.len() == 1 {
+            records.append(&mut rows);
+        } else {
+            unread.push(offset + 1);
+        }
+    }
+    if records.is_empty() {
+        return Err("no readable LLDP records or explicit empty table".into());
+    }
+    Ok(records)
+}
+
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
@@ -294,6 +369,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         ))
     });
     let ipv6_vrfs = super::ipv6::merge(&mut rib, ipv6);
+    let mut lldp_unread = Vec::new();
+    let lldp = sections
+        .get("lldp")
+        .map(|(bytes, file)| lldp_section(bytes, file, names, &mut lldp_unread));
     State {
         interfaces: section(sections, "interfaces", |p| Ok(interfaces(p, names))),
         vrfs: section(sections, "vrfs", |p| Ok(vrfs(p, names))),
@@ -303,7 +382,8 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
             super::ipv6::neighbours(&String::from_utf8_lossy(bytes), file, names)
         }),
-        lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
+        lldp,
+        lldp_unread,
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
         vrrp: section(sections, "vrrp", |p| hsrp(p, names)),

@@ -1293,3 +1293,44 @@ fn a_missing_external_in_another_process_makes_the_route_unknown() {
         );
     }
 }
+
+#[test]
+fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
+    let parse = |rows: serde_json::Value| {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{"0.0.0.0":rows}}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        ospf::read("vyos", &s)
+    };
+    let valid = serde_json::json!({"lsaAge":100,"lsaType":"router-LSA","linkStateId":"198.51.100.1","advertisingRouter":"198.51.100.1","lsaSeqNumber":"80000001","routerLinks":{"link0":{"linkType":"a Stub Network","networkAddress":"192.0.2.0","networkMask":"255.255.255.0","tos0Metric":10}}});
+    let d = parse(serde_json::json!([valid]));
+    assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+    let links: Vec<_> = d
+        .of(Version::V2, "default")
+        .flat_map(|db| db.lsas.values())
+        .filter_map(|lsa| match &lsa.body {
+            Body::Router { links } => Some(links),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].len(), 1);
+    assert_eq!(links[0][0].metric, 10);
+    for rows in [
+        serde_json::json!([{"linkStateId":"198.51.100.1"}]),
+        serde_json::json!([valid,{"bad":"row"}]),
+    ] {
+        let d = parse(rows);
+        assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Partial);
+    }
+    let empty = parse(serde_json::json!([]));
+    assert_eq!(empty.outcomes[&Version::V2].outcome, Outcome::Complete);
+    assert!(
+        empty
+            .of(Version::V2, "default")
+            .all(|db| db.lsas.values().all(|l| l.lsa_type != LsaType::Router))
+    );
+}

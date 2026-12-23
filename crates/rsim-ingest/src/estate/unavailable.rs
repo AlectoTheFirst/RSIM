@@ -20,8 +20,32 @@ pub struct Unavailable {
     pub(super) vendor: String,
     pub(super) detail: String,
     pub(super) addresses: BTreeSet<IpAddr>,
+    pub(super) groups: crate::scenario::fhrp::DeviceGroups,
     host_name: Option<String>,
     ports: BTreeMap<String, SourceSpan>,
+}
+
+/// A VyOS virtual address identifies a potential internal gateway even
+/// when no VRRP election state was collected.
+pub(super) fn vrrp_addresses(root: &crate::Stanza) -> BTreeSet<IpAddr> {
+    let mut result = BTreeSet::new();
+    if let Some(groups) = root.at(&["high-availability", "vrrp", "group"]) {
+        for group in groups.children() {
+            if let Some(addresses) = group.get("address") {
+                for entry in addresses.children() {
+                    let prefix = entry.text().unwrap_or(&entry.key);
+                    if let Some(ip) = prefix
+                        .split('/')
+                        .next()
+                        .and_then(|s| s.parse::<IpAddr>().ok())
+                    {
+                        result.insert(ip);
+                    }
+                }
+            }
+        }
+    }
+    result
 }
 
 impl Unavailable {
@@ -37,6 +61,26 @@ impl Unavailable {
 
     pub(crate) fn port(&mut self, name: &str, span: SourceSpan) {
         self.ports.entry(name.to_string()).or_insert(span);
+    }
+
+    pub(super) fn malformed(name: &str, col: &crate::collected::Collected) -> Self {
+        let mut device = Self {
+            name: name.into(),
+            vendor: "vyos".into(),
+            detail: format!("{name}: configuration is not valid JSON"),
+            addresses: col.retained_addresses.clone(),
+            groups: Vec::new(),
+            host_name: None,
+            ports: BTreeMap::new(),
+        };
+        for row in &col.addresses {
+            device.port(&row.interface, row.span.clone());
+            device.address(&row.prefix);
+        }
+        for row in &col.links {
+            device.port(&row.interface, row.span.clone());
+        }
+        device
     }
 
     pub(super) fn read(
@@ -59,6 +103,7 @@ impl Unavailable {
             vendor: manifest.vendor.clone(),
             detail: format!("{}: {reason}", manifest.device),
             addresses: BTreeSet::new(),
+            groups: Vec::new(),
             host_name: None,
             ports: BTreeMap::new(),
         };
@@ -125,6 +170,7 @@ impl Unavailable {
             name,
             vendor: vendor.to_string(),
             addresses: BTreeSet::new(),
+            groups: Vec::new(),
             host_name: None,
             ports: BTreeMap::new(),
         };
@@ -216,6 +262,10 @@ impl Unavailable {
                 let doc = $vendor::read_text(bytes);
                 let cfg = $vendor::read(&doc, &$vendor::table(&RouteTables::default()));
                 self.host_name = cfg.hostname;
+                self.groups = crate::scenario::fhrp::device_groups(&doc.root);
+                for (group, _) in &self.groups {
+                    self.addresses.extend(group.vips.iter().copied());
+                }
                 for port in cfg.interfaces {
                     self.port(
                         &port.name,
@@ -233,6 +283,7 @@ impl Unavailable {
         match self.vendor.as_str() {
             "vyos" => {
                 if let Ok(doc) = read_json(bytes) {
+                    self.addresses.extend(vrrp_addresses(&doc.root));
                     let cfg = vyos::read(&doc);
                     self.host_name = cfg.host_name;
                     for port in cfg.interfaces {

@@ -558,6 +558,9 @@ pub fn explain<A>(
                     fields.push(format!("match option not supported: {option}"));
                     code = ReasonCode::UnhandledStanza;
                 }
+                if let Some(members) = predicate.unknown_members() {
+                    fields.push(format!("rule members not known: {members}"));
+                }
                 for f in input.open_fields(predicate) {
                     fields.push(format!("{} unknown", f.name()));
                 }

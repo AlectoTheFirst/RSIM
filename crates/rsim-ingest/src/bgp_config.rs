@@ -89,6 +89,35 @@ impl DeviceBgp {
             spans,
         });
     }
+
+    /// RFC 4364 section 4.3. VPN NLRI can reach a unicast RIB through
+    /// its import targets. Keep the source diagnostic even on a PE with
+    /// no importing VRF, but do not invalidate global unicast.
+    pub fn scope_vpn_gaps(&mut self) {
+        let mut imports = Vec::new();
+        for gap in &mut self.gaps {
+            if gap.vrf != "default" {
+                continue;
+            }
+            let mut words = gap.text.split_whitespace();
+            let family = match (words.next(), words.next()) {
+                (Some("address-family"), Some("vpnv4")) => Family::Ipv4Unicast,
+                (Some("address-family"), Some("vpnv6")) => Family::Ipv6Unicast,
+                _ => continue,
+            };
+            gap.families.clear();
+            for p in &self.processes {
+                if !p.targets.import.is_empty() {
+                    imports.push(Gap {
+                        vrf: p.vrf.clone(),
+                        families: BTreeSet::from([family]),
+                        ..gap.clone()
+                    });
+                }
+            }
+        }
+        self.gaps.extend(imports);
+    }
 }
 
 /// A summary identifies the peer. It cannot replace a missing AS rule or

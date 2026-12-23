@@ -1504,6 +1504,8 @@ pub fn link_summary(
     if let Some(Ok(rows)) = &col.lldp {
         s.neighbour_section = true;
         s.neighbour_protocols.insert("lldp");
+        s.neighbour_protocols.extend(col.lldp_via.values().copied());
+        s.discovery_via.clone_from(&col.lldp_via);
         s.neighbours.extend(rows.iter().cloned());
     }
     let addrs = interface_addresses(cfg, col);
@@ -2792,40 +2794,50 @@ impl L<'_> {
         family: Option<Family>,
         name: &str,
     ) -> RulePredicate {
-        let mut problems: Vec<String> = unhandled.to_vec();
-        let mut upper = family_match(family);
-        let mut set = |r: Result<(), String>| {
-            if let Err(e) = r {
-                problems.push(e);
-            }
-        };
-        let proto = protocol(m.protocol.as_deref());
-        // A malformed value of a supported field is missing data.
-        let mut unsupported = proto.is_err()
-            || unhandled.iter().any(|key| {
-                !matches!(
+        let (mut members, mut unsupported): (Vec<_>, Vec<_>) =
+            unhandled.iter().cloned().partition(|key| {
+                matches!(
                     key.as_str(),
                     "source address" | "destination address" | "source port" | "destination port"
                 )
             });
-        set(proto.map(|v| upper.protocol = v));
-        set(self.side_addr(&m.source, family).map(|v| {
-            if let Some(v) = v {
-                upper.src_ip = v;
+        let mut upper = family_match(family);
+        // A malformed value of a supported field is missing data.
+        match protocol(m.protocol.as_deref()) {
+            Ok(value) => upper.protocol = value,
+            Err(_) => unsupported.push("protocol".into()),
+        }
+        for (role, side, ip, port) in [
+            ("source", &m.source, &mut upper.src_ip, &mut upper.src_port),
+            (
+                "destination",
+                &m.destination,
+                &mut upper.dst_ip,
+                &mut upper.dst_port,
+            ),
+        ] {
+            match self.side_addr(side, family) {
+                Ok(Some(value)) => *ip = value,
+                Ok(None) => {}
+                Err(_) => members.push(match (&side.address_group, &side.network_group) {
+                    (Some(g), None) => crate::rule_group("address group", g),
+                    (None, Some(g)) => crate::rule_group("network group", g),
+                    _ => format!("{role} address"),
+                }),
             }
-        }));
-        set(self.side_addr(&m.destination, family).map(|v| {
-            if let Some(v) = v {
-                upper.dst_ip = v;
+            match self.side_port(side) {
+                Ok(value) => *port = value,
+                Err(_) => members.push(match &side.port_group {
+                    Some(g) => crate::rule_group("port group", g),
+                    None => format!("{role} port"),
+                }),
             }
-        }));
-        set(self.side_port(&m.source).map(|v| upper.src_port = v));
-        set(self.side_port(&m.destination).map(|v| upper.dst_port = v));
+        }
         if m.inbound_interface.is_some() || m.inbound_group.is_some() {
-            problems.push("inbound-interface".into());
+            members.push("inbound-interface".into());
         }
         if m.outbound_interface.is_some() || m.outbound_group.is_some() {
-            problems.push("outbound-interface".into());
+            members.push("outbound-interface".into());
         }
         if let Some(ty) = &m.icmp_type_name {
             // Both the IPv4 and IPv6 nftables type expressions restrict
@@ -2845,27 +2857,33 @@ impl L<'_> {
             if let Some(n) = number {
                 upper.icmp_type = ValueCond::one(n);
             } else {
-                unsupported = true;
-                problems.push(format!("{key} type-name {ty}"));
+                unsupported.push(format!("{key} type-name"));
             }
         }
         if !m.state.is_empty() {
-            problems.push("state".into());
+            unsupported.push("state".into());
         }
-        if problems.is_empty() {
+        if members.is_empty() && unsupported.is_empty() {
             RulePredicate::exact(upper)
         } else {
+            let problems = unsupported
+                .iter()
+                .chain(&members)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
             let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
                 ..MatchFields::any()
             };
-            let predicate = RulePredicate::bounded(nothing, upper);
-            if unsupported || !m.state.is_empty() {
-                predicate.with_unsupported_option(problems.join(", "))
-            } else {
-                predicate
+            let mut predicate = RulePredicate::bounded(nothing, upper);
+            if !unsupported.is_empty() {
+                predicate = predicate.with_unsupported_option(unsupported.join(", "));
             }
+            if !members.is_empty() {
+                predicate = predicate.with_unknown_members(members.join(", "));
+            }
+            predicate
         }
     }
 

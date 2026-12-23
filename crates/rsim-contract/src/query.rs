@@ -116,7 +116,10 @@ impl FromStr for IngressRef {
         });
         match split {
             Some((d, i)) if !d.is_empty() && !i.is_empty() => Ok(IngressRef {
-                device: d.replace("%2F", "/").replace("%2f", "/").replace("%25", "%"),
+                device: d
+                    .replace("%2F", "/")
+                    .replace("%2f", "/")
+                    .replace("%25", "%"),
                 interface: i.to_string(),
             }),
             _ => Err(format!("ingress {s:?} is not <device>/<interface>")),
@@ -280,7 +283,10 @@ fn ingress_round_trip() {
 #[test]
 fn an_ingress_of_a_device_id_with_a_slash_round_trips() {
     for device in ["Core/SW1", "ent/transport/public", "A%2FB/C"] {
-        let input = IngressRef { device: device.into(), interface: "port/4".into() };
+        let input = IngressRef {
+            device: device.into(),
+            interface: "port/4".into(),
+        };
         let encoded = serde_json::to_string(&input).unwrap();
         assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
     }

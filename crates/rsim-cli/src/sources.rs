@@ -7,7 +7,7 @@
 //! names the rows of a collected table, not lines of a text, and gives no
 //! lines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rsim_contract::json::{CollectionJson, FailedSectionJson, SpanJson, StepOut};
@@ -35,6 +35,7 @@ pub struct SourceStore {
     /// The count of [`SourceStore::changed_devices`], read once.
     changed: OnceLock<Option<usize>>,
     failed_devices: OnceLock<usize>,
+    unread_sections: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl SourceStore {
@@ -45,7 +46,13 @@ impl SourceStore {
             spans: OnceLock::new(),
             changed: OnceLock::new(),
             failed_devices: OnceLock::new(),
+            unread_sections: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_unread(mut self, sections: BTreeMap<String, BTreeSet<String>>) -> Self {
+        self.unread_sections = sections;
+        self
     }
 
     /// Device manifests with a failed read, counted once per snapshot.
@@ -53,14 +60,15 @@ impl SourceStore {
         *self.failed_devices.get_or_init(|| {
             self.snapshot
                 .devices
-                .values()
-                .filter(|m| {
-                    m.sections.iter().any(|s| {
-                        matches!(
-                            s.status,
-                            SectionStatus::Old { .. } | SectionStatus::Missing { .. }
-                        )
-                    })
+                .iter()
+                .filter(|(device, m)| {
+                    self.unread_sections.contains_key(*device)
+                        || m.sections.iter().any(|s| {
+                            matches!(
+                                s.status,
+                                SectionStatus::Old { .. } | SectionStatus::Missing { .. }
+                            ) || s.partial()
+                        })
                 })
                 .count()
         })
@@ -76,7 +84,17 @@ impl SourceStore {
             let state = match section.status {
                 SectionStatus::Fresh => {
                     usable = true;
-                    continue;
+                    if section.partial() {
+                        "partial"
+                    } else if self
+                        .unread_sections
+                        .get(device)
+                        .is_some_and(|s| s.contains(&section.name))
+                    {
+                        "unread"
+                    } else {
+                        continue;
+                    }
                 }
                 SectionStatus::Absent { .. } => continue,
                 SectionStatus::Old { .. } => "stale",

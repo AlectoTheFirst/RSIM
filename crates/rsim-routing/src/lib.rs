@@ -8,6 +8,21 @@ pub mod rounds;
 
 pub use install::{
     Candidate, DefaultRules, InstalledSource, ThroughDefault, install, install_with_distances,
-    install_with_null_static, install_with_sources, installed_attributes,
+    install_with_null_static, install_with_null_static_distances, install_with_null_static_sources,
+    install_with_sources, installed_attributes,
 };
 pub use platform::{Origin, Platform, UNKNOWN_DISTANCE};
+
+// These suites compare historical database edits with full builds. Run
+// them only in the library test target so the edits cannot ship.
+#[cfg(test)]
+extern crate self as rsim_routing;
+#[cfg(test)]
+#[path = "../tests/integration/bgp_common/mod.rs"]
+mod bgp_common;
+#[cfg(test)]
+#[path = "../tests/integration/ospf_build.rs"]
+mod ospf_build;
+#[cfg(test)]
+#[path = "../tests/integration/ospf.rs"]
+mod ospf_database;

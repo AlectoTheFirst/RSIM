@@ -20,7 +20,10 @@ use crate::error::{ErrorCode, QueryError};
 
 /// A device selected by an escaped name or a managed identifier is explicit.
 /// For plain text, the twin must have exactly one device and interface pair.
-pub(crate) fn resolve_ingress(twin: &Twin, at: &IngressRef) -> Result<(DeviceId, InterfaceId), QueryError> {
+pub(crate) fn resolve_ingress(
+    twin: &Twin,
+    at: &IngressRef,
+) -> Result<(DeviceId, InterfaceId), QueryError> {
     let name = format!("{}/{}", at.device, at.interface);
     let mut found = None;
     for (pos, _) in name.match_indices('/') {
@@ -30,12 +33,18 @@ pub(crate) fn resolve_ingress(twin: &Twin, at: &IngressRef) -> Result<(DeviceId,
         let (device, interface) = name.split_at(pos);
         let (d, f) = (DeviceId::new(device), InterfaceId::new(&interface[1..]));
         if twin.ingress(&d, &f).is_some() && found.replace((d, f)).is_some() {
-            return Err(QueryError::new(ErrorCode::InvalidQuery,
-                format!("The ingress {name} is ambiguous. Use %2F for a slash in the device name.")));
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                format!("The ingress {name} is ambiguous. Use %2F for a slash in the device name."),
+            ));
         }
     }
-    found.ok_or_else(|| QueryError::new(ErrorCode::UnknownIngress,
-        format!("{name} is not an interface with an ingress function")))
+    found.ok_or_else(|| {
+        QueryError::new(
+            ErrorCode::UnknownIngress,
+            format!("{name} is not an interface with an ingress function"),
+        )
+    })
 }
 
 /// An IP protocol number. The names `tcp`, `udp`, `icmp` and `icmpv6`

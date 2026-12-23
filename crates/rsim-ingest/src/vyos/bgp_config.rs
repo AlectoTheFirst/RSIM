@@ -268,7 +268,7 @@ fn settings_of(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
     }
     if let Some(fams) = s.get("address-family") {
         for f in fams.children() {
-            let Some(fam) = unicast_of(&f.key) else {
+            let Some(fam) = crate::bgp_config::family_of(&f.key) else {
                 continue;
             };
             let mut a = AfSettings::default();
@@ -1497,6 +1497,17 @@ mod tests {
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         super::read(&doc.root, &bgp, "v1/config".into(), &mut read)
+    }
+
+    #[test]
+    fn a_neighbour_setting_of_the_evpn_family_is_lowered_or_a_gap() {
+        let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
+                "l2vpn-evpn":{"route-reflector-client":{}}}}}}}}"#;
+        let d = lowered_from(cfg);
+        let peer = &d.processes[0].neighbors[&"192.0.2.11".parse::<IpAddr>().unwrap()];
+        assert!(peer.activated.contains(&Family::EvpnIpPrefix));
+        assert!(peer.route_reflector_client);
     }
 
     #[test]

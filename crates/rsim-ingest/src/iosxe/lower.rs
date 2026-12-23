@@ -865,6 +865,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         active.push(Port {
             i: lowered,
             state: s.map(|s| s.span.clone()),
+            oper_up: s.and_then(|s| s.oper_up),
             dot1q: i
                 .dot1q
                 .filter(|d| !d.1 && i.second_dot1q.is_none())

@@ -262,3 +262,122 @@ fn a_base_session_with_a_remote_as_that_the_far_end_does_not_present_carries_no_
         assert!(installed(&e, "x3").contains(&"192.0.2.64/27".to_string()));
     }
 }
+
+#[test]
+fn a_closed_unpaired_peer_keeps_the_other_sessions_computed() {
+    let xr = fixture("x1-config.txt");
+    let start = xr.find(" neighbor 198.51.100.1\n").unwrap();
+    let end = xr.find(" neighbor 192.0.2.2\n").unwrap();
+    let config = format!("{}{}", &xr[..start], &xr[end..]);
+    for shutdown in ["    shutdown\n", ""] {
+        let n1 = fixture("n1-config.txt").replace(
+            "  neighbor 198.51.100.2\n",
+            &format!("  neighbor 198.51.100.2\n{shutdown}"),
+        );
+        let e = assemble(inputs_with(&n1, &config));
+        assert!(sessions(&e).contains(&pair("x1", "x2")));
+        assert!(!sessions(&e).contains(&pair("n1", "x1")));
+        assert!(gaps(&e).is_empty(), "{:?}", gaps(&e));
+        assert!(installed(&e, "x3").contains(&"192.0.2.64/27".to_string()));
+    }
+}
+
+#[test]
+fn a_filter_change_on_an_unrelated_device_leaves_a_multihop_session_decided() {
+    use rsim_ingest::session_check::{Changed, Check};
+    let e = assemble(with_x3_static("192.0.2.2/32 Te0/0/0/0"));
+    let bgp = e.bgp_routing.as_ref().unwrap();
+    let twin = e.builder.build().unwrap();
+    let changed = BTreeMap::from([(
+        "n9".into(),
+        Changed {
+            spans: vec![row_span("n9", "config", "b1", 0)],
+            own: false,
+        },
+    )]);
+    let checks = Check {
+        base: &twin,
+        now: &twin,
+        changed: &changed,
+        igp: &bgp.igp,
+        now_igp: &bgp.igp,
+        rules: &|_| None,
+        word: &|_, _| false,
+        bfd: &|_, _| false,
+    }
+    .sessions(&bgp.input.sessions);
+    assert!(bgp.input.sessions.iter().any(|s| s.b.device == "x3"));
+    assert!(checks.is_empty());
+}
+
+#[test]
+fn a_bfd_filter_applies_to_the_xr_neighbour_inheriting_fast_detect() {
+    let x1 = fixture("x1-config.txt")
+        .replace(
+            "router bgp 64502\n",
+            "router bgp 64502\n neighbor-group FAST\n  bfd fast-detect\n !\n",
+        )
+        .replace(
+            " neighbor 198.51.100.1\n",
+            " neighbor 198.51.100.1\n  use neighbor-group FAST\n",
+        );
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "x1".into(),
+        section: "config".into(),
+        text: "ipv4 access-list NO-BFD\n 10 deny udp any any eq 3784\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BFD ingress\n".into(),
+    });
+    let devices = inputs_with(&fixture("n1-config.txt"), &x1);
+    let s = assemble_scenario(devices, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap();
+    assert!(s.notes["x1"].iter().any(|n| {
+        n.contains("neighbor 198.51.100.1: the filters of the scenario take the session down")
+    }));
+    assert!(sessions(&s).contains(&pair("x1", "x2")));
+}
+
+#[test]
+fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
+    let node = |i: usize| {
+        let other = 3 - i;
+        let config = format!(
+            "hostname n{i}
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address 198.51.100.{i}/30
+  no shutdown
+interface loopback0
+  ip address 192.0.2.{i}/32
+ip route 192.0.2.{other}/32 198.51.100.{other}
+router bgp 6450{i}
+  router-id 192.0.2.{i}
+  address-family ipv4 unicast
+    network 192.0.2.{i}/32
+  neighbor 192.0.2.{other}
+    remote-as 6450{other}
+    update-source loopback0
+    address-family ipv4 unicast
+"
+        );
+        Input::Nxos {
+            name: format!("n{i}"),
+            file: format!("n{i}/config").into(),
+            config: config.into_bytes(),
+            sections: BTreeMap::new(),
+            collected: Collected::default(),
+        }
+    };
+    let e = assemble(vec![node(1), node(2)]);
+    let b = e.bgp_routing.as_ref().unwrap();
+    assert!(
+        b.igp[&pair("n1", "default")]
+            .lookup(ip("192.0.2.2"))
+            .is_some()
+    );
+    assert!(sessions(&e).is_empty());
+    assert!(
+        b.changed
+            .iter()
+            .any(|x| x.cause.contains("connected reachability"))
+    );
+    assert!(installed(&e, "n2").is_empty());
+}

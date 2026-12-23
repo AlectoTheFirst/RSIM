@@ -68,6 +68,8 @@ pub struct Loaded {
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
     /// Logical port of each active channel member.
     pub channels: BTreeMap<(String, String), String>,
+    /// Both directions of each proven physical bundle cable.
+    pub member_links: BTreeMap<(String, String), (String, String)>,
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
     pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
@@ -304,6 +306,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         control: Default::default(),
         links: BTreeMap::new(),
         channels: Default::default(),
+        member_links: Default::default(),
         scenario_base: Default::default(),
     })
 }
@@ -589,11 +592,14 @@ fn loaded(
         ospf_guard,
         guests,
         tables: Default::default(),
-        source: Some(crate::sources::SourceStore::new(store, snap)),
+        source: Some(
+            crate::sources::SourceStore::new(store, snap).with_unread(estate.unread_sections),
+        ),
         previews,
         control,
         links,
         channels,
+        member_links: estate.member_links,
         scenario_base: Default::default(),
     })
 }

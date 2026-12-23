@@ -182,6 +182,8 @@ pub struct State {
     pub unread_families: BTreeMap<bool, BTreeMap<String, Vec<SourceSpan>>>,
     /// Route prefixes whose path rows cannot be read, by VRF.
     pub unread_paths: BTreeMap<String, BTreeMap<rsim_core::Prefix, Vec<SourceSpan>>>,
+    /// Stated and observed selected counts for structurally valid path lists.
+    pub path_counts: BTreeMap<(String, rsim_core::Prefix), (u64, usize)>,
     /// True if the snapshot holds the section `rib_ipv6`: the collected
     /// route rows of a VRF then hold its IPv6 routes.
     pub ipv6_routes: bool,
@@ -528,11 +530,15 @@ impl State {
                         .get("ucast-nhops")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
                     let paths = rib_rows(p, "path");
-                    if paths.is_none_or(|rows| {
-                        hops.is_some_and(|n| {
-                            n > rows.iter().filter(|path| selected(path)).count() as u64
-                        }) || rows.iter().any(|path| !path.is_object())
-                    }) {
+                    let readable = paths.filter(|rows| rows.iter().all(Value::is_object));
+                    let counts = readable.zip(hops).and_then(|(rows, expected)| {
+                        let count = rows.iter().filter(|path| selected(path)).count();
+                        (expected > count as u64).then_some((expected, count))
+                    });
+                    if let Some(counts) = counts {
+                        self.path_counts.insert((name.into(), prefix), counts);
+                    }
+                    if readable.is_none() || counts.is_some() {
                         self.unread_paths
                             .entry(name.into())
                             .or_default()
