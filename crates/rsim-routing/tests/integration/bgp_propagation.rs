@@ -3091,6 +3091,18 @@ fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
 }
 
 #[test]
+fn a_known_frr_build_limit_allows_the_two_eligible_next_hops() {
+    let mut lab = dual_homed(None);
+    let p = lab.proc("r1");
+    p.platform = Some(Platform::FrrDatacenter);
+    p.options.frr_build_limit = Some(256);
+    let routers = install_candidates(&lab.run(), &lab.input.processes);
+    let c = &routers[&("r1".to_string(), "default".to_string())][0];
+    assert_eq!(c.gateways.len(), 2);
+    assert!(c.route.unknown_reason().is_none());
+}
+
+#[test]
 fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
     for reverse in [false, true] {
         for limit in [None, Some(2)] {
@@ -3347,4 +3359,58 @@ fn an_ibgp_path_with_the_as_of_an_frr_receiver_is_rejected() {
         let (_, accepted) = transfer(&lab, &ebgp("192.0.2.9", &[64499]));
         assert!(matches!(accepted, Offer::Path(_)));
     }
+}
+
+#[test]
+fn the_ios_network_gateway_is_preserved_on_ibgp_while_nxos_uses_the_local_address() {
+    use rsim_routing::bgp::{Network, NetworkRoute, NextHopSelf, network_offer};
+    let n = Network {
+        key: key(P),
+        policy: None,
+        spans: vec![],
+    };
+    let gateway = ip("192.0.2.9");
+    let local = ip("10.0.0.1");
+    for (platform, expected) in [(Platform::Iosxe, gateway), (Platform::Nxos, local)] {
+        let mut lab = Lab::default();
+        lab.router("r1", platform, 65001, "10.255.0.1");
+        lab.router("r2", platform, 65001, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        let route = NetworkRoute::Via {
+            metric: Some(20),
+            gateway,
+        };
+        let Offer::Path(path) = network_offer(lab.get("r1"), &n, route) else {
+            panic!()
+        };
+        let Offer::Path(sent) = transfer(&lab, &path).0 else {
+            panic!()
+        };
+        assert_eq!(sent.next_hop, Some(expected));
+        lab.neighbor_mut("r1", "10.0.0.2").next_hop_self = NextHopSelf::On;
+        let Offer::Path(sent) = transfer(&lab, &path).0 else {
+            panic!()
+        };
+        assert_eq!(sent.next_hop, Some(local));
+    }
+}
+
+#[test]
+fn an_evpn_only_client_receives_reflected_evpn_and_no_reflected_unicast() {
+    use rsim_routing::bgp::Family;
+    let mut lab = pair(65001);
+    lab.proc("r1").platform = Some(Platform::FrrTraditional);
+    let client = lab.neighbor_mut("r1", "10.0.0.2");
+    client
+        .activated
+        .extend([Family::Ipv4Unicast, Family::EvpnIpPrefix]);
+    client.reflector_families = Some([Family::EvpnIpPrefix].into());
+    let path = ibgp("10.9.9.9", &[64500]);
+    let sender = lab.get("r1");
+    let neighbor = &sender.neighbors[&ip("10.0.0.2")];
+    let send = |k| export(sender, neighbor, ip("10.0.0.1"), &k, &path);
+    assert_eq!(send(key(P)), Offer::None);
+    let rd = RouteDistinguisher("10.255.0.1:3".parse().unwrap());
+    let route = RouteKey::evpn_ip_prefix(rd, P.parse().unwrap());
+    assert_eq!(sent(&send(route)).originator_id, Some(v4("10.9.9.9")));
 }

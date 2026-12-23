@@ -417,12 +417,24 @@ pub fn neighbor(
             }
         }
     }
+    if af.values().any(|a| a.rr_client.is_some()) {
+        out.reflector_families = Some(
+            af.iter()
+                .filter_map(|(f, a)| (a.rr_client == Some(true)).then_some(f.session()))
+                .collect(),
+        );
+    }
     let mut chosen: Option<&AfSettings> = None;
     for f in &out.activated {
         let a = af.get(f);
         match (chosen, a) {
             (None, Some(a)) => chosen = Some(a),
             (Some(c), Some(a)) if c != a => {
+                let mut same_family = c.clone();
+                same_family.rr_client = a.rr_client;
+                if same_family == *a {
+                    continue;
+                }
                 return Err(format!(
                     "neighbor {address}: address families with different settings"
                 ));

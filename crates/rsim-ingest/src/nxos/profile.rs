@@ -394,6 +394,7 @@ pub const MERGE: MergeRules = MergeRules {
         ("route-map */set weight ..", LineRule::Replace(2)),
     ],
     kept_negations: &[
+        "no autostate",
         "no shutdown",
         "no switchport",
         "no ip redirects",
@@ -456,6 +457,14 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */vrf member ..", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interface */autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "interface */no autostate",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
     (
         "interface */shutdown",
         &[ForwardingOnly, L2Topology, Igp, Bgp],

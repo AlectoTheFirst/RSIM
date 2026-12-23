@@ -491,12 +491,19 @@ pub(super) fn frr_community_name(c: Community) -> Option<&'static str> {
 }
 
 impl BgpProfile {
-    /// FRR keeps the gateway on redistribution to an internal peer.
+    /// Cisco document 213402 distinguishes IOS from NX-OS for a
+    /// static or IGP next hop of a route advertised to an internal peer.
+    pub(super) fn keep_network_gateway(&self) -> bool {
+        self.platform == Platform::Iosxe
+    }
+
+    /// FRR also keeps the gateway on redistribution to an internal peer.
     pub(super) fn keep_redistributed_gateway(&self) -> bool {
-        matches!(
-            self.platform,
-            Platform::FrrTraditional | Platform::FrrDatacenter
-        )
+        self.keep_network_gateway()
+            || matches!(
+                self.platform,
+                Platform::FrrTraditional | Platform::FrrDatacenter
+            )
     }
 
     /// FRR checks the receiving AS even on internal sessions.
@@ -721,7 +728,7 @@ impl BgpProfile {
     /// when the platform default is a build value and the config sets
     /// none. A local path has no multipath.
     pub fn maximum_paths(&self, kind: SessionKind, options: &BgpOptions) -> Option<u32> {
-        match kind {
+        let configured = match kind {
             SessionKind::Ebgp => options.maximum_paths_ebgp.or(self.maximum_paths_ebgp),
             SessionKind::ConfedEbgp if self.frr_multipath() => {
                 options.maximum_paths_ebgp.or(self.maximum_paths_ebgp)
@@ -730,7 +737,8 @@ impl BgpProfile {
                 options.maximum_paths_ibgp.or(self.maximum_paths_ibgp)
             }
             SessionKind::Local(_) => Some(1),
-        }
+        };
+        configured.or(options.frr_build_limit.filter(|_| self.frr_multipath()))
     }
 
     /// The local preference of a path with none under `options`.

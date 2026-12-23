@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_contract::claim::{ClaimOut, ClaimResult, Evidence};
 use rsim_contract::impact::{
-    AssertionChange, ConvergenceChange, ImpactOut, ROUTE_LIMIT, ROUTE_LIMIT_MAX, RouteChange,
-    RouteSide, SessionChange, SessionSide, SymmetryChange, Uncertain, UnhandledChange, VrfRef,
+    AssertionChange, ConvergenceChange, ForwardingChange, ImpactOut, ROUTE_LIMIT, ROUTE_LIMIT_MAX,
+    RouteChange, RouteSide, SessionChange, SessionSide, SymmetryChange, Uncertain, UnhandledChange,
+    VrfRef,
 };
 use rsim_contract::suite::{self, SuiteFile, SuiteResult};
 use rsim_contract::table::RowChange;
@@ -535,7 +536,7 @@ pub fn report(
             if let Some(q) = &a.query
                 && flows.insert(serde_json::Value::Object(q.clone()).to_string())
             {
-                let state = |twin: &Loaded| -> Result<(&'static str, String), QueryError> {
+                let state = |twin: &Loaded| -> Result<_, QueryError> {
                     let mut q = q.clone();
                     q.insert("topology".into(), json!(topology));
                     let input = crate::args::query(&q, &[])?;
@@ -544,9 +545,18 @@ pub fn report(
                     Ok((
                         crate::claims::symmetry_state(&answer, &rows),
                         crate::claims::symmetry_detail(&answer, &rows),
+                        answer,
                     ))
                 };
-                let ((sb, _), (sa, detail)) = (state(against)?, state(t)?);
+                let ((sb, _, old), (sa, detail, new)) = (state(against)?, state(t)?);
+                let changes = crate::blast::forwarding(&old, &new, t)?;
+                if changes.as_ref().is_none_or(|kinds| !kinds.is_empty()) {
+                    out.forwarding.push(ForwardingChange {
+                        suite: s.name.clone(),
+                        assertion: a.name.clone(),
+                        changes,
+                    });
+                }
                 if sb != sa {
                     let change = SymmetryChange {
                         suite: s.name.clone(),

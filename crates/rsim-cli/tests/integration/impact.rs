@@ -436,3 +436,107 @@ fn reset_claims_stay_decided_in_a_suite_and_after_a_reroute() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn impact_separates_a_failed_candidate_from_an_unknown_or_failing_base() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "impact-unknown-{}",
+        u64::from_le_bytes(fixture_store::random())
+    ));
+    let data = root.join("data");
+    fixture_store::write_triangle_unread(&data);
+    let topology = format!("store:{}", data.display());
+    let scenarios = root.join("scenarios").display().to_string();
+    let edit = json!({"kind":"merge-snippet","device":"r1","section":"config",
+        "text":"ip access-list CLIENT-IN\n  5 deny tcp any any\n"})
+    .to_string();
+    for args in [
+        vec!["create", "deny"],
+        vec!["add-layer", "deny", "--edit", &edit],
+    ] {
+        let mut a = vec!["scenario"];
+        a.extend(args);
+        a.extend([
+            "--store",
+            topology.strip_prefix("store:").unwrap(),
+            "--scenarios",
+            &scenarios,
+            "--format",
+            "json",
+        ]);
+        let output = rsim(&a);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let checks = |topology: &str, file: &str, layers: &[&str], gate: &str, exit: i32| {
+        let mut args = vec!["impact", topology, "--suite", file];
+        args.extend_from_slice(layers);
+        let text = rsim(&args);
+        let result = String::from_utf8_lossy(&text.stdout);
+        assert_eq!(text.status.code(), Some(exit), "{text:?}");
+        assert!(result.contains("candidate: fail\n"), "{result}");
+        assert!(result.contains(&format!("gate: {gate}\n")), "{result}");
+        args.extend(["--format", "json"]);
+        let json = rsim(&args);
+        let v = json_of(&json);
+        assert_eq!(json.status.code(), Some(exit), "{v:#}");
+        assert_eq!(v["candidate"], "fail");
+        assert_eq!(v["regression"], gate);
+        v
+    };
+    let path = suite(
+        &root,
+        "reach",
+        json!([{"name":"office", "claim":"reachable", "query":query("203.0.113.65")}]),
+    );
+    let v = checks(
+        &topology,
+        &path,
+        &["--scenario", "deny", "--scenarios", &scenarios],
+        "unknown",
+        3,
+    );
+    let row = &v["confirmed"]["assertions"][0];
+    assert_eq!(row["before"], "unknown");
+    assert_eq!(row["after"], "fail");
+    let (other, known) = folders("impact-failed-base");
+    let file = suite(
+        &other,
+        "isolated",
+        json!([{"name":"isolation", "claim":"isolated", "query":query("203.0.113.65")}]),
+    );
+    checks(&known, &file, &["--down", "r1:Ethernet1/1"], "pass", 0);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn impact_shows_a_reroute_when_the_assertion_still_passes() {
+    let (root, topology) = folders("impact-reroute");
+    let file = suite(
+        &root,
+        "reach",
+        json!([
+            {"name":"to-r2","claim":"reachable","query":query("203.0.113.65")}
+        ]),
+    );
+    let args = [
+        "impact",
+        &topology,
+        "--suite",
+        &file,
+        "--down",
+        "r1:Ethernet1/1",
+    ];
+    let result = rsim(&[&args[..], &["--format", "json"]].concat());
+    let v = json_of(&result);
+    assert_eq!(result.status.code(), Some(0), "{v}");
+    assert_eq!(v["confirmed"]["assertions"], json!([]));
+    assert_eq!(
+        v["forwarding"],
+        json!([
+            {"suite":"reach","assertion":"to-r2","changes":["rerouted"]}
+        ])
+    );
+    assert!(String::from_utf8_lossy(&rsim(&args).stdout).contains("rerouted"));
+}

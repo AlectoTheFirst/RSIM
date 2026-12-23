@@ -561,3 +561,52 @@ fn two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply() {
     assert_eq!(evidence["reason"], "reply_fails");
     assert!(evidence["detail"].as_str().unwrap().contains("SHOP-OUT"));
 }
+
+#[test]
+fn candidate_and_regression_are_independent_over_http_and_mcp() {
+    for unknown in [true, false] {
+        let root = root(if unknown {
+            "unknown-baseline"
+        } else {
+            "failed-baseline"
+        });
+        let (claim, gate, edit, class) = if unknown {
+            fixture_store::write_triangle_unread(&root.join("data"));
+            (
+                "reachable",
+                "unknown",
+                snippet("r1", "ip access-list CLIENT-IN\n  5 deny tcp any any\n"),
+                "changed",
+            )
+        } else {
+            fixture_store::write_triangle(&root.join("data"));
+            (
+                "isolated",
+                "pass",
+                json!({"kind":"state","text":"link-down r1:Ethernet1/1"}),
+                "rerouted",
+            )
+        };
+        suite(
+            &root,
+            "check",
+            json!([{"name":"office", "claim":claim, "query":query("203.0.113.65")}]),
+        );
+        let s = state(&root, true);
+        let post = |path, body: Value| expect(send(&s, "POST", path, Some(&body), &[]), 201);
+        post("/v1/scenarios", json!({"name":"edit"}));
+        let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}));
+        let name = v["twin"]["id"].as_str().unwrap();
+        let http = expect(get(&s, &format!("/v1/twins/{name}/impact")), 200);
+        let mcp = mcp_call(
+            &s,
+            "impact_report",
+            json!({"topology":"store","scenario":"edit"}),
+        );
+        assert_eq!(mcp["isError"], false, "{mcp}");
+        assert_eq!(mcp["structuredContent"], http);
+        assert_eq!(http["candidate"], "fail");
+        assert_eq!(http["regression"], gate);
+        assert_eq!(http["forwarding"][0]["changes"], json!([class]));
+    }
+}

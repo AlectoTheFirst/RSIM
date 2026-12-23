@@ -111,6 +111,9 @@ pub struct Estate {
     /// The preview of each source layer of a scenario, in the order of the
     /// layers.
     pub previews: Vec<Preview>,
+    /// Devices whose final source tree differs from the snapshot after
+    /// applying all source layers, including devices added by a layer.
+    pub source_changes: BTreeSet<String>,
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
     pub base: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
@@ -1576,6 +1579,19 @@ impl BaseParts {
                 .any(|(p, peers)| p != port && carries(p) && peers.iter().any(carries))
         };
         self.links.get(end).is_some_and(|peers| {
+            // A downstream switch with only one bridge path sees a vPC
+            // as one logical link. Its local cost cannot select a different
+            // uplink. The two peer switches may have independent paths.
+            if peers.len() > 1
+                && self
+                    .bridge_ports
+                    .range((end.0.clone(), String::new())..)
+                    .take_while(|(p, _)| p.0 == end.0)
+                    .all(|(p, _)| p == end || !carries(p))
+                && !other_link(end)
+            {
+                return false;
+            }
             peers.iter().any(|peer| {
                 carries(peer) && (peers.len() > 1 || other_link(end) || other_link(peer))
             })
@@ -2625,6 +2641,7 @@ fn assemble_layers(
             }
         }
     }
+    e.source_changes = patches.keys().cloned().collect();
     e.previews = previews.into_values().collect();
     Ok(e)
 }
@@ -3121,7 +3138,12 @@ fn layer_downs(
         if up_count == 0 || up_count < req {
             gone.push((key, n));
         } else {
-            for port in std::iter::once(key.clone()).chain(far_ends(base, &key)) {
+            // The loss of a cable to one chassis does not reduce a
+            // different chassis's bundle. On a shared port the physical
+            // pairing, when known, already removes the actual far member.
+            let peers = far_ends(base, &key);
+            let one = (peers.len() == 1).then_some(peers).into_iter().flatten();
+            for port in std::iter::once(key.clone()).chain(one) {
                 let first_loss = partial.entry(port).or_insert(n);
                 *first_loss = (*first_loss).min(n);
             }
@@ -3664,6 +3686,7 @@ fn assemble_pass(
         builder,
         coverage: BTreeMap::new(),
         previews: Vec::new(),
+        source_changes: BTreeSet::new(),
         unread: BTreeMap::new(),
         unread_sections: BTreeMap::new(),
         notes: BTreeMap::new(),
@@ -6832,11 +6855,25 @@ fn assemble_pass(
         }
     }
     // VyOS and Cisco routers use the same address set to classify exits.
-    let same_addresses = reuse.join.as_deref().is_some_and(|h| {
-        h.gateway_causes == gateway_causes
-            && h.addresses == twin_addresses
-            && h.result.internal_peers == joined.internal_peers
-    });
+    let same_addresses = reuse
+        .join
+        .as_deref()
+        .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
+    let same_gateway_evidence = |device: &str, held: &Lowering| {
+        // Only the local port's neighbour can invalidate a gateway mark.
+        // A pure bridge has no routed handoff to invalidate at all.
+        (same_addresses
+            && reuse.join.as_deref().is_some_and(|h| {
+                h.result.internal_peers.get(device) == joined.internal_peers.get(device)
+            }))
+            || !held.added.functions.iter().any(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                any.downcast_ref::<rsim_functions::Egress>()
+                    .is_some_and(|out| {
+                        out.mode == rsim_functions::EgressMode::Routed && out.links.is_empty()
+                    })
+            })
+    };
     if let Some((next_hops, result)) = original {
         e.join = Some(std::sync::Arc::new(HeldJoin {
             summaries,
@@ -6885,7 +6922,7 @@ fn assemble_pass(
                 .filter(|i| i.kind == vyos::config::Kind::Wireguard)
         };
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&pass, false)
                 && h.bgp == bgp_routes
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
@@ -6950,7 +6987,7 @@ fn assemble_pass(
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
@@ -6993,7 +7030,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, false)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
@@ -7035,7 +7072,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
-            same_addresses
+            same_gateway_evidence(device, h)
                 && h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())

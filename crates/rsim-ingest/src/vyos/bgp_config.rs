@@ -1245,6 +1245,9 @@ pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Coll
     }
     for p in &mut device.processes {
         p.options.frr_release = Some((9, 1));
+        // VyOS FRR builds, including 9.1.2, use --enable-multipath=256
+        // (FRRouting/frr issue 18542). An explicit family setting wins.
+        p.options.frr_build_limit = Some(256);
         p.spans.push(span.clone());
     }
 }
@@ -1252,6 +1255,40 @@ pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Coll
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_released_vyos_build_supplies_the_path_limit_when_the_configuration_does_not() {
+        use crate::collected::Collected;
+        for (release, expected) in [
+            ("1.4.2", Some(256)),
+            ("1.5.0", Some(256)),
+            ("1.5-rolling", None),
+        ] {
+            let mut device = lowered_from(
+                r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"}}}}"#,
+            );
+            let col = Collected {
+                vyos_version: Some((release.into(), rsim_core::SourceSpan::line("version", 1))),
+                ..Default::default()
+            };
+            apply_release(&mut device, &col);
+            let p = &mut device.processes[0];
+            let profile = p.profile().unwrap();
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ebgp, &p.options),
+                expected
+            );
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ibgp, &p.options),
+                expected
+            );
+            p.options.maximum_paths_ebgp = Some(2);
+            assert_eq!(
+                profile.maximum_paths(SessionKind::Ebgp, &p.options),
+                Some(2)
+            );
+        }
+    }
 
     #[test]
     fn the_collected_bgp_routes_of_each_vrf_are_kept_apart() {
@@ -1515,6 +1552,19 @@ mod tests {
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         super::read(&doc.root, &bgp, "v1/config".into(), &mut read)
+    }
+
+    #[test]
+    fn a_vyos_evpn_reflector_client_does_not_change_the_ipv4_session() {
+        let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
+                "ipv4-unicast":{},"l2vpn-evpn":{"route-reflector-client":{}}}}}}}}"#;
+        let d = lowered_from(cfg);
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        let peer = &d.processes[0].neighbors[&"192.0.2.11".parse::<IpAddr>().unwrap()];
+        assert!(!peer.client_in(Family::Ipv4Unicast));
+        assert!(peer.client_in(Family::EvpnMacIp));
+        assert!(peer.client_in(Family::EvpnIpPrefix));
     }
 
     #[test]

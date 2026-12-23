@@ -107,7 +107,7 @@ fn the_coverage_lists_the_unhandled_lines() {
         ),
         ("interface */standby 1 track 1 decrement 20", 1, 1),
         ("interface */tunnel destination 198.51.100.200", 1, 1),
-        ("interface */tunnel source GigabitEthernet0/0/0", 1, 1),
+        ("interface */tunnel source GigabitEthernet0~10~10", 1, 1),
         ("interface */zone-member security INSIDE", 1, 1),
         ("interface */zone-member security OUTSIDE", 1, 1),
         ("zone security INSIDE", 1, 1),

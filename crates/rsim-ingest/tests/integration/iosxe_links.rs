@@ -4562,14 +4562,9 @@ fn an_iosxe_hsrp_router_with_equal_priority_does_not_preempt() {
                 e.notes[d]
             );
         }
-        let t = with_host_to(e, GROUP_MAC);
-        let a = query(
-            &t,
-            holder,
-            "GigabitEthernet1/0/2",
-            "192.0.2.50",
-            "198.51.100.1",
-        );
+        // Inject on the switch being checked. The fixed host fixture
+        // attaches to acc1 only, even when acc2 is the incumbent.
+        let a = frame(e, holder, 10, GROUP_MAC);
         assert!(owns_gateway(&a, holder), "{:?}", show(&a));
     }
 }

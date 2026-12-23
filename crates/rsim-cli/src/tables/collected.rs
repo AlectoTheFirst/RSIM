@@ -87,11 +87,9 @@ pub(super) fn build(
             store: src.store.dir().to_path_buf(),
             table: def.name,
             device: device.clone(),
-            stale: if def.collected.contains(&rsim_store::LINKS.name) {
-                rsim_ingest::collected::stale_blobs(&src.snapshot, device)
-            } else {
-                BTreeSet::new()
-            },
+            // The store can retain the same rows when a section fails.
+            // Every collected table excludes stale rows in rows_of.
+            stale: rsim_ingest::collected::stale_blobs(&src.snapshot, device),
             rows,
         };
         devices.push((key_text(device).unwrap_or_else(|| device.clone()), key));

@@ -335,7 +335,10 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
     let a = run(&t, "MgmtEth0/RP0/CPU0/0", "192.0.2.63", "192.0.2.64", 443);
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown);
-    assert!(has(&steps, "route 0.0.0.0/0 in VRF MGMT, no next hop"));
+    assert!(has(
+        &steps,
+        "route 0.0.0.0/0 in VRF MGMT, collected route or address rows not read"
+    ));
     let l = rib_line("Route table of this VRF");
     assert_eq!(
         spans_of(&a, "pe1/route"),
@@ -1106,7 +1109,10 @@ fn with_no_ipv6_route_table_each_ipv6_packet_is_unknown() {
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
-        has(&steps, "route ::/0 in VRF default, no next hop"),
+        has(
+            &steps,
+            "route ::/0 in VRF default, vrf route table not collected"
+        ),
         "{steps:#?}"
     );
 }
@@ -1374,7 +1380,10 @@ fn an_unread_ipv6_line_preserves_the_ipv4_output_acl() {
         let (verdict, steps) = only(&a);
         assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
         assert!(
-            has(&steps, "route ::/0 in VRF RED, no next hop"),
+            has(
+                &steps,
+                "route ::/0 in VRF RED, collected route or address rows not read"
+            ),
             "{steps:#?}"
         );
         assert!(
@@ -1461,7 +1470,7 @@ fn vpnv4_policy_affects_imports_and_leaves_global_ipv6_alone() {
         (import.category.name(), import.reason.as_str()),
         (
             "not_computed",
-            "bgp gap: address-family vpnv4 unicast on pe1"
+            "bgp gap: address-family vpnv4 unicast in vrf RED on pe1"
         )
     );
 }
@@ -1761,4 +1770,23 @@ fn a_port_with_a_peer_and_no_link_gives_no_exit() {
             assert_eq!(only(&a).0, VerdictKind::Exit);
         }
     }
+}
+
+#[test]
+fn the_xr_ipv6_routes_survive_a_missing_ipv4_section() {
+    let mut s = ipv6_sections();
+    assert!(s.remove("rib").is_some());
+    let t = estate_with(s).builder.build().unwrap();
+    let from = "GigabitEthernet0/0/0/3";
+    let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
+    let (v, steps) = only(&run(
+        &t,
+        "Bundle-Ether20.100",
+        "192.0.2.20",
+        "203.0.113.70",
+        443,
+    ));
+    assert_eq!(v, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:#?}");
 }

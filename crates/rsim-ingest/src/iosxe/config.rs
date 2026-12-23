@@ -638,6 +638,9 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
     match words(&c.key).as_slice() {
         // The spanning tree reader applies these settings per VLAN.
         ["spanning-tree", ..] => {}
+        // The scenario applies the effective SVI setting in Plan::svi_down.
+        ["autostate"] | ["no", "autostate"] if crate::nxos::layer2::svi_vlan(&i.name).is_some() => {
+        }
         ["shutdown"] => i.admin_up = Some(false),
         ["no", "shutdown"] => i.admin_up = Some(true),
         ["description", ..] => {

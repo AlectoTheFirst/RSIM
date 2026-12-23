@@ -1252,9 +1252,21 @@ fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
     let stanza = format!(
         "interface Bundle-Ether20.300\n vrf BLUE\n ipv4 address 192.0.2.193 255.255.255.192\n {encap}\n!\n"
     );
+    // The local route needs evidence that the newly configured
+    // sub-interface is up. The parent alone cannot establish that fact.
+    let live_pe1 = || {
+        let mut input = pe1_with(&stanza);
+        let Input::Iosxr { sections, .. } = &mut input else {
+            unreachable!()
+        };
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(
+            b"\nBundle-Ether20.300 is up, line protocol is up\n  Hardware is VLAN sub-interface(s), address is 0000.5e00.5320\n  Internet address is 192.0.2.193/26\n  MTU 1522 bytes, BW 1000000 Kbit (Max: 1000000 Kbit)\n"
+        );
+        input
+    };
     let t = twin_of(assemble(vec![
         core1(),
-        pe1_with(&stanza),
+        live_pe1(),
         pe2_with_encapsulation(encap),
     ]));
     let (verdict, steps) = only(&query(
@@ -1276,11 +1288,7 @@ fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
     );
     // A frame with one tag of the outer VLAN is not a frame of the
     // sub-interface.
-    let t = twin_of(assemble(vec![
-        core1(),
-        pe1_with(&stanza),
-        pe2_with_vlan_300(),
-    ]));
+    let t = twin_of(assemble(vec![core1(), live_pe1(), pe2_with_vlan_300()]));
     let (verdict, steps) = only(&query(
         &t,
         "pe2",

@@ -876,6 +876,9 @@ mod estate_paths {
             s.routes.push(route(LAN, "ospf", "192.0.2.2", "eth0", 20));
         });
         edit(&mut inputs[1], |c, _| {
+            // The gap identifies the ASBR by router ID. Keep that ID distinct
+            // from the gateway so the trace detects only actual forwarding.
+            c["protocols"]["ospf"]["parameters"]["router-id"] = json!("10.0.0.2");
             c["protocols"]["static"]["route"][LAN]["next-hop"]["198.51.100.2"] = json!({});
             c["protocols"]["ospf"]["redistribute"]["static"] = json!({});
         });
@@ -892,7 +895,7 @@ mod estate_paths {
             after.branches().next().unwrap().verdict.kind(),
             VerdictKind::Unknown
         );
-        assert!(!trace(&after).contains("192.0.2.2"));
+        assert!(!trace(&after).contains("192.0.2.2"), "{}", trace(&after));
     }
 
     #[test]

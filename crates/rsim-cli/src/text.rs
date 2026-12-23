@@ -123,7 +123,7 @@ fn result_changes(s: &mut String, list: &[rsim_contract::blast::ResultChange], t
     }
 }
 
-fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
+pub fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
     match impact {
         rsim_contract::blast::ImpactKind::Broken => "broken",
         rsim_contract::blast::ImpactKind::Unverified => "unverified",
@@ -231,6 +231,9 @@ pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
         }
         for item in &m.incomplete {
             let _ = writeln!(s, "  Incomplete comparison of {item}");
+        }
+        for &change in &m.forwarding {
+            let _ = writeln!(s, "  {}", impact_word(change));
         }
         result_changes(&mut s, &m.changed, m.changed_total);
         if m.paths != Default::default() {

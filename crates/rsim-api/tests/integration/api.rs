@@ -2333,3 +2333,118 @@ fn safe_section_and_rule_diagnostics_reach_http() {
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn topology_filters_reject_unpublished_argument_forms_over_http_mcp() {
+    let s = state(None);
+    for key in ["devices", "device", "layer", "format", "down", "scenario"] {
+        let mut arguments = json!({"topology":"leaf-spine"});
+        arguments[key] = if key == "devices" {
+            json!(["leaf1"])
+        } else {
+            json!("leaf1")
+        };
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta(),"name":"get_topology","arguments":arguments}});
+        let r = mcp(
+            &s,
+            &request,
+            &[
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", "get_topology"),
+            ],
+        );
+        assert_eq!(r.status, 200);
+        let result = &json(&r)["result"];
+        assert_eq!(result["isError"], key != "devices", "{key} {result}");
+        if key != "devices" {
+            assert_eq!(
+                result["structuredContent"]["error"]["code"],
+                "invalid_query"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "api-sweep-contract-{}",
+        u64::from_le_bytes(fixture_store::random())
+    ));
+    fixture_store::write_sweep_links(&dir);
+    let s = state(Some(dir.display().to_string()));
+    let start = get(&s, "/v1/twins/store");
+    assert_eq!(start.status, 307);
+    let path = format!("{}/sweep", start.header("location").unwrap());
+    for c in fixture_store::sweep_cases(16, 32) {
+        let mut body = json!({"unit":c.unit, "preview":c.preview,"ingress":c.ingress(),
+            "source.ip":"203.0.113.10","destination.ip":"203.0.113.74","network.transport":"tcp","destination.port":"22"});
+        if c.scope {
+            body["links"] = json!(["r1:port-channel10"]);
+        }
+        if let Some(n) = c.depth {
+            body["depth"] = json!(n);
+        }
+        if let Some(n) = c.members {
+            body["members"] = json!(n);
+        }
+        let rest = post(&s, &path, &body);
+        let value = json(&rest);
+        assert_eq!(
+            rest.status,
+            if c.expected.is_err() { 422 } else { 200 },
+            "{body} {value}"
+        );
+        body["topology"] = json!("store");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta(),"name":"sweep","arguments":body}});
+        let r = mcp(
+            &s,
+            &request,
+            &[
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", "sweep"),
+            ],
+        );
+        assert_eq!(r.status, 200);
+        let rpc = &json(&r)["result"];
+        assert_eq!(rpc["isError"], c.expected.is_err(), "{body} {rpc}");
+        let result = &rpc["structuredContent"];
+        match c.expected {
+            Err(why) => {
+                for problem in [&value, &result["error"]] {
+                    assert_eq!(problem["code"], "invalid_query", "{body} {problem}");
+                    assert!(
+                        problem["detail"].as_str().unwrap().contains(&why),
+                        "{body} {problem}"
+                    );
+                    assert!(problem.get("members").is_none());
+                }
+            }
+            Ok(count) => {
+                for v in [&value, result] {
+                    let rows = v["members"].as_array().unwrap();
+                    if c.preview {
+                        assert!(rows.is_empty());
+                        assert_eq!(v["combinations"], count, "{body} {v}");
+                    } else {
+                        assert_eq!(rows.len(), count);
+                        assert_ne!(rows[0]["result"], "refused", "{v}");
+                        if c.depth == Some(2) {
+                            assert_eq!(
+                                rows[0]["layers"],
+                                json!(["link-down r1:Ethernet1/4", "link-down r1:Ethernet1/5"])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}

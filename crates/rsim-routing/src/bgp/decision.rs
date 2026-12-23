@@ -995,14 +995,6 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() && !legacy_frr {
-            // FRR 9.1 cuts a next-hop ordered list. Newer builds can
-            // count path records before eliminating duplicate next hops.
-            return Err(Unknown::new(
-                Reason::VendorRuleNotKnown,
-                "FRR release and path order at maximum-paths limit",
-            ));
-        }
         if n > 1 && out.len() > n && !legacy_frr {
             if out[1..]
                 .iter()
@@ -1028,6 +1020,14 @@ fn multipath(
                     "cluster list at multipath limit",
                 ));
             }
+        }
+        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() && !legacy_frr {
+            // FRR 9.1 cuts a next-hop ordered list. Newer builds can
+            // count path records before eliminating duplicate next hops.
+            return Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                "FRR release and path order at maximum-paths limit",
+            ));
         }
         out.truncate(n);
     }

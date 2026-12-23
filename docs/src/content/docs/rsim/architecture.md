@@ -135,6 +135,8 @@ flowchart LR
   EG -->|"unlinked or unhandled"| UNK["Unknown"]
 ```
 
+On an unlinked routed interface, PPPoE, an explicit owner mark or a proven external gateway can establish an `Exit`. A gateway must match the installed main default and the packet’s family, VRF, next hop and egress interface. A known internal peer or an unavailable device’s retained address can rule out that handoff. Missing next-hop evidence alone leaves the path `Unknown`. An `Exit` refutes isolation and leaves delivery beyond the twin unverified.
+
 | Vendor | Roles | Function chain and vendor-specific functions |
 |---|---|---|
 | VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `WireguardDecap`, `QosNotEvaluated`, `Egress` |

@@ -194,6 +194,15 @@ pub struct Unchanged {
     pub vrfs: Vec<VrfRef>,
 }
 
+/// Forwarding changes for a distinct query, named by its first assertion
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardingChange {
+    pub suite: String,
+    pub assertion: String,
+    /// Null when the forwarding comparison exceeded its limit
+    pub changes: Option<Vec<crate::blast::ImpactKind>>,
+}
+
 /// Impact report
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ImpactOut {
@@ -211,6 +220,9 @@ pub struct ImpactOut {
     /// Regression gate against the baseline
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regression: Option<SuiteResult>,
+    /// Changes to suite flows independent of the assertion results
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding: Vec<ForwardingChange>,
     pub confirmed: Confirmed,
     /// Uncertain impact, one entry for each cause
     pub uncertain: Vec<Uncertain>,
@@ -230,6 +242,7 @@ impl ImpactOut {
             suites: Vec::new(),
             candidate: None,
             regression: None,
+            forwarding: Vec::new(),
             confirmed: Confirmed::default(),
             uncertain: Vec::new(),
             unchanged: Unchanged::default(),

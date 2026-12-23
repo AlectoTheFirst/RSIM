@@ -59,6 +59,8 @@ const ENTRIES: &[Entry] = &[
     e("power redundancy-mode ..", Irrelevant, Subtree),
     e("system jumbomtu ..", Irrelevant, Subtree),
     e("interface *", Handled, Node),
+    e("interface */autostate", Handled, Subtree),
+    e("interface */no autostate", Handled, Subtree),
     e("interface */shutdown", Handled, Subtree),
     e("interface */no shutdown", Handled, Subtree),
     e("interface */no switchport", Handled, Subtree),

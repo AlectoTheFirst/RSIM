@@ -76,6 +76,11 @@ pub enum NetworkRoute {
     Present {
         metric: Option<u32>,
     },
+    /// A specific IGP next hop of the originating route.
+    Via {
+        metric: Option<u32>,
+        gateway: IpAddr,
+    },
     Absent,
     /// It is not known whether the table holds the route.
     Unknown,
@@ -338,13 +343,18 @@ pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> 
     };
     let unchecked = process.options.network_import_check == Some(false);
     let metric = match route {
-        NetworkRoute::Present { metric } => metric,
+        NetworkRoute::Present { metric } | NetworkRoute::Via { metric, .. } => metric,
         NetworkRoute::Absent if unchecked => Some(0),
         NetworkRoute::Absent => return Offer::None,
         NetworkRoute::Unknown if unchecked => None,
         NetworkRoute::Unknown => return not_known(""),
     };
     let mut path = local_path(process, LocalOrigin::Network, &n.spans);
+    if profile.keep_network_gateway()
+        && let NetworkRoute::Via { gateway, .. } = route
+    {
+        path.next_hop = Some(gateway);
+    }
     path.med = match (profile.network_med, metric) {
         (super::profile::NetworkMed::Fixed(m), _) => Some(m),
         (super::profile::NetworkMed::FromIgp, Some(m)) => Some(m),
@@ -2009,7 +2019,7 @@ impl<'n, 'a> Group<'n, 'a> {
         let p = self.net.procs[self.vars[w].0];
         let non_client = |address| {
             let n = &p.neighbors[&address];
-            p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+            p.session_kind(n) == SessionKind::Ibgp && !n.client_in(self.vars[w].1.family)
         };
         self.network[w].is_none()
             && !self.has_aggregate[w]
@@ -2126,7 +2136,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     Err(err) => return Offer::Unknown(err),
                 }
                 if (sender.session_kind(n) == SessionKind::Ibgp
-                    && !n.route_reflector_client
+                    && !n.client_in(key.family)
                     && self.ibgp_only(w))
                     || self.only_from(w, link.from_neighbor)
                 {

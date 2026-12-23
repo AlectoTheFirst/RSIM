@@ -151,6 +151,9 @@ pub fn push_entries(t: &mut Table) {
             stanzas.push("template peer *");
         }
         for stanza in stanzas {
+            if stanza.starts_with("neighbor ") {
+                push(t, at(&[stanza, "disable-connected-check"]));
+            }
             for line in REMOVE_PRIVATE_LINES {
                 push(t, at(&[stanza, line]));
             }
@@ -786,6 +789,12 @@ impl Reader<'_> {
                 && let Ok(ttl @ 2..=255) = value.parse::<u8>()
             {
                 *multihop = Some((ttl, c.first_line));
+            } else if w.as_slice() == ["disable-connected-check"]
+                && path.is_empty()
+                && multihop.is_none()
+            {
+                // A loopback peer on the adjacent router still uses TTL 1.
+                *multihop = Some((1, c.first_line));
             } else if matches!(
                 w.as_slice(),
                 ["ebgp-multihop" | "ttl-security", ..]

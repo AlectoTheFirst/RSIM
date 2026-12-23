@@ -2711,6 +2711,13 @@ export interface components {
         };
         /** @description Answer form */
         Form: "summary" | "steps" | "full";
+        /** @description Forwarding changes for a distinct query, named by its first assertion */
+        ForwardingChange: {
+            assertion: string;
+            /** @description Null when the forwarding comparison exceeded its limit */
+            changes?: components["schemas"]["ImpactKind"][] | null;
+            suite: string;
+        };
         /**
          * @description Original requests and the listed forward branches that carry them.
          *     A singleton can be one of several alternatives for the same requests.
@@ -2944,6 +2951,8 @@ export interface components {
             /** @description Result of all assertions on the candidate */
             candidate?: components["schemas"]["SuiteResult"] | null;
             confirmed: components["schemas"]["Confirmed"];
+            /** @description Changes to suite flows independent of the assertion results */
+            forwarding?: components["schemas"]["ForwardingChange"][];
             kind: string;
             /** @description Regression gate against the baseline */
             regression?: components["schemas"]["SuiteResult"] | null;
@@ -4547,6 +4556,8 @@ export interface components {
             device: string;
             /** @description Other ports of the link, each as `<device>:<interface>` */
             far: string[];
+            /** @description Forwarding changes when the packet results are unchanged */
+            forwarding?: components["schemas"]["ImpactKind"][];
             /** @description Evidence missing from the comparison */
             incomplete?: string[];
             interface: string;

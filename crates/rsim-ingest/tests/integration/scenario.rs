@@ -3626,3 +3626,291 @@ fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_l
         );
     }
 }
+
+/// The same addresses and costs as the Nexus triangle. In the failed
+/// snapshot both ends still have carrier but the line protocol is down.
+fn xe_triangle(up: bool) -> Vec<Input> {
+    use std::fmt::Write;
+    let name = |port: &str| port.replace("Ethernet1/", "GigabitEthernet1/0/");
+    let mac = |raw: &str| {
+        let chars = raw.replace(':', "");
+        format!("{}.{}.{}", &chars[..4], &chars[4..8], &chars[8..])
+    };
+    triangle::devices(false).into_iter().map(|d|{
+        let n=d.name.as_str();
+        let direct_down=!up && n!="r3";
+        let cfg=d.config.replace("feature ospf","ip routing").replace("Ethernet1/","GigabitEthernet1/0/")
+            .replace("ip router ospf 1 area 0.0.0.0","ip ospf 1 area 0")
+            .replace("/30\n"," 255.255.255.252\n").replace("/26\n"," 255.255.255.192\n");
+        let mut interfaces=String::new();
+        let mut arp=String::from("Protocol  Address          Age (min)  Hardware Addr   Type   Interface\n");
+        let mut lldp=String::new();
+        let mut rib=String::from("Gateway of last resort is not set\n\n");
+        let failed=|p:&str|direct_down && p=="Ethernet1/1";
+        for (port,hardware) in &d.links {
+            let status=if failed(port){"down"}else{"up"};
+            let m=mac(hardware);
+            writeln!(interfaces,"{} is up, line protocol is {status}\n  Hardware is Gigabit Ethernet, address is {m} (bia {m})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set",name(port)).unwrap();
+        }
+        for (port,ip,hardware) in &d.arp {
+            if !failed(port) {
+                writeln!(arp,"Internet  {ip:<21} 1   {}  ARPA   {}",mac(hardware),name(port)).unwrap();
+            }
+        }
+        let rows:serde_json::Value=serde_json::from_str(&d.lldp).unwrap();
+        for row in rows["TABLE_nbor_detail"]["ROW_nbor_detail"].as_array().unwrap() {
+            let local=row["l_port_id"].as_str().unwrap().replace("Eth1/","Ethernet1/");
+            if failed(&local){continue;}
+            let other=row["sys_name"].as_str().unwrap();
+            let remote=name(row["port_id"].as_str().unwrap());
+            let chassis=row["chassis_id"].as_str().unwrap();
+            writeln!(lldp,"------------------------------------------------\nLocal Intf: {}\nChassis id: {chassis}\nPort id: {remote}\nSystem Name: {other}\n\nSystem Description:\nExample IOS XE Software, Version 17.09.04\n\nTime remaining: 108 seconds\nSystem Capabilities: B,R\nEnabled Capabilities: R",name(&local)).unwrap();
+        }
+        let count=lldp.matches("Local Intf").count();
+        writeln!(lldp,"Total entries displayed: {count}").unwrap();
+        let mut previous=String::new();
+        for (prefix,protocol,next,port) in &d.routes {
+            let Some(port)=port else {continue};
+            if !up && prefix=="198.51.100.0/30"{continue;}
+            match protocol.as_str() {
+                "direct"|"local" if !failed(port)=>{
+                    let kind=if protocol=="direct"{"C"}else{"L"};
+                    writeln!(rib,"{kind}        {prefix} is directly connected, {}",name(port)).unwrap();
+                }
+                "ospf-1"=>{
+                    let (via,iface,metric)=if failed(port) {
+                        if !prefix.starts_with("203.") {continue;}
+                        (if n=="r1"{"198.51.100.6"}else{"198.51.100.10"},"Ethernet1/2",30)
+                    }else{(next.as_deref().unwrap(),port.as_str(),20)};
+                    let first=if prefix==&previous {"                  ".into()}else{format!("O        {prefix}")};
+                    writeln!(rib,"{first} [110/{metric}] via {via}, 00:01:00, {}",name(iface)).unwrap();
+                    previous=prefix.clone();
+                }
+                _=>{}
+            }
+        }
+        Input::Iosxe{name:n.into(),file:format!("{n}/config"),config:cfg.into_bytes(),collected:Collected::default(),
+            sections:[("interfaces",interfaces),("arp",arp),("lldp",lldp),("rib_global",rib)]
+                .into_iter().map(|(key,value)|(key.into(),(value.into_bytes(),format!("{n}/{key}")))).collect()}
+    }).collect()
+}
+
+#[test]
+fn an_xe_line_protocol_failure_uses_the_two_hop_ospf_path() {
+    for up in [true, false] {
+        let inputs = xe_triangle(up);
+        for layers in [
+            vec![],
+            vec![Layer::parse("link-down r3:GigabitEthernet1/0/3").unwrap()],
+        ] {
+            let e = assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .unwrap();
+            for node in ["r1", "r2"] {
+                let active = |i: &str| {
+                    e.control.adjacencies.iter().any(|a| {
+                        a.device == node && a.interface == i && a.state.eq_ignore_ascii_case("FULL")
+                    })
+                };
+                assert_eq!(
+                    active("GigabitEthernet1/0/1"),
+                    up,
+                    "{:?}",
+                    e.control.adjacencies
+                );
+                assert!(
+                    active("GigabitEthernet1/0/2"),
+                    "{:?}",
+                    e.control.adjacencies
+                );
+                assert_eq!(
+                    e.links
+                        .contains_key(&(node.into(), "GigabitEthernet1/0/1".into())),
+                    up
+                );
+            }
+            let t = twin(e);
+            for (ingress, peer, src, dst) in [
+                ("r1", "r2", "203.0.113.10", "203.0.113.65"),
+                ("r2", "r1", "203.0.113.74", "203.0.113.1"),
+            ] {
+                let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress(ingress, "GigabitEthernet1/0/3")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let expected = if up {
+                    vec![ingress, peer]
+                } else {
+                    vec![ingress, "r3", peer]
+                };
+                assert_eq!(path(&a).0, expected, "{layers:?} {:?}", text(&a));
+                assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+            }
+        }
+    }
+}
+
+/// The same three LANs and point-to-point links through three readers.
+/// Keep the observations intact across reversals, including both ends' LLDP.
+fn mixed_triangle() -> Vec<Input> {
+    let mut r1 = xe_triangle(true).remove(0);
+    let Input::Iosxe { sections, .. } = &mut r1 else {
+        unreachable!()
+    };
+    let lldp = &mut sections.get_mut("lldp").unwrap().0;
+    *lldp = String::from_utf8_lossy(lldp)
+        .replace(
+            "Port id: GigabitEthernet1/0/1\nSystem Name: r2",
+            "Port id: Ethernet1/1\nSystem Name: r2",
+        )
+        .replace(
+            "Port id: GigabitEthernet1/0/1\nSystem Name: r3",
+            "Port id: eth1\nSystem Name: r3",
+        )
+        .into_bytes();
+
+    let mut devices = triangle::devices(false);
+    let mut r3 = devices.pop().unwrap();
+    let mut r2 = devices.pop().unwrap();
+    r2.lldp = r2
+        .lldp
+        .replace(
+            "\"port_id\":\"Ethernet1/1\"",
+            "\"port_id\":\"GigabitEthernet1/0/1\"",
+        )
+        .replace("\"port_id\":\"Ethernet1/2\"", "\"port_id\":\"eth2\"");
+    let r2 = inputs_of(vec![r2]).remove(0);
+    let ethernet = |name: &mut String| *name = name.replace("Ethernet1/", "eth");
+    for (name, _) in &mut r3.links {
+        ethernet(name);
+    }
+    for (name, _, _) in &mut r3.arp {
+        ethernet(name);
+    }
+    for (_, protocol, _, iface) in &mut r3.routes {
+        if let Some(name) = iface {
+            ethernet(name);
+        }
+        match protocol.as_str() {
+            "direct" => *protocol = "connected".into(),
+            "ospf-1" => *protocol = "ospf".into(),
+            _ => {}
+        }
+    }
+    let Input::Nxos {
+        name,
+        file,
+        mut collected,
+        ..
+    } = inputs_of(vec![r3]).remove(0)
+    else {
+        unreachable!()
+    };
+    collected.lldp = Some(Ok([
+        ("eth1", "r1", "GigabitEthernet1/0/2"),
+        ("eth2", "r2", "Ethernet1/2"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(i, (port, neighbour, remote))| rsim_ingest::links::Neighbour {
+            port: port.into(),
+            name: Some(neighbour.into()),
+            remote_port: Some(remote.into()),
+            chassis: None,
+            port_mac: None,
+            span: row_span("r3", "lldp", "b4", i as u64),
+        },
+    )
+    .collect()));
+    let config = br#"{
+        "system":{"host-name":"r3"},
+        "interfaces":{"ethernet":{
+            "eth1":{"address":["198.51.100.6/30"]},
+            "eth2":{"address":["198.51.100.10/30"]},
+            "eth3":{"address":["203.0.113.129/26"]}
+        }},
+        "protocols":{"ospf":{"parameters":{"router-id":"192.0.2.3"},"interface":{
+            "eth1":{"area":"0","network":"point-to-point","cost":"10"},
+            "eth2":{"area":"0","network":"point-to-point","cost":"10"},
+            "eth3":{"area":"0","cost":"10"}
+        }}}
+    }"#
+    .to_vec();
+    vec![
+        r1,
+        r2,
+        Input::Vyos {
+            name,
+            file,
+            collected,
+            config,
+        },
+    ]
+}
+
+#[test]
+fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
+    let check = |e: Estate, cut: bool| {
+        let t = twin(e);
+        let h = Header::request(ip("203.0.113.10"), ip("203.0.113.65"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("r1", "GigabitEthernet1/0/3"))
+            .unwrap();
+        let hops = if cut {
+            vec!["r1", "r3", "r2"]
+        } else {
+            vec!["r1", "r2"]
+        };
+        assert_eq!(path(&a).0, hops, "{:?}", text(&a));
+        assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+        let reply = a
+            .reply_of(0)
+            .expect("delivery to the NX-OS switch triggers a reply");
+        assert_eq!(
+            path(reply).0,
+            hops.into_iter().rev().collect::<Vec<_>>(),
+            "{:?}",
+            text(reply)
+        );
+        // The source host is beyond an unjoined LAN. Verify the last
+        // egress and independently deliver a packet to the router itself.
+        assert_eq!(
+            last_reason(reply),
+            "no link on interface GigabitEthernet1/0/3",
+            "{:?}",
+            text(reply)
+        );
+        let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.1");
+        assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
+        assert_eq!(path(&back).0, path(reply).0);
+    };
+    let mut inputs = mixed_triangle();
+    check(assemble(inputs.clone()), false);
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let down = if reverse {
+            "r2:Ethernet1/1"
+        } else {
+            "r1:GigabitEthernet1/0/1"
+        };
+        for cut in [false, true, true, false] {
+            let edits = if cut { layers(&[down]) } else { vec![] };
+            let (e, held) =
+                delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &edits)
+                    .unwrap();
+            assert!(held.is_some());
+            check(e, cut);
+        }
+    }
+}

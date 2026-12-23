@@ -24,6 +24,8 @@ pub struct MaximumPaths {
 pub struct BgpOptions {
     /// Major and minor FRR release when the platform evidence identifies it.
     pub frr_release: Option<(u16, u16)>,
+    /// Multipath capacity of the identified build, before per-family overrides.
+    pub frr_build_limit: Option<u32>,
     /// `bgp always-compare-med`, `bestpath med always` on IOS-XR.
     pub always_compare_med: bool,
     /// `bgp bestpath med confed`: the MED of 2 paths with only
@@ -149,6 +151,8 @@ pub struct Neighbor {
     pub next_hop_unchanged: bool,
     pub local_as: Option<LocalAs>,
     pub route_reflector_client: bool,
+    /// Explicit family scope when reflection is configured separately.
+    pub reflector_families: Option<BTreeSet<Family>>,
     pub next_hop_self: NextHopSelf,
     pub send_community: bool,
     pub send_community_extended: bool,
@@ -178,6 +182,15 @@ pub struct Neighbor {
 }
 
 impl Neighbor {
+    /// EVPN types 2 and 5 share one address family for route reflection.
+    pub fn client_in(&self, family: Family) -> bool {
+        self.reflector_families
+            .as_ref()
+            .map_or(self.route_reflector_client, |families| {
+                families.contains(&family.session())
+            })
+    }
+
     /// A neighbour with no option.
     pub fn new(address: IpAddr, remote_as: Asn) -> Neighbor {
         Neighbor {
@@ -189,6 +202,7 @@ impl Neighbor {
             next_hop_unchanged: false,
             local_as: None,
             route_reflector_client: false,
+            reflector_families: None,
             next_hop_self: NextHopSelf::Off,
             send_community: false,
             send_community_extended: false,

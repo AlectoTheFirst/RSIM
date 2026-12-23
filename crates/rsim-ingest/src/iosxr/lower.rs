@@ -146,6 +146,8 @@ pub(crate) struct Hops<'a> {
     /// The VRFs whose IPv6 route table is in the route table section. The
     /// IPv6 routes of each other VRF are not used.
     pub(crate) ipv6: &'a BTreeSet<String>,
+    /// IOS XE can return a table even when IPv6 forwarding is disabled.
+    pub(crate) inactive_ipv6: Option<&'a BTreeSet<String>>,
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
@@ -615,6 +617,7 @@ pub fn igp_tables(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
+        inactive_ipv6: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -777,6 +780,7 @@ pub fn lower_state(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
+        inactive_ipv6: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -2151,7 +2155,8 @@ pub(crate) fn fib(
     let mut gaps6 = Vec::new();
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
-    let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
+    let unknown_all =
+        |spans: Vec<SourceSpan>| Route::unknown(RouteKind::Static, ROUTES_NOT_READ, spans);
     let not_collected = |l: &L| {
         let spans = match hops.dynamic.get(vrf) {
             Some(found) => found
@@ -2277,7 +2282,7 @@ pub(crate) fn fib(
                     .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
             } else if !present {
                 l.note(format!(
-                    "VRF {vrf}: no route of the VRF in the route table section, each route lookup unknown"
+                    "VRF {vrf}: no IPv4 route table for this VRF, IPv4 route lookups unknown"
                 ));
                 t.insert(all, not_collected(l));
                 l.out
@@ -2352,7 +2357,21 @@ pub(crate) fn fib(
     }
     if !ipv6_read {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(all, unknown_all(gaps6));
+        let gap = if hops
+            .inactive_ipv6
+            .is_some_and(|tables| tables.contains(vrf))
+        {
+            Route::unknown(
+                RouteKind::Static,
+                "IPv6 table inactive without ipv6 unicast-routing",
+                vec![l.first_line()],
+            )
+        } else if gaps6.is_empty() {
+            not_collected(l)
+        } else {
+            unknown_all(gaps6)
+        };
+        t.insert(all, gap);
     }
     if (ipv4_read || ipv6_read)
         && let Some(rib) = rib

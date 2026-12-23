@@ -3289,6 +3289,32 @@
           }
         ]
       },
+      "ForwardingChange": {
+        "description": "Forwarding changes for a distinct query, named by its first assertion",
+        "properties": {
+          "assertion": {
+            "type": "string"
+          },
+          "changes": {
+            "description": "Null when the forwarding comparison exceeded its limit",
+            "items": {
+              "$ref": "#/components/schemas/ImpactKind"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "suite": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "assertion"
+        ],
+        "type": "object"
+      },
       "ForwardingGroupJson": {
         "description": "Original requests and the listed forward branches that carry them.\nA singleton can be one of several alternatives for the same requests.",
         "properties": {
@@ -3909,6 +3935,13 @@
           },
           "confirmed": {
             "$ref": "#/components/schemas/Confirmed"
+          },
+          "forwarding": {
+            "description": "Changes to suite flows independent of the assertion results",
+            "items": {
+              "$ref": "#/components/schemas/ForwardingChange"
+            },
+            "type": "array"
           },
           "kind": {
             "type": "string"
@@ -9240,6 +9273,13 @@
             "description": "Other ports of the link, each as `<device>:<interface>`",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "forwarding": {
+            "description": "Forwarding changes when the packet results are unchanged",
+            "items": {
+              "$ref": "#/components/schemas/ImpactKind"
             },
             "type": "array"
           },

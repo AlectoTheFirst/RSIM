@@ -1389,10 +1389,12 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
 
 #[test]
 fn a_collected_down_session_of_a_device_with_a_source_layer_is_a_gap() {
+    // Change the cost toward x2. Repeating the current hostname would
+    // leave the effective configuration and its collected state intact.
     let layer = Layer::Source(SourcePatch::MergeSnippet {
         device: "x1".into(),
         section: "config".into(),
-        text: "hostname x1\n".into(),
+        text: "router ospf CORE\n area 0\n  interface TenGigE0/0/0/1\n   cost 12\n".into(),
     });
     let e = assemble_scenario(inputs(), &x2_idle(), &BTreeMap::new(), &[layer])
         .expect("the scenario builds");
@@ -2711,7 +2713,12 @@ router bgp 6500{index}
     });
     let prefix = "198.51.100.128/25".parse().unwrap();
     for default in ["", "ip route 0.0.0.0/0 Null0\n"] {
-        for aware in ["graceful-shutdown aware", "no graceful-shutdown aware"] {
+        // Reducing a path with preference 200 cannot beat 300, but can change the winner at 150.
+        for (aware, prefer) in [
+            ("graceful-shutdown aware", 300),
+            ("no graceful-shutdown aware", 300),
+            ("graceful-shutdown aware", 150),
+        ] {
             let a = switch(
                 "n1",
                 format!(
@@ -2759,14 +2766,16 @@ router bgp 64501
             // absence. Add all three imports together in the scenario.
             let layer = snippet(
                 "n1",
-                "route-map W permit 5
-  set local-preference 300
+                &format!(
+                    "route-map W permit 5
+  set local-preference {prefer}
 route-map B permit 5
   set local-preference 200
   set community 65535:0 additive
 route-map C permit 5
   set local-preference 100
-",
+"
+                ),
             );
             let e = assemble_scenario(
                 vec![a, origin("n2", 2), origin("n3", 6)],
@@ -2783,7 +2792,7 @@ route-map C permit 5
                 .routes
                 .route("n1", "default", &RouteKey::unicast(prefix))
                 .unwrap();
-            if aware.starts_with("no ") {
+            if prefer == 300 {
                 assert!(
                     matches!(&*state,RouteState::Selected(s) if s.best.next_hop==Some(ip("203.0.113.2"))),
                     "{state:?}"
@@ -7663,7 +7672,22 @@ fn the_igp_view_of_an_frr_router_installs_a_static_route_through_a_discard_route
         name: "v".into(),
         file: "v/config".into(),
         config: config.to_string().into_bytes(),
-        collected: Collected::default(),
+        collected: Collected {
+            routes: vec![RouteRow {
+                vrf: "default".into(),
+                prefix: "192.0.2.0/24".into(),
+                protocol: "connected".into(),
+                selected: true,
+                next_hop: None,
+                interface: Some("eth0".into()),
+                kind: None,
+                active: None,
+                span: row_span("v", "routes", "b1", 0),
+                distance: Some(0),
+                metric: Some(0),
+            }],
+            ..Default::default()
+        },
     }]);
     let table = &estate.bgp_routing.as_ref().unwrap().igp[&pair("v", "default")];
     let route = "203.0.113.0/24".parse().unwrap();

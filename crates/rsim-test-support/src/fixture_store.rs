@@ -454,3 +454,162 @@ pub fn write_triangle_unread(dir: &Path) {
     }
     cycle.prepare().unwrap().unwrap().publish().unwrap();
 }
+
+/// One request against write_sweep_links. Successful counts are exact.
+/// An absent ingress function makes any accidental query execution observable.
+pub struct SweepCase {
+    pub unit: &'static str,
+    pub scope: bool,
+    pub depth: Option<usize>,
+    pub members: Option<usize>,
+    pub preview: bool,
+    pub expected: Result<usize, String>,
+}
+
+impl SweepCase {
+    pub fn ingress(&self) -> &'static str {
+        if self.preview || self.expected.is_err() {
+            "r1/not-a-port"
+        } else {
+            "r1/Ethernet1/3"
+        }
+    }
+}
+
+/// A scoped bundle is one logical link, two physical cables or all three.
+/// The twelve physical cables of the whole graph give 66 distinct pairs.
+pub fn sweep_cases(default: usize, cap: usize) -> Vec<SweepCase> {
+    [
+        ("logical", true, None, Some(cap), true, Ok(1)),
+        ("physical", true, None, Some(1), true, Ok(2)),
+        ("both", true, None, None, true, Ok(3)),
+        ("physical", false, Some(2), None, true, Ok(66)),
+        (
+            "physical",
+            false,
+            Some(2),
+            None,
+            false,
+            Err(format!("66 combinations, and the limit is {default}")),
+        ),
+        (
+            "logical",
+            true,
+            None,
+            Some(cap + 1),
+            false,
+            Err(format!("limit is {}, and the most is {cap}", cap + 1)),
+        ),
+        (
+            "physical",
+            true,
+            None,
+            Some(1),
+            false,
+            Err("2 links, and the limit is 1".into()),
+        ),
+        (
+            "both",
+            true,
+            Some(2),
+            Some(2),
+            false,
+            Err("3 combinations, and the limit is 2".into()),
+        ),
+        ("physical", true, Some(2), Some(1), false, Ok(1)),
+        ("logical", true, None, Some(1), false, Ok(1)),
+    ]
+    .into_iter()
+    .map(
+        |(unit, scope, depth, members, preview, expected)| SweepCase {
+            unit,
+            scope,
+            depth,
+            members,
+            preview,
+            expected,
+        },
+    )
+    .collect()
+}
+
+/// The three triangle cables plus nine extra reciprocal r1-r2 cables.
+/// Ethernet1/4 and 1/5 form port-channel10. The other seven are separate
+/// routed links. No added link participates in the triangle's OSPF area.
+#[allow(clippy::disallowed_methods)]
+pub fn write_sweep_links(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut updates = triangle_updates(&store, None, None);
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let d = updates
+            .iter_mut()
+            .find(|u| u.device == format!("r{n}"))
+            .unwrap();
+        let mut config = triangle_config(&d.device);
+        config.push_str("feature lacp\ninterface port-channel10\n  no switchport\n  no shutdown\n");
+        let row = d.sections.iter().find(|s| s.name == "lldp").unwrap();
+        let mut lldp = String::from_utf8(store.read_blob(&row.blob.unwrap()).unwrap()).unwrap();
+        lldp = lldp.trim_end().strip_suffix("]}}").unwrap().to_string();
+        let ports = &mut d.tables.get_mut("links").unwrap()[0].1;
+        for i in 4..=12 {
+            let interface = format!("Ethernet1/{i}");
+            config.push_str(&format!(
+                "interface {interface}\n  no switchport\n  no shutdown\n"
+            ));
+            if i <= 5 {
+                config.push_str("  channel-group 10 mode active\n");
+            } else {
+                let host = 4 * (i - 6) + n;
+                config.push_str(&format!("  ip address 198.51.100.{}/30\n", 64 + host));
+            }
+            lldp.push_str(&format!(r#",{{"l_port_id":"Eth1/{i}","sys_name":"r{peer}","chassis_id":"0000.5e00.53{peer}0","port_id":"{interface}"}}"#));
+            ports.push(vec![
+                s(&interface),
+                s(&format!("00:00:5e:00:53:{:02x}", n * 32 + i)),
+                Cell::U64(1500),
+                Cell::Bool(true),
+                Cell::Null,
+                Cell::Null,
+                Cell::Null,
+            ]);
+        }
+        lldp.push_str("]}}");
+        for (name, data) in [("config", config), ("lldp", lldp)] {
+            let row = d.sections.iter_mut().find(|s| s.name == name).unwrap();
+            let blob = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            row.blob = Some(blob);
+            row.change_hash = Some(blob);
+        }
+    }
+    let mut cycle = store.begin(TIME).unwrap();
+    for update in updates {
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+/// A router with a configured address but no successful route observation.
+#[allow(clippy::disallowed_methods)]
+pub fn write_xr_without_rib(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let config = store.put_blob(b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n", &mut Os).unwrap();
+    let mut c = store.begin(TIME).unwrap();
+    c.add(DeviceUpdate {
+        device: "pe1".into(),
+        vendor: "iosxr".into(),
+        collected_at: 1,
+        sections: vec![SectionEntry {
+            format: Format::Text,
+            ..entry("config", config, Class::Configuration)
+        }],
+        tables: BTreeMap::new(),
+        management_address: None,
+        ssh_host_key: None,
+        other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
+    })
+    .unwrap();
+    c.prepare().unwrap().unwrap().publish().unwrap();
+}

@@ -476,6 +476,7 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, packets: PacketSet) -> Log
 
 fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
     a.flood == b.flood
+        && a.devices == b.devices
         && a.sources == b.sources
         && a.entry_point == b.entry_point
         && verdict_key(&a.verdict) == verdict_key(&b.verdict)
@@ -666,7 +667,8 @@ fn collapse_answer(
                 let mut flow = branch_flow(&entry_point, winner, packets);
                 flow.flood_drops = meaningful_flood_drops(winners.iter().map(|&i| &group[i].0));
                 let reason = ReasonJson {
-                    code: "flood".into(),
+                    code: verdict_code(&flow.verdict)
+                        .unwrap_or_else(|| flow.steps[index].reason.code.clone()),
                     detail: flood_summary_detail(ports, &flow.flood_drops),
                 };
                 flow.steps.truncate(index + 1);
@@ -707,20 +709,13 @@ fn is_fail(v: &str) -> bool {
 }
 
 fn impact_kind(before: &str, after: &str) -> ImpactKind {
-    if before == after {
-        return if before == "unknown" {
-            ImpactKind::EvidenceChanged
-        } else {
-            ImpactKind::ReasonChanged
-        };
-    }
     if is_pass(before) && is_fail(after) {
         return ImpactKind::Broken;
     }
     if is_pass(before) && after == "unknown" {
         return ImpactKind::Unverified;
     }
-    if is_pass(after) && (is_fail(before) || matches!(before, "unknown" | "none")) {
+    if after == "deliver" && (is_fail(before) || matches!(before, "unknown" | "none")) {
         return ImpactKind::Recovered;
     }
     ImpactKind::Changed
@@ -894,12 +889,11 @@ fn record_pair(
             .eq(a.steps.iter().map(|s| &s.function))
     {
         ImpactKind::Rerouted
-    } else if b.verdict.kind == "unknown"
-        || (verdict_key(&b.verdict) == verdict_key(&a.verdict)
-            && b.steps
-                .iter()
-                .zip(&a.steps)
-                .all(|(p, q)| p.reason.code == q.reason.code && p.reason.detail == q.reason.detail))
+    } else if verdict_key(&b.verdict) == verdict_key(&a.verdict)
+        && b.steps
+            .iter()
+            .zip(&a.steps)
+            .all(|(p, q)| p.reason.code == q.reason.code && p.reason.detail == q.reason.detail)
     {
         ImpactKind::EvidenceChanged
     } else {
@@ -1011,12 +1005,11 @@ fn record_removed(acc: &mut BTreeMap<CauseKey, CauseAcc>, b: &LogicalFlow, packe
 /// Pairs collapsed logical flows of `before` and `after` by original packet
 /// set (same entry point first, then cross-entry-point for leftover packets)
 /// and groups forwarding changes by divergence cause.
-pub fn causes(
+fn group_causes(
     before: &Answer,
     after: &Answer,
     arena: &Arc<SetArena>,
-    limit: usize,
-) -> Result<(Vec<BlastCause>, usize), QueryError> {
+) -> Result<BTreeMap<CauseKey, CauseAcc>, QueryError> {
     if before.branch_count().max(after.branch_count()) > MAX_FLOWS {
         return Err(invalid(CAUSE_LIMIT.into()));
     }
@@ -1128,7 +1121,36 @@ pub fn causes(
         return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
     }
 
-    let mut out: Vec<BlastCause> = acc
+    Ok(acc)
+}
+
+/// Compare the same forwarding causes as blast without rendering packet sets.
+/// A bounded comparison that cannot finish never establishes equality.
+pub(crate) fn forwarding(
+    before: &Answer,
+    after: &Answer,
+    twin: &Loaded,
+) -> Result<Option<Vec<ImpactKind>>, QueryError> {
+    match group_causes(before, after, &arena(twin)) {
+        Ok(groups) => {
+            // Impact is the leading field of the ordered CauseKey.
+            let mut kinds: Vec<_> = groups.keys().map(|k| k.impact).collect();
+            kinds.dedup();
+            Ok(Some(kinds))
+        }
+        Err(e) if e.detail == CAUSE_LIMIT => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Render the grouped causes of changes to the forwarding paths.
+pub fn causes(
+    before: &Answer,
+    after: &Answer,
+    arena: &Arc<SetArena>,
+    limit: usize,
+) -> Result<(Vec<BlastCause>, usize), QueryError> {
+    let mut out: Vec<BlastCause> = group_causes(before, after, arena)?
         .into_iter()
         .map(|(k, v)| {
             let entry_points_total = v.entry_points.len();
@@ -1623,6 +1645,7 @@ pub fn sweep_with_cap(
             interface,
             far: group[1..].iter().map(|(d, i)| format!("{d}:{i}")).collect(),
             result: "refused".into(),
+            forwarding: Vec::new(),
             incomplete: Vec::new(),
             detail: None,
             changed: Vec::new(),
@@ -1642,8 +1665,25 @@ pub fn sweep_with_cap(
             .and_then(|member| {
                 let after = commands::run_set(input, &member)?;
                 let (_, changed) = changes(&answer, &after, &arena(&member))?;
+                let same_verdicts =
+                    changed
+                        .iter()
+                        .all(|change| match (&change.before, &change.after) {
+                            (Some(b), Some(a)) => {
+                                b.verdict_kind == a.verdict_kind
+                                    && b.verdict_kinds == a.verdict_kinds
+                            }
+                            _ => false,
+                        });
                 let (changed, total) = changes_json(&changed, limit)?;
-                let paths = path_diff(&lines, &brief(&after)?);
+                let mut paths = path_diff(&lines, &brief(&after)?);
+                if same_verdicts {
+                    if let Some(changes) = forwarding(&answer, &after, &member)? {
+                        row.forwarding = changes;
+                    } else {
+                        paths.incomplete.push("forwarding causes".into());
+                    }
+                }
                 let count_changed = answer.checked_branch_count() != after.checked_branch_count();
                 Ok((
                     changed,
@@ -1668,7 +1708,7 @@ pub fn sweep_with_cap(
                 }
                 row.result = member_result(
                     total,
-                    count_changed,
+                    count_changed || !row.forwarding.is_empty(),
                     &paths.counts,
                     &symmetry,
                     &row.incomplete,
@@ -1687,6 +1727,60 @@ pub fn sweep_with_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_unknown_verdicts_distinguish_reasons_from_evidence() {
+        use rsim_core::{Outcome, Reason, ReasonCode, SourceSpan, Verdict};
+
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let answer = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let variant = |detail, line| {
+            let mut answer = answer.clone();
+            let rsim_engine::RunBody::Walked(nodes) = &mut answer.runs[0].body else {
+                panic!()
+            };
+            let edge = &mut nodes[0].edges[0];
+            edge.step.provenance = vec![SourceSpan::line("r1.cfg", line)];
+            edge.step.outcome = Outcome::Unknown;
+            edge.step.reason = Reason::new(ReasonCode::MatchUnknown, detail);
+            edge.end.as_mut().unwrap().verdict = Verdict::Unknown(edge.step.reason.clone());
+            answer
+        };
+        let base = variant("missing group OFFICE", 10);
+        let arena = twin.arena(None);
+        for (next, expected) in [
+            (
+                variant("missing group SALES", 10),
+                ImpactKind::ReasonChanged,
+            ),
+            (
+                variant("missing group OFFICE", 20),
+                ImpactKind::EvidenceChanged,
+            ),
+        ] {
+            for (b, a) in [(&base, &next), (&next, &base)] {
+                let (causes, count) = causes(b, a, &arena, 1).unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(causes[0].impact, expected);
+            }
+        }
+        assert_eq!(causes(&base, &base, &arena, 1).unwrap().1, 0);
+    }
+
+    #[test]
+    fn collapsed_flood_keeps_the_winning_verdict_reason_code() {
+        let before_twin = l2_l3_site(true, true);
+        let after_twin = l2_l3_site(false, false);
+        let (before, after) = (run_site(&before_twin), run_site(&after_twin));
+        let (list, total) = causes(&before, &after, &after_twin.arena(None), 50).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(list[0].flood.as_ref().unwrap().ports, 5);
+        assert_eq!(list[0].after_step.as_ref().unwrap().reason.code, "no_link");
+    }
 
     #[test]
     fn a_cut_cannot_hide_a_difference_or_establish_equality() {
@@ -2003,18 +2097,28 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_is_not_a_recovered_delivery_and_a_removed_flow_is_not_broken() {
+        for before in ["drop", "unknown", "none"] {
+            assert_eq!(impact_kind(before, "exit"), ImpactKind::Changed);
+            assert_eq!(impact_kind(before, "deliver"), ImpactKind::Recovered);
+        }
+        for before in ["exit", "deliver"] {
+            assert_eq!(impact_kind(before, "none"), ImpactKind::Changed);
+            assert_eq!(impact_kind(before, "drop"), ImpactKind::Broken);
+        }
+    }
+
+    #[test]
     fn impact_classifies_verdict_transitions() {
         assert_eq!(impact_kind("deliver", "drop"), ImpactKind::Broken);
         assert_eq!(impact_kind("exit", "drop"), ImpactKind::Broken);
         assert_eq!(impact_kind("exit", "unknown"), ImpactKind::Unverified);
         assert_eq!(impact_kind("deliver", "unknown"), ImpactKind::Unverified);
-        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::ReasonChanged);
-        assert_eq!(
-            impact_kind("unknown", "unknown"),
-            ImpactKind::EvidenceChanged
-        );
+        // A kind alone cannot say whether the path, reason or evidence changed.
+        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::Changed);
+        assert_eq!(impact_kind("unknown", "unknown"), ImpactKind::Changed);
         assert_eq!(impact_kind("drop", "deliver"), ImpactKind::Recovered);
-        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Recovered);
+        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Changed);
         assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);
         assert_eq!(impact_kind("drop", "unknown"), ImpactKind::Changed);
         assert_eq!(impact_kind("deliver", "exit"), ImpactKind::Changed);

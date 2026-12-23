@@ -1530,3 +1530,88 @@ fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() 
         }
     }
 }
+
+#[test]
+fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() {
+    use rsim_ingest::control::SessionState;
+    for keep_up in [false, true] {
+        let mut inputs = snapshot("rapid-pvst");
+        for input in &mut inputs {
+            let Input::Iosxe {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            let peer = match name.as_str() {
+                "a" => hardware("r"),
+                "r" => hardware("a"),
+                _ => continue,
+            };
+            let id = hardware(name);
+            let option = if keep_up && name == "r" {
+                " no autostate\n"
+            } else {
+                ""
+            };
+            config.extend_from_slice(format!("ip routing\ninterface Vlan10\n{option} ip address 198.51.100.{id} 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!\nrouter ospf 1\n router-id 198.51.100.{id}\n!\nrouter bgp 64501\n bgp router-id 198.51.100.{id}\n neighbor 198.51.100.{peer} remote-as 64501\n neighbor 198.51.100.{peer} update-source Vlan10\n!\n").as_bytes());
+            sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!("Vlan10 is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+            sections.insert("rib_global".into(),(format!("Gateway of last resort is not set\n\nC        198.51.100.0/24 is directly connected, Vlan10\nL        198.51.100.{id}/32 is directly connected, Vlan10\n").into_bytes(),format!("{name}/rib_global")));
+        }
+        let inspect = |layers: &[Layer], cut: bool| {
+            let e = delta::assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                layers,
+            )
+            .unwrap();
+            let svi = |d: &str| e.ospf_active.contains(&(d.into(), "Vlan10".into()));
+            assert_eq!(svi("r"), !cut || keep_up, "{:?}", e.notes);
+            assert!(svi("a"));
+            let adj = e
+                .control
+                .adjacencies
+                .iter()
+                .filter(|a| a.interface == "Vlan10")
+                .count();
+            assert_eq!(adj, if cut { 0 } else { 2 }, "{:?}", e.control.adjacencies);
+            assert_eq!(
+                e.bgp_routing.as_ref().unwrap().input.sessions.len(),
+                usize::from(!cut)
+            );
+            if cut {
+                assert_eq!(e.control.sessions.len(), 2);
+                for s in &e.control.sessions {
+                    assert_eq!(s.state, SessionState::Down, "{:?}", s.cause);
+                }
+            }
+            let t = e.builder.build().unwrap();
+            for node in ["r", "a"] {
+                let f = t
+                    .function(&FunctionId::new(format!("{node}/route")))
+                    .unwrap();
+                let any: &dyn Any = f.as_ref();
+                let lookup = any.downcast_ref::<rsim_functions::RouteLookup>().unwrap();
+                let table = &lookup.tables[&rsim_core::VrfId::new("default")];
+                let connected = table.get(&"198.51.100.0/24".parse().unwrap());
+                assert_eq!(
+                    connected.is_some_and(|r| r.kind == rsim_functions::RouteKind::Connected),
+                    !cut || keep_up || node == "a",
+                    "{node} {keep_up} {cut}"
+                );
+            }
+        };
+        inspect(&[], false);
+        for end in ["a", "r"] {
+            inspect(
+                &[Layer::parse(&format!("link-down {end}:{}", port(3))).unwrap()],
+                true,
+            );
+        }
+        inspect(&[], false);
+    }
+}

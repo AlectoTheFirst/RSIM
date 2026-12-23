@@ -1140,3 +1140,106 @@ async fn the_version_blob_retains_the_chassis_and_release_used_for_acl_semantics
         assert!(blob(&e, "version").contains("C9364C"));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stated_count_of_2_with_1_path_shadows_only_its_prefix() {
+    use rsim_core::{Header, PROTO_TCP, ReasonCode};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    use serde_json::json;
+    let mut e = env();
+    for (count, paths) in [(2, 1), (2, 2), (2, 1), (1, 1)] {
+        let partial = count != paths;
+        let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+        let routes=rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"].as_array_mut().unwrap();
+        routes.truncate(1);
+        let selected=(2..2+paths).map(|ip|json!({
+            "ubest":true, "clientname":"static", "ifname":"Vlan10","ipnexthop":format!("192.0.2.{ip}"), "metric":"0", "pref":"1"
+        })).collect::<Vec<_>>();
+        routes.push(json!({"ipprefix":"198.51.100.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":selected}}));
+        routes.push(json!({"ipprefix":"203.0.113.0/24","ucast-nhops":1,"TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static","ubest":true}}}));
+        set(&e.t, "rib", &rib.to_string());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert_eq!(
+            report.extract_errors.iter().any(|(_, s, _)| s == "rib"),
+            partial,
+            "{:?}",
+            report.extract_errors
+        );
+        let snap = latest(&e);
+        let section = snap.devices["n1"].section("rib").unwrap();
+        assert_eq!(section.status, SectionStatus::Fresh);
+        assert_eq!(section.change_hash.is_none(), partial);
+        let rows = rows(&e, &ROUTES);
+        let paths_in = |vrf: &str| {
+            rows.iter()
+                .filter(|r| r[0] == vrf && r[1] == "198.51.100.0/24" && r[3] == "true")
+                .count()
+        };
+        assert_eq!(paths_in("RED"), 1, "{rows:?}");
+        assert_eq!(
+            paths_in("default"),
+            if partial { 0 } else { paths },
+            "{rows:?}"
+        );
+        let (code, why, spans) = route_lookup(&e, "Vlan10", "198.51.100.9");
+        if partial {
+            assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
+            assert!(
+                spans.iter().any(|s| s.file.contains("n1/rib@")),
+                "{spans:?}"
+            );
+            let layer = Layer::Source(SourcePatch::MergeSnippet {
+                device: "n1".into(),
+                section: "config".into(),
+                text: "interface Vlan10\n description users\n".into(),
+            });
+            let scenario = rsim_ingest::estate::build_scenario(e.c.store(), &snap, &[layer])
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            let header = Header::request(
+                "192.0.2.50".parse().unwrap(),
+                "198.51.100.9".parse().unwrap(),
+                PROTO_TCP,
+            )
+            .with_src_port(40000)
+            .with_dst_port(443);
+            let answer = Executor::new(&scenario)
+                .run(
+                    &Query::path(&scenario, &header)
+                        .with_ingress("n1", "Vlan10")
+                        .without_reply(),
+                )
+                .unwrap();
+            let first = answer.branches().next().unwrap();
+            let step = first
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "n1/route")
+                .unwrap();
+            assert_eq!(
+                step.reason.code,
+                ReasonCode::IncompleteTable,
+                "{:?}",
+                step.reason
+            );
+            assert!(step.provenance.iter().any(|s| s.file.contains("n1/rib@")));
+        } else {
+            assert_eq!(code, ReasonCode::Routed, "{why}");
+            assert!(why.contains("198.51.100.0/24"), "{why}");
+        }
+        let (code, why, _) = route_lookup(&e, "Ethernet1/2", "198.51.100.9");
+        assert_eq!(code, ReasonCode::Routed, "{why}");
+        assert!(
+            why.contains("198.51.100.0/24") && why.contains("RED"),
+            "{why}"
+        );
+        assert_eq!(
+            route_lookup(&e, "Vlan10", "203.0.113.9").0,
+            ReasonCode::NullRoute
+        );
+    }
+}

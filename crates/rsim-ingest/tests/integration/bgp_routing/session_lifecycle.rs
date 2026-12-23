@@ -334,8 +334,7 @@ fn a_bfd_filter_applies_to_the_xr_neighbour_inheriting_fast_detect() {
     assert!(sessions(&s).contains(&pair("x1", "x2")));
 }
 
-#[test]
-fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
+fn nxos_ebgp_loopbacks(transport: &str) -> Vec<Input> {
     let node = |i: usize| {
         let other = 3 - i;
         let config = format!(
@@ -348,25 +347,87 @@ interface Ethernet1/1
 interface loopback0
   ip address 192.0.2.{i}/32
 ip route 192.0.2.{other}/32 198.51.100.{other}
+ip route 203.0.113.{i}/32 Null0
 router bgp 6450{i}
   router-id 192.0.2.{i}
   address-family ipv4 unicast
-    network 192.0.2.{i}/32
+    network 203.0.113.{i}/32
   neighbor 192.0.2.{other}
     remote-as 6450{other}
     update-source loopback0
-    address-family ipv4 unicast
+{transport}    address-family ipv4 unicast
 "
         );
+        let routes = [
+            ("198.51.100.0/30".to_string(), "direct", None, "Ethernet1/1"),
+            (format!("198.51.100.{i}/32"), "local", None, "Ethernet1/1"),
+            (format!("192.0.2.{i}/32"), "local", None, "loopback0"),
+            (
+                format!("192.0.2.{other}/32"),
+                "static",
+                Some(format!("198.51.100.{other}")),
+                "Ethernet1/1",
+            ),
+            (format!("203.0.113.{i}/32"), "static", None, "Null0"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(row, (prefix, protocol, gateway, interface))| RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.as_str().into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: gateway.as_deref().map(Into::into),
+            interface: Some(interface.into()),
+            kind: None,
+            active: None,
+            span: row_span(&format!("n{i}"), "routes", "b1", row as u64),
+            distance: None,
+            metric: None,
+        })
+        .collect();
         Input::Nxos {
             name: format!("n{i}"),
             file: format!("n{i}/config"),
             config: config.into_bytes(),
             sections: BTreeMap::new(),
-            collected: Collected::default(),
+            collected: Collected {
+                routes,
+                ..Collected::default()
+            },
         }
     };
-    let e = assemble(vec![node(1), node(2)]);
+    vec![node(1), node(2)]
+}
+
+#[test]
+fn an_explicit_nxos_override_allows_single_link_ebgp_loopbacks() {
+    for command in ["disable-connected-check", "ebgp-multihop 2"] {
+        let inputs = nxos_ebgp_loopbacks(&format!("    {command}\n"));
+        let e = assemble(inputs);
+        assert!(
+            sessions(&e).contains(&pair("n1", "n2")),
+            "{command}: {:?}",
+            e.notes
+        );
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains(command)),
+            "{command}: {:?}",
+            gaps(&e)
+        );
+        for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+            assert!(
+                installed(&e, device).contains(&remote.to_string()),
+                "{command}: {device} {:?}",
+                gaps(&e)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
+    let e = assemble(nxos_ebgp_loopbacks(""));
     let b = e.bgp_routing.as_ref().unwrap();
     assert!(
         b.igp[&pair("n1", "default")]

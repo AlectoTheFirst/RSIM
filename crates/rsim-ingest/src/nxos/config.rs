@@ -959,6 +959,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
         let lines = Lines::of(c);
         let handled = match words(&c.key).as_slice() {
             ["spanning-tree", ..] => r.table.state(&[&s.key, &c.key]) == State::Handled,
+            // The scenario applies the effective SVI setting in Plan::svi_down.
+            ["autostate"] | ["no", "autostate"] if super::layer2::svi_vlan(&i.name).is_some() => {
+                true
+            }
             ["shutdown"] => {
                 i.admin_up = Some(false);
                 true

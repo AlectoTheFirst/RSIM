@@ -210,7 +210,13 @@ mod tests {
         let mut cov = Coverage::default();
         classify(&doc, "port_profiles", &PORT_PROFILES, &mut cov);
         assert!(cov.ranked().is_empty());
-        assert_eq!(cov.lines[&State::Handled], 7);
+        // Coverage counts canonical JSON lines. Each array includes its
+        // opening and closing lines in addition to the items.
+        assert_eq!(
+            doc.root.get("data").unwrap().children()[0].children().len(),
+            7
+        );
+        assert_eq!(cov.lines[&State::Handled], 4 + 3 + 4 + 3);
         let doc = read_json(br#"{"data":[{"networkgroup":"lan"}]}"#).unwrap();
         classify(&doc, "networks", &NETWORKS, &mut cov);
         assert_eq!(cov.ranked()[0].0, "networks/*/networkgroup");

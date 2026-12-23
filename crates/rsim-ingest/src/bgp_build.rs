@@ -457,6 +457,17 @@ impl IgpTable {
                         .and_then(|m| m.as_ref().ok().copied()),
                     _ => None,
                 });
+                if self.platform == Some(Platform::Iosxe)
+                    && let Some(route) = self.plain.get(&prefix)
+                    && matches!(
+                        route.kind,
+                        RouteKind::Static | RouteKind::Learned(RouteProtocol::Ospf)
+                    )
+                    && let [hop] = route.next_hops()
+                    && let Some(gateway) = hop.gateway
+                {
+                    return NetworkRoute::Via { metric, gateway };
+                }
                 NetworkRoute::Present { metric }
             }
         }
@@ -968,6 +979,7 @@ impl TransportPaths<'_> {
         source: &SessionEnd,
         target: &SessionEnd,
         igp: &BTreeMap<Node, IgpTable>,
+        ttl: Option<u8>,
     ) -> Transport {
         let address = source.neighbor;
         let start = (source.device.clone(), source.vrf.clone());
@@ -981,30 +993,31 @@ impl TransportPaths<'_> {
         // route requires the exact destination. A summary can survive
         // when the destination underneath it has been withdrawn.
         if route.kind != RouteKind::Static
-            && (!matches!(route.kind, RouteKind::Learned(_)) || prefix == Prefix::host(address))
+            && (!matches!(route.kind, RouteKind::Learned(_))
+                || (ttl.is_none() && prefix == Prefix::host(address)))
         {
             return Transport::Up;
         }
-        let mut pending = vec![(start, false)];
+        let mut pending = vec![(start, false, ttl)];
         let mut active = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut reached = false;
         let mut failed = false;
-        while let Some((node, returning)) = pending.pop() {
+        while let Some((node, returning, remaining)) = pending.pop() {
             if returning {
                 active.remove(&node);
-                visited.insert(node);
+                visited.insert((node, remaining));
                 continue;
             }
-            if visited.contains(&node) {
-                // Equal-cost alternatives can reconverge downstream.
+            if visited.contains(&(node.clone(), remaining)) {
+                // Equal-cost alternatives can reconverge with different TTLs.
                 continue;
             }
             if !active.insert(node.clone()) {
                 failed = true;
                 continue;
             }
-            pending.push((node.clone(), true));
+            pending.push((node.clone(), true, remaining));
             let Some(table) = igp.get(&node) else {
                 return Transport::Unknown(format!("no routing table at {} for {address}", node.0));
             };
@@ -1012,7 +1025,9 @@ impl TransportPaths<'_> {
                 reached = true;
                 continue;
             }
-            if table.no_route(address) {
+            // The destination may receive the packet with TTL 1. Only a
+            // transit router needs another hop. Switches do not count.
+            if remaining == Some(0) || table.no_route(address) {
                 failed = true;
                 continue;
             }
@@ -1084,7 +1099,11 @@ impl TransportPaths<'_> {
                         far.0, far.1
                     ));
                 };
-                pending.push(((far.0.clone(), vrf.clone()), false));
+                pending.push((
+                    (far.0.clone(), vrf.clone()),
+                    false,
+                    remaining.map(|v| v - 1),
+                ));
             }
         }
         match (reached, failed) {
@@ -1161,6 +1180,7 @@ fn path_transport(
     bridges: &BridgeInterfaces,
     session: &Session,
     igp: &BTreeMap<Node, IgpTable>,
+    ttl: impl Fn(&SessionEnd) -> Option<u8>,
 ) -> (Transport, &'static str) {
     let mut status = bridge_transport(bridges, session, igp);
     if status == Transport::Down {
@@ -1168,7 +1188,7 @@ fn path_transport(
     }
     if let Some(paths) = paths {
         for (src, dst) in [(&session.a, &session.b), (&session.b, &session.a)] {
-            match paths.routed(src, dst, igp) {
+            match paths.routed(src, dst, igp, ttl(src)) {
                 Transport::Down => return (Transport::Down, "no forwarding path to the peer"),
                 Transport::Up => {}
                 unknown => status = unknown,
@@ -3221,7 +3241,10 @@ pub(crate) fn build_round(
                 );
                 return false;
             }
-            match path_transport(Some(paths), paths.bridges, session, &igp) {
+            match path_transport(Some(paths), paths.bridges, session, &igp, |end| {
+                let i = index[&(end.device.clone(), end.vrf.clone())];
+                processes[i].neighbors[&end.neighbor].ebgp_multihop
+            }) {
                 (Transport::Up, _) => true,
                 (Transport::Down, cause) => {
                     mark(
@@ -3498,7 +3521,10 @@ pub(crate) fn build_round(
             let (path, reason) = if sc.spans.is_empty() && was_up && established.contains(s) {
                 (Transport::Up, "")
             } else {
-                path_transport(paths, sc.bridge_ends, s, &igp)
+                path_transport(paths, sc.bridge_ends, s, &igp, |end| {
+                    let i = index[&(end.device.clone(), end.vrf.clone())];
+                    processes[i].neighbors[&end.neighbor].ebgp_multihop
+                })
             };
             match path {
                 Transport::Down => {
@@ -3850,6 +3876,22 @@ pub(crate) fn build_round(
     for (i, peer, ttl, observed) in multihop_gaps {
         let p = &processes[i];
         if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {
+            // A surviving managed session has passed both directional
+            // path checks, including the configured eBGP hop limit.
+            let managed = paths.is_some()
+                && sessions.iter().any(|session| {
+                    [&session.a, &session.b].iter().any(|end| {
+                        end.device == p.device && end.vrf == p.vrf && end.neighbor == peer
+                    })
+                });
+            if managed
+                && igp
+                    .get(&(p.device.clone(), p.vrf.clone()))
+                    .and_then(|table| table.lookup(peer))
+                    .is_some()
+            {
+                continue;
+            }
             if observed
                 && let Some(sc) = scenario
                 && let Some(base) = sc.base
@@ -6030,7 +6072,9 @@ mod tests {
             (row.as_str(), row.as_str(), true),
         ] {
             let body = format!(
-                "NEIGHBOR: default {peer} received-routes\n{HEADER}\n{received}\nNEIGHBOR: default {peer} routes\n{HEADER}\n{accepted}\n"
+                "NEIGHBOR: default {peer} received-routes\n{HEADER}\n{received}\nProcessed {n} prefixes, {n} paths\nNEIGHBOR: default {peer} routes\n{HEADER}\n{accepted}\nProcessed {m} prefixes, {m} paths\n",
+                n = usize::from(!received.is_empty()),
+                m = usize::from(!accepted.is_empty()),
             );
             let tables = crate::bgp_routes::read("iosxr", Answer::Fresh(body.as_bytes(), "routes"));
             let evidence = Evidence::new(&tables);

@@ -285,8 +285,8 @@ pub(super) fn export_checked(
             .peer
             .address
             .and_then(|a| sender.neighbors.get(&a))
-            .is_some_and(|n| n.route_reflector_client);
-        if !from_client && !neighbor.route_reflector_client {
+            .is_some_and(|n| n.client_in(key.family));
+        if !from_client && !neighbor.client_in(key.family) {
             return Offer::None;
         }
     }
@@ -540,8 +540,13 @@ pub(super) fn export_checked(
             }
         }
         _ => {
-            let keep_gateway = profile.keep_redistributed_gateway()
-                && best.peer.kind == SessionKind::Local(super::LocalOrigin::Redistribute);
+            let keep_gateway = match best.peer.kind {
+                SessionKind::Local(super::LocalOrigin::Redistribute) => {
+                    profile.keep_redistributed_gateway()
+                }
+                SessionKind::Local(super::LocalOrigin::Network) => profile.keep_network_gateway(),
+                _ => false,
+            };
             let self_hop = (local && !key.family.is_evpn() && !keep_gateway)
                 || best.leaked.is_some()
                 || q.next_hop.is_none()

@@ -294,12 +294,24 @@ pub(crate) fn neighbours_from(
 }
 
 /// Adds the IPv6 route table section to the route table section, and gives
-/// the VRFs whose IPv6 table is read. With no IPv4 route table, the IPv6
-/// routes are not used. An IPv6 section with an error adds a note.
+/// the VRFs whose IPv6 table is read. The two commands are independent.
+/// A successful IPv6 read cannot establish that an IPv4 table is empty.
 pub(crate) fn merge(
     rib: &mut Section<Rib>,
     ipv6: Option<Result<Ipv6Rib, String>>,
 ) -> BTreeSet<String> {
+    if let Some(Ok(v6)) = &ipv6
+        && !v6.vrfs.is_empty()
+        && !matches!(rib, Some(Ok(_)))
+    {
+        let mut routes = Rib::default();
+        if matches!(rib, Some(Err(_))) {
+            routes
+                .notes
+                .push("IPv4 route table section not read".into());
+        }
+        *rib = Some(Ok(routes));
+    }
     let Some(Ok(rib)) = rib else {
         return BTreeSet::new();
     };

@@ -500,3 +500,30 @@ fn a_partial_route_table_shows_in_the_collection_state() {
     drop(t);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn missing_route_tables_are_distinct_from_installed_static_defaults() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-xr-no-rib");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_xr_without_rib(&dir);
+    let topology = format!("store:{}", dir.display());
+    let t = commands::load(&topology).unwrap();
+    assert!(rows(&topology, &t, "routes").is_empty());
+    let fib = rsim_cli::tables::show(&topology, &t, "fib", &Selection::default()).unwrap();
+    for prefix in ["0.0.0.0/0", "::/0"] {
+        let row = fib
+            .rows
+            .iter()
+            .find(|r| cell(&fib.columns, r, "prefix") == prefix)
+            .unwrap();
+        let c = |n: &str| cell(&fib.columns, row, n);
+        assert_eq!(c("vrf"), "default");
+        assert_eq!(c("kind"), "unknown");
+        assert_eq!(c("reason"), "vrf route table not collected");
+        assert!(!c("provenance").as_array().unwrap().is_empty());
+        assert_eq!(c("next_hops"), &json!([]));
+    }
+    drop(t);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -768,7 +768,10 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown);
     assert!(
-        has(&steps, "route 0.0.0.0/0 in VRF BLUE, no next hop"),
+        has(
+            &steps,
+            "route 0.0.0.0/0 in VRF BLUE, collected route or address rows not read"
+        ),
         "{steps:#?}"
     );
     let l = rib_line("% Route table");
@@ -1316,7 +1319,9 @@ fn a_numbered_acl_entry_merged_into_an_acl_with_no_numbers_goes_by_its_number() 
         }];
         let (e, held) =
             delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
-        assert!(held.is_some());
+        let held = held.unwrap();
+        assert_eq!(held.parsed.contains("edge1"), layers.len() != 1);
+        assert_eq!(e.source_changes.contains("edge1"), layers.len() == 1);
         e.builder.build().unwrap()
     };
     let ingress = "GigabitEthernet0/0/4";
@@ -2072,7 +2077,7 @@ fn a_certificate_and_a_key_of_the_router_change_no_forwarding() {
 
 #[test]
 fn with_no_ipv6_route_table_an_ipv6_packet_is_unknown_at_the_route_lookup() {
-    let reason = "route ::/0 in VRF default, no next hop";
+    let reason = "route ::/0 in VRF default, vrf route table not collected";
     let t = twin();
     let a = run(
         &t,
@@ -2340,7 +2345,10 @@ fn with_no_ipv6_routing_line_the_ipv6_routes_are_not_used() {
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
-        has(&steps, "route ::/0 in VRF default, no next hop"),
+        has(
+            &steps,
+            "route ::/0 in VRF default, IPv6 table inactive without ipv6 unicast-routing"
+        ),
         "{steps:#?}"
     );
 }
@@ -2841,8 +2849,10 @@ fn a_truncated_ipv6_table_cannot_prove_no_route() {
                 &steps,
                 if known {
                     "no route in VRF default"
+                } else if all.starts_with("Codes:") {
+                    "route ::/0 in VRF default, vrf route table not collected"
                 } else {
-                    "route ::/0 in VRF default, no next hop"
+                    "route ::/0 in VRF default, collected route or address rows not read"
                 }
             ),
             "{steps:#?}"
@@ -3052,7 +3062,10 @@ fn a_legend_only_ipv4_table_cannot_prove_no_route() {
 
 #[test]
 fn an_error_in_the_all_vrf_section_has_a_source_beside_a_good_global_table() {
-    let mut s = with_section("rib_global", "S*    0.0.0.0/0 [1/0] via 198.51.100.5\n");
+    let mut s = with_section(
+        "rib_global",
+        "Gateway of last resort is 198.51.100.5 to network 0.0.0.0\n\nS*    0.0.0.0/0 [1/0] via 198.51.100.5\n",
+    );
     s.insert(
         "rib".into(),
         (
@@ -3201,4 +3214,37 @@ fn an_xe_default_exit_needs_its_gateway_and_a_resolved_neighbour() {
             assert!(!has(&steps, "exit at"), "{steps:?}");
         }
     }
+}
+
+#[test]
+fn the_xe_ipv6_table_survives_a_missing_ipv4_section() {
+    let mut s = with_section(
+        "rib_ipv6_global",
+        "IPv6 Routing Table - default - 0 entries\n",
+    );
+    assert!(s.remove("rib").is_some());
+    s.remove("rib_global");
+    let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: s,
+    }])
+    .builder
+    .build()
+    .unwrap();
+    let (v, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "2001:db8::1",
+        "2001:db8:100::1",
+        443,
+    ));
+    assert_eq!(v, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
+    let (v, steps) = only(&lan(&t));
+    assert_eq!(v, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:#?}");
 }

@@ -1084,6 +1084,11 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-label">unchanged devices</span>
                     </button>
                   </div>
+                  {impact?.forwarding?.map((flow) => (
+                    <div class="t-value">
+                      {flow.suite} / {flow.assertion} {flow.changes?.map((c) => c.replaceAll("_", " ")).join(", ") ?? "incomplete comparison of forwarding causes"}
+                    </div>
+                  ))}
                   <div class="whatif-meter" aria-hidden="true">
                     {counts.regressions > 0 ? <span class="whatif-meter-seg drop" style={{ width: `${(counts.regressions / meterTotal) * 100}%` }} /> : null}
                     {counts.uncertainItems > 0 ? (
@@ -1987,6 +1992,10 @@ function DetailPanel(props: {
             <span class="t-value">{m.far.join(", ") || "none"}</span>
             <span class="t-label">changed results</span>
             <span class="t-value">{m.changed_total}</span>
+            {m.forwarding?.length ? <>
+              <span class="t-label">forwarding</span>
+              <span class="t-value">{m.forwarding.map((c) => c.replaceAll("_", " ")).join(", ")}</span>
+            </> : null}
             <span class="t-label">path changes</span>
             <span class="t-value">
               {m.paths.changed} changed, {m.paths.added} added, {m.paths.removed} removed

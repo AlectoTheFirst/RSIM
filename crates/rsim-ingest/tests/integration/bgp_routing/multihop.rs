@@ -83,7 +83,7 @@ fn multihop_shutdown_withdraws_without_a_new_ttl_proof() {
 }
 
 #[test]
-fn multihop_activation_requires_fresh_transport_evidence() {
+fn multihop_activation_checks_the_current_path_and_peer_coverage() {
     for (peer, asn) in [("198.51.100.2", 64502), ("203.0.113.2", 64499)] {
         let n1 = fixture("n1-config.txt").replace(
             &format!("    remote-as {asn}\n"),
@@ -104,10 +104,16 @@ fn multihop_activation_requires_fresh_transport_evidence() {
         assert!(delta::same(&full, &held, &twin).is_some());
         for e in [full, held] {
             let reasons = gaps(&e);
-            assert!(
+            // The managed peer is on Ethernet1/1. Even on a new session
+            // that one hop fits TTL 5. The outside peer has no far end.
+            assert_eq!(
                 reasons.iter().any(|g| g.contains(&ttl)),
+                asn == 64499,
                 "{peer} {reasons:?}"
             );
+            if asn == 64502 {
+                assert!(sessions(&e).contains(&pair("n1", "x1")));
+            }
             if asn == 64499 {
                 assert!(
                     reasons
@@ -141,7 +147,19 @@ fn an_unrelated_layer_keeps_the_observed_multihop_proof() {
         &["session-down bgp x1 default 192.0.2.2"],
     )
     .unwrap();
-    assert!(!sessions(&scenario).contains(&pair("x1", "x2")));
+    // The configuration still declares the adjacency. Both processes
+    // must stop exporting through it when the session is down.
+    let bgp = scenario.bgp_routing.as_ref().unwrap();
+    for (device, peer) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+        let p = bgp
+            .input
+            .processes
+            .iter()
+            .find(|p| p.device == device)
+            .unwrap();
+        assert!(p.neighbors[&ip(peer)].shutdown);
+    }
+    assert!(!installed(&scenario, "n1").contains(&"192.0.2.64/27".to_string()));
     assert!(!gaps(&scenario).iter().any(|g| g.contains("ebgp-multihop")));
     assert!(installed(&scenario, "n1").contains(&"198.51.100.128/25".to_string()));
 }

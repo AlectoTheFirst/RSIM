@@ -638,11 +638,19 @@ impl Layer {
         match self {
             Layer::Source(p) => {
                 let (device, section) = p.target();
+                // Only source patches use a slash between names.
+                let component = |value: &str| {
+                    if value.contains('/') {
+                        serde_json::to_string(value).expect("a name is a string")
+                    } else {
+                        quoted(value)
+                    }
+                };
                 format!(
                     "{} {device}/{section}",
                     p.word(),
-                    device = quoted(device),
-                    section = quoted(section)
+                    device = component(device),
+                    section = component(section)
                 )
             }
             Layer::State(StateOp::LinkDown { device, interface }) => {

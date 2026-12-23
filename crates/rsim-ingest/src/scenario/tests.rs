@@ -574,13 +574,24 @@ fn the_text_of_a_source_patch_holds_the_hash_of_its_text_and_its_summary_does_no
     );
     assert!(!a.text().contains("hostname"));
     assert_eq!(&*a.span(1).file, "layer 1: replace-section core1/config");
-    let bad = Layer::Source(SourcePatch::ReplaceSection {
-        device: "core 1".into(),
-        section: "config".into(),
-        base_blob_hash: "ab12".into(),
-        text: String::new(),
-    });
-    assert!(bad.check().is_err());
+    let named = |device: &str, section: &str| {
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: device.into(),
+            section: section.into(),
+            base_blob_hash: "ab12".into(),
+            text: String::new(),
+        })
+    };
+    let spaced = named("core 1", "config");
+    assert!(spaced.check().is_ok());
+    assert_eq!(spaced.summary(), r#"replace-section "core 1"/config"#);
+    assert_ne!(
+        named("core/1", "config").text(),
+        named("core", "1/config").text()
+    );
+    for bad in ["", "  ", "core\n1", "core\t1"] {
+        assert!(named(bad, "config").check().is_err());
+    }
 }
 
 #[test]

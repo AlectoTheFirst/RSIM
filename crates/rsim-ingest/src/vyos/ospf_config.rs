@@ -925,11 +925,6 @@ fn process(
                     .filter(|(a, _)| a.is_ipv4())
                     .map(|x| Some(*x))
                     .collect();
-                // An explicitly configured IPv4 interface without an
-                // address cannot run OSPFv2. Preserve dynamic-source gaps.
-                if v4.is_empty() && !link.unheld.iter().any(|u| u.version == Version::V2) {
-                    continue;
-                }
                 if v4.is_empty() { vec![None] } else { v4 }
             }
             Version::V3 => {
@@ -943,14 +938,17 @@ fn process(
             }
         };
         for address in addresses {
-            interfaces.push(interface(
-                link,
-                *area,
-                address,
-                set,
-                passive_default,
-                span.clone(),
-            ));
+            let mut iface = interface(link, *area, address, set, passive_default, span.clone());
+            // Keep the configured network type and settings, even if
+            // this interface cannot yet run IPv4 OSPF. A dynamic source
+            // still carries its own missing-address evidence.
+            if version == Version::V2
+                && address.is_none()
+                && !link.unheld.iter().any(|u| u.version == Version::V2)
+            {
+                iface.up = false;
+            }
+            interfaces.push(iface);
         }
     }
     if version == Version::V2 {
