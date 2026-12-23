@@ -3021,8 +3021,9 @@ fn reciprocal_gateways(
             discovered.insert((device.clone(), name.clone()));
         }
     }
-    let unmapped =
-        |key| !links.contains_key(key) && !bridges.contains_key(key) && !discovered.contains(key);
+    let unmapped = |key: &SwitchPort| {
+        !links.contains_key(key) && !bridges.contains_key(key) && !discovered.contains(key)
+    };
     let mut paths = crate::bgp_build::GatewayPaths::new();
     for (device, vrf, port, gateway) in selected {
         let here = (device.clone(), port.clone());
@@ -3120,15 +3121,152 @@ fn bridge_attachments(
 /// its attachment when the collector has no cable mapping.
 type OspfPeers = BTreeSet<(String, String, String, IpAddr)>;
 
+/// A peer can be identified by router ID alone in an FRR neighbour row.
+/// Bind it to this process and port through the local router LSA. OSPFv3
+/// uses interface IDs, not the global addresses of the link.
+fn observed_router_ids(
+    db: &rsim_routing::ospf::Database,
+) -> BTreeMap<(rsim_routing::ospf::AreaId, String), BTreeSet<rsim_routing::ospf::RouterId>> {
+    use rsim_routing::ospf::{Body, LinkKind, Version};
+    let mut result = BTreeMap::new();
+    for lsa in db
+        .iter_lsas()
+        .filter(|l| Some(l.adv_router) == db.router_id)
+    {
+        let (Some(area), Body::Router { links }) = (lsa.area, &lsa.body) else {
+            continue;
+        };
+        for link in links.iter().filter(|l| l.kind == LinkKind::PointToPoint) {
+            let mut matching = db.interfaces.iter().filter(|i| {
+                i.area == Some(area)
+                    && match db.version {
+                        Version::V2 => link.data.is_some_and(|a| {
+                            i.address
+                                .is_some_and(|(address, _)| address == IpAddr::V4(a))
+                        }),
+                        Version::V3 => {
+                            link.interface_id.is_some() && link.interface_id == i.interface_id
+                        }
+                    }
+            });
+            let Some(port) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_none()
+                && db.neighbors.iter().any(|n| {
+                    n.router_id == link.id
+                        && n.state.is_some()
+                        && neighbour_up(n.state.as_deref())
+                        && n.interface.as_ref().is_none_or(|i| i == &port.name)
+                })
+            {
+                result
+                    .entry((area, port.name.clone()))
+                    .or_insert_with(BTreeSet::new)
+                    .insert(link.id);
+            }
+        }
+    }
+    result
+}
+
+/// A single tagged trunk with no alternate VLAN port can corroborate an
+/// observed SVI peer even when neither switch supplies a tree. A known
+/// tree, a changed tree or any unplaced port precludes this inference.
+fn single_svi_trunks(
+    plan: &Plan,
+    base: &crate::stp::Network,
+    summaries: &BTreeMap<String, Summary>,
+    joined: &crate::links::Joined,
+    svis: &BTreeSet<(u16, String)>,
+) -> BTreeMap<SwitchPort, SwitchPort> {
+    let mut result = BTreeMap::new();
+    for (vlan, device) in svis {
+        let tree = match plan {
+            Plan::Scenario(sc) => {
+                if sc.devices.get(device).is_some_and(|d| d.stp.has(*vlan)) {
+                    continue;
+                }
+                &*sc.tree_base
+            }
+            _ => base,
+        };
+        if tree.observed(device) {
+            continue;
+        }
+        let Some(summary) = summaries.get(device) else {
+            continue;
+        };
+        let mut ports = summary.ports.iter().filter(|(_, vlans)| {
+            vlans
+                .as_ref()
+                .is_none_or(|v| v.native == Some(*vlan) || v.tagged.contains(vlan))
+        });
+        let Some((name, Some(member))) = ports.next() else {
+            continue;
+        };
+        if !member.tagged.contains(vlan) || ports.next().is_some() {
+            continue;
+        }
+        let Some([peer]) = joined
+            .devices
+            .get(device)
+            .and_then(|d| d.peers.get(name))
+            .map(Vec::as_slice)
+        else {
+            continue;
+        };
+        let far = &peer.far.0;
+        if svis.contains(&(*vlan, far.clone())) {
+            let interface = format!("Vlan{vlan}");
+            result.insert(
+                (device.clone(), interface.clone()),
+                (far.clone(), interface),
+            );
+        }
+    }
+    result
+}
+
+struct OspfEnd {
+    key: SwitchPort,
+    address: IpAddr,
+    rid: Option<rsim_routing::ospf::RouterId>,
+    neighbors: BTreeSet<rsim_routing::ospf::RouterId>,
+}
+
 fn check_bridge_adjacencies(
     bridges: &BridgeEnds,
     observed: &OspfPeers,
+    collected: &BTreeMap<String, crate::ospf::DeviceOspf>,
+    trunks: &BTreeMap<SwitchPort, SwitchPort>,
     joined: &crate::links::Joined,
     routers: &mut BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
 ) {
     let mut segments = BTreeMap::new();
     for (device, router) in routers.iter() {
         for process in &router.config.processes {
+            let scope = (
+                process.vrf.clone(),
+                process.version,
+                process.process.clone(),
+            );
+            let rid = process
+                .router_id
+                .or_else(|| router.collected.get(&scope)?.router_id);
+            let ids = collected
+                .get(device)
+                .filter(|o| o.neighbor_tables.contains(&scope))
+                .and_then(|o| {
+                    o.databases.iter().find(|db| {
+                        db.vrf == process.vrf
+                            && db.version == process.version
+                            && db.process == process.process
+                            && db.router_id == rid
+                    })
+                })
+                .map(observed_router_ids)
+                .unwrap_or_default();
             for iface in &process.interfaces {
                 if !iface.up
                     || iface.passive
@@ -3150,10 +3288,15 @@ fn check_bridge_adjacencies(
                     iface.network,
                     Prefix::new(addr, len),
                 );
-                segments
-                    .entry(key)
-                    .or_insert_with(Vec::new)
-                    .push(((device.clone(), iface.name.clone()), addr));
+                segments.entry(key).or_insert_with(Vec::new).push(OspfEnd {
+                    key: (device.clone(), iface.name.clone()),
+                    address: addr,
+                    rid,
+                    neighbors: ids
+                        .get(&(iface.area, iface.name.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
+                });
             }
         }
     }
@@ -3161,9 +3304,25 @@ fn check_bridge_adjacencies(
         if ends.len() < 2 {
             continue;
         }
-        let switched = ends.iter().any(|(key, _)| bridges.contains_key(key));
-        let peers: BTreeSet<_> = ends.iter().map(|(_, ip)| *ip).collect();
-        for (key, address) in &ends {
+        let switched = ends.iter().any(|end| bridges.contains_key(&end.key));
+        let sees = |a: &OspfEnd, b: &OspfEnd| {
+            a.key.0 != b.key.0
+                && a.address != b.address
+                && (observed.contains(&(a.key.0.clone(), vrf.clone(), a.key.1.clone(), b.address))
+                    || b.rid.is_some_and(|id| a.neighbors.contains(&id)))
+        };
+        let pair = match ends.as_slice() {
+            [a, b] if switched => {
+                trunks.get(&a.key) == Some(&b.key)
+                    && trunks.get(&b.key) == Some(&a.key)
+                    && sees(a, b)
+                    && sees(b, a)
+            }
+            [a, b] => sees(a, b) || sees(b, a),
+            _ => false,
+        };
+        for end in &ends {
+            let key = &end.key;
             let (device, name) = key;
             let Some(input) = routers.get_mut(device) else {
                 continue;
@@ -3174,16 +3333,12 @@ fn check_bridge_adjacencies(
                     .insert((version, name.clone()), id.clone());
                 continue;
             }
-            if input.far_ports.contains_key(name) {
+            if pair || input.far_ports.contains_key(name) {
                 continue;
             }
             let wired = joined.devices.get(device).and_then(|ext| ext.peers.get(name))
-                .is_some_and(|links| matches!(links.as_slice(), [p] if ends.iter().any(|(end, _)| *end == p.far)));
-            let confirmed = !switched
-                && peers.iter().any(|peer| {
-                    peer != address
-                        && observed.contains(&(device.clone(), vrf.clone(), name.clone(), *peer))
-                });
+                .is_some_and(|links| matches!(links.as_slice(), [p] if ends.iter().any(|end| end.key == p.far)));
+            let confirmed = !switched && ends.iter().any(|other| sees(end, other));
             if !wired && !confirmed {
                 input
                     .undecided
@@ -5799,7 +5954,14 @@ fn assemble_pass(
         let (vrf, _) = &transport_interfaces[device][port];
         observed.insert((device.clone(), vrf.clone(), port.clone(), *gateway));
     }
-    check_bridge_adjacencies(&bridges, &observed, &joined, &mut ospf_in);
+    check_bridge_adjacencies(
+        &bridges,
+        &observed,
+        &collected_ospf,
+        &single_svi_trunks(&plan, &e.tree_base, &summaries, &joined, &svis),
+        &joined,
+        &mut ospf_in,
+    );
     let mut ospf_calls = OspfCalls {
         held: reuse.ospf.clone().filter(|_| scenario_pass),
         kept: reuse.keep.then(Vec::new),

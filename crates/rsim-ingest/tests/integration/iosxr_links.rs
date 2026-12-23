@@ -547,7 +547,7 @@ fn a_bundle_below_its_minimum_active_bandwidth_is_not_up_after_a_member_link_dow
         ("bandwidth 1500000", "1000000", Some(false)),
         ("bandwidth 1000000", "1000000", Some(true)),
         ("bandwidth 900000", "1000000", Some(true)),
-        ("bandwidth 900000", "100000", Some(false)),
+        ("bandwidth 150000", "100000", Some(false)),
         ("bandwidth 1500000", "-", None),
         ("links 2", "1000000", Some(false)),
         ("links 1", "1000000", Some(true)),
@@ -603,12 +603,60 @@ end
             }
         }
         *rib = selected.into_bytes();
+        // Use the same negotiated rate on both members. The missing
+        // speed case loses the surviving member's telemetry only.
+        let rate = if kbps == "100000" { 100_000 } else { 1_000_000 };
         let rows = &mut sections.get_mut("bundle_members").unwrap().0;
         *rows = std::str::from_utf8(rows)
             .unwrap()
-            .replacen("0x0001     1000000", &format!("0x0001     {kbps}"), 1)
+            .split_once("Bundle-Ether20")
+            .unwrap()
+            .0
+            .replace("0x0001     1000000", &format!("0x0001     {kbps}"))
+            .replace("0x0002     1000000", &format!("0x0002     {rate}"))
             .into_bytes();
-        let devices = vec![core1(), router];
+        let rows = &mut sections.get_mut("interfaces").unwrap().0;
+        *rows = std::str::from_utf8(rows)
+            .unwrap()
+            .split("\n\n")
+            .filter(|s| {
+                s.contains("Bundle-Ether10 is up")
+                    || s.starts_with("GigabitEthernet0/0/0/0 ")
+                    || s.starts_with("GigabitEthernet0/0/0/1 ")
+                    || s.starts_with("GigabitEthernet0/0/0/3 ")
+            })
+            .map(|s| {
+                if s.starts_with("GigabitEthernet0/0/0/3 ") {
+                    s.to_string()
+                } else {
+                    s.replace("20000000 Kbit", &format!("{} Kbit", rate * 2))
+                        .replace("20000Mb/s", &format!("{}Mb/s", rate / 500))
+                        .replace("1000000 Kbit", &format!("{rate} Kbit"))
+                        .replace("9216 bytes", "1514 bytes")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into_bytes();
+        rows.push(b'\n');
+        let mut switch = core1();
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut switch
+        else {
+            unreachable!()
+        };
+        *config = CORE1
+            .replace(
+                "hostname core1\n",
+                "hostname core1\nfeature lacp\nfeature lldp\n",
+            )
+            .into_bytes();
+        sections.insert("bundle_members".into(), (
+            b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n10    Po10(RU)    Eth      LACP      Eth1/1(P)    Eth1/2(P)\n".to_vec(),
+            "core1/bundle_members".into(),
+        ));
+        let devices = vec![switch, router];
         let path = |t: &Twin| {
             let mut h = Header::request(ip("203.0.113.10"), ip("198.51.100.2"), PROTO_ICMP);
             h.icmp_type = FieldValue::Known(8);

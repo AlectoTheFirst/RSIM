@@ -632,6 +632,10 @@ impl Network {
         }
     }
 
+    pub(crate) fn observed(&self, device: &str) -> bool {
+        self.observations.contains_key(device)
+    }
+
     pub(crate) fn island(&self, device: &str, vlan: u16, port: Option<&str>) -> Option<Key> {
         let key = (vlan, device.to_owned());
         if let Some(port) = port
