@@ -757,3 +757,64 @@ fn narrowing_an_ace_changes_only_evidence_for_an_unknown_matching_flow() {
         assert_eq!(difference["after"], new, "{other}");
     }
 }
+
+#[test]
+fn unknown_topology_devices_reject_the_whole_http_and_mcp_filter() {
+    let root = triangle("topology-filters");
+    let s = state(&root, true);
+    let path = "/v1/twins/builtin.leaf-spine/topology";
+    let view = |devices: &[&str]| {
+        mcp_call(
+            &s,
+            "get_topology",
+            json!({"topology":"leaf-spine","devices":devices,"layers":["physical"]}),
+        )
+    };
+    let one = expect(get(&s, &format!("{path}?device=leaf1&layer=physical")), 200);
+    assert_eq!(one["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["nodes"][0]["id"], "leaf1");
+    assert_eq!(view(&["leaf1"])["structuredContent"], one);
+    for devices in [vec!["missing"], vec!["leaf1","missing"]] {
+        let response = get(&s, &format!("{path}?device={}", devices.join(",")));
+        assert_eq!(expect(response, 422)["code"], "invalid_filter");
+        let result = view(&devices);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["error"]["code"], "invalid_filter");
+    }
+    assert_eq!(view(&["leaf1"])["structuredContent"], one);
+}
+
+#[test]
+fn unpublished_topology_query_keys_cannot_expand_the_http_scope() {
+    let s = state(&triangle("topology-keys"), true);
+    let path = "/v1/twins/builtin.leaf-spine/topology";
+    for key in ["devices", "layers", "scenario", "aroundd"] {
+        let response = get(&s, &format!("{path}?device=leaf1&{key}=leaf2"));
+        assert_eq!(expect(response, 422)["code"], "invalid_query", "{key}");
+    }
+    let one = expect(get(&s, &format!("{path}?device=leaf1&layer=physical")), 200);
+    assert_eq!(one["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["nodes"][0]["id"], "leaf1");
+}
+
+#[test]
+fn mcp_freshness_identifies_served_results_and_no_scenario_write_or_error() {
+    let s = state(&triangle("freshness-of-errors"), true);
+    let base = snapshot(&s);
+    let created = mcp_call(&s, "create_scenario", json!({"scenario":"edits"}));
+    assert_eq!(created["isError"], false, "{created}");
+    let failed = mcp_call(&s, "add_layer", json!({"scenario":"edits","edits":[
+        {"kind":"state","text":"device-down missing"}
+    ]}));
+    assert_eq!(failed["structuredContent"]["error"]["code"], "layer_conflict");
+    let error = mcp_call(&s, "get_topology", json!({"topology":"store","around":"missing"}));
+    assert_eq!(error["structuredContent"]["error"]["code"], "invalid_filter");
+    for response in [&created, &failed, &error] {
+        assert!(response["_meta"].get("rsim/freshness").is_none());
+        assert!(response["structuredContent"].get("freshness").is_none());
+    }
+    let valid = mcp_call(&s, "get_topology", json!({"topology":"store","around":"r1"}));
+    assert_eq!(valid["isError"], false, "{valid}");
+    assert_eq!(valid["_meta"]["rsim/freshness"]["served"], base);
+    assert!(valid["structuredContent"].get("freshness").is_none());
+}

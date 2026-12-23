@@ -18,7 +18,11 @@ Read `_meta["rsim/freshness"]` on a successful store query. The `served` field i
 
 When the snapshots differ, a build is in progress, a reload failed or the count is nonzero, the same object appears in `structuredContent.freshness` and the JSON text. Use `list_devices` to identify [failed reads](/RSIM/rsim/collection/#failed-reads). An unrelated failure leaves the path verdict unchanged.
 
+Errors and scenario management operations carry no snapshot freshness. A successful query on a named scenario reports the snapshot behind that answer.
+
 ## Tools
+
+For `get_topology`, pass `devices` and `layers` as arrays, for example `{"topology":"store","devices":["leaf1","leaf2"],"layers":["physical"]}`. If any device name is unknown, the whole filter fails with `invalid_filter`. An unsupported argument such as `device` returns `invalid_query`.
 
 Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
 

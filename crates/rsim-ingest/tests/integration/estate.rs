@@ -4826,6 +4826,44 @@ fn repeated_unifi_device_labels_are_scoped_by_site_and_mac() {
     }
 }
 
+#[test]
+fn a_unifi_switch_and_ap_with_the_same_label_retain_both_attachments() {
+    for reverse in [false, true] {
+        let inputs = inputs_from(
+            VYOS,
+            |name, bytes| {
+                if name != "devices" {
+                    return bytes;
+                }
+                let mut devices: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let rows = devices["data"].as_array_mut().unwrap();
+                for d in rows.iter_mut() {
+                    if d["type"] == "usw" || d["type"] == "uap" {
+                        d["name"] = "Office".into();
+                    }
+                }
+                if reverse {
+                    rows.reverse();
+                }
+                serde_json::to_vec(&devices).unwrap()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let e = assemble(inputs);
+        assert!(!e.vendors.contains_key("Office"));
+        for id in ["site1/device/00005e0053a1", "site1/device/00005e0053b1"] {
+            assert_eq!(e.vendors[id], "unifi");
+            assert!(
+                e.notes["site1"]
+                    .iter()
+                    .any(|n| n.contains("Office") && n.contains(id))
+            );
+        }
+        assert_eq!(guest_to_h1(e), delivered_to_h1());
+    }
+}
+
 /// A fresh router with a directly connected, resolved default next hop.
 /// Only the ingress, the WAN, and an independent access route are relevant.
 fn wan_router() -> Vec<Input> {

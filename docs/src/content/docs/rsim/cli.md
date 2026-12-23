@@ -32,6 +32,8 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Sweep single-link failures | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>` |
 | Show all flags | `cargo run -p rsim-cli -- path --help` |
 
+Use `topology --device leaf1,leaf2 --layer physical` to show the links between two devices. If a name is missing from the twin, the command returns `invalid_filter` and exits with code 1. Check the names with `rsim devices`.
+
 ## Query flags and semantics
 
 The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, `--network.transport`, `--source.port`, `--destination.port`, `--source.mac`, `--destination.mac`, `--network.vlan.id`, `--l2_priority`, `--network.vlan.tpid`, `--network.inner.vlan.id`, `--inner_l2_priority`, `--network.inner.vlan.tpid`, `--tcp_flags`, `--icmp_type`, `--icmp_code`, `--dscp`, `--ecn`, `--fragment`, `--ingress`, `--no-reply`, `--unstated` (`defaults` or `all`) and `--down`. `--tcp_flags` takes a comma-separated list on `path`, for example `syn,ack`, and flag names joined with `+` on `set`, for example `syn+ack`.

@@ -85,6 +85,20 @@ pub fn takes_layers(rest: &[&str]) -> bool {
     rest.first().is_some_and(|s| LAYERED.contains(s))
 }
 
+/// The topology view accepts exactly these HTTP query keys. The MCP
+/// schema uses arrays named `devices` and `layers` instead.
+pub(crate) const TOPOLOGY_QUERY: &[(&str, &str)] = &[
+    ("level", "Level"),
+    ("layer", "Layers"),
+    ("device", "Devices"),
+    ("around", "Around device"),
+    ("hops", "Hops"),
+    ("claims", "Claims"),
+    ("protocol", "Underlay protocols: bgp, ospf"),
+    ("family", "Address families of the underlay BGP sessions"),
+    ("format", "Format"),
+];
+
 /// The routes, in a fixed order.
 pub const ROUTES: &[Route] = &[
     Route {
@@ -410,17 +424,7 @@ pub const ROUTES: &[Route] = &[
         path: "/v1/twins/{twin}/topology",
         id: "getTopology",
         summary: "Topology",
-        query: &[
-            ("level", "Level"),
-            ("layer", "Layers"),
-            ("device", "Devices"),
-            ("around", "Around device"),
-            ("hops", "Hops"),
-            ("claims", "Claims"),
-            ("protocol", "Underlay protocols: bgp, ospf"),
-            ("family", "Address families of the underlay BGP sessions"),
-            ("format", "Format"),
-        ],
+        query: TOPOLOGY_QUERY,
         body: &[],
         ok: (200, &[schema::<TopologyOut>]),
     },

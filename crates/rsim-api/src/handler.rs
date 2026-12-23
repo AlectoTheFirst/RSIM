@@ -916,6 +916,17 @@ fn route(
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
+            if rest == ["topology"] && req.method == "GET"
+                && let Some((key, _)) = req.query.iter().find(|(key, _)| {
+                    !crate::openapi::TOPOLOGY_QUERY.iter().any(|(name, _)| *name == key.as_str())
+                })
+            {
+                return Err(problem(
+                    422,
+                    "invalid_query",
+                    format!("{key} is not a parameter of {}", req.path),
+                ));
+            }
             if !down.is_empty() && !crate::openapi::takes_layers(rest) {
                 return Err(problem(
                     422,

@@ -922,11 +922,12 @@ pub fn topology(
     let devices = device_nodes(t);
     // The devices of the view: the filter, then the neighbourhood.
     let mut keep: BTreeSet<String> = match &args.devices {
-        Some(d) => d
-            .iter()
-            .filter(|x| devices.contains_key(*x))
-            .cloned()
-            .collect(),
+        Some(names) => {
+            if let Some(name) = names.iter().find(|name| !devices.contains_key(*name)) {
+                return Err(invalid(format!("{name} is not a device")));
+            }
+            names.iter().cloned().collect()
+        }
         None => devices.keys().cloned().collect(),
     };
     let phys = physical(t, claims.iter().any(|c| c == "link-speed-duplex"));
