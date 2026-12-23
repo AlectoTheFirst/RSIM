@@ -417,6 +417,7 @@ fn frr_lsa(
         Version::V2 => {
             r.lsid = first(lsa, &["lsId", "linkStateId"]);
             r.adv = first(lsa, &["advertisedRouter", "advertisingRouter"]);
+            r.virtual_link_endpoint = scalar(lsa, "vlEndpoint").is_some_and(|x| truthy(&x));
             r.seq = first(lsa, &["lsaSeqNumber", "sequenceNumber"]).map(|s| {
                 if s.starts_with("0x") {
                     s
@@ -507,7 +508,13 @@ fn frr_walk(
         };
         let n = out.len();
         frr_walk(c, version, vrf, a.clone(), iface.clone(), file, out);
-        if out.len() == n && version == Version::V2 && matches!(s.body, Body::Array(_)) {
+        // An empty area has an empty LSA array. A scalar or an
+        // unreadable object in its place cannot establish absence.
+        if out.len() == n
+            && version == Version::V2
+            && (matches!(s.body, Body::Array(_))
+                || areas_object && !matches!(c.body, Body::Array(_)))
+        {
             out.push(frr_lsa(c, version, vrf, a, iface.clone(), file));
         }
     }

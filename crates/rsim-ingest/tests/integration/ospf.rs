@@ -1411,3 +1411,64 @@ fn the_frr_network_members_and_nssa_forwarding_address_survive_the_detail_read()
     assert_eq!(*forwarding, Some("192.0.2.10".parse().unwrap()));
     assert_eq!(*metric_type, Some(2));
 }
+
+#[test]
+fn the_frr_virtual_link_bit_belongs_only_to_the_live_router_lsa_in_its_area() {
+    // The V bit belongs to a specific router and area. A flush or a
+    // fresher instance without the bit must retire the old observation.
+    let area = "0.0.0.1";
+    let rid = "198.51.100.1";
+    let row = |seq: &str, age, endpoint| {
+        serde_json::json!({
+            "linkStateId":rid,"advertisingRouter":rid,"lsaSeqNumber":seq,
+            "lsaAge":age,"vlEndpoint":endpoint,"routerLinks":{}
+        })
+    };
+    let enabled = row("80000001", 100, true);
+    for (rows, present) in [
+        (vec![enabled.clone()], true),
+        (vec![enabled.clone(), row("80000002", 1, false)], false),
+        (vec![row("80000002", 1, false), enabled.clone()], false),
+        (vec![enabled, row("80000002", 3600, true)], false),
+    ] {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{
+            "0.0.0.1":rows, "0.0.0.0":[row("80000001", 10, false)]
+        }}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        let d = ospf::read("vyos", &s);
+        assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+        let db = d.of(Version::V2, "default").next().unwrap();
+        assert_eq!(db.virtual_link_endpoints.len(), usize::from(present));
+        assert_eq!(
+            db.virtual_link_endpoints
+                .contains(&(area.parse().unwrap(), rid.parse().unwrap())),
+            present
+        );
+    }
+}
+
+#[test]
+fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
+    for (rows, expected) in [
+        (serde_json::json!([]), Outcome::Complete),
+        (serde_json::json!(null), Outcome::Partial),
+        (serde_json::json!({"error":"truncated"}), Outcome::Partial),
+    ] {
+        let mut s = sections("vyos");
+        let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{"0.0.0.0":rows}}}}});
+        s.insert(
+            "ospf_lsdb_router".into(),
+            Collected::Fresh(body.to_string().into_bytes(), "r1/ospf_lsdb_router".into()),
+        );
+        let d = ospf::read("vyos", &s);
+        let result = &d.outcomes[&Version::V2];
+        assert_eq!(result.outcome, expected);
+        if expected == Outcome::Partial {
+            assert!(result.detail.as_ref().unwrap().contains("ospf_lsdb_router"));
+        }
+    }
+}
