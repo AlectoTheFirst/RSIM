@@ -1764,7 +1764,7 @@ mod tests {
                     let bad = if reach { 4 } else { 3 };
                     let expected = if mask & bad != 0 {
                         ClaimResult::Refuted
-                    } else if mask & 8 != 0 {
+                    } else if mask & 8 != 0 || (reach && mask & 2 != 0) {
                         ClaimResult::Unknown
                     } else {
                         ClaimResult::Confirmed

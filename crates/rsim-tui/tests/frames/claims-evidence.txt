@@ -4,7 +4,7 @@
 │ link-speed-duplex             Same speed and duplex on both link ends            twin, devices, query                                    │
 │ path-mtu                      Same MTU on both link ends, at least the minimum   twin, devices, query                                    │
 │ no-unknown                    No Unknown branch                                  query                                                   │
-│ reachable                     Each path delivers or exits                        query                                                   │
+│ reachable                     Each path delivers to the destination              query                                                   │
 │ isolated                      Each path drops                                    query                                                   │
 │ stateful-symmetry             Reply through the stateful devices of the request  query                                                   │
 │ bgp-peers-up       ╎unknown╎  BGP neighbours established                         twin, devices, query                                    │
