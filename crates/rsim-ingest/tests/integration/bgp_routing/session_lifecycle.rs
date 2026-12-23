@@ -360,7 +360,7 @@ router bgp 6450{i}
         );
         Input::Nxos {
             name: format!("n{i}"),
-            file: format!("n{i}/config").into(),
+            file: format!("n{i}/config"),
             config: config.into_bytes(),
             sections: BTreeMap::new(),
             collected: Collected::default(),
