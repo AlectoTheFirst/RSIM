@@ -1348,6 +1348,9 @@ fn a_timer_line_of_an_ospf_interface_keeps_the_lsas_of_the_process() {
         edit(&mut inputs[1], |cfg, _| {
             cfg["protocols"]["ospf"]["interface"]["eth0"]["hello-interval"] =
                 json!(hello.to_string());
+            cfg["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
+            cfg["protocols"]["ospf"]["interface"]["eth1"] =
+                json!({"area":"0","cost":"3","passive":{}});
         });
         observe_pair(&mut inputs, None, None);
         let e = assemble(inputs);

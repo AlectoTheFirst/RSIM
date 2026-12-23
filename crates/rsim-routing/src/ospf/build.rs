@@ -104,6 +104,8 @@ pub struct Address {
 pub struct RouterInput {
     pub config: RouterConfig,
     pub platform: Platform,
+    /// Explicit (HelloInterval, RouterDeadInterval) pairs in seconds.
+    pub timers: BTreeMap<(Version, String), (u16, u16)>,
     /// By VRF: the prefixes of the connected routes for redistribution.
     pub connected: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the prefixes of the static routes for redistribution.
@@ -212,6 +214,7 @@ impl RouterInput {
             config,
             platform,
             connected: BTreeMap::new(),
+            timers: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_gateways: BTreeMap::new(),
             static_gaps: BTreeMap::new(),
@@ -1193,7 +1196,12 @@ impl<'a> Builder<'a> {
                 }
                 _ => (None, None),
             };
-            if addr.is_none() && !loopback && !f.passive {
+            // OSPFv3 uses the link-local address on an identified link
+            // (RFC 5340 section 2.5). No global prefix is required.
+            let link_only = version == Version::V3
+                && (input.far_ports.contains_key(&f.name)
+                    || input.added_links.contains_key(&f.name));
+            if addr.is_none() && !loopback && !f.passive && !link_only {
                 no_address.push(f.name.clone());
             }
             let bandwidth = f
@@ -1753,13 +1761,19 @@ impl<'a> Builder<'a> {
             next_seg += 1;
         }
         for ((_, _, prefix, segment), members) in segments {
-            let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
+            let mut parts: BTreeMap<_, Vec<Ref>> = BTreeMap::new();
             for r in members {
                 let f = self.iface(r);
                 let key = (
                     f.cfg.area,
                     f.cfg.network,
                     self.procs[r.0].area_type(f.cfg.area),
+                    self.procs[r.0]
+                        .input
+                        .timers
+                        .get(&(self.procs[r.0].version(), f.cfg.name.clone()))
+                        .copied()
+                        .unwrap_or((10, 40)),
                 );
                 let part = parts.entry(key).or_default();
                 if part.iter().any(|m| m.0 == r.0) {
@@ -1783,7 +1797,7 @@ impl<'a> Builder<'a> {
                         r.0,
                         "ospf-adjacency-mismatch",
                         format!(
-                            "the OSPF interfaces in {prefix} differ in the area, the area type or the network type, and interface {name} has neighbours only with the same values"
+                            "the OSPF interfaces in {prefix} differ in the area, area type, network type or hello/dead timers, and interface {name} has neighbours only with the same values"
                         ),
                     );
                 }
@@ -1800,7 +1814,7 @@ impl<'a> Builder<'a> {
                         .map(move |part| (key, part))
                 })
                 .collect::<Vec<_>>();
-            for ((area, network, _), refs) in parts {
+            for ((area, network, _, _), refs) in parts {
                 if refs.len() < 2 {
                     continue;
                 }

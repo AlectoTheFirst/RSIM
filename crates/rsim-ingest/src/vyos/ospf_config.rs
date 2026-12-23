@@ -5,7 +5,7 @@
 //! The schema of each version classifies the lines of a process. A line
 //! with no entry in the schema goes into `Process::unhandled`. A handled
 //! line is read unless the reader puts it into `Process::unhandled`.
-//! `log-adjacency-changes` is known-irrelevant.
+//! `log-adjacency-changes` and retransmit timers do not affect a settled topology.
 
 use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,9 @@ const SCHEMA_V2: &[(&str, State, Reach)] = &[
     ("interface/*/passive", Handled, Node),
     ("interface/*/passive/disable", Handled, Subtree),
     ("interface/*/mtu-ignore", Handled, Subtree),
+    ("interface/*/retransmit-interval", Irrelevant, Subtree),
+    ("interface/*/hello-interval", Handled, Subtree),
+    ("interface/*/dead-interval", Handled, Subtree),
     ("passive-interface", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
@@ -117,6 +120,9 @@ const SCHEMA_V3: &[(&str, State, Reach)] = &[
     ("interface/*/priority", Handled, Subtree),
     ("interface/*/passive", Handled, Subtree),
     ("interface/*/mtu-ignore", Handled, Subtree),
+    ("interface/*/retransmit-interval", Irrelevant, Subtree),
+    ("interface/*/hello-interval", Handled, Subtree),
+    ("interface/*/dead-interval", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
     ("default-information/originate", Handled, Node),
@@ -617,6 +623,16 @@ impl Reader<'_> {
 
     fn settings(&mut self, i: &Stanza) -> Settings {
         let path = format!("interface {}", i.key);
+        for name in ["hello-interval", "dead-interval"] {
+            if let Some(line) = i.get(name)
+                && line
+                    .text()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .is_none_or(|v| v == 0)
+            {
+                self.bad(format!("{path} {name}"), line);
+            }
+        }
         let area = i.get("area").and_then(|x| {
             let t = x.text().unwrap_or_default();
             let words = format!("{path} area {t}");
@@ -909,6 +925,11 @@ fn process(
                     .filter(|(a, _)| a.is_ipv4())
                     .map(|x| Some(*x))
                     .collect();
+                // An explicitly configured IPv4 interface without an
+                // address cannot run OSPFv2. Preserve dynamic-source gaps.
+                if v4.is_empty() && !link.unheld.iter().any(|u| u.version == Version::V2) {
+                    continue;
+                }
                 if v4.is_empty() { vec![None] } else { v4 }
             }
             Version::V3 => {
@@ -1011,6 +1032,27 @@ fn process(
 /// an interface is the `bandwidth` line of the process, else `None`.
 pub fn read(doc: &Document, file: SourceFile<'_>) -> RouterConfig {
     build(&doc.root, file, &mut BTreeSet::new())
+}
+
+/// OSPF HelloInterval and RouterDeadInterval are adjacency parameters.
+/// The supported point-to-point and broadcast defaults are 10 and 40.
+pub(crate) fn apply_timers(doc: &Document, input: &mut rsim_routing::ospf::build::RouterInput) {
+    for (version, _, process) in processes(&doc.root) {
+        let Some(interfaces) = process.get("interface") else {
+            continue;
+        };
+        for iface in interfaces.children() {
+            let value = |key| iface.get(key).and_then(Stanza::text)?.parse::<u16>().ok();
+            let hello = value("hello-interval");
+            let dead = value("dead-interval");
+            if hello.is_some() || dead.is_some() {
+                input.timers.insert(
+                    (version, iface.key.clone()),
+                    (hello.unwrap_or(10), dead.unwrap_or(40)),
+                );
+            }
+        }
+    }
 }
 
 /// The OSPF config of `root`. Adds the read lines of each process to
@@ -1420,7 +1462,6 @@ mod tests {
             unhandled(&p),
             [
                 "area 0 range",
-                "interface eth0 hello-interval 5",
                 "interface eth0 network non-broadcast",
                 "parameters rfc1583-compatibility",
                 "redistribute table",
@@ -1445,7 +1486,6 @@ mod tests {
             paths,
             [
                 "protocols/ospf/area/*/range",
-                "protocols/ospf/interface/*/hello-interval",
                 "protocols/ospf/parameters/rfc1583-compatibility",
                 "protocols/ospf/redistribute/table",
             ]
