@@ -562,11 +562,38 @@ fn inbound(a: Option<J<'_>>) -> Inbound {
     }
 }
 
+/// One network service in the effective firewall module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessService {
+    pub enabled: Option<bool>,
+    pub allowed: Vec<IpAddr>,
+    pub incomplete: bool,
+    pub span: SourceSpan,
+}
+
+fn access_service(row: J<'_>) -> AccessService {
+    let list = row.v.get("allowSelectedIp").and_then(Value::as_array);
+    let allowed: Vec<_> = list
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.trim().parse::<IpAddr>().ok())
+        .collect();
+    AccessService {
+        enabled: row.bool("enabled"),
+        incomplete: allowed.is_empty() || list.is_none_or(|xs| xs.len() != allowed.len()),
+        allowed,
+        span: row.span(),
+    }
+}
+
 /// The firewall of an edge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Firewall {
     pub enabled: Option<bool>,
     pub stateful: Option<bool>,
+    pub services: std::collections::BTreeMap<&'static str, AccessService>,
+    /// A malformed configured port leaves the web UI port unknown.
+    pub local_ui_port: Option<u16>,
     /// The outbound rules of each segment.
     pub segments: Vec<RuleSet<FirewallAction>>,
     pub inbound: Vec<Rule<Inbound>>,
@@ -589,7 +616,20 @@ pub fn firewall(e: &Effective<'_>, groups: &ObjectGroups) -> Policy<Firewall> {
     }
     let tail = e.profile_unknown.clone();
     let flag = |m: &Merged<'_>, k: &str| m.get(k).and_then(|j| j.v.as_bool());
+    let services = b.get("services");
+    let local_ui_port = match services
+        .and_then(|s| s.get("localUi"))
+        .and_then(|s| s.get("portNumber"))
+    {
+        Some(j) => port(Some(j.v)).filter(|n| *n > 0),
+        None => Some(super::profile::LOCAL_UI_PORT),
+    };
     Policy::Read(Firewall {
+        services: ["ssh", "snmp", "localUi", "icmp"]
+            .into_iter()
+            .filter_map(|name| Some((name, access_service(services?.get(name)?))))
+            .collect(),
+        local_ui_port,
         enabled: flag(b, "firewall_enabled"),
         stateful: flag(b, "stateful_firewall_enabled"),
         segments: b

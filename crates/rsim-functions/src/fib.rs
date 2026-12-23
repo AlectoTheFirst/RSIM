@@ -21,6 +21,8 @@ use crate::routing::{Route, RouteKind, RouteNextHop, RouteProtocol};
 pub struct NextHopGroup {
     pub kind: RouteKind,
     pub next_hops: Vec<RouteNextHop>,
+    /// True if the forwarding group also has a discard alternative.
+    pub discard: bool,
     pub unknown: Option<(ReasonCode, String)>,
     /// The assumption of a selection of the next hops that is not collected.
     pub selection: Option<String>,
@@ -183,6 +185,7 @@ impl Fib {
         let group = self.intern_group(NextHopGroup {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
+            discard: route.has_discard(),
             unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
             selection: route.selection().map(str::to_string),
         });
@@ -325,7 +328,8 @@ impl Fib {
         match &g.unknown {
             Some((code, why)) => Route::unknown_with(kind, *code, why.clone(), self.spans_of(id)),
             None => {
-                let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id));
+                let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id))
+                    .with_discard(g.discard);
                 match &g.selection {
                     Some(why) => r.with_selection(why.clone()),
                     None => r,

@@ -234,6 +234,7 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                                 Some(g) => format!("{g}@{}", h.interface),
                                 None => h.interface.to_string(),
                             })
+                            .chain(route.has_discard().then(|| "discard".to_string()))
                             .collect();
                         b.push(&[
                             device.as_deref().map_or(Cell::Null, Cell::Text),

@@ -28,6 +28,14 @@ pub fn profile() -> VendorProfile {
     }
 }
 
+/// Edge Access in the VeloCloud Administration Guide 6.4, Firewall Overview.
+pub(super) const LOCAL_UI_PORT: u16 = 80;
+pub(super) const SSH_PORT: u16 = 22;
+pub(super) const SNMP_PORT: u16 = 161;
+
+/// Packets outside the management services continue to device delivery.
+pub(super) const OTHER_LOCAL: RuleAction = RuleAction::Permit;
+
 /// The default for an enabled inbound firewall after the translation rules.
 pub(super) const INBOUND_DEFAULT: rsim_functions::NatAction = rsim_functions::NatAction::Deny;
 

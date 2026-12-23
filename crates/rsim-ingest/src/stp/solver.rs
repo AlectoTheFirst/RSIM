@@ -95,6 +95,8 @@ pub(crate) struct Tree {
     /// Each root port points to its sender by bridge and port ID. The
     /// spans of those decisions give the path without duplicating prefixes.
     pub ports: BTreeMap<(String, String), Decision>,
+    /// Designated ports leading to routed interfaces outside the election.
+    pub routed: BTreeMap<(String, String), Vec<SourceSpan>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,7 +274,12 @@ pub(crate) fn solve_with_budget(
             );
         }
     }
-    Ok(Tree { root, costs, ports })
+    Ok(Tree {
+        root,
+        costs,
+        ports,
+        routed: BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]

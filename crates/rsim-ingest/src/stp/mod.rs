@@ -72,6 +72,7 @@ fn bridge_vectors(obs: &Observation) -> impl Iterator<Item = (&str, u16, u32, Ro
 #[derive(Default)]
 struct Node {
     links: BTreeMap<String, (SwitchPort, Vec<SourceSpan>)>,
+    routed: BTreeMap<String, Vec<SourceSpan>>,
     gap: Option<Issue>,
 }
 
@@ -301,7 +302,23 @@ impl Network {
                     }
                     let other = summaries.get(far);
                     let Some(Some(right)) = other.and_then(|s| s.ports.get(remote)) else {
-                        if other.is_some_and(|s| s.routed.contains(remote)) {
+                        if other.is_some_and(|s| {
+                            !s.ports.contains_key(remote)
+                                && (s.routed.contains(remote)
+                                    || s.l3.get(remote).is_some_and(|v| !v.is_empty()))
+                        }) {
+                            // A routed peer terminates this VLAN. Its switch port
+                            // cannot advertise a competing root path.
+                            if let Some(Ok(obs)) = evidence.vlans.get(&vlan)
+                                && let Some(row) = obs.ports.get(port)
+                                && row.observed
+                                && row.forwarding
+                                && row.role == Role::Designated
+                            {
+                                let mut spans = row.spans.clone();
+                                spans.extend_from_slice(&peer.provenance);
+                                node.routed.insert(port.clone(), spans);
+                            }
                             continue;
                         }
                         node.gap = Some(gap(
@@ -474,7 +491,8 @@ impl Network {
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
-                    (!row.edge && !node.links.contains_key(name)).then_some(row)
+                    (!row.edge && !node.links.contains_key(name) && !node.routed.contains_key(name))
+                        .then_some(row)
                 })
             {
                 return Err(gap(
@@ -539,7 +557,7 @@ impl Network {
                 links.push((local.clone(), remote.clone()));
             }
         }
-        let tree = solver::solve(&bridges, &links).map_err(|why| match why {
+        let mut tree = solver::solve(&bridges, &links).map_err(|why| match why {
             Failure::Missing => gap(Kind::Missing, "incomplete spanning tree instance", &[]),
             Failure::Contradiction => gap(
                 Kind::Contradiction,
@@ -548,6 +566,15 @@ impl Network {
             ),
             Failure::Limit => gap(Kind::Limit, "spanning tree work limit reached", &[]),
         })?;
+        for key @ (vlan, device) in keys {
+            for (name, evidence) in &self.nodes[key].routed {
+                let mut spans = evidence.clone();
+                if let Some(change) = scenario.and_then(|d| d.get(device)) {
+                    spans.extend(change.stp.causes(*vlan).map(|i| change.spans[i].clone()));
+                }
+                tree.routed.insert((device.clone(), name.clone()), spans);
+            }
+        }
         if scenario.is_none() {
             for key @ (_, device) in keys {
                 let obs = self.observation(key)?;
@@ -567,7 +594,7 @@ impl Network {
                     ));
                 }
                 for (port, row) in &obs.ports {
-                    if row.edge {
+                    if row.edge || self.nodes[key].routed.contains_key(port) {
                         continue;
                     }
                     let Some(result) = tree.ports.get(&(device.clone(), port.clone())) else {
@@ -713,7 +740,15 @@ impl Tree {
         vlan: u16,
     ) -> Option<rsim_functions::layer2::BridgePortDecision> {
         use solver::Field;
-        let result = self.ports.get(&(device.to_owned(), port.to_owned()))?;
+        let key = (device.to_owned(), port.to_owned());
+        if let Some(spans) = self.routed.get(&key) {
+            return Some(rsim_functions::layer2::BridgePortDecision {
+                forwarding: Some(true),
+                reason: format!("designated port {port} forwards to a routed peer in VLAN {vlan}"),
+                spans: spans.clone(),
+            });
+        }
+        let result = self.ports.get(&key)?;
         let role = match result.role {
             Role::Root => "root",
             Role::Designated => "designated",

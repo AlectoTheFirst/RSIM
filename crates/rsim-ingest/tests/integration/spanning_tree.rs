@@ -498,6 +498,155 @@ fn blocked_end(pair: &Pair, blocked: &str) {
     );
 }
 
+// x and y attach to VLAN 10 on A and C. Both routed interfaces stay up
+// when A loses the two links to B and C.
+fn routed_peers() -> Vec<Input> {
+    let mut inputs = snapshot("rapid-pvst");
+    let lldp = |far: &str, id| {
+        format!(
+            "------------------------------------------------
+Local Intf: Gi1/0/1
+Chassis id: 0000.5e00.53{id}0
+Port id: Gi1/0/1
+System Name: {far}
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 108 seconds
+System Capabilities: B,R
+Enabled Capabilities: R\n"
+        )
+    };
+    for (name, bridge, id, peer) in [("x", "a", 7u8, 8), ("y", "c", 8, 7)] {
+        for input in &mut inputs {
+            if let Input::Iosxe {
+                name: switch,
+                sections,
+                ..
+            } = input
+                && switch == bridge
+            {
+                let neighbours = &mut sections.get_mut("lldp").unwrap().0;
+                let old = std::str::from_utf8(neighbours).unwrap();
+                let (body, _) = old.split_once("Total entries displayed:").unwrap();
+                *neighbours = format!(
+                    "{body}{}Total entries displayed: {}\n",
+                    lldp(name, id),
+                    body.matches("Local Intf").count() + 1
+                )
+                .into_bytes();
+            }
+        }
+        let iface = port(1);
+        let config = format!(
+            "hostname {name}
+ip routing
+interface {iface}
+ no switchport
+ ip address 198.51.100.{id} 255.255.255.0
+ ip ospf 1 area 0
+ ip ospf cost 10
+ no shutdown
+!
+router ospf 1
+ router-id 198.51.100.{id}
+!
+router bgp 64501
+ bgp router-id 198.51.100.{id}
+ neighbor 198.51.100.{peer} remote-as 64501
+ neighbor 198.51.100.{peer} update-source {iface}
+!
+"
+        );
+        let interfaces = format!(
+            "{iface} is up, line protocol is up (connected)
+  Hardware is Gigabit Ethernet, address is 0000.5e00.53{id}1 (bia 0000.5e00.53{id}1)
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set\n"
+        );
+        let rib = format!(
+            "Gateway of last resort is not set
+
+C        198.51.100.0/24 is directly connected, {iface}
+L        198.51.100.{id}/32 is directly connected, {iface}\n"
+        );
+        inputs.push(Input::Iosxe {
+            name: name.into(),
+            config: config.into_bytes(),
+            file: format!("{name}/config"),
+            collected: Collected::default(),
+            sections: [
+                ("interfaces", interfaces),
+                ("rib_global", rib),
+                (
+                    "lldp",
+                    format!(
+                        "{}Total entries displayed: 1\n",
+                        lldp(bridge, hardware(bridge))
+                    ),
+                ),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), (value.into_bytes(), format!("{name}/{key}"))))
+            .collect(),
+        });
+    }
+    inputs
+}
+
+#[test]
+fn a_split_between_routed_ports_reaches_ospf_and_bgp() {
+    use rsim_ingest::control::SessionState;
+    let mut inputs = routed_peers();
+    let layers = [5, 4].map(|id| Layer::parse(&format!("link-down a:{}", port(id))).unwrap());
+    let build = |inputs: &[Input], layers: &[Layer]| {
+        let (after, reused) =
+            delta::held_scenario(inputs.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert!(reused.is_some());
+        for d in ["x", "y"] {
+            assert!(after.ospf_active.contains(&(d.to_string(), port(1))));
+            assert_eq!(after.links[&(d.to_string(), port(1))].len(), 1);
+        }
+        after
+    };
+    let adjacent = |e: &estate::Estate| {
+        e.control
+            .adjacencies
+            .iter()
+            .filter(|a| matches!(a.device.as_str(), "x" | "y") && a.interface == port(1))
+            .count()
+    };
+    let sessions = |e: &estate::Estate| e.bgp_routing.as_ref().unwrap().input.sessions.len();
+    let alternate = build(&inputs, &layers[..1]);
+    assert_eq!(adjacent(&alternate), 2);
+    assert_eq!(sessions(&alternate), 1);
+
+    let split = build(&inputs, &layers);
+    assert_eq!(adjacent(&split), 0);
+    assert_eq!(sessions(&split), 0);
+    assert_eq!(split.control.sessions.len(), 2);
+    for peer in &split.control.sessions {
+        assert_eq!(peer.state, SessionState::Down);
+        assert!(peer.cause.contains("separate bridge components"));
+    }
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input
+            && name == "c"
+        {
+            sections.remove("spanning_tree");
+        }
+    }
+    let missing = build(&inputs, &layers);
+    assert_eq!(adjacent(&missing), 0);
+    assert_eq!(missing.control.sessions.len(), 2);
+    for peer in &missing.control.sessions {
+        assert_eq!(peer.state, SessionState::Unknown);
+        assert!(peer.cause.contains("bridge path"));
+    }
+}
+
 #[test]
 fn an_svi_loses_its_ospf_peer_when_the_bridge_splits() {
     let mut inputs = snapshot("rapid-pvst");

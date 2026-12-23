@@ -673,6 +673,37 @@ fn the_extendable_static_rule_makes_only_its_packets_unknown() {
 }
 
 #[test]
+fn a_selected_null0_path_and_a_forward_path_are_two_choices() {
+    let second = "                           [1/0] via 198.51.100.5";
+    let rib = RIB.replace(
+        second,
+        "S        198.51.100.128/25 is directly connected, Null0",
+    );
+    assert_ne!(rib, RIB);
+    let t = twin_with(with_section("rib", &rib));
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.200",
+        "198.51.100.130",
+        443,
+    );
+    let paths = show(&a);
+    assert_eq!(paths.len(), 2, "{paths:#?}");
+    assert!(has(&paths[0].1, "via 198.51.100.1 on GigabitEthernet0/0/0"));
+    assert_eq!(paths[1].0, VerdictKind::Drop);
+    assert!(has(&paths[1].1, "discard route 198.51.100.128/25"));
+    for (index, branch) in a.branches().enumerate() {
+        let choice = branch
+            .steps
+            .iter()
+            .find_map(|s| s.alternative.as_ref())
+            .unwrap();
+        assert_eq!((choice.index as usize, choice.count), (index, 2));
+    }
+}
+
+#[test]
 fn equal_cost_paths_are_a_forwarding_choice() {
     let t = twin();
     let a = run(

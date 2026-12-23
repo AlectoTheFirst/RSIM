@@ -2093,7 +2093,19 @@ fn code(protocol: &str) -> &str {
 
 /// The paths that are not backup paths.
 fn primary<'a>(paths: &[&'a RoutePath]) -> Vec<&'a RoutePath> {
-    paths.iter().copied().filter(|p| !p.backup).collect()
+    let mut active: Vec<_> = paths.iter().copied().filter(|p| !p.backup).collect();
+    if active.iter().any(|p| null_path(p)) && active.iter().any(|p| !null_path(p)) {
+        let best = active.iter().filter_map(|p| p.distance).min();
+        active.retain(|p| p.distance.is_none() || p.distance == best);
+        active.sort_by_key(|p| null_path(p));
+    }
+    active
+}
+
+fn null_path(p: &RoutePath) -> bool {
+    p.interface
+        .as_deref()
+        .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
 }
 
 fn line_of(s: &SourceSpan) -> String {
@@ -2590,26 +2602,24 @@ pub(crate) fn resolver(rib: Option<&Rib>, vrfs: &BTreeSet<String>) -> Resolver {
         let target = match first.first() {
             None => Target::Unknown,
             Some(head) if code(&head.protocol) == LOCAL_CODE => Target::Local,
-            Some(_)
-                if first.iter().any(|p| {
-                    p.interface
-                        .as_deref()
-                        .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-                }) =>
-            {
-                Target::Null
-            }
+            Some(_) if first.iter().all(|p| null_path(p)) => Target::Null,
             Some(_) if first.iter().any(|p| p.other_vrf.is_some()) => Target::Unknown,
-            Some(_) => Target::Paths(
-                first
+            Some(_) => {
+                let paths: Vec<_> = first
                     .iter()
+                    .filter(|p| !null_path(p))
                     .map(|p| Path {
                         interface: p.interface.clone(),
                         gateway: p.gateway,
                         vrf: None,
                     })
-                    .collect(),
-            ),
+                    .collect();
+                if paths.len() == first.len() {
+                    Target::Paths(paths)
+                } else {
+                    Target::Mixed(paths)
+                }
+            }
         };
         r.add(vrf, *prefix, target, spans);
     }
@@ -2665,7 +2675,7 @@ fn routes(
             continue;
         }
         let spans: Vec<SourceSpan> = paths.iter().map(|p| p.span.clone()).collect();
-        let first = primary(paths);
+        let mut first = primary(paths);
         let Some(head) = first.first() else {
             notes.push(format!("route {prefix} in VRF {vrf}, only backup paths"));
             out.push((*prefix, Route::new(RouteKind::Static, Vec::new(), spans)));
@@ -2676,14 +2686,14 @@ fn routes(
             out.push((*prefix, Route::new(RouteKind::Local, Vec::new(), spans)));
             continue;
         }
-        if first.iter().any(|p| {
-            p.interface
-                .as_deref()
-                .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-        }) {
+        let count = first.len();
+        first.retain(|p| !null_path(p));
+        let Some(forward) = first.first() else {
             out.push((*prefix, Route::new(RouteKind::Null, Vec::new(), spans)));
             continue;
-        }
+        };
+        let discard = count != first.len();
+        let c = code(&forward.protocol);
         let kind = if c == CONNECTED_CODE {
             RouteKind::Connected
         } else {
@@ -2706,8 +2716,8 @@ fn routes(
             })
             .collect();
         let through = through_default(Origin::Collected, (to.rules)(vrf));
-        match to.resolver.resolve_paths(vrf, &paths, through, true) {
-            Ok((found, more)) => {
+        match to.resolver.resolve_choices(vrf, &paths, through) {
+            Ok((found, more, recursive_discard)) => {
                 let kind = if found.is_empty() && !paths.is_empty() {
                     RouteKind::Null
                 } else {
@@ -2719,7 +2729,10 @@ fn routes(
                     .collect();
                 let mut all = spans;
                 all.extend(more);
-                out.push((*prefix, Route::new(kind, hops, all)));
+                out.push((
+                    *prefix,
+                    Route::new(kind, hops, all).with_discard(discard || recursive_discard),
+                ));
             }
             Err(u) => {
                 notes.push(format!("route {prefix} in VRF {vrf}, {}", u.why));

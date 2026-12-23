@@ -1786,6 +1786,7 @@ impl L<'_> {
         &mut self,
         t: &mut Fib,
         col: &Collected,
+        selected_rows: &[&crate::collected::RouteRow],
         addrs: &Addrs,
         locals: &[(Prefix, Route)],
         collected: [bool; 2],
@@ -1828,7 +1829,7 @@ impl L<'_> {
             .collect();
         // A PPPoE IPv6 default can be reported as a kernel route. Only
         // seed a single, interface-scoped gateway on the access link.
-        let selected = || col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF);
+        let selected = || selected_rows.iter().copied();
         let default6 = Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
         let mut defaults = selected().filter(|r| r.prefix.value() == Some(default6));
         let ppp_default = defaults.next().is_some_and(|r| {
@@ -1883,23 +1884,20 @@ impl L<'_> {
         }
         crate::guard::set_distances(
             &mut routes,
-            col.routes
+            selected_rows
                 .iter()
-                .filter(|r| r.selected && *r.vrf == *VRF)
+                .copied()
                 .filter_map(|r| Some((r.prefix.value()?, r.distance))),
         );
         let recursive_seeded = crate::guard::recursive_seeded(
             &routes,
-            col.routes
-                .iter()
-                .filter(|r| r.selected && *r.vrf == *VRF)
-                .filter_map(|r| {
-                    Some((
-                        r.prefix.value()?,
-                        r.interface.is_some(),
-                        r.next_hop.is_some(),
-                    ))
-                }),
+            selected_rows.iter().copied().filter_map(|r| {
+                Some((
+                    r.prefix.value()?,
+                    r.interface.is_some(),
+                    r.next_hop.is_some(),
+                ))
+            }),
         );
         let mut igp = crate::guard::igp(igp, &routes, t, PLATFORM, self.default_rules());
         igp.missing_ipv4 = (collected[0] != collected[1]).then_some(!collected[0]);
@@ -1912,13 +1910,10 @@ impl L<'_> {
             let sides = crate::guard::sides(
                 candidates,
                 &computed,
-                col.routes
-                    .iter()
-                    .filter(|r| r.selected && *r.vrf == *VRF)
-                    .filter_map(|r| {
-                        let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
-                        Some((r.prefix.value()?, d, m))
-                    }),
+                selected_rows.iter().copied().filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
             );
             (computed, sides)
         };
@@ -1963,6 +1958,7 @@ impl L<'_> {
     /// `Lowered::unguarded`.
     fn main_fib(&mut self, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) -> Fib {
         let mut t = Fib::new();
+        let mut selected_rows = Vec::new();
         let rib: Vec<_> = col
             .routes
             .iter()
@@ -2119,8 +2115,17 @@ impl L<'_> {
                 let resolver = resolver(&by_prefix, locals, col.routes_v1);
                 for (p, rows) in by_prefix {
                     let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                    let rows = active_rows(&rows);
-                    if conflicting_dispositions(&rows, col.routes_v1) {
+                    let fallback = rows[0];
+                    let mut rows = active_rows(&rows, col.routes_v1);
+                    // Keep a guard row for an unknown prefix with no active path.
+                    if rows.is_empty() {
+                        selected_rows.push(fallback);
+                    } else {
+                        selected_rows.extend(rows.iter().copied());
+                    }
+                    if rows.iter().any(|r| r.protocol == RouteProtocol::Local)
+                        && conflicting_dispositions(&rows, col.routes_v1)
+                    {
                         t.insert(
                             p,
                             Route::unknown(
@@ -2131,6 +2136,13 @@ impl L<'_> {
                         );
                         continue;
                     }
+                    if null_route(&rows, col.routes_v1) {
+                        t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                        continue;
+                    }
+                    let count = rows.len();
+                    rows.retain(|r| !null_route(&[*r], col.routes_v1));
+                    let discard = count != rows.len();
                     let Some(first) = rows.first() else {
                         self.note(format!("route {p}: {NO_ACTIVE_HOP}"));
                         t.insert(p, Route::unknown(RouteKind::Static, NO_ACTIVE_HOP, spans));
@@ -2147,10 +2159,6 @@ impl L<'_> {
                     };
                     if kind == RouteKind::Local {
                         t.insert(p, Route::new(kind, Vec::new(), spans));
-                        continue;
-                    }
-                    if null_route(&rows, col.routes_v1) {
-                        t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
                         continue;
                     }
                     if v1_no_hop(&rows, col.routes_v1) {
@@ -2183,7 +2191,7 @@ impl L<'_> {
                                 .collect();
                             let mut all = spans;
                             all.extend(more);
-                            t.insert(p, Route::new(kind, hops, all));
+                            t.insert(p, Route::new(kind, hops, all).with_discard(discard));
                         }
                         Err(u) => {
                             self.note(format!("route {p}: {}", u.why));
@@ -2199,7 +2207,14 @@ impl L<'_> {
             t.insert(*p, r.clone());
         }
         if (collected || collected6) && unread.is_empty() {
-            self.guard(&mut t, col, addrs, locals, [collected, collected6]);
+            self.guard(
+                &mut t,
+                col,
+                &selected_rows,
+                addrs,
+                locals,
+                [collected, collected6],
+            );
         }
         t
     }
@@ -3150,11 +3165,21 @@ const NO_ACTIVE_HOP: &str = "each next hop of the route has active false";
 
 /// The rows of a route without the rows whose `active` flag is false. A
 /// row with no `active` flag stays.
-fn active_rows<'a>(rows: &[&'a crate::collected::RouteRow]) -> Vec<&'a crate::collected::RouteRow> {
-    rows.iter()
+fn active_rows<'a>(
+    rows: &[&'a crate::collected::RouteRow],
+    v1: bool,
+) -> Vec<&'a crate::collected::RouteRow> {
+    let mut active: Vec<_> = rows
+        .iter()
         .copied()
         .filter(|r| r.active != Some(false))
-        .collect()
+        .collect();
+    if active.iter().any(|r| null_route(&[*r], v1)) && !null_route(&active, v1) {
+        let best = active.iter().filter_map(|r| r.distance).min();
+        active.retain(|r| r.distance.is_none() || r.distance == best);
+        active.sort_by_key(|r| null_route(&[*r], v1));
+    }
+    active
 }
 
 fn conflicting_dispositions(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
@@ -3219,7 +3244,7 @@ fn resolver(
     }
     for (&p, rows) in by_prefix {
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-        let active = active_rows(rows);
+        let active = active_rows(rows, v1);
         let target = if active.is_empty() || conflicting_dispositions(&active, v1) {
             Target::Unknown
         } else if active[0].protocol == RouteProtocol::Local {

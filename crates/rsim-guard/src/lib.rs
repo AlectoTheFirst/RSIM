@@ -135,6 +135,7 @@ impl View {
                     Some(g) => format!("{g}@{}", h.interface),
                     None => h.interface.to_string(),
                 })
+                .chain(r.has_discard().then(|| "discard".to_string()))
                 .collect(),
             unknown,
         }
