@@ -4109,10 +4109,11 @@ pub(crate) fn build_round(
     };
 
     // Resolve an external incumbent only after the unrestricted search
-    // has proved its continuity. The second pass gets the same budget.
+    // has proved its continuity. Charge the same pass-wide budget and
+    // skip this optional refinement if it could displace another group.
     let result = if let (Some(base), Some(Ok(probe))) = (base_read, result.as_deref()) {
         let restored = observed::incumbents(&input, &igp, base, probe);
-        if restored.is_empty() {
+        if restored.is_empty() || !budget.can_repeat(probe) {
             result
         } else {
             let previous = input.clone();
@@ -5427,14 +5428,19 @@ mod tests {
 
     #[test]
     fn a_valid_external_incumbent_survives_only_with_its_peer_and_unchanged_tied_path() {
-        use rsim_routing::bgp::{Network, compute};
+        use rsim_routing::bgp::{
+            Clause, Community, Network, PolicyBody, RoutePolicy, SetAction, compute,
+        };
         let vrf = ROUTING_DEFAULT;
         let dest = "203.0.113.0/24";
+        let independent = "198.51.100.0/24";
+        let control = RouteKey::unicast(pfx(independent));
         let key = RouteKey::unicast(pfx(dest));
         let peer = |address, local, asn, subnet| {
             let mut n = Neighbor::new(ip(address), Asn(asn));
             n.local_address = Some(ip(local));
             n.subnet = PeerSubnet::Connected(pfx(subnet));
+            n.send_community = true;
             n.activated.insert(Family::Ipv4Unicast);
             n
         };
@@ -5465,6 +5471,15 @@ mod tests {
                 policy: None,
                 spans: Vec::new(),
             });
+            let mut attached = vec![connected(subnet, "edge"), connected(dest, "lan")];
+            if name == "a" {
+                sender.networks.push(Network {
+                    key: control,
+                    policy: None,
+                    spans: Vec::new(),
+                });
+                attached.push(connected(independent, "other"));
+            }
             sender
                 .neighbors
                 .insert(ip(local), peer(local, remote, 65000, subnet));
@@ -5477,14 +5492,13 @@ mod tests {
             links.push(connected(subnet, name));
             tables.insert(
                 (name.into(), vrf.into()),
-                view(
-                    vec![connected(subnet, "edge"), connected(dest, "lan")],
-                    &[],
-                    &[dest],
-                ),
+                view(attached, &[], &[dest, independent]),
             );
         }
-        tables.insert(("edge".into(), vrf.into()), view(links, &[], &[dest]));
+        tables.insert(
+            ("edge".into(), vrf.into()),
+            view(links, &[], &[dest, independent]),
+        );
         input.processes.push(edge);
         let selected = ip("10.2.0.2");
         let observation = Observed {
@@ -5507,10 +5521,24 @@ mod tests {
             input: snapshot,
         };
         let probe = compute(&input, &view).unwrap();
-        assert_eq!(
-            observed::incumbents(&input, &tables, &base, &probe),
-            [observation]
+        let restored = observed::incumbents(&input, &tables, &base, &probe);
+        assert_eq!(restored, [observation]);
+        let mut confirmed = input.clone();
+        confirmed.observed = restored;
+        let check = compute(&confirmed, &view).unwrap();
+        assert!(matches!(check.routes.route("edge", vrf, &key).as_deref(),
+            Some(RouteState::Selected(s)) if s.best.next_hop == Some(selected)));
+        let unaffected = check.routes.route("edge", vrf, &control).unwrap();
+        assert!(
+            matches!(&*unaffected, RouteState::Selected(s) if s.best.next_hop == Some(ip("10.1.0.2")))
         );
+        let mut incomplete = probe.clone();
+        for group in &mut incomplete.groups {
+            if let Convergence::MultipleStableOutcomes { outcomes } = &mut group.convergence {
+                outcomes.pop();
+            }
+        }
+        assert!(observed::incumbents(&input, &tables, &base, &incomplete).is_empty());
         let mut edited = input.clone();
         edited.processes[2].options.compare_routerid = true;
         assert!(
@@ -5529,14 +5557,32 @@ mod tests {
         // A changed origin can leave the same receiver tied with the
         // same two addresses. The previous choice no longer proves it.
         let mut replaced = input;
-        replaced.processes[1].asn = Asn(65123);
-        replaced.processes[2]
-            .neighbors
-            .get_mut(&selected)
-            .unwrap()
-            .remote_as = Asn(65123);
+        let sender = &mut replaced.processes[1];
+        let mut clause = Clause::new(10, true);
+        clause
+            .sets
+            .push(SetAction::CommunityAdd(vec![Community::new(65003, 1)]));
+        sender.policy.policies.insert(
+            "ADD".into(),
+            RoutePolicy {
+                name: "ADD".into(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: Vec::new(),
+            },
+        );
+        sender.networks[0].policy = Some("ADD".into());
         let changed = compute(&replaced, &view).unwrap();
+        assert!(matches!(
+            changed.routes.route("edge", vrf, &key).as_deref(),
+            Some(RouteState::Unknown(_))
+        ));
         assert!(observed::incumbents(&replaced, &tables, &base, &changed).is_empty());
+        for computed in [&probe, &after, &changed] {
+            assert_eq!(
+                computed.routes.route("edge", vrf, &control).unwrap(),
+                unaffected
+            );
+        }
     }
 
     #[test]

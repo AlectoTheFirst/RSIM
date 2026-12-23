@@ -2747,3 +2747,50 @@ fn the_inbound_rule_selects_its_lan_segment_and_restricts_the_remote_client() {
         }
     }
 }
+
+#[test]
+fn direct_dhcp_traffic_needs_a_wan_gateway_before_an_external_handoff() {
+    // Use the address assigned by DHCP without assuming that the public
+    // address observed beyond an upstream NAT is a next hop.
+    for (wan, interface, outside) in [
+        (Some("198.51.100.1"), None, true),
+        (None, None, false),
+        (Some("0.0.0.0"), None, false),
+        (None, Some("198.51.100.1"), true),
+        (Some("198.51.100.1"), None, true),
+    ] {
+        let mut m = direct_sections(false);
+        let port = branch_module(&mut m, 0)["routedInterfaces"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["name"] == "GE2")
+            .unwrap();
+        port["addressing"] = json!({"type":"DHCP","gateway":interface});
+        m.get_mut("edge_modules").unwrap()["e-br"]["WAN"]["data"]["links"][1]["nextHopIpAddress"] =
+            json!(wan);
+        sync_state(&mut m);
+        let t = twin(&m);
+        let a = run(&t, "198.51.100.200");
+        let b = a.branches().next().unwrap();
+        assert_eq!(a.branches().count(), 1);
+        if outside {
+            assert_eq!(
+                b.verdict,
+                &Verdict::Exit(ExitPoint {
+                    device: BR.into(),
+                    interface: "GE2".into(),
+                })
+            );
+        } else {
+            assert_eq!(
+                code(b.verdict),
+                Some(ReasonCode::NotCollected),
+                "{:?}",
+                b.verdict
+            );
+            assert!(detail(b.verdict).contains("gateway"), "{:?}", b.verdict);
+            assert!(!b.steps.last().unwrap().provenance.is_empty());
+        }
+    }
+}

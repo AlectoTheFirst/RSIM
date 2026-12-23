@@ -1419,7 +1419,8 @@ fn links(
             gateway: wan_row
                 .and_then(|w| w.str("nextHopIpAddress"))
                 .and_then(address)
-                .or_else(|| own.and_then(|i| i.gateway)),
+                .filter(|g| !g.is_unspecified())
+                .or_else(|| own.and_then(|i| i.gateway).filter(|g| !g.is_unspecified())),
             interface,
             kind,
             kind_from,

@@ -5821,6 +5821,12 @@ fn compute_with_workers(
 pub struct RoundBudget(WorkBudget<false>);
 
 impl RoundBudget {
+    /// Whether a second solve of these groups fits without displacing any
+    /// prefix. Only the subsequent solve consumes the allowance.
+    pub fn can_repeat(&self, result: &BgpResult) -> bool {
+        Self(self.0.clone()).admit_cached(result)
+    }
+
     /// A failed replay must leave the entire allowance for a fresh solve.
     pub fn admit_cached(&mut self, result: &BgpResult) -> bool {
         let mut trial = self.0.clone();
@@ -7578,6 +7584,33 @@ mod tests {
             seeds,
             observed,
             ..BgpInput::default()
+        }
+    }
+
+    #[test]
+    fn an_optional_incumbent_pass_cannot_displace_unrelated_groups_at_the_budget_limit() {
+        let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
+        let result = compute(&input, &FlatIgp).unwrap();
+        let mut trial = RoundBudget::default();
+        assert!(trial.admit_cached(&result));
+        let needed = DOMAIN_BYTES - trial.0.bytes;
+        for (visits, bytes, fits) in [
+            (1, needed, false),
+            (2, needed - 1, false),
+            (2, needed, true),
+        ] {
+            let mut budget = RoundBudget(WorkBudget { visits, bytes });
+            assert_eq!(budget.can_repeat(&result), fits);
+            assert_eq!((budget.0.visits, budget.0.bytes), (visits, bytes));
+            if fits {
+                assert_eq!(
+                    budget
+                        .compute(&input, &FlatIgp, &ComputeOptions::default(), None)
+                        .unwrap(),
+                    result
+                );
+                assert!(!budget.can_repeat(&result));
+            }
         }
     }
 

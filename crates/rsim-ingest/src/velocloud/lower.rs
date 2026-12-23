@@ -2237,6 +2237,13 @@ impl<'a> L<'a> {
         for l in self.wan.clone() {
             let iface = wan_iface(l);
             let (target, owner) = match self.refused(l) {
+                // A public WAN address can be the address after provider
+                // NAT. It identifies neither the gateway nor its owner.
+                // Keep this check off the separate VCMP underlay path.
+                None if l.gateway.is_none() && self.link(&iface).is_none() => {
+                    let why = format!("direct WAN gateway of {iface} not collected");
+                    (self.refused_target(&iface, &why, &l.spans), iface.clone())
+                }
                 Some((g, _)) => (
                     self.id(&format!("wan/unknown/{iface}")),
                     format!("gateway {g}"),
@@ -2265,7 +2272,8 @@ impl<'a> L<'a> {
             let iface = wan_iface(l);
             let meta = self.meta(&format!("exit/{iface}"), l.spans.clone());
             let link = self.link(&iface);
-            let exit = link.is_none().then_some(ExitMark::AccessLink);
+            let exit = (link.is_none() && l.gateway.is_some() && self.refused(l).is_none())
+                .then_some(ExitMark::AccessLink);
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
                 mtu: None,
