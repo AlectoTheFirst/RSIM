@@ -94,7 +94,7 @@ const NO_SEEN: SeenTable = { columns: [], rows: [], cursor: null };
 const FACTS_WAIT = 120;
 
 /** The columns of the table `devices` that the view reads. */
-const FACT_COLUMNS = "device,serial,serial_reason,platform,platform_reason,collected_at,store_device";
+const FACT_COLUMNS = "device,serial,serial_reason,platform,platform_reason,collected_at,store_device,collection_state,failed_sections,config_collected_at";
 
 /** The most rows of one read of the facts. */
 const FACT_LIMIT = 1000;
@@ -222,6 +222,8 @@ function DeviceRow(props: { d: ResolvedDevice; underGroup: boolean; vendors: Ven
         <HatchText>no collector</HatchText>
       ) : cycle === null ? (
         <span />
+      ) : cycle.kind === "failure" ? (
+        <HatchText title={cycle.detail}>{cycle.text}</HatchText>
       ) : cycle.kind === "age" ? (
         <span class="t-label">{cycle.text}</span>
       ) : (

@@ -49,6 +49,23 @@ pub struct DevicesOut {
 pub struct DeviceJson {
     pub device: String,
     pub functions: Vec<FunctionJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<CollectionJson>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CollectionJson {
+    pub state: String,
+    pub manifest_time: String,
+    pub config_collected_at: Option<String>,
+    pub failed_sections: Vec<FailedSectionJson>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FailedSectionJson {
+    pub section: String,
+    pub state: String,
+    pub last_success: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

@@ -10,14 +10,15 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use rsim_contract::json::{SpanJson, StepOut};
+use rsim_contract::json::{CollectionJson, FailedSectionJson, SpanJson, StepOut};
 use rsim_contract::source::{
     LineRangeJson, MAX_LINES, SourceLineJson, SourceLinesOut, SourceTextJson, StepSourceJson,
 };
+use rsim_contract::twin::utc_time;
 use rsim_core::provenance::is_row_file;
 use rsim_engine::Twin;
 use rsim_ingest::mask::{Refusal, section_lines};
-use rsim_store::{Snapshot, Store};
+use rsim_store::{SectionStatus, Snapshot, Store};
 
 use crate::commands::Loaded;
 use crate::error::{ErrorCode, QueryError};
@@ -33,6 +34,7 @@ pub struct SourceStore {
     pub spans: OnceLock<SpanIndex>,
     /// The count of [`SourceStore::changed_devices`], read once.
     changed: OnceLock<Option<usize>>,
+    failed_devices: OnceLock<usize>,
 }
 
 impl SourceStore {
@@ -42,7 +44,66 @@ impl SourceStore {
             snapshot,
             spans: OnceLock::new(),
             changed: OnceLock::new(),
+            failed_devices: OnceLock::new(),
         }
+    }
+
+    /// Device manifests with a failed read, counted once per snapshot.
+    pub fn failed_devices(&self) -> usize {
+        *self.failed_devices.get_or_init(|| {
+            self.snapshot
+                .devices
+                .values()
+                .filter(|m| {
+                    m.sections.iter().any(|s| {
+                        matches!(
+                            s.status,
+                            SectionStatus::Old { .. } | SectionStatus::Missing { .. }
+                        )
+                    })
+                })
+                .count()
+        })
+    }
+
+    /// The time of a retained section belongs to the last successful read.
+    /// Collector errors may contain private details and stay in the store.
+    pub(crate) fn collection(&self, device: &str) -> Option<CollectionJson> {
+        let manifest = self.snapshot.devices.get(device)?;
+        let mut failed_sections = Vec::new();
+        let mut usable = false;
+        for section in &manifest.sections {
+            let state = match section.status {
+                SectionStatus::Fresh => {
+                    usable = true;
+                    continue;
+                }
+                SectionStatus::Absent { .. } => continue,
+                SectionStatus::Old { .. } => "stale",
+                SectionStatus::Missing { .. } => "missing",
+            };
+            failed_sections.push(FailedSectionJson {
+                section: section.name.clone(),
+                state: state.into(),
+                last_success: section.collected_at.map(utc_time),
+            });
+        }
+        let state = if failed_sections.is_empty() {
+            if usable { "fresh" } else { "unavailable" }
+        } else if !usable || failed_sections.iter().any(|s| s.section == "config") {
+            "failed"
+        } else {
+            "partial"
+        };
+        Some(CollectionJson {
+            state: state.into(),
+            manifest_time: utc_time(manifest.collected_at),
+            config_collected_at: manifest
+                .section("config")
+                .and_then(|s| s.collected_at)
+                .map(utc_time),
+            failed_sections,
+        })
     }
 
     /// The count of the devices of the snapshot that are new or changed

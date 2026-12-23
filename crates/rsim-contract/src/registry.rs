@@ -438,7 +438,13 @@ pub fn tool_output(op: &Operation) -> Value {
     let mut any: Vec<Value> = op.outputs.iter().map(|f| strip(f())).collect();
     any.push(strip(schema::<ErrorOut>()));
     let mut defs = serde_json::Map::new();
-    for s in op.outputs.iter().map(|f| f()).chain([schema::<ErrorOut>()]) {
+    let freshness = schema::<crate::twin::Freshness>();
+    for s in op
+        .outputs
+        .iter()
+        .map(|f| f())
+        .chain([schema::<ErrorOut>(), freshness.clone()])
+    {
         if let Some(Value::Object(d)) = s.get("$defs") {
             for (k, v) in d {
                 defs.insert(k.clone(), v.clone());
@@ -448,6 +454,7 @@ pub fn tool_output(op: &Operation) -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
+        "properties": {"freshness": strip(freshness)},
         "anyOf": any,
         "$defs": defs
     })

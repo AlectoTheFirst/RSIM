@@ -5,6 +5,8 @@ paths:
 
 # UI
 
+Inventory shows failed and partial collection in the last cycle column from the `devices` table. Keep the time of the last successful configuration distinct from the manifest time. The tooltip names failed sections without collector error messages.
+
 Spread `NO_FILL` from `ui/src/page/nofill.ts` on ordinary text, search and URL inputs to discourage password manager menus. Leave sign-in and credential fields available for autofill.
 
 `ui/` is the browser UI: TypeScript with Preact, built with Vite, with exact versions in `ui/package.json` and the committed lockfile. `ui/src/theme.ts` holds the colour, type and size tokens of `../rsim-project/design/ui-design-language.md` and sets them as CSS custom properties; each CSS file of `ui/src` uses only these properties and the properties that a TSX style sets, which `ui/test/css.test.ts` checks, and each view has its own CSS file, which `ui/src/main.tsx` loads.

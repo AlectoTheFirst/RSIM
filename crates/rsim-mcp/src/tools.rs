@@ -15,7 +15,7 @@ use rsim_contract::scenario::{
     AddLayerArgs, ChangeLayerArgs, CloneIn, CloneScenarioArgs, CreateScenarioArgs, DeleteLayerArgs,
     LayerChange, LayerIn, RebaseArgs, RebaseIn, RevertArgs, RevertIn, ScenarioArgs, ScenarioIn,
 };
-use rsim_contract::twin::{TwinJson, snapshot_name};
+use rsim_contract::twin::{Freshness, ReloadError, TwinJson, snapshot_name};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 pub struct Output {
     pub json: String,
     pub is_error: bool,
+    pub freshness: Option<Freshness>,
 }
 
 /// The topology name of the store of the server.
@@ -298,6 +299,8 @@ struct Reload<T> {
 struct Held<T> {
     current: Option<Arc<T>>,
     previous: Option<Arc<T>>,
+    /// Last observed version of the source.
+    newest: Option<u64>,
     /// The version that builds now.
     building: Option<u64>,
     /// The newest version that did not build, with the text of its error.
@@ -312,6 +315,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
             held: Mutex::new(Held {
                 current: None,
                 previous: None,
+                newest: None,
                 building: None,
                 failed: None,
                 head_error: None,
@@ -347,6 +351,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
         Held {
             current: h.current.clone(),
             previous: h.previous.clone(),
+            newest: h.newest,
             building: h.building,
             failed: h.failed.clone(),
             head_error: h.head_error.clone(),
@@ -401,10 +406,12 @@ impl<T: Send + Sync + 'static> Reload<T> {
         let head = match head {
             Ok(head) => {
                 h.head_error = None;
+                h.newest = head;
                 head
             }
             Err(text) => {
                 h.head_error = Some(text.clone());
+                h.newest = None;
                 return current.ok_or(text);
             }
         };
@@ -1070,6 +1077,31 @@ impl Tools {
         Ok((found, current))
     }
 
+    /// Use the snapshot of the actual answer even if a background build
+    /// published a different twin while the query ran.
+    fn freshness(&self, twin: &Loaded) -> Option<Freshness> {
+        let source = twin.source.as_ref()?;
+        let state = self.reload.as_ref()?.status();
+        let reload_error = if state.head_error.is_some() || state.newest.is_none() {
+            Some(ReloadError {
+                snapshot: None,
+                code: "head_unavailable".into(),
+            })
+        } else {
+            state.failed.map(|(at, _)| ReloadError {
+                snapshot: Some(snapshot_name(at)),
+                code: "build_failed".into(),
+            })
+        };
+        Some(Freshness {
+            served: snapshot_name(source.snapshot.manifest.time),
+            newest: state.newest.map(snapshot_name),
+            loading: state.building.map(snapshot_name),
+            reload_error,
+            failed_devices: source.failed_devices(),
+        })
+    }
+
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
         if let Some(scope) = Self::required_scope(name)
@@ -1082,6 +1114,7 @@ impl Tools {
                 Ok(json) => Output {
                     json,
                     is_error: false,
+                    freshness: None,
                 },
                 Err(e) => error(e),
             });
@@ -1100,25 +1133,36 @@ impl Tools {
             return Some(error(e));
         }
         let (arguments, down) = (&arguments, &layers);
+        let freshness = std::cell::OnceCell::new();
+        let observe = |twin: &Arc<Loaded>| {
+            if let Some(status) = self.freshness(twin) {
+                let _ = freshness.set(status);
+            }
+        };
+        let with_layers = |topology: &str| self.twin_with(topology, down).inspect(observe);
         let r = match name {
             "list_devices" => args::topology(arguments)
-                .and_then(|t| self.twin(&t).map(|twin| commands::devices(&t, &twin)))
-                .map(|o| text(&o)),
+                .and_then(|t| {
+                    self.twin(&t)
+                        .inspect(observe)
+                        .map(|twin| commands::devices(&t, &twin))
+                })
+                .map(|o| answer(&o, freshness.get())),
             "path_query" => args::form(arguments).and_then(|form| {
                 args::query(arguments, &["form"]).and_then(|q| {
-                    let t = self.twin_with(&q.topology, down)?;
+                    let t = with_layers(&q.topology)?;
                     match form {
-                        Form::Full => commands::path(&q, &t).map(|o| text(&o)),
-                        f => commands::path_brief(&q, &t, f).map(|o| text(&o)),
+                        Form::Full => commands::path(&q, &t).map(|o| answer(&o, freshness.get())),
+                        f => commands::path_brief(&q, &t, f).map(|o| answer(&o, freshness.get())),
                     }
                 })
             }),
             "set_query" => args::form(arguments).and_then(|form| {
                 args::set_query(arguments, &["form"]).and_then(|q| {
-                    let t = self.twin_with(&q.topology, down)?;
+                    let t = with_layers(&q.topology)?;
                     match form {
-                        Form::Full => commands::set(&q, &t).map(|o| text(&o)),
-                        f => commands::set_brief(&q, &t, f).map(|o| text(&o)),
+                        Form::Full => commands::set(&q, &t).map(|o| answer(&o, freshness.get())),
+                        f => commands::set_brief(&q, &t, f).map(|o| answer(&o, freshness.get())),
                     }
                 })
             }),
@@ -1130,15 +1174,15 @@ impl Tools {
                     if lines {
                         rsim_cli::sources::attach(&mut o, t);
                     }
-                    text(&o)
+                    answer(&o, freshness.get())
                 };
                 match args::mode(arguments) {
                     Ok(false) => args::step(arguments).and_then(|(q, at)| {
-                        let t = self.twin_with(&q.topology, down)?;
+                        let t = with_layers(&q.topology)?;
                         commands::explain(&q, at, &t).map(|o| with_lines(o, &t))
                     }),
                     Ok(true) => args::set_step(arguments).and_then(|(q, at)| {
-                        let t = self.twin_with(&q.topology, down)?;
+                        let t = with_layers(&q.topology)?;
                         commands::explain_set(&q, at, &t).map(|o| with_lines(o, &t))
                     }),
                     Err(e) => Err(e),
@@ -1172,18 +1216,20 @@ impl Tools {
             ))
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
-                let twin = self.twin_with(&a.topology, down)?;
+                let twin = with_layers(&a.topology)?;
                 tables::search(&a.topology, &twin, &a.q).map(|mut o| {
                     if self.allowed_tables.is_some() {
                         o.groups.retain(|g| self.allows_table(&g.table));
                     }
-                    text(&o)
+                    answer(&o, freshness.get())
                 })
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
             "list_suites" => {
                 if arguments.is_empty() {
-                    self.suites().and_then(|s| s.list()).map(|o| text(&o))
+                    self.suites()
+                        .and_then(|s| s.list())
+                        .map(|o| answer(&o, freshness.get()))
                 } else {
                     Err(QueryError::new(
                         rsim_cli::ErrorCode::InvalidQuery,
@@ -1197,8 +1243,9 @@ impl Tools {
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let suite = self.suites()?.read(&a.suite)?;
-                let twin = self.twin_with(&a.topology, down)?;
-                rsim_cli::suites::run(&a.topology, &twin, &suite).map(|o| text(&o))
+                let twin = with_layers(&a.topology)?;
+                rsim_cli::suites::run(&a.topology, &twin, &suite)
+                    .map(|o| answer(&o, freshness.get()))
             }),
             "impact_report" => serde_json::from_value::<rsim_contract::impact::ImpactArgs>(
                 Value::Object(arguments.clone()),
@@ -1206,16 +1253,17 @@ impl Tools {
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let suites = self.select_suites(a.suites.as_deref())?;
-                let twin = self.twin_with(&a.topology, down)?;
+                let twin = with_layers(&a.topology)?;
                 let base = self.base_of(&twin)?;
                 rsim_cli::impact::report(&a.topology, &twin, &base, &suites, a.limit)
-                    .map(|o| text(&o))
+                    .map(|o| answer(&o, freshness.get()))
             }),
             "blast_radius" => args::set_query(arguments, &["limit"]).and_then(|q| {
                 let limit = args::count(arguments, "limit")?;
-                let twin = self.twin_with(&q.topology, down)?;
+                let twin = with_layers(&q.topology)?;
                 let base = self.base_of(&twin)?;
-                rsim_cli::blast::radius(&q, &twin, &base, limit).map(|o| text(&o))
+                rsim_cli::blast::radius(&q, &twin, &base, limit)
+                    .map(|o| answer(&o, freshness.get()))
             }),
             "sweep" => args::set_query(arguments, &args::SWEEP_FIELDS).and_then(|q| {
                 let select = args::selector(arguments)?;
@@ -1228,6 +1276,7 @@ impl Tools {
                     ));
                 };
                 let (twin, layers) = self.sweep_layers(down)?;
+                observe(&twin);
                 let base = if layers.layers.is_empty() {
                     twin.clone()
                 } else {
@@ -1246,10 +1295,10 @@ impl Tools {
                         rsim_contract::blast::SERVER_MEMBER_LIMIT,
                         rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
                     )
-                    .map(|o| text(&o))
+                    .map(|o| answer(&o, freshness.get()))
                 } else {
                     rsim_cli::blast::sweep(&q, &twin, &base, data, &layers, &select, members, limit)
-                        .map(|o| text(&o))
+                        .map(|o| answer(&o, freshness.get()))
                 }
             }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
@@ -1258,22 +1307,22 @@ impl Tools {
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let t = a.topology.clone();
-                let twin = self.twin(&t)?;
-                rsim_cli::topology::topology(&t, &twin, &a).map(|o| text(&o))
+                let twin = self.twin(&t).inspect(observe)?;
+                rsim_cli::topology::topology(&t, &twin, &a).map(|o| answer(&o, freshness.get()))
             }),
             "run_claim" => serde_json::from_value::<ClaimArgs>(Value::Object(arguments.clone()))
                 .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
                 .and_then(|a| {
                     let t = a.topology.clone();
-                    let twin = self.twin_with(&t, down)?;
-                    rsim_cli::claims::run(&t, &twin, &a).map(|o| text(&o))
+                    let twin = with_layers(&t)?;
+                    rsim_cli::claims::run(&t, &twin, &a).map(|o| answer(&o, freshness.get()))
                 }),
             "table_query" => {
                 serde_json::from_value::<TableQueryArgs>(Value::Object(arguments.clone()))
                     .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
                     .and_then(|a| {
                         let t = a.topology.clone();
-                        let twin = self.twin_with(&t, down)?;
+                        let twin = with_layers(&t)?;
                         let s = &a.selection;
                         let name = a.table.as_str();
                         if !self.allows_table(name) {
@@ -1283,7 +1332,8 @@ impl Tools {
                             ));
                         }
                         match a.verb.unwrap_or_default() {
-                            TableVerb::Show => tables::show(&t, &twin, name, s).map(|o| text(&o)),
+                            TableVerb::Show => tables::show(&t, &twin, name, s)
+                                .map(|o| answer(&o, freshness.get())),
                             TableVerb::Top => tables::top(
                                 &t,
                                 &twin,
@@ -1293,7 +1343,7 @@ impl Tools {
                                 a.ascending.unwrap_or(false),
                                 s,
                             )
-                            .map(|o| text(&o)),
+                            .map(|o| answer(&o, freshness.get())),
                             TableVerb::Lpm => tables::lpm(
                                 &t,
                                 &twin,
@@ -1302,15 +1352,15 @@ impl Tools {
                                 a.address.as_deref().unwrap_or_default(),
                                 s,
                             )
-                            .map(|o| text(&o)),
+                            .map(|o| answer(&o, freshness.get())),
                             TableVerb::Unique => {
                                 let mut sel = s.clone();
                                 let columns = sel.columns.take().unwrap_or_default();
-                                tables::unique(&t, &twin, name, &columns, &sel).map(|o| text(&o))
+                                tables::unique(&t, &twin, name, &columns, &sel)
+                                    .map(|o| answer(&o, freshness.get()))
                             }
-                            TableVerb::Summarize => {
-                                tables::summarize(&t, &twin, name, s).map(|o| text(&o))
-                            }
+                            TableVerb::Summarize => tables::summarize(&t, &twin, name, s)
+                                .map(|o| answer(&o, freshness.get())),
                         }
                     })
             }
@@ -1320,6 +1370,7 @@ impl Tools {
             Ok(json) => Output {
                 json,
                 is_error: false,
+                freshness: freshness.into_inner(),
             },
             Err(e) => error(e),
         })
@@ -1331,6 +1382,7 @@ fn error(e: QueryError) -> Output {
     Output {
         json: text(&ErrorOut::new(e)),
         is_error: true,
+        freshness: None,
     }
 }
 
@@ -1380,6 +1432,25 @@ fn take_down(arguments: &mut Map<String, Value>) -> Result<Vec<String>, QueryErr
             .collect(),
         Some(_) => Err(invalid()),
     }
+}
+
+/// Include warnings in the result itself for clients that omit MCP metadata.
+fn answer<T: Serialize>(value: &T, status: Option<&Freshness>) -> String {
+    #[derive(Serialize)]
+    struct WithStatus<'a, T> {
+        #[serde(flatten)]
+        value: &'a T,
+        freshness: &'a Freshness,
+    }
+    if let Some(freshness) = status
+        && (freshness.failed_devices > 0
+            || freshness.loading.is_some()
+            || freshness.reload_error.is_some()
+            || freshness.newest.as_ref() != Some(&freshness.served))
+    {
+        return text(&WithStatus { value, freshness });
+    }
+    text(value)
 }
 
 fn text<T: Serialize>(v: &T) -> String {

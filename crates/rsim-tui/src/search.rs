@@ -11,7 +11,7 @@ use ratatui::widgets::Widget;
 use rsim_contract::table::{SearchFilter, SearchGroup, SearchOp, SearchOut};
 use serde_json::Value;
 
-use crate::app::{App, Focus, Job, Screen, TableView, Want, shown_of, step};
+use crate::app::{App, Focus, Job, Screen, TableView, Want, shown_rows, step};
 use crate::command::{Form, Sel};
 use crate::view::{GAP, HATCH, Shown, put, scrollbar, scrolled, width};
 
@@ -330,7 +330,7 @@ impl App {
             .groups
             .iter()
             .map(|g| {
-                let shown = shown_of(&g.columns);
+                let shown = shown_rows(&g.columns, &g.rows);
                 let widths = shown
                     .iter()
                     .map(|&i| {

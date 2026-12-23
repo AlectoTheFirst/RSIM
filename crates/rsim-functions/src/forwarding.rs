@@ -89,6 +89,64 @@ impl NetFunction for Ingress {
     }
 }
 
+/// Traffic that reaches a device without a current configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnavailableIngress {
+    pub meta: Meta,
+    /// Absent if the collector has never seen a port of this device.
+    pub interface: Option<InterfaceId>,
+    pub detail: String,
+}
+
+impl NetFunction for UnavailableIngress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    meta_methods!(FunctionKind::Ingress);
+
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        if self.interface.is_some() {
+            vec![ContextAttr::Device, ContextAttr::IngressInterface]
+        } else {
+            Vec::new()
+        }
+    }
+    fn enters_device(&self) -> bool {
+        self.interface.is_some()
+    }
+    fn ingress_interface(&self) -> Option<&InterfaceId> {
+        self.interface.as_ref()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        self.interface
+            .iter()
+            .map(|i| Dependency::Interface(self.meta.device.clone(), i.clone()))
+            .collect()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        Vec::new()
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let entered = self
+            .interface
+            .as_ref()
+            .map(|interface| ctx.enter_device(self.meta.device.clone(), interface.clone()));
+        vec![self.meta.unknown(
+            input.clone(),
+            ReasonCode::NotCollected,
+            &self.detail,
+            entered.as_ref().unwrap_or(ctx),
+            state,
+        )]
+    }
+}
+
 /// Selects the VRF from the ingress interface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VrfSelection {

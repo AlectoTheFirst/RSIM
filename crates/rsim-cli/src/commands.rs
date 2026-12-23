@@ -602,12 +602,18 @@ pub fn topology_names() -> Vec<&'static str> {
     Vec::new()
 }
 
+impl Loaded {
+    pub(crate) fn collection(&self, device: &str) -> Option<rsim_contract::json::CollectionJson> {
+        let owner = self
+            .facts
+            .get(device)
+            .map_or(device, |facts| facts.store_device.as_str());
+        self.source.as_ref()?.collection(owner)
+    }
+}
+
 pub fn devices(topology: &str, twin: &Loaded) -> DevicesOut {
-    let mut by_device: BTreeMap<String, Vec<FunctionJson>> = twin
-        .devices()
-        .iter()
-        .map(|d| (d.to_string(), Vec::new()))
-        .collect();
+    let mut by_device: BTreeMap<String, Vec<FunctionJson>> = BTreeMap::new();
     for f in twin.functions() {
         if let Some(d) = f.device() {
             by_device
@@ -619,17 +625,28 @@ pub fn devices(topology: &str, twin: &Loaded) -> DevicesOut {
                 });
         }
     }
+    // A failed read of a controller can leave it without any functions.
+    // Keep its collection record visible alongside the forwarding devices.
+    for name in twin.facts.keys() {
+        if !by_device.contains_key(name)
+            && twin
+                .collection(name)
+                .is_some_and(|c| !c.failed_sections.is_empty())
+        {
+            by_device.insert(name.clone(), Vec::new());
+        }
+    }
     DevicesOut {
         rsim_json: VERSION,
         kind: "devices".into(),
         topology: topology.to_string(),
         twin: twin.identity.clone(),
-        devices: twin
-            .devices()
-            .iter()
-            .map(|d| DeviceJson {
-                device: d.to_string(),
-                functions: by_device.remove(d.as_str()).unwrap_or_default(),
+        devices: by_device
+            .into_iter()
+            .map(|(device, functions)| DeviceJson {
+                collection: twin.collection(&device),
+                device,
+                functions,
             })
             .collect(),
         endpoints: twin
