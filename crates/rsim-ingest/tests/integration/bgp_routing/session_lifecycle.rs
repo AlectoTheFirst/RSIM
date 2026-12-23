@@ -609,3 +609,57 @@ fn an_inherited_nxos_hop_limit_establishes_a_loopback_peer_across_a_router() {
         );
     }
 }
+
+#[test]
+fn changing_an_inherited_nxos_ttl_needs_both_senders_to_reach_the_other_loopback() {
+    // An override disables the direct check, but TTL 1 expires at transit.
+    // Replace each sender's effective setting with a multihop template.
+    let devices = nxos_ebgp_path(["    disable-connected-check\n"; 2], true);
+    let tables = BTreeMap::new();
+    let twin = assemble(devices.clone()).builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let mut hashes = BTreeMap::new();
+    let mut edits = Vec::new();
+    for input in &devices[..2] {
+        let Input::Nxos { name, config, .. } = input else {
+            unreachable!()
+        };
+        hashes.insert((name.clone(), "config".into()), "base".into());
+        let text = std::str::from_utf8(config)
+            .unwrap()
+            .replace(
+                "  address-family ipv4 unicast\n    network",
+                "  template peer-session UNDERLAY\n    ebgp-multihop 2\n  address-family ipv4 unicast\n    network",
+            )
+            .replace("    disable-connected-check", "    inherit peer-session UNDERLAY");
+        edits.push(Layer::Source(SourcePatch::ReplaceSection {
+            device: name.clone(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text,
+        }));
+    }
+    for count in [0, 1, 2, 1, 0, 2] {
+        if count == 2 {
+            edits.reverse();
+        }
+        let layers = &edits[..count];
+        let full = estate::assemble_scenario(devices.clone(), &tables, &hashes, layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, devices.clone(), &tables, &hashes, layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        for e in [&full, &held] {
+            let up = count == 2;
+            assert_eq!(sessions(e).contains(&pair("n1", "n2")), up, "{:?}", gaps(e));
+            for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+                assert_eq!(
+                    installed(e, device).contains(&remote.to_string()),
+                    up,
+                    "{device} {:?}",
+                    gaps(e)
+                );
+            }
+        }
+    }
+}
