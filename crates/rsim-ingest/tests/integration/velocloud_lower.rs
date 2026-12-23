@@ -1985,3 +1985,344 @@ fn a_skipped_device_blocks_only_its_known_gateway() {
         assert_eq!(a.branches().next().unwrap().verdict.kind(), expected);
     }
 }
+
+#[test]
+fn edge_access_applies_to_a_packet_from_the_overlay() {
+    for (service, expected) in [
+        (json!({"enabled":false}), VerdictKind::Drop),
+        (Value::Null, VerdictKind::Unknown),
+        (
+            json!({"enabled":true, "allowSelectedIp":["10.10.10.20"]}),
+            VerdictKind::Deliver,
+        ),
+        (
+            json!({"enabled":true, "allowSelectedIp":["10.10.10.21"]}),
+            VerdictKind::Drop,
+        ),
+        (
+            json!({"enabled":true, "allowSelectedIp":[]}),
+            VerdictKind::Unknown,
+        ),
+    ] {
+        let mut m = base();
+        open_firewall(&mut m);
+        no_lan_bgp(&mut m);
+        if !service.is_null() {
+            m.get_mut("profiles").unwrap()[1]["modules"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "name":"firewall","version":"1",
+                    "data":{"firewall_enabled":true, "services":{
+                        "ssh":service,"snmp":service,"icmp":service,"localUi":service
+                    }}
+                }));
+            m.get_mut("edges").unwrap()[1]["configuration"]["enterprise"]["modules"]
+                .as_array_mut().unwrap().push(json!({"name":"firewall","type":"firewall","version":"1","isEdgeSpecific":false}));
+            sync_state(&mut m);
+        }
+        let t = twin(&m);
+        for (proto, port) in [
+            (PROTO_TCP, 22),
+            (PROTO_TCP, 80),
+            (rsim_core::PROTO_UDP, 161),
+            (rsim_core::PROTO_ICMP, 0),
+            (PROTO_TCP, 443),
+        ] {
+            let mut h = Header::request(ip("10.10.10.20"), ip("10.20.20.1"), proto);
+            if proto == rsim_core::PROTO_ICMP {
+                h.icmp_type = rsim_core::FieldValue::Known(8);
+                h.icmp_code = rsim_core::FieldValue::Known(0);
+            } else {
+                h = h.with_src_port(40000).with_dst_port(port);
+                if proto == PROTO_TCP {
+                    h = h.with_tcp_flags(2);
+                }
+            }
+            let answer = Executor::new(&t)
+                .run(&Query::path(&t, &h).with_ingress(BR, "users"))
+                .unwrap();
+            assert_eq!(answer.branches().count(), 2);
+            for (i, b) in answer.branches().enumerate() {
+                let f = functions(&answer, i);
+                let want = if port == 443 {
+                    VerdictKind::Deliver
+                } else {
+                    expected
+                };
+                assert_eq!(
+                    b.verdict.kind(),
+                    want,
+                    "{proto}/{port} {service} {f:?} {:?}",
+                    b.verdict
+                );
+                has(&f, &format!("{HUB}/vcmp/decap"));
+                has(&f, &format!("{HUB}/edge-access"));
+            }
+        }
+        let transit = run(&t, "10.20.20.10");
+        for (i, b) in transit.branches().enumerate() {
+            let f = functions(&transit, i);
+            has(&f, &format!("{HUB}/nexthop"));
+            assert!(!f.contains(&format!("{HUB}/edge-access")));
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+        }
+    }
+}
+
+fn published_service(interface: Option<&str>, bounded: bool) -> Twin {
+    let mut m = direct_sections(true);
+    branch_module(&mut m, 0)["lan"]["networks"][0]["segmentId"] = json!(0);
+    let mut rule = json!({
+        "ruleLogicalId":"fw-in-web","match":{"dip":"203.0.113.10","proto":6,"dport_low":443,"dport_high":443},
+        "action":{"type":"port_forwarding","segmentId":0,
+                  "nat":{"lan_ip":"10.10.10.20","lan_port":8443,"outbound":false}}
+    });
+    if let Some(iface) = interface {
+        rule["action"]["interface"] = json!(iface);
+    }
+    if bounded {
+        rule["match"]["hostname"] = json!("example.invalid");
+    }
+    branch_module(&mut m, 3)["inbound"] = json!([rule]);
+    sync_state(&mut m);
+    let mut builder = estate(&m).builder;
+    let client = rsim_core::EndpointId::new("web");
+    builder.endpoint(rsim_engine::Endpoint {
+        id: client.clone(),
+        addresses: vec![ip("10.10.10.20")],
+    });
+    builder.replace(|f| {
+        if f.id().as_str() != format!("{BR}/nexthop") {
+            return None;
+        }
+        let mut nh = (f as &dyn std::any::Any)
+            .downcast_ref::<rsim_functions::NextHopResolution>()?
+            .clone();
+        nh.neighbours.insert(
+            ip("10.10.10.20"),
+            vec![rsim_functions::Neighbour {
+                interface: rsim_core::InterfaceId::new("users"),
+                target: rsim_core::NeighbourTarget::Endpoint(client.clone()),
+                owner: "web".into(),
+                mac: None,
+                spans: vec![row_span(BR, "neighbours", "web", 0)],
+                assumption: None,
+            }],
+        );
+        Some(std::sync::Arc::new(nh))
+    });
+    builder.build().unwrap()
+}
+
+#[test]
+fn an_alternate_wan_address_forwards_only_the_published_service() {
+    use rsim_core::FieldValue::Known;
+    for (iface, bounded, port, want) in [
+        (Some("GE2"), false, 443, VerdictKind::Deliver),
+        (Some("GE2"), false, 444, VerdictKind::Drop),
+        (Some("GE2"), true, 443, VerdictKind::Unknown),
+        (Some("GE2"), true, 444, VerdictKind::Drop),
+        (None, false, 443, VerdictKind::Unknown),
+        (Some("GE1"), false, 443, VerdictKind::Drop),
+    ] {
+        let t = published_service(iface, bounded);
+        let h = Header::request(ip("198.51.100.200"), ip("203.0.113.10"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(port)
+            .with_tcp_flags(2)
+            .untagged();
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
+            .unwrap();
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            want,
+            "{iface:?} {bounded} {port} {:?} {:?}",
+            functions(&a, 0),
+            b.verdict
+        );
+        if want != VerdictKind::Drop {
+            let dnat = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str().ends_with("/inbound/dnat"))
+                .unwrap();
+            assert!(!dnat.provenance.is_empty());
+            if want == VerdictKind::Deliver {
+                let pair = dnat.output.witness().unwrap();
+                assert_eq!(pair.original.dst_ip, Known(ip("203.0.113.10")));
+                assert_eq!(pair.original.dst_port, Known(443));
+                assert_eq!(pair.current.dst_ip, Known(ip("10.10.10.20")));
+                assert_eq!(pair.current.dst_port, Known(8443));
+                has(&functions(&a, 0), &format!("{BR}/route"));
+                let rsim_engine::ReplyResult::Ran(reply) = &a.replies[0].result else {
+                    panic!("no return flow")
+                };
+                let return_path = reply.branches().next().unwrap();
+                assert!(
+                    return_path
+                        .steps
+                        .iter()
+                        .any(|s| s
+                            .output
+                            .witness()
+                            .is_some_and(|p| p.current.src_ip == Known(ip("203.0.113.10"))
+                                && p.current.src_port == Known(443))),
+                    "{:?} {:?}",
+                    functions(reply, 0),
+                    return_path.verdict
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_enterprise_read_keeps_its_edges_and_gives_unknown() {
+    use rsim_ingest::collected::RouteRow;
+    use rsim_store::{Class, DeviceUpdate, Format, Keys, SectionEntry, SectionStatus, Store};
+    use rsim_test_support::fixture_store::{Os, random};
+    let dir =
+        std::env::temp_dir().join(format!("rsim-enterprise-{}", u64::from_le_bytes(random())));
+    let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
+    let mut m = base();
+    branch_module(&mut m, 0)["lan"]["networks"][0]["segmentId"] = json!(0);
+    branch_module(&mut m, 0)["segments"][0] = json!({
+        "segment":{"segmentId":0,"name":"Global Segment","type":"REGULAR"},
+        "bgp":{"enabled":true,"ASN":"65000","routerId":"10.10.10.1",
+            "neighbors":[{"neighborIp":"10.10.10.2","localIp":"10.10.10.1","neighborAS":"65001"}]}
+    });
+    sync_state(&mut m);
+    let entries: Vec<_> = m
+        .iter()
+        .map(|(name, v)| {
+            let hash = store
+                .put_blob(&serde_json::to_vec(v).unwrap(), &mut Os)
+                .unwrap();
+            SectionEntry {
+                name: name.clone(),
+                command: name.clone(),
+                class: Class::Configuration,
+                format: Format::Json,
+                change_hash: Some(hash),
+                blob: Some(hash),
+                status: SectionStatus::Fresh,
+                collected_at: Some(1),
+            }
+        })
+        .collect();
+    let router = |name: &str, address: &str, gateway: &str| Input::Vyos {
+        name: name.into(),
+        file: format!("{name}/config"),
+        config: serde_json::to_vec(&json!({"interfaces":{"ethernet":{
+            "eth0":{"address":["192.0.2.1/24"]},"eth1":{"address":[address]}
+        }}}))
+        .unwrap(),
+        collected: Collected {
+            links: vec![link_row(name, "eth1", "00:00:5e:00:53:22")],
+            neighbours: vec![NeighbourRow {
+                interface: "eth1".into(),
+                ip: gateway.into(),
+                mac: Some("00:00:5e:00:53:12".into()),
+                state: Some("REACHABLE".into()),
+                span: row_span(name, "neighbours", "b2", 0),
+            }],
+            routes: vec![RouteRow {
+                vrf: "default".into(),
+                prefix: "0.0.0.0/0".into(),
+                protocol: "static".into(),
+                selected: true,
+                next_hop: Some(gateway.into()),
+                interface: Some("eth1".into()),
+                kind: None,
+                active: None,
+                span: row_span(name, "routes", "b3", 0),
+                distance: None,
+                metric: None,
+            }],
+            ..Collected::default()
+        },
+    };
+    for (cycle, failed) in [(1, false), (2, true), (3, true), (4, false)] {
+        let mut sections = entries.clone();
+        if failed {
+            for section in &mut sections {
+                section.status = SectionStatus::Old {
+                    error: format!("unavailable at cycle {cycle}"),
+                };
+            }
+        }
+        let mut writer = store.begin(cycle * 1000).unwrap();
+        writer
+            .add(DeviceUpdate {
+                device: STORE.into(),
+                vendor: "velocloud".into(),
+                collected_at: cycle,
+                sections,
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: HaSetting::None,
+            })
+            .unwrap();
+        if let Some(update) = writer.prepare().unwrap() {
+            update.publish().unwrap();
+        }
+        let snap = store.latest().unwrap().unwrap();
+        let (mut inputs, _) = rsim_ingest::estate::inputs(&store, &snap).unwrap();
+        inputs.push(router("inside", "10.10.10.2/24", "10.10.10.1"));
+        inputs.push(router("outside", "198.51.100.101/30", "198.51.100.102"));
+        let e = assemble(inputs);
+        let t = e.builder.build().unwrap();
+        let query = |name: &str| {
+            let h = Header::request(ip("192.0.2.10"), ip("203.0.113.9"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(2);
+            Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress(name, "eth0")
+                        .without_reply(),
+                )
+                .unwrap()
+        };
+        let a = query("inside");
+        let b = a.branches().next().unwrap();
+        assert_ne!(
+            b.verdict.kind(),
+            VerdictKind::Exit,
+            "cycle {cycle}: {:?}",
+            functions(&a, 0)
+        );
+        assert!(e.vendors.contains_key(BR) && e.vendors.contains_key(HUB));
+        let outside = query("outside");
+        assert_eq!(
+            outside.verdict().unwrap().kind(),
+            VerdictKind::Exit,
+            "{:?}",
+            functions(&outside, 0)
+        );
+        if failed {
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            assert!(e.notes[BR].iter().any(|s| s.contains(STORE)));
+            assert!(!functions(&a, 0).contains(&format!("{BR}/route")));
+            let ingress = run(&t, "10.20.20.10");
+            assert_eq!(
+                code(ingress.branches().next().unwrap().verdict),
+                Some(ReasonCode::NotCollected)
+            );
+        } else {
+            assert!(
+                functions(&a, 0).contains(&format!("{BR}/in/users")),
+                "{:?}",
+                functions(&a, 0)
+            );
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

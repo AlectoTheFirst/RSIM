@@ -433,6 +433,302 @@ fn pool_through_identity_session() {
     }
 }
 
+fn pooled_prefix_twin(on_reply: bool, both: bool) -> Twin {
+    pooled_translation(on_reply, both, "198.51.100.10", "192.0.2.0/24")
+}
+
+fn pooled_translation(on_reply: bool, both: bool, start: &str, target: &str) -> Twin {
+    use rsim_core::ObjectId;
+    use rsim_functions::{
+        DestinationNat, DeviceDelivery, NatAction, PortTranslation, Rule, SourceNat,
+    };
+
+    let mut b = TwinBuilder::new();
+    let r = pool_ingress(&mut b, false, start, "198.51.100.11", "out/lan");
+    b.add(r.egress("lan", EgressMode::Transparent, Some(("b/in/lan", None)), 6));
+    let server = Dev::new("b", generic_router());
+    b.add(server.ingress("lan", "vrf", 1));
+    b.add(server.vrf(&[], "session-lookup", 2));
+    b.add(server.session_lookup(if on_reply { "route" } else { "dnat" }));
+    let prefix = NatAction::TranslatePrefix {
+        prefix: pfx(target),
+        port: PortTranslation::Preserve,
+    };
+    if !on_reply {
+        b.add(DestinationNat {
+            meta: server.meta("dnat", 3, 3),
+            table: ObjectId::new("backend"),
+            ingress: vec![None],
+            rules: vec![
+                Rule::new(
+                    "backend",
+                    RulePredicate::exact(m_src_dst(&[], &["198.51.100.0/24"])),
+                    prefix,
+                )
+                .with_span(server.span(3, 3)),
+            ],
+            next: server.id("route"),
+        });
+    }
+    let local = if on_reply {
+        "198.51.100.10/31"
+    } else if both {
+        "192.0.2.10/31"
+    } else {
+        "192.0.2.10/32"
+    };
+    let mut route = server.routes(
+        "default",
+        &[
+            (local, RouteKind::Local, &[]),
+            (
+                "203.0.113.99/32",
+                RouteKind::Static,
+                &[("lan", None, "return")],
+            ),
+        ],
+        4,
+    );
+    route.local = Some(server.id("session-commit"));
+    b.add(route);
+    b.add(server.session_commit("deliver"));
+    b.add(DeviceDelivery {
+        meta: server.meta("deliver", 5, 5),
+    });
+    let mut lookup = server.session_lookup("out/lan");
+    lookup.meta = server.meta("return", 6, 6);
+    b.add(lookup);
+    let next = if on_reply { "c/in/lan" } else { "r/in/back" };
+    b.add(server.egress("lan", EgressMode::Transparent, Some((next, None)), 7));
+    if on_reply {
+        let c = Dev::new("c", generic_router());
+        b.add(c.ingress("lan", "vrf", 1));
+        b.add(c.vrf(&[], "session-lookup", 2));
+        b.add(c.session_lookup("route"));
+        b.add(c.routes(
+            "default",
+            &[(
+                "203.0.113.99/32",
+                RouteKind::Static,
+                &[("out", None, "snat")],
+            )],
+            3,
+        ));
+        b.add(SourceNat::new(
+            c.meta("snat", 4, 4),
+            ObjectId::new("reply"),
+            vec![(
+                None,
+                Rule::new(
+                    "reply",
+                    RulePredicate::exact(m_src_dst(&["198.51.100.0/24"], &[])),
+                    prefix,
+                ),
+            )],
+            c.id("session-commit"),
+        ));
+        b.add(c.session_commit("deliver"));
+        b.add(DeviceDelivery {
+            meta: c.meta("deliver", 5, 5),
+        });
+    } else {
+        b.add(r.ingress("back", "vrf-back", 7));
+        let mut vrf = r.vrf(&[], "return", 8);
+        vrf.meta = r.meta("vrf-back", 8, 8);
+        b.add(vrf);
+        let mut lookup = r.session_lookup("deliver");
+        lookup.meta = r.meta("return", 9, 9);
+        b.add(lookup);
+        b.add(DeviceDelivery {
+            meta: r.meta("deliver", 10, 10),
+        });
+    }
+    b.build().unwrap()
+}
+
+#[test]
+fn a_prefix_translation_after_a_pool_keeps_each_allocation() {
+    use rsim_core::AddrField;
+    let packet = udp("203.0.113.99", 40000, "203.0.113.1", 53);
+    let control = udp("203.0.113.99", 40000, "203.0.113.2", 53);
+    for both in [true, false] {
+        let t = pooled_prefix_twin(false, both);
+        let arena = t.arena(None);
+        let dns = PacketSet::single(&arena, &packet);
+        let other = PacketSet::single(&arena, &control);
+        for check_contract in [true, false] {
+            let exec = Executor::with_options(
+                &t,
+                ExecOptions {
+                    check_contract,
+                    ..Default::default()
+                },
+            );
+            let path = exec
+                .run(&Query::path(&t, &packet).with_ingress("r", "in"))
+                .unwrap();
+            if both {
+                assert_eq!(
+                    path.verdict(),
+                    Some(&Verdict::Deliver(Destination::Device("b".into())))
+                );
+            } else {
+                assert!(
+                    matches!(path.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
+                );
+            }
+            let mixed = exec
+                .run(&Query::set(dns.union(&other)).with_ingress("r", "in"))
+                .unwrap();
+            let part = mixed
+                .summary
+                .iter()
+                .find(|p| p.packets.copy_to(&arena) == dns)
+                .unwrap();
+            assert_eq!(Some(&part.summary), path.single_summary());
+            let inverse = exec
+                .run(&Query::path(&t, &control).with_ingress("r", "in"))
+                .unwrap();
+            assert!(
+                matches!(inverse.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute)
+            );
+            let unaffected = mixed
+                .summary
+                .iter()
+                .find(|p| p.packets.copy_to(&arena) == other)
+                .unwrap();
+            assert_eq!(Some(&unaffected.summary), inverse.single_summary());
+            for answer in [&path, &mixed] {
+                let mut hosts = BTreeSet::new();
+                for branch in answer
+                    .branches()
+                    .filter(|b| b.packets.project_original().copy_to(&arena) == dns)
+                {
+                    if matches!(branch.verdict, Verdict::Drop(_)) {
+                        assert!(!both);
+                        assert_eq!(
+                            branch.packets.single_address(AddrField::Dst),
+                            Some(ip("192.0.2.11"))
+                        );
+                        continue;
+                    }
+                    let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+                        panic!("missing reply");
+                    };
+                    let back = reply.branches().next().unwrap();
+                    assert_eq!(
+                        back.verdict,
+                        &Verdict::Deliver(Destination::Device("r".into()))
+                    );
+                    let restored = back
+                        .steps
+                        .iter()
+                        .find(|s| s.function == FunctionId::new("b/return"))
+                        .unwrap();
+                    for host in [10, 11] {
+                        let forward = branch
+                            .packets
+                            .intersects_prefix(AddrField::Dst, &pfx(&format!("192.0.2.{host}/32")));
+                        assert_eq!(
+                            restored.output.intersects_prefix(
+                                AddrField::Src,
+                                &pfx(&format!("198.51.100.{host}/32"))
+                            ),
+                            forward
+                        );
+                        if forward {
+                            hosts.insert(host);
+                        }
+                    }
+                    assert_eq!(
+                        back.packets.single_address(AddrField::Src),
+                        Some(ip("203.0.113.1"))
+                    );
+                    assert_eq!(
+                        back.packets.single_address(AddrField::Dst),
+                        Some(ip("203.0.113.99"))
+                    );
+                }
+                assert_eq!(
+                    hosts,
+                    if both {
+                        BTreeSet::from([10, 11])
+                    } else {
+                        BTreeSet::from([10])
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefix_that_overwrites_an_allocation_bit_keeps_both_reply_networks() {
+    use rsim_core::AddrField;
+    let t = pooled_translation(false, true, "198.51.100.8", "192.0.2.10/31");
+    let h = udp("203.0.113.99", 40000, "203.0.113.1", 53);
+    for q in [
+        Query::path(&t, &h),
+        Query::set(PacketSet::single(&t.arena(None), &h)),
+    ] {
+        let a = Executor::new(&t).run(&q.with_ingress("r", "in")).unwrap();
+        assert_eq!(
+            a.verdict(),
+            Some(&Verdict::Deliver(Destination::Device("b".into())))
+        );
+        let mut sources = BTreeSet::new();
+        for branch in a.branches() {
+            for dst in ["192.0.2.10/32", "192.0.2.11/32"] {
+                assert!(branch.packets.intersects_prefix(AddrField::Dst, &pfx(dst)));
+            }
+            let Some(ReplyResult::Ran(reply)) = a.reply_for(&branch) else {
+                panic!("missing reply");
+            };
+            let back = reply.branches().next().unwrap();
+            assert_eq!(
+                back.verdict,
+                &Verdict::Deliver(Destination::Device("r".into()))
+            );
+            let restored = back
+                .steps
+                .iter()
+                .find(|s| s.function == FunctionId::new("b/return"))
+                .unwrap();
+            for host in 8..=11 {
+                if restored
+                    .output
+                    .intersects_prefix(AddrField::Src, &pfx(&format!("198.51.100.{host}/32")))
+                {
+                    assert!(sources.insert(host));
+                }
+            }
+        }
+        assert_eq!(sources, BTreeSet::from([8, 9, 10, 11]));
+    }
+}
+
+#[test]
+fn a_source_nat_on_the_reply_of_a_pooled_flow_gives_an_answer() {
+    use rsim_core::AddrField;
+    let t = pooled_prefix_twin(true, true);
+    let packet = udp("203.0.113.99", 40000, "203.0.113.1", 53);
+    let answer = Executor::new(&t)
+        .run(&Query::path(&t, &packet).with_ingress("r", "in"))
+        .unwrap();
+    let branch = answer.branches().next().unwrap();
+    let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+        panic!("missing reply");
+    };
+    let back = reply.branches().next().unwrap();
+    assert_eq!(
+        back.verdict,
+        &Verdict::Deliver(Destination::Device("c".into()))
+    );
+    for host in ["192.0.2.10/32", "192.0.2.11/32"] {
+        assert!(back.packets.intersects_prefix(AddrField::Src, &pfx(host)));
+    }
+}
+
 fn pool_multicast(start: &str, end: &str, complementary: bool, independent: bool) -> Twin {
     use rsim_core::ObjectId;
     use rsim_functions::{ExitMark, NatAction, PortTranslation, Rule, RuleAction, SourceNat};

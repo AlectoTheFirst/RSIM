@@ -1293,6 +1293,98 @@ fn match_med_treats_none_as_zero() {
 }
 
 #[test]
+fn xr_as_path_operators_ignore_repeated_asns() {
+    let tokens = vec![Asn(10), Asn(20), Asn(30)];
+    for (term, expected) in [
+        (AsPathTerm::NeighborIs(tokens.clone()), [true, false, false]),
+        (
+            AsPathTerm::OriginatesFrom(tokens.clone()),
+            [true, false, false],
+        ),
+        (AsPathTerm::PassesThrough(tokens), [true, true, false]),
+    ] {
+        let line = AsPathLine {
+            seq: 10,
+            permit: true,
+            term,
+        };
+        for (path, want) in [
+            vec![10, 10, 10, 20, 20, 30, 30],
+            vec![40, 10, 20, 20, 30, 40],
+            vec![10, 20, 10, 30],
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                line.matches(&AsPath::sequence(&path)),
+                Some(want),
+                "{line:?} {path:?}"
+            );
+        }
+        assert_eq!(line.matches(&AsPath::sequence(&[10, 20, 30])), Some(true));
+        assert_eq!(line.matches(&AsPath::default()), Some(false));
+    }
+}
+
+#[test]
+fn frr_prepends_last_as_only_from_a_leading_as_sequence() {
+    use rsim_routing::bgp::{AsSegment, SegmentKind};
+
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let (mut speaker, mut peer) = process(Some(platform));
+        peer.export_policy = Some("LAST".into());
+        speaker.policy.policies.insert(
+            "LAST".into(),
+            route_map(
+                "LAST",
+                vec![clause(
+                    10,
+                    true,
+                    vec![],
+                    vec![SetAction::AsPathPrependLastAs(2)],
+                )],
+            ),
+        );
+        let apply = |path| {
+            let mut input = route();
+            input.as_path = path;
+            permitted(neighbor_policy(
+                &speaker,
+                &peer,
+                Direction::Export,
+                &key("198.51.100.0/24"),
+                &input,
+                speaker.profile().as_ref(),
+            ))
+            .as_path
+            .clone()
+        };
+        let ordinary = AsPath::sequence(&[64496, 64497]);
+        assert_eq!(
+            apply(ordinary.clone()).to_string(),
+            "64496 64496 64496 64497"
+        );
+        for kind in [
+            SegmentKind::Set,
+            SegmentKind::ConfedSet,
+            SegmentKind::ConfedSequence,
+        ] {
+            let mut path = ordinary.clone();
+            path.segments.insert(
+                0,
+                AsSegment {
+                    kind,
+                    asns: vec![Asn(64500), Asn(64501)],
+                },
+            );
+            assert_eq!(apply(path.clone()), path);
+        }
+        assert_eq!(apply(AsPath::default()), AsPath::default());
+    }
+}
+
+#[test]
 fn as_path_prepend_and_neighbor_is_and_prepend_last_as_respect_confed_segments() {
     let base = AsPath::sequence(&[64500, 64501]).prepend_confed(Asn(65101));
     let prepended = base.prepend(&[Asn(64499)]);
@@ -1328,6 +1420,61 @@ fn pattern_parse_preserves_leading_and_trailing_spaces() {
     assert!(p.is_match("65000 65001 65002"));
     assert!(!p.is_match("165001"));
     assert!(!p.is_match("65001"));
+}
+
+#[test]
+fn unhandled_terms_with_equal_text_in_two_clauses_are_separate_choices() {
+    let hidden = MatchTerm::Unhandled("match community <secret>".into());
+    let policy = route_map(
+        "RM",
+        vec![
+            clause(10, false, vec![hidden.clone()], vec![]),
+            clause(20, true, vec![hidden], vec![]),
+        ],
+    );
+    assert_eq!(
+        unknown_reason(&run(&lists(), &policy, "192.0.2.0/24", &route())),
+        Some(Reason::PolicyClauseNotEvaluated)
+    );
+}
+
+#[test]
+fn an_unread_as_path_length_after_a_prepend_has_a_new_match_choice() {
+    let length = MatchTerm::AsPathLength(Cmp::Eq, 3);
+    let policy = route_map(
+        "LEN",
+        vec![
+            clause(10, false, vec![length.clone()], vec![]),
+            Clause {
+                continue_to: Some(Continue::Next),
+                ..clause(
+                    20,
+                    true,
+                    vec![],
+                    vec![SetAction::AsPathPrepend(vec![Asn(64496)])],
+                )
+            },
+            clause(30, true, vec![length], vec![]),
+            Clause::new(40, false),
+        ],
+    );
+    let mut path = route();
+    path.as_path_known = false;
+    let apply = |reads| {
+        run_with(
+            &lists(),
+            &policy,
+            &key("198.51.100.0/24"),
+            &path,
+            reads,
+            Direction::Import,
+        )
+    };
+    assert_eq!(apply(MatchReads::Input), PolicyResult::Deny);
+    assert_eq!(
+        unknown_reason(&apply(MatchReads::Output)),
+        Some(Reason::PathAttributesNotCollected)
+    );
 }
 
 #[test]
@@ -1656,6 +1803,144 @@ fn xr_nested_neighbor_calls_read_unmodified_attributes_in_both_directions() {
         let mut denied = route();
         denied.med = Some(42);
         assert_eq!(run(&denied), PolicyResult::Deny);
+    }
+}
+
+#[test]
+fn frr_denies_after_on_match_next_when_a_later_clause_does_not_match() {
+    let miss = clause(
+        20,
+        true,
+        vec![MatchTerm::PrefixList(vec!["B".into()])],
+        vec![],
+    );
+    let prefix = key("192.0.2.0/24");
+    for platform in [
+        Platform::FrrTraditional,
+        Platform::FrrDatacenter,
+        Platform::Iosxe,
+    ] {
+        let (mut speaker, mut neighbor) = process(Some(platform));
+        speaker.policy = lists();
+        neighbor.import_policy = Some("MAP".into());
+        neighbor.export_policy = Some("MAP".into());
+        let retain = platform == Platform::Iosxe;
+        for (target, rest, allow) in [
+            (Continue::Next, vec![miss.clone()], retain),
+            (Continue::Seq(20), vec![miss.clone()], retain),
+            (Continue::Next, vec![], true),
+            (Continue::Seq(30), vec![miss.clone()], true),
+            (
+                Continue::Next,
+                vec![miss.clone(), Clause::new(30, true)],
+                true,
+            ),
+            (Continue::Next, vec![Clause::new(20, false)], false),
+        ] {
+            let first = Clause {
+                continue_to: Some(target),
+                ..clause(10, true, vec![], vec![SetAction::LocalPref(200)])
+            };
+            let clauses = std::iter::once(first).chain(rest).collect();
+            speaker
+                .policy
+                .policies
+                .insert("MAP".into(), route_map("MAP", clauses));
+            for direction in [Direction::Import, Direction::Export] {
+                let result = neighbor_policy(
+                    &speaker,
+                    &neighbor,
+                    direction,
+                    &prefix,
+                    &route(),
+                    speaker.profile().as_ref(),
+                );
+                if allow {
+                    assert_eq!(permitted(result).local_pref, Some(200));
+                } else {
+                    assert_eq!(
+                        result,
+                        PolicyResult::Deny,
+                        "{platform:?} {target:?} {direction:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn frr_continuation_filters_the_installed_path_and_its_export() {
+    use rsim_routing::bgp::{
+        Family, IgpRoute, IgpSource, RedistSource, Redistribution, install_candidates,
+    };
+
+    let mut lab = bgp_common::Lab::default();
+    let r = lab.router("r1", Platform::FrrDatacenter, 64496, "192.0.2.1");
+    r.policy = lists();
+    r.policy.policies.insert(
+        "MAP".into(),
+        route_map(
+            "MAP",
+            vec![
+                Clause {
+                    continue_to: Some(Continue::Next),
+                    ..Clause::new(10, true)
+                },
+                clause(
+                    20,
+                    true,
+                    vec![MatchTerm::PrefixList(vec!["B".into()])],
+                    vec![],
+                ),
+            ],
+        ),
+    );
+    r.redistributions.push(Redistribution {
+        family: Family::Ipv4Unicast,
+        source: RedistSource::Connected,
+        ospf_match: None,
+        policy: Some("MAP".into()),
+        metric: None,
+        spans: vec![],
+    });
+    lab.router("r2", Platform::Iosxe, 64497, "192.0.2.2");
+    lab.peer("r1", "192.0.2.1", "r2", "192.0.2.2");
+    for prefix in ["203.0.113.64/26", "198.51.100.0/26"] {
+        lab.seed("r1", "192.0.2.6", 64502, prefix, &[64502], None);
+    }
+    lab.neighbor_mut("r1", "192.0.2.6").import_policy = Some("MAP".into());
+    for prefix in ["203.0.113.128/26", "198.51.100.128/26"] {
+        lab.input.igp_routes.push(IgpRoute {
+            device: "r1".into(),
+            vrf: "default".into(),
+            prefix: pfx(prefix),
+            source: IgpSource::Connected,
+            metric: 0,
+            tag: None,
+            next_hop: None,
+            unknown: None,
+            spans: vec![],
+        });
+    }
+    for prefix in ["203.0.113.192/26", "198.51.100.192/26"] {
+        lab.originate("r1", prefix);
+    }
+    for network in &mut lab.proc("r1").networks {
+        network.policy = Some("MAP".into());
+    }
+    let result = lab.run();
+    let installed = install_candidates(&result, &lab.input.processes);
+    for device in ["r1", "r2"] {
+        let rows = &installed[&(device.to_string(), "default".to_string())];
+        assert!(rows.iter().any(|r| r.prefix == pfx("198.51.100.0/26")));
+        assert!(!rows.iter().any(|r| r.prefix == pfx("203.0.113.64/26")));
+        for denied in ["203.0.113.64/26", "203.0.113.128/26", "203.0.113.192/26"] {
+            assert!(bgp_common::state(&result, device, denied).is_none());
+        }
+        for accepted in ["198.51.100.0/26", "198.51.100.128/26", "198.51.100.192/26"] {
+            assert!(bgp_common::best(&result, device, accepted).is_some());
+        }
     }
 }
 

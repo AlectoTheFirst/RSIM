@@ -2880,3 +2880,216 @@ fn a_new_recursive_route_depends_on_a_possible_learned_backup() {
         }
     }
 }
+
+#[test]
+fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
+    for (mode, direct) in [
+        ("", true),
+        (" mode on", true),
+        (" mode active", false),
+        (" force mode passive", false),
+    ] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos { name, config, .. } = input else {
+                unreachable!()
+            };
+            let local = if !direct && name == "r2" {
+                " mode active"
+            } else {
+                mode
+            };
+            let mut cfg = std::str::from_utf8(config)
+                .unwrap()
+                .replace("channel-group 1\n", &format!("channel-group 1{local}\n"));
+            if name == "r1" {
+                cfg = cfg.replace(
+                    "interface port-channel1\n",
+                    "interface port-channel1\n  lacp min-links 2\n",
+                );
+            }
+            *config = cfg.into_bytes();
+        }
+        let base = assemble(inputs.clone());
+        assert_eq!(
+            base.channel_min_links
+                .get(&("r1".into(), "port-channel1".into()))
+                .copied(),
+            (!direct).then_some(2),
+            "{mode}"
+        );
+        assert_eq!(path(&run(&twin(base), "203.0.113.74")).0, ["r1", "r2"]);
+        let scenario = assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&["r1:Ethernet1/4"]),
+        )
+        .unwrap();
+        let t = twin(scenario);
+        let answer = run(&t, "203.0.113.74");
+        let want = if direct {
+            vec!["r1", "r2"]
+        } else {
+            vec!["r1", "r3", "r2"]
+        };
+        assert_eq!(path(&answer).0, want, "{mode}: {:?}", text(&answer));
+        assert_eq!(last_reason(&answer), LAN_EGRESS);
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+}
+
+#[test]
+fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far_end() {
+    let mut inputs = lag_inputs(&[1, 4]);
+    for input in inputs.iter_mut().take(2) {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let mut text = std::str::from_utf8(config)
+            .unwrap()
+            .replace("channel-group 1\n", "channel-group 1 mode active\n");
+        if name == "r2" {
+            text = text.replace(
+                "interface port-channel1\n",
+                "interface port-channel1\n  lacp min-links 2\n",
+            );
+        }
+        *config = text.into_bytes();
+        sections.insert("bundle_members".into(), (
+            b"Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      LACP      Eth1/1(P)    Eth1/4(P)\n".to_vec(),
+            format!("{name}/bundle_members"),
+        ));
+    }
+    let build = |cut: &[&str]| {
+        let (e, reused) = delta::held_scenario(
+            inputs.clone(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(cut),
+        )
+        .unwrap();
+        assert!(reused.is_some());
+        assert_eq!(
+            e.channel_min_links
+                .get(&("r2".into(), "port-channel1".into())),
+            Some(&2)
+        );
+        twin(e)
+    };
+    let before = run(&build(&[]), "203.0.113.74");
+    assert_eq!(path(&before).0, ["r1", "r2"]);
+    for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+        let rerouted = build(&[end]);
+        let forward = run(&rerouted, "203.0.113.74");
+        assert_eq!(path(&forward).0, ["r1", "r3", "r2"], "{:?}", text(&forward));
+        assert_eq!(last_reason(&forward), LAN_EGRESS);
+        let back = run_from(&rerouted, "r2", "203.0.113.74", "203.0.113.10");
+        assert_eq!(path(&back).0, ["r2", "r3", "r1"]);
+        assert_eq!(last_reason(&back), LAN_EGRESS);
+        let isolated = build(&[end, "r2:Ethernet1/2"]);
+        let failed = run(&isolated, "203.0.113.74");
+        assert_eq!(path(&failed).1, VerdictKind::Drop, "{:?}", text(&failed));
+        assert!(last_reason(&failed).contains("no route"));
+        assert_eq!(path(&run(&isolated, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+    delta::same_path(&before, &run(&build(&[]), "203.0.113.74"));
+}
+
+fn triangle_with_backup_cost(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
+    let mut devices = triangle::ospf_devices(true);
+    let r2 = &mut devices[1];
+    let address = "ip address 198.51.100.9/30\n  ip ospf cost ";
+    assert!(r2.config.contains(&format!("{address}10")));
+    r2.config = r2
+        .config
+        .replace(&format!("{address}10"), &format!("{address}{config_cost}"));
+    if advertised_cost == 1 {
+        // The transit networks of the other two routers no longer have equal costs.
+        devices[0].routes.retain(|(net, _, hop, _)| {
+            net != "198.51.100.8/30" || hop.as_deref() == Some("198.51.100.2")
+        });
+        devices[1].routes.retain(|(net, _, hop, _)| {
+            net != "198.51.100.4/30" || hop.as_deref() == Some("198.51.100.10")
+        });
+    }
+    let mut inputs = inputs_of(devices);
+    for (n, input) in (1..=3).zip(&mut inputs) {
+        let Input::Nxos { collected, .. } = input else {
+            unreachable!()
+        };
+        let mut ospf = collected_ospf(n, Lsdb::Same);
+        let lsa = ospf.databases[0]
+            .lsas
+            .values_mut()
+            .find(|l| l.adv_router == v4("192.0.2.2") && l.lsa_type == LsaType::Router)
+            .unwrap();
+        let Body::Router { links } = &mut lsa.body else {
+            unreachable!()
+        };
+        let link = links
+            .iter_mut()
+            .find(|l| l.data == Some(v4("198.51.100.9")))
+            .unwrap();
+        assert_eq!(link.kind, LinkKind::Transit);
+        link.metric = advertised_cost;
+        collected.ospf = Some(ospf);
+    }
+    inputs
+}
+
+#[test]
+fn the_ospf_winner_depends_on_the_cost_of_the_backup_path() {
+    for (cost, expected) in [(10, vec!["r1", "r3"]), (1, vec!["r1", "r2", "r3"])] {
+        let inputs = triangle_with_backup_cost(cost, cost);
+        let base = assemble(inputs.clone());
+        assert!(all_match(&base), "{:?}", guard_rows(&base));
+        assert_eq!(path(&run(&twin(base), "203.0.113.138")).0, ["r1", "r3"]);
+        let t = ospf_scenario(
+            inputs,
+            &[Layer::parse("ospf-cost r1:Ethernet1/2 12").unwrap()],
+        );
+        let a = run(&t, "203.0.113.138");
+        assert_eq!(path(&a).0, expected, "{:?}", text(&a));
+        assert_eq!(last_reason(&a), LAN_EGRESS);
+    }
+}
+
+#[test]
+fn a_matching_rib_cannot_settle_a_cost_change_when_the_backup_metric_differs() {
+    use rsim_core::RibGuardFlag;
+    let inputs = triangle_with_backup_cost(10, 1);
+    let base = assemble(inputs.clone());
+    let row = base.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.128/26")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Match);
+    assert!(guard_rows(&base).contains(&"r1 192.0.2.2 Differ".to_string()));
+    assert_eq!(path(&run(&twin(base), "203.0.113.138")).0, ["r1", "r3"]);
+    let t = ospf_scenario(
+        inputs,
+        &[Layer::parse("ospf-cost r1:Ethernet1/2 12").unwrap()],
+    );
+    let a = run(&t, "203.0.113.138");
+    let flags: Vec<_> = a
+        .branches()
+        .flat_map(|b| b.steps)
+        .map(|s| s.rib_guard)
+        .filter(|f| *f != RibGuardFlag::NotApplicable)
+        .collect();
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{flags:?} {:?}",
+        text(&a)
+    );
+    assert_eq!(flags, [RibGuardFlag::NotChecked]);
+    assert!(last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
+}

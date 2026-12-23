@@ -1303,6 +1303,43 @@ mod tests {
     }
 
     #[test]
+    fn vyos_on_match_next_requires_a_match_in_the_remaining_clauses() {
+        let (device, _) = lowered();
+        let process = &device.processes[0];
+        let address: IpAddr = "198.51.100.2".parse().unwrap();
+        let neighbor = &process.neighbors[&address];
+        let peer = Peer {
+            address: Some(address),
+            router_id: Some("198.51.100.2".parse().unwrap()),
+            asn: Asn(64501),
+            kind: SessionKind::Ebgp,
+        };
+        let key = RouteKey::unicast("203.0.113.64/26".parse().unwrap());
+        let mut path = BgpPath::new(peer, Some(address), AsPath::sequence(&[64502]));
+        let apply = |input: &BgpPath| {
+            rsim_routing::bgp::neighbor_policy(
+                process,
+                neighbor,
+                Direction::Import,
+                &key,
+                input,
+                process.profile().as_ref(),
+            )
+        };
+        assert_eq!(apply(&path), PolicyResult::Deny);
+        path.communities.insert("64500:100".parse().unwrap());
+        let PolicyResult::Permit(permitted) = apply(&path) else {
+            panic!("rule 30 permits a matching community");
+        };
+        assert_eq!(permitted.local_pref, Some(200));
+        assert!(
+            permitted
+                .communities
+                .contains(&"64500:200".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn a_route_map_with_on_match_next_sets_the_local_preference() {
         let (d, _) = lowered();
         let set = &d.processes[0].policy;
@@ -1417,6 +1454,31 @@ mod tests {
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         super::read(&doc.root, &bgp, "v1/config".into(), &mut read)
+    }
+
+    #[test]
+    fn vyos_expanded_community_lists_match_frr_well_known_names() {
+        let held = BTreeSet::from(["no-export".parse().unwrap()]);
+        for (pattern, matched) in [
+            ("^65535:65281$", false),
+            ("^no-export$", true),
+            ("^no-advertise$", false),
+            ("^64500:100$", false),
+        ] {
+            let cfg = CONFIG.replace(
+                "\"regex\": \"64500:100\"",
+                &format!("\"regex\": \"{pattern}\""),
+            );
+            let d = lowered_from(&cfg);
+            let keep = &d.processes[0].policy.community_lists["KEEP"];
+            assert_eq!(keep.permits(&held), Some(matched), "{pattern}");
+        }
+        let (d, _) = lowered();
+        let keep = &d.processes[0].policy.community_lists["KEEP"];
+        assert_eq!(
+            keep.permits(&BTreeSet::from(["64500:100".parse().unwrap()])),
+            Some(true)
+        );
     }
 
     #[test]

@@ -116,6 +116,127 @@ router bgp 64500
 }
 
 #[test]
+fn iosxe_template_precedence_takes_the_highest_sequence_number() {
+    use rsim_ingest::scenario::Layer;
+    use rsim_routing::bgp::{
+        Network, NetworkRoute, Offer, RouteKey, RouteState, export, network_offer,
+    };
+    use rsim_test_support::delta::held_scenario;
+    use std::collections::BTreeMap;
+
+    let injected = "external-route inject edge default 192.0.2.2 198.51.100.0/24 as-path 64501";
+    let rib = b"Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP
+
+Gateway of last resort is not set
+
+C    192.0.2.0/30 is directly connected, GigabitEthernet1
+L    192.0.2.1/32 is directly connected, GigabitEthernet1
+C    203.0.113.0/24 is directly connected, GigabitEthernet2
+L    203.0.113.1/32 is directly connected, GigabitEthernet2
+";
+    let low = "  inherit peer-policy LOW 10";
+    let high = "  inherit peer-policy HIGH 20";
+    for (a, b, own, winner) in [
+        (low, high, "", "HIGH"),
+        (high, low, "", "HIGH"),
+        (
+            "  inherit peer-policy LOW 20",
+            "  inherit peer-policy HIGH 10",
+            "",
+            "LOW",
+        ),
+        (low, high, "  route-map DIRECT in", "DIRECT"),
+    ] {
+        let config = format!(
+            "hostname edge
+interface GigabitEthernet1
+ ip address 192.0.2.1 255.255.255.252
+!
+interface GigabitEthernet2
+ ip address 203.0.113.1 255.255.255.0
+!
+router bgp 64500
+ bgp router-id 192.0.2.1
+ template peer-policy LOW
+  route-map LOW in
+  route-map LOW out
+ exit-peer-policy
+ template peer-policy HIGH
+  route-map HIGH in
+  route-map HIGH out
+ exit-peer-policy
+ template peer-policy BOTH
+{a}
+{b}
+{own}
+ exit-peer-policy
+ neighbor {PEER} remote-as 64501
+ address-family ipv4
+  neighbor {PEER} activate
+  neighbor {PEER} inherit peer-policy BOTH
+ exit-address-family
+!
+route-map LOW deny 10
+!
+route-map HIGH permit 10
+!
+route-map DIRECT deny 10
+!
+end
+"
+        );
+        let device = Input::Iosxe {
+            name: "edge".into(),
+            file: "edge/config".into(),
+            config: config.into_bytes(),
+            collected: Default::default(),
+            sections: BTreeMap::from([("rib".into(), (rib.to_vec(), "edge/rib".into()))]),
+        };
+        let (e, reuse) = held_scenario(
+            vec![device],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[Layer::parse(injected).unwrap()],
+        )
+        .unwrap();
+        assert!(reuse.is_some());
+        check(&e, true, Some(winner));
+        let build = e.bgp_routing.as_ref().unwrap();
+        let p = &build.input.processes[0];
+        let n = &p.neighbors[&PEER.parse::<std::net::IpAddr>().unwrap()];
+        let outbound = if winner == "LOW" { "LOW" } else { "HIGH" };
+        assert_eq!(e.bgp["edge"][0].policy_out.as_deref(), Some(outbound));
+        assert_eq!(n.export_policy.as_deref(), Some(outbound));
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let result = build.result.as_deref().unwrap().as_ref().unwrap();
+        let state = result.routes.route("edge", "default", &key);
+        if winner == "HIGH" {
+            assert!(
+                matches!(state.as_deref(), Some(RouteState::Selected(_))),
+                "{state:?}"
+            );
+        } else {
+            assert!(state.is_none(), "{state:?}");
+        }
+        let local = Network {
+            key: RouteKey::unicast("203.0.113.0/24".parse().unwrap()),
+            policy: None,
+            spans: vec![],
+        };
+        let Offer::Path(path) = network_offer(p, &local, NetworkRoute::Present { metric: Some(0) })
+        else {
+            panic!("the connected network must originate");
+        };
+        let sent = export(p, n, "192.0.2.1".parse().unwrap(), &local.key, &path);
+        if outbound == "HIGH" {
+            assert!(matches!(sent, Offer::Path(_)), "{sent:?}");
+        } else {
+            assert_eq!(sent, Offer::None);
+        }
+    }
+}
+
+#[test]
 fn iosxe_duplicate_activation_and_negation_preserve_the_effective_family() {
     for (last, active) in [("activate", true), ("no", false)] {
         let negation = if last == "no" { "no " } else { "" };

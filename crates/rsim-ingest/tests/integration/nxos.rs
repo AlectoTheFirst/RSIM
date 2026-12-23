@@ -296,6 +296,74 @@ fn no_secret_reaches_the_coverage_or_the_notes() {
 }
 
 #[test]
+fn ospfv3_esp_keys_are_absent_from_masked_lines_and_diagnostics() {
+    let safe = "encryption ipsec spi 444 esp aes 128";
+    for (scope, kind) in [
+        ("ospfv3 ", ""),
+        ("area 0.0.0.1 ", "0 "),
+        ("", "3 "),
+        ("area 1 virtual-link 192.0.2.1 ", "7 "),
+    ] {
+        let line = format!("{scope}{safe} {kind}FAKEESP authentication sha1 FAKEAUTH");
+        let masked = format!("{scope}{safe} <secret>");
+        assert_eq!(nxos::mask(&line), masked);
+        assert_eq!(
+            nxos::mask(&line.to_uppercase()),
+            format!("{} <secret>", format!("{scope}{safe}").to_uppercase())
+        );
+    }
+    assert_eq!(
+        nxos::mask("encryption ipsec spi 444 esp other 3 FAKEESP"),
+        "encryption ipsec spi 444 esp <secret>"
+    );
+    assert_eq!(nxos::mask("10 permit esp any any"), "10 permit esp any any");
+    let line = format!("  ospfv3 {safe} 7 FAKEESP authentication null");
+    let config = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace("interface Vlan30\n", &format!("interface Vlan30\n{line}\n"));
+    let n = line_of(&config, &line);
+    let masked = format!("ospfv3 {safe} <secret>");
+    let lines = rsim_ingest::mask::section_lines(
+        "nxos",
+        "config",
+        rsim_store::Format::Text,
+        config.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(lines[n as usize - 1], format!("  {masked}"));
+    let estate = estate_of(config.as_bytes(), collected());
+    let paths = estate.coverage["leaf1"].ranked();
+    assert!(paths.iter().any(|(path, _, _)| path.contains(&masked)));
+    assert!(has(&estate.notes["leaf1"], &masked));
+    for surface in [
+        lines.join("\n"),
+        format!("{paths:?}"),
+        format!("{:?}", estate.notes),
+        format!("{:?}", estate.unread),
+    ] {
+        assert!(!surface.contains("FAKEESP"));
+    }
+    let twin = estate.builder.build().unwrap();
+    let answer = run(
+        &twin,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    );
+    let (verdict, steps) = only(&answer);
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, &masked));
+    assert!(!has(&steps, "FAKEESP"));
+    assert!(
+        config_lines(&answer, "leaf1/acl-in/Vlan30")
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&n))
+    );
+}
+
+#[test]
 fn without_a_route_table_the_routing_protocols_are_unhandled() {
     let doc = nxos::read_text(CONFIG);
     let cov = classify(
@@ -384,6 +452,67 @@ fn the_acl_permits_and_the_interface_nat_translates_the_source() {
         53,
     ));
     assert!(has(&steps, "rule FROM30/30"));
+}
+
+#[test]
+fn the_nxos_acl_bounds_include_each_flag_and_keep_the_dscp_condition() {
+    let text = std::str::from_utf8(CONFIG).unwrap().replace(
+        "  20 permit tcp 192.0.2.128/26 any eq 443\n",
+        "  20 permit tcp 192.0.2.128/26 any ack rst dscp ef\n",
+    );
+    let t = estate_of(text.as_bytes(), collected())
+        .builder
+        .build()
+        .unwrap();
+    for (bits, dscp, expected) in [
+        (4, 46, VerdictKind::Unknown),
+        (16, 46, VerdictKind::Unknown),
+        (2, 46, VerdictKind::Drop),
+        (4, 0, VerdictKind::Drop),
+    ] {
+        let h = Header::request(ip("192.0.2.130"), ip("203.0.113.200"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(bits)
+            .with_dscp(dscp);
+        let answer = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("leaf1", "Vlan30")
+                    .without_reply(),
+            )
+            .unwrap();
+        let (kind, steps) = only(&answer);
+        assert_eq!(kind, expected);
+        assert!(has(&steps, "acl-in/Vlan30"));
+    }
+}
+
+#[test]
+fn an_absent_or_empty_nxos_acl_has_a_distinct_cause() {
+    for (extra, cause) in [
+        ("", "ACL MISSING does not exist"),
+        ("ip access-list MISSING\n", "ACL MISSING has no entry"),
+    ] {
+        let text = std::str::from_utf8(CONFIG)
+            .unwrap()
+            .replace("ip access-group FROM30 in", "ip access-group MISSING in");
+        let text = format!("{extra}{text}");
+        let t = estate_of(text.as_bytes(), collected())
+            .builder
+            .build()
+            .unwrap();
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Unknown);
+        assert!(has(&steps, cause));
+    }
 }
 
 #[test]

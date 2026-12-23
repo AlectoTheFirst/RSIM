@@ -7294,3 +7294,156 @@ fn bounded_imports_cannot_beat_an_equal_length_static_discard() {
         }
     }
 }
+
+#[test]
+fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
+    use rsim_ingest::control::SessionState;
+    let mut devices = xr_linked_inputs();
+    // x1 and x2 both default to x3. x3 learns x2's loopback over x1.
+    for (index, port, local, mac, peer, peer_mac, remote_port) in [
+        (1, 2, 9, 24, "x3", 41, 0),
+        (3, 0, 10, 41, "x1", 24, 2),
+        (3, 1, 13, 42, "x2", 33, 1),
+        (2, 1, 14, 33, "x3", 42, 1),
+    ] {
+        let Input::Iosxr {
+            name,
+            config,
+            sections,
+            ..
+        } = &mut devices[index]
+        else {
+            unreachable!()
+        };
+        let iface = format!("TenGigE0/0/0/{port}");
+        let mut text = std::str::from_utf8(config).unwrap().to_string();
+        if port == 1 {
+            text = text.replace("route-policy PASS\n", &format!("interface {iface}\n ipv4 address 198.51.100.{local} 255.255.255.252\n!\nroute-policy PASS\n"));
+        }
+        if index != 3 {
+            let gateway = if index == 1 { 10 } else { 13 };
+            text = text.replace("router bgp 64502\n", &format!("router static\n address-family ipv4 unicast\n  0.0.0.0/0 198.51.100.{gateway}\n !\n!\nrouter bgp 64502\n"));
+        }
+        *config = text.into_bytes();
+        for (section, data) in [
+            (
+                "interfaces",
+                format!(
+                    "{iface} is up, line protocol is up\n  Hardware is TenGigE, address is 0000.5e00.53{mac} (bia 0000.5e00.53{mac})\n  Internet address is 198.51.100.{local}/30\n  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n\n"
+                ),
+            ),
+            (
+                "lldp",
+                format!(
+                    "------------------------------------------------\nLocal Interface: {iface}\nChassis id: 0000.5e00.53{peer_mac}\nPort id: TenGigE0/0/0/{remote_port}\nSystem Name: {peer}\n\n"
+                ),
+            ),
+        ] {
+            sections
+                .entry(section.into())
+                .or_insert_with(|| (vec![], format!("{name}/{section}")))
+                .0
+                .extend(data.bytes());
+        }
+    }
+    let cut = ["link-down x1:TenGigE0/0/0/1"];
+    let check = |e: &Estate, expected| {
+        let rows: Vec<_> = e
+            .control
+            .sessions
+            .iter()
+            .filter(|s| {
+                matches!(
+                    (s.device.as_str(), s.far.as_deref()),
+                    ("x1", Some("x2")) | ("x2", Some("x1"))
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.state, expected, "{row:?}");
+        }
+        assert!(sessions(e).contains(&pair("x1", "x3")));
+        assert!(sessions(e).contains(&pair("n1", "x1")));
+    };
+    let base = assemble(devices.clone());
+    assert!(sessions(&base).contains(&pair("x1", "x2")));
+    assert!(installed(&base, "n1").contains(&"192.0.2.64/27".to_string()));
+    let down = scenario_of(devices.clone(), &BTreeMap::new(), &cut).unwrap();
+    let igp = &down.bgp_routing.as_ref().unwrap().igp;
+    for (name, peer) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+        assert_eq!(
+            igp[&pair(name, "default")]
+                .lookup(ip(peer))
+                .unwrap()
+                .0
+                .to_string(),
+            "0.0.0.0/0"
+        );
+    }
+    assert!(
+        igp[&pair("x3", "default")]
+            .lookup(ip("192.0.2.2"))
+            .is_none()
+    );
+    let advertised = |e: &Estate| {
+        let b = e.bgp_routing.as_ref().unwrap();
+        let r = b.result.as_deref().unwrap().as_ref().unwrap();
+        let key = rsim_routing::bgp::RouteKey::unicast("192.0.2.64/27".parse().unwrap());
+        ["x1", "n1"].map(|name| {
+            (
+                r.routes.route(name, "default", &key).is_some(),
+                installed(e, name).contains(&"192.0.2.64/27".to_string()),
+            )
+        })
+    };
+    assert_eq!(advertised(&base), [(true, true); 2]);
+    let rows = down.control.sessions.clone();
+    let pair_kept = sessions(&down).contains(&pair("x1", "x2"));
+    let exports = advertised(&down);
+    let (detail, _) = lookup(down, "n1", "Ethernet1/3", "192.0.2.70");
+    assert_eq!(
+        (pair_kept, exports),
+        (false, [(false, false); 2]),
+        "{detail} {rows:?}"
+    );
+    assert!(detail.contains("no route"), "{detail}");
+    check(
+        &scenario_of(devices.clone(), &BTreeMap::new(), &cut).unwrap(),
+        SessionState::Down,
+    );
+    let Input::Iosxr { config, .. } = &mut devices[3] else {
+        unreachable!()
+    };
+    *config = std::str::from_utf8(config).unwrap().replace("router bgp 64502\n", "router static\n address-family ipv4 unicast\n  192.0.2.2/32 198.51.100.14 250\n !\n!\nrouter bgp 64502\n").into_bytes();
+    let alternate = scenario_of(devices.clone(), &BTreeMap::new(), &cut).unwrap();
+    assert!(sessions(&alternate).contains(&pair("x1", "x2")));
+    assert!(
+        !alternate
+            .control
+            .sessions
+            .iter()
+            .any(|s| s.layer && s.state != SessionState::Up)
+    );
+    let Input::Iosxr { sections, .. } = &mut devices[2] else {
+        unreachable!()
+    };
+    let lldp = &mut sections.get_mut("lldp").unwrap().0;
+    *lldp = std::str::from_utf8(lldp)
+        .unwrap()
+        .replace(
+            "Port id: TenGigE0/0/0/1\nSystem Name: x3",
+            "Port id: TenGigE0/0/0/9\nSystem Name: x3",
+        )
+        .into_bytes();
+    let missing = scenario_of(devices, &BTreeMap::new(), &cut).unwrap();
+    check(&missing, SessionState::Unknown);
+    assert!(!sessions(&missing).contains(&pair("x1", "x2")));
+    assert!(
+        missing
+            .control
+            .sessions
+            .iter()
+            .any(|s| s.layer && s.cause.contains("transport"))
+    );
+}

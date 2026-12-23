@@ -4578,3 +4578,104 @@ fn unreadable_isolation_blocks_certainty_only_between_isolated_ports() {
         Some(Verdict::Exit(_))
     ));
 }
+
+#[test]
+fn an_unavailable_inventory_retains_only_previously_observed_devices() {
+    use rsim_store::{
+        Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+    };
+    use rsim_test_support::fixture_store::{Os, random};
+    let dir = std::env::temp_dir().join(format!("rsim-inventory-{}", u64::from_le_bytes(random())));
+    let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
+    let devices: [(&str,&str,&[u8],&str,&str);3]=[
+        ("unifi","devices",include_bytes!("../fixtures/unifi/devices.json"),"sw1","port/1"),
+        ("pve","network",include_bytes!("../fixtures/pve/network.json"),"pve/node/pve1","vmbr0"),
+        ("equinix","edge_devices",br#"[{"uuid":"d1","name":"ne1","status":"PROVISIONED","interfaces":[{"id":3,"name":"GE3","status":"ASSIGNED"}]}]"#,"equinix-ne-d1","GE3")
+    ];
+    for cycle in 1..=5 {
+        let mut writer = store.begin(cycle * 1000).unwrap();
+        for (vendor, section, data, _, _) in devices {
+            let (blob, status) = match cycle {
+                1 => (
+                    None,
+                    SectionStatus::Missing {
+                        error: "not reached".into(),
+                    },
+                ),
+                2 => (
+                    Some(store.put_blob(data, &mut Os).unwrap()),
+                    SectionStatus::Fresh,
+                ),
+                3 | 4 => (
+                    Some(store.put_blob(data, &mut Os).unwrap()),
+                    SectionStatus::Old {
+                        error: format!("read failed in cycle {cycle}"),
+                    },
+                ),
+                _ => (
+                    Some(store.put_blob(b"[]", &mut Os).unwrap()),
+                    SectionStatus::Fresh,
+                ),
+            };
+            writer
+                .add(DeviceUpdate {
+                    device: vendor.into(),
+                    vendor: vendor.into(),
+                    collected_at: cycle,
+                    sections: vec![SectionEntry {
+                        name: section.into(),
+                        command: section.into(),
+                        class: Class::Configuration,
+                        format: Format::Json,
+                        change_hash: blob,
+                        blob,
+                        status,
+                        collected_at: blob.map(|_| cycle.min(2)),
+                    }],
+                    tables: BTreeMap::new(),
+                    management_address: None,
+                    ssh_host_key: None,
+                    other_names: Vec::new(),
+                    ha: HaSetting::None,
+                })
+                .unwrap();
+        }
+        if let Some(update) = writer.prepare().unwrap() {
+            update.publish().unwrap();
+        }
+        let snapshot = store.latest().unwrap().unwrap();
+        let e = rsim_ingest::estate::build(&store, &snapshot).unwrap();
+        let twin = e.builder.build().unwrap();
+        for (vendor, _, _, child, port) in devices {
+            assert!(e.vendors.contains_key(vendor));
+            if matches!(cycle, 1 | 5) {
+                assert!(!e.vendors.contains_key(child));
+            }
+            if matches!(cycle, 3 | 4) {
+                assert_eq!(e.vendors.get(child).map(String::as_str), Some(vendor));
+                assert!(e.notes[child].iter().any(|note| note.contains("stale")));
+                let h = Header::request(
+                    "192.0.2.3".parse().unwrap(),
+                    "198.51.100.3".parse().unwrap(),
+                    PROTO_TCP,
+                )
+                .with_src_port(40000)
+                .with_dst_port(443);
+                let a = Executor::new(&twin)
+                    .run(
+                        &Query::path(&twin, &h)
+                            .with_ingress(child, port)
+                            .without_reply(),
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(a.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::NotCollected),
+                    "{child} {:?}",
+                    a.verdict()
+                );
+            }
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

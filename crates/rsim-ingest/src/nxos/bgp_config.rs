@@ -1643,6 +1643,36 @@ vrf context RED
     }
 
     #[test]
+    fn two_exact_match_lines_stay_distinct_unknown_terms() {
+        let config = "\
+route-map RM deny 10
+  match community FIRST_LIST exact-match
+route-map RM permit 20
+  match community SECOND_LIST exact-match
+";
+        for mask in [crate::nxos::mask as fn(&str) -> String, crate::iosxe::mask] {
+            for same in [false, true] {
+                let config = if same {
+                    config.replace("SECOND_LIST", "FIRST_LIST")
+                } else {
+                    config.to_string()
+                };
+                let doc = crate::stanza::read_indented(&config);
+                let set = policies(&doc, "n1/config".into(), &mask, &mut BTreeSet::new());
+                let result = run(&set, "RM", "203.0.113.0/24", &[64501]);
+                if same {
+                    assert_eq!(result, PolicyResult::Deny);
+                } else {
+                    assert!(matches!(result, PolicyResult::Unknown(_)));
+                }
+                let rendered = format!("{set:?} {result:?}");
+                assert!(rendered.contains("<secret>"));
+                assert!(!rendered.contains("FIRST_LIST") && !rendered.contains("SECOND_LIST"));
+            }
+        }
+    }
+
+    #[test]
     fn a_route_map_with_continue_sets_the_local_preference_and_reaches_its_target() {
         let (d, _) = lowered();
         let set = &d.processes[0].policy;

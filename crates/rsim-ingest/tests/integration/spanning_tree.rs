@@ -1307,3 +1307,138 @@ fn the_last_member_loss_cuts_one_logical_link() {
     gate(&path, "a/port/Port-channel1/stp-out");
     surviving.controls(false);
 }
+
+#[test]
+fn a_member_loss_applies_the_minimum_of_the_remote_bridge() {
+    let mut inputs = channel_inputs(true);
+    for input in &mut inputs {
+        if let Input::Iosxe { name, config, .. } = input
+            && name == "r"
+        {
+            *config = std::str::from_utf8(config)
+                .unwrap()
+                .replace(
+                    "interface Port-channel1\n",
+                    "interface Port-channel1\n port-channel min-links 2\n",
+                )
+                .into_bytes();
+        }
+    }
+    let build = build_on(inputs, true);
+    for device in ["a", "r"] {
+        let member = Layer::parse(&format!("link-down {device}:{}", port(3))).unwrap();
+        let changed = build(std::slice::from_ref(&member), false);
+        blocked_end(&changed, "a");
+        changed.controls(false);
+        // A-R is down. Cutting B-C leaves A-C as the only path.
+        let alternate = Layer::parse("link-down c:GigabitEthernet1/0/6").unwrap();
+        let cut = build(&[member, alternate], false);
+        let answer = cut.path(11, 13);
+        assert_eq!(
+            answer.single_summary().unwrap().kind(),
+            Some(VerdictKind::Deliver)
+        );
+        assert!(
+            !answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.function.as_str() == "a/port/Port-channel1/stp-out")
+        );
+    }
+}
+
+#[test]
+fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
+    let mut inputs = snapshot("rstp");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if matches!(name.as_str(), "d" | "e") {
+            continue;
+        }
+        *config = std::str::from_utf8(config).unwrap()
+            .replace("spanning-tree mode rstp", "spanning-tree mode mst\nspanning-tree mst configuration\n name LAB\n revision 1\n instance 1 vlan 10,20\n!")
+            .into_bytes();
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let text = std::str::from_utf8(tree)
+            .unwrap()
+            .replace("protocol rstp", "protocol mstp");
+        let (first, second) = text.split_once("VLAN0020").unwrap();
+        let mut body = first.replace("VLAN0010", "MST0");
+        for line in second.lines().filter(|l| l.starts_with("Gi1/0/2 ")) {
+            writeln!(body, "{line}").unwrap();
+        }
+        *tree = format!(
+            "{body}\n{}",
+            body.replace("MST0", "MST1").replace("32768", "32769")
+        )
+        .into_bytes();
+    }
+    let prune = Layer::Source(SourcePatch::MergeSnippet {
+        device: "a".into(),
+        section: "config".into(),
+        text: "interface GigabitEthernet1/0/5\n switchport trunk allowed vlan 10\n".into(),
+    });
+    let changed = build_on(inputs, false)(&[prune], false);
+    for (from, to) in [(21, 23), (23, 21)] {
+        let path = changed.path(from, to);
+        assert_eq!(
+            path.single_summary().unwrap().kind(),
+            Some(VerdictKind::Unknown)
+        );
+        assert!(path.replies.is_empty());
+        assert!(path.branches().flat_map(|b| b.steps).any(|s| s.reason.detail.contains("unsupported") && s.reason.detail.contains("MST")));
+    }
+    changed.island();
+}
+
+#[test]
+fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() {
+    use rsim_ingest::control::SessionState;
+    let mut inputs = routed_peers();
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input {
+            if name == "y" {
+                sections.remove("lldp");
+            } else if name == "c" {
+                let lldp = &mut sections.get_mut("lldp").unwrap().0;
+                let text = std::str::from_utf8(lldp).unwrap();
+                let (prefix, _) = text
+                    .split_once(
+                        "------------------------------------------------\nLocal Intf: Gi1/0/1\n",
+                    )
+                    .unwrap();
+                *lldp = format!(
+                    "{prefix}Total entries displayed: {}\n",
+                    prefix.matches("Local Intf").count()
+                )
+                .into_bytes();
+            }
+        }
+    }
+    let cut = [5, 4].map(|id| Layer::parse(&format!("link-down a:{}", port(id))).unwrap());
+    for layers in [&cut[..0], &cut[..1], &cut[..]] {
+        let e =
+            delta::assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert!(e.links.contains_key(&("x".into(), port(1))));
+        assert!(!e.links.contains_key(&("y".into(), port(1))));
+        assert!(
+            e.control.adjacencies.is_empty(),
+            "{:?}",
+            e.control.adjacencies
+        );
+        assert_eq!(e.control.sessions.len(), 2);
+        for peer in &e.control.sessions {
+            assert_eq!(peer.state, SessionState::Unknown, "{peer:?}");
+            assert!(peer.cause.contains("bridge path"));
+        }
+    }
+}

@@ -1301,6 +1301,94 @@ fn patch(path: &[&str], op: StanzaOp) -> Layer {
 }
 
 #[test]
+fn a_numbered_acl_entry_merged_into_an_acl_with_no_numbers_goes_by_its_number() {
+    let base = config_with(
+        " 10 deny   tcp any host 203.0.113.20 eq 22\n 20 permit tcp any host 203.0.113.20 eq 443\n 30 permit tcp any eq 443 host 203.0.113.20\n 40 permit tcp any eq 443 host 203.0.113.32\n",
+        " permit tcp any any eq 179\n deny ip any any\n",
+    );
+    let build = |text: &str, layers: &[Layer]| {
+        let inputs = vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: text.as_bytes().to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        }];
+        let (e, held) =
+            delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
+        assert!(held.is_some());
+        e.builder.build().unwrap()
+    };
+    let ingress = "GigabitEthernet0/0/4";
+    let query = |t: &Twin, port| run(t, ingress, "198.51.100.77", "198.51.100.6", port);
+    let insert = merge("ip access-list extended WAN2-IN\n 5 permit tcp any any eq 443\n");
+    let undo = merge("ip access-list extended WAN2-IN\n no 5\n");
+    let explicit = base.replace(
+        " permit tcp any any eq 179\n deny ip any any\n",
+        " 10 permit tcp any any eq 179\n 20 deny ip any any\n",
+    );
+    for text in [&base, &explicit] {
+        let initial = build(text, &[]);
+        assert_eq!(only(&query(&initial, 443)).0, VerdictKind::Drop);
+        let changed = build(text, std::slice::from_ref(&insert));
+        let function = changed
+            .function(&FunctionId::new(format!("edge1/acl-in/{ingress}")))
+            .unwrap();
+        let any: &dyn std::any::Any = function.as_ref();
+        let acl = any.downcast_ref::<rsim_functions::InterfaceAcl>().unwrap();
+        let mut order: Vec<_> = acl
+            .filter
+            .rules
+            .iter()
+            .map(|r| r.name.as_str())
+            .filter(|n| {
+                n.strip_prefix("WAN2-IN/")
+                    .is_some_and(|seq| seq.parse::<u64>().is_ok())
+            })
+            .collect();
+        order.dedup();
+        assert_eq!(order, ["WAN2-IN/5", "WAN2-IN/10", "WAN2-IN/20"]);
+        let web = query(&changed, 443);
+        assert_eq!(only(&web).0, VerdictKind::Deliver);
+        let steps = provenance(&web);
+        assert!(has(
+            &steps,
+            "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/5"
+        ));
+        assert!(has(&steps, "layer 1: merge-snippet edge1/config:281-281"));
+        for (port, rule, verdict) in [
+            (179, "WAN2-IN/10", VerdictKind::Deliver),
+            (22, "WAN2-IN/20", VerdictKind::Drop),
+        ] {
+            let a = query(&changed, port);
+            assert_eq!(only(&a).0, verdict);
+            assert!(has(&provenance(&a), rule));
+            let acl = "edge1/acl-in/GigabitEthernet0/0/4";
+            assert_eq!(spans_of(&a, acl), spans_of(&query(&initial, port), acl));
+        }
+        let restored = build(text, &[insert.clone(), undo.clone()]);
+        assert_eq!(
+            provenance(&query(&restored, 443)),
+            provenance(&query(&initial, 443))
+        );
+    }
+    let ambiguous = base.replace(" deny ip any any\n", " 10 deny ip any any\n");
+    let result = assemble_scenario(
+        vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: ambiguous.into_bytes(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        }],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[insert],
+    );
+    assert!(matches!(result, Err(e) if e.contains("unique increasing sequence")));
+}
+
+#[test]
 fn a_merged_snippet_and_a_patch_change_the_path_and_each_has_its_own_spans() {
     let flow = |t: &Twin, port: u16| {
         run(
@@ -1608,6 +1696,143 @@ fn the_wan_acl_uses_only_ip_conditions_for_later_fragments_of_a_permit() {
         ),
     ] {
         assert_wan_acl(&t, &h, expected);
+    }
+}
+
+#[test]
+fn two_old_form_flag_words_bound_the_match_by_each_flag() {
+    let rule = " 20 permit tcp any host 203.0.113.20 eq 443\n";
+    for flags in ["ack rst", "rst ack", "match-any +ack +rst"] {
+        let config = config_with(
+            rule,
+            &format!(" 20 permit tcp any host 203.0.113.20 {flags} dscp ef\n"),
+        );
+        let t = twin_of_config(&config);
+        for (bits, dscp, permits) in [
+            (16, 46, true),
+            (4, 46, true),
+            (20, 46, true),
+            (2, 46, false),
+            (4, 0, false),
+        ] {
+            let h = header("198.51.100.77", 40000, "203.0.113.20", 443)
+                .with_tcp_flags(bits)
+                .with_dscp(dscp);
+            assert_wan_acl(
+                &t,
+                &h,
+                if permits {
+                    "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/20"
+                } else {
+                    "denied, ACL edge1:acl:WAN2-IN default action"
+                },
+            );
+        }
+        let udp = Header::request(
+            ip("198.51.100.77"),
+            ip("203.0.113.20"),
+            rsim_core::PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_dscp(46);
+        assert_wan_acl(&t, &udp, "denied, ACL edge1:acl:WAN2-IN default action");
+    }
+    let t = twin_of_config(&config_with(
+        rule,
+        " 20 permit tcp any host 203.0.113.20 established syn\n",
+    ));
+    let h = header("198.51.100.77", 40000, "203.0.113.20", 443).with_tcp_flags(2);
+    let answer = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("edge1", "GigabitEthernet0/0/4")
+                .without_reply(),
+        )
+        .unwrap();
+    assert_eq!(only(&answer).0, VerdictKind::Unknown);
+    assert!(has(
+        &provenance(&answer),
+        "established with other TCP flags"
+    ));
+}
+
+#[test]
+fn a_later_fragment_needs_the_port_of_its_static_nat_binding() {
+    use rsim_core::{FieldValue, Fragment, PROTO_UDP, PacketSet};
+    let config = config_with(
+        "ip nat inside source static 192.0.2.220 203.0.113.20\n",
+        "ip nat inside source static tcp 192.0.2.220 80 203.0.113.20 8080\nip nat inside source static 192.0.2.219 203.0.113.21\n",
+    ).replace(" ip access-group WAN2-IN in\n", "");
+    let line = config
+        .lines()
+        .position(|l| l.contains("static tcp 192.0.2.220"))
+        .unwrap()
+        + 1;
+    let t = twin_of_config(&config);
+    for (ingress, hook, request, translation, address_only, plain) in [
+        (
+            "GigabitEthernet0/0/4",
+            "dnat",
+            header("198.51.100.77", 40000, "203.0.113.20", 8080),
+            "192.0.2.220",
+            header("198.51.100.77", 40000, "203.0.113.21", 8080),
+            "192.0.2.219",
+        ),
+        (
+            "GigabitEthernet0/0/5",
+            "snat",
+            header("192.0.2.220", 80, "198.51.100.77", 40000),
+            "203.0.113.20",
+            header("192.0.2.219", 80, "198.51.100.77", 40000),
+            "203.0.113.21",
+        ),
+    ] {
+        let query = |h: &Header| {
+            Executor::new(&t)
+                .run(
+                    &Query::path(&t, h)
+                        .with_ingress("edge1", ingress)
+                        .without_reply(),
+                )
+                .unwrap()
+        };
+        let mut first = request.clone();
+        first.fragment = FieldValue::Known(Fragment::First);
+        for h in [&request, &first] {
+            assert!(has(
+                &provenance(&query(h)),
+                &format!("{hook} translated to {translation}")
+            ));
+        }
+        let later = request.as_later_fragment();
+        for q in [
+            Query::path(&t, &later),
+            Query::set(PacketSet::single(&t.arena(None), &later)),
+        ] {
+            let answer = Executor::new(&t)
+                .run(&q.with_ingress("edge1", ingress).without_reply())
+                .unwrap();
+            let (verdict, steps) = only(&answer);
+            assert_eq!(verdict, VerdictKind::Unknown);
+            assert!(steps.last().unwrap().starts_with(&format!("edge1/{hook} ")));
+            assert!(has(&steps, "later fragment"));
+            assert!(has(&steps, "192.0.2.220"));
+            assert!(
+                spans_of(&answer, &format!("edge1/{hook}"))
+                    .contains(&format!("edge1/config:{line}-{line}"))
+            );
+        }
+        let mut udp = later;
+        udp.protocol = FieldValue::Known(PROTO_UDP);
+        assert!(has(
+            &provenance(&query(&udp)),
+            &format!("{hook} not translated")
+        ));
+        assert!(has(
+            &provenance(&query(&address_only.as_later_fragment())),
+            &format!("{hook} translated to {plain}")
+        ));
     }
 }
 

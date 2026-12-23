@@ -1752,6 +1752,43 @@ router bgp 64502
     }
 
     #[test]
+    fn two_masked_community_conditions_can_have_different_results() {
+        let config = "\
+route-policy RM
+  if community matches-any FIRST_LIST unsupported then
+    drop
+  endif
+  if community matches-any SECOND_LIST unsupported then
+    pass
+  endif
+end-policy
+";
+        for same in [false, true] {
+            let config = if same {
+                config.replace("SECOND_LIST", "FIRST_LIST")
+            } else {
+                config.to_string()
+            };
+            let doc = crate::stanza::read_indented(&config);
+            let set = policies(
+                &doc,
+                "x1/config".into(),
+                &crate::iosxr::mask,
+                &mut BTreeSet::new(),
+            );
+            let result = run(&set, "RM", "203.0.113.0/24", &[64501], &[]);
+            if same {
+                assert_eq!(result, PolicyResult::Deny);
+            } else {
+                assert!(matches!(result, PolicyResult::Unknown(_)));
+            }
+            let rendered = format!("{set:?} {result:?}");
+            assert!(rendered.contains("<secret>"));
+            assert!(!rendered.contains("FIRST_LIST") && !rendered.contains("SECOND_LIST"));
+        }
+    }
+
+    #[test]
     fn excessive_prepend_counts_and_nested_conditions_are_unhandled() {
         for line in [
             format!("prepend as-path 64502 {}", usize::MAX),
@@ -1778,6 +1815,63 @@ router bgp 64502
                 PolicyResult::Unknown(_)
             ));
         }
+    }
+
+    #[test]
+    fn ios_regex_community_element_matches_each_community_alone() {
+        let config = "\
+community-set KEEP
+  ios-regex '^64497:'
+end-set
+!
+route-policy ANY
+  if community matches-any KEEP then
+    pass
+  else
+    drop
+  endif
+end-policy
+!
+route-policy BOTH
+  if community matches-every (64496:5, ios-regex '^64497:') then
+    delete community in KEEP
+    pass
+  else
+    drop
+  endif
+end-policy
+!
+router bgp 64502
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        let set = &d.processes[0].policy;
+        let apply = |name, values: &[&str]| run(set, name, "203.0.113.0/24", &[64501], values);
+        for values in [["64496:5", "64497:1"], ["64497:1", "64496:5"]] {
+            assert!(matches!(apply("ANY", &values), PolicyResult::Permit(_)));
+            let PolicyResult::Permit(output) = apply("BOTH", &values) else {
+                panic!("both community specifications match");
+            };
+            assert_eq!(
+                output.communities,
+                BTreeSet::from([Community::new(64496, 5)])
+            );
+            let held = values.iter().map(|v| v.parse().unwrap()).collect();
+            assert_eq!(
+                CommunityLine::expanded(1, true, "^64497:").matches(&held),
+                Some(false)
+            );
+        }
+        assert!(matches!(
+            apply("ANY", &["64497:1"]),
+            PolicyResult::Permit(_)
+        ));
+        assert_eq!(apply("BOTH", &["64497:1"]), PolicyResult::Deny);
+        assert_eq!(apply("ANY", &["64496:5"]), PolicyResult::Deny);
+        assert_eq!(apply("ANY", &[]), PolicyResult::Deny);
     }
 
     #[test]
