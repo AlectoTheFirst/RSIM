@@ -1585,6 +1585,131 @@ mod tests {
         assert_eq!(d.processes[0].options.ebgp_requires_policy, Some(false));
     }
 
+    fn received(
+        policy: serde_json::Value,
+        prefix: &str,
+        values: &[&str],
+    ) -> rsim_routing::bgp::Offer {
+        let mut cfg: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        cfg["policy"] = policy;
+        let device = lowered_from(&cfg.to_string());
+        let process = &device.processes[0];
+        let address: IpAddr = "198.51.100.2".parse().unwrap();
+        let neighbor = &process.neighbors[&address];
+        let peer = Peer {
+            address: Some(address),
+            router_id: Some("198.51.100.2".parse().unwrap()),
+            asn: Asn(64501),
+            kind: SessionKind::Ebgp,
+        };
+        let sender = peer.router_id;
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let mut path = BgpPath::new(peer, Some(address), AsPath::sequence(&[64501]));
+        path.communities = values.iter().map(|v| v.parse().unwrap()).collect();
+        rsim_routing::bgp::receive(process, neighbor, sender, &key, &path)
+    }
+
+    #[test]
+    fn a_numbered_community_list_from_1_to_99_is_a_standard_list() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        for name in ["1", "50", "99", "100", "150", "KEEP"] {
+            let standard = matches!(name, "1" | "50" | "99");
+            let apply = |regex, held: &[&str]| {
+                let policy = json!({
+                    "community-list": {(name): {"rule": {"10": {
+                        "action": "permit", "regex": regex
+                    }}}},
+                    "route-map": {"IN": {"rule": {
+                        "10": {"action": "permit", "match": {"community": {"community-list": name}},
+                               "set": {"local-preference": "200"}},
+                        "20": {"action": "permit"}
+                    }}}
+                });
+                let Offer::Path(p) = received(policy, "203.0.113.0/24", held) else {
+                    panic!("list {name} has a permit fallback");
+                };
+                p.local_pref.unwrap_or(100)
+            };
+            assert_eq!(
+                apply("64500:10", &["64500:100"]),
+                if standard { 100 } else { 200 },
+                "{name}"
+            );
+            assert_eq!(apply("64500:10", &["64500:10"]), 200);
+            assert_eq!(apply("64500:10", &["64500:2"]), 100);
+            let held = ["64500:10", "64500:20", "64500:30"];
+            assert_eq!(
+                apply("64500:10 64500:30", &held),
+                if standard { 200 } else { 100 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_vyos_prefix_list_description_creates_an_empty_frr_list() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        let check = |lists| {
+            let policy = json!({
+                "prefix-list": lists,
+                "route-map": {"IN": {"rule": {"10": {
+                    "action": "permit", "match": {"ip": {"address": {"prefix-list": "LAN"}}}
+                }}}}
+            });
+            received(policy, "198.51.100.0/24", &[])
+        };
+        assert!(matches!(
+            check(json!({"LAN": {"description": "later"}})),
+            Offer::Path(_)
+        ));
+        assert!(matches!(check(json!({})), Offer::Unknown(_)));
+        let populated = json!({"LAN": {"description": "later", "rule": {
+            "10": {"action": "permit", "prefix": "203.0.113.0/24"}
+        }}});
+        assert_eq!(check(populated), Offer::None);
+        let invalid = json!({"LAN": {"description": "later", "rule": {
+            "10": {"action": "permit", "prefix": "invalid"}
+        }}});
+        assert!(matches!(check(invalid), Offer::Unknown(_)));
+    }
+
+    #[test]
+    fn a_set_community_with_2_values_is_lowered() {
+        use rsim_routing::bgp::Offer;
+        use serde_json::json;
+
+        let apply = |action| {
+            let policy = json!({"route-map": {"IN": {"rule": {"10": {
+                "action": "permit", "set": {"community": action}
+            }}}}});
+            received(policy, "203.0.113.0/24", &["64500:3"])
+        };
+        for (action, expected) in [
+            (json!({"add": ["64500:1", "64500:2"]}), vec![1, 2, 3]),
+            (json!({"replace": ["64500:1", "64500:2"]}), vec![1, 2]),
+            (json!({"add": "64500:1"}), vec![1, 3]),
+            (json!({"none": {}}), vec![]),
+        ] {
+            let Offer::Path(p) = apply(action) else {
+                panic!("known community action");
+            };
+            let wanted = expected
+                .into_iter()
+                .map(|n| Community::new(64500, n))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(p.communities, wanted);
+        }
+        for invalid in [
+            json!({"add": ["64500:1", {}]}),
+            json!({"replace": ["64500:2", "bad"]}),
+        ] {
+            assert!(matches!(apply(invalid), Offer::Unknown(_)));
+        }
+    }
+
     #[test]
     fn each_handled_node_is_read() {
         let doc = crate::stanza::read_json(CONFIG.as_bytes()).unwrap();

@@ -1945,6 +1945,97 @@ fn one_member_loss_invalidates_a_bandwidth_based_ospf_cost() {
 }
 
 #[test]
+fn a_reduced_channel_cannot_beat_a_shorter_ospf_path_for_any_positive_cost() {
+    let check = |t: &Twin| {
+        let route = t
+            .functions()
+            .find_map(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                let lookup = any.downcast_ref::<rsim_functions::RouteLookup>()?;
+                if lookup.meta.device.as_str() != "r1" {
+                    return None;
+                }
+                lookup
+                    .tables
+                    .get(&rsim_core::VrfId::new("default"))?
+                    .get(&"203.0.113.128/26".parse().unwrap())
+            })
+            .unwrap();
+        assert_eq!(route.kind.name(), "ospf");
+        assert_eq!(route.unknown_reason(), None);
+        let [hop] = route.next_hops() else {
+            panic!("{route:?}")
+        };
+        assert_eq!(hop.gateway, Some(ip("198.51.100.6")));
+        assert_eq!(hop.interface.as_str(), "Ethernet1/2");
+        // r1-r3 costs 10. r1-r2-r3 costs at least 1 + 10.
+        let local = run(t, "203.0.113.129");
+        assert_eq!(path(&local).0, ["r1", "r3"]);
+        assert_eq!(path(&local).1, VerdictKind::Deliver, "{:?}", text(&local));
+        let host = run(t, "203.0.113.138");
+        assert_eq!(path(&host).0, ["r1", "r3"]);
+        assert_eq!(last_reason(&host), LAN_EGRESS);
+        let back = run_from(t, "r3", "203.0.113.138", "203.0.113.1");
+        assert_eq!(path(&back).0, ["r3", "r1"]);
+        assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
+    };
+    for explicit in [false, true] {
+        let mut inputs = lag_inputs(&[1, 4]);
+        for input in inputs.iter_mut().take(2) {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            if !explicit {
+                *config = std::str::from_utf8(config)
+                    .unwrap()
+                    .replacen("  ip ospf cost 10\n", "", 1)
+                    .into_bytes();
+            }
+            let row = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"port-channel1","svi_bw":4_000_000,"state":"up","admin_state":"up"}
+            ]}});
+            sections.insert(
+                "interfaces".into(),
+                (row.to_string().into_bytes(), format!("{name}/interfaces")),
+            );
+        }
+        let base = assemble(inputs.clone());
+        let row = base.guard["r1"]
+            .iter()
+            .find(|r| r.prefix.to_string() == "203.0.113.128/26")
+            .unwrap();
+        assert_eq!(row.category, rsim_guard::Category::Match);
+        check(&twin(base));
+        for end in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+            let (e, reused) = delta::held_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[end]),
+            )
+            .unwrap();
+            assert!(reused.is_some());
+            let t = twin(e);
+            check(&t);
+            let affected = run(&t, "203.0.113.65");
+            let expected = if explicit {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Unknown
+            };
+            assert_eq!(path(&affected).1, expected, "{:?}", text(&affected));
+        }
+        check(&twin(assemble(inputs)));
+    }
+}
+
+#[test]
 fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interface_of_its_vlan() {
     // The sub-interface Ethernet1/4.100 carries the VLAN 10. The static
     // route of r1 to the LAN of r2 goes over it.
@@ -2891,7 +2982,13 @@ fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
     ] {
         let mut inputs = lag_inputs(&[1, 4]);
         for input in inputs.iter_mut().take(2) {
-            let Input::Nxos { name, config, .. } = input else {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
                 unreachable!()
             };
             let local = if !direct && name == "r2" {
@@ -2901,6 +2998,10 @@ fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
             };
             let mut cfg = std::str::from_utf8(config)
                 .unwrap()
+                .replace(
+                    "feature ospf\n",
+                    "feature ospf\nfeature lacp\nfeature lldp\n",
+                )
                 .replace("channel-group 1\n", &format!("channel-group 1{local}\n"));
             if name == "r1" {
                 cfg = cfg.replace(
@@ -2909,6 +3010,11 @@ fn nxos_lacp_min_links_does_not_apply_to_a_static_port_channel() {
                 );
             }
             *config = cfg.into_bytes();
+            let protocol = if direct { "NONE" } else { "LACP" };
+            sections.insert("bundle_members".into(), (
+                format!("Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n1     Po1(RU)     Eth      {protocol}      Eth1/1(P)    Eth1/4(P)\n").into_bytes(),
+                format!("{name}/bundle_members"),
+            ));
         }
         let base = assemble(inputs.clone());
         assert_eq!(
@@ -2954,6 +3060,10 @@ fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far
         };
         let mut text = std::str::from_utf8(config)
             .unwrap()
+            .replace(
+                "feature ospf\n",
+                "feature ospf\nfeature lacp\nfeature lldp\n",
+            )
             .replace("channel-group 1\n", "channel-group 1 mode active\n");
         if name == "r2" {
             text = text.replace(
@@ -3092,4 +3202,37 @@ fn a_matching_rib_cannot_settle_a_cost_change_when_the_backup_metric_differs() {
     );
     assert_eq!(flags, [RibGuardFlag::NotChecked]);
     assert!(last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn two_ospf_cost_edits_pick_the_cheaper_path_in_either_order() {
+    // All links start at 10. The final LAN adds 10 to either path.
+    // Lower r2's cost towards r3, then raise r1's direct cost towards r3.
+    let inputs = ospf_inputs(true, Lsdb::Same, &[1, 2, 3]);
+    let direct = vec!["r1", "r3"];
+    let via = vec!["r1", "r2", "r3"];
+    let cheap = "ospf-cost r2:Ethernet1/2 1";
+    let dear = "ospf-cost r1:Ethernet1/2 12";
+    let undo = "ospf-cost r2:Ethernet1/2 10";
+    for (edits, winner) in [
+        (vec![], &direct),
+        (vec![cheap], &direct),
+        (vec![dear], &direct),
+        (vec![dear, cheap], &via),
+        (vec![cheap, dear], &via),
+        (vec![cheap, dear, undo], &direct),
+        (vec![cheap, dear, undo, cheap], &via),
+    ] {
+        let layers = edits
+            .iter()
+            .map(|line| Layer::parse(line).unwrap())
+            .collect::<Vec<_>>();
+        let t = ospf_scenario(inputs.clone(), &layers);
+        let a = run(&t, "203.0.113.129");
+        assert_eq!(&path(&a).0, winner, "{edits:?} {:?}", text(&a));
+        assert_eq!(path(&a).1, VerdictKind::Deliver, "{edits:?} {:?}", text(&a));
+        let other = run(&t, "203.0.113.65");
+        assert_eq!(path(&other).0, ["r1", "r2"]);
+        assert_eq!(path(&other).1, VerdictKind::Deliver);
+    }
 }

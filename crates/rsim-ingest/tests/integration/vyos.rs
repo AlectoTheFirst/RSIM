@@ -2711,6 +2711,110 @@ mod twin {
     }
 
     #[test]
+    fn icmpv6_type_names_bound_the_firewall_rule_with_or_without_a_protocol() {
+        use rsim_ingest::estate::{Input, assemble};
+        use serde_json::json;
+        let src = "2001:db8:1::10";
+        let dst = "2001:db8:2::10";
+        for protocol in [None, Some("ipv6-icmp"), Some("icmpv6")] {
+            for (name, expected) in [
+                ("nd-neighbor-solicit", ReasonCode::Denied),
+                ("echo-request", ReasonCode::Permitted),
+                ("unrecognised", ReasonCode::UnhandledStanza),
+            ] {
+                let mut rule = json!({"action":"accept", "icmpv6":{"type-name":name}});
+                if let Some(p) = protocol {
+                    rule["protocol"] = json!(p);
+                }
+                let config = json!({
+                    "interfaces":{"ethernet":{
+                        "eth0":{"address":["2001:db8:1::1/64"]},
+                        "eth1":{"address":["2001:db8:2::1/64"]}
+                    }},
+                    "firewall":{
+                        "ipv6":{"name":{"A6-B6":{"default-action":"drop","rule":{"10":rule}}}},
+                        "zone":{
+                            "A":{"default-action":"drop","member":{"interface":["eth0"]}},
+                            "B":{"default-action":"drop","member":{"interface":["eth1"]},
+                                "from":{"A":{"firewall":{"ipv6-name":"A6-B6"}}}}
+                        }
+                    }
+                });
+                let estate = assemble(vec![Input::Vyos {
+                    name: "r1".into(),
+                    file: "r1/config".into(),
+                    config: serde_json::to_vec_pretty(&config).unwrap(),
+                    collected: Collected::default(),
+                }]);
+                let t = estate.builder.build().unwrap();
+                for h in [tcp(src, dst, 443), udp(src, dst, 53)] {
+                    let a = run(&t, "eth0", h);
+                    assert_eq!(step(&a, "r1/policy").1, ReasonCode::Denied);
+                    assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+                }
+                let mut h = Header::request(ip(src), ip(dst), rsim_core::PROTO_ICMPV6);
+                h.icmp_type = FieldValue::Known(128);
+                h.icmp_code = FieldValue::Known(0);
+                let a = run(&t, "eth0", h);
+                assert_eq!(step(&a, "r1/policy").1, expected, "{protocol:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_icmp_type_name_is_a_policy_route_option_but_has_no_nat_syntax() {
+        use rsim_ingest::{State, route_tables::RouteTables};
+        use serde_json::json;
+        let config = edited(|v| {
+            v["policy"]["route"]["PBR-LAN"]["rule"]["5"] =
+                json!({"icmp":{"type-name":"echo-request"},"set":{"table":"100"}});
+            for side in ["source", "destination"] {
+                v["nat"][side]["rule"]["5"] = json!({
+                    "protocol":"tcp", "icmp":{"type-name":"echo-request"},
+                    "destination":{"port":"8080"}, "translation":{"address":"192.0.2.50"}
+                });
+            }
+        });
+        let doc = read_json(&config).unwrap();
+        let table = vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc)));
+        assert_eq!(
+            table.state(&[
+                "policy",
+                "route",
+                "PBR-LAN",
+                "rule",
+                "5",
+                "icmp",
+                "type-name"
+            ]),
+            State::Handled
+        );
+        for side in ["source", "destination"] {
+            assert_eq!(
+                table.state(&["nat", side, "rule", "5", "icmp", "type-name"]),
+                State::Unhandled
+            );
+        }
+        let cfg = super::with_coverage(&config);
+        for rule in [&cfg.source_nat[0], &cfg.destination_nat[0]] {
+            assert_eq!(rule.unhandled, ["icmp"]);
+            assert!(rule.matches.icmp_type_name.is_none());
+        }
+        let t = build_covered(&config);
+        let src = "192.0.2.30";
+        let dst = "203.0.113.99";
+        let mut h = Header::request(ip(src), ip(dst), rsim_core::PROTO_ICMP);
+        h.icmp_type = FieldValue::Known(8);
+        h.icmp_code = FieldValue::Known(0);
+        let echo = run(&t, "eth0.10", h);
+        assert!(first(&echo).0.iter().any(|id| id == "r1/route-table-100"));
+        let unrelated = run(&t, "eth0.10", tcp(src, dst, 443));
+        assert_eq!(unrelated.verdict(), Some(&exit("pppoe0")));
+        let unsupported = run(&t, "eth0.10", tcp(src, dst, 8080));
+        assert_eq!(step(&unsupported, "r1/dnat").1, ReasonCode::UnhandledStanza);
+    }
+
+    #[test]
     fn the_icmp_type_name_selects_only_the_named_type() {
         let config = edited(|v| {
             v["firewall"]["global-options"]["state-policy"]
@@ -3041,6 +3145,170 @@ mod twin {
         let (path, v) = first(reply_of(&a));
         assert_eq!(path.last().map(String::as_str), Some("r1/filter-out"));
         assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn adding_prefix_dnat_after_a_vyos_pool_restores_each_reply_through_both_routers() {
+        use rsim_ingest::collected::LinkRow;
+        use rsim_ingest::estate::{Input, assemble};
+        use rsim_ingest::links::Neighbour;
+        use rsim_ingest::scenario::{Layer, SourcePatch, StanzaOp, Step};
+        use serde_json::json;
+        let public = "203.0.113.10";
+        let client = "203.0.113.99";
+        let edge = json!({
+            "system":{"host-name":"r1"},
+            "interfaces":{"ethernet":{
+                "eth0":{"address":["203.0.113.10/24"]},
+                "eth1":{"address":["10.0.0.1/30"]}
+            }},
+            "protocols":{"static":{"route":{"198.51.100.0/24":{"next-hop":{"10.0.0.2":{}}}}}},
+            "nat":{"destination":{"rule":{"20":{
+                "inbound-interface":{"name":"eth0"}, "protocol":"udp",
+                "destination":{"address":public,"port":"53"},
+                "translation":{"address":"198.51.100.10-198.51.100.11"}
+            }}}}
+        });
+        let backend = json!({
+            "system":{"host-name":"r2"},
+            "interfaces":{
+                "ethernet":{"eth0":{"address":["10.0.0.2/30"]}},
+                "dummy":{"dum0":{"address":["192.0.2.10/32","192.0.2.11/32"]}}
+            },
+            "protocols":{"static":{"route":{"203.0.113.0/24":{"next-hop":{"10.0.0.1":{}}}}}}
+        });
+        let mut inputs = Vec::new();
+        let r1 = ("r1", "eth1", "10.0.0.1", "00:00:5e:00:53:01");
+        let r2 = ("r2", "eth0", "10.0.0.2", "00:00:5e:00:53:02");
+        for ((name, port, _, mac), (peer, remote, gateway, far_mac), config) in
+            [(r1, r2, edge), (r2, r1, backend)]
+        {
+            let mut observed = Collected::default();
+            observed.links.push(LinkRow {
+                interface: port.into(),
+                mac: Some(mac.into()),
+                admin_up: Some(true),
+                oper_state: Some("UP".into()),
+                parent: None,
+                vlan: None,
+                span: row_span(name, "links", "a", 0),
+            });
+            observed.lldp = Some(Ok(vec![Neighbour {
+                port: port.into(),
+                name: Some(peer.into()),
+                remote_port: Some(remote.into()),
+                chassis: None,
+                port_mac: None,
+                span: row_span(name, "lldp", "b", 0),
+            }]));
+            observed.neighbours.push(NeighbourRow {
+                interface: port.into(),
+                ip: gateway.into(),
+                mac: Some(far_mac.into()),
+                state: Some("REACHABLE".into()),
+                span: row_span(name, "neighbours", "c", 0),
+            });
+            if name == "r1" {
+                observed.neighbours.push(neighbour(client, "eth0", 1));
+            }
+            inputs.push(Input::Vyos {
+                name: name.into(),
+                file: format!("{name}/config"),
+                config: serde_json::to_vec_pretty(&config).unwrap(),
+                collected: observed,
+            });
+        }
+        let add = Layer::Source(SourcePatch::MergeSnippet {
+            device: "r2".into(),
+            section: "config".into(),
+            text: json!({"nat":{"destination":{"rule":{"20":{
+                "inbound-interface":{"name":"eth0"},
+                "destination":{"address":"198.51.100.0/24"},
+                "translation":{"address":"192.0.2.0/24"}
+            }}}}})
+            .to_string(),
+        });
+        let undo = Layer::Source(SourcePatch::PatchStanza {
+            device: "r2".into(),
+            section: "config".into(),
+            path: vec![Step::new("nat")],
+            op: StanzaOp::Delete,
+        });
+        let snapshot = assemble(inputs.clone()).builder.build().unwrap();
+        let query = |t: &Twin, port| run(t, "eth0", udp(client, public, port));
+        let base = first(&query(&snapshot, 53));
+        assert_eq!(code(&base.1), Some(ReasonCode::NoRoute), "{base:?}");
+        let independent = first(&query(&snapshot, 54));
+        assert_eq!(
+            independent.1,
+            Verdict::Deliver(Destination::Device("r1".into()))
+        );
+        for layers in [
+            vec![],
+            vec![add.clone()],
+            vec![add.clone(), undo],
+            vec![add],
+        ] {
+            let (estate, held) = rsim_test_support::delta::held_scenario(
+                inputs.clone(),
+                &Default::default(),
+                &Default::default(),
+                &layers,
+            )
+            .unwrap();
+            assert!(held.is_some());
+            let twin = estate.builder.build().unwrap();
+            assert_eq!(first(&query(&twin, 54)), independent);
+            let a = query(&twin, 53);
+            if layers.len() != 1 {
+                assert_eq!(first(&a), base);
+                continue;
+            }
+            let (path, result) = first(&a);
+            assert_eq!(
+                result,
+                Verdict::Deliver(Destination::Device("r2".into())),
+                "{path:?}"
+            );
+            let branch = a.branches().next().unwrap();
+            let dnat = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r2/dnat")
+                .unwrap();
+            assert!(
+                dnat.provenance
+                    .iter()
+                    .any(|s| s.file.starts_with("layer 1: merge-snippet r2/config"))
+            );
+            let reply = reply_of(&a);
+            let back = reply.branches().next().unwrap();
+            let intermediate = back
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r2/snat")
+                .unwrap();
+            for host in [10, 11] {
+                assert!(dnat.output.intersects_prefix(
+                    rsim_core::AddrField::Dst,
+                    &format!("192.0.2.{host}/32").parse().unwrap()
+                ));
+                assert!(intermediate.output.intersects_prefix(
+                    rsim_core::AddrField::Src,
+                    &format!("198.51.100.{host}/32").parse().unwrap()
+                ));
+            }
+            let restored = back
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .unwrap();
+            let header = restored.output.witness().unwrap().current;
+            assert_eq!(header.src_ip, FieldValue::Known(ip(public)));
+            assert_eq!(header.dst_ip, FieldValue::Known(ip(client)));
+            assert_eq!(header.src_port, FieldValue::Known(53));
+            assert_eq!(header.dst_port, FieldValue::Known(40000));
+        }
     }
 
     #[test]

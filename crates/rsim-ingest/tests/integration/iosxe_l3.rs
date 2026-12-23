@@ -1758,6 +1758,51 @@ fn two_old_form_flag_words_bound_the_match_by_each_flag() {
 }
 
 #[test]
+fn a_trailing_deny_selects_the_next_nat_list_even_if_its_target_is_unavailable() {
+    let text = config_with(
+        "access-list 10 permit 192.0.2.250\n",
+        "access-list 10 permit 192.0.2.211\n",
+    );
+    let backup = "ip nat inside source list 10 interface GigabitEthernet0/0/3 overload";
+    let live = "ip nat inside source list 10 interface GigabitEthernet0/0/4 overload";
+    for (config, second) in [
+        (
+            text.replace(backup, live),
+            "snat translated to 198.51.100.6",
+        ),
+        (text, "snat config not supported"),
+    ] {
+        let t = twin_of_config(&config);
+        for protocol in [PROTO_TCP, rsim_core::PROTO_UDP] {
+            for (host, expected) in [
+                ("192.0.2.200", "snat translated to 203.0.113.32"),
+                ("192.0.2.211", second),
+                ("192.0.2.212", "snat not translated"),
+            ] {
+                let h = Header::request(ip(host), ip("198.51.100.77"), protocol)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress("edge1", "GigabitEthernet0/0/5")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let (_, steps) = only(&a);
+                assert!(has(&steps, expected), "{protocol} {host} {steps:#?}");
+                if host == "192.0.2.211" {
+                    let acl = line_of(&config, "access-list 10 permit 192.0.2.211");
+                    assert!(
+                        spans_of(&a, "edge1/snat").contains(&format!("edge1/config:{acl}-{acl}"))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_later_fragment_needs_the_port_of_its_static_nat_binding() {
     use rsim_core::{FieldValue, Fragment, PROTO_UDP, PacketSet};
     let config = config_with(

@@ -6586,6 +6586,113 @@ router bgp {asn}
 }
 
 #[test]
+fn vyos_on_match_next_filters_external_routes_on_a_held_and_fresh_twin() {
+    use serde_json::json;
+
+    let config = json!({
+        "interfaces": {"ethernet": {
+            "eth0": {"address": ["203.0.113.1/30"]},
+            "eth1": {"address": ["198.51.100.1/24"]}
+        }},
+        "policy": {
+            "prefix-list": {"ALLOWED": {"rule": {"10": {
+                "action": "permit", "prefix": "192.0.2.128/25"
+            }}}},
+            "route-map": {"FROM": {"rule": {
+                "10": {"action": "permit", "set": {"local-preference": "200"},
+                       "on-match": {"next": {}}},
+                "20": {"action": "permit", "match": {"ip": {"address": {"prefix-list": "ALLOWED"}}}}
+            }}}
+        },
+        "protocols": {"bgp": {
+            "system-as": "64501", "parameters": {"router-id": "198.51.100.1"},
+            "neighbor": {"203.0.113.2": {
+                "remote-as": "64499",
+                "address-family": {"ipv4-unicast": {"route-map": {"import": "FROM"}}}
+            }}
+        }}
+    });
+    let routes = [("203.0.113.0/30", "eth0"), ("198.51.100.0/24", "eth1")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (prefix, interface))| RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: "connected".into(),
+            selected: true,
+            next_hop: None,
+            interface: Some(interface.into()),
+            kind: None,
+            active: None,
+            span: row_span("v", "routes", "before", i as u64),
+            distance: None,
+            metric: None,
+        })
+        .collect();
+    let devices = vec![Input::Vyos {
+        name: "v".into(),
+        file: "v/config".into(),
+        config: config.to_string().into_bytes(),
+        collected: Collected {
+            routes,
+            ..Collected::default()
+        },
+    }];
+    let tables = BTreeMap::new();
+    let hashes = BTreeMap::from([(("v".into(), "config".into()), "original".into())]);
+    let snapshot = assemble(devices.clone());
+    assert!(installed(&snapshot, "v").is_empty());
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let inject = |prefix| {
+        Layer::parse(&format!(
+            "external-route inject v default 203.0.113.2 {prefix} as-path 64499"
+        ))
+        .unwrap()
+    };
+    let first = inject("192.0.2.0/25");
+    let other = inject("192.0.2.128/25");
+    let mut edited = config;
+    edited["policy"]["route-map"]["FROM"]["rule"]["10"]
+        .as_object_mut()
+        .unwrap()
+        .remove("on-match");
+    let stop = Layer::Source(SourcePatch::ReplaceSection {
+        device: "v".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: edited.to_string(),
+    });
+    for (layers, first_ok, other_ok) in [
+        (vec![], false, false),
+        (vec![first.clone(), other.clone()], false, true),
+        (vec![other.clone(), first.clone()], false, true),
+        (vec![stop, first.clone(), other.clone()], true, true),
+        (vec![first, other], false, true),
+        (vec![], false, false),
+    ] {
+        let full = estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, devices.clone(), &tables, &hashes, &layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        for (result, prefix, host, permitted) in [
+            (held, "192.0.2.0/25", "192.0.2.1", first_ok),
+            (full, "192.0.2.128/25", "192.0.2.129", other_ok),
+        ] {
+            let paths = installed(&result, "v");
+            assert_eq!(paths.contains(&prefix.to_string()), permitted, "{layers:?}");
+            let (detail, _) = lookup(result, "v", "eth1", host);
+            if permitted {
+                assert!(detail.contains("via 203.0.113.2"), "{layers:?} {detail}");
+            } else {
+                assert!(detail.contains("no route"), "{layers:?} {detail}");
+            }
+        }
+    }
+}
+
+#[test]
 fn vyos_graceful_shutdown_after_import_preserves_tags_and_recovers() {
     use rsim_core::{ReasonCode, Verdict};
     use rsim_routing::bgp::{Community, RouteKey, RouteState};
@@ -7295,9 +7402,7 @@ fn bounded_imports_cannot_beat_an_equal_length_static_discard() {
     }
 }
 
-#[test]
-fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
-    use rsim_ingest::control::SessionState;
+fn loopback_peers_with_covering_defaults(allow_default: bool) -> Vec<Input> {
     let mut devices = xr_linked_inputs();
     // x1 and x2 both default to x3. x3 learns x2's loopback over x1.
     for (index, port, local, mac, peer, peer_mac, remote_port) in [
@@ -7317,12 +7422,21 @@ fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
         };
         let iface = format!("TenGigE0/0/0/{port}");
         let mut text = std::str::from_utf8(config).unwrap().to_string();
+        let rib = &mut sections.get_mut("rib").unwrap().0;
         if port == 1 {
             text = text.replace("route-policy PASS\n", &format!("interface {iface}\n ipv4 address 198.51.100.{local} 255.255.255.252\n!\nroute-policy PASS\n"));
+            rib.extend(format!("C    198.51.100.12/30 is directly connected, 1d00h, {iface}\nL    198.51.100.{local}/32 is directly connected, 1d00h, {iface}\n").bytes());
         }
         if index != 3 {
             let gateway = if index == 1 { 10 } else { 13 };
             text = text.replace("router bgp 64502\n", &format!("router static\n address-family ipv4 unicast\n  0.0.0.0/0 198.51.100.{gateway}\n !\n!\nrouter bgp 64502\n"));
+            rib.extend(format!("S*   0.0.0.0/0 [1/0] via 198.51.100.{gateway}, 1d00h\n").bytes());
+            if allow_default {
+                text = text.replace(
+                    "router bgp 64502\n",
+                    "router bgp 64502\n nexthop resolution allow-default\n",
+                );
+            }
         }
         *config = text.into_bytes();
         for (section, data) in [
@@ -7346,6 +7460,59 @@ fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
                 .extend(data.bytes());
         }
     }
+    devices
+}
+
+fn loopback_exports(e: &Estate) -> [(bool, bool); 2] {
+    let b = e.bgp_routing.as_ref().unwrap();
+    let r = b.result.as_deref().unwrap().as_ref().unwrap();
+    let key = rsim_routing::bgp::RouteKey::unicast("192.0.2.64/27".parse().unwrap());
+    ["x1", "n1"].map(|name| {
+        (
+            r.routes.route(name, "default", &key).is_some(),
+            installed(e, name).contains(&"192.0.2.64/27".to_string()),
+        )
+    })
+}
+
+#[test]
+fn xr_default_resolution_does_not_keep_an_export_across_a_partition() {
+    // Cisco ASR 9000 IOS XR 6.4.x BGP commands, p. 78. Enable
+    // nexthop resolution allow-default before the physical loss.
+    let mut devices = loopback_peers_with_covering_defaults(true);
+    let base = assemble(devices.clone());
+    assert_eq!(loopback_exports(&base), [(true, true); 2]);
+    let (detail, _) = lookup(base, "n1", "Ethernet1/3", "192.0.2.70");
+    assert!(detail.contains("198.51.100.2"), "{detail}");
+    let cut = ["link-down x1:TenGigE0/0/0/1"];
+    let broken = scenario_of(devices.clone(), &BTreeMap::new(), &cut).unwrap();
+    let igp = &broken.bgp_routing.as_ref().unwrap().igp;
+    for (name, peer) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+        let table = &igp[&pair(name, "default")];
+        assert_eq!(table.lookup(ip(peer)).unwrap().0.len(), 0);
+        assert_eq!(table.through_default.other.allows(ip(peer)), Some(true));
+    }
+    let exports = loopback_exports(&broken);
+    let kept = sessions(&broken).contains(&pair("x1", "x2"));
+    let (detail, _) = lookup(broken, "n1", "Ethernet1/3", "192.0.2.70");
+    assert_eq!((kept, exports), (false, [(false, false); 2]), "{detail}");
+    assert!(detail.contains("no route"), "{detail}");
+    // The same defaults now lead to a usable path via x3.
+    let Input::Iosxr { config, .. } = &mut devices[3] else {
+        unreachable!()
+    };
+    *config = std::str::from_utf8(config).unwrap().replace("router bgp 64502\n", "router static\n address-family ipv4 unicast\n  192.0.2.2/32 198.51.100.14 250\n !\n!\nrouter bgp 64502\n").into_bytes();
+    let alternate = scenario_of(devices, &BTreeMap::new(), &cut).unwrap();
+    assert!(sessions(&alternate).contains(&pair("x1", "x2")));
+    assert_eq!(loopback_exports(&alternate), [(true, true); 2]);
+    let (detail, _) = lookup(alternate, "n1", "Ethernet1/3", "192.0.2.70");
+    assert!(detail.contains("198.51.100.2"), "{detail}");
+}
+
+#[test]
+fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
+    use rsim_ingest::control::SessionState;
+    let mut devices = loopback_peers_with_covering_defaults(false);
     let cut = ["link-down x1:TenGigE0/0/0/1"];
     let check = |e: &Estate, expected| {
         let rows: Vec<_> = e
@@ -7386,17 +7553,7 @@ fn the_defaults_of_partitioned_loopback_peers_must_reach_both_ends() {
             .lookup(ip("192.0.2.2"))
             .is_none()
     );
-    let advertised = |e: &Estate| {
-        let b = e.bgp_routing.as_ref().unwrap();
-        let r = b.result.as_deref().unwrap().as_ref().unwrap();
-        let key = rsim_routing::bgp::RouteKey::unicast("192.0.2.64/27".parse().unwrap());
-        ["x1", "n1"].map(|name| {
-            (
-                r.routes.route(name, "default", &key).is_some(),
-                installed(e, name).contains(&"192.0.2.64/27".to_string()),
-            )
-        })
-    };
+    let advertised = loopback_exports;
     assert_eq!(advertised(&base), [(true, true); 2]);
     let rows = down.control.sessions.clone();
     let pair_kept = sessions(&down).contains(&pair("x1", "x2"));
