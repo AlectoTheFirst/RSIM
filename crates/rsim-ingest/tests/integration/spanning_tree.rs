@@ -1106,6 +1106,23 @@ fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
 }
 
 #[test]
+fn a_member_loss_preserves_the_tree_with_an_explicit_channel_cost() {
+    let inputs = channel_inputs(true);
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let (after, _) =
+        delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[loss]).unwrap();
+    assert_eq!(after.spanning_tree.validated, 0);
+    assert_eq!(after.spanning_tree.unresolved, 0);
+    let twin = with_clients(after.builder, false);
+    let h = Header::request(addr(11), addr(13), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let answer = Executor::new(&twin).run(&Query::path(&twin, &h)).unwrap();
+    round_trip(&answer, 11, 13, &["a/mac", "c/mac"], &["c/mac", "a/mac"]);
+}
+
+#[test]
 fn the_last_member_loss_cuts_one_logical_link() {
     let inputs = channel_inputs(true);
     let build = build_on(inputs, true);

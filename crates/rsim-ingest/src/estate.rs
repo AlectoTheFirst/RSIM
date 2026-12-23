@@ -1506,6 +1506,31 @@ struct BaseParts {
 }
 
 impl BaseParts {
+    /// A cost change cannot move traffic on a routed link or on the only
+    /// bridge link between two otherwise isolated switches.
+    fn channel_cost_matters(&self, end: &SwitchPort, vlan: u16) -> bool {
+        if self.tree_base.configured_cost(end, vlan) {
+            return false;
+        }
+        let carries = |port: &SwitchPort| {
+            self.bridge_ports
+                .get(port)
+                .or_else(|| self.access_ports.get(port))
+                .is_some_and(|vs| vs.as_ref().is_none_or(|vs| vs.contains(&vlan)))
+        };
+        let other_link = |port: &SwitchPort| {
+            self.links
+                .range((port.0.clone(), String::new())..)
+                .take_while(|(p, _)| p.0 == port.0)
+                .any(|(p, peers)| p != port && carries(p) && peers.iter().any(carries))
+        };
+        self.links.get(end).is_some_and(|peers| {
+            peers.iter().any(|peer| {
+                carries(peer) && (peers.len() > 1 || other_link(end) || other_link(peer))
+            })
+        })
+    }
+
     /// The parts of a base pass, and its functions.
     fn of(e: Estate) -> (BaseParts, TwinBuilder) {
         let parts = BaseParts {
@@ -1978,9 +2003,14 @@ fn assemble_layers(
         disabled.contains_key(d) || downs.get(d).is_some_and(|ports| ports.contains(p))
     };
     for (end, vlans) in &base.bridge_ports {
-        // A surviving channel can have a different spanning tree cost.
         if let Some(&layer) = partial.get(end) {
-            stp.change(&end.0, vlans, true, layer);
+            let affected = vlans.as_ref().map(|vs| {
+                vs.iter()
+                    .copied()
+                    .filter(|&v| base.channel_cost_matters(end, v))
+                    .collect()
+            });
+            stp.change(&end.0, &affected, true, layer);
         }
         if gone(end)
             && base
