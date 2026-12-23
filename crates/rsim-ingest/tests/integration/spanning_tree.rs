@@ -596,6 +596,72 @@ L        198.51.100.{id}/32 is directly connected, {iface}\n"
 }
 
 #[test]
+fn a_static_route_between_bgp_loopbacks_needs_the_underlying_bridge() {
+    use rsim_ingest::control::SessionState;
+    let mut inputs = routed_peers();
+    for input in &mut inputs {
+        let Input::Iosxe { name, config, sections, .. } = input else { unreachable!() };
+        let (id, peer) = match name.as_str() {
+            "x" => (7, 8),
+            "y" => (8, 7),
+            _ => continue,
+        };
+        let iface = port(1);
+        *config = format!("hostname {name}
+ip routing
+interface {iface}
+ no switchport
+ ip address 198.51.100.{id} 255.255.255.0
+ no shutdown
+!
+interface Loopback0
+ ip address 192.0.2.{id} 255.255.255.255
+!
+ip route 192.0.2.{peer} 255.255.255.255 198.51.100.{peer}
+router bgp 64501
+ bgp router-id 192.0.2.{id}
+ neighbor 192.0.2.{peer} remote-as 64501
+ neighbor 192.0.2.{peer} update-source Loopback0
+!
+").into_bytes();
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!(
+            "Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.{id}/32\n  MTU 1514 bytes, BW 8000000 Kbit/sec, DLY 5000 usec,\n  Encapsulation LOOPBACK, loopback not set\n"
+        ).as_bytes());
+        sections.get_mut("rib_global").unwrap().0.extend_from_slice(format!(
+            "L        192.0.2.{id}/32 is directly connected, Loopback0\nS        192.0.2.{peer}/32 [1/0] via 198.51.100.{peer}\n"
+        ).as_bytes());
+    }
+    let cut = [5, 4].map(|p| Layer::parse(&format!("link-down a:{}", port(p))).unwrap());
+    let check = |inputs: &[Input], layers: &[Layer], loss: Option<SessionState>| {
+        let (e, held) = delta::held_scenario(inputs.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
+        assert!(held.is_some());
+        let b = e.bgp_routing.as_ref().unwrap();
+        for (device, peer) in [("x", 8), ("y", 7)] {
+            let (prefix, route) = b.igp[&(device.into(), "default".into())].lookup(addr(peer)).unwrap();
+            assert_eq!(prefix.len(), 32);
+            assert_eq!(route.kind, rsim_functions::RouteKind::Static);
+        }
+        assert_eq!(b.input.sessions.len(), usize::from(loss.is_none()), "{:?}", e.control.sessions);
+        if let Some(state) = loss {
+            assert_eq!(e.control.sessions.len(), 2);
+            for row in &e.control.sessions {
+                assert_eq!(row.state, state, "{row:?}");
+            }
+        }
+    };
+    check(&inputs, &[], None);
+    check(&inputs, &cut[..1], None);
+    check(&inputs, &cut, Some(SessionState::Down));
+    check(&inputs, &[], None);
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input && name == "c" {
+            sections.remove("spanning_tree");
+        }
+    }
+    check(&inputs, &cut, Some(SessionState::Unknown));
+}
+
+#[test]
 fn a_split_between_routed_ports_reaches_ospf_and_bgp() {
     use rsim_ingest::control::SessionState;
     let mut inputs = routed_peers();
