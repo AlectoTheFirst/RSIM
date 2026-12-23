@@ -1473,6 +1473,12 @@ fn a_static_ingress_replication_peer_with_no_peer_section_is_unknown() {
         ),
         (
             Some("Up"),
+            Some(r#"{"TABLE_nve_peers":{"ROW_nve_peers":[]}}"#),
+            Some(VerdictKind::Unknown),
+            "192.0.2.2 not in the NVE peers",
+        ),
+        (
+            Some("Up"),
             Some(
                 r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
             ),

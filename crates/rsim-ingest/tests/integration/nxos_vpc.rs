@@ -1498,3 +1498,56 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
         }
     }
 }
+
+#[test]
+fn a_vpc_loop_drop_cites_its_member_command_and_the_matching_peer_row() {
+    use rsim_core::SourceSpan;
+
+    for reversed in [false, true] {
+        let mut options = Opts::default();
+        if reversed {
+            options.b_up.reverse();
+        }
+        let peer_row = |port: &str| {
+            let at = options.b_up.iter().position(|p| *p == port).unwrap();
+            SourceSpan::row("vpcb/interfaces", u32::try_from(at + 1).unwrap())
+        };
+        let t = estate_with(&options).builder.build().unwrap();
+        let h = Header::request(ip("192.0.2.40"), ip("192.0.2.43"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("vpcb", "Vlan10")
+                    .without_reply(),
+            )
+            .unwrap();
+        let branch = a.branches().next().unwrap();
+        assert_eq!(branch.verdict.kind(), VerdictKind::Drop);
+        let step = branch
+            .steps
+            .iter()
+            .find(|step| step.function.as_str() == "vpca/vpc/loop/port-channel20")
+            .unwrap();
+        let proof = &step.provenance;
+        for (dev, ip) in [("vpca", "192.0.2.2"), ("vpcb", "192.0.2.3")] {
+            let config = leaf(dev, ip, &options);
+            let line = config.lines().position(|s| s.trim() == "vpc 20").unwrap();
+            assert!(
+                proof.contains(&SourceSpan::line(
+                    format!("{dev}/config"),
+                    u32::try_from(line + 1).unwrap()
+                )),
+                "{proof:?}"
+            );
+            assert!(
+                proof.contains(&SourceSpan::row(format!("{dev}/vpc"), 1)),
+                "{proof:?}"
+            );
+        }
+        assert!(proof.contains(&peer_row("port-channel20")), "{proof:?}");
+        assert!(!proof.contains(&peer_row("port-channel1")));
+        assert!(!proof.contains(&peer_row("Ethernet1/20")));
+    }
+}

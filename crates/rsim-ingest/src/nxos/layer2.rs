@@ -1750,6 +1750,17 @@ impl L<'_> {
         for v in missing {
             self.note(format!("VLAN {v} in the MAC table, not in the config"));
         }
+        // A vPC id, rather than the port-channel number, names the same
+        // member on both switches. Keep only the proof for this member.
+        let mut member_sources = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if matches!(i.vpc, Some(VpcPort::Member(_))) {
+                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
+                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
+                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
+                member_sources.insert(i.name.clone(), spans);
+            }
+        }
         // A frame from the peer link does not leave on a vPC member port,
         // unless the member port of that vPC is down on the peer: the vPC
         // loop avoidance rule. It has its own MAC lookup and flood.
@@ -1820,14 +1831,18 @@ impl L<'_> {
             for p in &blocked {
                 let f = format!("vpc/loop/{p}");
                 let span = SourceSpan::line(VPC_GUIDE, 7);
+                let mut sources = member_sources[p].clone();
+                if let Some(remote) = peer.up_sources.get(&members[p]) {
+                    sources.extend_from_slice(remote);
+                }
                 let rule = FRule::new(
                     "vPC loop avoidance",
                     RulePredicate::exact(Match::any()),
                     RuleAction::Deny,
                 )
-                .with_span(span.clone());
+                .with_span(span);
                 self.add(AclMatch {
-                    meta: self.meta(&f, vec![span]),
+                    meta: self.meta(&f, sources),
                     acl: ObjectId::new(format!("{}:vpc:loop", self.dev)),
                     rules: vec![rule],
                     default: RuleAction::Deny,
@@ -1917,6 +1932,17 @@ impl L<'_> {
             }));
         }
         if let Some(d) = &cfg.vpc_domain {
+            let up_sources: BTreeMap<_, _> = members
+                .iter()
+                .filter(|(p, _)| {
+                    !inactive.contains(p.as_str())
+                        && st
+                            .interfaces
+                            .get(*p)
+                            .is_some_and(|s| s.oper_up == Some(true) && s.admin_up == Some(true))
+                })
+                .map(|(p, n)| (*n, member_sources[p].clone()))
+                .collect();
             sum.vpc = Some(VpcSummary {
                 domain: d.id,
                 ok: vpc_ok,
@@ -1935,16 +1961,8 @@ impl L<'_> {
                     })
                     .map(|(_, n)| *n)
                     .collect(),
-                up: members
-                    .iter()
-                    .filter(|(p, _)| {
-                        let st = st.interfaces.get(*p);
-                        !inactive.contains(p.as_str())
-                            && st.and_then(|s| s.oper_up) == Some(true)
-                            && st.and_then(|s| s.admin_up) == Some(true)
-                    })
-                    .map(|(_, n)| *n)
-                    .collect(),
+                up: up_sources.keys().copied().collect(),
+                up_sources,
                 svi_macs: svis.iter().map(|(n, (_, m, _))| (n.clone(), *m)).collect(),
                 peer_link: peer_links.iter().next().cloned(),
             });

@@ -625,6 +625,11 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
     let mut l = L::new(device, file, profile, cfg);
+    for protocol in &st.neighbour_unread {
+        l.note(format!(
+            "section {protocol} not fully read, no link disproved by a missing row"
+        ));
+    }
     let (implicit, later) = super::profile::acl_profile(st.chassis_id.as_deref());
     l.acl6_implicit = implicit;
     l.nxos_later = Some(later);

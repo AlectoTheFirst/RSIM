@@ -139,8 +139,10 @@ pub struct State {
     pub vrrp_collected: bool,
     /// The ports with an LLDP or a CDP neighbour.
     pub neighbour_ports: BTreeSet<String>,
-    /// True if the LLDP or the CDP section is in the snapshot.
+    /// True if LLDP or CDP can contradict a peer by omission.
     pub neighbours_collected: bool,
+    /// Discovery sections that contain an unreadable table or row.
+    pub neighbour_unread: BTreeSet<&'static str>,
     pub neighbour_protocols: BTreeSet<&'static str>,
     /// The LLDP and CDP rows.
     pub neighbours: Vec<Neighbour>,
@@ -883,12 +885,28 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         ),
     ] {
         let Some((v, file)) = json(section) else {
+            if sections.contains_key(section) {
+                st.neighbour_unread.insert(section);
+            }
             continue;
         };
-        st.neighbours_collected = true;
-        st.neighbour_protocols.insert(section);
-        for (i, r) in rows(&v, table).iter().enumerate() {
+        let observed = if v.as_object().is_some_and(serde_json::Map::is_empty) {
+            &[][..]
+        } else if let Some(rs) = v
+            .get(format!("TABLE_{table}"))
+            .and_then(|t| t.get(format!("ROW_{table}")))
+            .and_then(Value::as_array)
+        {
+            rs.as_slice()
+        } else {
+            st.neighbour_unread.insert(section);
+            continue;
+        };
+        // One unreadable local port means that the missing reply on
+        // another port could be that row. Keep positive observations.
+        for (i, r) in observed.iter().enumerate() {
             let Some(p) = text(r, local) else {
+                st.neighbour_unread.insert(section);
                 continue;
             };
             let port = names.resolve(p);
@@ -902,6 +920,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                 chassis: chassis.and_then(|k| text(r, k)).and_then(mac),
                 span: line(file, i),
             });
+        }
+        if !st.neighbour_unread.contains(section) {
+            st.neighbours_collected = true;
+            st.neighbour_protocols.insert(section);
         }
     }
     if let Some((v, file)) = json("vpc") {
@@ -1061,6 +1083,39 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nxos_show_interface_bandwidth_is_in_kbit_per_second_for_both_pathcost_methods() {
+        // Nexus 9000 NX-OS 9.3(x), Configuring Rapid PVST+, table 10.
+        for (rate, short, long) in [
+            (10_000, Some(100), 2_000_000),
+            (100_000, Some(19), 200_000),
+            (1_000_000, Some(4), 20_000),
+            (10_000_000, Some(2), 2_000),
+            (20_000_000, None, 1_000),
+            (40_000_000, Some(1), 500),
+            (100_000_000, Some(1), 200),
+            (400_000_000, Some(1), 50),
+        ] {
+            let json = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"Ethernet1/1", "eth_bw": rate},
+                {"interface":"port-channel1", "eth_bw": rate.to_string()}
+            ]}});
+            let sections = std::collections::BTreeMap::from([(
+                "interfaces".into(),
+                (json.to_string().into_bytes(), "leaf/interfaces".into()),
+            )]);
+            let bandwidths = super::interface_bandwidths(&sections);
+            for name in ["Ethernet1/1", "port-channel1"] {
+                let measured = super::ChannelRate {
+                    kbps: bandwidths[name],
+                    spans: vec![],
+                };
+                assert_eq!(measured.path_cost(false), short, "{name} {rate}");
+                assert_eq!(measured.path_cost(true), Some(long), "{name} {rate}");
+            }
+        }
+    }
+
     #[test]
     fn scope_bad_source() {
         let row = |vrf: &str, source: &str| serde_json::json!({"vrf-name":vrf,"TABLE_one_route":{"ROW_one_route":[{"source-addr":source,"group-addr":"233.252.0.20/32","route-iif":"Ethernet1/49","TABLE_oif":{"ROW_oif":[]}}]}});

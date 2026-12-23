@@ -94,6 +94,8 @@ pub struct Interface {
     pub fhrp_unread: Vec<(&'static str, Lines)>,
     /// The vPC role of a port channel.
     pub vpc: Option<VpcPort>,
+    /// The command that assigns the vPC role, within the interface stanza.
+    pub vpc_lines: Option<Lines>,
     /// True with `ip forward`: the interface routes with no address of its
     /// own, for example the SVI of a layer 3 VNI.
     pub ip_forward: bool,
@@ -1067,11 +1069,15 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             }
             ["vpc", "peer-link"] => {
                 i.vpc = Some(VpcPort::PeerLink);
+                i.vpc_lines = Some(lines);
                 true
             }
             ["vpc", n] => {
                 match n.parse() {
-                    Ok(n) => i.vpc = Some(VpcPort::Member(n)),
+                    Ok(n) => {
+                        i.vpc = Some(VpcPort::Member(n));
+                        i.vpc_lines = Some(lines);
+                    }
                     Err(_) => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true

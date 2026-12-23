@@ -1411,3 +1411,30 @@ async fn an_old_nxos_lldp_table_cannot_override_the_current_member_cables() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn disabled_nxos_discovery_is_absent_and_a_malformed_reply_does_not_replace_an_empty_table() {
+    let mut e = env();
+    for (i, body) in [
+        "Note: LLDP not enabled.\n",
+        "% LLDP is not enabled\n",
+        r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[]}}"#,
+        r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":9}}"#,
+        &fixture("lldp.json"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set(&e.t, "lldp", body);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap();
+        let state = status(&e, "lldp");
+        match i {
+            0 | 1 => assert!(matches!(state, SectionStatus::Absent { .. }), "{state:?}"),
+            3 => assert!(matches!(state, SectionStatus::Old { .. }), "{state:?}"),
+            _ => assert_eq!(state, SectionStatus::Fresh),
+        }
+        assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+        assert_eq!(rows(&e, &LINKS).len(), 3);
+    }
+}

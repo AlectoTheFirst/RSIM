@@ -4743,3 +4743,21 @@ interface GigabitEthernet0/0/2
         }
     }
 }
+
+#[test]
+fn iosxe_lldp_disabled_and_empty_differ_even_with_a_cdp_table() {
+    for (reply, comparable) in [
+        ("% LLDP is not enabled\n", false),
+        ("Total entries displayed: 0\n", true),
+    ] {
+        let mut sections = fixtures("edge1", "");
+        sections.insert(
+            "lldp".into(),
+            (reply.as_bytes().to_vec(), "edge1/lldp".into()),
+        );
+        let sum = summary_of("edge1", EDGE1, &sections);
+        assert!(sum.neighbour_protocols.contains("cdp"));
+        assert_eq!(sum.neighbour_protocols.contains("lldp"), comparable);
+        assert!(sum.neighbours.iter().all(|n| !n.span.file.contains("lldp")));
+    }
+}

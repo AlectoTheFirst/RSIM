@@ -8502,6 +8502,8 @@ impl States {
                 &[
                     ("bundle_members", unread(&s.bundles)),
                     ("spanning_tree", s.stp_unread.is_some()),
+                    ("lldp", s.neighbour_unread.contains("lldp")),
+                    ("cdp", s.neighbour_unread.contains("cdp")),
                     ("vlans", unread(&s.vlan_ports)),
                     ("nve_peers", unread(&s.nve_peers)),
                     ("nve_vnis", unread(&s.nve_vnis)),

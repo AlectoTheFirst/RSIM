@@ -649,8 +649,34 @@ fn shape(section: &mut RawSection) {
         section.result = Err(TransportError::NotFound(CDP_OFF.into()));
         return;
     }
+    if section.spec.name == "lldp"
+        && matches!(
+            text.trim_end_matches('.'),
+            "% LLDP is not enabled" | "Note: LLDP not enabled"
+        )
+    {
+        section.result = Err(TransportError::NotFound("LLDP not enabled".into()));
+        return;
+    }
     if let Ok(mut v) = serde_json::from_str::<Value>(text) {
         rows_as_lists(&mut v);
+        let discovery = match section.spec.name {
+            "lldp" => Some("nbor_detail"),
+            "cdp" => Some("cdp_neighbor_brief_info"),
+            _ => None,
+        };
+        if let Some(table) = discovery
+            && !v.as_object().is_some_and(serde_json::Map::is_empty)
+            && !v
+                .get(format!("TABLE_{table}"))
+                .and_then(|t| t.get(format!("ROW_{table}")))
+                .is_some_and(Value::is_array)
+        {
+            // A malformed container cannot contradict a link. Keep a
+            // valid array, even if individual rows need diagnostics.
+            section.result = Err(TransportError::Command(format!("unreadable ROW_{table}")));
+            return;
+        }
         // A malformed container can disappear under the keep list.
         if (matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err())
             || (section.spec.name == "mac_table" && rib_rows(&v, "mac_address").is_err())

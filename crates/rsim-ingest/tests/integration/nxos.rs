@@ -5673,3 +5673,24 @@ fn a_tcp_publication_on_8080_reaches_80_and_restores_the_reply_tuple() {
     assert!(has(&steps, "dnat not translated"), "{steps:#?}");
     assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
 }
+
+#[test]
+fn an_unread_nxos_lldp_row_does_not_refute_an_independently_reported_link() {
+    let one = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[{"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/1"}]}}"#;
+    let partial = one.replace("]}}", r#",{"sys_name":"leaf1","port_id":"Ethernet1/2"}]}}"#);
+    for (lldp, complete) in [(one, true), (partial.as_str(), false)] {
+        let e = two_switches(lldp, &[]);
+        let has_port = |port: &str| e.links.contains_key(&("leaf2".into(), port.into()));
+        assert!(has_port("port-channel20"), "{:?}", e.notes);
+        assert_eq!(has_port("Ethernet1/50"), !complete, "{:?}", e.notes);
+        assert_eq!(
+            e.unread_sections
+                .get("leaf2")
+                .is_some_and(|s| s.contains("lldp")),
+            !complete
+        );
+        if !complete {
+            assert!(has(&e.notes["leaf2"], "section lldp not fully read"));
+        }
+    }
+}

@@ -709,7 +709,7 @@ mod path_summary_tests {
             let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
             let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
             let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
-            assert_eq!(a.branches().nth(1024).unwrap().end.verdict.kind(), kind);
+            assert_eq!(a.branches().nth(1024).unwrap().verdict.kind(), kind);
             let rendered = AnswerJson::new(&a);
             assert_eq!(rendered.branches_cut.unwrap().listed, 1024);
             assert_eq!(rendered.branches_cut.unwrap().total, 1025);

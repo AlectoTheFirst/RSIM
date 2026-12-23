@@ -723,6 +723,8 @@ pub struct VpcSummary {
     pub down: BTreeSet<u32>,
     /// The vPC ids whose member port channel is up.
     pub up: BTreeSet<u32>,
+    /// The member command and observations proving each active vPC.
+    pub up_sources: BTreeMap<u32, Vec<SourceSpan>>,
     /// The MAC of each SVI.
     pub svi_macs: BTreeMap<String, Mac>,
     /// The peer-link port channel.
@@ -736,6 +738,8 @@ pub struct VpcPeer {
     pub down: BTreeSet<u32>,
     /// The vPC ids whose member port channel is up on the peer.
     pub up: BTreeSet<u32>,
+    /// Peer-side evidence by vPC id, independent of the local port name.
+    pub up_sources: BTreeMap<u32, Vec<SourceSpan>>,
     /// The MAC of each SVI of the peer.
     pub svi_macs: BTreeMap<String, Mac>,
 }
@@ -2354,6 +2358,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         out.devices.entry(a.clone()).or_default().vpc_peer = Some(VpcPeer {
             down: v.down.clone(),
             up: v.up.clone(),
+            up_sources: v.up_sources.clone(),
             svi_macs: v.svi_macs.clone(),
         });
     }
