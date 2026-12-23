@@ -2597,6 +2597,125 @@ mod twin {
     }
 
     #[test]
+    fn a_zone_with_the_interface_leaf_of_vyos_1_4_has_its_members() {
+        use rsim_ingest::estate::{Input, assemble};
+        use rsim_ingest::scenario::{Layer, SourcePatch, StanzaOp, Step};
+        use serde_json::json;
+        let config = json!({
+            "interfaces":{"ethernet":{
+                "eth0":{"address":["192.0.2.1/24","2001:db8:1::1/64"]},
+                "eth1":{"address":["198.51.100.1/24","2001:db8:2::1/64"]}
+            }},
+            "firewall":{
+                "ipv4":{"name":{
+                    "A-B":{"default-action":"accept"},
+                    "B-A":{"default-action":"drop"}
+                }},
+                "ipv6":{"name":{
+                    "A6-B6":{"default-action":"drop"},
+                    "B6-A6":{"default-action":"drop"}
+                }},
+                "zone":{
+                    "A":{"default-action":"drop","interface":["eth0"],
+                        "from":{"B":{"firewall":{"name":"B-A","ipv6-name":"B6-A6"}}}},
+                    "B":{"default-action":"drop","interface":["eth1"],
+                        "from":{"A":{"firewall":{"name":"A-B","ipv6-name":"A6-B6"}}}}
+                }
+            }
+        });
+        let inputs = vec![Input::Vyos {
+            name: "r1".into(),
+            file: "r1/config".into(),
+            config: serde_json::to_vec_pretty(&config).unwrap(),
+            collected: Collected::default(),
+        }];
+        let add = Layer::Source(SourcePatch::MergeSnippet {
+            device: "r1".into(),
+            section: "config".into(),
+            text: json!({"firewall":{"ipv6":{"name":{"A6-B6":{"rule":{"10":{
+                "action":"accept","icmpv6":{"type-name":"echo-request"}
+            }}}}}}})
+            .to_string(),
+        });
+        let undo = Layer::Source(SourcePatch::PatchStanza {
+            device: "r1".into(),
+            section: "config".into(),
+            path: ["firewall", "ipv6", "name", "A6-B6", "rule"]
+                .map(Step::new)
+                .to_vec(),
+            op: StanzaOp::Delete,
+        });
+        let check = |t: &Twin, open: bool| {
+            let client = "192.0.2.10";
+            let server = "198.51.100.20";
+            let allowed = run(t, "eth0", tcp(client, server, 443));
+            assert_eq!(step(&allowed, "r1/policy").1, ReasonCode::Permitted);
+            let denied = run(t, "eth1", tcp(server, client, 443));
+            assert_eq!(step(&denied, "r1/policy").1, ReasonCode::Denied);
+            let src = "2001:db8:1::10";
+            let dst = "2001:db8:2::10";
+            let mut echo = Header::request(ip(src), ip(dst), rsim_core::PROTO_ICMPV6);
+            echo.icmp_type = FieldValue::Known(128);
+            echo.icmp_code = FieldValue::Known(0);
+            let request = run(t, "eth0", echo);
+            let gate = step(&request, "r1/policy");
+            if open {
+                assert_eq!(gate.1, ReasonCode::Permitted);
+                assert!(request.branches().next().unwrap().steps.iter().any(|s| {
+                    s.function.as_str() == "r1/policy"
+                        && s.provenance
+                            .iter()
+                            .any(|p| p.file.starts_with("layer 1: merge-snippet r1/config"))
+                }));
+            } else {
+                assert_eq!(gate.1, ReasonCode::Denied);
+            }
+            for h in [tcp(src, dst, 443), udp(src, dst, 53)] {
+                assert_eq!(step(&run(t, "eth0", h), "r1/policy").1, ReasonCode::Denied);
+            }
+        };
+        check(&assemble(inputs.clone()).builder.build().unwrap(), false);
+        for layers in [
+            vec![],
+            vec![add.clone()],
+            vec![add.clone(), undo],
+            vec![add],
+        ] {
+            let (estate, held) = rsim_test_support::delta::held_scenario(
+                inputs.clone(),
+                &Default::default(),
+                &Default::default(),
+                &layers,
+            )
+            .unwrap();
+            assert!(held.is_some());
+            check(&estate.builder.build().unwrap(), layers.len() == 1);
+        }
+    }
+
+    #[test]
+    fn a_zone_interface_named_for_a_vrf_uses_the_zone_vrf_scope() {
+        let config = super::edited(|v| {
+            v["interfaces"]["ethernet"]["eth1"]["vrf"] = serde_json::json!("BLUE");
+            v["vrf"]["name"]["BLUE"]["table"] = serde_json::json!("1000");
+            for zone in v["firewall"]["zone"].as_object_mut().unwrap().values_mut() {
+                if let Some(mut member) = zone.as_object_mut().unwrap().remove("member") {
+                    zone["interface"] = member["interface"].take();
+                }
+            }
+            v["firewall"]["zone"]["LAN"]["interface"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!("BLUE"));
+        });
+        let cfg = super::with_coverage(&config);
+        let zone = cfg.zones.iter().find(|z| z.name == "LAN").unwrap();
+        assert_eq!(zone.member_vrfs, ["BLUE"]);
+        assert!(zone.members.iter().any(|i| i == "eth0.10"));
+        assert!(!zone.members.iter().any(|i| i == "BLUE"));
+    }
+
+    #[test]
     fn a_zone_wildcard_selects_subinterfaces_and_an_overlap_is_uncertain() {
         let config = edited(|v| {
             put(

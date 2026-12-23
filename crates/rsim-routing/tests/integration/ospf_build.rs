@@ -883,6 +883,67 @@ fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
 }
 
 #[test]
+fn an_frr_passive_backbone_without_speed_loses_only_its_stub_metric() {
+    let mut passive = lan("eth0", BACKBONE, "192.0.2.1/30");
+    passive.passive = true;
+    passive.cost = None;
+    let mut users = lan("eth2", AREA2, "198.51.100.1/24");
+    users.passive = true;
+    users.cost = Some(8);
+    let loopback = lo(BACKBONE, "203.0.113.1/32");
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let speaker = |id, interfaces| {
+            RouterInput::new(
+                RouterConfig {
+                    processes: vec![process(Version::V2, Some(id), interfaces)],
+                },
+                platform,
+            )
+        };
+        for mut backbone in [passive.clone(), loopback.clone()] {
+            for up in [true, false, true] {
+                backbone.up = up;
+                let x = speaker(
+                    "203.0.113.1",
+                    vec![
+                        backbone.clone(),
+                        p2p("eth1", AREA1, "192.0.2.5/30"),
+                        users.clone(),
+                    ],
+                );
+                let i = speaker("203.0.113.2", vec![p2p("eth0", AREA1, "192.0.2.6/30")]);
+                let other = speaker("203.0.113.3", vec![lo(BACKBONE, "203.0.113.3/32")]);
+                let built = twin(vec![("i", i), ("x", x), ("other", other)]);
+                let receiver = db(&built, "i", Version::V2);
+                let routes = compute(receiver, ip("203.0.113.2"), &OspfProfile::of(platform));
+                let advertised = summaries(receiver, "203.0.113.1");
+                let dest = "198.51.100.0/24";
+                if up {
+                    assert_eq!(advertised.get(&pfx(dest)), Some(&8), "{backbone:?}");
+                    assert_eq!(
+                        route(&routes, dest),
+                        (PathType::InterArea, 18, vec!["192.0.2.5 on eth0".into()])
+                    );
+                    if backbone.loopback {
+                        assert_eq!(advertised.get(&pfx("203.0.113.1/32")), Some(&0));
+                        assert_eq!(route(&routes, "203.0.113.1/32").1, 10);
+                    } else {
+                        assert!(routes.absent_gap(pfx("192.0.2.0/30")).is_some());
+                        assert!(routes.absent_gap(pfx("198.51.101.0/24")).is_none());
+                    }
+                } else {
+                    assert!(advertised.is_empty());
+                    assert!(routes.route(pfx(dest)).is_none());
+                    assert!(routes.absent_gap(pfx(dest)).is_none());
+                }
+                let isolated = db(&built, "other", Version::V2);
+                assert!(isolated.gaps.is_empty(), "{:?}", isolated.gaps);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_subnet_of_a_passive_interface_with_no_cost_and_no_bandwidth_is_no_route_of_its_router() {
     let side = |own: &str, net: &str, cost: Option<u32>| {
         let mut l = lan("eth1", BACKBONE, net);

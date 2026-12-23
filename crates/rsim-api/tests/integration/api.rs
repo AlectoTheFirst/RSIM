@@ -2148,3 +2148,58 @@ fn a_vendor_change_removes_the_old_routes_and_next_hop_joins_on_reload() {
     assert!(table(second, "guests")["total"].as_u64().unwrap() > 0);
     assert_eq!(table(first, "routes"), before);
 }
+
+#[test]
+fn layered_tools_and_http_routes_match_the_published_operations() {
+    use rsim_contract::registry::{Method, OPERATIONS};
+    let tools: BTreeSet<_> = OPERATIONS
+        .iter()
+        .filter(|op| op.layers)
+        .map(|op| op.tool.unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        BTreeSet::from([
+            "path_query",
+            "set_query",
+            "explain_step",
+            "table_query",
+            "search",
+            "run_claim",
+            "run_suite",
+            "impact_report",
+            "blast_radius",
+            "sweep"
+        ])
+    );
+    let doc = rsim_api::openapi::document();
+    let families: BTreeSet<_> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter_map(|path| path.strip_prefix("/v1/twins/{twin}/"))
+        .filter_map(|path| path.split('/').next())
+        .filter(|family| rsim_api::openapi::takes_layers(&[family]))
+        .collect();
+    assert_eq!(
+        families,
+        BTreeSet::from([
+            "queries",
+            "tables",
+            "claims",
+            "search",
+            "suites",
+            "impact",
+            "blast-radius",
+            "sweep"
+        ])
+    );
+    for (tool, path) in [
+        ("blast_radius", "/v1/twins/{twin}/blast-radius"),
+        ("sweep", "/v1/twins/{twin}/sweep"),
+    ] {
+        let op = OPERATIONS.iter().find(|op| op.tool == Some(tool)).unwrap();
+        assert_eq!(op.http, Some((Method::Post, path)));
+        assert_eq!(doc["paths"][path]["post"]["operationId"], op.id);
+    }
+}
