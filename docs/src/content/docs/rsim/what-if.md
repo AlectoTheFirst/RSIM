@@ -171,7 +171,7 @@ Both reports and the path queries in guardrail suites use [connection defaults](
 
 The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. A change in the sources, assumptions or cause of uncertainty gives `evidence_changed`.
 
-A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. Each member interface is a separate target. The option `--unit both` includes both selections.
+A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. Each member interface is a separate target. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
 The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 

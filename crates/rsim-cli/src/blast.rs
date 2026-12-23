@@ -1330,6 +1330,47 @@ pub struct Selector {
 }
 
 impl Selector {
+    /// A named aggregate selects its own active members as well as any
+    /// target represented by the aggregate port itself.
+    fn select_targets(
+        &self,
+        groups: Vec<Vec<Port>>,
+        channels: &BTreeMap<Port, String>,
+        unit: SweepUnit,
+    ) -> Result<Vec<Vec<Port>>, QueryError> {
+        if unit == SweepUnit::Logical || self.links.is_empty() || channels.is_empty() {
+            return self.select(groups);
+        }
+        let present: BTreeSet<_> = groups.iter().flatten().collect();
+        let mut members = BTreeMap::<Port, Vec<&Port>>::new();
+        for (port, channel) in channels {
+            if present.contains(port) {
+                members
+                    .entry((port.0.clone(), channel.clone()))
+                    .or_default()
+                    .push(port);
+            }
+        }
+        let mut expanded = self.clone();
+        expanded.links.clear();
+        for link in &self.links {
+            let Some((device, name)) = link.split_once(':') else {
+                return Err(invalid(format!("link {link} is not <device>:<interface>")));
+            };
+            let port = (device.to_owned(), name.to_owned());
+            if let Some(ports) = members.get(&port) {
+                expanded
+                    .links
+                    .extend(ports.iter().map(|(d, p)| format!("{d}:{p}")));
+                if !present.contains(&port) {
+                    continue;
+                }
+            }
+            expanded.links.push(link.clone());
+        }
+        expanded.select(groups)
+    }
+
     fn select(&self, groups: Vec<Vec<Port>>) -> Result<Vec<Vec<Port>>, QueryError> {
         if self.devices.is_empty() && self.links.is_empty() {
             return Ok(groups);
@@ -1524,7 +1565,7 @@ pub fn sweep_with_cap(
     let groups = targets(&twin.links, &twin.channels, options.unit);
     let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());
     out.links_total = groups.len();
-    let groups = select.select(groups)?;
+    let groups = select.select_targets(groups, &twin.channels, options.unit)?;
     let depth = options.depth.unwrap_or(1);
     let count = combination_count(groups.len(), depth)?;
     if options.preview {
@@ -1792,6 +1833,32 @@ mod tests {
         assert!(physical.contains(&vec![c, a]));
         assert!(physical.contains(&vec![port("a", "e2")]));
         assert_eq!(targets(&links, &members, SweepUnit::Both).len(), 5);
+    }
+
+    #[test]
+    fn a_port_channel_selector_includes_only_its_own_active_members() {
+        let links = BTreeMap::from([(port("a", "po1"), vec![port("b", "po1")])]);
+        let members = BTreeMap::from([
+            (port("a", "e1"), "po1".to_string()),
+            (port("a", "e2"), "po1".to_string()),
+            (port("b", "e1"), "po1".to_string()),
+            (port("a", "e3"), "po2".to_string()),
+        ]);
+        let selector = Selector {
+            links: vec!["a:po1".into()],
+            ..Default::default()
+        };
+        let selected = |unit| {
+            selector
+                .select_targets(targets(&links, &members, unit), &members, unit)
+                .unwrap()
+        };
+        assert_eq!(
+            selected(SweepUnit::Physical),
+            vec![vec![port("a", "e1")], vec![port("a", "e2")]]
+        );
+        assert_eq!(selected(SweepUnit::Logical), link_groups(&links));
+        assert_eq!(selected(SweepUnit::Both).len(), 3);
     }
 
     #[test]
