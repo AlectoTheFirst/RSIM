@@ -1042,7 +1042,7 @@ export function WhatIfView(props: WhatIfProps) {
               label="What-If mode"
               value={tab}
               options={["impact", "blast", "sweep"]}
-              text={(t) => (t === "impact" ? "Impact" : t === "blast" ? "Blast radius" : "N-1 Sweep")}
+              text={(t) => (t === "impact" ? "Impact" : t === "blast" ? "Blast radius" : "Failure sweep")}
               onChange={(next) => {
                 setTab(next);
                 setDetail(null);
@@ -1067,6 +1067,8 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-title">{counts.confirmedTotal}</span>
                       <span class="t-label">confirmed</span>
                     </button>
+                    {impact?.candidate ? <span class="t-value">Candidate {impact.candidate}</span> : null}
+                    {impact?.regression ? <span class="t-value">Regression gate {impact.regression}</span> : null}
                     {counts.regressions > 0 ? (
                       <span class="group">
                         <span class="t-value strong c-drop">{counts.regressions}</span>
@@ -1980,7 +1982,7 @@ function DetailPanel(props: {
             <span class="t-label">result</span>
             <Pill tone={m.result === "changed" ? "parameter" : m.result === "refused" ? "drop" : m.result === "unknown" ? "unknown" : "deliver"}>{m.result}</Pill>
             <span class="t-label">layer</span>
-            <span class="t-value">{m.layer}</span>
+            <span class="t-value">{m.layers?.join(", ") || m.layer}</span>
             <span class="t-label">far</span>
             <span class="t-value">{m.far.join(", ") || "none"}</span>
             <span class="t-label">changed results</span>

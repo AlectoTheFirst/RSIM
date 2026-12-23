@@ -152,6 +152,7 @@ pub struct QueryInput {
     pub ecn: Option<u8>,
     pub fragment: Option<FragmentName>,
     pub reply: Option<bool>,
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     pub unstated: Option<Unstated>,
 }
 
@@ -195,6 +196,12 @@ impl QueryInput {
             ecn: self.ecn,
             fragment: self.fragment,
             reply: self.reply,
+            reply_tcp_flags: self.reply_tcp_flags.as_ref().map(|flags| {
+                let mut flags = flags.clone();
+                flags.sort();
+                flags.dedup();
+                flags
+            }),
             unstated: self.unstated,
         }
     }
@@ -225,6 +232,15 @@ impl QueryInput {
         }
         if !p.has_ports() && (self.source_port.is_some() || self.destination_port.is_some()) {
             return invalid(format!("protocol {} has no ports", ProtocolText(p)));
+        }
+        if self.reply_tcp_flags.is_some()
+            && (p.0 != PROTO_TCP
+                || self.reply == Some(false)
+                || self.fragment == Some(FragmentName::Later))
+        {
+            return invalid(
+                "reply_tcp_flags requires a TCP query with a reply and a TCP header".into(),
+            );
         }
         if p.0 != PROTO_TCP && self.tcp_flags.is_some() {
             return invalid(format!(
@@ -422,6 +438,10 @@ impl QueryInput {
             q = q.with_ingress(d, f);
         }
         q.reply = self.reply.unwrap_or(true);
+        q.reply_tcp_flags = self
+            .reply_tcp_flags
+            .as_ref()
+            .map(|fs| fs.iter().fold(0, |b, f| b | f.bit()));
         Ok(q)
     }
 }

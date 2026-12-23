@@ -11,7 +11,7 @@ use crate::set_query::{
 };
 
 /// The names of the path query arguments, in the order of the query input.
-pub const QUERY_FIELDS: [&str; 24] = [
+pub const QUERY_FIELDS: [&str; 25] = [
     "topology",
     "ingress",
     "source.ip",
@@ -35,6 +35,7 @@ pub const QUERY_FIELDS: [&str; 24] = [
     "ecn",
     "fragment",
     "reply",
+    "reply_tcp_flags",
     "unstated",
 ];
 
@@ -182,6 +183,10 @@ pub fn query(args: &Map<String, Value>, extra: &[&str]) -> Result<QueryInput, Qu
             string(v, "fragment")?.parse().map_err(invalid)
         })?,
         reply: opt(args, "reply", |v| boolean(v, "reply"))?,
+        reply_tcp_flags: opt(args, "reply_tcp_flags", |v| {
+            serde_json::from_value::<Vec<TcpFlag>>(v.clone())
+                .map_err(|_| invalid("reply_tcp_flags requires a list of TCP flags".into()))
+        })?,
         unstated: opt(args, "unstated", |v| {
             string(v, "unstated")?.parse().map_err(invalid)
         })?,
@@ -202,7 +207,7 @@ pub fn step(args: &Map<String, Value>) -> Result<(QueryInput, StepRef), QueryErr
     Ok((input, at))
 }
 
-pub const SET_FIELDS: [&str; 24] = QUERY_FIELDS;
+pub const SET_FIELDS: [&str; 25] = QUERY_FIELDS;
 
 /// The text of a set argument: a string, a number, or a list of strings
 /// and numbers that joins with commas.
@@ -275,6 +280,10 @@ pub fn set_query(args: &Map<String, Value>, extra: &[&str]) -> Result<SetInput, 
             .map(|t| parse_fragments(&t).map_err(invalid))
             .transpose()?,
         reply: opt(args, "reply", |v| boolean(v, "reply"))?,
+        reply_tcp_flags: opt(args, "reply_tcp_flags", |v| {
+            serde_json::from_value::<Vec<TcpFlag>>(v.clone())
+                .map_err(|_| invalid("reply_tcp_flags requires a list of TCP flags".into()))
+        })?,
         unstated: opt(args, "unstated", |v| {
             string(v, "unstated")?.parse().map_err(invalid)
         })?,
@@ -284,7 +293,21 @@ pub fn set_query(args: &Map<String, Value>, extra: &[&str]) -> Result<SetInput, 
 /// True if the arguments of `explain_step` ask for the source lines.
 /// The names of the arguments of a sweep that are not fields of its set
 /// query.
-pub const SWEEP_FIELDS: [&str; 4] = ["devices", "links", "members", "limit"];
+pub const SWEEP_FIELDS: [&str; 7] = [
+    "devices", "links", "members", "limit", "unit", "depth", "preview",
+];
+
+pub fn sweep_options(args: &Map<String, Value>) -> Result<crate::blast::SweepOptions, QueryError> {
+    Ok(crate::blast::SweepOptions {
+        unit: opt(args, "unit", |v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| invalid("unit must be logical, physical or both".into()))
+        })?
+        .unwrap_or_default(),
+        depth: count(args, "depth")?,
+        preview: opt(args, "preview", |v| boolean(v, "preview"))?.unwrap_or(false),
+    })
+}
 
 /// A count from the arguments.
 pub fn count(args: &Map<String, Value>, name: &str) -> Result<Option<usize>, QueryError> {

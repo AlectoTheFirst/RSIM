@@ -66,6 +66,8 @@ pub struct Loaded {
     /// The far ends of each port with a link, by device and port. A
     /// hand-built topology has none.
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// Logical port of each active channel member.
+    pub channels: BTreeMap<(String, String), String>,
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
     pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
@@ -301,6 +303,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         previews: Vec::new(),
         control: Default::default(),
         links: BTreeMap::new(),
+        channels: Default::default(),
         scenario_base: Default::default(),
     })
 }
@@ -549,6 +552,7 @@ fn loaded(
     let previews = estate.previews.clone();
     let control = estate.control.clone();
     let links = estate.links.clone();
+    let channels = estate.channels.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -589,6 +593,7 @@ fn loaded(
         previews,
         control,
         links,
+        channels,
         scenario_base: Default::default(),
     })
 }
@@ -602,12 +607,18 @@ pub fn topology_names() -> Vec<&'static str> {
     Vec::new()
 }
 
+impl Loaded {
+    pub(crate) fn collection(&self, device: &str) -> Option<rsim_contract::json::CollectionJson> {
+        let owner = self
+            .facts
+            .get(device)
+            .map_or(device, |facts| facts.store_device.as_str());
+        self.source.as_ref()?.collection(owner)
+    }
+}
+
 pub fn devices(topology: &str, twin: &Loaded) -> DevicesOut {
-    let mut by_device: BTreeMap<String, Vec<FunctionJson>> = twin
-        .devices()
-        .iter()
-        .map(|d| (d.to_string(), Vec::new()))
-        .collect();
+    let mut by_device: BTreeMap<String, Vec<FunctionJson>> = BTreeMap::new();
     for f in twin.functions() {
         if let Some(d) = f.device() {
             by_device
@@ -619,17 +630,28 @@ pub fn devices(topology: &str, twin: &Loaded) -> DevicesOut {
                 });
         }
     }
+    // A failed read of a controller can leave it without any functions.
+    // Keep its collection record visible alongside the forwarding devices.
+    for name in twin.facts.keys() {
+        if !by_device.contains_key(name)
+            && twin
+                .collection(name)
+                .is_some_and(|c| !c.failed_sections.is_empty())
+        {
+            by_device.insert(name.clone(), Vec::new());
+        }
+    }
     DevicesOut {
         rsim_json: VERSION,
         kind: "devices".into(),
         topology: topology.to_string(),
         twin: twin.identity.clone(),
-        devices: twin
-            .devices()
-            .iter()
-            .map(|d| DeviceJson {
-                device: d.to_string(),
-                functions: by_device.remove(d.as_str()).unwrap_or_default(),
+        devices: by_device
+            .into_iter()
+            .map(|(device, functions)| DeviceJson {
+                collection: twin.collection(&device),
+                device,
+                functions,
             })
             .collect(),
         endpoints: twin

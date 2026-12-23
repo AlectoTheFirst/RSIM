@@ -291,6 +291,7 @@ export interface Facts {
   platform: string | null;
   platformReason: string | null;
   collectedAt: string | null;
+  collection?: { state: "failed" | "partial" | "unavailable"; sections: string[]; configTime: string | null };
 }
 
 /**
@@ -305,6 +306,13 @@ export function factsByName(columns: readonly string[], rows: readonly (readonly
     const v = i < 0 ? null : r[i];
     return typeof v === "string" && v !== "" ? v : null;
   };
+  const collection = (row: readonly unknown[]): Pick<Facts, "collection"> => {
+    const state = text(row, "collection_state");
+    if (state !== "partial" && state !== "failed" && state !== "unavailable") return {};
+    const failed = row[at("failed_sections")];
+    const sections = Array.isArray(failed) ? failed.filter((s): s is string => typeof s === "string") : [];
+    return { collection: { state, sections, configTime: text(row, "config_collected_at") } };
+  };
   const out = new Map<string, Facts>();
   for (const r of rows) {
     const name = text(r, "device");
@@ -315,18 +323,22 @@ export function factsByName(columns: readonly string[], rows: readonly (readonly
       platform: text(r, "platform"),
       platformReason: text(r, "platform_reason"),
       collectedAt: text(r, "collected_at"),
+      ...collection(r),
     });
   }
-  const consoles = new Map<string, string>();
+  const consoles = new Map<string, readonly unknown[]>();
   for (const r of rows) {
     const store = text(r, "store_device");
     const at = text(r, "collected_at");
     if (!store || !at || out.has(store)) continue;
     const prev = consoles.get(store);
-    if (!prev || at > prev) consoles.set(store, at);
+    if (!prev || at > (text(prev, "collected_at") ?? "")) consoles.set(store, r);
   }
-  for (const [store, at] of consoles) {
-    out.set(store, { serial: null, serialReason: null, platform: null, platformReason: null, collectedAt: at });
+  for (const [store, row] of consoles) {
+    out.set(store, {
+      serial: null, serialReason: null, platform: null, platformReason: null,
+      collectedAt: text(row, "collected_at"), ...collection(row),
+    });
   }
   return out;
 }
@@ -343,10 +355,15 @@ export function ageText(at: string, now: number): string | null {
 }
 
 /** The cell "last cycle" of a device. */
-export type CycleCell = { kind: "no collector"; vendor: string } | { kind: "age"; text: string } | { kind: "not known" };
+export type CycleCell = { kind: "no collector"; vendor: string } | { kind: "age"; text: string } | { kind: "failure"; text: string; detail: string } | { kind: "not known" };
 
 export function lastCycle(vendors: Vendors | null, d: ResolvedDevice, facts: Facts | undefined, now: number): CycleCell {
   if (noCollector(vendors, d.vendor)) return { kind: "no collector", vendor: d.vendor };
+  if (facts?.collection) {
+    const { state, sections, configTime } = facts.collection;
+    const details = [facts.collectedAt, sections.join(", "), configTime ? `Last configuration ${configTime}` : null];
+    return { kind: "failure", text: state, detail: details.filter(Boolean).join(", ") };
+  }
   const age = facts?.collectedAt ? ageText(facts.collectedAt, now) : null;
   return age ? { kind: "age", text: age } : { kind: "not known" };
 }

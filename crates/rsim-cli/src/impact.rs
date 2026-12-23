@@ -568,6 +568,7 @@ pub fn report(
                 suite::judge(expect, b.result),
                 suite::judge(expect, c.result),
             );
+            out.candidate = Some(suite::combine(out.candidate.into_iter().chain([ja])));
             if b.result == c.result && ja != SuiteResult::Unknown {
                 continue;
             }
@@ -621,6 +622,9 @@ pub fn report(
         .filter(|v| touched.contains(&v.device) && !changed_vrfs.contains(v))
         .collect();
     out.uncertain = groups.by_cause.into_values().collect();
+    if out.candidate.is_some() {
+        out.regression = Some(gate(&out));
+    }
     Ok(out)
 }
 
@@ -637,9 +641,8 @@ fn unknown_detail(c: &ClaimOut) -> String {
     }
 }
 
-/// The result of the suites of a report for a gate: `Fail` if an assertion
-/// that passed on `against` fails on the twin, else `Unknown` if an assertion
-/// is unknown on the twin, else `Pass`.
+/// A confirmed regression takes priority. A failure against an unknown
+/// baseline leaves the regression undecided.
 pub fn gate(o: &ImpactOut) -> SuiteResult {
     let changes = o
         .confirmed
@@ -649,7 +652,9 @@ pub fn gate(o: &ImpactOut) -> SuiteResult {
     suite::combine(changes.filter_map(|c| {
         if c.before == SuiteResult::Pass {
             Some(c.after)
-        } else if c.after == SuiteResult::Unknown {
+        } else if c.after == SuiteResult::Unknown
+            || (c.before == SuiteResult::Unknown && c.after == SuiteResult::Fail)
+        {
             Some(SuiteResult::Unknown)
         } else {
             None
@@ -704,6 +709,7 @@ mod tests {
             previews: Vec::new(),
             control,
             links: Default::default(),
+            channels: Default::default(),
             scenario_base: Default::default(),
         }
     }
@@ -945,14 +951,17 @@ mod tests {
             .push(change(SuiteResult::Pass, SuiteResult::Fail));
         assert_eq!(gate(&o), SuiteResult::Fail);
 
-        // Fail on both (and Unknown -> Fail, Fail -> Pass) give Pass.
+        // An existing failure and a recovery introduce no failure.
         let mut o = empty();
         o.confirmed.assertions.extend([
             change(SuiteResult::Fail, SuiteResult::Fail),
-            change(SuiteResult::Unknown, SuiteResult::Fail),
             change(SuiteResult::Fail, SuiteResult::Pass),
         ]);
         assert_eq!(gate(&o), SuiteResult::Pass);
+        o.confirmed
+            .assertions
+            .push(change(SuiteResult::Unknown, SuiteResult::Fail));
+        assert_eq!(gate(&o), SuiteResult::Unknown);
     }
 
     #[test]

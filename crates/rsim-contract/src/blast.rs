@@ -34,6 +34,16 @@ pub struct BlastRadiusArgs {
     pub limit: Option<usize>,
 }
 
+/// Failure unit for a link sweep
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepUnit {
+    #[default]
+    Logical,
+    Physical,
+    Both,
+}
+
 /// Sweep of the link failures for a set query
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SweepArgs {
@@ -43,7 +53,13 @@ pub struct SweepArgs {
     pub devices: Option<Vec<String>>,
     /// Links that fail, each as `<device>:<interface>`
     pub links: Option<Vec<String>>,
-    /// Most links
+    /// Failure unit
+    pub unit: Option<SweepUnit>,
+    /// Simultaneous failures per scenario
+    pub depth: Option<usize>,
+    /// Count scenarios without running them
+    pub preview: Option<bool>,
+    /// Most scenarios
     pub members: Option<usize>,
     /// Most rows of each list of a link
     pub limit: Option<usize>,
@@ -122,6 +138,8 @@ pub enum ImpactKind {
     Unverified,
     Rerouted,
     Recovered,
+    ReasonChanged,
+    EvidenceChanged,
     Changed,
 }
 
@@ -209,6 +227,9 @@ impl BlastRadiusOut {
 pub struct SweepMember {
     /// Layer text
     pub layer: String,
+    /// All layers for simultaneous failures
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
     pub device: String,
     pub interface: String,
     /// Other ports of the link, each as `<device>:<interface>`
@@ -240,6 +261,9 @@ pub struct SweepOut {
     pub query: SetEcho,
     /// Link count of the twin
     pub links_total: usize,
+    /// Number of scenarios selected in a preview
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combinations: Option<usize>,
     pub members: Vec<SweepMember>,
 }
 
@@ -254,6 +278,7 @@ impl SweepOut {
             twin,
             query,
             links_total: 0,
+            combinations: None,
             members: Vec::new(),
         }
     }

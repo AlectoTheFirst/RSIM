@@ -2087,10 +2087,28 @@ pub(crate) fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
 }
 
 /// The indices of the columns that the table view and the row panel show:
-/// each column other than a column `<name>_reason` of a column `<name>` of
-/// the grid.
+/// omit reason columns and collection details on twins without a store.
 pub fn shown_columns(g: &Grid) -> Vec<usize> {
-    shown_of(&g.columns)
+    shown_rows(&g.columns, &g.rows)
+}
+
+pub(crate) fn shown_rows(columns: &[String], rows: &[Vec<Value>]) -> Vec<usize> {
+    let mut shown = shown_of(columns);
+    if let Some(status) = columns.iter().position(|name| name == "collection_state")
+        && columns.iter().any(|name| name == "store_device")
+        && !rows.is_empty()
+        && rows
+            .iter()
+            .all(|row| row.get(status).is_none_or(Value::is_null))
+    {
+        shown.retain(|&i| {
+            !matches!(
+                columns[i].as_str(),
+                "collection_state" | "config_collected_at" | "failed_sections"
+            )
+        });
+    }
+    shown
 }
 
 /// The indices of the columns other than a column `<name>_reason` of a

@@ -879,6 +879,9 @@ struct Router {
     file: String,
 }
 
+mod unavailable;
+pub use unavailable::Unavailable;
+
 /// The sections of one device.
 #[derive(Clone)]
 pub enum Input {
@@ -957,8 +960,9 @@ pub enum Input {
     /// lowering of a VeloCloud enterprise takes the setting of its store
     /// device for a hub of a cluster that is not collected.
     Ha { name: String, ha: HaSetting },
-    /// A device in the snapshot that was skipped (missing config or
-    /// unlowered vendor), with any known management or collected addresses.
+    /// A router or switch with a failed configuration read.
+    Unavailable(Unavailable),
+    /// A device skipped by the lowering, with known addresses.
     Skipped {
         name: String,
         addresses: Vec<IpAddr>,
@@ -971,6 +975,7 @@ pub enum Input {
 pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    let mut unavailable = BTreeMap::new();
     let mut states = if snap
         .devices
         .values()
@@ -992,6 +997,10 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 name: device.clone(),
                 ha: m.ha,
             });
+        }
+        if let Some(device_state) = Unavailable::read(store, m)? {
+            unavailable.insert(device.clone(), device_state);
+            continue;
         }
         let mut stale = Vec::new();
         let mut section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
@@ -1208,6 +1217,8 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         }
         skipped.extend(stale);
     }
+    collected::retained_ports(store, snap, &mut unavailable)?;
+    out.extend(unavailable.into_values().map(Input::Unavailable));
     Ok((out, skipped))
 }
 
@@ -3369,6 +3380,7 @@ fn assemble_pass(
     // Devices skipped from lowering (missing config or unlowered vendor) and
     // any addresses known for them.
     let mut skipped_addresses: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut unavailable = BTreeMap::new();
     // The interfaces of each device that are administratively or
     // operationally down: of a VyOS router and an NX-OS switch from the
     // config and the collected state, of an IOS-XR and an IOS-XE device from
@@ -3946,6 +3958,16 @@ fn assemble_pass(
             Input::Ha { name, ha } => {
                 ha_settings.insert(name, ha);
             }
+            Input::Unavailable(device) => {
+                let name = device.name.clone();
+                skipped_addresses.extend(device.addresses.iter().copied());
+                e.notes
+                    .entry(name.clone())
+                    .or_default()
+                    .push(device.detail.clone());
+                e.vendors.insert(name.clone(), device.vendor.clone());
+                unavailable.insert(name, device.lower(&mut e.builder));
+            }
             Input::Skipped { name: _, addresses } => {
                 skipped_addresses.extend(addresses);
             }
@@ -4305,7 +4327,7 @@ fn assemble_pass(
     // NX-OS switch join the set, and the summaries give the links and the
     // places of the endpoints.
     let nx_profile = nxos::profile();
-    let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
+    let mut summaries: BTreeMap<String, crate::links::Summary> = unavailable;
     let held_summaries = reuse.summaries.as_deref();
     // The summary of the base for a device whose parsed input is the input
     // of the base. Gateway ownership is applied after the port join.
@@ -5040,7 +5062,17 @@ fn assemble_pass(
                 .map(|v| v.native.iter().chain(&v.tagged).copied().collect());
             ports.insert((d.clone(), port.clone()), vlans);
         }
+        let down = plan.down(d);
         for (member, channel) in &s.channel {
+            if s.down_ports.contains(member)
+                || s.down_ports.contains(channel)
+                || off.contains(d)
+                || down
+                    .as_ref()
+                    .is_some_and(|ports| is_down(ports, member) || is_down(ports, channel))
+            {
+                continue;
+            }
             e.channels
                 .insert((d.clone(), member.clone()), channel.clone());
         }

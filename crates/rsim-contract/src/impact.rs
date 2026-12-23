@@ -205,6 +205,12 @@ pub struct ImpactOut {
     pub against: TwinJson,
     /// Suites
     pub suites: Vec<String>,
+    /// Result of all assertions on the candidate
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<SuiteResult>,
+    /// Regression gate against the baseline
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression: Option<SuiteResult>,
     pub confirmed: Confirmed,
     /// Uncertain impact, one entry for each cause
     pub uncertain: Vec<Uncertain>,
@@ -222,6 +228,8 @@ impl ImpactOut {
             twin,
             against,
             suites: Vec::new(),
+            candidate: None,
+            regression: None,
             confirmed: Confirmed::default(),
             uncertain: Vec::new(),
             unchanged: Unchanged::default(),

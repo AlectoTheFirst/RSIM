@@ -159,6 +159,7 @@ pub struct SetInput {
     pub ecn: Option<Ranges>,
     pub fragment: Option<Vec<FragmentName>>,
     pub reply: Option<bool>,
+    pub reply_tcp_flags: Option<Vec<TcpFlag>>,
     pub unstated: Option<Unstated>,
 }
 
@@ -198,6 +199,12 @@ impl SetInput {
                     .unwrap_or_default()
             }),
             reply: self.reply,
+            reply_tcp_flags: self.reply_tcp_flags.as_ref().map(|flags| {
+                let mut flags = flags.clone();
+                flags.sort();
+                flags.dedup();
+                flags
+            }),
             unstated: self.unstated,
         }
     }
@@ -287,6 +294,24 @@ impl SetInput {
             ));
         }
         let spec = self.spec(twin);
+        if self.reply_tcp_flags.is_some()
+            && (self.reply == Some(false)
+                || spec.protocol.as_ref().is_none_or(|ranges| {
+                    ranges.is_empty()
+                        || ranges
+                            .iter()
+                            .any(|&range| range != (rsim_core::PROTO_TCP, rsim_core::PROTO_TCP))
+                })
+                || self
+                    .fragment
+                    .as_ref()
+                    .is_some_and(|fs| fs.contains(&FragmentName::Later)))
+        {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                "reply_tcp_flags requires a TCP query with a reply and a TCP header",
+            ));
+        }
         let ingress = if let Some(i) = &self.ingress {
             let (d, f) = (DeviceId::new(&i.device), InterfaceId::new(&i.interface));
             if twin.ingress(&d, &f).is_none() {
@@ -331,6 +356,10 @@ impl SetInput {
         let mut q = Query::set(packets);
         q.ingress = ingress;
         q.reply = self.reply.unwrap_or(true);
+        q.reply_tcp_flags = self
+            .reply_tcp_flags
+            .as_ref()
+            .map(|fs| fs.iter().fold(0, |b, f| b | f.bit()));
         Ok(q)
     }
 }

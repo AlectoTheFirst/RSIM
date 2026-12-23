@@ -161,13 +161,19 @@ The cause `S4` identifies uncertain spanning tree state. If a link loss and a to
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
 
-The gate of `rsim impact` is the exit code. It is 1 if an assertion that passes on the base fails on the scenario, 3 if an assertion is unknown on the scenario and none fails, and else 0.
+An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline. Otherwise it returns 3 for an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
+
+A `reachable` claim needs delivery on every path. An exit at a known boundary leaves delivery outside the estate unverified. It refutes `isolated`, which requires every path to drop.
 
 ## Blast radius and sweep
 
 Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to include unrestricted fields.
 
-The blast radius runs one set query on the base and on the scenario, and gives the packet sets and the paths whose result changes. The sweep takes each selected link down in turn and compares each result with the twin. A shared link has one member if taking down the port with the most peers disables the entire group. Otherwise the sweep tests each port separately. Over HTTP, a sweep takes 16 links by default and a maximum of 32.
+The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. A change in the sources, assumptions or cause of uncertainty gives `evidence_changed`.
+
+A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. Each member interface is a separate target. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
+
+The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
 

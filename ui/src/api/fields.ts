@@ -154,6 +154,22 @@ export const FIELD_SCHEMA = {
     "maximum": null,
     "values": []
   },
+  "reply_tcp_flags": {
+    "path": "Flags on the TCP reply",
+    "set": "Flags on the TCP reply",
+    "type": "list",
+    "maximum": null,
+    "values": [
+      "fin",
+      "syn",
+      "rst",
+      "psh",
+      "ack",
+      "urg",
+      "ece",
+      "cwr"
+    ]
+  },
   "source.ip": {
     "path": "Source address",
     "set": "Source addresses",

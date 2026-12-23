@@ -236,6 +236,7 @@ fn router_twin(estate: Estate, layers: &[Layer]) -> Loaded {
         previews: estate.previews,
         control: estate.control,
         links: estate.links,
+        channels: estate.channels,
         scenario_base: Default::default(),
     }
 }

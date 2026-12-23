@@ -75,6 +75,8 @@ struct ToolResult<'a> {
     content: [TextItem<'a>; 1],
     #[serde(rename = "structuredContent")]
     structured_content: &'a RawValue,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<Value>,
     #[serde(rename = "isError")]
     is_error: bool,
 }
@@ -317,7 +319,12 @@ impl Server {
                 ));
             }
         };
-        let Some(Output { json, is_error }) = self.tools.call(name, arguments) else {
+        let Some(Output {
+            json,
+            is_error,
+            freshness,
+        }) = self.tools.call(name, arguments)
+        else {
             return Err(RpcError::new(
                 INVALID_PARAMS,
                 format!("Unknown tool: {name}"),
@@ -334,6 +341,7 @@ impl Server {
                 text: &json,
             }],
             structured_content: &raw,
+            meta: freshness.map(|f| json!({"rsim/freshness": f})),
             is_error,
         }))
     }

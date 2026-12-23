@@ -27,6 +27,8 @@ pub struct Query {
     pub packets: PacketSet,
     /// Run the return path for each delivered branch.
     pub reply: bool,
+    /// Explicit flags for a hypothetical TCP response.
+    pub reply_tcp_flags: Option<u8>,
     pub mode: Mode,
 }
 
@@ -39,6 +41,7 @@ impl Query {
             ingress: None,
             packets: PacketSet::single(&arena, header),
             reply: true,
+            reply_tcp_flags: None,
             mode: Mode::Path,
         }
     }
@@ -49,6 +52,7 @@ impl Query {
             ingress: None,
             packets,
             reply: true,
+            reply_tcp_flags: None,
             mode: Mode::Set,
         }
     }
@@ -620,7 +624,7 @@ impl<'t> Executor<'t> {
             body: RunBody::Walked(nodes),
         };
         let replies = if q.reply {
-            self.replies(&run, q.mode, count, arenas)?
+            self.replies(&run, q, count, arenas)?
         } else {
             Vec::new()
         };
@@ -646,7 +650,7 @@ impl<'t> Executor<'t> {
     fn replies(
         &self,
         run: &Run,
-        mode: Mode,
+        q: &Query,
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<RunReplies, Stop> {
@@ -688,7 +692,16 @@ impl<'t> Executor<'t> {
             let result = match done.get(&key) {
                 Some(r) => r.clone(),
                 None => {
-                    let r = self.reply(packets, end, d, routed, mode, count, arenas)?;
+                    let r = self.reply(
+                        packets,
+                        end,
+                        d,
+                        routed,
+                        q.mode,
+                        q.reply_tcp_flags,
+                        count,
+                        arenas,
+                    )?;
                     done.insert(key, r.clone());
                     r
                 }
@@ -709,6 +722,7 @@ impl<'t> Executor<'t> {
         d: &Destination,
         routed: bool,
         mode: Mode,
+        tcp_flags: Option<u8>,
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
@@ -735,7 +749,7 @@ impl<'t> Executor<'t> {
         count.replies += 1;
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
-        let rs = rs_fwd.reply();
+        let rs = rs_fwd.trace_reply(tcp_flags);
         match fault_of(&rs) {
             Ok(()) => {}
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
@@ -744,6 +758,9 @@ impl<'t> Executor<'t> {
                 )));
             }
             Err(e) => return Err(e),
+        }
+        if rs.is_empty() {
+            return Ok(ReplyResult::NotRun("no reply to a TCP reset".into()));
         }
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);
@@ -780,6 +797,7 @@ impl<'t> Executor<'t> {
                     ingress: None,
                     packets: rs.clone(),
                     reply: false,
+                    reply_tcp_flags: None,
                     mode,
                 };
                 let ctx = ctx.clone();
@@ -791,7 +809,7 @@ impl<'t> Executor<'t> {
             drop(rs);
             drop(reply_arena);
             let arena = self.run_arena(arenas, self.opts.node_budget, mode);
-            let rs = packets.copy_to(&arena).reply();
+            let rs = packets.copy_to(&arena).trace_reply(tcp_flags);
             r = run(&arena, &rs, Sweep::Off, count, arenas);
             (arena, rs)
         } else {
@@ -2691,6 +2709,7 @@ mod tests {
             &d,
             false,
             Mode::Set,
+            None,
             &mut count,
             &mut Arenas::default(),
         );
@@ -2754,6 +2773,7 @@ mod tests {
             &d,
             false,
             Mode::Path,
+            None,
             &mut count,
             &mut arenas,
         ) {

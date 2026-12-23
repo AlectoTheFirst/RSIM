@@ -849,6 +849,38 @@ fn rows<T>(
     Ok(out)
 }
 
+/// Interface identifiers and potential gateway addresses of devices whose
+/// configuration failed to refresh. Historical rows only identify where
+/// the trace must stop. No routes, status or MACs come from these rows.
+pub(crate) fn retained_ports(
+    store: &Store,
+    snapshot: &Snapshot,
+    devices: &mut BTreeMap<String, crate::estate::Unavailable>,
+) -> Result<(), StoreError> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    for table in [&ADDRESSES, &LINKS] {
+        for (d, batch) in store.read_table_of(snapshot, table, |n| devices.contains_key(n))? {
+            let Some(device) = devices.get_mut(&d) else {
+                continue;
+            };
+            let mut cols = Cols::new(&batch, &d, table.name)?;
+            let ports = cols.text("interface")?;
+            let prefixes = cols.text("prefix")?;
+            for i in 0..batch.num_rows() {
+                if let Some(port) = ports.get(i) {
+                    device.port(port, cols.span(i));
+                }
+                if let Some(prefix) = prefixes.get(i) {
+                    device.address(prefix);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<AddressRow>>, StoreError> {
     let (interface, prefix) = (c.text("interface")?, c.text("prefix")?);
     let mut out = Vec::with_capacity(c.batch.num_rows());

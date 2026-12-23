@@ -16,8 +16,8 @@ use rsim_contract::table::{
 };
 use rsim_core::{FunctionId, SourceSpan};
 use rsim_functions::{
-    Egress, Ingress, LinkEnd, LinkFacts, OverlaySelect, PortEgress, PortIngress, RouteLookup,
-    TunnelState, VcmpEncap,
+    Egress, LinkEnd, LinkFacts, OverlaySelect, PortEgress, PortIngress, RouteLookup, TunnelState,
+    VcmpEncap,
 };
 use rsim_ingest::facts::{DeviceFacts, Reason};
 use rsim_ingest::links::{AsnValue, BgpPeerFact, PeerSource};
@@ -172,7 +172,20 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
             let mut names: BTreeSet<String> = t.devices().iter().map(ToString::to_string).collect();
             names.extend(t.facts.keys().cloned());
             for d in &names {
-                b.push_values(&device_row(d, t.facts.get(d)));
+                let mut row = device_row(d, t.facts.get(d));
+                let collection = t.collection(d);
+                row.push(json!(collection.as_ref().map(|c| &c.state)));
+                row.push(json!(
+                    collection
+                        .as_ref()
+                        .and_then(|c| c.config_collected_at.as_ref())
+                ));
+                let failed: Vec<_> = collection
+                    .iter()
+                    .flat_map(|c| c.failed_sections.iter().map(|s| &s.section))
+                    .collect();
+                row.push(json!(failed));
+                b.push_values(&row);
             }
         }
         "functions" => {
@@ -425,8 +438,8 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
             return (None, None);
         };
         let any: &dyn Any = f.as_ref();
-        let interface = if let Some(i) = any.downcast_ref::<Ingress>() {
-            Some(i.interface.to_string())
+        let interface = if let Some(i) = f.ingress_interface() {
+            Some(i.to_string())
         } else {
             any.downcast_ref::<PortIngress>()
                 .map(|p| p.port.to_string())
@@ -1498,6 +1511,7 @@ mod tests {
             previews: Vec::new(),
             control: Default::default(),
             links: Default::default(),
+            channels: Default::default(),
             scenario_base: Default::default(),
         }
     }

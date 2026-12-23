@@ -1159,6 +1159,16 @@
               "null"
             ]
           },
+          "reply_tcp_flags": {
+            "description": "Flags on the TCP reply",
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "source.ip": {
             "anyOf": [
               {
@@ -3861,6 +3871,8 @@
           "unverified",
           "rerouted",
           "recovered",
+          "reason_changed",
+          "evidence_changed",
           "changed"
         ],
         "type": "string"
@@ -3872,11 +3884,33 @@
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
           },
+          "candidate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuiteResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Result of all assertions on the candidate"
+          },
           "confirmed": {
             "$ref": "#/components/schemas/Confirmed"
           },
           "kind": {
             "type": "string"
+          },
+          "regression": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuiteResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Regression gate against the baseline"
           },
           "rsim_json": {
             "format": "uint32",
@@ -4949,6 +4983,16 @@
               "null"
             ]
           },
+          "reply_tcp_flags": {
+            "description": "Flags on the TCP reply",
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "source.ip": {
             "description": "Source address",
             "type": "string"
@@ -5411,6 +5455,15 @@
           "reply": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "reply_tcp_flags": {
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -7196,6 +7249,15 @@
               "null"
             ]
           },
+          "reply_tcp_flags": {
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "source.ip": {
             "type": [
               "string",
@@ -7449,6 +7511,16 @@
             "description": "Replies",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "reply_tcp_flags": {
+            "description": "Flags on the TCP reply",
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -8767,6 +8839,13 @@
               "string",
               "null"
             ]
+          },
+          "verdict_kinds": {
+            "description": "All outcomes for a path-dependent result",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -8777,6 +8856,15 @@
       "SweepArgs": {
         "description": "Sweep of the link failures for a set query",
         "properties": {
+          "depth": {
+            "description": "Simultaneous failures per scenario",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "destination.ip": {
             "anyOf": [
               {
@@ -8935,7 +9023,7 @@
             ]
           },
           "members": {
-            "description": "Most links",
+            "description": "Most scenarios",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -9009,10 +9097,27 @@
             ],
             "description": "TPIDs"
           },
+          "preview": {
+            "description": "Count scenarios without running them",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "reply": {
             "description": "Replies",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "reply_tcp_flags": {
+            "description": "Flags on the TCP reply",
+            "items": {
+              "$ref": "#/components/schemas/TcpFlag"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -9063,6 +9168,17 @@
           "topology": {
             "description": "Topology",
             "type": "string"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SweepUnit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Failure unit"
           },
           "unstated": {
             "anyOf": [
@@ -9129,6 +9245,13 @@
             "description": "Layer text",
             "type": "string"
           },
+          "layers": {
+            "description": "All layers for simultaneous failures",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "paths": {
             "$ref": "#/components/schemas/DiffCounts",
             "description": "Counts of the changed paths"
@@ -9163,6 +9286,15 @@
       "SweepOut": {
         "description": "Sweep of the link failures",
         "properties": {
+          "combinations": {
+            "description": "Number of scenarios selected in a preview",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "kind": {
             "type": "string"
           },
@@ -9205,6 +9337,15 @@
         ],
         "title": "SweepOut",
         "type": "object"
+      },
+      "SweepUnit": {
+        "description": "Failure unit for a link sweep",
+        "enum": [
+          "logical",
+          "physical",
+          "both"
+        ],
+        "type": "string"
       },
       "SymmetryChange": {
         "description": "Changed stateful symmetry of the flow of an assertion",
