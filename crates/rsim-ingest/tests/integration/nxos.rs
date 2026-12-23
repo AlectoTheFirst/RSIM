@@ -5563,15 +5563,10 @@ fn overlapping_nat_lists_keep_an_early_permit_and_scope_the_deny() {
 
 #[test]
 fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
-    let text = std::str::from_utf8(CONFIG).unwrap();
-    let start = text.find("router ospf 1\n").unwrap();
-    // A standalone static default. NAT and ACL processing order has no
-    // bearing on proving that this next hop hands traffic to the provider.
-    let config = text[..start]
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("ip nat "))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let config = b"hostname leaf1\n\
+        interface Ethernet1/5\n  no switchport\n  ip address 192.0.2.129/26\n  no shutdown\n\
+        interface Ethernet1/2\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\n\
+        ip route 0.0.0.0/0 198.51.100.2\n";
     for installed in [false, true] {
         let mut col = Collected {
             neighbours: vec![arp("Ethernet1/2", "198.51.100.2", "00:00:5e:00:53:02", 0)],
@@ -5586,10 +5581,10 @@ fn a_config_default_needs_the_installed_gateway_to_prove_an_exit() {
                 Some("198.51.100.2"),
             ));
         }
-        let t = estate_of(config.as_bytes(), col).builder.build().unwrap();
+        let t = estate_of(config, col).builder.build().unwrap();
         let (kind, steps) = only(&run(
             &t,
-            "Vlan30",
+            "Ethernet1/5",
             "192.0.2.130",
             "203.0.113.200",
             PROTO_TCP,

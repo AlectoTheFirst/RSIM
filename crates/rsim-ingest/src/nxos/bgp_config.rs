@@ -151,9 +151,8 @@ pub fn push_entries(t: &mut Table) {
             stanzas.push("template peer *");
         }
         for stanza in stanzas {
-            if stanza.starts_with("neighbor ") {
-                push(t, at(&[stanza, "disable-connected-check"]));
-            }
+            push(t, at(&[stanza, "disable-connected-check"]));
+            push(t, at(&[stanza, "ebgp-multihop *"]));
             for line in REMOVE_PRIVATE_LINES {
                 push(t, at(&[stanza, line]));
             }
@@ -164,6 +163,11 @@ pub fn push_entries(t: &mut Table) {
             }
         }
         if scope.len() == 1 {
+            push(
+                t,
+                at(&["template peer-session *", "disable-connected-check"]),
+            );
+            push(t, at(&["template peer-session *", "ebgp-multihop *"]));
             for line in AF_LINES {
                 push(t, at(&["template peer-policy *", line]));
             }
@@ -781,20 +785,18 @@ impl Reader<'_> {
         multihop: &mut Option<(u8, u32)>,
         ttl_gaps: &mut Vec<GapLine>,
     ) {
+        let mut inherited = Vec::new();
+        let mut bypass = None;
         for c in s.children() {
             let w = words(c);
             if let ["ebgp-multihop", value] = w.as_slice()
-                && path.is_empty()
                 && multihop.is_none()
                 && let Ok(ttl @ 2..=255) = value.parse::<u8>()
             {
                 *multihop = Some((ttl, c.first_line));
-            } else if w.as_slice() == ["disable-connected-check"]
-                && path.is_empty()
-                && multihop.is_none()
-            {
+            } else if w.as_slice() == ["disable-connected-check"] {
                 // A loopback peer on the adjacent router still uses TTL 1.
-                *multihop = Some((1, c.first_line));
+                bypass = Some((1, c.first_line));
             } else if matches!(
                 w.as_slice(),
                 ["ebgp-multihop" | "ttl-security", ..]
@@ -812,9 +814,32 @@ impl Reader<'_> {
                     && !path.contains(&key)
                 {
                     path.push(key);
-                    self.session_gaps(t, path, gaps, multihop, ttl_gaps);
+                    let mut parent = None;
+                    self.session_gaps(t, path, gaps, &mut parent, ttl_gaps);
+                    if let Some(setting) = parent {
+                        inherited.push(setting);
+                    }
                     path.pop();
                 }
+            }
+        }
+        // A command on this neighbor or template overrides an inherited
+        // value irrespective of text order. Disabling the connected check
+        // alone does not reset a configured multihop TTL.
+        if multihop.is_none() {
+            for (ttl, line) in inherited {
+                if ttl == 1 {
+                    bypass.get_or_insert((ttl, line));
+                } else if let Some((previous, _)) = *multihop {
+                    if previous != ttl {
+                        ttl_gaps.push((format!("ebgp-multihop {ttl}"), (line, line)));
+                    }
+                } else {
+                    *multihop = Some((ttl, line));
+                }
+            }
+            if multihop.is_none() {
+                *multihop = bypass;
             }
         }
     }
@@ -1515,7 +1540,8 @@ impl Scope<'_, '_> {
                 }
             }
             let result = lowered(&p, n, asn, &af, file);
-            if !ttl_gaps.is_empty() {
+            let unresolved_ttl = !ttl_gaps.is_empty();
+            if unresolved_ttl {
                 let families = result.as_ref().map_or(&UNICAST[..], |nb| {
                     crate::bgp_config::transport_families(&p, nb)
                 });
@@ -1525,9 +1551,14 @@ impl Scope<'_, '_> {
             }
             match result {
                 Ok(mut nb) => {
+                    nb.connected_check_unknown |= unresolved_ttl;
                     if let Some((ttl, line)) = multihop {
                         read.insert(line);
-                        nb.ebgp_multihop = Some(ttl);
+                        if !unresolved_ttl
+                            && p.session_kind(&nb) == rsim_routing::bgp::SessionKind::Ebgp
+                        {
+                            nb.ebgp_multihop = Some(ttl);
+                        }
                         nb.spans.push(span(file, (line, line)));
                     }
                     p.neighbors.insert(nb.address, nb);
@@ -2241,6 +2272,46 @@ router bgp 64500
     }
 
     #[test]
+    fn nxos_session_templates_supply_the_nearest_outbound_ttl_in_either_text_order() {
+        for (extra, expected) in [("", 2), ("    ebgp-multihop 9\n", 9)] {
+            for before in [true, false] {
+                let (prior, later) = if before { (extra, "") } else { ("", extra) };
+                let config = format!(
+                    "router bgp 64500
+  template peer-session DEFAULTS
+    ebgp-multihop 5
+  template peer-session REMOTE
+    inherit peer-session DEFAULTS
+    ebgp-multihop 2
+  neighbor 192.0.2.2
+    remote-as 64501
+{prior}    inherit peer-session REMOTE
+{later}    address-family ipv4 unicast
+  neighbor 192.0.2.3
+    remote-as 64501
+    inherit peer-session DEFAULTS
+    address-family ipv4 unicast
+"
+                );
+                let (d, read) = lowered_from(&config);
+                assert!(d.gaps.is_empty(), "{config} {:?}", d.gaps);
+                let p = &d.processes[0];
+                for (peer, ttl) in [("192.0.2.2", expected), ("192.0.2.3", 5)] {
+                    let n = &p.neighbors[&peer.parse::<IpAddr>().unwrap()];
+                    assert_eq!(n.ebgp_multihop, Some(ttl), "{config}");
+                    let line = config
+                        .lines()
+                        .position(|l| l.trim() == format!("ebgp-multihop {ttl}"))
+                        .unwrap() as u32
+                        + 1;
+                    assert!(read.contains(&line));
+                    assert!(n.spans.contains(&span("n1/config".into(), (line, line))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hop_limit_gaps_keep_the_command_source_and_possible_families() {
         let both = BTreeSet::from(UNICAST);
         for (af, families) in [
@@ -2255,6 +2326,7 @@ router bgp 64500
             for (inherited, duplicate, command) in [
                 (true, false, "ttl-security hops 1"),
                 (true, false, "ebgp-multihop 5"),
+                (true, false, "ebgp-multihop invalid"),
                 (false, true, "ebgp-multihop 7"),
                 (false, false, "no ttl-security hops 1"),
                 (false, false, "no ebgp-multihop 5"),
@@ -2285,6 +2357,21 @@ router bgp 64500
                 );
                 let line = config.lines().position(|s| s.trim() == command).unwrap() as u32 + 1;
                 let (d, read) = lowered_from(&config);
+                if command == "ebgp-multihop 5" {
+                    assert!(d.gaps.is_empty(), "{config} {:?}", d.gaps);
+                    assert!(read.contains(&line));
+                    let p = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+                    let n = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
+                    assert_eq!(n.ebgp_multihop, Some(5));
+                    assert_eq!(
+                        crate::bgp_config::transport_families(p, n)
+                            .iter()
+                            .copied()
+                            .collect::<BTreeSet<_>>(),
+                        families
+                    );
+                    continue;
+                }
                 assert_eq!(d.gaps.len(), 1, "{config} {:?}", d.gaps);
                 let gap = &d.gaps[0];
                 assert_eq!(gap.vrf, "RED");

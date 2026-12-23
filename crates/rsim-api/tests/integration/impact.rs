@@ -604,7 +604,19 @@ fn candidate_and_regression_are_independent_over_http_and_mcp() {
             json!({"topology":"store","scenario":"edit"}),
         );
         assert_eq!(mcp["isError"], false, "{mcp}");
-        assert_eq!(mcp["structuredContent"], http);
+        // The MCP store alias reports the health of the served snapshot.
+        // REST here addresses an immutable twin directly.
+        let id = &http["against"]["id"];
+        let status = json!({
+            "served":id,"newest":id,"loading":null,"reload_error":null,
+            "failed_devices":usize::from(unknown)
+        });
+        assert_eq!(mcp["_meta"]["rsim/freshness"], status);
+        let mut expected = http.clone();
+        if unknown {
+            expected["freshness"] = status;
+        }
+        assert_eq!(mcp["structuredContent"], expected);
         assert_eq!(http["candidate"], "fail");
         assert_eq!(http["regression"], gate);
         assert_eq!(http["forwarding"][0]["changes"], json!([class]));

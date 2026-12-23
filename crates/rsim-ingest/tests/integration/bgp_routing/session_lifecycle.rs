@@ -576,3 +576,36 @@ fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
         verify(&scenario_of(inputs, &BTreeMap::new(), &[]).unwrap());
     }
 }
+
+#[test]
+fn an_inherited_nxos_hop_limit_establishes_a_loopback_peer_across_a_router() {
+    let mut inputs = nxos_ebgp_path(["    inherit peer-session UNDERLAY\n"; 2], true);
+    for input in &mut inputs[..2] {
+        let Input::Nxos { config, .. } = input else {
+            unreachable!()
+        };
+        *config=std::str::from_utf8(config).unwrap().replace(
+            "  address-family ipv4 unicast\n    network",
+            "  template peer-session UNDERLAY\n    ebgp-multihop 2\n  address-family ipv4 unicast\n    network"
+        ).into_bytes();
+    }
+    for reverse in [false, true] {
+        if reverse {
+            inputs.reverse();
+        }
+        let e = assemble(inputs.clone());
+        assert!(sessions(&e).contains(&pair("n1", "n2")), "{:?}", gaps(&e));
+        for (device, remote) in [("n2", "203.0.113.1/32"), ("n1", "203.0.113.2/32")] {
+            assert!(
+                installed(&e, device).contains(&remote.to_string()),
+                "{device} {:?}",
+                gaps(&e)
+            );
+        }
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains("ebgp-multihop")),
+            "{:?}",
+            gaps(&e)
+        );
+    }
+}

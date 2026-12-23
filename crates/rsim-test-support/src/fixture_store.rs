@@ -547,11 +547,32 @@ pub fn write_sweep_links(dir: &Path) {
             .find(|u| u.device == format!("r{n}"))
             .unwrap();
         let mut config = triangle_config(&d.device);
-        config.push_str("feature lacp\ninterface port-channel10\n  no switchport\n  no shutdown\n");
+        config.push_str(&format!(
+            "feature lacp\ninterface port-channel10\n  no switchport\n  ip address 198.51.100.{}/30\n  no shutdown\n",
+            60 + n
+        ));
+        let members = store
+            .put_blob(b"10 Po10(RU) Eth LACP Eth1/4(P) Eth1/5(P)\n", &mut Os)
+            .unwrap();
+        d.sections.push(SectionEntry {
+            format: Format::Text,
+            ..entry("bundle_members", members, Class::Observation)
+        });
         let row = d.sections.iter().find(|s| s.name == "lldp").unwrap();
         let mut lldp = String::from_utf8(store.read_blob(&row.blob.unwrap()).unwrap()).unwrap();
         lldp = lldp.trim_end().strip_suffix("]}}").unwrap().to_string();
+        // Routed links require an observed MAC on the logical port. The
+        // physical member MACs alone do not identify the L3 endpoint.
         let ports = &mut d.tables.get_mut("links").unwrap()[0].1;
+        ports.push(vec![
+            s("port-channel10"),
+            s(&format!("00:00:5e:00:53:e{n}")),
+            Cell::U64(1500),
+            Cell::Bool(true),
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
+        ]);
         for i in 4..=12 {
             let interface = format!("Ethernet1/{i}");
             config.push_str(&format!(
@@ -573,6 +594,29 @@ pub fn write_sweep_links(dir: &Path) {
                 Cell::Null,
                 Cell::Null,
             ]);
+        }
+        let routes = &mut d.tables.get_mut("routes").unwrap()[0].1;
+        for i in 5..=12 {
+            let interface = if i == 5 {
+                "port-channel10".to_string()
+            } else {
+                format!("Ethernet1/{i}")
+            };
+            let net = 60 + 4 * (i - 5);
+            for (host, length, protocol) in [(net, 30, "direct"), (net + n, 32, "local")] {
+                routes.push(vec![
+                    s("default"),
+                    s(&format!("198.51.100.{host}/{length}")),
+                    s(protocol),
+                    Cell::Bool(true),
+                    Cell::Null,
+                    Cell::Null,
+                    Cell::Null,
+                    s(&interface),
+                    Cell::Null,
+                    Cell::Null,
+                ]);
+            }
         }
         lldp.push_str("]}}");
         for (name, data) in [("config", config), ("lldp", lldp)] {

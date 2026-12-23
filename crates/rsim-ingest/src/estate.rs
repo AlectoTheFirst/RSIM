@@ -3873,6 +3873,14 @@ fn assemble_pass(
                 collected: mut col,
                 ..
             } => {
+                // A fresh kernel address can be a DHCP lease absent from
+                // the config. Even a port without enough state to forward
+                // still identifies an internal next hop.
+                skipped_addresses.extend(
+                    col.addresses
+                        .iter()
+                        .filter_map(|row| address_of(&row.prefix)),
+                );
                 for &ip in &col.retained_addresses {
                     skipped_addresses.insert(ip);
                     gateway_causes.insert(ip, format!("{name}: address observation is stale"));

@@ -1376,3 +1376,125 @@ fn the_two_ends_of_a_double_sided_vpc_cable_remove_the_same_leg() {
         );
     }
 }
+
+#[test]
+fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
+    let o = Opts {
+        acc_routed: true,
+        ..Opts::default()
+    };
+    let mut inputs = paired_inputs();
+    for input in &mut inputs {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            collected,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if name == "acc1" {
+            *config = format!("{ACC1_ROUTED}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\nip route 0.0.0.0/0 192.0.2.1\n").into_bytes();
+            *collected = Collected {
+                links: vec![
+                    link(name, "port-channel30", "00:00:5e:00:53:30"),
+                    link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
+                ],
+                routes: vec![
+                    RouteRow {
+                        interface: Some("port-channel30".into()),
+                        ..route(name)
+                    },
+                    RouteRow {
+                        prefix: "198.51.100.0/30".into(),
+                        interface: Some("Ethernet1/3".into()),
+                        ..route(name)
+                    },
+                    RouteRow {
+                        prefix: "0.0.0.0/0".into(),
+                        protocol: "static".into(),
+                        next_hop: Some("192.0.2.1".into()),
+                        interface: Some("port-channel30".into()),
+                        distance: Some(1),
+                        ..route(name)
+                    },
+                ],
+                neighbours: vec![arp(
+                    name,
+                    "port-channel30",
+                    "192.0.2.1",
+                    "00:00:0c:9f:f0:0a",
+                    0,
+                )],
+                ..Collected::default()
+            };
+        } else {
+            let (svi, role) = if name == "vpca" {
+                ("192.0.2.2", "Active")
+            } else {
+                ("192.0.2.3", "Standby")
+            };
+            *config = leaf(name, svi, &o).into_bytes();
+            sections.insert(
+                "hsrp".into(),
+                (hsrp(role, true).into_bytes(), format!("{name}/hsrp")),
+            );
+        }
+    }
+    let a = "device-down vpca";
+    let b = "device-down vpcb";
+    let loss_a = "link-down vpca:port-channel20";
+    let loss_b = "link-down vpcb:port-channel20";
+    for edits in [
+        vec![],
+        vec![a],
+        vec![b],
+        vec![a, b],
+        vec![b, a],
+        vec![loss_a, loss_b],
+        vec![loss_b, loss_a],
+        vec![],
+    ] {
+        let estate = cut_vpc(inputs.clone(), &edits);
+        let port = ("acc1".into(), "port-channel30".into());
+        let peers = estate.links.get(&port).map_or(0, Vec::len);
+        assert_eq!(peers, 2 - edits.len(), "{edits:?} {:?}", estate.notes);
+        let t = estate.builder.build().unwrap();
+        let probe = |dst| {
+            let h = Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("acc1", "Ethernet1/3")
+                        .without_reply(),
+                )
+                .unwrap()
+        };
+        let local = probe("198.51.100.1");
+        assert_eq!(
+            local.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Deliver
+        );
+        let remote = probe("10.9.9.9");
+        let branches = show(&remote);
+        assert_eq!(branches.len(), peers.max(1), "{edits:?} {branches:?}");
+        for (verdict, steps) in branches {
+            assert_eq!(verdict, VerdictKind::Drop, "{edits:?} {steps:?}");
+            assert_eq!(
+                has(&steps, "acc1/out/port-channel30"),
+                peers > 0,
+                "{edits:?} {steps:?}"
+            );
+            if peers > 0 {
+                assert!(
+                    has(&steps, "vpca/route") || has(&steps, "vpcb/route"),
+                    "{edits:?} {steps:?}"
+                );
+            }
+        }
+    }
+}

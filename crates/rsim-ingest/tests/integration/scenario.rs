@@ -4000,7 +4000,19 @@ fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
             "{:?}",
             text(reply)
         );
-        let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.1");
+        // This is an independent new TCP connection. Unspecified flags
+        // include invalid conntrack states as well as a fresh SYN.
+        let reverse = Header::request(ip("203.0.113.74"), ip("203.0.113.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let back = Executor::new(&t)
+            .run(
+                &Query::path(&t, &reverse)
+                    .with_ingress("r2", "Ethernet1/3")
+                    .without_reply(),
+            )
+            .unwrap();
         assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
         assert_eq!(path(&back).0, path(reply).0);
     };

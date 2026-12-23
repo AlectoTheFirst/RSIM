@@ -1557,9 +1557,11 @@ fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() 
             } else {
                 ""
             };
-            config.extend_from_slice(format!("ip routing\ninterface Vlan10\n{option} ip address 198.51.100.{id} 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!\nrouter ospf 1\n router-id 198.51.100.{id}\n!\nrouter bgp 64501\n bgp router-id 198.51.100.{id}\n neighbor 198.51.100.{peer} remote-as 64501\n neighbor 198.51.100.{peer} update-source Vlan10\n!\n").as_bytes());
-            sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!("Vlan10 is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
-            sections.insert("rib_global".into(),(format!("Gateway of last resort is not set\n\nC        198.51.100.0/24 is directly connected, Vlan10\nL        198.51.100.{id}/32 is directly connected, Vlan10\n").into_bytes(),format!("{name}/rib_global")));
+            // A live loopback keeps the route lookup present when the
+            // SVI loses its only port. Its local route must survive.
+            config.extend_from_slice(format!("ip routing\ninterface Loopback0\n ip address 192.0.2.{id} 255.255.255.255\n no shutdown\n!\ninterface Vlan10\n{option} ip address 198.51.100.{id} 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!\nrouter ospf 1\n router-id 198.51.100.{id}\n!\nrouter bgp 64501\n bgp router-id 198.51.100.{id}\n neighbor 198.51.100.{peer} remote-as 64501\n neighbor 198.51.100.{peer} update-source Vlan10\n!\n").as_bytes());
+            sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!("Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.{id}/32\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation LOOPBACK, loopback not set\nVlan10 is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+            sections.insert("rib_global".into(),(format!("Gateway of last resort is not set\n\nC        192.0.2.{id}/32 is directly connected, Loopback0\nC        198.51.100.0/24 is directly connected, Vlan10\nL        198.51.100.{id}/32 is directly connected, Vlan10\n").into_bytes(),format!("{name}/rib_global")));
         }
         let inspect = |layers: &[Layer], cut: bool| {
             let e = delta::assemble_scenario(
@@ -1597,6 +1599,8 @@ fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() 
                 let any: &dyn Any = f.as_ref();
                 let lookup = any.downcast_ref::<rsim_functions::RouteLookup>().unwrap();
                 let table = &lookup.tables[&rsim_core::VrfId::new("default")];
+                let loopback = format!("192.0.2.{}/32", hardware(node)).parse().unwrap();
+                assert!(table.get(&loopback).is_some(), "{node} {keep_up} {cut}");
                 let connected = table.get(&"198.51.100.0/24".parse().unwrap());
                 assert_eq!(
                     connected.is_some_and(|r| r.kind == rsim_functions::RouteKind::Connected),
