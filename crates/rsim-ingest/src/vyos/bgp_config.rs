@@ -1231,6 +1231,24 @@ fn process(
     out.processes.push(p);
 }
 
+/// VyOS Sagitta and Circinus build FRR 9.1. A rolling image name alone
+/// cannot identify its FRR branch or the multipath build limit.
+pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Collected) {
+    let Some((release, span)) = &col.vyos_version else {
+        return;
+    };
+    let mut parts = release.split('.');
+    if !matches!((parts.next(), parts.next()), (Some("1"), Some("4" | "5")))
+        || !parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return;
+    }
+    for p in &mut device.processes {
+        p.options.frr_release = Some((9, 1));
+        p.spans.push(span.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

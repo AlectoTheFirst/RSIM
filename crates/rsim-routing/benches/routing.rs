@@ -522,6 +522,7 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
                         vrf_connected.push(prefix);
                         input.igp_routes.push(IgpRoute {
                             device: d.clone(),
+                            distance: None,
                             vrf: VRF.to_string(),
                             prefix,
                             source: IgpSource::Connected,

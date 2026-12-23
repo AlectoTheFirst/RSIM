@@ -67,6 +67,7 @@ pub fn wide_flood(ports: u8) -> TwinBuilder {
         }));
         let out_id = sw.id(&format!("{pname}/out"));
         fns.push(Arc::new(PortEgress {
+            transparent: false,
             stacked: Default::default(),
             mtu: None,
             meta: sw.meta(&format!("{pname}/out"), 200 + k32, 200 + k32),

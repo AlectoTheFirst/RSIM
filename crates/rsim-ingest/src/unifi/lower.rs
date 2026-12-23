@@ -166,7 +166,7 @@ fn default_network_of(site: &Site) -> Result<&Network, String> {
     let mut untagged = site
         .networks
         .iter()
-        .filter(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled);
+        .filter(|n| n.vlan.is_none() && n.bridge());
     match (untagged.next(), untagged.count()) {
         (Some(n), 0) => Ok(n),
         (None, _) => Err("no native network".to_string()),
@@ -188,7 +188,9 @@ fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String
     }
     match p.native.as_deref() {
         Some(id) => match site.networks.iter().find(|n| n.id == id) {
-            Some(n) if n.enabled => Ok(Some(n)),
+            Some(n) if n.invalid_vlan => Err(format!("network {id}: VLAN not known")),
+            Some(n) if n.bridge() => Ok(Some(n)),
+            Some(n) if n.enabled => Err(format!("network {id} has no bridge domain")),
             Some(n) => Err(format!("native network {} disabled", n.name)),
             None => Err(format!("native network {id} not in the site")),
         },
@@ -211,8 +213,7 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
         .iter()
         .filter(|n| {
             n.vlan.is_some_and(|v| !p.disputed_tags.contains(&v))
-                && n.purpose != "wan"
-                && n.enabled
+                && n.bridge()
                 && Some(n.id.as_str()) != native_id
                 && p.admits_tag(n)
         })
@@ -226,7 +227,9 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
 /// no networks ([`wlan_networks`]), or a forwarding port with no collected
 /// STP state.
 fn port_not_known(d: &Device, p: &Port) -> Option<String> {
-    if let Some(id) = &p.profile_not_read {
+    if d.disconnected {
+        Some(format!("{} disconnected from the controller", d.name))
+    } else if let Some(id) = &p.profile_not_read {
         Some(format!("port profile {id} not collected"))
     } else if !p.unhandled.is_empty() {
         Some(format!("{} not lowered", p.unhandled.join(", ")))
@@ -729,7 +732,9 @@ fn ssid_ports<'s>(site: &'s Site, vaps: &[Vap]) -> (Vec<SsidPort<'s>>, BTreeMap<
                 e.1.extend(v.radio.clone());
                 e.2 &= v.radio.is_some();
             }
-            Ok(None) => {}
+            Ok(None) => {
+                errs.insert(v.ssid.clone(), format!("SSID {}: no enabled WLAN", v.ssid));
+            }
             Err(e) => {
                 errs.insert(v.ssid.clone(), e);
             }
@@ -826,10 +831,25 @@ pub fn lower(
         })
         .collect();
 
+    for n in site.networks.iter().filter(|n| n.invalid_vlan) {
+        l.out.notes.push(format!(
+            "network {}: VLAN not known in row {}",
+            n.id,
+            n.index + 1
+        ));
+    }
     let mut physical = BTreeMap::new();
     let mut wireless = BTreeMap::new();
     for &d in &devices {
         let dports = ports(site, d);
+        if d.disconnected {
+            l.out
+                .notes
+                .push(format!("{} disconnected from the controller", d.name));
+            physical.insert(d.index, dports);
+            wireless.insert(d.index, (Vec::new(), BTreeMap::new()));
+            continue;
+        }
         for p in &dports {
             let name = format!("port/{}", p.idx);
             if !p.enabled
@@ -870,6 +890,21 @@ pub fn lower(
             notes.push(format!("client {}: {why}", c.name));
             unplaced.push((c, dev.to_string(), why));
         };
+        if let Some(d) = c
+            .switch
+            .as_ref()
+            .map(|(sw, _)| sw)
+            .or_else(|| c.ap.as_ref().map(|(ap, _)| ap))
+            .and_then(|m| site.device(m))
+            .filter(|d| d.disconnected)
+        {
+            not_placed(
+                &d.mac,
+                format!("{} disconnected from the controller", d.name),
+                &mut l.out.notes,
+            );
+            continue;
+        }
         let (loc, net) = match (&c.switch, &c.ap) {
             (Some((sw, p)), _) => {
                 let dev = site.device(sw);
@@ -944,7 +979,10 @@ pub fn lower(
                     }
                 }
             }
-            _ => continue,
+            _ => {
+                not_placed("", "no usable client location".into(), &mut l.out.notes);
+                continue;
+            }
         };
         let Some(net) = net else {
             not_placed(
@@ -1276,7 +1314,7 @@ pub fn lower(
             // membership is not known, the frames in that part are `Unknown`
             // at `port/<n>/in`, and a frame out in a network outside the known
             // part goes to `port/<n>/unknown`, which gives `Unknown`.
-            let all_why = if l.is_added_port(d, &pid_str) {
+            let all_why = if !d.disconnected && l.is_added_port(d, &pid_str) {
                 None
             } else {
                 port_not_known(d, p)
@@ -1332,10 +1370,7 @@ pub fn lower(
                 }
                 native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
                 for n in site.networks.iter().filter(|n| {
-                    n.purpose != "wan"
-                        && n.enabled
-                        && !carried.contains(&l.bd(n))
-                        && (!whys.is_empty() || disputed(n))
+                    n.bridge() && !carried.contains(&l.bd(n)) && (!whys.is_empty() || disputed(n))
                 }) {
                     flood
                         .entry(l.bd(n))
@@ -1663,6 +1698,7 @@ pub fn lower(
             }
             let meta = l.meta(d, &out_name, evidence.clone());
             l.out.functions.push(Arc::new(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta,
@@ -1752,7 +1788,13 @@ pub fn lower(
                 .filter(|w| w.ssid == *ssid && w.enabled)
                 .map(|w| w.network.as_str())
                 .collect();
-            for n in nets.into_iter().filter_map(|id| site.network(id)) {
+            let unknown_network =
+                nets.is_empty() || nets.iter().any(|id| site.network(id).is_none());
+            for n in site
+                .networks
+                .iter()
+                .filter(|n| n.bridge() && (unknown_network || nets.contains(n.id.as_str())))
+            {
                 let name = format!("wlan/{ssid}/out/{}", n.name);
                 let out_id = l.id(d, &name);
                 flood
@@ -1761,6 +1803,7 @@ pub fn lower(
                     .push((pid.clone(), out_id));
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
+                    transparent: false,
                     stacked: Default::default(),
                     mtu: None,
                     meta,
@@ -1801,6 +1844,7 @@ pub fn lower(
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta,
@@ -1839,7 +1883,7 @@ pub fn lower(
         if let Some(r) = router
             && let Some(port) = l.port_toward(d, None)
         {
-            for n in site.networks.iter().filter(|n| n.enabled) {
+            for n in site.networks.iter().filter(|n| n.bridge()) {
                 if r.vlans.contains_key(&n.vlan) {
                     mac_tables.entry(l.bd(n)).or_default().insert(
                         r.mac,
@@ -2245,30 +2289,31 @@ pub fn lower(
     // The clients that are not placed: each packet from one is unknown.
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for (c, dev, why) in unplaced.into_iter().chain(unplaced_joined) {
-        let (Some(d), Some(ip)) = (
-            site.device(&dev),
-            c.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok()),
-        ) else {
-            continue;
-        };
-        if d.kind == DeviceKind::Other {
-            continue;
-        }
+        let d = site.device(&dev).filter(|d| d.kind != DeviceKind::Other);
+        let ip = c.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok());
         let id = client_id(c);
         if !ids.insert(id.clone()) {
             l.out.notes.push(format!("client {id} is listed twice"));
             continue;
         }
         let interface = format!("unplaced/{id}");
-        let meta = l.meta(d, &interface, vec![l.client_span(c), l.dev_span(d)]);
+        let device = d.map_or(prefix, |d| d.name.as_str());
+        let meta = if let Some(d) = d {
+            l.meta(d, &interface, vec![l.client_span(c), l.dev_span(d)])
+        } else {
+            let mut m = Meta::new(format!("{device}/{interface}").as_str(), device, profile);
+            m.provenance = vec![l.client_span(c)];
+            m
+        };
         l.out.functions.push(Arc::new(Unplaced {
             meta,
             interface: InterfaceId::new(&interface),
             detail: format!("client {} not placed: {why}", c.name),
         }));
+        let Some(ip) = ip else { continue };
         l.out.attachments.push(AttachmentRecord {
             address: ip,
-            device: l.dev_name(d).as_str().into(),
+            device: device.into(),
             interface: InterfaceId::new(&interface),
             kind: AttachmentKind::Client,
             host: id,
@@ -2365,6 +2410,10 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
                 },
             );
         }
+        if d.disconnected {
+            out.insert(d.name.clone(), s);
+            continue;
+        }
         for c in site.clients.iter().filter(|c| c.wired) {
             let (Some((sw, p)), Some(m)) = (&c.switch, mac(&c.mac)) else {
                 continue;
@@ -2416,11 +2465,7 @@ pub(crate) fn gateway_bridges(
     use crate::links::{ControllerBridge, PortVlans};
     let mut ids = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
-    for network in site
-        .networks
-        .iter()
-        .filter(|n| n.enabled && n.purpose != "wan")
-    {
+    for network in site.networks.iter().filter(|n| n.bridge()) {
         let v = network.vlan.unwrap_or_default();
         if !ids.insert(v) || network.vlan == Some(0) {
             ambiguous.insert(v);

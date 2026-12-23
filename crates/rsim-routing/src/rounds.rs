@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_that_repeats_at_the_bound_is_a_cycle_and_its_check_steps_past_the_bound() {
+    fn a_cycle_at_the_bound_is_verified_by_replaying_earlier_rounds() {
         let mut calls = 0;
         let r = run(0u32, 6, |s| {
             calls += 1;
@@ -325,8 +325,8 @@ mod tests {
                 states: vec![2, 3, 4, 5],
             }
         );
-        // The state of round 6 has the hash of round 2. The check holds the
-        // states from round 5, and round 9 repeats round 5.
+        // Round 6 matches the hash of round 2. Three calls replay
+        // the earlier states without sampling a seventh logical round.
         assert_eq!(calls, 9);
     }
 }

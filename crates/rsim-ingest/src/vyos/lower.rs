@@ -655,7 +655,15 @@ pub fn lower_in(
                     .ok_or_else(|| format!("{name}: translation not lowered"))
             });
         match target {
-            Ok(action) => dnat.push(FRule::new(name, p, action).with_span(span)),
+            Ok(action) => dnat.push(nat_rule(
+                name,
+                p,
+                action,
+                span,
+                &m.destination,
+                col,
+                rsim_functions::PortTranslation::Preserve,
+            )),
             Err(note) => {
                 l.note(note);
                 dnat.push(FRule::unhandled_within(name, p, span));
@@ -1091,7 +1099,15 @@ pub fn lower_in(
                     .and_then(|(a, port)| vyos_nat_action(a, *port))
             };
             let rule = match (action, &port) {
-                (Some(action), Ok(_)) => FRule::new(rname, p, action).with_span(span.clone()),
+                (Some(action), Ok(_)) => nat_rule(
+                    rname,
+                    p,
+                    action,
+                    span.clone(),
+                    &m.source,
+                    col,
+                    profile.snat_port,
+                ),
                 (_, Err(_)) => FRule::unhandled_within(rname, p, span.clone()),
                 (None, Ok(_)) => {
                     l.note(format!(
@@ -3309,6 +3325,32 @@ fn translation_port(
             )),
         },
     }
+}
+
+/// The release changes only a bare prefix with a fixed translation port.
+/// A rule with a matching address uses a map, and a single target address
+/// has its own port syntax.
+fn nat_rule(
+    name: String,
+    predicate: RulePredicate,
+    mut action: NatAction,
+    span: SourceSpan,
+    side: &Side,
+    col: &Collected,
+    default: rsim_functions::PortTranslation,
+) -> FRule<NatAction> {
+    if let NatAction::TranslatePrefix { port, .. } = &mut action
+        && matches!(port, rsim_functions::PortTranslation::To(_))
+        && side.address.is_none()
+        && let Some((version, source)) = &col.vyos_version
+        && super::profile::bare_prefix_omits_port(version)
+    {
+        *port = default;
+        return FRule::new(name, predicate, action)
+            .with_span(span)
+            .with_span(source.clone());
+    }
+    FRule::new(name, predicate, action).with_span(span)
 }
 
 /// Parses a VyOS NAT translation address: a single IP, an inclusive range

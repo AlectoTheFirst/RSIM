@@ -609,8 +609,19 @@ fn rib_section(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) ->
         .map(|(b, _)| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     section(sections, "rib", |p| {
-        let mut r = rib(p, names);
-        r.tables = vrf_headers(&text);
+        let headers = vrf_headers(&text);
+        // As with IPv6, global routes can precede the named VRFs.
+        // Never reinterpret an unlabelled block as a second global table.
+        let first = rsim_textfsm::split_lines(&text)
+            .position(|line| line.starts_with("VRF:"))
+            .map_or(usize::MAX, |i| i + 1);
+        let before = if headers.contains(super::profile::DEFAULT_VRF) {
+            0
+        } else {
+            first
+        };
+        let mut r = rib(p, names, before);
+        r.tables = headers;
         Ok(r)
     })
 }
@@ -815,7 +826,8 @@ pub(crate) fn prefix_on(line: &str) -> Option<Prefix> {
     })
 }
 
-fn rib(p: &Parsed, names: &Names) -> Rib {
+fn rib(p: &Parsed, names: &Names, before: usize) -> Rib {
+    let global = |line: usize| (line < before).then(|| super::profile::DEFAULT_VRF.to_string());
     let mut out = Rib::default();
     // The VRF and the prefix of the record that ends on each line.
     let mut ends: BTreeMap<usize, (Option<String>, Option<Prefix>)> = BTreeMap::new();
@@ -824,7 +836,9 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         let prefix = format!("{}/{}", p.text(r, "NETWORK"), p.text(r, "PREFIX_LENGTH"))
             .parse::<Prefix>()
             .ok();
-        let vrf = (!vrf.is_empty()).then(|| vrf.to_string());
+        let vrf = (!vrf.is_empty())
+            .then(|| vrf.to_string())
+            .or_else(|| global(*last));
         ends.insert(*last, (vrf.clone(), prefix));
         let hop = p.text(r, "NEXT_HOP");
         let gateway = hop.parse::<IpAddr>().ok();
@@ -881,7 +895,8 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         let vrf = vrf_col
             .and_then(|i| u.values.get(i))
             .filter(|v| !v.is_empty())
-            .cloned();
+            .cloned()
+            .or_else(|| global(u.line));
         let prefix = prefix_on(&u.text).or_else(|| {
             if !u.text.starts_with(char::is_whitespace) || u.line < 2 {
                 return None;

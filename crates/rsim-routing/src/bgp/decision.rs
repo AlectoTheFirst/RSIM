@@ -32,6 +32,9 @@ use super::{BgpOrigin, BgpPath, LocalOrigin, NeighbourAs, Reason, RouteKey, Sess
 /// One step of the decision, in the order of [`super::profile::DECISION_ORDER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DecisionStep {
+    /// FRR 10.6 compares the installed distance of a redistributed route
+    /// with the administrative distance of a BGP peer path before weight.
+    RedistributionDistance,
     /// A path with no GRACEFUL_SHUTDOWN community ranks above a path with
     /// it, under [`super::profile::GshutReceive::LowestPreference`] with
     /// `graceful-shutdown aware`.
@@ -160,6 +163,7 @@ fn late_reason(all: &[BgpPath], a: &BgpPath, b: &BgpPath) -> Unknown {
 
 struct Comparator<'a> {
     profile: &'a BgpProfile,
+    distance_first: Option<bool>,
     gshut_lowest: bool,
     always_med: bool,
     med_confed: bool,
@@ -210,6 +214,21 @@ impl Comparator<'_> {
         };
         let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
         Some(match step {
+            DecisionStep::RedistributionDistance => {
+                if self.distance_first == Some(true) {
+                    match (a.redistributed_distance, b.redistributed_distance) {
+                        (Some(ad), None) if !matches!(b.peer.kind, SessionKind::Local(_)) => {
+                            self.profile.distance(b.peer.kind).cmp(&ad)
+                        }
+                        (None, Some(bd)) if !matches!(a.peer.kind, SessionKind::Local(_)) => {
+                            bd.cmp(&self.profile.distance(a.peer.kind))
+                        }
+                        _ => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                }
+            }
             DecisionStep::GracefulShutdown if self.gshut_lowest => gshut(b).cmp(&gshut(a)),
             DecisionStep::GracefulShutdown => Ordering::Equal,
             DecisionStep::Weight => a.weight.cmp(&b.weight),
@@ -442,6 +461,11 @@ fn gshut_order(cmp: &Comparator<'_>, c: &[BgpPath]) -> Option<Unknown> {
 fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'a> {
     Comparator {
         profile,
+        distance_first: if profile.frr_distance_order() {
+            options.frr_release.map(|v| v >= (10, 6))
+        } else {
+            Some(false)
+        },
         gshut_lowest: profile.gshut_receive == GshutReceive::LowestPreference
             && options.graceful_shutdown_aware != Some(false),
         always_med: options.always_compare_med,
@@ -468,6 +492,21 @@ pub(super) fn missing_attributes<'a>(paths: impl Iterator<Item = &'a BgpPath>) -
 /// Check evidence only among contenders still tied at the step that reads it.
 /// The shutdown order check can also read weight and preference across groups.
 fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
+    if cmp.distance_first.is_none()
+        && paths.len() > 1
+        && paths.iter().any(|p| p.redistributed_distance.is_some())
+    {
+        let newer = Comparator {
+            distance_first: Some(true),
+            ..*cmp
+        };
+        if newer.pre_med_maxima(paths) != cmp.pre_med_maxima(paths) {
+            return Some(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                "FRR release determines whether redistribution distance precedes weight",
+            ));
+        }
+    }
     if paths.len() < 2 || paths.iter().all(BgpPath::ranking_known) {
         return None;
     }
@@ -936,9 +975,17 @@ fn multipath(
         })
         .collect();
     let path_count = eligible.len() + 1;
+    let legacy_frr =
+        cmp.profile.frr_multipath() && options.frr_release.is_some_and(|v| v <= (9, 1));
     eligible.sort_by_key(|&j| {
         let p = &c[j];
-        (router_id(p), p.cluster_list.len(), p.peer.address, j)
+        (
+            legacy_frr.then_some(p.next_hop),
+            router_id(p),
+            p.cluster_list.len(),
+            p.peer.address,
+            j,
+        )
     });
     let mut hops = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
     for j in eligible {
@@ -948,7 +995,7 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() {
+        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() && !legacy_frr {
             // FRR 9.1 cuts a next-hop ordered list. Newer builds can
             // count path records before eliminating duplicate next hops.
             return Err(Unknown::new(
@@ -956,7 +1003,7 @@ fn multipath(
                 "FRR release and path order at maximum-paths limit",
             ));
         }
-        if n > 1 && out.len() > n {
+        if n > 1 && out.len() > n && !legacy_frr {
             if out[1..]
                 .iter()
                 .any(|&j| !c[j].reflection().originator_id.resolved())

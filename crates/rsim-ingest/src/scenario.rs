@@ -1190,6 +1190,9 @@ fn forward_with_attributes(
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),
                 flag,
             )),
+            (Some(Class::NotComputed(why)), Some(c)) if c.kind == OSPF => {
+                Some((unknown(c, why, spans), flag))
+            }
             (Some(Class::NotComputed(_)), Some(c)) => {
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }

@@ -542,6 +542,7 @@ fn fib_rows() -> Vec<Vec<Value>> {
             json!(format!("{d}/route")),
             json!([hop]),
             json!([]),
+            Value::Null,
         ]
     };
     vec![
@@ -654,6 +655,7 @@ fn a_page_has_at_most_max_rows_rows_and_a_cursor_for_the_rest() {
                 json!("route"),
                 json!(["eth0"]),
                 json!([]),
+                Value::Null,
             ]
         })
         .collect();

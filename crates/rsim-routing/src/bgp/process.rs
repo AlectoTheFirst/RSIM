@@ -22,6 +22,8 @@ pub struct MaximumPaths {
 /// defaults. `None` takes the default of the profile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BgpOptions {
+    /// Major and minor FRR release when the platform evidence identifies it.
+    pub frr_release: Option<(u16, u16)>,
     /// `bgp always-compare-med`, `bestpath med always` on IOS-XR.
     pub always_compare_med: bool,
     /// `bgp bestpath med confed`: the MED of 2 paths with only

@@ -71,6 +71,7 @@ pub(crate) struct L<'a> {
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
     nxos_later: Option<super::profile::LaterMatch>,
+    empty_acl_permit: Vec<SourceSpan>,
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     pub(crate) gates: Vec<(String, SourceSpan)>,
@@ -104,6 +105,7 @@ impl<'a> L<'a> {
             cfg,
             acl6_implicit: cfg.acl6_implicit,
             nxos_later: None,
+            empty_acl_permit: Vec::new(),
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
@@ -626,6 +628,13 @@ pub fn lower_state(
     let (implicit, later) = super::profile::acl_profile(st.chassis_id.as_deref());
     l.acl6_implicit = implicit;
     l.nxos_later = Some(later);
+    if ["config", "version"].iter().all(|name| {
+        col.sections
+            .get(*name)
+            .is_none_or(|s| s.state == crate::collected::Freshness::Fresh)
+    }) {
+        l.empty_acl_permit.clone_from(&st.empty_acl_permit);
+    }
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
@@ -889,10 +898,16 @@ pub fn lower_state(
         )),
         super::vxlan::Plan::None => None,
     };
+    let proved_empty = !l.empty_acl_permit.is_empty();
+    let filtering = |bound: &Option<(String, Lines)>, v6: bool| {
+        bound
+            .as_ref()
+            .is_some_and(|(name, _)| !proved_empty || !empty_interface_acl(cfg, name, v6))
+    };
     let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
         let (underlay, to_end) = to_tunnel_end.as_ref()?;
         (vrf_of(i) == underlay.as_str()
-            && (i.acl_in.is_some() || i.acl6_in.is_some() || i.nat.is_some()))
+            && (filtering(&i.acl_in, false) || filtering(&i.acl6_in, true) || i.nat.is_some()))
         .then(|| to_end.clone())
     };
 
@@ -901,13 +916,7 @@ pub fn lower_state(
     let acl_ifs = |out: bool| -> BTreeSet<InterfaceId> {
         active
             .iter()
-            .filter(|i| {
-                if out {
-                    i.acl_out.is_some()
-                } else {
-                    i.acl_in.is_some()
-                }
-            })
+            .filter(|i| filtering(if out { &i.acl_out } else { &i.acl_in }, false))
             .map(|i| InterfaceId::new(&i.name))
             .collect()
     };
@@ -2043,6 +2052,15 @@ enum AclUse {
     Nat,
 }
 
+/// Missing and empty lists have the same interface behaviour on selected
+/// Nexus releases. An unread entry cannot prove an empty list.
+fn empty_interface_acl(cfg: &Config, name: &str, v6: bool) -> bool {
+    let lists = if v6 { &cfg.acls6 } else { &cfg.acls };
+    lists.get(name).is_none_or(|acl| {
+        acl.entries.is_empty() && acl.unreadable.is_empty() && acl.fragment_default.is_none()
+    })
+}
+
 /// The prefix of an address with a wildcard mask, if the mask is
 /// contiguous.
 fn wildcard_prefix(addr: &str, wildcard: &str) -> Option<Prefix> {
@@ -2377,6 +2395,25 @@ impl L<'_> {
         } else {
             format!("ACL {name}")
         };
+        if usage != AclUse::Nat
+            && !self.empty_acl_permit.is_empty()
+            && empty_interface_acl(self.cfg, name, v6)
+            && let Some(action) = permit.as_ref()
+        {
+            let acl = lists.get(name);
+            let state = if acl.is_some() { "empty" } else { "undefined" };
+            let mut rule = FRule::new(
+                format!("{label} {state}"),
+                RulePredicate::exact(if v6 { ipv6() } else { ipv4() }),
+                action.clone(),
+            )
+            .with_span(self.span(bind));
+            if let Some(acl) = acl {
+                rule = rule.with_span(self.span(acl.lines));
+            }
+            rule.spans.extend(self.empty_acl_permit.iter().cloned());
+            return vec![rule];
+        }
         let Some(acl) = lists.get(name).cloned() else {
             let msg = format!("{label} does not exist");
             self.note(msg.clone());
@@ -2528,6 +2565,7 @@ impl L<'_> {
         }
         if let Some((name, lines)) = bound6 {
             if dir == "out"
+                && (self.empty_acl_permit.is_empty() || !empty_interface_acl(self.cfg, name, true))
                 && matches!(
                     self.nxos_later,
                     Some(super::profile::LaterMatch::PortPermit {

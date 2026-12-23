@@ -1913,6 +1913,7 @@ fn frr_continuation_filters_the_installed_path_and_its_export() {
     for prefix in ["203.0.113.128/26", "198.51.100.128/26"] {
         lab.input.igp_routes.push(IgpRoute {
             device: "r1".into(),
+            distance: None,
             vrf: "default".into(),
             prefix: pfx(prefix),
             source: IgpSource::Connected,

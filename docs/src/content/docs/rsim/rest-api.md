@@ -17,6 +17,8 @@ Query URLs include the canonical query up to 1,024 bytes. For longer queries the
 
 The server keeps up to 64 MiB of long query text. It removes the oldest entries first. Submitting the same query again does not refresh its position. An expired identifier returns HTTP 404 (`no_such_query`). Resubmit the request body to restore the URL.
 
+The `devices` table lists affected section names in `failed_sections`. A fresh section can still be unreadable. The device has partial coverage and its collection record in `list_devices` identifies such sections as `unread`. These records omit collector and parser messages. For a rule with missing members, inspect the trace step's `reason.code`, `reason.detail` and `provenance`. A missing group can leave `match_unknown` on only the packets that reach it. An unsupported match option gives `unhandled_stanza` and the detail identifies both causes if they coincide.
+
 | Resource | Request |
 |---|---|
 | The twin list and reload status | `GET /v1/twins` |

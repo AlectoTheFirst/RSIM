@@ -1501,6 +1501,8 @@ impl Components {
     }
 }
 
+mod observed;
+
 fn event_notes(r: &BgpResult, notes: &mut BTreeMap<String, Vec<String>>) {
     // The rounds and the changed routes of each group at each device.
     let mut rounds: BTreeMap<(String, usize), (usize, usize)> = BTreeMap::new();
@@ -1678,6 +1680,11 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
     };
     let gateways: Vec<IpAddr> = r.next_hops().iter().filter_map(|h| h.gateway).collect();
     Some(IgpRoute {
+        distance: t
+            .plain_sources
+            .get(&prefix)
+            .filter(|s| s.kind == r.kind)
+            .map(|s| s.distance),
         device: d.to_string(),
         vrf: v.to_string(),
         prefix,
@@ -3101,6 +3108,7 @@ pub(crate) fn build_round(
                 vrf: p.vrf.clone(),
                 prefix: *prefix,
                 source: IgpSource::OspfNotKnown,
+                distance: None,
                 metric: 0,
                 tag: None,
                 next_hop: None,
@@ -3916,25 +3924,17 @@ pub(crate) fn build_round(
         igp_routes,
         observed,
     };
-    // A calculation of a scenario takes the collected selection when it
-    // reads what the base calculation at the same position reads. Else it
-    // has no collected selection, and `compute_on` takes the base result of
-    // each unchanged prefix group that the collected selection does not
-    // decide in the base.
+    // Collected choices remain evidence only for unchanged dependencies
+    // of a calculation at the same position in the base pass.
     let base_read = scenario.and_then(|sc| {
         let b = sc.base?;
         b.reads.get(sc.call).or_else(|| b.reads.last())
     });
     if let Some(sc) = scenario {
         let base = sc.base.and_then(|b| b.reads.get(sc.call));
-        let same = base.is_some_and(|r| {
-            r.input.processes == input.processes
-                && r.input.sessions == input.sessions
-                && r.input.seeds == input.seeds
-                && r.input.igp_routes == input.igp_routes
-                && *r.igp == igp
-        });
-        if !same {
+        if let Some(base) = base {
+            observed::retain(&mut input, &igp, base, &comps);
+        } else {
             input.observed.clear();
         }
     }

@@ -2134,6 +2134,7 @@ mod tests {
                 next: FunctionId::new("sw1/mac"),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(out_id.as_str(), "sw1"),
@@ -2212,6 +2213,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(&format!("{ap}/port/1/out"), ap),
@@ -2231,6 +2233,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                transparent: false,
                 stacked: Default::default(),
                 mtu: None,
                 meta: meta(&format!("{ap}/wlan/corp/out"), ap),

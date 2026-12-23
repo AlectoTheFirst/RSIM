@@ -29,7 +29,6 @@ pub const NETWORKS: Rules = Rules {
         "vlan_enabled",
         "ip_subnet",
         "enabled",
-        "networkgroup",
     ],
     flags: &[
         "network_isolation_enabled",
@@ -109,10 +108,14 @@ pub const PORT_PROFILES: Rules = Rules {
         "excluded_networkconf_ids",
         "tagged_vlan_mgmt",
         "op_mode",
-    ],
-    flags: &[
+        "aggregate_members",
+        "aggregate_num_ports",
+        "tagged_networkconf_ids",
+        "port_security_mac_address",
         "isolation",
         "port_security_enabled",
+    ],
+    flags: &[
         "egress_rate_limit_kbps_enabled",
         "stormctrl_bcast_enabled",
         "stormctrl_mcast_enabled",
@@ -127,7 +130,6 @@ pub const PORT_PROFILES: Rules = Rules {
         "lldpmed_*",
         "poe_mode",
         "port_keepalive_enabled",
-        "port_security_mac_address",
         "setting_preference",
         "site_id",
         "speed",

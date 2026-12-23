@@ -1175,3 +1175,14 @@ fn an_unread_row_of_a_service_vlan_gates_its_customer_vlans() {
     assert!(!gates_interface("eth0.10", "eth0.100.20"));
     assert!(!gates_interface("eth0.10.20", "eth0.10"));
 }
+
+#[test]
+fn an_ospf_database_gap_remains_the_reason_after_a_routing_change() {
+    let prefix = "203.0.113.0/24";
+    let cause = "OSPF database lacks a router LSA";
+    let collected = [(prefix, via(OSPF, "eth2", "198.51.100.2", "collected"))];
+    let classes = [(prefix, class("ospf", Class::NotComputed(cause.into())))];
+    let table = run_with(&collected, &classes, &[], &[], true);
+    let route = table.get(&p(prefix)).unwrap();
+    assert_eq!(route.unknown_reason(), Some(cause));
+}

@@ -4066,10 +4066,21 @@ fn same_position_observation_survives_when_an_unrelated_session_changes() {
         devices.clone(),
         &tables,
         &["session-down bgp n1 default 203.0.113.5"],
-    ).unwrap();
+    )
+    .unwrap();
     let b = withdrawn.bgp_routing.as_ref().unwrap();
-    assert!(!b.input.observed.iter().any(|o| o.device == "n1" && o.key == key));
-    assert!(!b.input.seeds.iter().any(|seed| seed.neighbor == ip("203.0.113.5")));
+    assert!(
+        !b.input
+            .observed
+            .iter()
+            .any(|o| o.device == "n1" && o.key == key)
+    );
+    assert!(
+        !b.input
+            .seeds
+            .iter()
+            .any(|seed| seed.neighbor == ip("203.0.113.5"))
+    );
     for (layer, observed) in [
         ("ospf-cost x2:TenGigE0/0/0/0 10", true),
         ("session-down bgp x1 default 192.0.2.2", true),

@@ -490,9 +490,13 @@ fn the_nxos_acl_bounds_include_each_flag_and_keep_the_dscp_condition() {
 
 #[test]
 fn an_absent_or_empty_nxos_acl_has_a_distinct_cause() {
-    for (extra, cause) in [
-        ("", "ACL MISSING does not exist"),
-        ("ip access-list MISSING\n", "ACL MISSING has no entry"),
+    for (extra, cause, state) in [
+        ("", "ACL MISSING does not exist", "undefined"),
+        (
+            "ip access-list MISSING\n",
+            "ACL MISSING has no entry",
+            "empty",
+        ),
     ] {
         let text = std::str::from_utf8(CONFIG)
             .unwrap()
@@ -502,6 +506,29 @@ fn an_absent_or_empty_nxos_acl_has_a_distinct_cause() {
             .builder
             .build()
             .unwrap();
+        let (_, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+        assert!(has(&steps, &format!("ACL MISSING {state}")), "{steps:#?}");
+        // Without show version the target chassis cannot be established.
+        let mut sections = sections();
+        sections.remove("version");
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: text.into_bytes(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
         let (kind, steps) = only(&run(
             &t,
             "Vlan30",
@@ -896,13 +923,13 @@ fn a_qos_policy_forwards_and_a_missing_admin_state_gives_unknown() {
 }
 
 #[test]
-fn an_empty_acl_gives_unknown() {
+fn an_empty_acl_on_nexus_9000_9_3_permits_the_packet() {
     let t = small_with(
         &[],
         "  ip access-group EMPTY in\n",
         "ip access-list EMPTY\n",
     );
-    let (verdict, steps) = only(&run(
+    let (_, steps) = only(&run(
         &t,
         "Vlan30",
         "192.0.2.130",
@@ -910,8 +937,10 @@ fn an_empty_acl_gives_unknown() {
         PROTO_TCP,
         443,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown);
-    assert!(has(&steps, "ACL EMPTY has no entry"), "{steps:#?}");
+    // NX-OS 9.3(8) treats an empty interface ACL as permit-all. The
+    // unlinked final hop cannot independently prove delivery.
+    assert!(has(&steps, "ACL EMPTY empty"), "{steps:#?}");
+    assert!(has(&steps, "leaf1/out/Ethernet1/2"), "{steps:#?}");
 }
 
 fn run_reply(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
@@ -4605,23 +4634,37 @@ fn ipv6_acl_implicit_icmpv6_follows_nexus_platform_from_version_section() {
 }
 
 #[test]
-fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unknown() {
+fn an_undefined_ipv6_access_list_requires_the_platform_rule() {
     let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
         "  ip access-group FROM30 in\n",
         "  ip access-group FROM30 in\n  ipv6 traffic-filter NONE in\n",
     );
     let mut sections = sections();
     sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
-    let t = assemble(vec![Input::Nxos {
-        name: "leaf1".into(),
-        config: config.into_bytes(),
-        file: "leaf1/config@000000000000".into(),
-        collected: collected(),
-        sections,
-    }])
-    .builder
-    .build()
-    .expect("the twin builds");
+    let build = |sections| {
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .expect("the twin builds")
+    };
+    let (_, steps) = only(&run(
+        &build(sections.clone()),
+        "Vlan30",
+        "2001:db8::1",
+        "2001:db8:0:2::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+    assert!(has(&steps, "IPv6 ACL NONE undefined"), "{steps:#?}");
+    sections.remove("version");
+    let t = build(sections);
     let (verdict, steps) = only(&run(
         &t,
         "Vlan30",
@@ -5239,5 +5282,87 @@ fn an_uncertain_ace_names_the_unread_member_and_its_source() {
         ));
         assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
         assert!(has(&steps, "C/30") && !has(&steps, fact));
+    }
+}
+
+#[test]
+fn a_nexus_9000_unpopulated_interface_acl_permits_only_on_known_releases() {
+    for version in ["9.3(8)", "10.4(3)F", "10.5(1)", "10.6(1)", "unread"] {
+        for family in ["ip", "ipv6"] {
+            let v6 = family == "ipv6";
+            let (src, dst, bind) = if v6 {
+                (
+                    "2001:db8::1",
+                    "2001:db8:0:2::1",
+                    "ipv6 traffic-filter TEST in",
+                )
+            } else {
+                ("192.0.2.130", "192.0.2.129", "ip access-group TEST in")
+            };
+            for body in [
+                None,
+                Some(""),
+                Some("  10 permit udp any any\n"),
+                Some("  10 permit tcp\n"),
+            ] {
+                let mut config = format!(
+                    "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  {bind}\n"
+                );
+                if let Some(lines) = body {
+                    config.push_str(&format!("{family} access-list TEST\n{lines}"));
+                }
+                let mut secs = sections();
+                let info =
+                    serde_json::json!({"nxos_ver_str":version,"chassis_id":"Nexus9000 C93180YC"});
+                secs.insert(
+                    "version".into(),
+                    (info.to_string().into_bytes(), "leaf1/version".into()),
+                );
+                secs.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+                let mut col = collected();
+                col.routes.push(route(
+                    "default",
+                    "2001:db8:0:2::1/128",
+                    "local",
+                    "Eth1/2",
+                    None,
+                ));
+                let t = assemble(vec![Input::Nxos {
+                    name: "leaf1".into(),
+                    config: config.into_bytes(),
+                    file: "leaf1/config".into(),
+                    collected: col,
+                    sections: secs,
+                }])
+                .builder
+                .build()
+                .unwrap();
+                let a = run(&t, "Vlan30", src, dst, PROTO_TCP, 443);
+                let (kind, steps) = only(&a);
+                match body {
+                    Some("  10 permit udp any any\n") => {
+                        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}")
+                    }
+                    Some("  10 permit tcp\n") => {
+                        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}")
+                    }
+                    _ if version == "unread" => {
+                        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}")
+                    }
+                    _ => {
+                        assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+                        assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(4, 4)));
+                        assert!(a.branches().next().unwrap().steps.iter().any(|s| {
+                            s.provenance
+                                .iter()
+                                .any(|p| p.file.as_ref() == "leaf1/version")
+                        }));
+                        if !v6 {
+                            assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

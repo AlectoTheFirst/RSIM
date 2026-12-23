@@ -1339,6 +1339,7 @@ impl L<'_> {
                     let peer = ext.peers.get(name);
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        transparent: false,
                         stacked: egress_stacked,
                         mtu: None,
                         meta,
@@ -1549,6 +1550,7 @@ impl L<'_> {
                     let handoff = format!("handoff/{name}");
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        transparent: false,
                         stacked: Default::default(),
                         mtu: None,
                         meta,

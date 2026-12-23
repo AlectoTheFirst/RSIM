@@ -477,7 +477,15 @@ fn vyos_version(bytes: &[u8], file: &str) -> Identity {
         Some((rest, span)) => Fact::named(Some(rest), span),
         None => Fact::Unknown(Reason::NotRead),
     };
-    let os_version = match labelled(&text, file, vyos::profile::VERSION_LINE) {
+    Identity {
+        platform: fact(vyos::profile::MODEL_LINE, false),
+        os_version: vyos_release(&text, file),
+        serial: fact(vyos::profile::SERIAL_LINE, true),
+    }
+}
+
+pub(crate) fn vyos_release(text: &str, file: &str) -> Fact {
+    match labelled(text, file, vyos::profile::VERSION_LINE) {
         Some((rest, span)) => {
             let mut w = rest.split_whitespace();
             let v = match w.next() {
@@ -487,11 +495,6 @@ fn vyos_version(bytes: &[u8], file: &str) -> Identity {
             Fact::named(v, span)
         }
         None => Fact::Unknown(Reason::NotRead),
-    };
-    Identity {
-        platform: fact(vyos::profile::MODEL_LINE, false),
-        os_version,
-        serial: fact(vyos::profile::SERIAL_LINE, true),
     }
 }
 

@@ -644,3 +644,168 @@ fn a_disconnected_guest_cannot_receive_through_an_unread_firewall() {
         }
     }
 }
+
+fn bridge_frame(
+    t: &Twin,
+    start: &str,
+    dst: &str,
+    mac: &str,
+    tag: Option<u16>,
+) -> Vec<(rsim_core::Outcome, String)> {
+    use rsim_core::{Context, FieldValue, FlowState, Outcome, PacketSet};
+    let mut h = Header::request(ip("198.51.100.149"), ip(dst), PROTO_TCP);
+    h.dst_mac = FieldValue::Known(mac.parse().unwrap());
+    h.inner_vlan = FieldValue::Absent;
+    h.inner_vlan_tpid = FieldValue::Absent;
+    h.inner_l2_priority = FieldValue::Absent;
+    h.vlan = tag.map_or(FieldValue::Absent, FieldValue::Known);
+    h.vlan_tpid = tag.map_or(FieldValue::Absent, |_| FieldValue::Known(0x8100));
+    h.l2_priority = tag.map_or(FieldValue::Absent, |_| FieldValue::Known(0));
+    let mut pending = vec![(
+        FunctionId::new(format!("{N}/{start}/in")),
+        PacketSet::single(&t.arena(None), &h),
+        Context::default(),
+        FlowState::new(),
+    )];
+    let mut result = Vec::new();
+    while let Some((id, packets, ctx, state)) = pending.pop() {
+        for b in t.function(&id).unwrap().apply(&packets, &ctx, &state) {
+            match b.outcome {
+                Outcome::Forward(next) => pending.push((next, b.packets, b.ctx, b.state)),
+                outcome => result.push((outcome, b.reason.detail.clone())),
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn a_guest_with_an_unread_config_keeps_its_row_and_makes_an_unmatched_mac_unknown() {
+    let mut sections = sections();
+    let data = &mut sections.get_mut("guest_config").unwrap().0;
+    let mut rows: serde_json::Value = serde_json::from_slice(data).unwrap();
+    rows["103"] = serde_json::json!({"gap":"read timeout"});
+    *data = serde_json::to_vec(&rows).unwrap();
+    let e = assemble(vec![Input::Pve {
+        name: DEV.into(),
+        sections,
+    }]);
+    let row = e
+        .guests
+        .iter()
+        .find(|g| g.guest == "103")
+        .expect("failed guest");
+    assert_eq!(row.device, N);
+    assert!(row.port.is_none());
+    assert!(row.unknown.as_ref().is_some_and(|s| s.contains("config")));
+    let t = e.builder.build().unwrap();
+    let missing = bridge_frame(&t, "nic0", "198.51.100.143", "00:00:5e:00:53:e3", None);
+    assert!(
+        missing
+            .iter()
+            .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("103")),
+        "{missing:?}"
+    );
+    assert!(matches!(
+        run(&t, "198.51.100.141", "198.51.100.142").verdict(),
+        Some(Verdict::Deliver(_))
+    ));
+}
+
+#[test]
+fn a_vlan_in_the_guest_does_not_give_its_ip_to_the_untagged_endpoint() {
+    let mut sections = sections();
+    let data = &mut sections.get_mut("guest_interfaces").unwrap().0;
+    let mut rows: serde_json::Value = serde_json::from_slice(data).unwrap();
+    rows["101"].as_array_mut().unwrap().push(serde_json::json!({
+        "name":"eth0.30", "hardware-address":"00:00:5e:00:53:e1",
+        "ip-addresses":[{"ip-address":"192.0.2.77", "prefix":24}]
+    }));
+    *data = serde_json::to_vec(&rows).unwrap();
+    let e = assemble(vec![Input::Pve {
+        name: DEV.into(),
+        sections,
+    }]);
+    let row = e.guests.iter().find(|g| g.guest == "101").unwrap();
+    assert!(row.addresses.iter().any(|a| a == "198.51.100.141"));
+    assert!(!row.addresses.iter().any(|a| a == "192.0.2.77"));
+    let t = e.builder.build().unwrap();
+    assert!(matches!(
+        run(&t, "192.0.2.77", "192.0.2.1").verdict(),
+        Some(Verdict::Unknown(_))
+    ));
+    assert!(matches!(
+        run(&t, "198.51.100.141", "198.51.100.142").verdict(),
+        Some(Verdict::Deliver(_))
+    ));
+}
+
+#[test]
+fn a_bridge_without_vlan_filtering_transports_unconfigured_tags() {
+    use rsim_core::Outcome;
+    let t = twin();
+    for (start, dst, mac, name) in [
+        (
+            "nic0",
+            "198.51.100.141",
+            "00:00:5e:00:53:e1",
+            "web-101-net0",
+        ),
+        (
+            "tap101i0",
+            "198.51.100.142",
+            "00:00:5e:00:53:e2",
+            "db-102-net0",
+        ),
+        (
+            "tap102i0",
+            "198.51.100.141",
+            "00:00:5e:00:53:e1",
+            "web-101-net0",
+        ),
+    ] {
+        let out = bridge_frame(&t, start, dst, mac, Some(30));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].0,
+            Outcome::Deliver(Destination::Endpoint(name.into())),
+            "{out:?}"
+        );
+    }
+    let out = bridge_frame(&t, "nic1", "198.51.100.141", "00:00:5e:00:53:e1", Some(30));
+    assert_eq!(out[0].0, Outcome::Drop);
+}
+
+#[test]
+fn the_node_address_of_a_vlan_has_its_own_subinterface() {
+    let mut sections = sections();
+    let data = &mut sections.get_mut("network").unwrap().0;
+    let mut rows: serde_json::Value = serde_json::from_slice(data).unwrap();
+    rows["pve1"][3]["bridge_vids"] = serde_json::json!("5 10 20");
+    rows["pve1"].as_array_mut().unwrap().push(serde_json::json!({
+        "iface":"vmbr1.5","type":"vlan","vlan-id":5,"vlan-raw-device":"vmbr1","cidr":"192.0.2.2/24"
+    }));
+    *data = serde_json::to_vec(&rows).unwrap();
+    let e = assemble(vec![Input::Pve {
+        name: DEV.into(),
+        sections,
+    }]);
+    let t = e.builder.build().unwrap();
+    assert!(
+        t.attachments()
+            .iter()
+            .any(|a| a.address == ip("192.0.2.2") && a.interface.as_str() == "vmbr1.5")
+    );
+    let out = bridge_frame(&t, "nic1", "192.0.2.2", "00:00:5e:00:53:f2", Some(5));
+    assert!(
+        out.iter()
+            .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("node")),
+        "{out:?}"
+    );
+    let other = bridge_frame(&t, "nic1", "192.0.2.3", "00:00:5e:00:53:f3", Some(5));
+    assert_eq!(other[0].0, rsim_core::Outcome::Drop);
+    assert!(matches!(
+        run(&t, "192.0.2.2", "192.0.2.1").verdict(),
+        Some(Verdict::Unknown(_))
+    ));
+}

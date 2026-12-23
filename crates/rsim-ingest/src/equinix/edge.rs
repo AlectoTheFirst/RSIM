@@ -591,6 +591,7 @@ pub fn groups(
                         &mut out.functions,
                     );
                     out.functions.push(Arc::new(PortEgress {
+                        transparent: false,
                         stacked: Default::default(),
                         mtu: None,
                         meta: Meta::new(fid(device, &out_name), device, profile)

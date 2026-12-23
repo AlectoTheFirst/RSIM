@@ -1647,3 +1647,56 @@ fn unread_sections_report_the_name_and_keep_the_parser_error_private() {
             .is_some_and(|s| s.contains("lldp"))
     );
 }
+
+#[test]
+fn a_vrf_with_no_table_and_no_dynamic_protocol_has_the_reason_not_collected() {
+    let t = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n".to_vec(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: BTreeMap::new(),
+    }]).builder.build().unwrap();
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/0/0",
+        "192.0.2.2",
+        "203.0.113.1",
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:?}");
+    assert!(
+        a.branches()
+            .flat_map(|b| b.steps)
+            .any(|s| s.reason.code == rsim_core::ReasonCode::NotCollected
+                && !s.provenance.is_empty())
+    );
+}
+
+#[test]
+fn an_ipv4_route_before_the_first_vrf_line_is_a_route_of_the_default_vrf() {
+    let mut s = sections();
+    let text = RIB.replacen("VRF: default\n", "", 1);
+    s.insert("rib".into(), (text.into_bytes(), "pe1/rib".into()));
+    let doc = iosxr::read_text(CONFIG);
+    let cfg = iosxr::read(
+        &doc,
+        &iosxr::table(&RouteTables::uniform(true, iosxr::dynamic_vrfs(&doc))),
+    );
+    let names = iosxr::names(&cfg);
+    let base = iosxr::state::read(&sections(), &names)
+        .rib
+        .unwrap()
+        .unwrap();
+    let parsed = iosxr::state::read(&s, &names).rib.unwrap().unwrap();
+    let rows = |r: &iosxr::state::Rib| {
+        r.paths
+            .iter()
+            .map(|p| (p.vrf.clone(), p.prefix, p.gateway))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&parsed), rows(&base));
+    assert_eq!(base.unread.len(), parsed.unread.len());
+}

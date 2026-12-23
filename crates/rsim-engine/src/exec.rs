@@ -727,6 +727,12 @@ impl<'t> Executor<'t> {
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
         fault_of(packets)?;
+        if count.replies >= self.opts.max_runs {
+            return Ok(ReplyResult::NotRun(format!(
+                "reply run limit {} reached",
+                self.opts.max_runs
+            )));
+        }
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.trace_reply(tcp_flags);
@@ -755,12 +761,6 @@ impl<'t> Executor<'t> {
             Ok(s) => s,
             Err(why) => return Ok(ReplyResult::NotRun(why)),
         };
-        if count.replies >= self.opts.max_runs {
-            return Ok(ReplyResult::NotRun(format!(
-                "reply run limit {} reached",
-                self.opts.max_runs
-            )));
-        }
         count.replies += 1;
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);

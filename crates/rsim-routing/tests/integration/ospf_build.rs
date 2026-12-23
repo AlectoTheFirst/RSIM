@@ -551,6 +551,7 @@ fn xr_bgp_installation_controls_the_external_lsa_and_ospf_reimport() {
             );
             lab.input.igp_routes.push(IgpRoute {
                 device: "remote".into(),
+                distance: None,
                 vrf: "default".into(),
                 prefix,
                 source: IgpSource::Ospf {
@@ -4253,4 +4254,30 @@ fn a_collected_ospf_neighbor_outside_the_model_has_an_area_gap() {
             .absent_gap(pfx("198.51.100.9/32"))
             .is_some()
     );
+}
+
+#[test]
+fn an_ospfv3_interface_with_no_global_address_keeps_the_process() {
+    let node = |i: u8| {
+        let mut link = p2p("eth0", BACKBONE, "2001:db8::1/64");
+        link.address = None;
+        let mut r = v3_router(
+            &format!("203.0.113.{i}"),
+            vec![link, lo(BACKBONE, &format!("2001:db8:ffff::{i}/128"))],
+            &[("eth0", &format!("fe80::{i}"))],
+        );
+        r.far_ports
+            .insert("eth0".into(), (format!("r{}", 3 - i), "eth0".into()));
+        r
+    };
+    let built = twin(vec![("r1", node(1)), ("r2", node(2))]);
+    let db = db(&built, "r1", Version::V3);
+    let calc = compute(db, ip("203.0.113.1"), &OspfProfile::of(Platform::Iosxe));
+    let remote = calc
+        .routes
+        .iter()
+        .find(|r| r.prefix == pfx("2001:db8:ffff::2/128"))
+        .unwrap();
+    assert!(remote.unknown.is_none());
+    assert_eq!(remote.next_hops[0].gateway.to_string(), "fe80::2");
 }

@@ -404,6 +404,7 @@ impl Cx<'_> {
 enum Reach {
     All,
     Cost(u32),
+    NextHop(u32),
     Prefixes(Vec<Prefix>),
 }
 
@@ -411,6 +412,7 @@ struct GapEntry {
     detail: String,
     all: bool,
     bound: Option<u32>,
+    missing_vertex: bool,
     prefixes: BTreeSet<Prefix>,
 }
 
@@ -454,12 +456,16 @@ impl Out {
                 detail: format!("{} LSA {lsid}{place}, {detail}", lsa_type.name(version)),
                 all: false,
                 bound: None,
+                missing_vertex: false,
                 prefixes: BTreeSet::new(),
             }
         });
         match reach {
             Reach::All => e.all = true,
-            Reach::Cost(c) => e.bound = Some(e.bound.map_or(c, |b| b.min(c))),
+            Reach::Cost(c) | Reach::NextHop(c) => {
+                e.bound = Some(e.bound.map_or(c, |b| b.min(c)));
+                e.missing_vertex |= matches!(reach, Reach::Cost(_));
+            }
             Reach::Prefixes(p) => e.prefixes.extend(p),
         }
     }
@@ -748,7 +754,7 @@ fn p2p_hops(
                     &format!(
                         "the link from {root} to {far} is unnumbered, and its link data {own} is an interface index"
                     ),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
                 return Hops::new();
             }
@@ -765,7 +771,7 @@ fn p2p_hops(
                     far,
                     Some(area),
                     &format!("the link back of router {far} to {root} has no interface address"),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
                 return Hops::new();
             }
@@ -806,7 +812,7 @@ fn p2p_hops(
                             "routers {root} and {far} share {} point-to-point links in area {area}, and no stub link pairs {own} with one of them",
                             addrs.len()
                         ),
-                        Reach::Cost(bound),
+                        Reach::NextHop(bound),
                     );
                     return Hops::new();
                 }
@@ -829,7 +835,7 @@ fn p2p_hops(
                         &format!(
                             "the link back of router {far} to {root} is unnumbered, and its link data {a} is an interface index"
                         ),
-                        Reach::Cost(bound),
+                        Reach::NextHop(bound),
                     );
                 } else {
                     numbered.push(a);
@@ -883,7 +889,7 @@ fn v3_hops(
                     "the link back of router {far} to {} has no interface ID",
                     cx.root
                 ),
-                Reach::Cost(bound),
+                Reach::NextHop(bound),
             );
             continue;
         };
@@ -902,7 +908,7 @@ fn v3_hops(
                     "the link-local address of router {far} on its link to {}",
                     cx.root
                 ),
-                Reach::Cost(bound),
+                Reach::NextHop(bound),
             );
             continue;
         };
@@ -960,7 +966,7 @@ fn direct_hops(
                         "the link of router {far} to network {} has no interface address",
                         key.lsid()
                     ),
-                    Reach::Cost(bound),
+                    Reach::NextHop(bound),
                 );
             }
             hops
@@ -2288,6 +2294,19 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
     }
     gaps.extend(db_gaps.into_iter().flatten());
     let all = gaps.iter().find(|g| g.reach == GapReach::All);
+    // A missing vertex can conceal an intra-area route, which wins
+    // over an inter-area or external route regardless of cost. Missing
+    // first-hop addresses leave the graph and its distances intact.
+    let vertex = out
+        .gaps
+        .values()
+        .position(|g| g.missing_vertex)
+        .map(|i| &gaps[i])
+        .or_else(|| {
+            gaps[out.gaps.len()..]
+                .iter()
+                .find(|g| matches!(g.reach, GapReach::FromCost(_)))
+        });
     let bound = gaps
         .iter()
         .filter_map(|g| match g.reach {
@@ -2316,17 +2335,23 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                         })
                     })
             }
-            path_type => bound.map(|(_, g)| g).or_else(|| {
-                gaps.iter().find(|g| match &g.reach {
-                    GapReach::Prefixes(p) => p.contains(&prefix),
-                    GapReach::InterArea => true,
-                    GapReach::External => path_type != PathType::InterArea,
-                    GapReach::Import(range) => {
-                        path_type != PathType::InterArea && range.includes(prefix)
-                    }
-                    GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+            path_type => vertex
+                .or_else(|| {
+                    bound
+                        .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
+                        .map(|(_, g)| g)
                 })
-            }),
+                .or_else(|| {
+                    gaps.iter().find(|g| match &g.reach {
+                        GapReach::Prefixes(p) => p.contains(&prefix),
+                        GapReach::InterArea => true,
+                        GapReach::External => path_type != PathType::InterArea,
+                        GapReach::Import(range) => {
+                            path_type != PathType::InterArea && range.includes(prefix)
+                        }
+                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+                    })
+                }),
         });
         if !e.advertisers.is_empty() {
             calc.external_advertisers

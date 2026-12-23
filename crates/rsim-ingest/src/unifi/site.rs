@@ -9,6 +9,8 @@ use serde_json::Value;
 /// A network of the site. Each network is one bridge domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
+    /// VLAN processing was enabled but the ID or enable flag was invalid.
+    pub invalid_vlan: bool,
     pub id: String,
     pub name: String,
     pub purpose: String,
@@ -156,6 +158,8 @@ pub struct Vap {
 /// A switch, an access point or another device of the site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
+    /// A disconnected device can still have a cached port table.
+    pub disconnected: bool,
     pub mac: String,
     pub name: String,
     pub kind: DeviceKind,
@@ -217,10 +221,29 @@ pub struct Site {
     pub missing_sections: Vec<&'static str>,
 }
 
+impl Network {
+    /// A controller VPN does not identify a LAN broadcast domain.
+    pub(crate) fn bridge(&self) -> bool {
+        self.enabled
+            && !self.invalid_vlan
+            && !matches!(
+                self.purpose.as_str(),
+                "wan" | "vpn" | "remote-user-vpn" | "site-vpn"
+            )
+            && !self.purpose.starts_with("vpn-")
+    }
+}
+
+/// Keep unique labels readable. On collision the site and full chassis
+/// identity are stable under input order changes.
+pub(crate) fn scoped_name(site: &str, mac: &str) -> String {
+    format!("{site}/device/{}", mac.replace(':', ""))
+}
+
 impl Site {
     /// The enabled network with the ID `id`.
     pub fn network(&self, id: &str) -> Option<&Network> {
-        self.networks.iter().find(|n| n.id == id && n.enabled)
+        self.networks.iter().find(|n| n.id == id && n.bridge())
     }
 
     pub fn device(&self, mac: &str) -> Option<&Device> {
@@ -521,11 +544,19 @@ pub fn read(
         .iter()
         .enumerate()
         .filter_map(|(index, x)| {
-            let vlan = b(x, "vlan_enabled")
-                .then(|| n(x, "vlan"))
-                .flatten()
-                .and_then(|v| u16::try_from(v).ok());
+            let enabled = b(x, "vlan_enabled");
+            let vlan = enabled
+                .then(|| {
+                    let v = x.get("vlan")?;
+                    v.as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .filter(|t| (1..=4094).contains(t))
+                })
+                .flatten();
             Some(Network {
+                invalid_vlan: (enabled && vlan.is_none())
+                    || x.get("vlan_enabled").is_some_and(|v| !v.is_boolean()),
                 id: s(x, "_id").filter(|id| !id.is_empty())?,
                 name: s(x, "name").unwrap_or_default(),
                 purpose: s(x, "purpose").unwrap_or_default(),
@@ -630,6 +661,7 @@ pub fn read(
             });
             vaps.dedup();
             Some(Device {
+                disconnected: n(x, "state") == Some(0),
                 mac: s(x, "mac")?.to_lowercase(),
                 name: s(x, "name").unwrap_or_else(|| s(x, "mac").unwrap_or_default()),
                 kind,
@@ -761,8 +793,7 @@ fn port(
         }
         for net in networks {
             if let Some(tag) = net.vlan
-                && net.enabled
-                && net.purpose != "wan"
+                && net.bridge()
                 && port.native.as_ref() != Some(&net.id)
                 && port.admits_tag(net) != other.admits_tag(net)
             {

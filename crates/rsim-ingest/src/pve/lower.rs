@@ -36,7 +36,7 @@ pub struct Lowered {
     pub devices: Vec<String>,
     /// The notes of each twin device.
     pub notes: BTreeMap<String, Vec<String>>,
-    /// One row for each NIC of each guest.
+    /// One row for each NIC, or a guest-level row on a failed config read.
     pub guests: Vec<GuestRow>,
     /// The segment facts of each bridge domain of each node.
     pub segments: BTreeMap<(String, BridgeDomainId), VlanInfo>,
@@ -52,7 +52,7 @@ pub struct GuestRow {
     pub name: String,
     /// `qemu` or `lxc`.
     pub kind: &'static str,
-    /// `net<N>`.
+    /// `net<N>`, empty if the NIC list was unavailable.
     pub nic: String,
     pub port: Option<String>,
     pub mac: Option<String>,
@@ -60,7 +60,7 @@ pub struct GuestRow {
     pub vlan: Option<u16>,
     /// `running`, `stopped`, `unknown` or `template`.
     pub state: &'static str,
-    /// `up` or `down`.
+    /// `up`, `down` or `unknown` when the NIC list was unavailable.
     pub link: &'static str,
     pub firewall: bool,
     pub addresses: Vec<String>,
@@ -117,6 +117,7 @@ pub struct Joins<'a> {
 /// domain of each tag.
 #[derive(Clone, Debug, Default)]
 struct Membership {
+    transparent: bool,
     native: Option<BridgeDomainId>,
     tagged: BTreeMap<u16, BridgeDomainId>,
     invalid_vids: Option<SourceSpan>,
@@ -126,6 +127,7 @@ impl Membership {
     fn ingress(&self, mut meta: Meta, port: PortId, next: FunctionId) -> PortIngress {
         let mut tags = rsim_functions::TagRules::not_known(profile::PORT_TPIDS, None);
         tags.stacked = self.tagged.keys().copied().collect();
+        tags.transparent = self.transparent;
         if let Some(span) = &self.invalid_vids {
             meta.provenance.push(span.clone());
             tags.unknown_range = Some((profile::VLAN_AWARE_VIDS, "bridge_vids not read".into()));
@@ -138,6 +140,14 @@ impl Membership {
             tagged: self.tagged.clone(),
             next,
         }
+    }
+
+    fn stacked(&self) -> BTreeSet<BridgeDomainId> {
+        self.tagged
+            .values()
+            .chain(self.native.iter().filter(|_| self.transparent))
+            .cloned()
+            .collect()
     }
 
     fn domains(&self) -> impl Iterator<Item = &BridgeDomainId> {
@@ -471,6 +481,12 @@ pub fn guest_addresses(c: &Cluster) -> BTreeSet<IpAddr> {
         .collect()
 }
 
+fn subinterface(name: &str) -> Option<u16> {
+    let (parent, tag) = name.rsplit_once('.')?;
+    (!parent.is_empty()).then_some(())?;
+    tag.parse::<u16>().ok().filter(|t| (1..=4094).contains(t))
+}
+
 /// The addresses reported for this MAC, with a config fallback for LXC.
 /// QEMU cloud-init describes the intended configuration of the guest.
 pub(crate) fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
@@ -478,6 +494,17 @@ pub(crate) fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Ve
         (Some(Ok(list)), Some(m)) => list
             .iter()
             .filter(|i| i.mac == Some(m))
+            .filter(|i| {
+                if let Some(tag) = subinterface(&i.name) {
+                    notes.push(format!(
+                        "guest {} net{}: {} uses guest VLAN {tag}, no untagged attachment",
+                        g.vmid, nic.index, i.name
+                    ));
+                    false
+                } else {
+                    true
+                }
+            })
             .flat_map(|i| i.addresses.iter().copied())
             .collect(),
         _ => Vec::new(),
@@ -580,6 +607,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                     }
                 } else {
                     m.native = Some(l.bd(b, nic.tag));
+                    m.transparent = nic.tag.is_none();
                 }
                 m
             });
@@ -634,6 +662,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                             m.tagged.insert(v, l.bd(b, Some(v)));
                         }
                     } else {
+                        m.transparent = true;
                         for t in &guest_tags {
                             m.tagged.insert(*t, l.bd(b, Some(*t)));
                         }
@@ -662,6 +691,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                         .push(format!("port {phys}: untagged in 2 bridges"));
                 } else {
                     e.0.native = Some(n);
+                    e.0.transparent = m.transparent;
                 }
             }
             if m.invalid_vids.is_some() {
@@ -779,7 +809,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         .iter()
         .map(|p| {
             let observed = matches!(&p.guest.interfaces, Some(Ok(list))
-                if list.iter().any(|i| i.mac == p.nic.mac && !i.addresses.is_empty()));
+                if list.iter().any(|i| i.mac == p.nic.mac && subinterface(&i.name).is_none() && !i.addresses.is_empty()));
             let own_source = match (observed, p.guest.kind) {
                 (true, crate::pve::read::GuestKind::Qemu) => "agent",
                 (true, crate::pve::read::GuestKind::Lxc) => "lxc_interfaces",
@@ -794,7 +824,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                     if let Some(Ok(list)) = &p.guest.interfaces {
                         spans.extend(
                             list.iter()
-                                .filter(|i| i.mac == p.nic.mac && i.addresses.contains(&(*a, *len)))
+                                .filter(|i| i.mac == p.nic.mac && subinterface(&i.name).is_none() && i.addresses.contains(&(*a, *len)))
                                 .map(|i| i.span.clone()),
                         );
                     }
@@ -924,6 +954,41 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             });
         }
     }
+    let mut missing = Vec::new();
+    for g in l.cluster.guests.iter().filter(|g| g.node == node.name) {
+        if g.nics.is_ok() {
+            continue;
+        }
+        let why = format!("guest {}: config not read", g.vmid);
+        if !g.template && g.running != Some(false) && !node_off {
+            missing.push((why.clone(), g.span.clone()));
+        }
+        l.out.guests.push(GuestRow {
+            device: l.dev.clone(),
+            guest: g.vmid.clone(),
+            name: g.name.clone(),
+            kind: kind_name(g.kind),
+            nic: String::new(),
+            port: None,
+            mac: None,
+            bridge_domain: None,
+            vlan: None,
+            state: match g.running {
+                _ if g.template => "template",
+                Some(true) => "running",
+                Some(false) => "stopped",
+                None => "unknown",
+            },
+            link: "unknown",
+            firewall: false,
+            addresses: Vec::new(),
+            address_sources: Vec::new(),
+            endpoint: None,
+            switch: Err(why.clone()),
+            unknown: Some(why),
+            provenance: vec![g.span.clone()],
+        });
+    }
     let mut guest_macs = BTreeMap::<&BridgeDomainId, BTreeSet<Mac>>::new();
     for p in &lay.ports {
         if let (Some(m), Some(mac)) = (&p.membership, p.nic.mac) {
@@ -970,7 +1035,8 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
-            stacked: m.tagged.values().cloned().collect(),
+            transparent: m.transparent,
+            stacked: m.stacked(),
             mtu: None,
             meta,
             port: pid.clone(),
@@ -1019,7 +1085,14 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
 
     // The node addresses of each bridge.
     let layer3 = format!("layer 3 of node {} not lowered", node.name);
-    for b in lay.bridges.iter().filter(|b| !b.addresses.is_empty()) {
+    let mut unresolved_local = BTreeMap::<BridgeDomainId, Vec<_>>::new();
+    for b in node
+        .interfaces
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| !b.addresses.is_empty() && (b.kind == "bridge" || b.kind == "vlan"))
+    {
         let meta = l.meta(&format!("host/{}", b.name), vec![b.span.clone()]);
         l.push(Unplaced {
             meta,
@@ -1047,9 +1120,37 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             next: None,
         });
         egress.insert(PortId::new(&b.name), check);
-        // The MAC of a node address from the host table of the segment of
-        // the untagged bridge domain.
-        let d = l.bd(b, None);
+        let d = if let Some((tag, raw)) = &b.vlan {
+            let Some(domain) = node
+                .iface(raw)
+                .filter(|i| i.kind == "bridge")
+                .map(|bridge| {
+                    let tagged = l.bd(bridge, Some(*tag));
+                    if bridge.vlan_aware || flood.contains_key(&tagged) {
+                        tagged
+                    } else {
+                        l.bd(bridge, None)
+                    }
+                })
+                .or_else(|| {
+                    lay.uplinks
+                        .get(raw)
+                        .and_then(|(m, _)| m.tagged.get(tag).cloned())
+                })
+            else {
+                continue;
+            };
+            for (a, _) in &b.addresses {
+                unresolved_local.entry(domain.clone()).or_default().push((
+                    Prefix::host(*a),
+                    layer3.clone(),
+                    b.span.clone(),
+                ));
+            }
+            domain
+        } else {
+            l.bd(b, None)
+        };
         if let Some((seg, _)) = segment.get(&d) {
             for (a, _) in &b.addresses {
                 if let Some((p, h)) = seg.hosts.longest_match(*a)
@@ -1151,7 +1252,8 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             l.push(m.ingress(meta, pid.clone(), l.id("mac")));
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
-                stacked: m.tagged.values().cloned().collect(),
+                transparent: m.transparent,
+                stacked: m.stacked(),
                 mtu: None,
                 meta,
                 port: pid.clone(),
@@ -1202,7 +1304,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if let Some(Ok(list)) = &p.guest.interfaces {
             spans.extend(
                 list.iter()
-                    .filter(|i| i.mac == Some(mac))
+                    .filter(|i| i.mac == Some(mac) && subinterface(&i.name).is_none())
                     .map(|i| i.span.clone()),
             );
         }
@@ -1377,6 +1479,24 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 next: None,
             });
         } else {
+            if !missing.is_empty() {
+                // A failed config does not identify a MAC or a bridge. A
+                // known unicast still follows its own port without flooding.
+                let (details, spans): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
+                let meta = l.meta("unread-guests", spans);
+                let port = PortId::new("unread-guests");
+                for targets in flood.values_mut() {
+                    targets.push((port.clone(), meta.id.clone()));
+                }
+                l.push(HostPort {
+                    table: Default::default(),
+                    meta,
+                    port,
+                    state: PortState::NotLowered(details.join(", ")),
+                    addresses: Vec::new(),
+                    next: None,
+                });
+            }
             let stacked_bds: BTreeSet<BridgeDomainId> = flood.keys().cloned().collect();
             let meta = l.meta("mac", bridges.clone());
             let denied = down
@@ -1388,6 +1508,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 stacked: stacked_bds.clone(),
                 meta,
                 tables: rsim_functions::layer2::MacTables::from(tables)
+                    .with_unresolved_local(unresolved_local)
                     .with_conflicts(conflicts)
                     .with_denied_owners(denied),
                 egress,

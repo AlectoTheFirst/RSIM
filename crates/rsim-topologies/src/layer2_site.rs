@@ -162,6 +162,7 @@ pub fn layer2_site() -> TwinBuilder {
             next: sw.id("mac"),
         });
         add!(PortEgress {
+            transparent: false,
             stacked: Default::default(),
             mtu: None,
             meta: sw.meta(&format!("port/{n}/out"), 41, 41),
@@ -237,6 +238,7 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        transparent: false,
         stacked: Default::default(),
         mtu: None,
         meta: ap.meta("port/1/out", 61, 61),
@@ -256,6 +258,7 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        transparent: false,
         stacked: Default::default(),
         mtu: None,
         meta: ap.meta("wlan/office/out", 63, 63),

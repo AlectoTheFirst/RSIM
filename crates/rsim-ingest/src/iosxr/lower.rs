@@ -2152,25 +2152,24 @@ pub(crate) fn fib(
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
-    // A VRF with a dynamic routing protocol and no route of the section.
     let not_collected = |l: &L| {
-        hops.dynamic.get(vrf).map(|found| {
-            let spans = found
+        let spans = match hops.dynamic.get(vrf) {
+            Some(found) => found
                 .iter()
-                .map(|(first, last)| {
-                    l.span(Lines {
-                        first: *first,
-                        last: *last,
-                    })
-                })
-                .collect();
-            Route::unknown_with(
-                RouteKind::Static,
-                rsim_core::ReasonCode::NotCollected,
-                TABLE_NOT_COLLECTED,
-                spans,
-            )
-        })
+                .map(|&(first, last)| l.span(Lines { first, last }))
+                .collect(),
+            None => active
+                .iter()
+                .filter(|p| p.i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf)
+                .map(|p| l.span(p.i.lines))
+                .collect(),
+        };
+        Route::unknown_with(
+            RouteKind::Static,
+            rsim_core::ReasonCode::NotCollected,
+            TABLE_NOT_COLLECTED,
+            spans,
+        )
     };
     let added = matches!(hops.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     match rib {
@@ -2233,10 +2232,7 @@ pub(crate) fn fib(
             l.out
                 .unguarded
                 .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
-            t.insert(
-                all,
-                not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-            );
+            t.insert(all, not_collected(l));
         }
         Some(rib) => {
             let mine = |v: &Option<String>| v.as_deref().is_none_or(|v| v == vrf);
@@ -2283,10 +2279,7 @@ pub(crate) fn fib(
                 l.note(format!(
                     "VRF {vrf}: no route of the VRF in the route table section, each route lookup unknown"
                 ));
-                t.insert(
-                    all,
-                    not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-                );
+                t.insert(all, not_collected(l));
                 l.out
                     .unguarded
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());

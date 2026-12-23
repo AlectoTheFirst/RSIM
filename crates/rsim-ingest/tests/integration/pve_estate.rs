@@ -1265,3 +1265,46 @@ fn a_disputed_guest_mac_with_only_disconnected_owners_drops() {
         }
     }
 }
+
+#[test]
+fn a_unique_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
+    for (vrf, expected) in [("BLUE", false), ("RED", true)] {
+        let mut items = inputs_with(false);
+        let Input::Vyos {
+            config, collected, ..
+        } = &mut items[0]
+        else {
+            unreachable!()
+        };
+        let mut cfg: Value = serde_json::from_slice(config).unwrap();
+        cfg["vrf"] = json!({"name":{"RED":{"table":"101"},"BLUE":{"table":"102"}}});
+        cfg["interfaces"]["ethernet"]["eth0"]["vif"]["10"]["vrf"] = json!(vrf);
+        *config = serde_json::to_vec(&cfg).unwrap();
+        collected.routes.retain(|r| r.protocol.as_str() != "bgp");
+        let mut route = route("203.0.113.9/32", "bgp", None, Some("192.0.2.31"), 8);
+        route.vrf = "RED".into();
+        collected.routes.push(route);
+        let e = assemble(items);
+        let guest = e.guests.iter().find(|g| g.guest == "202").unwrap();
+        assert_eq!(guest.addresses.iter().any(|a| a == "203.0.113.9"), expected);
+        if !expected {
+            assert!(
+                e.notes["r1"]
+                    .iter()
+                    .any(|n| n.contains("RED") && n.contains("192.0.2.31"))
+            );
+        }
+        let t = e.builder.build().unwrap();
+        assert_eq!(
+            t.attachments()
+                .iter()
+                .any(|a| a.address == ip("203.0.113.9")),
+            expected
+        );
+        assert!(
+            t.attachments()
+                .iter()
+                .any(|a| a.address == ip("192.0.2.31"))
+        );
+    }
+}

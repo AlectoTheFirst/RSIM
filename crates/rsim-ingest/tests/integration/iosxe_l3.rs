@@ -3001,3 +3001,82 @@ fn arp_and_nd_fail_independently_in_one_vrf() {
         }
     }
 }
+
+#[test]
+fn without_sections_a_static_only_vrf_reports_the_table_as_not_collected() {
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: b"hostname edge1\ninterface GigabitEthernet0/0/0\n ip address 192.0.2.1 255.255.255.0\n!\nip route 0.0.0.0 0.0.0.0 192.0.2.254\n".to_vec(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: BTreeMap::new(),
+    }]).builder.build().unwrap();
+    let a = run(&t, "GigabitEthernet0/0/0", "192.0.2.2", "203.0.113.1", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+    assert!(has(&steps, "vrf route table not collected"), "{steps:?}");
+    assert!(
+        a.branches()
+            .flat_map(|b| b.steps)
+            .any(|s| s.reason.code == rsim_core::ReasonCode::NotCollected
+                && !s.provenance.is_empty())
+    );
+}
+
+#[test]
+fn a_legend_only_ipv4_table_cannot_prove_no_route() {
+    for (ending, expected) in [
+        ("", VerdictKind::Unknown),
+        ("Gateway of last resort is not set\n", VerdictKind::Drop),
+    ] {
+        let t = twin_with(with_section(
+            "rib",
+            &format!("Codes: L - local, C - connected\n{ending}"),
+        ));
+        let a = run(
+            &t,
+            "GigabitEthernet0/0/5",
+            "192.0.2.200",
+            "198.51.100.77",
+            443,
+        );
+        let (actual, steps) = only(&a);
+        assert_eq!(actual, expected, "{steps:?}");
+        assert_eq!(
+            has(&steps, "no route in VRF default"),
+            !ending.is_empty(),
+            "{steps:?}"
+        );
+    }
+}
+
+#[test]
+fn an_error_in_the_all_vrf_section_has_a_source_beside_a_good_global_table() {
+    let mut s = with_section("rib_global", "S*    0.0.0.0/0 [1/0] via 198.51.100.5\n");
+    s.insert(
+        "rib".into(),
+        (
+            b"% Invalid input detected at '^' marker.\n".to_vec(),
+            "edge1/rib".into(),
+        ),
+    );
+    let doc = iosxe::read_text(CONFIG);
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let rib = iosxe::state::read(&s, &iosxe::names(&cfg))
+        .l3
+        .rib
+        .unwrap()
+        .unwrap();
+    assert_eq!(rib.paths.len(), 1);
+    assert!(rib.unread.is_empty());
+    assert!(
+        rib.notes.iter().any(|n| n.contains("edge1/rib")
+            && n.contains("line 1")
+            && n.contains("Invalid input detected")),
+        "{:?}",
+        rib.notes
+    );
+}

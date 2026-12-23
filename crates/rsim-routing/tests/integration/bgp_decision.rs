@@ -1249,3 +1249,25 @@ fn a_leading_as_set_belongs_to_the_internal_med_group_on_xr_and_nxos() {
         assert!(matches!(d, Decision::Best { best: 1, .. }), "{d:?}");
     }
 }
+
+#[test]
+fn the_frr_9_1_multipath_limit_prefers_the_lower_alternate_next_hop() {
+    let mut c = ["192.0.2.30", "192.0.2.20", "192.0.2.10"].map(|a| ibgp(a, &[64500]));
+    for (p, id) in c.iter_mut().zip(["192.0.2.1", "192.0.2.2", "192.0.2.3"]) {
+        p.peer.router_id = Some(v4(id));
+    }
+    let options = BgpOptions {
+        frr_release: Some((9, 1)),
+        maximum_paths_ibgp: Some(2),
+        ..Default::default()
+    };
+    let result = best_of(&c, &options, Platform::FrrTraditional);
+    let Decision::Best {
+        best, multipath, ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(best, 0);
+    assert_eq!(multipath, [0, 2]);
+}

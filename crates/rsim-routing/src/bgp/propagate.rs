@@ -1489,7 +1489,7 @@ impl<'a> Net<'a> {
     }
 }
 
-/// The source of a candidate at a variable, in the order of the decision.
+/// Candidate identity. The group gathers leaks before session paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Source {
     Network,
@@ -2533,8 +2533,8 @@ impl<'n, 'a> Group<'n, 'a> {
         best
     }
 
-    /// The selection of `v` from `cands` with no use of the collected
-    /// selection.
+    /// Decide before the final collected tie-break. A unique mark still
+    /// matters when only some tied candidates have known communities.
     pub fn choose_unobserved(&self, v: usize, cands: &[Cand]) -> Choice {
         if cands.is_empty() {
             return Choice::None;

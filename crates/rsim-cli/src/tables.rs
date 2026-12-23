@@ -253,10 +253,15 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                             device.as_deref().map_or(Cell::Null, Cell::Text),
                             Cell::Text(&vrf),
                             Cell::Text(&prefix),
-                            Cell::Text(route.kind.name()),
+                            Cell::Text(if route.unknown_reason().is_some() {
+                                "unknown"
+                            } else {
+                                route.kind.name()
+                            }),
                             Cell::Text(&id),
                             Cell::List(&hops),
                             Cell::List(&spans(&route.spans)),
+                            route.unknown_reason().map_or(Cell::Null, Cell::Text),
                         ]);
                     }
                 }

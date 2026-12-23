@@ -83,6 +83,7 @@ pub struct Cycle<'a> {
     updates: BTreeMap<String, (DeviceUpdate, Option<CaptureBgp>)>,
     removed: BTreeSet<String>,
     inventory_version: Option<u64>,
+    sites: BTreeMap<String, String>,
     write_unchanged: bool,
 }
 
@@ -509,6 +510,10 @@ impl Store {
         }
         Ok(Cycle {
             store: self,
+            sites: base
+                .as_ref()
+                .map(|b| b.manifest.sites.clone())
+                .unwrap_or_default(),
             base,
             cycle,
             time,
@@ -656,6 +661,12 @@ impl<'a> Cycle<'a> {
         self.inventory_version = version;
     }
 
+    /// Replace the inventory placement even on a cycle with no new reads.
+    pub fn set_sites(&mut self, sites: BTreeMap<String, String>) {
+        self.write_unchanged |= self.sites != sites;
+        self.sites = sites;
+    }
+
     /// Makes [`Cycle::prepare`] write a snapshot also when no device
     /// changed and no device is removed.
     pub fn write_unchanged(&mut self) {
@@ -668,6 +679,7 @@ impl<'a> Cycle<'a> {
     /// does not have needs no removal, and the call does nothing for it.
     pub fn remove(&mut self, device: &str) {
         self.updates.remove(device);
+        self.sites.remove(device);
         if self
             .base
             .as_ref()
@@ -801,6 +813,7 @@ impl<'a> Cycle<'a> {
             devices: names,
             removed: self.removed,
             inventory_version: self.inventory_version,
+            sites: self.sites,
         };
         write_cycle_file(
             &store.snapshot_path(self.cycle),

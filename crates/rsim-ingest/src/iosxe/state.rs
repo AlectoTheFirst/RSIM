@@ -428,6 +428,21 @@ fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Sect
         }
         (_, all) => return all,
     };
+    // A CLI error is a valid text record for the template. Do not lose
+    // the failed section when the other command supplies the default VRF.
+    for u in &all.unread {
+        if u.vrf.as_deref() == Some(DEFAULT_VRF) && u.text.starts_with('%') {
+            let cause = if u.text.starts_with("% Invalid input detected") {
+                "% Invalid input detected"
+            } else {
+                "device command error"
+            };
+            global.notes.push(format!(
+                "section rib not read at {} line {} ({cause}), using rib_global",
+                u.span.file, u.span.first_line
+            ));
+        }
+    }
     let named = |vrf: &Option<String>| vrf.as_deref() != Some(DEFAULT_VRF);
     global
         .paths
@@ -641,7 +656,14 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             .flatten()
     };
     let mut out = Rib {
-        tables: tables.iter().flatten().cloned().collect(),
+        // The codes legend starts a table but does not prove that the
+        // device finished printing it. Paths also establish a VRF.
+        tables: lines
+            .iter()
+            .zip(&tables)
+            .filter(|(line, _)| line.starts_with("Gateway of last resort "))
+            .filter_map(|(_, table)| table.clone())
+            .collect(),
         ..Rib::default()
     };
     // The lines that no route path holds, each with its text.

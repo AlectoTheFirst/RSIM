@@ -484,11 +484,24 @@ impl Collector {
                 ids.remove(&d.id);
             }
         }
+        // The UniFi site and the VeloCloud enterprise select API scopes,
+        // not geographic sites of individual switches or routers.
+        let sites: BTreeMap<_, _> = devices
+            .iter()
+            .filter(|d| {
+                ids.contains(&d.id)
+                    && matches!(
+                        d.vendor,
+                        Vendor::Vyos | Vendor::Nxos | Vendor::Iosxe | Vendor::Iosxr
+                    )
+            })
+            .filter_map(|d| Some((d.id.clone(), d.site.clone()?)))
+            .collect();
         let idle = due.is_empty() && self.state.keys().all(|d| ids.contains(d));
         let inventory_changed = self
             .store
             .head_manifest()?
-            .is_some_and(|m| m.inventory_version != inventory_version);
+            .is_some_and(|m| m.inventory_version != inventory_version || m.sites != sites);
         if idle && !inventory_changed {
             return Ok(CycleReport {
                 time: now,
@@ -558,6 +571,7 @@ impl Collector {
                     parent,
                     now,
                     &ids,
+                    sites,
                     inventory_version,
                     inventory_changed,
                     cutoff,
@@ -792,6 +806,7 @@ fn store_stage(
     parent: Option<u64>,
     time: u64,
     inventory: &BTreeSet<String>,
+    sites: BTreeMap<String, String>,
     inventory_version: Option<u64>,
     inventory_changed: bool,
     cutoff: Option<u64>,
@@ -808,6 +823,7 @@ fn store_stage(
         ));
     }
     cycle.set_inventory_version(inventory_version);
+    cycle.set_sites(sites);
     if inventory_changed {
         cycle.write_unchanged();
     }

@@ -479,6 +479,8 @@ pub struct SectionHealth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collected {
     pub sections: BTreeMap<String, SectionHealth>,
+    /// Only a fresh version observation may select a NAT generator.
+    pub vyos_version: Option<(String, SourceSpan)>,
     /// Historical addresses can disqualify an external gateway. Never add
     /// these addresses to an interface, route, or active ownership table.
     pub retained_addresses: BTreeSet<IpAddr>,

@@ -399,6 +399,7 @@ pub enum EbgpMed {
 /// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
 /// only under [`GshutReceive::LowestPreference`].
 pub const DECISION_ORDER: &[DecisionStep] = &[
+    DecisionStep::RedistributionDistance,
     DecisionStep::GracefulShutdown,
     DecisionStep::Weight,
     DecisionStep::LocalPreference,
@@ -506,7 +507,14 @@ impl BgpProfile {
         )
     }
 
-    /// FRR 9.1 route_map_apply_ext clears a pending permit on a miss.
+    /// Only FRR can compare a redistribution distance before weight.
+    pub(super) fn frr_distance_order(&self) -> bool {
+        matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        )
+    }
+
     pub(super) fn internal_set_med(&self) -> bool {
         matches!(self.platform, Platform::Nxos | Platform::Iosxr)
     }
@@ -518,6 +526,7 @@ impl BgpProfile {
         )
     }
 
+    /// FRR 9.1 route_map_apply_ext clears a pending permit on a miss.
     /// route_set_aspath_prepend reads only a leading AS_SEQUENCE.
     pub(super) fn frr_route_map(&self) -> bool {
         matches!(

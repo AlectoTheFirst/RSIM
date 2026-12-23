@@ -61,6 +61,7 @@ pub fn evpn_export(
         ));
     };
     let mut p = best.clone();
+    p.redistributed_distance = None;
     p.peer = Peer {
         address: None,
         router_id: default.router_id,
@@ -145,6 +146,7 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
         ));
     }
     let mut p = best.clone();
+    p.redistributed_distance = None;
     p.replace_weight(0);
     p.originator_id = None;
     p.peer = imported_peer(vrf, best);
@@ -177,6 +179,7 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath, key: &RouteK
         return Offer::None;
     }
     let mut p = best.clone();
+    p.redistributed_distance = None;
     p.replace_weight(0);
     p.originator_id = None;
     p.cluster_list.clear();

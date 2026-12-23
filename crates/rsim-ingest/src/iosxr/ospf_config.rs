@@ -22,10 +22,8 @@ use crate::coverage::{Reach, State, Table};
 use crate::route_tables::{RouteTables, VRF};
 use crate::stanza::Stanza;
 
-/// The first words of the OSPF lines with no effect on the LSAs of the
-/// router: the logging, the timers, the authentication, the graceful
-/// restart and BFD. The twin forms an adjacency from the subnets of the
-/// interfaces.
+/// The first words of OSPF lines that do not affect the modelled LSAs.
+/// Authentication stays in the unhandled lines with its value masked.
 const IRRELEVANT: &[&str] = &[
     "log",
     "nsr",
@@ -745,17 +743,6 @@ fn link_local(a: &Ipv6Addr) -> bool {
     a.segments()[0] & 0xffc0 == 0xfe80
 }
 
-/// The OSPF config of the router from the OSPF processes of the typed
-/// config. The address, the `bandwidth` and the `shutdown` line of each
-/// OSPF interface come from its `interface` stanza. The address of an
-/// OSPFv2 interface is its primary IPv4 address. The address of an OSPFv3
-/// interface is its first IPv6 address that is not link-local. A
-/// secondary IPv4 address or a second such IPv6 address goes into the
-/// unhandled lines of the process. An OSPF interface with no `interface`
-/// stanza, and an OSPFv2 interface with no primary IPv4 address, goes into
-/// the unhandled lines of the process. A process of the
-/// default VRF with no area, router ID, redistribution, default route or
-/// unhandled line is left out.
 /// The IP MTU of the interface `i` for the OSPF version `v`, and the value
 /// of its `ipv4 mtu` or `ipv6 mtu` line, which caps the collected IP MTU.
 /// With no such line, the IP MTU is the layer 2 MTU of its `mtu` line less
@@ -801,6 +788,10 @@ fn ip_mtu(cfg: &Config, i: &Interface, v: Version) -> (Option<u32>, Option<u32>)
     }
 }
 
+/// OSPFv2 uses the primary IPv4 address of an interface and advertises
+/// each secondary IPv4 network as a stub. A missing interface or primary
+/// address leaves an unhandled line. OSPFv3 uses the first non-link-local
+/// IPv6 address. A second such address leaves an unhandled line.
 pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
     let span = |l: Lines| file.span(l.first, l.last);
     let mut out = RouterConfig::default();

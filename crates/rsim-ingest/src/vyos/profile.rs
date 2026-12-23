@@ -391,6 +391,16 @@ pub const VERSION_LINE: &str = "Version:";
 /// The word before the version on the version line.
 pub const VERSION_NAME: &str = "VyOS";
 
+/// vyos-1x python/vyos/nat.py, parse_nat_rule (sagitta and circinus):
+/// the bare network target emits "prefix to <network>" without a port.
+/// Current code emits a catch-all map instead. Do not select the older
+/// generator by a rolling version string or an unknown release.
+pub(crate) fn bare_prefix_omits_port(release: &str) -> bool {
+    let mut parts = release.split('.');
+    matches!((parts.next(), parts.next()), (Some("1"), Some("4" | "5")))
+        && parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The label of the hardware model line of `show version`.
 pub const MODEL_LINE: &str = "Hardware model:";
 

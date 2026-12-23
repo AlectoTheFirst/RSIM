@@ -318,8 +318,19 @@ impl NetFunction for RouteLookup {
             });
         }
         let mut uncertain = mcast.uncertain;
-        if !mcast.unmatched.is_empty() {
-            let (groups, unmatched, route_uncertain) = table.split(&mcast.unmatched, SAMPLE);
+        let different = table.computed_difference(&mcast.unmatched);
+        let rest = match &different {
+            Some(set) => mcast.unmatched.difference(set),
+            None => mcast.unmatched,
+        };
+        for (packets, differs) in
+            std::iter::once((rest, false)).chain(different.map(|set| (set, true)))
+        {
+            if packets.is_empty() {
+                continue;
+            }
+            let first = out.len();
+            let (groups, unmatched, route_uncertain) = table.split(&packets, SAMPLE);
             for g in groups {
                 self.route_branches(&mut out, vrf, g, ctx, state);
             }
@@ -341,6 +352,11 @@ impl NetFunction for RouteLookup {
                 ),
             };
             push_nonempty(&mut out, no_route);
+            if differs {
+                for branch in &mut out[first..] {
+                    branch.rib_guard = Some(RibGuardFlag::DiffersFromCollected);
+                }
+            }
             if !route_uncertain.is_empty() {
                 uncertain = if uncertain.is_empty() {
                     route_uncertain

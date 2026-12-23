@@ -722,6 +722,24 @@ pub(super) enum LaterMatch {
     PortPermit { limited_ipv6_egress: bool },
 }
 
+/// Cisco Nexus 9000 NX-OS Security Configuration Guides 9.3(x), 10.4(x),
+/// 10.5(x) and 10.6(x), Configure IP ACLs, Guidelines and Limitations.
+/// An undefined ACL applied to an interface is an empty permit-all ACL.
+/// This rule does not select packets for NAT.
+pub(super) fn permits_empty_acl(chassis: &str, version: &str) -> bool {
+    let Some((train, build)) = version.trim().split_once('(') else {
+        return false;
+    };
+    let Some((patch, _)) = build.split_once(')') else {
+        return false;
+    };
+    let chassis = chassis.to_ascii_lowercase();
+    (chassis.contains("nexus9000") || chassis.contains("nexus 9") || chassis.contains("n9k"))
+        && matches!(train, "9.3" | "10.4" | "10.5" | "10.6")
+        && !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The implicit ICMPv6 rules and later fragment handling from `show version`.
 pub(super) fn acl_profile(chassis_id: Option<&str>) -> (&'static [(u8, bool)], LaterMatch) {
     let lower = chassis_id.unwrap_or_default().to_ascii_lowercase();

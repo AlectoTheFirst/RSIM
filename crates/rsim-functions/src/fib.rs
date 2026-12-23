@@ -72,6 +72,8 @@ pub struct Fib {
     file_ids: BTreeMap<Arc<str>, u32>,
     extra_spans: BTreeMap<u32, Vec<SourceSpan>>,
     summary: OnceLock<Vec<Summary>>,
+    computed_only: Vec<Prefix>,
+    guard_index: OnceLock<TriePrefixTable<bool>>,
 }
 
 impl PartialEq for Fib {
@@ -88,8 +90,11 @@ impl PartialEq for Fib {
             file_ids,
             extra_spans,
             summary: _,
+            computed_only,
+            guard_index: _,
         } = self;
-        *missing_multicast == other.missing_multicast
+        *computed_only == other.computed_only
+            && *missing_multicast == other.missing_multicast
             && *trie == other.trie
             && *entries == other.entries
             && *groups == other.groups
@@ -112,6 +117,8 @@ impl Clone for Fib {
             file_ids: self.file_ids.clone(),
             extra_spans: self.extra_spans.clone(),
             summary: OnceLock::new(),
+            computed_only: self.computed_only.clone(),
+            guard_index: OnceLock::new(),
         }
     }
 }
@@ -182,6 +189,7 @@ impl Fib {
     /// Inserts a route. A route of the same prefix is replaced.
     pub fn insert(&mut self, prefix: Prefix, route: Route) {
         self.summary = OnceLock::new();
+        self.guard_index = OnceLock::new();
         let group = self.intern_group(NextHopGroup {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
@@ -234,6 +242,41 @@ impl Fib {
             self.entries[i].guard = flag;
             self.summary = OnceLock::new();
         }
+    }
+
+    /// Record the prefixes that have a computed route and no collected
+    /// route. They affect the comparison, never the forwarding decision.
+    pub fn set_computed_only(&mut self, prefixes: impl Iterator<Item = Prefix>) {
+        self.computed_only = prefixes.collect();
+        self.computed_only.sort_unstable();
+        self.guard_index = OnceLock::new();
+    }
+
+    /// The destinations where a computed-only route beats the collected
+    /// longest match. A more specific collected route wins its own range.
+    pub(crate) fn computed_difference(&self, input: &PacketSet) -> Option<PacketSet> {
+        if self.computed_only.is_empty() {
+            return None;
+        }
+        let index = self.guard_index.get_or_init(|| {
+            let mut index = TriePrefixTable::default();
+            for p in &self.computed_only {
+                index.insert(*p, true);
+            }
+            for i in 0..self.entries.len() {
+                let p = self.trie.entry(i).0;
+                if index.longest_match(p.addr()).is_some() {
+                    index.insert(p, false);
+                }
+            }
+            index
+        });
+        input
+            .partition_by_group(AddrField::Dst, index, &|_, value| *value, &|_| None)
+            .groups
+            .into_iter()
+            .find(|group| group.key)
+            .map(|group| group.packets)
     }
 
     /// The RIB guard result of the route of `prefix`.
@@ -350,6 +393,7 @@ impl Fib {
     pub fn same_routes(&self, other: &Fib) -> bool {
         let (a, b) = (self.sorted(), other.sorted());
         self.missing_multicast == other.missing_multicast
+            && self.computed_only == other.computed_only
             && a.len() == b.len()
             && a.iter().zip(&b).all(|((p, x), (q, y))| {
                 p == q
@@ -378,6 +422,11 @@ impl Fib {
     /// The bytes that the table holds, for the memory benchmark.
     pub fn heap_bytes(&self) -> usize {
         self.trie.heap_bytes()
+            + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
+            + self
+                .guard_index
+                .get()
+                .map_or(0, TriePrefixTable::heap_bytes)
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.groups.capacity() * std::mem::size_of::<NextHopGroup>()
             + self

@@ -4680,3 +4680,148 @@ fn an_unavailable_inventory_retains_only_previously_observed_devices() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_disconnected_unifi_switch_or_ap_cannot_forward_from_cached_ports() {
+    for name in ["sw1", "ap1"] {
+        let with_state = |state: i32| {
+            estate_replacing(
+                "devices",
+                &format!(r#""name": "{name}""#),
+                &format!(r#""name": "{name}", "state": {state}, "adopted": true"#),
+            )
+        };
+        let e = with_state(0);
+        assert_eq!(e.vendors[name], "unifi");
+        assert!(
+            e.notes["site1"]
+                .iter()
+                .any(|n| n.contains(name) && n.contains("disconnected"))
+        );
+        let t = e.builder.build().unwrap();
+        unknown_reason(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
+        unknown_reason(&run(&t, "192.0.2.50", "192.0.2.70", 443));
+        if name == "ap1" {
+            assert!(matches!(
+                run(&t, "192.0.2.50", "198.18.0.1", 53).verdict(),
+                Some(Verdict::Exit(_))
+            ));
+        }
+        assert_eq!(guest_to_h1(with_state(1)), delivered_to_h1());
+    }
+}
+
+#[test]
+fn invalid_vlans_and_vpn_networks_do_not_compete_for_native_ports() {
+    for extra in [
+        r#"{"_id":"n-vpn","name":"VPN","purpose":"vpn-client"}"#,
+        r#"{"_id":"n-iot","name":"IoT","purpose":"corporate","vlan_enabled":true}"#,
+        r#"{"_id":"n-iot","name":"IoT","purpose":"corporate","vlan_enabled":true,"vlan":0}"#,
+        r#"{"_id":"n-iot","name":"IoT","purpose":"corporate","vlan_enabled":true,"vlan":4095}"#,
+        r#"{"_id":"n-iot","name":"IoT","purpose":"corporate","vlan_enabled":true,"vlan":"x"}"#,
+    ] {
+        let e = estate_replacing_all(&[
+            ("devices", AP_PORT_FORWARD, r#""forward": "all""#),
+            (
+                "networks",
+                r#"{"_id": "n-lan""#,
+                &format!(r#"{extra}, {{"_id": "n-lan""#),
+            ),
+        ]);
+        assert!(
+            !e.notes["site1"]
+                .iter()
+                .any(|n| n.contains("networks with no VLAN"))
+        );
+        if extra.contains("n-iot") {
+            assert!(
+                e.notes["site1"]
+                    .iter()
+                    .any(|n| n.contains("n-iot") && n.contains("VLAN"))
+            );
+        }
+        assert_eq!(guest_to_h1(e), delivered_to_h1());
+    }
+    let invalid = estate_replacing("networks", r#""vlan": 10,"#, r#""vlan": 70000,"#);
+    let t = invalid.builder.build().unwrap();
+    unknown_reason(&run(&t, "192.0.2.50", "192.0.2.70", 8123));
+}
+
+#[test]
+fn a_client_with_no_location_keeps_a_site_scoped_unplaced_function() {
+    let e = estate_replacing(
+        "clients",
+        r#", "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2"#,
+        "",
+    );
+    assert!(
+        e.notes["site1"]
+            .iter()
+            .any(|n| n.contains("h1") && n.contains("location"))
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(unknown_reason(&a).detail.contains("h1"));
+    assert_eq!(
+        a.branches().next().unwrap().steps[0].function.as_str(),
+        "site1/unplaced/h1-005351"
+    );
+}
+
+#[test]
+fn an_active_vap_with_no_enabled_wlan_has_a_flood_sink() {
+    let e = estate_replacing(
+        "devices",
+        r#""wlanconf_id": "w-guest""#,
+        r#""wlanconf_id": "missing""#,
+    );
+    assert!(
+        e.notes["site1"]
+            .iter()
+            .any(|n| n.contains("SSID guest") && n.contains("WLAN"))
+    );
+    let t = e.builder.build().unwrap();
+    assert!(
+        t.function(&FunctionId::new("ap1/wlan/guest/out/GUEST"))
+            .is_some()
+    );
+    unknown_reason(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
+    assert!(matches!(
+        run(&t, "192.0.2.50", "198.18.0.1", 53).verdict(),
+        Some(Verdict::Exit(_))
+    ));
+}
+
+#[test]
+fn repeated_unifi_device_labels_are_scoped_by_site_and_mac() {
+    for reverse in [false, true] {
+        let mut inputs = inputs_from(
+            VYOS,
+            |name, bytes| {
+                if name == "devices" {
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .replace(r#""name": "sw1""#, r#""name": "r1""#)
+                        .into_bytes()
+                } else {
+                    bytes
+                }
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        if reverse {
+            inputs.reverse();
+        }
+        let e = assemble(inputs);
+        assert_eq!(e.vendors["r1"], "vyos");
+        let name = "site1/device/00005e0053a1";
+        assert_eq!(e.vendors[name], "unifi");
+        assert!(
+            e.notes["site1"]
+                .iter()
+                .any(|n| n.contains("r1") && n.contains(name))
+        );
+        assert_eq!(guest_to_h1(e), delivered_to_h1());
+    }
+}

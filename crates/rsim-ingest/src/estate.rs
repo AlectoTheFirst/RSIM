@@ -88,7 +88,8 @@ pub struct Estate {
     access_ports: BTreeMap<SwitchPort, Membership>,
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
-    member_links: BTreeMap<SwitchPort, SwitchPort>,
+    /// Confirmed physical member cables in both directions.
+    pub member_links: BTreeMap<SwitchPort, SwitchPort>,
     capacities: BTreeMap<SwitchPort, iosxr::state::BundleCapacity>,
     /// Configured `min-links` threshold of each port channel, by device and
     /// channel name (default 1 when absent).
@@ -967,6 +968,8 @@ pub enum Input {
         name: String,
         other_names: Vec<String>,
     },
+    /// The geographic site of a network device at collection time.
+    Site { name: String, site: String },
     /// The HA setting of a device in the inventory, from its manifest. The
     /// lowering of a VeloCloud enterprise takes the setting of its store
     /// device for a hub of a cluster that is not collected.
@@ -997,6 +1000,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         BTreeMap::new()
     };
     for (device, m) in &snap.devices {
+        if let Some(site) = snap.manifest.sites.get(device) {
+            out.push(Input::Site {
+                name: device.clone(),
+                site: site.clone(),
+            });
+        }
         if !m.other_names.is_empty() {
             out.push(Input::Names {
                 name: device.clone(),
@@ -1072,6 +1081,14 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
             "vyos" => match section("config")? {
                 Some((config, file)) => {
                     let mut collected = states.remove(device).unwrap_or_default();
+                    if let Some((bytes, file)) = section("version")?
+                        && let facts::Fact::Known {
+                            value,
+                            span: Some(span),
+                        } = facts::vyos_release(&String::from_utf8_lossy(&bytes), &file)
+                    {
+                        collected.vyos_version = Some((value, span));
+                    }
                     collected.lldp = section(vyos::lldp::SECTION)?.map(|(b, f)| {
                         vyos::lldp::read_with_protocols(&b, &f, &mut collected.lldp_via)
                     });
@@ -3715,6 +3732,7 @@ fn assemble_pass(
     > = BTreeMap::new();
     let mut xr: BTreeMap<String, (iosxr::Config, String, Sections)> = BTreeMap::new();
     let mut xe: BTreeMap<String, (iosxe::Config, String, Sections)> = BTreeMap::new();
+    let mut inventory_sites = BTreeMap::new();
     let mut sites = Vec::new();
     let mut enterprises: Vec<(String, Sections)> = Vec::new();
     let mut accounts: Vec<(String, Sections)> = Vec::new();
@@ -4317,6 +4335,9 @@ fn assemble_pass(
                 sections,
                 facts,
             } => branches.push((name, sections, facts)),
+            Input::Site { name, site } => {
+                inventory_sites.insert(name, site);
+            }
             Input::Names {
                 name,
                 other_names: names,
@@ -5054,6 +5075,27 @@ fn assemble_pass(
         };
         parsed.push((device.clone(), site, files));
     }
+    let mut labels = BTreeMap::<String, usize>::new();
+    for (_, site, _) in &parsed {
+        for d in &site.devices {
+            *labels.entry(d.name.clone()).or_default() += 1;
+        }
+    }
+    for (site_device, site, _) in &mut parsed {
+        for d in &mut site.devices {
+            if labels[&d.name] > 1
+                || e.vendors.contains_key(&d.name)
+                || summaries.contains_key(&d.name)
+            {
+                let name = unifi::site::scoped_name(site_device, &d.mac);
+                e.notes
+                    .entry(site_device.clone())
+                    .or_default()
+                    .push(format!("duplicate device label {}, using {name}", d.name));
+                d.name = name;
+            }
+        }
+    }
     for (site_device, site, files) in &parsed {
         let site_off = plan.off(site_device);
         for d in &site.devices {
@@ -5284,6 +5326,7 @@ fn assemble_pass(
                     source(patches, &d, &router.file),
                     read,
                 );
+                vyos::bgp_config::apply_release(&mut b, &router.col);
                 crate::bgp_config::unread_route_gaps(&mut b, &router.col);
                 b
             }
@@ -5375,16 +5418,24 @@ fn assemble_pass(
     }
     // The cable links of each Infrahub branch, on the summary of the device
     // of their near port. A device of the twin that a device of the branch
-    // matches is a device of a cable source. The match has no site of the
-    // inventory.
+    // matches is a device of a cable source. An older snapshot without
+    // inventory sites still uses the available identity evidence.
     for (d, s) in &mut summaries {
         s.down_ports = down_ports.remove(d).unwrap_or_default();
     }
+    let mut traced_members = BTreeMap::<SwitchPort, BTreeSet<SwitchPort>>::new();
     for (device, sections, facts) in &branches {
         let branch = crate::infrahub::read(device, &velocloud::Parsed::new(sections));
         let twins: Vec<crate::infrahub::TwinDevice> = summaries
             .iter()
-            .map(|(d, s)| crate::infrahub::TwinDevice::of(d, s, facts.get(d), None))
+            .map(|(d, s)| {
+                crate::infrahub::TwinDevice::of(
+                    d,
+                    s,
+                    facts.get(d),
+                    inventory_sites.get(d).map(String::as_str),
+                )
+            })
             .collect();
         let found = crate::infrahub::cables(&branch, &twins, &summaries);
         e.notes
@@ -5397,6 +5448,23 @@ fn assemble_pass(
             }
         }
         for link in found.links {
+            let member = |d: &str, p: &str| {
+                let name = &found.devices.get(d)?.device;
+                let s = summaries.get(name)?;
+                let p = s.names.resolve(p);
+                s.channel.contains_key(&p).then(|| (name.clone(), p))
+            };
+            for cable in &link.cables {
+                if let Some(a) = member(&cable.a.device, &cable.a.interface)
+                    && let Some(b) = member(&cable.b.device, &cable.b.interface)
+                {
+                    traced_members
+                        .entry(a.clone())
+                        .or_default()
+                        .insert(b.clone());
+                    traced_members.entry(b).or_default().insert(a);
+                }
+            }
             let (near, port) = link.a;
             let Some(s) = summaries.get_mut(&near) else {
                 continue;
@@ -5948,9 +6016,51 @@ fn assemble_pass(
     for (d, notes) in std::mem::take(&mut joined.notes) {
         e.notes.entry(d).or_default().extend(notes);
     }
-    e.member_links = std::mem::take(&mut joined.member_links);
-    e.member_links
-        .retain(|a, b| e.channels.contains_key(a) && e.channels.contains_key(b));
+    // Carry a cable through aggregation only when its logical link survived
+    // the guard. Reject conflicting member pairings even on the same bundle.
+    let aggregate = |p: &SwitchPort| Some((p.0.clone(), e.channels.get(p)?.clone()));
+    let rejected: BTreeSet<_> = joined
+        .cable_guard
+        .iter()
+        .filter(|r| r.status == crate::links::CableStatus::Differ)
+        .map(|r| (r.device.clone(), r.port.clone()))
+        .collect();
+    for (a, candidates) in &mut traced_members {
+        candidates.retain(|b| {
+            let (Some(a), Some(b)) = (aggregate(a), aggregate(b)) else {
+                return false;
+            };
+            !rejected.contains(&a)
+                && !rejected.contains(&b)
+                && e.links.get(&a).is_some_and(|peers| peers.contains(&b))
+        });
+    }
+    for (a, b) in std::mem::take(&mut joined.member_links) {
+        if e.channels.contains_key(&a) && e.channels.contains_key(&b) {
+            traced_members.entry(a).or_default().insert(b);
+        }
+    }
+    for (a, candidates) in &traced_members {
+        if candidates.len() == 1
+            && let Some(b) = candidates.first()
+            && traced_members
+                .get(b)
+                .is_some_and(|ends| ends.len() == 1 && ends.contains(a))
+        {
+            e.member_links.insert(a.clone(), b.clone());
+        }
+    }
+    let paired: BTreeSet<_> = e.member_links.keys().filter_map(aggregate).collect();
+    for (member, channel) in &e.channels {
+        if !e.member_links.contains_key(member)
+            && paired.contains(&(member.0.clone(), channel.clone()))
+        {
+            e.notes.entry(member.0.clone()).or_default().push(format!(
+                "{channel}: member {} has no confirmed far member",
+                member.1
+            ));
+        }
+    }
     // The BGP peers with their far ends; a peer outside the twin is a
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
@@ -7097,7 +7207,9 @@ impl GuestSegments<'_> {
                 if !declared.contains(&mac) {
                     continue;
                 }
-                let Some(d) = site.device(sw) else { continue };
+                let Some(d) = site.device(sw).filter(|d| !d.disconnected) else {
+                    continue;
+                };
                 let Some(p) = d.ports.iter().find(|p| p.idx == *idx && p.forwarding()) else {
                     continue;
                 };
@@ -7284,8 +7396,8 @@ impl GuestSegments<'_> {
         None
     }
 
-    /// A reused next hop needs one matching neighbour on the routing
-    /// interface in the route's VRF and a joined path to the same NIC.
+    /// A guest needs a joined path in the route's VRF. When the address
+    /// is reused, only a matching neighbour can select the right NIC.
     fn owner<'a>(
         &self,
         guests: &'a [GuestNic<'a>],
@@ -7295,29 +7407,55 @@ impl GuestSegments<'_> {
         col: &Collected,
     ) -> Option<(&'a GuestNic<'a>, Vec<SourceSpan>)> {
         let mut spans = vec![row.span.clone()];
-        if let [only] = guests {
-            return Some((only, spans));
-        }
         let sum = self.summaries.get(device)?;
         let mut neighbours = BTreeSet::new();
+        let in_scope = |interface: &str| {
+            row.interface
+                .as_ref()
+                .is_none_or(|i| sum.names.resolve(i) == interface)
+                && sum.port_addresses.iter().any(|a| {
+                    a.interface.as_deref() == Some(interface)
+                        && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF)
+                            == row.vrf.as_ref()
+                })
+        };
         for n in col.read_neighbours().filter(|n| n.ip.value() == Some(hop)) {
             let interface = sum.names.resolve(&n.interface);
-            if row
-                .interface
-                .as_ref()
-                .is_some_and(|i| sum.names.resolve(i) != interface)
-                || n.state
-                    .as_deref()
-                    .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
-            {
+            if !in_scope(&interface) {
                 continue;
             }
-            if sum.port_addresses.iter().any(|a| {
-                a.interface.as_deref() == Some(&interface)
-                    && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF) == row.vrf.as_ref()
-            }) {
-                neighbours.insert((interface, n.mac.as_ref()?.value()?));
-                spans.push(n.span.clone());
+            if n.state
+                .as_deref()
+                .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
+            {
+                return None;
+            }
+            neighbours.insert((interface, n.mac.as_ref()?.value()?));
+            spans.push(n.span.clone());
+        }
+        if neighbours.is_empty()
+            && let [only] = guests
+        {
+            // A selected connected route plus the observed guest on that
+            // segment suffices even before the router has an ARP entry.
+            let mut candidates = BTreeSet::new();
+            for connected in &col.routes {
+                if connected.selected
+                    && connected.active != Some(false)
+                    && connected.vrf == row.vrf
+                    && matches!(connected.protocol.as_str(), "connected" | "direct")
+                    && connected.prefix.value().is_some_and(|p| p.contains(hop))
+                    && let Some(i) = &connected.interface
+                {
+                    let i = sum.names.resolve(i);
+                    if in_scope(&i) {
+                        candidates.insert(i);
+                        spans.push(connected.span.clone());
+                    }
+                }
+            }
+            if candidates.len() == 1 {
+                neighbours.insert((candidates.pop_first()?, only.mac));
             }
         }
         if neighbours.len() != 1 {
@@ -7749,17 +7887,6 @@ fn mark_oscillating(
             }
         }
     }
-    for (device, vrf) in &gap_vrfs {
-        let text = if vrf == "default" {
-            format!("bgp gap: {why} on {device}")
-        } else {
-            format!("bgp gap: {why} in vrf {vrf} on {device}")
-        };
-        let list = build.gaps.entry(device.clone()).or_default();
-        if !list.contains(&text) {
-            list.push(text);
-        }
-    }
     if oscillating.is_empty() {
         return;
     }
@@ -7816,6 +7943,20 @@ fn mark_oscillating(
         let expanded = std::sync::Arc::new(expanded);
         for member in members {
             affected_by_vrf.insert(member, std::sync::Arc::clone(&expanded));
+        }
+    }
+    for dv @ (device, vrf) in &gap_vrfs {
+        if !affected_by_vrf.contains_key(dv) {
+            continue;
+        }
+        let text = if vrf == "default" {
+            format!("bgp gap: {why} on {device}")
+        } else {
+            format!("bgp gap: {why} in vrf {vrf} on {device}")
+        };
+        let list = build.gaps.entry(device.clone()).or_default();
+        if !list.contains(&text) {
+            list.push(text);
         }
     }
     // A repeat of the outer synchronous rounds does not prove that the
@@ -8798,6 +8939,7 @@ impl Parsed {
                 let ospf = vyos::ospf_config::read(&doc, src);
                 let mut bgp =
                     vyos::bgp_config::read(&doc.root, &cfg.bgp, src, &mut BTreeSet::new());
+                vyos::bgp_config::apply_release(&mut bgp, col);
                 crate::bgp_config::unread_route_gaps(&mut bgp, col);
                 let defaults_unknown = unknown_defaults(
                     col,

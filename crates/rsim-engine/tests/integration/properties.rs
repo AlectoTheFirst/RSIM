@@ -543,6 +543,7 @@ proptest! {
             stacked: stacked_bds.clone(),
         };
         let egress = PortEgress {
+            transparent: false,
             meta: Meta::new("sw1/port/3/out", "sw1", &p),
             port: PortId::new("port/3"),
             native: native.then(|| bd(300)),

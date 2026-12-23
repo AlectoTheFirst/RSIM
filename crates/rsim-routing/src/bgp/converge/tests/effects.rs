@@ -1137,6 +1137,7 @@ fn conflicting_installed_routes_only_obscure_differing_redistribution_effects() 
     });
     let installed = |prefix: &str| IgpRoute {
         device: "r1".into(),
+        distance: None,
         vrf: DEFAULT_VRF.into(),
         prefix: prefix.parse().unwrap(),
         source: IgpSource::Static,
@@ -1294,6 +1295,7 @@ fn unknown_export_is_suppressed_only_when_every_source_is_excluded() {
                     });
                     input.igp_routes.push(IgpRoute {
                         device: "r2".into(),
+                        distance: None,
                         vrf: DEFAULT_VRF.into(),
                         prefix: key.prefix,
                         source: IgpSource::Static,
@@ -1426,6 +1428,7 @@ mod export_sources {
                 });
                 input.igp_routes.push(IgpRoute {
                     device: sender.device.clone(),
+                    distance: None,
                     vrf: sender.vrf.clone(),
                     prefix: key.prefix,
                     source: IgpSource::Static,

@@ -2847,6 +2847,156 @@ mod twin {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_dnat_prefix_with_a_port_uses_the_collected_vyos_generator() {
+        use rsim_store::{
+            Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+        };
+        use rsim_test_support::fixture_store::{Os, random};
+        use serde_json::json;
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("vyos-prefix-{}", u64::from_le_bytes(random())));
+        let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
+        for (i, (version, criterion, target, fixed_port)) in [
+            ("1.5.0", None, "10.0.0.0/24", false),
+            ("1.4.0", None, "10.0.0.0/24", false),
+            ("1.5.0", Some("192.0.2.0/24"), "10.0.0.0/24", true),
+            ("1.5.0", Some("192.0.2.0/25"), "10.0.0.0/24", true),
+            ("1.5.0", None, "10.0.0.10", true),
+            ("1.5-rolling", None, "10.0.0.0/24", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cfg = json!({
+                "interfaces":{"ethernet":{
+                    "eth0":{"address":["192.0.2.1/24"]},
+                    "eth1":{"address":["10.0.0.10/24"]}
+                }},
+                "nat":{
+                    "destination":{"rule":{"20":{
+                        "inbound-interface":{"name":"eth0"}, "protocol":"tcp",
+                        "destination":{"port":"8080"}, "translation":{"address":target,"port":"80"}
+                    }}},
+                    "source":{"rule":{"10":{
+                        "outbound-interface":{"name":"eth0"}, "protocol":"tcp",
+                        "translation":{"address":"198.51.100.0/24","port":"44444"}
+                    }}}
+                }
+            });
+            if let Some(address) = criterion {
+                cfg["nat"]["destination"]["rule"]["20"]["destination"]["address"] = json!(address);
+            }
+            let time = (i as u64 + 1) * 1000;
+            let put = |name: &str, data: &[u8], class, format| {
+                let blob = store.put_blob(data, &mut Os).unwrap();
+                SectionEntry {
+                    name: name.into(),
+                    command: name.into(),
+                    class,
+                    format,
+                    blob: Some(blob),
+                    change_hash: Some(blob),
+                    status: SectionStatus::Fresh,
+                    collected_at: Some(time),
+                }
+            };
+            let sections = vec![
+                put(
+                    "config",
+                    &serde_json::to_vec_pretty(&cfg).unwrap(),
+                    Class::Configuration,
+                    Format::Json,
+                ),
+                put(
+                    "version",
+                    format!("Version: VyOS {version}\n").as_bytes(),
+                    Class::Observation,
+                    Format::Text,
+                ),
+            ];
+            let mut writer = store.begin(time).unwrap();
+            writer
+                .add(DeviceUpdate {
+                    device: "r1".into(),
+                    vendor: "vyos".into(),
+                    collected_at: time,
+                    sections,
+                    tables: Default::default(),
+                    management_address: None,
+                    ssh_host_key: None,
+                    other_names: vec![],
+                    ha: HaSetting::None,
+                })
+                .unwrap();
+            writer.prepare().unwrap().unwrap().publish().unwrap();
+            let e = rsim_ingest::estate::build(&store, &store.latest().unwrap().unwrap()).unwrap();
+            let t = e.builder.build().unwrap();
+            let request = run(&t, "eth0", tcp("192.0.2.20", "192.0.2.10", 8080));
+            let b = request.branches().next().unwrap();
+            let step = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/dnat")
+                .unwrap();
+            let mapped = step.output.witness().unwrap().current;
+            assert_eq!(mapped.dst_ip, FieldValue::Known(ip("10.0.0.10")));
+            assert_eq!(
+                mapped.dst_port,
+                FieldValue::Known(if fixed_port { 80 } else { 8080 }),
+                "{version}"
+            );
+            assert_eq!(
+                b.verdict,
+                &Verdict::Deliver(Destination::Device("r1".into()))
+            );
+            let back = reply_of(&request)
+                .branches()
+                .next()
+                .unwrap()
+                .packets
+                .witness()
+                .unwrap()
+                .current;
+            assert_eq!(back.src_ip, FieldValue::Known(ip("192.0.2.10")));
+            assert_eq!(back.src_port, FieldValue::Known(8080));
+            if !fixed_port {
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|s| s.file.starts_with("r1/version@"))
+                );
+            }
+            let other = run(&t, "eth0", udp("192.0.2.20", "192.0.2.10", 8080));
+            assert_eq!(dnat_dst(&other), FieldValue::Known(ip("192.0.2.10")));
+            let out = run(&t, "eth1", tcp("10.0.0.20", "192.0.2.20", 443));
+            let snat = out
+                .branches()
+                .next()
+                .unwrap()
+                .steps
+                .into_iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .unwrap()
+                .output
+                .witness()
+                .unwrap()
+                .current;
+            assert_eq!(snat.src_ip, FieldValue::Known(ip("198.51.100.20")));
+            assert_eq!(
+                snat.src_port,
+                if version == "1.5-rolling" {
+                    FieldValue::Known(44444)
+                } else {
+                    FieldValue::Unknown
+                }
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_dnat_prefix_keeps_the_host_bits() {
         let config = edited(|v| {
             put(

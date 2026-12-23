@@ -1908,3 +1908,30 @@ fn equal_cost_asbr_areas() {
         lsas.reverse();
     }
 }
+
+#[test]
+fn a_missing_link_lsa_leaves_a_cheaper_inter_area_route_known() {
+    let dst = "2001:db8:44::/64";
+    for missing in [LsaType::Link, LsaType::Router] {
+        let mut lsas = v3_single_area();
+        lsas.retain(|l| !(l.lsa_type == missing && l.adv_router == ip(R3)));
+        lsas.push(lsa(
+            LsaType::Summary,
+            "0.0.0.0",
+            R2,
+            Some(AREA_0),
+            Body::Summary {
+                prefix: pfx(dst),
+                metric: 1,
+            },
+        ));
+        let calc = run(&v3_db(lsas), R1, Platform::Iosxr);
+        let cheap = route(&calc, dst);
+        assert_eq!((cheap.path_type, cheap.metric), (PathType::InterArea, 11));
+        assert_eq!(cheap.unknown.is_some(), missing == LsaType::Router);
+        if missing == LsaType::Link {
+            assert_eq!(gateways(&calc, dst), ["fe80::2"]);
+            assert!(route(&calc, "2001:db8:3::/64").unknown.is_some());
+        }
+    }
+}

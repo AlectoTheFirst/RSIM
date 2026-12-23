@@ -9,6 +9,9 @@
 //! next hops by gateway and interface.
 
 pub mod build;
+// Database edits are legacy test oracles. Production scenarios rebuild
+// the database from their effective interfaces and adjacencies.
+#[cfg(test)]
 mod change;
 pub mod config;
 mod spf;
