@@ -4315,12 +4315,37 @@ fn mixed_return_paths_survive_bgp_restarts_and_connected_redistribution_withdraw
                 .unwrap();
         assert!(held.is_some());
         let b = e.bgp_routing.as_ref().unwrap();
-        assert_eq!(
-            b.input.sessions.len(),
-            usize::from(peering),
-            "{edits:?} {:?}",
-            b.notes
-        );
+        // A shutdown retains the configured pair. Each endpoint's
+        // effective neighbor state controls whether it can exchange routes.
+        assert_eq!(b.input.sessions.len(), 1, "{edits:?} {:?}", b.notes);
+        for (router, peer) in [("v1", "10.77.0.2"), ("v2", "10.77.0.1")] {
+            let process = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == router)
+                .unwrap();
+            assert_eq!(
+                process.neighbors[&ip(peer)].shutdown,
+                !peering,
+                "{edits:?} {router} {:?}",
+                b.notes
+            );
+            if edits.contains(&down) {
+                let session = e
+                    .control
+                    .sessions
+                    .iter()
+                    .find(|s| s.device == router && s.vrf == "default" && s.peer == ip(peer))
+                    .unwrap();
+                assert!(session.layer, "{edits:?} {session:?}");
+                assert_eq!(
+                    session.state.name(),
+                    if peering { "up" } else { "down" },
+                    "{edits:?} {session:?}"
+                );
+            }
+        }
         let installed_on = |node: &str, prefix: &str| {
             b.installed
                 .get(&(node.into(), "default".into()))

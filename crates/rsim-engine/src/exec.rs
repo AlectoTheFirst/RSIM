@@ -984,7 +984,9 @@ impl<'t> Executor<'t> {
     /// The unique route lookup of the device `dev` with a table of the VRF
     /// `vrf` and no fallback, in breadth-first order of the successors from
     /// the ingress function of the interface `iface`. The search stays on
-    /// the functions of `dev`.
+    /// the functions of `dev` and stops at the first qualifying lookup
+    /// on each path. A later policy redirect can have its own table for
+    /// the same VRF, but locally generated replies start at the first one.
     fn route_lookup_of(
         &self,
         dev: &DeviceId,
@@ -1014,6 +1016,7 @@ impl<'t> Executor<'t> {
                     return Err(format!("ambiguous route lookup of VRF {vrf} at {dev}"));
                 }
                 found = Some(id.clone());
+                continue;
             }
             for next in &self.twin.successors[&id] {
                 if seen.insert(next.clone()) {

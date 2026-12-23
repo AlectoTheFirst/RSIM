@@ -1368,3 +1368,46 @@ fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
             .all(|db| db.lsas.values().all(|l| l.lsa_type != LsaType::Router))
     );
 }
+
+#[test]
+fn the_frr_network_members_and_nssa_forwarding_address_survive_the_detail_read() {
+    // ospfd 9.1 uses these spellings in its detailed OSPFv2 database.
+    let mut s = sections("vyos");
+    for (name, old, new) in [
+        ("ospf_lsdb_network", "attachedRouters", "attchedRouters"),
+        (
+            "ospf_lsdb_nssa_external",
+            "forwardAddress",
+            "nssaForwardAddress",
+        ),
+    ] {
+        let body = String::from_utf8(fixture("vyos", name))
+            .unwrap()
+            .replace(old, new)
+            .replace("advertisedRouter", "advertisingRouter")
+            .replace("lsId", "linkStateId");
+        assert!(body.contains(new));
+        s.insert(
+            name.into(),
+            Collected::Fresh(body.into_bytes(), format!("r1/{name}")),
+        );
+    }
+    let d = ospf::read("vyos", &s);
+    assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+    let db = d.of(Version::V2, "default").next().unwrap();
+    let body = |kind| &db.lsas.values().find(|l| l.lsa_type == kind).unwrap().body;
+    let Body::Network { attached, .. } = body(LsaType::Network) else {
+        panic!()
+    };
+    assert_eq!(attached.len(), 2);
+    let Body::External {
+        forwarding,
+        metric_type,
+        ..
+    } = body(LsaType::NssaExternal)
+    else {
+        panic!()
+    };
+    assert_eq!(*forwarding, Some("192.0.2.10".parse().unwrap()));
+    assert_eq!(*metric_type, Some(2));
+}

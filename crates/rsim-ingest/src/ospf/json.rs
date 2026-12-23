@@ -383,6 +383,8 @@ fn frr_links(lsa: &Stanza, version: Version) -> Vec<RawLink> {
 fn frr_attached(lsa: &Stanza) -> Vec<String> {
     let Some(a) = lsa
         .get("attachedRouters")
+        // FRR 9.1 ospfd spells this key "attchedRouters" in network LSAs.
+        .or_else(|| lsa.get("attchedRouters"))
         .or_else(|| lsa.get("attachedRouter"))
     else {
         return Vec::new();
@@ -426,7 +428,10 @@ fn frr_lsa(
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
             r.metric_type = first(lsa, &["metricType"]);
-            r.forwarding = first(lsa, &["forwardAddress", "forwardingAddress"]);
+            r.forwarding = first(
+                lsa,
+                &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
+            );
             r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x))
                 || first(lsa, &["options", "lsaOptions"])

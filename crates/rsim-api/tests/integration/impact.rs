@@ -524,7 +524,38 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         "impact_report",
         json!({"topology": "store", "scenario": "change-43"}),
     );
-    assert_eq!(r["structuredContent"], v);
+    // The immutable HTTP result is the report. The MCP store alias also
+    // reports the health of its base, including any unread fresh sections.
+    // Count affected devices once, independently of the MCP warning.
+    let table = expect(
+        get(
+            &s,
+            &format!(
+                "/v1/twins/{base}/tables/devices/rows?columns=device,failed_sections&limit=100"
+            ),
+        ),
+        200,
+    );
+    let devices = table["rows"].as_array().unwrap();
+    assert_eq!(devices.len(), 40);
+    let failed = devices
+        .iter()
+        .filter(|row| !row[1].as_array().unwrap().is_empty())
+        .count();
+    assert_eq!(r["isError"], false);
+    assert!(v.get("freshness").is_none());
+    let status = json!({
+        "served":base, "newest":base, "loading":null, "reload_error":null,
+        "failed_devices":failed
+    });
+    assert_eq!(r["_meta"]["rsim/freshness"], status, "{devices:?}");
+    let mut expected = v;
+    if failed > 0 {
+        expected["freshness"] = status;
+    }
+    assert_eq!(r["structuredContent"], expected);
+    let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, expected);
 }
 
 #[test]
