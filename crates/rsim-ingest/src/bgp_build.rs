@@ -4108,6 +4108,32 @@ pub(crate) fn build_round(
         }),
     };
 
+    // Resolve an external incumbent only after the unrestricted search
+    // has proved its continuity. The second pass gets the same budget.
+    let result = if let (Some(base), Some(Ok(probe))) = (base_read, result.as_deref()) {
+        let restored = observed::incumbents(&input, &igp, base, probe);
+        if restored.is_empty() {
+            result
+        } else {
+            let previous = input.clone();
+            input.observed.extend(restored);
+            let view = Igp { tables: &igp };
+            let next = budget.compute(
+                &input,
+                &view,
+                &ROUND_EVENTS,
+                Some(&rsim_routing::bgp::BaseBgp {
+                    input: &previous,
+                    igp: &view,
+                    result: probe,
+                }),
+            );
+            Some(Arc::new(next.map_err(|e| e.to_string())))
+        }
+    } else {
+        result
+    };
+
     if !broad_imports.is_empty() {
         use rsim_routing::ospf::ImportRange;
         let mut scopes = BTreeMap::<usize, Vec<ImportRange>>::new();

@@ -434,9 +434,18 @@ fn an_index_that_is_not_in_the_answer_is_no_such_step() {
 
 #[test]
 fn unknown_topology_devices_reject_the_whole_cli_filter() {
-    let view = |devices: &str| rsim(&[
-        "leaf-spine", "topology", "--layer", "physical", "--device", devices, "--format", "json"
-    ]);
+    let view = |devices: &str| {
+        rsim(&[
+            "leaf-spine",
+            "topology",
+            "--layer",
+            "physical",
+            "--device",
+            devices,
+            "--format",
+            "json",
+        ])
+    };
     let one = view("leaf1");
     assert!(one.status.success(), "{one:?}");
     let graph = json_of(&one);

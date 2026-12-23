@@ -134,3 +134,154 @@ pub(super) fn retain(
     });
     input.observed = observed;
 }
+
+/// XR 7.11 and NX-OS 10.2 suppress a best-path change between tied
+/// external paths when the incumbent is still valid. First solve without
+/// the expired observations. Only a complete set of outcomes can prove
+/// that the incumbent is still offered, independent of the receiver's
+/// choice. An incomplete search or a collected multipath proves no such
+/// thing. A fresh calculation will check each reinstated choice again.
+pub(super) fn incumbents(
+    input: &BgpInput,
+    igp: &BTreeMap<Node, IgpTable>,
+    base: &Read,
+    result: &BgpResult,
+) -> Vec<Observed> {
+    let Some(Ok(before)) = base.result.as_ref().and_then(|b| b.result.as_deref()) else {
+        return Vec::new();
+    };
+    let mut groups = BTreeMap::new();
+    for group in &result.groups {
+        if let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence
+            && outcomes.len() > 1
+            && group.outcome_count() == Some(outcomes.len())
+        {
+            for &key in &group.keys {
+                if !key.family.is_evpn() {
+                    groups.insert(key, outcomes);
+                }
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let old = by_node(&base.input, &base.igp);
+    let now = by_node(input, igp);
+    let retained: BTreeSet<_> = input
+        .observed
+        .iter()
+        .map(|o| (&o.device, &o.vrf, o.key))
+        .collect();
+    let mut restored = Vec::new();
+    for observation in &base.input.observed {
+        let key = observation.key;
+        let Some(outcomes) = groups.get(&key) else {
+            continue;
+        };
+        if observation.next_hops.len() != 1
+            || observation.peers.len() > 1
+            || retained.contains(&(&observation.device, &observation.vrf, key))
+        {
+            continue;
+        }
+        let node = (observation.device.clone(), observation.vrf.clone());
+        let Some((prior, current)) = old.get(&node).zip(now.get(&node)) else {
+            continue;
+        };
+        let Some(process) = current.process else {
+            continue;
+        };
+        if !matches!(process.platform, Some(Platform::Iosxr | Platform::Nxos))
+            || process.options.compare_routerid
+            || process.confederation_id.is_some()
+            || prior.process != current.process
+        {
+            continue;
+        }
+        let Some(row) = before.routes.route(&node.0, &node.1, &key) else {
+            continue;
+        };
+        let RouteState::Selected(s) = &*row else {
+            continue;
+        };
+        let incumbent = &s.best;
+        let Some(peer) = incumbent.peer.address else {
+            continue;
+        };
+        if incumbent.peer.kind != SessionKind::Ebgp
+            || incumbent.next_hop != Some(peer)
+            || incumbent.leaked.is_some()
+            || !s.others.is_empty()
+            || !s.matches_next_hops(&observation.next_hops)
+            || !observation.marks(incumbent)
+        {
+            continue;
+        }
+        let Some(at) = result.routes.at(&node.0, &node.1, &key) else {
+            continue;
+        };
+        let mut seen = false;
+        let mut other = false;
+        let tied = outcomes.iter().all(|outcome| {
+            let Some(RouteState::Selected(choice)) = outcome.routes.get(&at) else {
+                return false;
+            };
+            let path = &choice.best;
+            if !choice.others.is_empty()
+                || choice.capacity_unknown
+                || path.leaked.is_some()
+                || path.peer.kind != SessionKind::Ebgp
+                || path.peer.address.is_none()
+                || path.peer.address != path.next_hop
+                || path.weight != incumbent.weight
+                || path.local_pref != incumbent.local_pref
+                || path.origin != incumbent.origin
+                || path.igp_cost != incumbent.igp_cost
+                || path.as_path.len() != incumbent.as_path.len()
+            {
+                return false;
+            }
+            if path.peer.address == Some(peer) {
+                seen = true;
+                path.attr == incumbent.attr && path.peer == incumbent.peer
+            } else {
+                other = true;
+                true
+            }
+        });
+        if !tied || !seen || !other {
+            continue;
+        }
+        // Verify both ends of a directly connected session. A session
+        // down, a changed next hop, or a peer whose export depends on
+        // the unresolved choice cannot carry an incumbent.
+        let connected = |node: &Node, address| {
+            let a = old.get(node)?.igp?;
+            let b = now.get(node)?.igp?;
+            (b.lookup(address)?.1.kind == RouteKind::Connected && same_transport(a, b, address))
+                .then_some(())
+        };
+        let valid = current.sessions.iter().any(|session| {
+            let (near, far) = if session.a.device == node.0 && session.a.vrf == node.1 {
+                (&session.a, &session.b)
+            } else {
+                (&session.b, &session.a)
+            };
+            if near.neighbor != peer || !prior.sessions.contains(session) {
+                return false;
+            }
+            let sender = (far.device.clone(), far.vrf.clone());
+            connected(&node, peer).is_some()
+                && connected(&sender, far.neighbor).is_some()
+                && matches!(
+                    result.routes.route(&sender.0, &sender.1, &key).as_deref(),
+                    Some(RouteState::Selected(_))
+                )
+        });
+        if valid {
+            restored.push(observation.clone());
+        }
+    }
+    restored
+}

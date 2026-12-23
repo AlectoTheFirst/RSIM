@@ -678,26 +678,38 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
 #[test]
 fn unknown_topology_devices_reject_the_whole_stdio_filter() {
     let dir = empty_dir("unknown-topology-devices");
-    let view = |id, devices: &[&str]| call(id, "get_topology",
-        json!({"topology":"leaf-spine", "layers":["physical"], "devices":devices}), true);
-    let responses = session(&dir, &[
-        view(1, &["leaf1"]),
-        view(2, &["missing"]),
-        view(3, &["leaf1","missing"]),
-        view(4, &["leaf1"]),
-    ]);
+    let view = |id, devices: &[&str]| {
+        call(
+            id,
+            "get_topology",
+            json!({"topology":"leaf-spine", "layers":["physical"], "devices":devices}),
+            true,
+        )
+    };
+    let responses = session(
+        &dir,
+        &[
+            view(1, &["leaf1"]),
+            view(2, &["missing"]),
+            view(3, &["leaf1", "missing"]),
+            view(4, &["leaf1"]),
+        ],
+    );
     remove_dir(&dir);
-    for id in [1,4] {
+    for id in [1, 4] {
         let result = &by_id(&responses, id)["result"];
         assert_eq!(result["isError"], false, "{result}");
         let nodes = result["structuredContent"]["nodes"].as_array().unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0]["id"], "leaf1");
     }
-    for id in [2,3] {
+    for id in [2, 3] {
         let result = &by_id(&responses, id)["result"];
         assert_eq!(result["isError"], true, "{result}");
-        assert_eq!(result["structuredContent"]["error"]["code"], "invalid_filter");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "invalid_filter"
+        );
     }
 }
 

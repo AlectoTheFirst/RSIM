@@ -916,9 +916,12 @@ fn route(
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
-            if rest == ["topology"] && req.method == "GET"
+            if rest == ["topology"]
+                && req.method == "GET"
                 && let Some((key, _)) = req.query.iter().find(|(key, _)| {
-                    !crate::openapi::TOPOLOGY_QUERY.iter().any(|(name, _)| *name == key.as_str())
+                    !crate::openapi::TOPOLOGY_QUERY
+                        .iter()
+                        .any(|(name, _)| *name == key.as_str())
                 })
             {
                 return Err(problem(
