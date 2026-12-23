@@ -673,3 +673,56 @@ fn an_acl_group_edit_changes_the_unknown_reason_in_blast_and_impact() {
         assert_eq!(control["changed_total"], 0);
     }
 }
+
+#[test]
+fn narrowing_an_ace_changes_only_evidence_for_an_unknown_matching_flow() {
+    // OFFICE remains unread. The new destination still includes .65, but
+    // excludes .129. The edit changes the source span of the winning rule.
+    let dir = root("unknown-evidence");
+    fixture_store::write_triangle_unread(&dir.join("data"));
+    let tcp = query("203.0.113.65");
+    suite(
+        &dir,
+        "probe",
+        json!([{"name":"same-path", "claim":"reachable", "query":tcp}]),
+    );
+    let s = state(&dir, true);
+    let base = snapshot(&s);
+    let post =
+        |path: &str, body: Value, status| expect(send(&s, "POST", path, Some(&body), &[]), status);
+    post("/v1/scenarios", json!({"name":"edit"}), 201);
+    let edit = snippet(
+        "r1",
+        "ip access-list CLIENT-IN\n  10 deny tcp addrgroup OFFICE host 203.0.113.65\n",
+    );
+    let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}), 201);
+    let changed = v["twin"]["id"].as_str().unwrap();
+    let report = expect(get(&s, &format!("/v1/twins/{changed}/impact")), 200);
+    assert_eq!(report["candidate"], "unknown");
+    assert_eq!(report["regression"], "unknown");
+    assert_eq!(
+        report["forwarding"][0]["changes"],
+        json!(["evidence_changed"]),
+        "{report}"
+    );
+    for (before, after) in [(base.as_str(), changed), (changed, base.as_str())] {
+        let path = format!("/v1/twins/{after}/blast-radius?against={before}");
+        let result = post(&path, tcp.clone(), 200);
+        let cause = &result["causes"][0];
+        assert_eq!(cause["impact"], "evidence_changed", "{result}");
+        assert_eq!(cause["before"], "unknown");
+        assert_eq!(cause["after"], "unknown");
+        assert_eq!(cause["before_detail"], cause["after_detail"]);
+        assert!(cause["before_detail"].as_str().unwrap().contains("OFFICE"));
+        assert_eq!(cause["before_step"], cause["after_step"]);
+        let other = post(&path, query("203.0.113.129"), 200);
+        let difference = &other["causes"][0];
+        let (old, new) = if after == changed {
+            ("unknown", "deliver")
+        } else {
+            ("deliver", "unknown")
+        };
+        assert_eq!(difference["before"], old, "{other}");
+        assert_eq!(difference["after"], new, "{other}");
+    }
+}

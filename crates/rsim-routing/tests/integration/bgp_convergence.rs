@@ -1560,7 +1560,7 @@ fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
     // retains the actual route source.
     let route = fib.get(&prefix).unwrap();
     assert_eq!(route.kind, ospf);
-    assert!(route.unknown.is_none());
+    assert!(route.unknown_reason().is_none());
 }
 
 #[test]

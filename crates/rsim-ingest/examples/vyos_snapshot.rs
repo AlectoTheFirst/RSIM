@@ -24,13 +24,16 @@ fn main() {
         .latest()
         .expect("the store reads")
         .expect("a snapshot exists");
-    let m = &snap.devices[device.as_str()];
-    let cfg_entry = m.section("config").expect("a config section");
-    if cfg_entry.status != rsim_store::SectionStatus::Fresh {
+    let Some(blob) = snap
+        .devices
+        .get(device.as_str())
+        .and_then(|m| m.section("config"))
+        .filter(|s| s.status == rsim_store::SectionStatus::Fresh)
+        .and_then(|s| s.blob)
+    else {
         eprintln!("{device}: the snapshot has no current configuration");
         std::process::exit(1);
-    }
-    let blob = cfg_entry.blob.expect("the config has a blob");
+    };
     let bytes = store.read_blob(&blob).expect("the blob reads");
     let doc = read_json(&bytes).expect("the config is JSON");
     let col = collected::read(&store, &snap, device).expect("the tables read");

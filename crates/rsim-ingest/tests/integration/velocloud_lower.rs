@@ -2564,3 +2564,97 @@ fn a_controller_connectivity_change_is_reported_on_its_edge() {
             .is_some_and(|notes| notes.iter().any(|n| n == "edge state OFFLINE"))
     );
 }
+
+#[test]
+fn edge_access_checks_both_echo_families_after_decapsulation_and_on_the_lan() {
+    use rsim_core::FieldValue::Known;
+    for (proto, src, local, dst, request, response) in [
+        (
+            rsim_core::PROTO_ICMP,
+            "10.10.10.20",
+            "10.20.20.30",
+            "10.20.20.1",
+            8,
+            0,
+        ),
+        (
+            rsim_core::PROTO_ICMPV6,
+            "2001:db8:10::20",
+            "2001:db8:20::30",
+            "2001:db8:20::1",
+            128,
+            129,
+        ),
+    ] {
+        for enabled in [true, false] {
+            let mut m = base();
+            open_firewall(&mut m);
+            no_lan_bgp(&mut m);
+            if proto == rsim_core::PROTO_ICMPV6 {
+                for (i, addr) in ["2001:db8:10::1", dst].into_iter().enumerate() {
+                    let lan = &mut m.get_mut("edges").unwrap()[i]["configuration"]["enterprise"]["modules"]
+                        [0]["edgeSpecificData"]["lan"]["networks"][0];
+                    lan["cidrIp"] = json!(addr);
+                    lan["cidrPrefix"] = json!(64);
+                }
+                for (i, addr) in ["2001:db8:20::", "2001:db8:10::"].into_iter().enumerate() {
+                    let subnet = &mut m.get_mut("route_table").unwrap()["subnets"][i];
+                    subnet["subnet"] = json!(format!("{addr}/64:1"));
+                    subnet["ipVersion"] = json!(6);
+                    subnet["learnedRoute"]["cidrIp"] = json!(addr);
+                    subnet["learnedRoute"]["cidrPrefix"] = json!(64);
+                }
+            }
+            m.get_mut("profiles").unwrap()[1]["modules"].as_array_mut().unwrap().push(json!({
+                "name":"firewall","version":"1",
+                "data":{"firewall_enabled":true, "services":{"icmp":{"enabled":enabled,"allowSelectedIp":[src,local]}},
+                "segments":[{"segmentId":1,"outbound":[{"name":"allow","ruleLogicalId":"echo","match":{},"action":{"allow_or_deny":"allow"}}]}]}
+            }));
+            m.get_mut("edges").unwrap()[1]["configuration"]["enterprise"]["modules"]
+                .as_array_mut().unwrap().push(json!({"name":"firewall","type":"firewall","version":"1","isEdgeSpecific":false}));
+            sync_state(&mut m);
+            let t = twin(&m);
+            for (device, sender) in [(BR, src), (HUB, local)] {
+                let mut h = Header::request(ip(sender), ip(dst), proto);
+                h.icmp_type = Known(request);
+                h.icmp_code = Known(0);
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress(device, "users"))
+                    .unwrap();
+                assert_eq!(
+                    a.branches().count(),
+                    if device == BR { 2 } else { 1 },
+                    "{sender} {:?}",
+                    functions(&a, 0)
+                );
+                for (i, b) in a.branches().enumerate() {
+                    let f = functions(&a, i);
+                    assert_eq!(
+                        b.verdict.kind(),
+                        if enabled {
+                            VerdictKind::Deliver
+                        } else {
+                            VerdictKind::Drop
+                        },
+                        "{sender} {f:?} {:?}",
+                        b.verdict
+                    );
+                    has(&f, &format!("{HUB}/edge-access"));
+                    assert_eq!(f.contains(&format!("{HUB}/vcmp/decap")), device == BR);
+                    if enabled {
+                        let reply = a
+                            .reply_of(i)
+                            .unwrap_or_else(|| panic!("{sender} {:?}", a.reply_for(&b)));
+                        let step = reply.branches().next().unwrap().steps[0];
+                        let header = step.output.witness().unwrap().current;
+                        assert_eq!(header.icmp_type, Known(response));
+                        assert_eq!(header.src_ip, Known(ip(dst)));
+                        assert_eq!(header.dst_ip, Known(ip(sender)));
+                    } else {
+                        assert!(a.replies.is_empty());
+                    }
+                }
+            }
+        }
+    }
+}

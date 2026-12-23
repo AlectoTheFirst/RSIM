@@ -3315,6 +3315,51 @@ fn a_filter_only_layer_keeps_the_not_computed_routes_of_the_other_devices() {
 }
 
 #[test]
+fn an_mtu_override_off_ospf_preserves_the_uncomputed_route_until_its_egress_fails() {
+    // The r2-r3 cable carries no OSPF. An edit to its MTU cannot
+    // change the selected BGP route from r1 to r2 on a different link.
+    let mut devices = triangle::devices(false);
+    for device in &mut devices[1..] {
+        let start = device.config.find("interface Ethernet1/2\n").unwrap();
+        let end = device.config[start..]
+            .find("interface Ethernet1/3\n")
+            .unwrap()
+            + start;
+        let local = device.config[start..end]
+            .replace("  ip ospf network point-to-point\n", "")
+            .replace("  ip ospf cost 10\n", "")
+            .replace("  ip router ospf 1 area 0.0.0.0\n", "");
+        device.config.replace_range(start..end, &local);
+    }
+    let inputs = inputs_of(devices);
+    let dst = "192.0.2.130";
+    let before = path(&run(&twin(assemble(inputs.clone())), dst));
+    assert_ne!(before.1, VerdictKind::Unknown);
+    let mtu = Layer::parse("link-override r2:Ethernet1/2 mtu 1400").unwrap();
+    let loss = Layer::parse("link-down r1:Ethernet1/1").unwrap();
+    for layers in [
+        vec![],
+        vec![mtu.clone()],
+        vec![mtu.clone(), loss],
+        vec![mtu],
+    ] {
+        let t = ospf_scenario(inputs.clone(), &layers);
+        let a = run(&t, dst);
+        if layers.len() == 2 {
+            assert_eq!(
+                path(&a),
+                (vec!["r1".to_string()], VerdictKind::Unknown),
+                "{:?}",
+                text(&a)
+            );
+            assert!(last_reason(&a).contains(BGP_NOT_COMPUTED));
+        } else {
+            assert_eq!(path(&a), before, "{:?}", text(&a));
+        }
+    }
+}
+
+#[test]
 fn the_edited_far_minimum_controls_a_member_failure() {
     let inputs = |min: u8| {
         let mut inputs = lag_inputs(&[1, 4]);
@@ -3965,59 +4010,59 @@ fn mixed_triangle() -> Vec<Input> {
     ]
 }
 
+fn assert_mixed_triangle(t: &Twin, cut: bool) {
+    let h = Header::request(ip("203.0.113.10"), ip("203.0.113.65"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let a = Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress("r1", "GigabitEthernet1/0/3"))
+        .unwrap();
+    let hops = if cut {
+        vec!["r1", "r3", "r2"]
+    } else {
+        vec!["r1", "r2"]
+    };
+    assert_eq!(path(&a).0, hops, "{:?}", text(&a));
+    assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
+    let reply = a
+        .reply_of(0)
+        .expect("delivery to the NX-OS switch triggers a reply");
+    assert_eq!(
+        path(reply).0,
+        hops.into_iter().rev().collect::<Vec<_>>(),
+        "{:?}",
+        text(reply)
+    );
+    // The source host is beyond an unjoined LAN. Verify the last
+    // egress and independently deliver a packet to the router itself.
+    assert_eq!(
+        last_reason(reply),
+        "no link on interface GigabitEthernet1/0/3",
+        "{:?}",
+        text(reply)
+    );
+    // This is an independent new TCP connection. Unspecified flags
+    // include invalid conntrack states as well as a fresh SYN.
+    let reverse = Header::request(ip("203.0.113.74"), ip("203.0.113.1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let back = Executor::new(t)
+        .run(
+            &Query::path(t, &reverse)
+                .with_ingress("r2", "Ethernet1/3")
+                .without_reply(),
+        )
+        .unwrap();
+    assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
+    assert_eq!(path(&back).0, path(reply).0);
+}
+
 #[test]
 fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
-    let check = |e: Estate, cut: bool| {
-        let t = twin(e);
-        let h = Header::request(ip("203.0.113.10"), ip("203.0.113.65"), PROTO_TCP)
-            .with_src_port(40000)
-            .with_dst_port(443)
-            .with_tcp_flags(2);
-        let a = Executor::new(&t)
-            .run(&Query::path(&t, &h).with_ingress("r1", "GigabitEthernet1/0/3"))
-            .unwrap();
-        let hops = if cut {
-            vec!["r1", "r3", "r2"]
-        } else {
-            vec!["r1", "r2"]
-        };
-        assert_eq!(path(&a).0, hops, "{:?}", text(&a));
-        assert_eq!(path(&a).1, VerdictKind::Deliver, "{:?}", text(&a));
-        let reply = a
-            .reply_of(0)
-            .expect("delivery to the NX-OS switch triggers a reply");
-        assert_eq!(
-            path(reply).0,
-            hops.into_iter().rev().collect::<Vec<_>>(),
-            "{:?}",
-            text(reply)
-        );
-        // The source host is beyond an unjoined LAN. Verify the last
-        // egress and independently deliver a packet to the router itself.
-        assert_eq!(
-            last_reason(reply),
-            "no link on interface GigabitEthernet1/0/3",
-            "{:?}",
-            text(reply)
-        );
-        // This is an independent new TCP connection. Unspecified flags
-        // include invalid conntrack states as well as a fresh SYN.
-        let reverse = Header::request(ip("203.0.113.74"), ip("203.0.113.1"), PROTO_TCP)
-            .with_src_port(40000)
-            .with_dst_port(443)
-            .with_tcp_flags(2);
-        let back = Executor::new(&t)
-            .run(
-                &Query::path(&t, &reverse)
-                    .with_ingress("r2", "Ethernet1/3")
-                    .without_reply(),
-            )
-            .unwrap();
-        assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
-        assert_eq!(path(&back).0, path(reply).0);
-    };
     let mut inputs = mixed_triangle();
-    check(assemble(inputs.clone()), false);
+    assert_mixed_triangle(&twin(assemble(inputs.clone())), false);
     for reverse in [false, true] {
         if reverse {
             inputs.reverse();
@@ -4033,7 +4078,7 @@ fn a_mixed_xe_nxos_vyos_triangle_reverses_the_cut_and_its_reply() {
                 delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &edits)
                     .unwrap();
             assert!(held.is_some());
-            check(e, cut);
+            assert_mixed_triangle(&twin(e), cut);
         }
     }
 }
@@ -4188,6 +4233,138 @@ fn an_unopposed_lldp_row_names_both_channel_members_when_the_far_table_is_unavai
             assert!(
                 !e.member_links
                     .contains_key(&("r1".into(), "Ethernet1/1".into()))
+            );
+        }
+    }
+}
+
+/// A second, unrelated routing component. Nodes v1 and v2 exchange
+/// connected networks over eBGP, with both installed RIBs as guards.
+fn connected_exchange() -> Vec<Input> {
+    use serde_json::json;
+    [1, 2].into_iter().map(|n| {
+        let peer = 3 - n;
+        let name = format!("v{n}");
+        let peer_addr = format!("10.77.0.{peer}");
+        let config = json!({
+            "system":{"host-name":&name},
+            "interfaces":{"ethernet":{
+                "eth0":{"address":[format!("10.77.0.{n}/30")]},
+                "eth1":{"address":[format!("10.77.{n}.1/24")]}
+            }},
+            "protocols":{"bgp":{
+                "system-as":format!("6450{n}"),
+                "parameters":{"router-id":format!("10.77.0.{n}")},
+                "address-family":{"ipv4-unicast":{"redistribute":{"connected":{}}}},
+                "neighbor":{(&peer_addr):{"remote-as":format!("6450{peer}"),"address-family":{"ipv4-unicast":{}}}}
+            }}
+        });
+        let routes = [
+            ("10.77.0.0/30".to_owned(), "connected", None, "eth0"),
+            (format!("10.77.{n}.0/24"), "connected", None, "eth1"),
+            (format!("10.77.{peer}.0/24"), "bgp", Some(peer_addr.as_str()), "eth0")
+        ].into_iter().enumerate().map(|(i,(prefix,proto,via,iface))|RouteRow{
+            vrf:"default".into(), prefix:prefix.as_str().into(), protocol:proto.into(), selected:true,
+            next_hop:via.map(Into::into), interface:Some(iface.into()), kind:None, active:None,
+            span:row_span(&name,"routes","b1",i as u64), distance:via.map(|_|20), metric:None
+        }).collect();
+        let links = ["eth0","eth1"].into_iter().enumerate().map(|(i,port)|LinkRow{
+            interface:port.into(),mac:Some(format!("00:00:5e:00:54:{n}{i}").as_str().into()),
+            admin_up:Some(true),oper_state:Some("UP".into()),parent:None,vlan:None,
+            span:row_span(&name,"links","b2",i as u64)
+        }).collect();
+        let neighbours=vec![NeighbourRow{
+            interface:"eth0".into(),ip:peer_addr.as_str().into(),mac:Some(format!("00:00:5e:00:54:{peer}0").as_str().into()),
+            state:Some("REACHABLE".into()),span:row_span(&name,"neighbours","b3",0)
+        }];
+        let lldp = Some(Ok(vec![rsim_ingest::links::Neighbour{
+            port:"eth0".into(),name:Some(format!("v{peer}")),remote_port:Some("eth0".into()),
+            chassis:None,port_mac:None,span:row_span(&name,"lldp","b4",0)
+        }]));
+        Input::Vyos{file:format!("{name}/config"),name,config:config.to_string().into_bytes(),
+            collected:Collected{routes,links,neighbours,lldp,..Default::default()}}
+    }).collect()
+}
+
+#[test]
+fn mixed_return_paths_survive_bgp_restarts_and_connected_redistribution_withdrawals() {
+    let mut inputs = mixed_triangle();
+    inputs.extend(connected_exchange());
+    let cut = "link-down r1:GigabitEthernet1/0/1";
+    let down = "session-down bgp v1 default 10.77.0.2";
+    let up = "session-up bgp v1 default 10.77.0.2";
+    let withdraw = "link-down v2:eth1";
+    for (edits, diverted, peering, installed) in [
+        (vec![], false, true, true),
+        (vec![down], false, false, false),
+        (vec![down, up], false, true, true),
+        (vec![cut, down], true, false, false),
+        (vec![cut, down, up], true, true, true),
+        (vec![cut, withdraw], true, true, false),
+        (vec![withdraw, cut], true, true, false),
+        (vec![withdraw], false, true, false),
+        (vec![cut, withdraw], true, true, false),
+        (vec![], false, true, true),
+    ] {
+        let layers = edits
+            .iter()
+            .map(|edit| Layer::parse(edit).unwrap())
+            .collect::<Vec<_>>();
+        let (e, held) =
+            delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .unwrap();
+        assert!(held.is_some());
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert_eq!(
+            b.input.sessions.len(),
+            usize::from(peering),
+            "{edits:?} {:?}",
+            b.notes
+        );
+        let installed_on = |node: &str, prefix: &str| {
+            b.installed
+                .get(&(node.into(), "default".into()))
+                .is_some_and(|table| {
+                    table
+                        .routes
+                        .contains_key(&prefix.parse::<Prefix>().unwrap())
+                })
+        };
+        assert_eq!(
+            installed_on("v1", "10.77.2.0/24"),
+            installed,
+            "{edits:?} {:?}",
+            b.notes
+        );
+        assert_eq!(
+            installed_on("v2", "10.77.1.0/24"),
+            peering,
+            "{edits:?} {:?}",
+            b.notes
+        );
+        let t = twin(e);
+        assert_mixed_triangle(&t, diverted);
+        let packet = Header::request(ip("10.77.1.2"), ip("10.77.2.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &packet)
+                    .with_ingress("v1", "eth1")
+                    .without_reply(),
+            )
+            .unwrap();
+        if installed {
+            assert_eq!(path(&a).1, VerdictKind::Deliver, "{edits:?} {:?}", text(&a));
+            assert_eq!(path(&a).0, ["v1", "v2"]);
+        } else {
+            assert_eq!(path(&a).1, VerdictKind::Drop, "{edits:?} {:?}", text(&a));
+            assert_eq!(path(&a).0, ["v1"]);
+            assert!(
+                last_reason(&a).contains("no route"),
+                "{edits:?} {:?}",
+                text(&a)
             );
         }
     }

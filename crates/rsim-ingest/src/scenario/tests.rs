@@ -1197,3 +1197,32 @@ fn an_ospf_database_gap_remains_the_reason_after_a_routing_change() {
     let route = table.get(&p(prefix)).unwrap();
     assert_eq!(route.unknown_reason(), Some(cause));
 }
+
+#[test]
+fn an_unguarded_table_keeps_independent_routes_and_refuses_a_lost_gateway() {
+    let dst = "203.0.113.0/24";
+    for protocol in [RouteProtocol::Isis, RouteProtocol::Bgp] {
+        let route = via(
+            RouteKind::Learned(protocol),
+            "eth2",
+            "198.51.100.2",
+            "collected",
+        );
+        let table = fib(&[(dst, route)]);
+        for (egress, routing, reason) in [
+            ("eth3", false, None),
+            ("eth2", false, Some(GUARD_MISMATCH)),
+            ("eth3", true, Some(NOT_RECOMPUTED)),
+        ] {
+            let down = BTreeSet::from([egress.to_string()]);
+            let after = fallback_for(&table, &down, &layers(), routing);
+            let result = after.get(&p(dst)).unwrap();
+            assert_eq!(result.unknown_reason(), reason);
+            if reason.is_none() {
+                assert_eq!(result.next_hops(), &[hop("eth2", "198.51.100.2")]);
+                assert_eq!(files(&result), ["collected"]);
+                assert_ne!(after.guard(&p(dst)), Some(RibGuardFlag::MatchesCollected));
+            }
+        }
+    }
+}

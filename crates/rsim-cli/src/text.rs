@@ -670,20 +670,63 @@ mod path_summary_tests {
 
     #[test]
     fn path_summaries_keep_all_outcomes_after_a_cut() {
-        let twin = rsim_topologies::fan_stages(11, 2).build().unwrap();
-        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
-        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
-        let mut a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
-        // Keep the listed paths identical while changing the unlisted outcome.
+        use rsim_core::{FunctionId, MatchFields, ObjectId, RulePredicate, SourceSpan};
+        use rsim_functions::{AclMatch, Meta, Rule, RuleAction};
+        use std::sync::Arc;
+
+        // The first leg fans out into 1,024 delivering paths. The other
+        // leg hits an ACL before the fan, on both request and reply.
         for (kind, word) in [
             (VerdictKind::Drop, "drop"),
             (VerdictKind::Unknown, "unknown"),
         ] {
-            a.summary[0].summary =
-                rsim_engine::Summary::DependsOnPath([VerdictKind::Deliver, kind].into());
+            let mut builder = rsim_topologies::fan_stages(11, 2);
+            builder.replace(|f| {
+                if f.id().as_str() != "p0-1" {
+                    return None;
+                }
+                let span = SourceSpan::line("filter", 12);
+                let rule = if kind == VerdictKind::Drop {
+                    Rule::new(
+                        "deny",
+                        RulePredicate::exact(MatchFields::any()),
+                        RuleAction::Deny,
+                    )
+                    .with_span(span)
+                } else {
+                    Rule::unhandled("unread", span)
+                };
+                Some(Arc::new(AclMatch {
+                    meta: Meta::new("p0-1", "r1", &rsim_topologies::generic_router()),
+                    acl: ObjectId::new("filter"),
+                    rules: vec![rule],
+                    default: RuleAction::Permit,
+                    next: FunctionId::new("s1"),
+                    skips_local: false,
+                }))
+            });
+            let twin = builder.build().unwrap();
+            let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+            assert_eq!(a.branches().nth(1024).unwrap().end.verdict.kind(), kind);
             let rendered = AnswerJson::new(&a);
             assert_eq!(rendered.branches_cut.unwrap().listed, 1024);
+            assert_eq!(rendered.branches_cut.unwrap().total, 1025);
+            assert!(
+                rendered
+                    .branches
+                    .iter()
+                    .all(|b| b.verdict.kind == "deliver")
+            );
             assert_eq!(rendered.summary[0].result.verdict_kinds, ["deliver", word]);
+            assert_eq!(rendered.replies.len(), 1024);
+            for (n, record) in rendered.replies.iter().enumerate() {
+                let reply = record.answer.as_ref().unwrap();
+                assert_eq!(reply.branches.len(), if n == 0 { 1024 } else { 0 });
+                assert_eq!(reply.branches_cut.unwrap().total, 1025);
+                assert_eq!(reply.summary[0].result.verdict_kinds, ["deliver", word]);
+            }
             let mut s = String::new();
             answer(&mut s, &rendered, "");
             let line = s.lines().find(|line| line.starts_with("summary ")).unwrap();
