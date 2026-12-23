@@ -1503,6 +1503,8 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
             "form": "full"
         })
     };
+    // The local routes on r2 and r3 terminate at the switches. The
+    // triangle has ARP entries for their LAN hosts but no final link.
     let messages = vec![
         request(1, "server/discover", json!({}), true),
         request(2, "tools/list", json!({}), true),
@@ -1510,19 +1512,31 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
         call(
             4,
             "path_query",
-            query("r1/Ethernet1/3", "203.0.113.74"),
+            query("r1/Ethernet1/3", "203.0.113.65"),
             true,
         ),
         call(
             5,
             "path_query",
-            query("r1/Ethernet1/3", "203.0.113.138"),
+            query("r1/Ethernet1/3", "203.0.113.129"),
             true,
         ),
         call(
             6,
             "path_query",
-            query("r2/Ethernet1/1", "203.0.113.74"),
+            query("r2/Ethernet1/1", "203.0.113.65"),
+            true,
+        ),
+        call(
+            7,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.138"),
+            true,
+        ),
+        call(
+            8,
+            "path_query",
+            query("r1/Ethernet1/3", "203.0.113.74"),
             true,
         ),
     ];
@@ -1546,7 +1560,7 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
     );
     assert!(!result.to_string().contains("private collector detail"));
     let path = |id| &by_id(&r, id)["result"]["structuredContent"];
-    for id in [4, 6] {
+    for id in [4, 6, 8] {
         let v = path(id);
         check_output_in_schema(list, "path_query", v);
         let verdict = &v["answer"]["branches"][0]["verdict"];
@@ -1554,6 +1568,11 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
         assert_eq!(verdict["reason"]["code"], "not_collected", "{v:#}");
     }
     assert_eq!(path_devices(path(4)), ["r1", "r2"]);
+    assert_eq!(path_devices(path(8)), ["r1", "r2"]);
+    assert_eq!(path_devices(path(7)), ["r1", "r3"]);
+    let unlinked = &path(7)["answer"]["branches"][0]["verdict"];
+    assert_eq!(unlinked["kind"], "unknown");
+    assert_eq!(unlinked["reason"]["code"], "no_link");
     assert_eq!(path_devices(path(5)), ["r1", "r3"]);
     assert_eq!(
         path(5)["answer"]["branches"][0]["verdict"]["kind"],
