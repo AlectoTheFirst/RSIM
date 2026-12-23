@@ -941,6 +941,192 @@ fn pool_flood_replay_obeys_the_branch_limit() {
     assert!(answer.replies.is_empty());
 }
 
+#[test]
+fn ecmp_alternatives_with_different_source_nat_share_one_summary_part() {
+    use rsim_core::{AddrField, AlternativeKind, ObjectId};
+    use rsim_functions::{DeviceDelivery, NatAction, PortTranslation, Rule, SourceNat};
+
+    // Two links to one server loopback. Each link has its own fixed
+    // source translation and the server replies on that connected subnet.
+    let mut b = TwinBuilder::new();
+    let r = Dev::new("r", generic_router());
+    let s = Dev::new("s", generic_router());
+    b.add(r.ingress("lan", "vrf", 1));
+    add_host(&mut b, endpoint("client", "192.0.2.1", r.id("in/lan")));
+    let mut rules = Vec::new();
+    for (port, addr) in [("a", "198.51.100.1"), ("b", "198.51.100.5")] {
+        b.add(r.ingress(port, "vrf", 2));
+        b.add(s.ingress(port, "vrf", 2));
+        b.add(r.egress(
+            port,
+            EgressMode::Routed,
+            Some((&format!("s/in/{port}"), None)),
+            10,
+        ));
+        b.add(s.egress(
+            port,
+            EgressMode::Routed,
+            Some((&format!("r/in/{port}"), None)),
+            10,
+        ));
+        rules.push((
+            Some(BTreeSet::from([InterfaceId::new(port)])),
+            Rule::new(
+                port,
+                RulePredicate::exact(m_src_dst(&["192.0.2.0/24"], &[])),
+                NatAction::Translate {
+                    addr: ip(addr),
+                    port: PortTranslation::Preserve,
+                },
+            ),
+        ));
+    }
+    b.add(r.vrf(&[], "session-lookup", 3));
+    b.add(r.session_lookup("route"));
+    b.add(r.routes(
+        "default",
+        &[
+            (
+                "203.0.113.1/32",
+                RouteKind::Static,
+                &[
+                    ("a", Some("198.51.100.2"), "snat"),
+                    ("b", Some("198.51.100.6"), "snat"),
+                ],
+            ),
+            (
+                "192.0.2.0/24",
+                RouteKind::Connected,
+                &[("lan", None, "nexthop")],
+            ),
+        ],
+        4,
+    ));
+    b.add(SourceNat::new(
+        r.meta("snat", 6, 7),
+        ObjectId::new("uplinks"),
+        rules,
+        r.id("session-commit"),
+    ));
+    b.add(r.session_commit("nexthop"));
+    b.add(r.nexthop(
+        &[
+            ("198.51.100.2", "a", Target::Link("s")),
+            ("198.51.100.6", "b", Target::Link("s")),
+            ("192.0.2.1", "lan", Target::Endpoint("client")),
+        ],
+        &["a", "b", "lan"],
+        9,
+    ));
+    b.add(r.egress("lan", EgressMode::Routed, None, 11));
+    b.add(s.vrf(&[], "route", 3));
+    let mut route = s.routes(
+        "default",
+        &[
+            ("203.0.113.1/32", RouteKind::Local, &[]),
+            (
+                "198.51.100.0/30",
+                RouteKind::Connected,
+                &[("a", None, "nexthop")],
+            ),
+            (
+                "198.51.100.4/30",
+                RouteKind::Connected,
+                &[("b", None, "nexthop")],
+            ),
+        ],
+        4,
+    );
+    route.local = Some(s.id("deliver"));
+    b.add(route);
+    b.add(DeviceDelivery {
+        meta: s.meta("deliver", 7, 7),
+    });
+    b.add(s.nexthop(
+        &[
+            ("198.51.100.1", "a", Target::Link("r")),
+            ("198.51.100.5", "b", Target::Link("r")),
+        ],
+        &["a", "b"],
+        9,
+    ));
+    let t = b.build().unwrap();
+    let arena = t.arena(None);
+    let request = udp("192.0.2.1", 40000, "203.0.113.1", 53);
+    let dns = PacketSet::single(&arena, &request);
+    let other = PacketSet::single(&arena, &udp("192.0.2.1", 40000, "203.0.113.2", 53));
+    for check_contract in [true, false] {
+        let exec = Executor::with_options(
+            &t,
+            ExecOptions {
+                check_contract,
+                ..ExecOptions::default()
+            },
+        );
+        let mixed = exec
+            .run(&Query::set(dns.union(&other)).with_ingress("r", "lan"))
+            .unwrap();
+        let single = exec
+            .run(&Query::path(&t, &request).with_ingress("r", "lan"))
+            .unwrap();
+        assert_eq!(
+            single.verdict(),
+            Some(&Verdict::Deliver(Destination::Device("s".into())))
+        );
+        assert_eq!(mixed.summary.len(), 2);
+        assert!(mixed.summary.iter().any(
+            |p| p.packets.copy_to(&arena) == dns && Some(&p.summary) == single.single_summary()
+        ));
+        assert!(mixed.summary.iter().any(|p| p.packets.copy_to(&arena) == other && matches!(&p.summary, Summary::Same(Verdict::Drop(reason)) if reason.code == ReasonCode::NoRoute)));
+        for answer in [&mixed, &single] {
+            let mut seen = BTreeSet::new();
+            for branch in answer
+                .branches()
+                .filter(|b| b.packets.project_original().copy_to(&arena) == dns)
+            {
+                assert!(branch.steps.iter().any(|step| {
+                    step.alternative
+                        .as_ref()
+                        .is_some_and(|a| a.kind == AlternativeKind::Choice && a.count == 2)
+                }));
+                let src = branch.packets.single_address(AddrField::Src).unwrap();
+                assert!(seen.insert(src));
+                let port = if src == ip("198.51.100.1") { "a" } else { "b" };
+                assert!(
+                    branch
+                        .steps
+                        .iter()
+                        .any(|step| step.function == r.id(&format!("out/{port}")))
+                );
+                let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+                    panic!("no reply via {port}");
+                };
+                assert_eq!(reply.verdict(), Some(&deliver("client")));
+                let back = reply.branches().next().unwrap();
+                assert!(
+                    back.steps
+                        .iter()
+                        .any(|step| step.function == r.id(&format!("in/{port}")))
+                );
+                assert!(
+                    back.steps
+                        .iter()
+                        .any(|step| step.reason.code == ReasonCode::SessionMatched)
+                );
+                let pair = back.packets.witness().unwrap();
+                assert_eq!(pair.current.src_ip, FieldValue::Known(ip("203.0.113.1")));
+                assert_eq!(pair.current.dst_ip, FieldValue::Known(ip("192.0.2.1")));
+                assert_eq!(pair.current.src_port, FieldValue::Known(53));
+                assert_eq!(pair.current.dst_port, FieldValue::Known(40000));
+            }
+            assert_eq!(
+                seen,
+                BTreeSet::from([ip("198.51.100.1"), ip("198.51.100.5")])
+            );
+        }
+    }
+}
+
 fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
     use rsim_core::ObjectId;
     use rsim_functions::{
