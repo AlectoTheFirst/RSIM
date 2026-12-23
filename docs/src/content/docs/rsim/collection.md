@@ -11,7 +11,7 @@ rsim-collect --env <env file> --data <data folder> run --repeat
 
 The env file has one `KEY=VALUE` on each line. The doc comment of `crates/rsim-collect/src/bin/rsim-collect.rs` lists each key. Keep the env file and the data folder outside the repository.
 
-If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `old` when the collector keeps an earlier complete route table. Without a complete table, the status is `partial`. The twin uses the readable rows and returns `Unknown` for lookups that depend on the unreadable paths.
+If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `partial` even after a complete read. The twin uses the readable rows and returns `Unknown` for lookups that depend on the unreadable paths.
 
 ## Vendor environment keys
 

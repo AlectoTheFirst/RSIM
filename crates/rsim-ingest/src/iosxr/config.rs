@@ -781,6 +781,7 @@ fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
+        fragment_default: None,
         unreadable: Vec::new(),
         lines: lines_of(s),
     };

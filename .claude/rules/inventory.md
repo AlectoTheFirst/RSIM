@@ -42,6 +42,8 @@ A device with the collection mode `manual` is never due by its interval: `POST /
 
 `rsim-api/src/inventory.rs` holds the routes `/v1/inventory`: `GET /v1/inventory/vendors`, the vendors of `rsim_inventory::COLLECTOR_VENDORS` with their transport, which needs no database and which a test of `rsim-collect` compares with `Vendor::ALL`, the GET routes of the inventory, the groups, the devices with the settings resolved, the SSH pins of the newest snapshot of the store, the credentials, the routes, the jump hosts, the bindings and the audit log, and the PUT and DELETE routes, which write with the actor `rsim-api`. The PUT body of a credential (`CredentialPut`) can hold the secret of a managed credential, which the server seals with the key of the env key `RSIM_SECRET_KEY`, in the environment or in the env file of `--env`, and no answer and no audit record gives back; a managed credential with no secret in the body keeps its stored secret when the kind stays, a new secret increases `secret_revision`, and with no key the server refuses a secret with 409 `no_secret_key`. `GET /v1/inventory/secret-key` gives whether the server has a key, with no id. Their OpenAPI scope is `rsim.inventory.write`. The SQL tests use a new schema for each test, from `rsim_inventory::test_database`.
 
+Migration 0019 stores long query arguments in the long_queries table. A 64 MiB limit applies across all API processes. Writes leave the inventory version and audit log alone.
+
 ## Commands
 
 | Task | Command |

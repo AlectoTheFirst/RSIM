@@ -677,6 +677,14 @@ pub fn read(
         .root("route_table")
         .filter(|r| r.v.get("subnets").is_some_and(|s| s.is_array()))
         .map(|r| overlay(r, &by_numeric, &segments));
+    if let Some(table) = &overlay
+        && table.counts.no_prefix > 0
+    {
+        notes.push(format!(
+            "route_table: {} records without a readable prefix",
+            table.counts.no_prefix
+        ));
+    }
     Enterprise {
         logical_id: enterprise.to_string(),
         store_device: store_device.to_string(),

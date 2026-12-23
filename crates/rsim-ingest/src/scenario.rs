@@ -98,6 +98,8 @@ pub(crate) struct StpPorts {
     pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Surviving ports toward another bridge, including newly linked access ports.
     pub(crate) transit: BTreeSet<String>,
+    /// A member loss makes the observed automatic cost obsolete.
+    pub(crate) reduced: BTreeSet<String>,
     /// Validated bridge links which disappeared from the new component.
     pub(crate) removed: BTreeSet<(u16, String)>,
 }
@@ -107,8 +109,20 @@ impl StpChange {
         Arc::make_mut(self.ports.get_or_insert_with(Default::default))
     }
 
+    pub(crate) fn reduced(&self, port: &str) -> bool {
+        self.ports
+            .as_ref()
+            .is_some_and(|p| p.reduced.contains(port))
+    }
+
     pub(crate) fn tree(&self, vlan: u16) -> Option<&crate::stp::ResultTree> {
         self.ports.as_ref()?.trees.get(&vlan)
+    }
+
+    /// The VLAN and first participating bridge identify a validated component.
+    pub(crate) fn island(&self, vlan: u16) -> Option<(u16, String)> {
+        let tree = self.tree(vlan)?.as_ref().ok()?;
+        Some((vlan, tree.costs.keys().next()?.clone()))
     }
 
     pub fn has(&self, vlan: u16) -> bool {
@@ -292,8 +306,7 @@ pub struct DeviceScenario {
     pub far: BTreeSet<String>,
     /// The spans of the layers of the scenario.
     pub spans: Vec<SourceSpan>,
-    /// The port channels of the device with a member that a layer takes
-    /// down and a member that stays up, and the far ends of their links.
+    /// The interfaces whose OSPF cost depends on a channel with fewer members.
     pub uncertain: BTreeSet<String>,
     /// The VLANs whose spanning tree the layers change.
     pub stp: StpChange,
@@ -603,10 +616,9 @@ impl Steady {
 /// of which it is a sub-interface.
 pub fn is_down(down: &BTreeSet<String>, name: &str) -> bool {
     down.contains(name)
-        || down.iter().any(|d| {
-            name.strip_prefix(d.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-        })
+        || name
+            .match_indices('.')
+            .any(|(i, _)| down.contains(&name[..i]))
 }
 
 /// Sets each OSPF interface of the config that is down to not up.

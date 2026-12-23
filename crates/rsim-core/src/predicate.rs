@@ -761,18 +761,18 @@ impl Match {
 
 /// A predicate with match bounds: the definite match set `M-` and the upper
 /// match bound `M+`. For a fully known predicate the two are equal and
-/// the predicate is `Exact`. The equality and the order of 2 predicates are
-/// those of their pairs of definite and upper match.
+/// the predicate is `Exact`. A bounded predicate may also have an unsupported
+/// match option. It affects the reported reason when the bounds matter.
 #[derive(Clone, Debug)]
 pub enum RulePredicate {
     Exact(Match),
     /// The definite match and the upper match, which differ.
-    Bounded(Box<(Match, Match)>),
+    Bounded(Box<(Match, Match, Option<Box<str>>)>),
 }
 
 impl PartialEq for RulePredicate {
     fn eq(&self, other: &Self) -> bool {
-        (self.definite(), self.upper()) == (other.definite(), other.upper())
+        self.key() == other.key()
     }
 }
 
@@ -780,7 +780,7 @@ impl Eq for RulePredicate {}
 
 impl Ord for RulePredicate {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.definite(), self.upper()).cmp(&(other.definite(), other.upper()))
+        self.key().cmp(&other.key())
     }
 }
 
@@ -794,10 +794,30 @@ impl std::hash::Hash for RulePredicate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.definite().hash(state);
         self.upper().hash(state);
+        self.unsupported_option().hash(state);
     }
 }
 
 impl RulePredicate {
+    fn key(&self) -> (&Match, &Match, Option<&str>) {
+        (self.definite(), self.upper(), self.unsupported_option())
+    }
+
+    /// The option responsible for the gap between the bounds, if any.
+    pub fn unsupported_option(&self) -> Option<&str> {
+        match self {
+            Self::Bounded(bounds) => bounds.2.as_deref(),
+            Self::Exact(_) => None,
+        }
+    }
+
+    pub fn with_unsupported_option(mut self, option: String) -> Self {
+        if let Self::Bounded(bounds) = &mut self {
+            bounds.2 = Some(option.into_boxed_str());
+        }
+        self
+    }
+
     pub fn exact(m: impl Into<Match>) -> Self {
         RulePredicate::Exact(m.into())
     }
@@ -810,7 +830,7 @@ impl RulePredicate {
         if definite == upper {
             RulePredicate::Exact(definite)
         } else {
-            RulePredicate::Bounded(Box::new((definite, upper)))
+            RulePredicate::Bounded(Box::new((definite, upper, None)))
         }
     }
 

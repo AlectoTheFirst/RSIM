@@ -57,7 +57,7 @@ Section 18 of `../rsim-project/BUILD_BRIEF.md` defines layer 2.
 - The layer 2 fields of the packet and the flood copy are core types.
 - A bridge domain is one flood domain. Do not use the VLAN number as its identity.
 - A flood is a replication. The rule for a forwarding choice does not apply to it. Section 7 gives its verdict rule.
-- The MAC table, the ARP table, the port state and the client attachment are collected state from the snapshot store. Do not calculate spanning tree.
+- The MAC table, the ARP table, the port state and the client attachment are collected state from the snapshot store. Scenario builds recompute stable spanning tree roles for affected VLANs when the collected evidence validates the base tree.
 
 ### Design constraints
 

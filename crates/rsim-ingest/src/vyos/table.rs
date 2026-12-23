@@ -477,6 +477,11 @@ pub fn table(tables: &RouteTables) -> Table {
     ];
     for rule in rules {
         for (opt, state, reach) in RULE_OPTIONS {
+            if (opt.starts_with("translation") && !rule.starts_with("nat/"))
+                || (opt.starts_with("icmp") && rule.starts_with("firewall/ipv6/"))
+            {
+                continue;
+            }
             t.push(&format!("{rule}/{opt}"), *state, *reach);
         }
     }

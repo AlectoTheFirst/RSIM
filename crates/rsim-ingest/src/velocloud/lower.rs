@@ -2239,7 +2239,8 @@ impl<'a> L<'a> {
 
     /// The inbound rules of the firewall: port forwarding and 1:1 NAT of
     /// the packets with no VCMP encapsulation, into the Global Segment. With
-    /// no inbound rule, the packets are for the edge.
+    /// no inbound rule, the packets are for the edge. An enabled firewall
+    /// denies a new packet that misses every configured inbound rule.
     fn inbound(&mut self) -> Option<FunctionId> {
         let e = self.e;
         let global = e.segments.iter().find(|s| s.global)?;
@@ -2296,6 +2297,17 @@ impl<'a> L<'a> {
         }
         if rules.is_empty() {
             return None;
+        }
+        if matches!(&e.firewall, Policy::Read(fw) if fw.enabled != Some(false)) {
+            rules.push(
+                FRule::new(
+                    "inbound default",
+                    RulePredicate::exact(Match::any()),
+                    super::profile::INBOUND_DEFAULT,
+                )
+                .with_span(e.span.clone()),
+            );
+            scopes.push(None);
         }
         let meta = self.meta("inbound/vrf", self.span());
         self.add(VrfSelection {

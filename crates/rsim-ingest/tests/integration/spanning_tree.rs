@@ -499,6 +499,162 @@ fn blocked_end(pair: &Pair, blocked: &str) {
 }
 
 #[test]
+fn an_svi_loses_its_ospf_peer_when_the_bridge_splits() {
+    let mut inputs = snapshot("rapid-pvst");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if !matches!(name.as_str(), "a" | "r" | "c") {
+            continue;
+        }
+        let id = hardware(name);
+        config.extend_from_slice(format!("interface Vlan10\n ip address 198.51.100.{id} 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!\nrouter ospf 1\n router-id 198.51.100.{id}\n!\n").as_bytes());
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(format!("Vlan10 is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+    }
+    let link = |id| Layer::parse(&format!("link-down a:{}", port(id))).unwrap();
+    let build = |layers: &[Layer]| {
+        delta::assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), layers)
+            .unwrap()
+    };
+    let has_peer = |e: &estate::Estate, name: &str| {
+        e.control
+            .adjacencies
+            .iter()
+            .any(|a| a.device == name && a.interface == "Vlan10")
+    };
+    let active =
+        |e: &estate::Estate, name: &str| e.ospf_active.contains(&(name.into(), "Vlan10".into()));
+    let base = estate::assemble(inputs.clone());
+    assert!(has_peer(&base, "r"));
+    let lost = build(&[link(3)]);
+    assert!(!active(&lost, "r"));
+    assert!(!has_peer(&lost, "r"));
+    assert!(has_peer(&lost, "a"));
+    let alternate = build(&[link(5)]);
+    assert!(has_peer(&alternate, "c"));
+    let split = build(&[link(5), link(4)]);
+    assert!(active(&split, "c"));
+    assert!(!has_peer(&split, "c"));
+    assert!(has_peer(&split, "a"));
+    assert!(has_peer(&split, "r"));
+}
+
+#[test]
+fn bgp_transport_follows_the_surviving_svi_bridge_path() {
+    use rsim_ingest::control::SessionState;
+
+    let mut inputs = snapshot("rapid-pvst");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let peer = match name.as_str() {
+            "a" => hardware("c"),
+            "c" => hardware("a"),
+            _ => continue,
+        };
+        let id = hardware(name);
+        config.extend_from_slice(
+            format!(
+                "interface Vlan10
+ ip address 198.51.100.{id} 255.255.255.0
+ no shutdown
+!
+router bgp 64501
+ bgp router-id 198.51.100.{id}
+ neighbor 198.51.100.{peer} remote-as 64501
+ neighbor 198.51.100.{peer} update-source Vlan10
+!
+"
+            )
+            .as_bytes(),
+        );
+        sections.get_mut("interfaces").unwrap().0.extend_from_slice(
+            format!(
+                "Vlan10 is up, line protocol is up (connected)
+  Hardware is EtherSVI, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            )
+            .as_bytes(),
+        );
+        let rib = format!(
+            "Gateway of last resort is not set
+
+C        198.51.100.0/24 is directly connected, Vlan10
+L        198.51.100.{id}/32 is directly connected, Vlan10
+"
+        );
+        sections.insert(
+            "rib_global".into(),
+            (rib.into_bytes(), format!("{name}/rib_global")),
+        );
+    }
+    let link = |id| Layer::parse(&format!("link-down a:{}", port(id))).unwrap();
+    let build = |inputs: &[Input], layers: &[Layer]| {
+        let (after, reused) =
+            delta::held_scenario(inputs.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert!(reused.is_some());
+        after
+    };
+    let sessions = |e: &estate::Estate| e.bgp_routing.as_ref().unwrap().input.sessions.len();
+    let base = estate::assemble(inputs.clone());
+    assert_eq!(sessions(&base), 1);
+    let alternate = build(&inputs, &[link(5)]);
+    assert_eq!(sessions(&alternate), 1);
+    assert!(alternate.control.sessions.iter().all(|s| !s.layer));
+
+    let cut = [link(5), link(4)];
+    let split = build(&inputs, &cut);
+    assert_eq!(sessions(&split), 0);
+    assert_eq!(split.control.sessions.len(), 2);
+    for peer in &split.control.sessions {
+        assert_eq!(peer.state, SessionState::Down);
+        assert!(peer.cause.contains("separate bridge components"));
+    }
+    assert_eq!(sessions(&build(&inputs, &[link(5)])), 1);
+
+    for input in &mut inputs {
+        if let Input::Iosxe { name, sections, .. } = input
+            && name == "c"
+        {
+            sections.remove("spanning_tree");
+        }
+    }
+    let uncertain = build(&inputs, &cut);
+    assert_eq!(uncertain.control.sessions.len(), 2);
+    for peer in &uncertain.control.sessions {
+        assert_eq!(peer.state, SessionState::Unknown);
+        assert!(peer.cause.contains("bridge path"));
+    }
+    assert!(
+        uncertain
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .gaps
+            .values()
+            .flatten()
+            .any(|gap| gap.contains("bridge path"))
+    );
+}
+
+#[test]
 fn loss_of_root_blocks_a_to_c_and_opens_c_to_b() {
     let build = fixture();
     let original = build(&[], false).path(11, 13);
@@ -930,6 +1086,40 @@ fn channel_inputs(observed: bool) -> Vec<Input> {
         }
     }
     inputs
+}
+
+#[test]
+fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
+    let mut inputs = channel_inputs(true);
+    for input in &mut inputs {
+        if let Input::Iosxe { config, .. } = input {
+            *config = std::str::from_utf8(config)
+                .unwrap()
+                .replace(" spanning-tree vlan 10 cost 4\n", "")
+                .into_bytes();
+        }
+    }
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let after = build_on(inputs, false)(&[loss], false);
+    no_delivery(&after.path(11, 13), VerdictKind::Unknown);
+    after.controls(false);
+}
+
+#[test]
+fn a_member_loss_preserves_the_tree_with_an_explicit_channel_cost() {
+    let inputs = channel_inputs(true);
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let (after, _) =
+        delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[loss]).unwrap();
+    assert_eq!(after.spanning_tree.validated, 0);
+    assert_eq!(after.spanning_tree.unresolved, 0);
+    let twin = with_clients(after.builder, false);
+    let h = Header::request(addr(11), addr(13), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let answer = Executor::new(&twin).run(&Query::path(&twin, &h)).unwrap();
+    round_trip(&answer, 11, 13, &["a/mac", "c/mac"], &["c/mac", "a/mac"]);
 }
 
 #[test]

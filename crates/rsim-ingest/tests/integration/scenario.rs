@@ -221,6 +221,46 @@ fn the_base_guard_matches_each_collected_route_but_the_bgp_route() {
 }
 
 #[test]
+fn cutting_the_only_trunk_removes_the_svi_route_and_adjacency() {
+    let mut devices = triangle::devices(false);
+    for (index, d) in devices.iter_mut().take(2).enumerate() {
+        d.config = d.config.replacen("interface Ethernet1/1\n  no switchport\n",
+            "feature interface-vlan\nvlan 100\ninterface Ethernet1/1\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 100\n  no shutdown\ninterface Vlan100\n", 1);
+        d.links
+            .push(("Vlan100".into(), triangle::mac(index + 1, 4)));
+        for row in &mut d.routes {
+            if row.3.as_deref() == Some("Ethernet1/1") {
+                row.3 = Some("Vlan100".into());
+            }
+        }
+        for row in &mut d.arp {
+            if row.0 == "Ethernet1/1" {
+                row.0 = "Vlan100".into();
+            }
+        }
+    }
+    let inputs = inputs_of(devices);
+    let svi = |e: &Estate| {
+        e.control
+            .adjacencies
+            .iter()
+            .any(|a| a.interface == "Vlan100")
+    };
+    assert!(svi(&assemble(inputs.clone())));
+    let after = assemble_scenario(
+        inputs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers(&["r1:Ethernet1/1"]),
+    )
+    .unwrap();
+    assert!(!svi(&after));
+    let answer = run(&twin(after), "203.0.113.74");
+    assert_eq!(path(&answer).0, ["r1", "r3", "r2"], "{:#?}", text(&answer));
+    assert_eq!(last_reason(&answer), LAN_EGRESS);
+}
+
+#[test]
 fn a_link_down_moves_the_path_to_the_other_link_and_the_trace_names_the_layer() {
     let base = twin(assemble(inputs(false)));
     let a = run(&base, "203.0.113.74");
@@ -416,6 +456,32 @@ fn a_device_down_layer_removes_the_routes_through_the_device() {
         scenario_of(&["device-down r9"]).err().as_deref(),
         Some("device-down r9: no device r9 in the twin")
     );
+}
+
+#[test]
+fn an_operationally_down_link_has_no_ospf_adjacency() {
+    let mut devices = inputs(false);
+    let link = ("r1".to_string(), "Ethernet1/1".to_string());
+    assert!(assemble(devices.clone()).ospf_active.contains(&link));
+    for input in devices.iter_mut().take(2) {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        let row = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+            {"interface":"Ethernet1/1","state":"down","admin_state":"up"}
+        ]}});
+        sections.insert(
+            "interfaces".into(),
+            (row.to_string().into_bytes(), format!("{name}/interfaces")),
+        );
+    }
+    let base = assemble(devices);
+    assert!(!base.ospf_active.contains(&link));
+    assert!(
+        base.ospf_active
+            .contains(&("r1".into(), "Ethernet1/2".into()))
+    );
+    assert!(base.ospf_contradicted.is_empty());
 }
 
 #[test]
@@ -1830,6 +1896,52 @@ fn a_link_down_on_one_of_2_members_of_a_port_channel_keeps_the_channel_up_with_d
     let a = run(&t, "203.0.113.74");
     assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
     assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+}
+
+#[test]
+fn one_member_loss_invalidates_a_bandwidth_based_ospf_cost() {
+    let mut inputs = lag_inputs(&[1, 4]);
+    for input in inputs.iter_mut().take(2) {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replacen("  ip ospf cost 10\n", "", 1)
+            .into_bytes();
+        let row = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+            {"interface":"port-channel1","svi_bw":4_000_000,"state":"up","admin_state":"up"}
+        ]}});
+        sections.insert(
+            "interfaces".into(),
+            (row.to_string().into_bytes(), format!("{name}/interfaces")),
+        );
+    }
+    assert_eq!(
+        path(&run(&twin(assemble(inputs.clone())), "203.0.113.74")).0,
+        ["r1", "r2"]
+    );
+    let after = assemble_scenario(
+        inputs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers(&["r1:Ethernet1/4"]),
+    )
+    .unwrap();
+    let answer = run(&twin(after), "203.0.113.74");
+    assert_eq!(
+        path(&answer).1,
+        VerdictKind::Unknown,
+        "{:#?}",
+        text(&answer)
+    );
+    assert_ne!(last_reason(&answer), LAN_EGRESS);
 }
 
 #[test]

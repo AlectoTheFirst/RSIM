@@ -383,6 +383,10 @@ pub(crate) fn place_unreadable(acl: &mut nxos::config::Acl) {
                 destination_port: PortSpec::Any,
                 icmp: None,
                 established: false,
+                permit_later: false,
+                fragments: false,
+                dscp: None,
+                tcp_flags: Vec::new(),
                 unhandled: Vec::new(),
                 other: vec![format!("entry not read: {text}")],
                 lines: acl.lines,
@@ -1174,11 +1178,10 @@ pub(crate) fn routed_summary(
         }
         sum.l3.insert(i.name.to_string(), vlans);
     }
-    for n in [&st.lldp, &st.cdp] {
-        if n.is_some() {
-            sum.neighbour_section = true;
-        }
+    for (protocol, n) in [("lldp", &st.lldp), ("cdp", &st.cdp)] {
         if let Some(Ok(rows)) = n {
+            sum.neighbour_section = true;
+            sum.neighbour_protocols.insert(protocol);
             sum.neighbours.extend(rows.iter().cloned());
         }
     }

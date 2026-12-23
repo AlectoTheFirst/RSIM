@@ -1,6 +1,6 @@
 # Status
 
-`../rsim-project/specs/twin/steps.md` gives the steps. `../rsim-project/specs/roadmap.md` gives the order.
+`../rsim-project/BUILD_BRIEF.md` section 13 gives the steps. `../rsim-project/roadmap.md` gives the order.
 
 | Step | State |
 |---|---|

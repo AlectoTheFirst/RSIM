@@ -315,6 +315,35 @@ fn the_coverage_names_the_unhandled_rule_option() {
 }
 
 #[test]
+fn the_coverage_marks_translation_outside_nat_as_unhandled() {
+    let config = edited(|v| {
+        put(
+            v,
+            &[
+                "firewall",
+                "ipv4",
+                "name",
+                "GUEST-LAN",
+                "rule",
+                "10",
+                "translation",
+            ],
+            serde_json::json!({"port":"8080"}),
+        );
+    });
+    let doc = read_json(&config).unwrap();
+    let cov = classify(
+        &doc,
+        &vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc))),
+    );
+    assert!(
+        cov.ranked()
+            .iter()
+            .any(|r| r.0.starts_with("firewall/ipv4/name/*/rule/*/translation"))
+    );
+}
+
+#[test]
 fn the_handlers_give_typed_structures() {
     let cfg = vyos::read(&read_json(CONFIG).unwrap());
     let names: Vec<&str> = cfg.interfaces.iter().map(|i| i.name.as_str()).collect();
@@ -2562,7 +2591,7 @@ mod twin {
     }
 
     #[test]
-    fn an_unsupported_dnat_port_only_gates_the_matching_packets() {
+    fn a_fixed_dnat_port_translates_only_the_matching_packets() {
         let config = edited(|v| {
             put(
                 v,
@@ -2575,13 +2604,103 @@ mod twin {
             );
         });
         let (t, _) = build_from(&config);
-        for (iface, packet, unknown) in [
+        for (iface, packet, translated) in [
             ("pppoe0", tcp("203.0.113.99", "203.0.113.10", 443), true),
             ("pppoe0", tcp("203.0.113.99", "203.0.113.10", 80), false),
             ("pppoe0", udp("203.0.113.99", "203.0.113.10", 53), false),
             ("eth0.110", tcp("192.0.2.70", "203.0.113.10", 443), false),
         ] {
-            assert_eq!(step(&run(&t, iface, packet), "r1/dnat").2, unknown);
+            let answer = run(&t, iface, packet.clone());
+            let branch = answer.branches().next().unwrap();
+            let dnat = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/dnat")
+                .unwrap();
+            let output = dnat.output.witness().unwrap().current;
+            if translated {
+                assert_eq!(dnat.reason.code, ReasonCode::Translated);
+                assert_eq!(output.dst_ip, FieldValue::Known(ip("192.0.2.50")));
+                assert_eq!(output.dst_port, FieldValue::Known(8443));
+            } else {
+                assert_eq!(dnat.reason.code, ReasonCode::NotTranslated);
+                assert_eq!(output.dst_ip, packet.dst_ip);
+                assert_eq!(output.dst_port, packet.dst_port);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dnat_port_range_is_uncertain_only_for_matching_packets() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["nat", "destination", "rule", "20"],
+                serde_json::json!({
+                    "protocol": "tcp", "destination": {"port":"443"},
+                    "translation":{"address":"192.0.2.50","port":"8443-8444"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        for (port, expected) in [
+            (443, ReasonCode::UnhandledStanza),
+            (80, ReasonCode::NotTranslated),
+        ] {
+            let a = run(&t, "pppoe0", tcp("203.0.113.99", "203.0.113.10", port));
+            assert_eq!(step(&a, "r1/dnat").1, expected);
+        }
+    }
+
+    #[test]
+    fn a_dnat_prefix_keeps_the_host_bits() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["nat", "destination", "rule", "20"],
+                serde_json::json!({
+                    "destination": {"address":"203.0.113.0/26"},
+                    "inbound-interface":{"name":"pppoe0"},
+                    "translation":{"address":"192.0.2.0/26"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "pppoe0", tcp("198.51.100.1", "203.0.113.10", 443));
+        assert_eq!(a.branches().count(), 1);
+        assert_eq!(dnat_dst(&a), FieldValue::Known(ip("192.0.2.10")));
+        let outside = run(&t, "pppoe0", tcp("198.51.100.1", "203.0.113.64", 443));
+        assert_eq!(dnat_dst(&outside), FieldValue::Known(ip("203.0.113.64")));
+    }
+
+    #[test]
+    fn the_icmp_type_name_selects_only_the_named_type() {
+        let config = edited(|v| {
+            v["firewall"]["global-options"]["state-policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove("invalid");
+            put(
+                v,
+                &[
+                    "firewall",
+                    "ipv4",
+                    "name",
+                    "GUEST-LAN",
+                    "rule",
+                    "20",
+                    "icmp",
+                ],
+                serde_json::json!({"type-name":"echo-request"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        for (ty, expected) in [(8, ReasonCode::Permitted), (0, ReasonCode::Denied)] {
+            let mut h = Header::request(ip("192.0.2.70"), ip("192.0.2.51"), rsim_core::PROTO_ICMP);
+            h.icmp_type = FieldValue::Known(ty);
+            h.icmp_code = FieldValue::Known(0);
+            let a = run(&t, "eth0.110", h);
+            assert_eq!(step(&a, "r1/policy").1, expected);
         }
     }
 
@@ -3652,6 +3771,62 @@ mod twin {
         let (t, _) = build_from(&config);
         let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
         assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_dynamic_default_requires_the_route_table_of_its_family() {
+        use serde_json::json;
+        for (wan, v6) in [
+            (json!({"address":"dhcp"}), false),
+            (json!({"address":"dhcpv6"}), true),
+            (json!({"ipv6":{"address":{"autoconf":{}}}}), true),
+        ] {
+            let config = json!({"interfaces":{"ethernet":{
+                "eth0":wan,
+                "eth1":{"address":["192.0.2.1/24","2001:db8:1::1/64"]}
+            }}})
+            .to_string();
+            let col = Collected::default();
+            let (t, _) = build_with(config.as_bytes(), &col);
+            for (family, src, dst) in [
+                (false, "192.0.2.10", "203.0.113.5"),
+                (true, "2001:db8:1::10", "2001:db8:2::5"),
+            ] {
+                let a = run(&t, "eth1", tcp(src, dst, 443));
+                assert_eq!(
+                    step(&a, "r1/route").1,
+                    if family == v6 {
+                        ReasonCode::NotCollected
+                    } else {
+                        ReasonCode::NoRoute
+                    }
+                );
+            }
+            let connected = run(&t, "eth1", tcp("192.0.2.10", "192.0.2.20", 443));
+            assert!(!step(&connected, "r1/route").2);
+            let mut fresh = col;
+            fresh.route_vrfs.insert("default".into());
+            fresh.route_vrfs_ipv6.insert("default".into());
+            let (t, _) = build_with(config.as_bytes(), &fresh);
+            let a = run(&t, "eth1", tcp("192.0.2.10", "203.0.113.5", 443));
+            assert_eq!(step(&a, "r1/route").1, ReasonCode::NoRoute);
+        }
+    }
+
+    #[test]
+    fn pppoe_needs_the_missing_family_even_when_the_other_family_is_fresh() {
+        let config = edited(|v| {
+            v["protocols"].as_object_mut().unwrap().remove("bgp");
+        });
+        let mut col = collected();
+        col.routes.clear();
+        col.route_vrfs_ipv6.insert("default".into());
+        let (t, _) = build_with(&config, &col);
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.51.100.99", 443));
+        assert_eq!(step(&a, "r1/route").1, ReasonCode::NotCollected);
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.51.100.99", 443));
+        assert_eq!(step(&a, "r1/route").1, ReasonCode::Routed);
     }
 
     #[test]

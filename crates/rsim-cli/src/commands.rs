@@ -120,9 +120,25 @@ pub struct LayerOptions {
 /// [`load_with`], or the twin of the newest revision of the named
 /// scenario. It writes nothing.
 pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, QueryError> {
-    let Some(name) = &layers.scenario else {
-        return load_with(topology, &layers.down);
+    load_query_twin(topology, layers, &[])
+}
+
+/// Apply the owner marks only to the twin of this CLI query.
+pub fn load_query_twin(
+    topology: &str,
+    options: &LayerOptions,
+    edges: &[String],
+) -> Result<Loaded, QueryError> {
+    let Some(name) = &options.scenario else {
+        if edges.is_empty() {
+            return load_with(topology, &options.down);
+        }
+        let folder = topology
+            .strip_prefix(STORE_PREFIX)
+            .ok_or_else(|| QueryError::new(ErrorCode::InvalidQuery, "--edge needs a store twin"))?;
+        return load_layers(folder, None, &layers(&options.down)?, None, edges);
     };
+    let layers = options;
     let invalid = |d: String| QueryError::new(ErrorCode::InvalidQuery, d);
     if !layers.down.is_empty() {
         return Err(invalid("a command takes --down or --scenario".into()));
@@ -136,7 +152,14 @@ pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, Que
         )));
     };
     let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
-    load_scenario(data, &r.name, &r.base, &r.plan)
+    let cycle = base_cycle(&open_store(data)?, &r.base)?;
+    load_layers(
+        data,
+        Some(cycle),
+        &r.plan.layers,
+        Some((&r.name, &r.plan)),
+        edges,
+    )
 }
 
 /// The twin of [`load_layered`], built on `base`, the twin of
@@ -322,7 +345,7 @@ pub fn load_store_at(
     cycle: Option<u64>,
     layers: &[rsim_ingest::scenario::Layer],
 ) -> Result<Loaded, QueryError> {
-    load_layers(folder, cycle, layers, None)
+    load_layers(folder, cycle, layers, None, &[])
 }
 
 /// The cycle of the snapshot `base` of a store.
@@ -358,7 +381,7 @@ pub fn load_scenario_at(
     name: &str,
     plan: &rsim_scenario::Plan,
 ) -> Result<Loaded, QueryError> {
-    load_layers(folder, Some(cycle), &plan.layers, Some((name, plan)))
+    load_layers(folder, Some(cycle), &plan.layers, Some((name, plan)), &[])
 }
 
 /// The twin of [`load_store_at`], or of the named scenario `named`, whose
@@ -369,19 +392,79 @@ fn load_layers(
     cycle: Option<u64>,
     layers: &[rsim_ingest::scenario::Layer],
     named: Option<(&str, &rsim_scenario::Plan)>,
+    edges: &[String],
 ) -> Result<Loaded, QueryError> {
     let err = |d: String| QueryError::new(ErrorCode::Store, d);
     let (store, snap) = open_store(folder)?
         .pinned_snapshot(cycle)
         .map_err(|e| err(e.to_string()))?
         .ok_or_else(|| err(format!("{folder} has no snapshot")))?;
-    let built = match named {
+    let mut built = match named {
         Some((_, plan)) => {
             rsim_ingest::estate::build_scenario_as(&store, &snap, layers, &plan.labels)
         }
         None => rsim_ingest::estate::build_scenario(&store, &snap, layers),
     };
-    loaded(built, store, snap, layers, named)
+    if !edges.is_empty()
+        && let Ok(estate) = &mut built
+    {
+        mark_edges(&mut estate.builder, edges)?;
+    }
+    let time = snap.manifest.time;
+    let mut result = loaded(built, store, snap, layers, named)?;
+    if !edges.is_empty() {
+        let mut texts = std::mem::take(&mut result.identity.layers);
+        texts.extend(edges.iter().map(|edge| format!("edge {edge}")));
+        result.identity = match named {
+            Some((name, plan)) => {
+                let mut labels = plan.labels.clone();
+                labels.resize(texts.len(), "edge".into());
+                TwinJson::named(time, name, &labels, texts)
+            }
+            None => TwinJson::scenario(time, texts),
+        };
+    }
+    Ok(result)
+}
+
+fn mark_edges(builder: &mut rsim_engine::TwinBuilder, edges: &[String]) -> Result<(), QueryError> {
+    use rsim_functions::{Egress, EgressMode, ExitMark};
+    let mut pending = std::collections::BTreeSet::new();
+    for spec in edges {
+        let Some((device, interface)) = spec
+            .split_once(':')
+            .filter(|(d, i)| !d.is_empty() && !i.is_empty())
+        else {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                format!("edge {spec} needs <device>:<interface>"),
+            ));
+        };
+        pending.insert((
+            rsim_core::DeviceId::new(device),
+            rsim_core::InterfaceId::new(interface),
+        ));
+    }
+    builder.replace(|f| {
+        let any: &dyn std::any::Any = f;
+        let e = any.downcast_ref::<Egress>()?;
+        if e.mode != EgressMode::Routed
+            || !e.links.is_empty()
+            || !pending.remove(&(e.meta.device.clone(), e.interface.clone()))
+        {
+            return None;
+        }
+        let mut marked = e.clone();
+        marked.exit = Some(ExitMark::Owner);
+        Some(std::sync::Arc::new(marked))
+    });
+    if let Some((device, interface)) = pending.first() {
+        return Err(QueryError::new(
+            ErrorCode::InvalidQuery,
+            format!("{device}:{interface} is not an unlinked routed interface"),
+        ));
+    }
+    Ok(())
 }
 
 /// The twin of [`load_store_at`] or of [`load_scenario_at`] on the

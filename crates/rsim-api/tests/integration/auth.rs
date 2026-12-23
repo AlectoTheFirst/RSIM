@@ -104,6 +104,50 @@ fn setup(s: &State) -> String {
     session_of(&r)
 }
 
+#[test]
+fn long_query_urls_survive_a_server_restart_with_the_same_inventory() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("query_restart")) else {
+        return;
+    };
+    let server = || {
+        State::new(settings()).with_inventory(InventoryHandle::new(
+            Arc::new(db.reopen()),
+            rt.handle().clone(),
+        ))
+    };
+    let s = server();
+    let session = setup(&s);
+    let query = json!({
+        "mode": "set",
+        "source.ip": (0..120).map(|i| format!("10.1.{i}.0/24")).collect::<Vec<_>>().join(","),
+        "destination.ip": "10.2.0.10",
+        "network.transport": "tcp"
+    });
+    let create = cookie(
+        with_body(req("POST", "/v1/twins/builtin.leaf-spine/queries"), query),
+        &session,
+    );
+    let response = handle(&s, &create);
+    assert_eq!(response.status, 303);
+    let url = response.header("location").unwrap();
+    assert!(url.contains("/queries/h"));
+    let read = cookie(req("GET", url), &session);
+    let first = handle(&s, &read);
+    assert_eq!(first.status, 200);
+    drop(s);
+    let restarted = server();
+    assert_eq!(handle(&restarted, &req("GET", url)).status, 401);
+    let replay = handle(&restarted, &read);
+    assert_eq!(replay.status, 200);
+    assert_eq!(replay.body, first.body);
+    assert_eq!(handle(&restarted, &create).header("location"), Some(url));
+}
+
 fn new_token(s: &State, c: &str, scopes: &[&str]) -> String {
     let r = handle(
         s,

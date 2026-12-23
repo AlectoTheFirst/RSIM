@@ -243,9 +243,10 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             );
         }
     }
-    for n in [&st.l3.lldp, &st.l3.cdp] {
+    for (protocol, n) in [("lldp", &st.l3.lldp), ("cdp", &st.l3.cdp)] {
         if let Some(Ok(rows)) = n {
             out.neighbours_collected = true;
+            out.neighbour_protocols.insert(protocol);
             out.neighbour_ports
                 .extend(rows.iter().map(|r| r.port.clone()));
         }

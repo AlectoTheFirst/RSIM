@@ -13,7 +13,7 @@ use rsim_core::{
 use crate::common::{Derived, Meta, push_nonempty};
 use crate::fib::{Fib, GroupRoutes};
 use crate::forwarding::meta_methods;
-use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate_flow};
+use crate::rules::{Decision, Rule, RuleBody, RuleRef, evaluate_flow};
 
 /// The routing protocol of a learned route. The vendor word stays in the
 /// collected row and in the span of the route.
@@ -1206,11 +1206,8 @@ impl NetFunction for PolicyRoute {
                         .with_spans(spans)
                 }
                 Decision::Unknown { cause } => {
-                    let (text, spans) = crate::rules::explain(&self.rules, &what, &cause, &set);
-                    let code = match cause {
-                        UnknownCause::Unhandled { .. } => ReasonCode::UnhandledStanza,
-                        UnknownCause::Uncertain { .. } => ReasonCode::MatchUnknown,
-                    };
+                    let (code, text, spans) =
+                        crate::rules::explain(&self.rules, &what, &cause, &set);
                     self.meta
                         .unknown(set, code, text, ctx, state)
                         .with_spans(spans)

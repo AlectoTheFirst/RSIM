@@ -365,13 +365,38 @@ impl State {
         self.held(a, user)
     }
 
-    fn remember(&self, text: &str) -> String {
+    fn remember(&self, text: &str) -> Result<String, Problem> {
         let id = qid::of(text);
-        if id.starts_with('h') {
+        if !id.starts_with('h') {
+            return Ok(id);
+        }
+        if text.len() > MAX_LONG_QUERY_BYTES {
+            return Err(problem(
+                413,
+                "too_large",
+                "query exceeds the storage limit".into(),
+            ));
+        }
+        if let Some(inventory) = &self.inventory {
+            inventory
+                .run(
+                    inventory
+                        .db()
+                        .remember_query(&id, text, MAX_LONG_QUERY_BYTES as i64),
+                )
+                .map_err(crate::inventory::from_error)?;
+        } else {
             let mut m = self.long_queries.lock().unwrap_or_else(|p| p.into_inner());
+            if m.get(&id).is_some_and(|old| old != text) {
+                return Err(problem(
+                    409,
+                    "conflict",
+                    "query identifier already in use".into(),
+                ));
+            }
             m.insert(id.clone(), text);
         }
-        id
+        Ok(id)
     }
 
     fn recall(&self, id: &str) -> Result<Map<String, Value>, Problem> {
@@ -386,13 +411,22 @@ impl State {
             Some(("q", b64)) => {
                 String::from_utf8(qid::decode(b64).ok_or_else(bad)?).map_err(|_| bad())?
             }
-            Some(("h", _)) => self
-                .long_queries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(id)
-                .cloned()
-                .ok_or_else(bad)?,
+            Some(("h", hash))
+                if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                let stored = if let Some(inventory) = &self.inventory {
+                    inventory
+                        .run(inventory.db().recall_query(id))
+                        .map_err(crate::inventory::from_error)?
+                } else {
+                    self.long_queries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(id)
+                        .cloned()
+                };
+                stored.filter(|text| qid::of(text) == id).ok_or_else(bad)?
+            }
             _ => return Err(bad()),
         };
         match serde_json::from_str(&text) {
@@ -1180,7 +1214,7 @@ fn twin_route(
                 args::query(&a, &[]).map_err(err)?;
             }
             let text = Value::Object(m).to_string();
-            let q = state.remember(&text);
+            let q = state.remember(&text)?;
             // The twin of a named scenario has its own path segment. The
             // twin of an unnamed scenario is its base with the parameters
             // `down`.

@@ -1081,3 +1081,17 @@ fn malformed_firewall_values_keep_their_position_and_scope() {
     assert!(fw.inbound[1].action.invalid_lan_port);
     assert!(fw.inbound[2].action.invalid_lan_port);
 }
+
+#[test]
+fn overlay_reads_a_plain_prefix_and_reports_unreadable_records() {
+    let mut m = base();
+    m.get_mut("route_table").unwrap()["subnets"] = json!([
+        {"subnet":"198.51.100.0/24","preferredExits":[{"exitType":"EDGE","edgeLogicalId":"e2","type":"CONNECTED"}]},
+        {"subnet":"broken"}
+    ]);
+    let e = ent(&m);
+    let table = e.overlay.as_ref().unwrap();
+    assert_eq!(table.rows[0].prefix, pfx("198.51.100.0/24"));
+    assert_eq!(table.counts.no_prefix, 1);
+    assert!(e.notes.iter().any(|n| n.contains("route_table: 1")));
+}

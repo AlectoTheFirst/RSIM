@@ -533,7 +533,7 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
             c => field(c),
         }
     }
-    let line = format!(
+    let mut line = format!(
         "{} {}:{} > {}:{}",
         pick(&h.iana_number, &o.iana_number),
         pick(&h.source_ip, &o.source_ip),
@@ -541,6 +541,47 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
         pick(&h.destination_ip, &o.destination_ip),
         pick(&h.destination_port, &o.destination_port)
     );
+    let mut append = |name: &str, value: String| {
+        if value != "-" {
+            let _ = write!(line, " {name}={value}");
+        }
+    };
+    append("tcp_flags", pick(&h.tcp_flags, &o.tcp_flags));
+    append("icmp_type", pick(&h.icmp_type, &o.icmp_type));
+    append("icmp_code", pick(&h.icmp_code, &o.icmp_code));
+    append("fragment", pick(&h.fragment, &o.fragment));
+    append("dscp", pick(&h.dscp, &o.dscp));
+    append("ecn", pick(&h.ecn, &o.ecn));
+    append("source.mac", pick(&h.source_mac, &o.source_mac));
+    append(
+        "destination.mac",
+        pick(&h.destination_mac, &o.destination_mac),
+    );
+    append("network.vlan.id", pick(&h.vlan_id, &o.vlan_id));
+    append("l2_priority", pick(&h.l2_priority, &o.l2_priority));
+    append("mpls_tc", pick(&h.mpls_tc, &o.mpls_tc));
+    fn tag<T: std::fmt::Display>(c: &Option<FieldJson<T>>, o: &Option<FieldJson<T>>) -> String {
+        c.as_ref().map_or_else(
+            || "-".into(),
+            |v| pick(v, o.as_ref().unwrap_or(&FieldJson::Absent)),
+        )
+    }
+    append("network.vlan.tpid", tag(&h.vlan_tpid, &o.vlan_tpid));
+    append(
+        "network.inner.vlan.id",
+        tag(&h.inner_vlan_id, &o.inner_vlan_id),
+    );
+    append(
+        "network.inner.vlan.tpid",
+        tag(&h.inner_vlan_tpid, &o.inner_vlan_tpid),
+    );
+    append(
+        "inner_l2_priority",
+        tag(&h.inner_l2_priority, &o.inner_l2_priority),
+    );
+    if !h.encap.is_empty() {
+        append("encap", rsim_contract::json::to_text(&h.encap, false));
+    }
     match &h.inner {
         Some(i) => format!("{line} [inner {}]", header(i, o)),
         None => line,
@@ -551,6 +592,24 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
 mod tests {
     use super::*;
     use crate::json::FromEngine;
+
+    #[test]
+    fn packet_text_keeps_distinct_flag_values() {
+        let arena = rsim_core::SetArena::standalone();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let mut packets_json = PacketSetJson::new(&rsim_core::PacketSet::single(&arena, &h));
+        let m = &mut packets_json.members[0];
+        m.current.tcp_flags = FieldJson::Original;
+        m.original.tcp_flags = FieldJson::Known(2);
+        let mut other = m.clone();
+        other.original.tcp_flags = FieldJson::Known(18);
+        packets_json.members.push(other);
+        let text = packets(&packets_json);
+        assert!(
+            text.contains("tcp_flags=2") && text.contains("tcp_flags=18"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_cut_branch_list_prints_the_listed_and_the_total_count() {

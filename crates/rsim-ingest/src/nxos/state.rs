@@ -141,6 +141,7 @@ pub struct State {
     pub neighbour_ports: BTreeSet<String>,
     /// True if the LLDP or the CDP section is in the snapshot.
     pub neighbours_collected: bool,
+    pub neighbour_protocols: BTreeSet<&'static str>,
     /// The LLDP and CDP rows.
     pub neighbours: Vec<Neighbour>,
     /// The kept field `host_name` of the version section, as a neighbour
@@ -798,6 +799,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             continue;
         };
         st.neighbours_collected = true;
+        st.neighbour_protocols.insert(section);
         for (i, r) in rows(&v, table).iter().enumerate() {
             let Some(p) = text(r, local) else {
                 continue;

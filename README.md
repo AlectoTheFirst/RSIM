@@ -231,6 +231,7 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 |---|---|
 | List devices, functions, endpoints and attachment records | `cargo run -p rsim-cli -- devices store:<data folder>` |
 | Run a path query with its reply | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --source.port 40000 --destination.port 53` |
+| Mark an exit for one path or set query | Add `--edge <device>:<interface>` for each unlinked routed interface. Packets that reach it give `Exit`. The store stays unchanged. |
 | Run a path query with a link down | Add `--down <device>:<interface>` (repeatable) |
 | Run a query on a named scenario | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
 | Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |
@@ -284,7 +285,7 @@ The JSON output has the field `rsim_json` with the version number 2. A packet se
 | `search` | `topology`, `q` and optional `down` or `scenario` | The matching groups and rows across all tables of the twin |
 | `list_claims` | None | The catalog of the 9 claims and their scopes |
 | `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
-| `get_topology` | `topology` and optional `device`, `around`, `hops`, `level`, `layer`, `claims` and `format` | The topology graph of the scope |
+| `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the scope |
 | `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
 | `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links` and `members`) | Changed packet sets and paths for a scenario or across single-link failures |
@@ -299,6 +300,10 @@ For path and set queries, MCP defaults to `summary`, which omits trace steps. Se
 ```sh
 cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 ```
+
+Query URLs include the canonical query up to 1,024 bytes. For longer queries the URL contains a hash. With `--inventory`, the server stores the query arguments in PostgreSQL before returning the URL. The URL survives a restart with the same database while the twin remains available. A standalone server keeps long queries in memory until restart.
+
+The server keeps up to 64 MiB of long query text. It removes the oldest entries first. Submitting the same query again does not refresh its position. An expired identifier returns HTTP 404 (`no_such_query`). Resubmit the request body to restore the URL.
 
 | Resource | Request |
 |---|---|

@@ -2054,9 +2054,13 @@ fn second_trunk() -> (Vec<u8>, String) {
 
 /// The campus with the second trunk of acc1 and the layers `layers`.
 fn ring(layers: &[&str]) -> Estate {
+    ring_with_mac_row(layers, "")
+}
+
+fn ring_with_mac_row(layers: &[&str], row: &str) -> Estate {
     let (config, stp) = second_trunk();
     // The MAC table has no row of the host, so the twin places no endpoint.
-    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", row);
     let inputs = vec![
         xe(
             "acc1",
@@ -2294,8 +2298,32 @@ fn the_build_on_a_held_base_lowers_again_a_switch_whose_spanning_tree_a_layer_ch
 }
 
 #[test]
-fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
+fn losing_the_last_port_of_vlan_99_withdraws_the_route_to_the_gateway() {
     let t = with_host(ring(&["link-down acc1:Port-channel1"]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(
+        says(&steps, "acc1/route no route in VRF default"),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/svi/Vlan99/in"), "{steps:#?}");
+}
+
+#[test]
+fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
+    // VLAN 10 still has access ports. The frame reaches the learned MAC
+    // directly, without a route lookup through Vlan99.
+    let e = ring_with_mac_row(
+        &["link-down acc1:Port-channel1"],
+        "  10    0000.5e00.53a8    DYNAMIC     Po1\n",
+    );
+    let t = with_host_to(e, "00:00:5e:00:53:a8");
     let (verdict, steps) = only(&query(
         &t,
         "acc1",

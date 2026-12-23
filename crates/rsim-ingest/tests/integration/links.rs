@@ -3417,3 +3417,25 @@ fn subnet_inference_respects_conflicting_neighbour_rows() {
         }
     }
 }
+
+#[test]
+fn a_cdp_section_does_not_contradict_an_lldp_row() {
+    let mut a = device(
+        "a",
+        &[("p1", "00:00:5e:00:53:01")],
+        &[("p1", Some("b"), "q1", None)],
+        true,
+    );
+    a.neighbours[0].span = SourceSpan::line("a/lldp@b1", 1);
+    a.neighbour_protocols.insert("lldp");
+    let mut b = device("b", &[("q1", "00:00:5e:00:53:02")], &[], true);
+    b.neighbour_protocols.insert("cdp");
+    let mut devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    assert_eq!(peers(&devices).0.len(), 2);
+    devices
+        .get_mut("b")
+        .unwrap()
+        .neighbour_protocols
+        .insert("lldp");
+    assert!(peers(&devices).0.is_empty());
+}

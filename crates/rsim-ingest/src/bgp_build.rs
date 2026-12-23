@@ -890,6 +890,14 @@ pub struct GracefulEdit {
     pub span: SourceSpan,
 }
 
+/// A session endpoint on a VLAN affected by a spanning tree calculation.
+#[derive(Clone, Debug)]
+pub struct Svi {
+    pub interface: String,
+    /// The validated VLAN and first bridge, if known.
+    pub island: Option<(u16, String)>,
+}
+
 /// The input of the BGP calculation of a scenario.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario<'a> {
@@ -903,6 +911,8 @@ pub struct Scenario<'a> {
     /// The addresses of the port channels of each device whose state the
     /// scenario does not know ([`crate::scenario::DeviceScenario::uncertain`]).
     pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
+    /// By device, VRF and local address. None denotes ambiguous ownership.
+    pub svi: &'a BTreeMap<(String, String, IpAddr), Option<Svi>>,
     pub sessions: &'a [SessionEdit],
     pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
@@ -928,6 +938,65 @@ enum Transport {
     Down,
     /// The route tables do not settle the state, with the reason.
     Unknown(String),
+}
+
+/// TCP requires both directions. A single direction that must use an
+/// isolated SVI breaks the session. A routed alternative has its own
+/// transport check, independent of the source address.
+fn svi_transport(
+    sc: &Scenario<'_>,
+    session: &Session,
+    igp: &BTreeMap<(String, String), IgpTable>,
+) -> Transport {
+    if sc.svi.is_empty() {
+        return Transport::Up;
+    }
+    let (a, b) = (&session.a, &session.b);
+    let lookup = |near: &SessionEnd, far: &SessionEnd| {
+        sc.svi
+            .get(&(near.device.clone(), near.vrf.clone(), far.neighbor))
+    };
+    let (Some(left), Some(right)) = (lookup(a, b), lookup(b, a)) else {
+        return Transport::Up;
+    };
+    let (Some(left), Some(right)) = (left, right) else {
+        return Transport::Unknown("ambiguous SVI address".into());
+    };
+    if left.island.is_some() && left.island == right.island {
+        return Transport::Up;
+    }
+    let mut uncertain = false;
+    for (end, source) in [(a, left), (b, right)] {
+        let route = igp
+            .get(&(end.device.clone(), end.vrf.clone()))
+            .and_then(|table| table.lookup(end.neighbor));
+        let Some((_, route)) = route.filter(|(_, route)| !unknown_route(route)) else {
+            uncertain = true;
+            continue;
+        };
+        if route.kind != RouteKind::Connected {
+            continue;
+        }
+        let uses_svi = |hop: &rsim_functions::RouteNextHop| {
+            hop.interface.as_str() == source.interface && hop.gateway.is_none()
+        };
+        if !route.next_hops().iter().any(uses_svi) {
+            continue;
+        }
+        if left.island.is_some() && right.island.is_some() && route.next_hops().iter().all(uses_svi)
+        {
+            return Transport::Down;
+        }
+        uncertain = true;
+    }
+    if uncertain {
+        Transport::Unknown(format!(
+            "bridge path between {} {} and {} {} not established",
+            a.device, left.interface, b.device, right.interface
+        ))
+    } else {
+        Transport::Up
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2994,6 +3063,30 @@ pub(crate) fn build_round(
                 );
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
+            }
+            match svi_transport(sc, s, &igp) {
+                Transport::Down => {
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Down,
+                        "SVIs in separate bridge components",
+                    );
+                    down.extend([s.a.clone(), s.b.clone()]);
+                    continue;
+                }
+                Transport::Unknown(why) => {
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Unknown,
+                        &format!("session transport not known: {why}"),
+                    );
+                    for x in [&s.a, &s.b] {
+                        gaps.push(unknown(x, &why));
+                    }
+                }
+                Transport::Up => {}
             }
             // FRR gates active opens on next-hop tracking. A connected
             // session already has transport evidence. A peer can also

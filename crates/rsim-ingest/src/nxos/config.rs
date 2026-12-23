@@ -262,6 +262,12 @@ pub struct Ace {
     /// The ICMP type as written, with the code if there is one.
     pub icmp: Option<(String, Option<String>)>,
     pub established: bool,
+    /// The interface ACL applies the IP portion of a permit to later fragments.
+    pub permit_later: bool,
+    pub fragments: bool,
+    pub dscp: Option<u8>,
+    /// Alternative TCP flag matches of this entry.
+    pub tcp_flags: Vec<rsim_core::FlagsCond>,
     /// The words of the match options of [`AceWords::narrow`] that the
     /// lowering does not read. They give match bounds.
     pub unhandled: Vec<String>,
@@ -285,6 +291,7 @@ pub enum OptionArgs {
 /// The words after the match of an ACL entry that the vendor profile knows.
 #[derive(Clone, Copy, Debug)]
 pub struct AceWords {
+    pub permit_later: bool,
     /// The options that narrow the match set of the entry.
     pub narrow: &'static [(&'static str, OptionArgs)],
     /// The options that change neither the match set nor the action.
@@ -308,9 +315,72 @@ fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
     (i + n < w.len()).then_some(n + 1)
 }
 
+fn dscp_value(word: &str) -> Option<u8> {
+    match word.as_bytes() {
+        b"default" => Some(0),
+        b"ef" => Some(46),
+        [b'c', b's', n @ b'0'..=b'7'] => Some((n - b'0') * 8),
+        [b'a', b'f', class @ b'1'..=b'4', drop @ b'1'..=b'3'] => {
+            Some((class - b'0') * 8 + (drop - b'0') * 2)
+        }
+        _ => word.parse().ok().filter(|n| *n <= 63),
+    }
+}
+
+fn flag_bit(word: &str) -> Option<u8> {
+    Some(match word {
+        "fin" => 1,
+        "syn" => 2,
+        "rst" => 4,
+        "psh" => 8,
+        "ack" => 16,
+        "urg" => 32,
+        _ => return None,
+    })
+}
+
+fn flag_options(words: &[&str]) -> Option<Vec<rsim_core::FlagsCond>> {
+    use rsim_core::FlagsCond::Bits;
+    let [op, args @ ..] = words else { return None };
+    if args.is_empty() {
+        let bit = flag_bit(op)?;
+        return Some(vec![Bits {
+            mask: bit,
+            value: bit,
+        }]);
+    }
+    if !matches!(*op, "match-all" | "match-any") {
+        return None;
+    }
+    let mut mask = 0;
+    let mut value = 0;
+    let mut flags = Vec::new();
+    for arg in args {
+        let bit = flag_bit(arg.get(1..)?)?;
+        if mask & bit != 0 {
+            return None;
+        }
+        mask |= bit;
+        if arg.starts_with('+') {
+            value |= bit;
+        }
+        if *op == "match-any" {
+            flags.push(Bits {
+                mask: bit,
+                value: value & bit,
+            });
+        }
+    }
+    if *op == "match-all" {
+        flags.push(Bits { mask, value });
+    }
+    Some(flags)
+}
+
 /// Sorts the words of an ACL entry from `w[i]` into the match options and
 /// the other words of `e`.
 pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWords) {
+    e.permit_later = known.permit_later;
     let tcp = e.protocol == "tcp" || e.protocol == "6";
     while let Some(word) = w.get(i) {
         if *word == "established" && tcp {
@@ -326,8 +396,22 @@ pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWord
         if let Some(n) = find(known.inert) {
             i += n;
         } else if let Some(n) = find(known.narrow) {
-            e.unhandled
-                .extend(w[i..i + n].iter().map(|x| (*x).to_string()));
+            let option = &w[i..i + n];
+            if *word == "fragments" {
+                e.fragments = true;
+            } else if *word == "dscp"
+                && e.dscp.is_none()
+                && let Some(n) = option.get(1).and_then(|value| dscp_value(value))
+            {
+                e.dscp = Some(n);
+            } else if tcp
+                && e.tcp_flags.is_empty()
+                && let Some(flags) = flag_options(option)
+            {
+                e.tcp_flags = flags;
+            } else {
+                e.unhandled.extend(option.iter().map(|x| (*x).to_string()));
+            }
             i += n;
         } else {
             e.other.push((*word).to_string());
@@ -341,6 +425,8 @@ pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWord
 pub struct Acl {
     pub name: String,
     pub entries: Vec<Ace>,
+    /// The NX-OS action on later fragments after the explicit entries.
+    pub fragment_default: Option<(AclAction, Lines)>,
     /// The masked lines that the handler cannot read.
     pub unreadable: Vec<String>,
     pub lines: Lines,
@@ -1230,6 +1316,7 @@ fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
+        fragment_default: None,
         unreadable: Vec::new(),
         lines: Lines::of(s),
     };
@@ -1237,6 +1324,19 @@ fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
         let w = words(&c.key);
         match w.as_slice() {
             ["statistics", ..] => {}
+            ["fragments", action @ ("permit-all" | "deny-all")] => {
+                r.mark(c);
+                let action = if *action == "permit-all" {
+                    AclAction::Permit
+                } else {
+                    AclAction::Deny
+                };
+                acl.fragment_default = Some((action, Lines::of(c)));
+            }
+            ["no", "fragments", "permit-all" | "deny-all"] => {
+                r.mark(c);
+                acl.fragment_default = None;
+            }
             [seq, "remark", ..] | ["remark", seq, ..] => {
                 let _ = seq;
                 r.mark(c);
@@ -1410,6 +1510,10 @@ fn ace_of(
         destination_port,
         icmp: None,
         established: false,
+        permit_later: false,
+        fragments: false,
+        dscp: None,
+        tcp_flags: Vec::new(),
         unhandled: Vec::new(),
         other: Vec::new(),
         lines,
@@ -1631,6 +1735,26 @@ mod tests {
     const K: AceWords = crate::nxos::profile::ACE_WORDS;
 
     #[test]
+    fn signed_tcp_flags_keep_the_requested_combinations() {
+        use rsim_core::FlagsCond::Bits;
+        assert_eq!(
+            flag_options(&["match-all", "+syn", "-ack"]),
+            Some(vec![Bits { mask: 18, value: 2 }])
+        );
+        assert_eq!(
+            flag_options(&["match-any", "+syn", "-ack"]),
+            Some(vec![
+                Bits { mask: 2, value: 2 },
+                Bits { mask: 16, value: 0 }
+            ])
+        );
+        assert_eq!(flag_options(&["match-all", "+syn", "-syn"]), None);
+        assert_eq!(dscp_value("af31"), Some(26));
+        assert_eq!(dscp_value("cs7"), Some(56));
+        assert_eq!(dscp_value("64"), None);
+    }
+
+    #[test]
     fn an_entry_sorts_its_options_by_the_profile() {
         let w = words("ip any any packet-length range 100 200 redirect Ethernet1/1 log dscp");
         let e = ace("10", AclAction::Permit, &w, Lines::default(), &K).unwrap();
@@ -1658,7 +1782,8 @@ mod tests {
         // option.
         assert_eq!(e.destination_port, PortSpec::Eq(vec!["www".into()]));
         assert!(e.established);
-        assert_eq!(e.unhandled, ["dscp", "ef"]);
+        assert_eq!(e.dscp, Some(46));
+        assert!(e.unhandled.is_empty());
         assert_eq!(e.other, ["https"]);
         let w = words("icmp any 192.0.2.0 0.0.0.255 echo");
         let e = ace("30", AclAction::Permit, &w, Lines::default(), &K).unwrap();

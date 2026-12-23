@@ -28,6 +28,9 @@ pub fn profile() -> VendorProfile {
     }
 }
 
+/// The default for an enabled inbound firewall after the translation rules.
+pub(super) const INBOUND_DEFAULT: rsim_functions::NatAction = rsim_functions::NatAction::Deny;
+
 /// The connection states of the session lookup of an edge with a stateful
 /// firewall. A TCP packet that starts a flow without SYN is dropped: the
 /// Firewall Overview of the Administration Guide 7.0 gives that a stateful

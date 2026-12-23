@@ -539,6 +539,7 @@ impl L<'_> {
         sum.channel = channel.clone();
         sum.neighbours = st.neighbours.clone();
         sum.neighbour_section = st.neighbours_collected;
+        sum.neighbour_protocols.clone_from(&st.neighbour_protocols);
         sum.host_name = st.host_name.clone().or_else(|| {
             cfg.hostname
                 .as_deref()

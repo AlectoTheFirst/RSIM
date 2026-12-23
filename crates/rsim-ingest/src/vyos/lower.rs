@@ -646,18 +646,18 @@ pub fn lower_in(
         }
         m.inbound_interface = None;
         m.inbound_group = None;
-        let target = r
-            .translation_address
-            .as_deref()
-            .and_then(|a| vyos_nat_action(a, rsim_functions::PortTranslation::Preserve));
-        match (target, &r.translation_port) {
-            (Some(action), None) => {
-                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
-                dnat.push(FRule::new(name, p, action).with_span(span));
-            }
-            _ => {
-                l.note(format!("{name}: translation not lowered"));
-                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
+        let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
+        let target = translation_port(r, &name, rsim_functions::PortTranslation::Preserve)
+            .and_then(|port| {
+                r.translation_address
+                    .as_deref()
+                    .and_then(|a| vyos_nat_action(a, port))
+                    .ok_or_else(|| format!("{name}: translation not lowered"))
+            });
+        match target {
+            Ok(action) => dnat.push(FRule::new(name, p, action).with_span(span)),
+            Err(note) => {
+                l.note(note);
                 dnat.push(FRule::unhandled_within(name, p, span));
             }
         }
@@ -703,8 +703,12 @@ pub fn lower_in(
                     None => Err("action not a route table".to_string()),
                 };
                 let rule = match target {
-                    Ok(_) if r.unknown_set => {
-                        l.note(format!("{name}: action of the set options not known"));
+                    Ok(_)
+                        if r.unknown_set
+                            || r.translation_address.is_some()
+                            || r.translation_port.is_some() =>
+                    {
+                        l.note(format!("{name}: rule action not known"));
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::unhandled_within(name, pr, span)
                     }
@@ -1032,25 +1036,7 @@ pub fn lower_in(
         };
         m.outbound_interface = None;
         m.outbound_group = None;
-        // A translation port of one number sets the source port. vyos-1x
-        // `src/conf_mode/nat.py` (`verify_rule`) refuses a translation port
-        // with a protocol other than `tcp`, `udp` and `tcp_udp`.
-        let port = match r.translation_port.as_deref() {
-            None => Ok(profile.snat_port),
-            Some(t) => match r.matches.protocol.as_deref() {
-                Some("tcp" | "udp" | "tcp_udp") => match t.parse::<u16>() {
-                    Ok(0) => Err(format!("{name}: translation port {t} not lowered")),
-                    Ok(p) => Ok(rsim_functions::PortTranslation::To(p)),
-                    Err(_) if t.contains('-') => {
-                        Err(format!("{name}: translation port range {t} not lowered"))
-                    }
-                    Err(_) => Err(format!("{name}: translation port {t} not lowered")),
-                },
-                Some(_) | None => Err(format!(
-                    "{name}: translation port with no tcp or udp protocol"
-                )),
-            },
-        };
+        let port = translation_port(r, &name, profile.snat_port);
         if let Err(note) = &port {
             l.note(note.clone());
         }
@@ -1517,6 +1503,7 @@ pub fn link_summary(
     };
     if let Some(Ok(rows)) = &col.lldp {
         s.neighbour_section = true;
+        s.neighbour_protocols.insert("lldp");
         s.neighbours.extend(rows.iter().cloned());
     }
     let addrs = interface_addresses(cfg, col);
@@ -2071,6 +2058,44 @@ impl L<'_> {
                                 );
                             }
                         }
+                    }
+                }
+                // Access routes are learned at run time, independently of routing protocols.
+                for (v6, present, default) in
+                    [(false, collected, "0.0.0.0/0"), (true, collected6, "::/0")]
+                {
+                    let prefix: Prefix = default.parse().expect("a valid prefix");
+                    if present || t.get(&prefix).is_some() {
+                        continue;
+                    }
+                    let spans: Vec<_> = self
+                        .cfg
+                        .interfaces
+                        .iter()
+                        .filter(|i| {
+                            !i.disabled
+                                && i.vrf.as_deref().unwrap_or(VRF) == VRF
+                                && i.dynamic
+                                    .iter()
+                                    .any(|d| super::profile::access_default(d, v6))
+                        })
+                        .map(|i| self.span(i.lines))
+                        .collect();
+                    if !spans.is_empty() {
+                        if v6 && collected {
+                            self.out
+                                .unguarded
+                                .insert(format!("{VRF} (ipv6)"), TABLE_NOT_COLLECTED.to_string());
+                        }
+                        t.insert(
+                            prefix,
+                            Route::unknown_with(
+                                RouteKind::Static,
+                                rsim_core::ReasonCode::NotCollected,
+                                TABLE_NOT_COLLECTED,
+                                spans,
+                            ),
+                        );
                     }
                 }
                 if collected || collected6 {
@@ -2715,12 +2740,14 @@ impl L<'_> {
                     continue;
                 }
             };
-            let rule = if r.unknown_set {
-                self.note(format!("{rname}: action of the set options not known"));
-                FRule::unhandled_within(rname, p, span)
-            } else {
-                FRule::new(rname, p, action).with_span(span)
-            };
+            let rule =
+                if r.unknown_set || r.translation_address.is_some() || r.translation_port.is_some()
+                {
+                    self.note(format!("{rname}: rule action not known"));
+                    FRule::unhandled_within(rname, p, span)
+                } else {
+                    FRule::new(rname, p, action).with_span(span)
+                };
             out.push((ingress, egress, states, rule));
         }
         let dname = format!("{name}/default");
@@ -2757,7 +2784,16 @@ impl L<'_> {
                 problems.push(e);
             }
         };
-        set(protocol(m.protocol.as_deref()).map(|v| upper.protocol = v));
+        let proto = protocol(m.protocol.as_deref());
+        // A malformed value of a supported field is missing data.
+        let mut unsupported = proto.is_err()
+            || unhandled.iter().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "source address" | "destination address" | "source port" | "destination port"
+                )
+            });
+        set(proto.map(|v| upper.protocol = v));
         set(self.side_addr(&m.source, family).map(|v| {
             if let Some(v) = v {
                 upper.src_ip = v;
@@ -2776,8 +2812,18 @@ impl L<'_> {
         if m.outbound_interface.is_some() || m.outbound_group.is_some() {
             problems.push("outbound-interface".into());
         }
-        if m.icmp_type_name.is_some() {
-            problems.push("icmp type-name".into());
+        if let Some(ty) = &m.icmp_type_name {
+            if family == Some(Family::V4)
+                && let Some(n) = super::profile::icmp_type(ty)
+            {
+                if matches!(m.protocol.as_deref(), None | Some("all")) {
+                    upper.protocol = ValueCond::one(rsim_core::PROTO_ICMP);
+                }
+                upper.icmp_type = ValueCond::one(n);
+            } else {
+                unsupported = true;
+                problems.push(format!("icmp type-name {ty}"));
+            }
         }
         if !m.state.is_empty() {
             problems.push("state".into());
@@ -2790,7 +2836,12 @@ impl L<'_> {
                 src_ip: AddrCond::In(Vec::new()),
                 ..MatchFields::any()
             };
-            RulePredicate::bounded(nothing, upper)
+            let predicate = RulePredicate::bounded(nothing, upper);
+            if unsupported || !m.state.is_empty() {
+                predicate.with_unsupported_option(problems.join(", "))
+            } else {
+                predicate
+            }
         }
     }
 
@@ -3183,6 +3234,31 @@ fn resolver(
     out
 }
 
+fn translation_port(
+    r: &super::config::Rule,
+    name: &str,
+    default: rsim_functions::PortTranslation,
+) -> Result<rsim_functions::PortTranslation, String> {
+    // vyos-1x `src/conf_mode/nat.py` refuses a translation port
+    // with a protocol other than `tcp`, `udp` and `tcp_udp`.
+    match r.translation_port.as_deref() {
+        None => Ok(default),
+        Some(t) => match r.matches.protocol.as_deref() {
+            Some("tcp" | "udp" | "tcp_udp") => match t.parse::<u16>() {
+                Ok(0) => Err(format!("{name}: translation port {t} not lowered")),
+                Ok(p) => Ok(rsim_functions::PortTranslation::To(p)),
+                Err(_) if t.contains('-') => {
+                    Err(format!("{name}: translation port range {t} not lowered"))
+                }
+                Err(_) => Err(format!("{name}: translation port {t} not lowered")),
+            },
+            Some(_) | None => Err(format!(
+                "{name}: translation port with no tcp or udp protocol"
+            )),
+        },
+    }
+}
+
 /// Parses a VyOS NAT translation address: a single IP, an inclusive range
 /// `start-end`, or a CIDR prefix `addr/len`.
 fn vyos_nat_action(text: &str, port: rsim_functions::PortTranslation) -> Option<NatAction> {
@@ -3201,38 +3277,16 @@ fn vyos_nat_action(text: &str, port: rsim_functions::PortTranslation) -> Option<
             Some(NatAction::TranslatePool { start, end, port })
         };
     }
-    if let Ok(prefix) = text.parse::<Prefix>() {
-        let (start, end) = match prefix.addr() {
-            IpAddr::V4(v4) => {
-                let host_mask = if prefix.len() >= 32 {
-                    0u32
-                } else {
-                    !0u32 >> u32::from(prefix.len())
-                };
-                (
-                    IpAddr::V4(v4),
-                    IpAddr::V4(std::net::Ipv4Addr::from(u32::from(v4) | host_mask)),
-                )
-            }
-            IpAddr::V6(v6) => {
-                let host_mask = if prefix.len() >= 128 {
-                    0u128
-                } else {
-                    !0u128 >> u32::from(prefix.len())
-                };
-                (
-                    IpAddr::V6(v6),
-                    IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) | host_mask)),
-                )
-            }
-        };
-        return if start == end {
-            Some(NatAction::Translate { addr: start, port })
-        } else {
-            Some(NatAction::TranslatePool { start, end, port })
-        };
-    }
-    None
+    // vyos-1x python/vyos/nat.py emits a prefix map for a network.
+    let prefix = text.parse::<Prefix>().ok()?;
+    Some(if prefix == Prefix::host(prefix.addr()) {
+        NatAction::Translate {
+            addr: prefix.addr(),
+            port,
+        }
+    } else {
+        NatAction::TranslatePrefix { prefix, port }
+    })
 }
 
 #[cfg(test)]

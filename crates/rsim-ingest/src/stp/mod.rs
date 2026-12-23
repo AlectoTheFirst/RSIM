@@ -379,6 +379,15 @@ impl Network {
         keys
     }
 
+    pub(crate) fn configured_cost(&self, (device, port): &SwitchPort, vlan: u16) -> bool {
+        self.observations
+            .get(device)
+            .and_then(|e| e.vlans.get(&vlan))
+            .and_then(|row| row.as_ref().ok())
+            .and_then(|obs| obs.ports.get(port))
+            .is_some_and(|p| p.configured_cost)
+    }
+
     fn observation(&self, key: &Key) -> Result<&Observation, Issue> {
         self.observations
             .get(&key.1)
@@ -485,7 +494,8 @@ impl Network {
                     ));
                 }
                 if let Some(change) = scenario.and_then(|d| d.get(device))
-                    && change.uncertain.contains(name)
+                    && change.stp.reduced(name)
+                    && !row.configured_cost
                 {
                     return Err(gap(
                         Kind::Missing,

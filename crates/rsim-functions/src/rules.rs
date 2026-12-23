@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 
-use rsim_core::{PacketSet, RulePredicate, SourceSpan, Tri};
+use rsim_core::{PacketSet, ReasonCode, RulePredicate, SourceSpan, Tri};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleBody<A> {
@@ -537,31 +537,39 @@ pub fn spans_of<A>(rules: &[Rule<A>], by: &[RuleRef]) -> Vec<SourceSpan> {
     v
 }
 
-/// The text and spans of an unknown cause: `<fact>, <location>`.
+/// The code, text and spans of an unknown cause: `<fact>, <location>`.
 pub fn explain<A>(
     rules: &[Rule<A>],
     what: &str,
     cause: &UnknownCause,
     input: &PacketSet,
-) -> (String, Vec<SourceSpan>) {
-    let (rule, fact) = match cause {
-        UnknownCause::Unhandled { rule } => (*rule, "config not supported".to_string()),
+) -> (ReasonCode, String, Vec<SourceSpan>) {
+    let (code, rule, fact) = match cause {
+        UnknownCause::Unhandled { rule } => (
+            ReasonCode::UnhandledStanza,
+            *rule,
+            "config not supported".to_string(),
+        ),
         UnknownCause::Uncertain { rule } => {
             let mut fields = Vec::new();
+            let mut code = ReasonCode::MatchUnknown;
             if let RuleBody::Handled { predicate, .. } = &rules[*rule].body {
+                if let Some(option) = predicate.unsupported_option() {
+                    fields.push(format!("match option not supported: {option}"));
+                    code = ReasonCode::UnhandledStanza;
+                }
                 for f in input.open_fields(predicate) {
                     fields.push(format!("{} unknown", f.name()));
                 }
             }
-            let fact = if fields.is_empty() {
-                "rule members not known".to_string()
-            } else {
-                fields.join(", ")
-            };
-            (*rule, fact)
+            if fields.is_empty() {
+                fields.push("rule members not known".to_string());
+            }
+            (code, *rule, fields.join(", "))
         }
     };
     (
+        code,
         format!("{fact}, {}", describe(rules, what, RuleRef::Rule(rule))),
         rules[rule].spans.clone(),
     )
@@ -574,6 +582,42 @@ mod tests {
         AddrCond, FieldValue, Header, Match, MatchFields, PROTO_TCP, PROTO_UDP, PortCond,
         RulePredicate, SetArena, SetSpec, ValueCond,
     };
+
+    #[test]
+    fn unsupported_options_and_unknown_members_have_different_reasons() {
+        let arena = SetArena::standalone();
+        let h = Header::request(
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            PROTO_TCP,
+        );
+        let input = PacketSet::single(&arena, &h);
+        let predicate = RulePredicate::bounded(
+            MatchFields {
+                src_ip: AddrCond::In(Vec::new()),
+                ..MatchFields::any()
+            },
+            MatchFields::any(),
+        );
+        for (p, code, detail) in [
+            (
+                predicate.clone(),
+                ReasonCode::MatchUnknown,
+                "rule members not known",
+            ),
+            (
+                predicate.with_unsupported_option("time-range".into()),
+                ReasonCode::UnhandledStanza,
+                "match option not supported: time-range",
+            ),
+        ] {
+            let rules = [Rule::new("10", p, true)];
+            let (actual, text, _) =
+                explain(&rules, "ACL", &UnknownCause::Uncertain { rule: 0 }, &input);
+            assert_eq!(actual, code);
+            assert!(text.starts_with(detail), "{text}");
+        }
+    }
 
     #[test]
     fn backward_pass_keeps_exact_decided_by_for_disjoint_suffix_rules() {

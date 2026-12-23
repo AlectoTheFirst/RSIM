@@ -11,6 +11,7 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 |---|---|
 | List devices, functions, endpoints and attachment records | `cargo run -p rsim-cli -- devices store:<data folder>` |
 | Run a path query with its reply | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --source.port 40000 --destination.port 53` |
+| Mark an exit for one path or set query | Add `--edge <device>:<interface>` for each unlinked routed interface. Packets that reach it give `Exit`. The store stays unchanged. |
 | Run a path query with a link down | Add `--down <device>:<interface>` (repeatable) |
 | Run a query on a named scenario | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
 | Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |

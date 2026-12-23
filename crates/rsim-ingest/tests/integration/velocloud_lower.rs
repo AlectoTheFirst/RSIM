@@ -1776,3 +1776,59 @@ fn a_direct_rule_requires_a_readable_overlay_table() {
         Some(Verdict::Exit(_))
     ));
 }
+
+#[test]
+fn only_the_permitted_port_reaches_the_inbound_translation() {
+    let mut m = direct_sections(true);
+    branch_module(&mut m, 3)["inbound"] = json!([{
+        "ruleLogicalId":"outside","match":{"dip":"203.0.113.10","proto":6,"dport_low":443,"dport_high":443},
+        "action":{"type":"one_to_one_nat","interface":"GE2","segmentId":0,
+                  "nat":{"lan_ip":"10.10.10.20","outbound":false}}
+    }]);
+    sync_state(&mut m);
+    let t = twin(&m);
+    for port in [22, 443] {
+        let h = Header::request(ip("198.51.100.200"), ip("203.0.113.10"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(port)
+            .with_tcp_flags(2);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
+            .unwrap();
+        let b = a.branches().next().unwrap();
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str().ends_with("/inbound/dnat"))
+            .unwrap();
+        if port == 22 {
+            assert_eq!(b.verdict.kind(), VerdictKind::Drop);
+            assert_eq!(step.reason.code, rsim_core::ReasonCode::Denied);
+        } else {
+            assert_eq!(
+                step.output.witness().unwrap().current.dst_ip,
+                rsim_core::FieldValue::Known(ip("10.10.10.20"))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_skipped_device_blocks_only_its_known_gateway() {
+    let m = direct_sections(true);
+    for (addresses, expected) in [
+        (vec![], VerdictKind::Exit),
+        (vec![ip("198.51.100.1")], VerdictKind::Unknown),
+    ] {
+        let e = assemble(vec![
+            input(STORE, &m),
+            Input::Skipped {
+                name: "sw9".into(),
+                addresses,
+            },
+        ]);
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "198.51.100.200");
+        assert_eq!(a.branches().next().unwrap().verdict.kind(), expected);
+    }
+}
