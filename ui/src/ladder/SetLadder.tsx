@@ -16,6 +16,7 @@ function PartOutcome(props: { p: PartRow }) {
   return (
     <span class="list-outcome">
       <OutcomeWord kind={p.kind} /> <span class="t-value">{facts.join(", ")}</span>
+      {p.policy ? <span class="muted"> {p.policy}</span> : null}
       {p.reason ? (
         <span class="muted">
           {facts.length ? ", " : " "}

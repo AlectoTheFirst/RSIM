@@ -17,6 +17,8 @@ A build of `rsim-api` without a built UI serves a page that gives the build comm
 
 In Live mode the URL has no parameter `twin`. The page shows the newest built snapshot of the store and follows each new snapshot. In Pinned mode the URL has `twin=snapshot-YYYY-MM-DD-HHMMSS`, and the page stays on that snapshot.
 
+A live refresh keeps the open trace on its original snapshot. Select "Run on latest" to repeat the submitted query on the newer snapshot. "Show in topology" opens the snapshot of the answer.
+
 The control shows the UTC time of the snapshot and one state.
 
 | State | Meaning |
@@ -48,9 +50,11 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 
 ## Query defaults
 
-Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Select All values under Unstated fields to use unrestricted fields. Explicit values apply in both modes.
+Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Under Packet assumptions, New connection applies defaults to omitted fields. In Trace, expand Applied defaults to inspect them. Select All packet combinations for unrestricted fields. Explicit values apply in both modes.
 
 ## Forwarding groups
+
+The outcome summary counts packet sets. The path count shows how many execution paths the engine found. Expand a result to inspect the exact packet sets. When paths share a decision and differ only by source address, the path list can combine those sources. Select a row and show its paths to inspect the individual steps. The reply shown belongs to the selected forward path.
 
 A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic.
 
@@ -79,6 +83,8 @@ The control Layer shows underlay when the scope has a BGP session or an OSPF adj
 The underlay line of 2 devices with a physical link is on the points of that link. The underlay line of 2 devices with no physical link has a route of its own.
 
 The checkboxes "Port names" and "Link speed" show in the layer physical.
+
+Focus path fits the selected route. Fit the map restores the wider view. Overlay keeps the traced physical links visible beneath the tunnels. A dashed exit marks the edge of the model. The trace cannot verify delivery beyond it.
 
 In the layers overlay and underlay, a card with no line of the layer is a quiet card. It has the colours "Quiet card border" and "Quiet card text". A card of a path of the query is not quiet.
 

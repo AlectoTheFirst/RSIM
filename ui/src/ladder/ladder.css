@@ -234,11 +234,11 @@ button.icon.swap {
 }
 
 .outcome-main {
-  flex: 1 1 0;
+  flex: 1 1 var(--col-function);
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--hairline);
+  gap: var(--group-gap);
 }
 
 .outcome-line {
@@ -279,7 +279,7 @@ button.icon.swap {
   align-items: center;
 }
 
-/* An outcome with the number of its paths: a click filters the list. */
+/* Filter the summary by the outcome of each packet set. */
 button.tally {
   display: inline-flex;
   align-items: center;
@@ -685,4 +685,53 @@ button.span-label {
 
 .ladder-head > .lanes {
   padding: var(--group-gap) 0 var(--button-gap);
+}
+
+.query-assumptions {
+  flex-basis: 100%;
+}
+
+.query-assumptions summary,
+.trace-results summary {
+  cursor: pointer;
+}
+
+.trace-results {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.trace-results details {
+  margin-top: var(--mark-gap);
+}
+
+.trace-results .group {
+  flex-wrap: wrap;
+}
+
+.decision-row {
+  display: inline-flex;
+  width: calc(100% - var(--button));
+  vertical-align: top;
+  flex-wrap: wrap;
+  gap: var(--mark-gap) var(--card-pad);
+}
+
+.decision-row > span {
+  flex: 1 1 var(--col-function);
+  min-width: 0;
+}
+
+.trace-results .list-field {
+  display: block;
+}
+
+.outcome-line:has(.trace-results) {
+  align-items: baseline;
+}
+
+.outcome-controls {
+  flex-wrap: wrap;
+  max-width: 100%;
 }

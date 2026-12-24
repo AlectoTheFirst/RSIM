@@ -489,6 +489,11 @@ export interface PathExit {
   peer: string | null;
 }
 
+/** A boundary marker for a trace, separate from discovered neighbours and tunnel peers. */
+export function exitId(exit: PathExit): string {
+  return exit.peer === null ? "exit:" + JSON.stringify([exit.device, exit.port]) : peerId(exit.peer);
+}
+
 export interface GraphInput {
   topology: TopologyOut;
   /** The endpoints of each device (attachment records), for the `endpoints` cards. */
@@ -586,8 +591,14 @@ export function buildGraph(input: GraphInput): MapGraph {
   }
   for (const x of input.pathExits ?? []) {
     const d = deviceId(x.device);
-    if (x.peer === null || !node.has(d) || !node.has(peerId(x.peer))) continue;
-    const p = pairOf("physical", d, peerId(x.peer));
+    const id = exitId(x);
+    if (!node.has(d)) continue;
+    if (x.peer === null && !node.has(id)) {
+      add({ id, kind: "outside", label: x.port ? "Exit via " + x.port : "External network", device: null,
+        count: null, functions: null, hatch: true, edge: false, router: false });
+    }
+    if (!node.has(id)) continue;
+    const p = pairOf("physical", d, id);
     p.dashed = true;
     const port = x.port === null ? null : basePort(x.port);
     if (p.links.some((l) => (p.a === d ? l.a.port : l.b.port) === port)) continue;

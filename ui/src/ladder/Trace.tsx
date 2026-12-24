@@ -50,7 +50,7 @@ import {
   tally,
 } from "./paths";
 import { PartList, PathList } from "./SetLadder";
-import { forwardingGroups, headerValues, listing, partAnswer, partList, rawParts, recentOutcome, resultRows } from "./setLayout";
+import { outcomeHeadline, forwardingGroups, headerValues, listing, partAnswer, decisionParts, packetScope, rawParts, recentOutcome, resultRows } from "./setLayout";
 import { StepPanel } from "./StepPanel";
 import { collapseDiffBranches, replyDiffSummary, summarizeDiffParts } from "./traceDiff";
 
@@ -151,18 +151,32 @@ function OriginalPackets({ packets }: { packets: Answer["input"] }) {
 
 function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFilter: (k: string | null) => void }) {
   const { answer, dir, filter } = props;
-  const rows = useMemo(() => resultRows(answer), [answer]);
+  const rows = useMemo(() => resultRows(answer).map((row) => ({
+    ...row, scope: answer.mode === "set" ? packetScope(answer.input, row.packets) : null,
+  })), [answer]);
   return (
-    <div>
-      <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
-      <span class="t-index muted"> {dir} paths {listing(answer)}</span>
-      {resultRows(answer, filter).map(({ index, kind, outcomes, verdict, packets }) => (
+    <div class="trace-results">
+      {answer.mode === "set" ? <strong>{outcomeHeadline(answer)} </strong> : null}
+      {rows.length > 1 ? (
+        <span class="group">
+          <span class="t-label muted">Packet sets</span>
+          <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
+        </span>
+      ) : null}
+      <span class="t-index muted"> {listing(answer)} {dir} {listing(answer) === "1" ? "path" : "paths"}</span>
+      {rows.filter((row) => !filter || row.kind === filter).map(({ index, kind, outcomes, verdict, packets, scope }) => (
         <details key={index}>
           <summary>
-            {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
-            {outcomes ? <span class="t-value"> ({outcomes})</span> : null}
-            {verdict?.reason ? <span class="t-value"> {verdict.reason.code}</span> : null}
+            <span class={answer.mode === "set" ? "decision-row" : undefined}>
+              {scope ? <span class="t-value">{scope}</span> : null}
+              <span>
+                {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
+                {outcomes ? <span class="t-value"> ({outcomes})</span> : null}
+                {kind === "unknown" && !verdict?.reason?.detail ? <span class="muted"> No single reason reported</span> : null}
+              </span>
+            </span>
           </summary>
+          {verdict?.reason?.code ? <span class="muted">Reason code {verdict.reason.code}</span> : null}
           <OriginalPackets packets={packets} />
         </details>
       ))}
@@ -294,6 +308,9 @@ function useStoreDevices(twin: string, devices: readonly string[], sites: Readon
 /** The view Trace of a path query or a set query. */
 export function TraceView(props: {
   twin: string;
+  previousTime?: string | null;
+  expiredTrace?: boolean;
+  onLatest?: () => void;
   /** Base snapshot twin to diff against when a What-If scenario twin is evaluated. */
   baseTwin?: string | null;
   down?: readonly string[];
@@ -427,7 +444,8 @@ export function TraceView(props: {
   const floodBranchCount = collapsed?.floodBranchCount ?? 0;
   const activeAnswer = answer && collapsed && !showFloodCopies ? collapsed.answer : answer;
 
-  const partsShown = useMemo(() => (activeAnswer && setMode ? partList(activeAnswer) : []), [activeAnswer, setMode]);
+  const partsShown = useMemo(() => (activeAnswer && setMode ? decisionParts(activeAnswer) : []), [activeAnswer, setMode]);
+  const decisionGroups = !grouped && !!partsShown[0]?.branches;
   const selectedGroup = partsShown.find((p) => part !== null && p.branches?.includes(part));
   const group = selectedGroup?.branches;
   const partSel = group || partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
@@ -453,7 +471,7 @@ export function TraceView(props: {
   const fnWidth = useMemo(() => (answer ? functionWidth(functionNames(answer)) : SIZE.colFunction), [answer]);
   const sites = useInventorySites(canReadInventory);
   const pathDevices = useMemo(() => (path ? (list.find((p) => p.ref.branch === path.branch && p.ref.replyOf === path.replyOf)?.devices ?? []) : []), [list, path?.branch, path?.replyOf]);
-  const storeDevices = useStoreDevices(twin, pathDevices, sites, canReadDevices);
+  const storeDevices = useStoreDevices(result?.twin ?? twin, pathDevices, sites, canReadDevices);
   const strip = useMemo(
     () => (shown && path ? stripOf(shown, path, (dev) => deviceSite(dev, sites, storeDevices)) : null),
     [shown, path?.branch, path?.replyOf, sites, storeDevices],
@@ -636,20 +654,30 @@ export function TraceView(props: {
       />
     ) : null;
 
-  const notes = out ? answerNotes(out) : [];
   const boundary = answer && exitNotice(answer);
+  const messages = out ? answerNotes(out) : [];
+  const notes = messages.filter((n) => noteLabel(n) !== "defaults");
+  const applied = messages.find((n) => noteLabel(n) === "defaults");
   const fwdItem = fwd ? fwdAll[pathIndex(fwdAll, fwd)] : undefined;
 
-  const headline = answer ? (
+  const singlePath = !setMode && fwdAll.length === 1 && answer?.summary.length === 1
+    && answer.summary[0]?.result.verdict?.kind === fwdItem?.verdict.kind && !answer.branches_cut && !answer.branches_overflow;
+  const headline = singlePath && fwdItem ? (
+    <VerdictText v={fwdItem.verdict} at={fwdItem.at} onStep={openStep} tunnel={fwdItem.tunnel} />
+  ) : answer ? (
     <Results answer={answer} dir="forward" filter={filter.forward} onFilter={(k) => setKind("forward", k)} />
   ) : null;
   const replyAnswer = answer?.replies.find((r) => r.forward_branch === fwd?.branch)?.answer;
   const rs = shown && fwdItem ? replyState(shown, fwdItem.ref.branch, reply) : { kind: "none" as const };
   let replyLine = null;
-  if (replyAnswer) {
+  const singleReply = !setMode && rs.kind === "paths" && rs.paths.length === 1 && replyAnswer?.summary.length === 1
+    && replyAnswer.summary[0]?.result.verdict?.kind === rs.paths[0]?.verdict.kind && !replyAnswer.branches_cut && !replyAnswer.branches_overflow;
+  if (singleReply && rs.kind === "paths") {
+    replyLine = <ReplyOutcome p={rs.paths[0]!} onStep={openStep} />;
+  } else if (replyAnswer) {
     replyLine = <Results key={fwd?.branch} answer={replyAnswer} dir="reply" filter={filter.reply} onFilter={(k) => setKind("reply", k)} />;
   } else if (rs.kind === "not_run") replyLine = <span class="muted">{rs.reason}</span>;
-  else if (rs.kind === "no_reply") replyLine = <span class="muted">no reply</span>;
+  else if (rs.kind === "no_reply") replyLine = <span class="muted">No reply generated</span>;
 
   const activeDiff = diffState.key === diffKey ? diffState : null;
   const diffOut = activeDiff?.out ?? null;
@@ -689,8 +717,15 @@ export function TraceView(props: {
           onFields={props.onFields}
           onRun={props.onRun}
           firstInput={firstInput}
+          applied={applied}
         />
       </Card>
+      {props.previousTime && !props.busy ? (
+        <div class="group" role="status">
+          <span class="muted">Trace from {props.previousTime}. {props.expiredTrace ? "This snapshot has expired. Run on latest to inspect sources and topology." : "A newer snapshot is available."}</span>
+          <button type="button" onClick={props.onLatest}>Run on latest</button>
+        </div>
+      ) : null}
       {props.busy || props.problem || answer ? (
         <Card label="Outcome" class="outcome-card">
           <div class="outcome" aria-live="polite">
@@ -711,14 +746,14 @@ export function TraceView(props: {
                       {replyLine}
                     </div>
                   ) : null}
-                  {fwdItem && !setMode && fwdAll.length === 1 ? (
+                  {fwdItem && !singlePath && !setMode && fwdAll.length === 1 ? (
                     <div class="outcome-line">
                       <span class="t-label muted">Path {fwdItem.number}</span>
                       <OutcomeSymbol kind={fwdItem.verdict.kind} />
                       <VerdictText v={fwdItem.verdict} at={fwdItem.at} onStep={openStep} tunnel={fwdItem.tunnel} />
                     </div>
                   ) : null}
-                  {rs.kind === "paths" && rs.paths.length === 1 ? (
+                  {rs.kind === "paths" && rs.paths.length === 1 && !singleReply ? (
                     <div class="outcome-line">
                       <span class="t-label muted">Reply path {rs.paths[0]!.number}</span>
                       <ReplyOutcome p={rs.paths[0]!} onStep={openStep} />
@@ -768,7 +803,7 @@ export function TraceView(props: {
               </span>
             ) : null}
           </div>
-          {strip && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
+          {strip && pathDevices.length > 1 && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
         </Card>
       ) : recent.length > 0 ? (
         <Card title="Recent queries" flush>
@@ -973,7 +1008,7 @@ export function TraceView(props: {
         <PanelLayout panel={panel}>
           {setMode ? (
             <Card
-              title={grouped ? `Forwarding groups (${partsShown.length})` : "Parts"}
+              title={decisionGroups ? "Paths by policy and outcome" : grouped ? `Forwarding groups (${partsShown.length})` : "Packet sets by path"}
               head={group ? (
                 <button type="button" aria-expanded={showMembers} onClick={() => setShowMembers(!showMembers)}>
                   {showMembers ? "Hide paths" : group.length === 1 ? "Show path" : `Show ${group.length} paths`}
@@ -982,7 +1017,7 @@ export function TraceView(props: {
               flush
             >
               <PartList parts={partsShown} selected={partSel} onSelect={selectPart} row={props.row} />
-              {selectedGroup?.sourceCount !== undefined && selectedGroup.packets ? (
+              {selectedGroup?.packets ? (
                 <details key={selectedGroup.branch}>
                   <summary>Original packets for the selected group</summary>
                   <OriginalPackets packets={selectedGroup.packets} />

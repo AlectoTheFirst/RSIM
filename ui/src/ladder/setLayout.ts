@@ -110,6 +110,7 @@ export interface PartRow {
   branches?: number[];
   packets?: PacketSet;
   sourceCount?: number;
+  policy?: string;
   members?: [string, string][][];
   /** The fields in which the part differs from the query, with the values of the part. */
   fields: [string, string][];
@@ -178,10 +179,10 @@ function union(ranges: Range[]): Range[] {
   return out;
 }
 
-function sourceRanges(ps: PacketSet): Range[] | null {
+function sourceRanges(ps: PacketSet, field: "source.ip" | "destination.ip" = "source.ip"): Range[] | null {
   const ranges: Range[] = [];
   for (const { original } of ps.members) {
-    const source = original["source.ip"];
+    const source = original[field];
     if (typeof source === "string" || "translated" in source) return null;
     const values = "known" in source ? [source.known] : source.in;
     if (!values.length) return null;
@@ -228,6 +229,7 @@ function sources(query: Range[], ranges: Range[]): string {
   }
   if (next < hi) gaps.push([next, hi]);
   const network = `${ipv4(lo)}/${32 - bits}`;
+  if (ranges[0]![0] < lo || next > hi) return text;
   const except = gaps.length ? `${network} except ${rangeText(gaps)}` : network;
   return except.length < text.length ? except : text;
 }
@@ -303,4 +305,79 @@ export function recentOutcome(a: Answer): string {
 export function listing(a: Answer): string {
   if (a.branches_overflow) return `${a.branches.length} listed, total unavailable`;
   return a.branches_cut ? `${a.branches_cut.listed} of ${a.branches_cut.total} listed` : String(a.branches.length);
+}
+
+/** Combine one address axis only when every other original field agrees. */
+export function packetScope(input: PacketSet, packets: PacketSet): string {
+  if (!packets.members.length) return "No packet details";
+  if (packets.members.some((m) => m.original.inner || m.original.encap?.length)) return "Inspect encapsulated packets";
+  const values = headerValues(packets, true);
+  for (const key of ["source.ip", "destination.ip"] as const) {
+    const rest = packets.members.map(({ original }) => JSON.stringify({ ...original, [key]: undefined }));
+    if (!rest.every((r) => r === rest[0])) continue;
+    const ranges = sourceRanges(packets, key);
+    const query = sourceRanges(input, key);
+    if (!ranges || !query) continue;
+    values.set(key, sources(query, ranges));
+    const other = key === "source.ip" ? "destination.ip" : "source.ip";
+    const otherRanges = sourceRanges(packets, other);
+    const otherQuery = sourceRanges(input, other);
+    if (otherRanges && otherQuery) values.set(other, sources(otherQuery, otherRanges));
+    const extra = partFields(input, { members: [packets.members[0]!] })
+      .filter(([name]) => name !== "source.ip" && name !== "destination.ip")
+      .map(([name, value]) => name + " " + value);
+    return [values.get("source.ip") + " to " + values.get("destination.ip"), ...extra].join(", ");
+  }
+  if (packets.members.length === 1) {
+    const fields = partFields(input, packets);
+    return fields.length ? fields.map(([k, v]) => k + " " + v).join(", ") : "All queried packets";
+  }
+  return packets.members.length + " original packet sets";
+}
+
+/** Branch groups describe listed paths only. The engine summary remains authoritative. */
+export function decisionParts(a: Answer): PartRow[] {
+  const parts = partList(a);
+  if (parts.some((p) => p.branches) || a.branches_cut || a.branches_overflow) return parts;
+  const groups = new Map<string, PartRow>();
+  const compactGroups: PartRow[] = [];
+  const query = sourceRanges(a.input);
+  for (const [i, b] of a.branches.entries()) {
+    const compact = b.packets.members.length > 0 && sameOtherFields(b.packets)
+      && !b.packets.members.some((m) => m.original.inner || m.original.encap?.length)
+      && query && sourceRanges(b.packets);
+    const policies = b.steps.filter((s) => s.kind === "firewall_policy" || s.kind === "acl_match");
+    const policy = policies.at(-1);
+    const p = parts[i]!;
+    if (!compact) {
+      groups.set(String(i), { ...p, branches: [b.index], packets: b.packets });
+      continue;
+    }
+    const key = JSON.stringify([b.verdict, p.at?.step.function, p.tunnel, policy?.device, policy?.reason,
+      { ...b.packets.members[0]!.original, "source.ip": undefined }]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { ...p, branches: [], packets: { members: [] }, policy: p.kind === "deliver" ? policy?.reason.detail : undefined };
+      groups.set(key, group);
+      compactGroups.push(group);
+    }
+    group.branches!.push(b.index);
+    group.packets!.members.push(...b.packets.members);
+  }
+  for (const group of compactGroups) {
+    const packets = group.packets!;
+    group.fields = [["", packetScope(a.input, packets)]];
+    group.members = undefined;
+  }
+  return [...groups.values()];
+}
+
+export function outcomeHeadline(answer: Answer): string {
+  const kinds = new Set(resultRows(answer).map((row) => row.kind));
+  if (answer.branches_cut || answer.branches_overflow) return "Partial path listing";
+  if (kinds.size === 1 && kinds.has("drop")) return "All packets dropped";
+  if (kinds.size === 1 && kinds.has("deliver")) return "All packets delivered";
+  if (kinds.size === 1 && kinds.has("exit")) return "All packets exit the modelled network";
+  if (kinds.size === 2 && kinds.has("drop") && kinds.has("deliver")) return "Some packets delivered, others dropped";
+  return kinds.size > 1 ? "Multiple outcomes" : "Outcome unresolved";
 }

@@ -21,7 +21,7 @@ import {
 import { Icon } from "./Icon";
 import { OptionList, useAsk, useEndpoints, useEntryList } from "./Picker";
 import { PICKER_CLOSED, type PickerState, ingressStage, pickerKey } from "./pick";
-import { type Fields, type QueryField, connectionPlaceholder, hasDefaults, showTcpFlags, swapped, toggleDefaults, unstatedLabel } from "./query";
+import { type Fields, type QueryField, connectionPlaceholder, hasDefaults, showTcpFlags, swapped, toggleDefaults } from "./query";
 
 /** The fields whose value the endpoint picker proposes. */
 const PICKED = new Set<QueryField>(["source.ip", "destination.ip"]);
@@ -311,6 +311,7 @@ export function QueryBar(props: {
   onFields: (f: Fields) => void;
   onRun: () => void;
   firstInput: { current: HTMLInputElement | null };
+  applied?: string;
 }) {
   const [added, setAdded] = useState<ReadonlySet<QueryField>>(new Set());
   const [checked, setChecked] = useState<ReadonlySet<QueryField>>(new Set());
@@ -326,6 +327,10 @@ export function QueryBar(props: {
   }, [focusNext]);
   const value = (k: QueryField) => props.fields[k] ?? "";
   const defaults = hasDefaults(props.fields);
+  const assumptions = QUERY_FIELDS.flatMap((k) => {
+    const assumed = !value(k).trim() && connectionPlaceholder(props.fields, k);
+    return assumed ? [k + " " + assumed] : [];
+  });
   const ofMode = QUERY_FIELDS.filter((k) => k !== "unstated");
   const tcp = showTcpFlags(props.fields);
   const shown = ofMode.filter((k) => BASE_FIELDS.has(k) || (tcp && k === "tcp_flags") || value(k) !== "" || added.has(k));
@@ -387,14 +392,21 @@ export function QueryBar(props: {
         />
       ) : null}
       <label class="qfield-row t-label">
-        Unstated fields
+        Packet assumptions
         <select class="t-body" value={defaults ? "defaults" : "all"} onChange={() => props.onFields(toggleDefaults(props.fields))}>
-          <option value="defaults">{unstatedLabel(true)}</option>
-          <option value="all">{unstatedLabel(false)}</option>
+          <option value="defaults">New connection</option>
+          <option value="all">All packet combinations</option>
         </select>
       </label>
       <span class="grow" />
       <button type="submit">Run</button>
+      {assumptions.length || props.applied ? (
+        <details class="query-assumptions t-label muted">
+          <summary>Applied defaults</summary>
+          {assumptions.length ? <div>Current query uses {assumptions.join(", ")}</div> : null}
+          {props.applied ? <div>Last trace used {props.applied.slice(props.applied.indexOf(":") + 1).trim()}</div> : null}
+        </details>
+      ) : null}
     </form>
   );
 }

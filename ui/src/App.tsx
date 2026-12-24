@@ -10,13 +10,13 @@ import { CoverageView } from "./coverage/CoverageView";
 import { InventoryView } from "./inventory/InventoryView";
 import { TraceView } from "./ladder/Trace";
 import { Card, Empty } from "./page/Card";
-import { navFor, type View } from "./page/frame";
+import { clockText, snapshotTime, navFor, type View } from "./page/frame";
 import { ToastHost } from "./page/Toast";
 import { toast, toastProblem } from "./page/notes";
 import { pollDelay } from "./page/poll";
 import { TopBar } from "./page/TopBar";
 import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, pinOf, queryOf, scenarioOf, shownTwin, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withPin, withTwin } from "./page/url";
-import { type Fields, TraceRequests, requestBody, traceEcho, traceFields } from "./page/query";
+import { type Fields, TraceRequests, keepTrace, requestBody, traceEcho, traceFields } from "./page/query";
 import { TablesView } from "./tables/TablesView";
 import { TopologyView } from "./topology/TopologyView";
 import { type Prefs, applyTheme, loadPrefs, savePrefs } from "./theme";
@@ -99,6 +99,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [info, setInfo] = useState<Twin | null>(null);
   const [fields, setFields] = useState<Fields>({});
   const [result, setResult] = useState<Result | null>(null);
+  const resultRef = useRef(result);
+  resultRef.current = result;
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const requests = useMemo(() => new TraceRequests(), []);
@@ -241,7 +243,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setBusy(false);
   }
 
-  async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
+  async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = [], refresh = false) {
     if (!canQuery) return;
     const current = requests.start(t);
     setBusy(true);
@@ -254,9 +256,13 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
       // An answer of another snapshot than the requested twin reads the twin list again.
       if (resultTwin !== t) void refreshTwins();
-      setFields(traceEcho(out.query as unknown as Record<string, unknown>));
+      if (!refresh) setFields(traceEcho(out.query as unknown as Record<string, unknown>));
     } catch (e) {
       if (!current()) return;
+      if (refresh) {
+        toastProblem(e instanceof ApiProblem ? e.detail : String(e));
+        return;
+      }
       if (replaced(e) && isSnapshot(t)) {
         await rerun(t, qid, since, down);
         return;
@@ -364,7 +370,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       setSearch(window.location.search);
       const u = readUrl();
       setPin(pinOf(window.location.search));
-      if (canQuery && u.q) void load(requestTwin(u.twin), u.q);
+      const cached = resultRef.current;
+      if (canQuery && u.q && !(cached?.qid === u.q && (cached.twin === u.twin || (!u.twin && isSnapshot(cached.twin))))) {
+        void load(requestTwin(u.twin), u.q);
+      }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -407,7 +416,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       canSources && sourceTwin && result
         ? (span: Span) =>
             getSourceLines(sourceTwin, span).catch((e: unknown) => {
-              if (replaced(e) && isSnapshot(sourceTwin)) void rerun(sourceTwin, result.qid);
+              if (replaced(e) && isSnapshot(sourceTwin)) toastProblem("Source snapshot expired. Run the trace on the latest snapshot to inspect its sources.");
               throw e;
             })
         : undefined,
@@ -453,12 +462,14 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   };
 
   const activeTwin = evalTwin || twin;
-  // Clear any Trace answer that belongs to an earlier twin (after a mode
-  // switch, layer edit, scenario switch or snapshot replacement).
+  // A live refresh advances the query target without changing the open investigation.
+  const liveTrace = pin === null && !scenarioTwin && isSnapshot(activeTwin);
+  const traceTime = result && liveTrace && result.twin < activeTwin ? snapshotTime(result.twin) : null;
+  const expiredTrace = traceTime !== null && store?.previous !== result?.twin;
   useEffect(() => {
-    if (requests.switchTo(activeTwin)) setBusy(false);
-    setResult((last) => last?.twin === activeTwin ? last : null);
-  }, [activeTwin]);
+    if (requests.switchTo(activeTwin, liveTrace)) setBusy(false);
+    setResult((last) => last && keepTrace(last.twin, activeTwin, liveTrace) ? last : null);
+  }, [activeTwin, liveTrace]);
   // The twin of the URL of a link: the scenario twin, else the pinned twin, else none in Live mode.
   const linkTwin = scenarioTwin ?? basePin ?? "";
   const traceBaseTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.base : null;
@@ -602,7 +613,15 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         timing={timing}
         row={prefs.row}
         onRun={() => void run()}
-        onTopology={canTopology ? (qid, branch) => navigate(topologySearch(linkTwin, qid, branch)) : undefined}
+        expiredTrace={expiredTrace}
+        previousTime={traceTime === null ? null : clockText(traceTime)}
+        onLatest={() => {
+          if (result) void load(activeTwin, result.qid, performance.now(), result.down, true);
+        }}
+        onTopology={canTopology && result && !expiredTrace ? (qid, branch) => {
+          if (isSnapshot(result.twin)) setPin(result.twin);
+          navigate(topologySearch(result.twin, qid, branch));
+        } : undefined}
         copy={copy}
         sourceLines={sourceLines}
         canReadInventory={canInvRead}

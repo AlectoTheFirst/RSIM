@@ -144,10 +144,10 @@ export function BlastQueryCard(props: {
             </select>
           </label>
           <label class="whatif-field">
-            <span class="t-label">Unstated fields</span>
+            <span class="t-label">Packet assumptions</span>
             <select class="t-body" value={draft.unstated} onChange={(e) => patch({ unstated: e.currentTarget.value === "all" ? "all" : "defaults" })}>
-              <option value="defaults">Connection</option>
-              <option value="all">All values</option>
+              <option value="defaults">New connection</option>
+              <option value="all">All packet combinations</option>
             </select>
           </label>
           {draft.transport === "tcp" ? (
