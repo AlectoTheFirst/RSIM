@@ -1,0 +1,38 @@
+# Helm pilot
+
+This chart renders one service release or one explicitly requested operation. The files in `ci/` use reserved addresses and synthetic image digests. They are for offline rendering only. The chart requires Kubernetes 1.29 or later. An absent pilot launcher, a failed check or an unavailable claim blocks startup.
+
+Run the static checks from the repository root with Helm and Ruby.
+
+```sh
+ruby deploy/tests/security/helm/check.rb
+```
+
+The check lints and renders the three profiles and isolated jobs. It checks each pod, network policy and mount against an independent role list. The check cannot measure live storage fencing, certificate validity or network enforcement.
+
+## Site prerequisites
+
+Use a dedicated namespace for each installation and zone. The cluster administrator must restrict pod creation, workload edits, ephemeral containers, exec, attach, port forwarding, Secret access, service account use and claim attachment. Restrict changes to labels, nodes, routes and policies. Reserve deployment access for the reviewed release process. The chart creates no role bindings. Reject grants inherited from the namespace or cluster that exceed the role.
+
+Supply a dedicated PostgreSQL 17 Linux VM with guest LUKS2 for database files, WAL, tablespaces, temporary files, replicas and logs. Place the mutually authenticated authority on an independently administered host. Both endpoints require local server names and fixed addresses. The pods use those names for certificate verification. The live proxy must keep TLS to the service on port 8787. The pilot allows individual IPv4 addresses and TCP ports. Verify the source address seen after routing. A changed address needs a fresh review.
+
+The signed deployment record must bind the site, zone, namespace, role, image, primary, authority, writer epoch, node, boot, volume identities and grants. The site values contain only the reference digests for the deployment, database, storage, network and admission evidence. The chart checks the shape of the references. The launcher must check the actual records against independent trust roots at startup and after a restart. Refuse missing, expired or conflicting evidence. Include host firewall tests, namespace restrictions, protected node labels, disabled core dumps, protected swap and the result of the last fencing test. Verify same-node and cross-node denial of a second writer before service.
+
+## Mounts
+
+An independent controller supplies all existing claims. An uninstall leaves them in place. Use manually unlocked storage outside ordinary control-plane backups for private material. Never put keys, passwords, credential files or profiles in Helm values or release history.
+
+- Each role uses claims named `<installation>-<zone>-<role>-<purpose>`. The profile claim contains `/etc/rsim/profile.json`. Read-only private claims mount at `/run/rsim/<purpose>`. The role list in `templates/_grants.tpl` defines the allowed purposes.
+- The database claim contains `ca.pem` and `password`. Use regular files owned by the role UID with mode 0400. Only the backup claim also contains `dump.pgpass`, a separate mode 0400 PostgreSQL password file for `rsim_dump` on the designated database. The backup process uses `rsim_backup` for the cut and its pins.
+- Each graph claim projects the same encrypted store at `/var/lib/rsim/store`. Readers receive a read-only projection. Use directory mode 0750, file mode 0440 and GID 65532. The storage controller maps the active writer UID to the graph owner. It must revoke the old writable mapping before issuing another.
+- Every writer also requires the same `<installation>-<zone>-fence` claim at `/var/lib/rsim/fence`. Require a CSI driver that enforces ReadWriteOncePod and an independent host fence that blocks stale writers even after a pause or node failure. Refuse a missing or mismatched claim, driver, backing device, encryption proof or writer lease.
+- The archive claim is `<installation>-<zone>-archive`. Backup writes sealed sets to the approved immutable destination. Offline key release reads a separately supplied recovery copy. Individual read-only handoff mounts expose an authenticated one-use channel under `/run/rsim/handoff`. Never spool a plaintext dump. The restore job receives verified data without the recovery key.
+- The converter has a separate read-only source at `/var/lib/rsim/legacy`. Conversion uses isolated database endpoints, staging storage and credentials.
+
+## Operations
+
+Start a fresh installation with explicit `migrator` and `grant-admin` operations under the installation fence. Complete authenticated enrollment before enabling collection. The `serve` operation starts the API and audit delivery. Collector and webhook are separate optional deployments. Only the demo profile accepts the explicit `demo-seed` publication. It cannot reach devices.
+
+Use a separate release and a fresh approval for each job. The jobs have one attempt and a deadline. Use `backup` for an approved cut and `git` for an approved sync. Use the recovery zone for `key-release`, `restore` and `verify` and the conversion zone for `converter`. Verification exposes only the isolated API to its verifier. Reserve the private service address and issue the certificate for `verify-api.rsim.invalid`. Stop and fence the verification deployment after the check.
+
+Before migration, rotation, pruning or failover, stop collection, drain work and fence the old writer at the host and storage controller. Verify detachment and the independent journal before changing the approved node or writer epoch. Reconcile interrupted operations by ID. Start exactly one approved writer and test denial of the old lease before reopening. A Helm rollback cannot restore the database, graph or authority. Keep the installation isolated if the committed state cannot be proved.

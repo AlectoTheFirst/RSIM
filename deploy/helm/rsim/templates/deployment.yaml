@@ -1,172 +1,31 @@
 {{- include "rsim.validate" . -}}
+{{- range $role := include "rsim.roles" . | fromJsonArray -}}
+{{- $ctx := include "rsim.context" (dict "root" $ "role" $role) | fromJson -}}
+{{- $_ := set $ctx "root" $ -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {{- include "rsim.metadata" $ctx | nindent 2 }}
+automountServiceAccountToken: false
+---
+{{- if $ctx.grant.server }}
 apiVersion: apps/v1
 kind: Deployment
-metadata:
-  name: {{ include "rsim.fullname" . }}
-  labels: {{- include "rsim.labels" . | nindent 4 }}
-    app.kubernetes.io/component: api
+metadata: {{- include "rsim.metadata" $ctx | nindent 2 }}
 spec:
   replicas: 1
-  # One writer of the store on a ReadWriteOnce volume.
-  strategy:
-    type: Recreate
+  strategy: { type: Recreate }
   selector:
-    matchLabels: {{- include "rsim.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: api
-  template:
-    metadata:
-      labels: {{- include "rsim.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: api
-      annotations:
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
-        {{- with .Values.api.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
-    spec:
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets: {{- toYaml . | nindent 8 }}
-      {{- end }}
-      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      initContainers:
-        - name: wait-postgres
-          image: {{ .Values.postgres.image }}
-          command:
-            - sh
-            - -c
-            - until pg_isready -q -h {{ include "rsim.postgresHost" . }} -p 5432 -U {{ .Values.postgres.username }} -d {{ .Values.postgres.database }}; do sleep 2; done
-          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
-          resources:
-            requests: { cpu: 10m, memory: 16Mi }
-            limits: { cpu: 100m, memory: 64Mi }
-        {{- if .Values.demo.seed }}
-        - name: seed
-          image: {{ include "rsim.image" (dict "repository" .Values.collector.image.repository "tag" .Values.collector.image.tag "digest" .Values.collector.image.digest "appVersion" .Chart.AppVersion) }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - --data
-            - /data/rsim
-            - seed
-            - --demo
-            - /usr/share/rsim/{{ .Values.demo.estate }}
-            - --if-empty
-          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
-          resources: {{- toYaml .Values.demo.resources | nindent 12 }}
-          volumeMounts:
-            - name: data
-              mountPath: /data
-        {{- end }}
-      containers:
-        - name: api
-          image: {{ include "rsim.image" (dict "repository" .Values.image.repository "tag" .Values.image.tag "digest" .Values.image.digest "appVersion" .Chart.AppVersion) }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - --listen
-            - 0.0.0.0:8787
-            - --store
-            - /data/rsim
-            {{- if .Values.scenarios.enabled }}
-            - --scenarios
-            - /var/lib/rsim/scenarios
-            {{- end }}
-            {{- if and .Values.suites.enabled (or .Values.suites.existingConfigMap .Values.suites.existingClaim) }}
-            - --suites
-            - /etc/rsim/suites
-            {{- end }}
-            {{- range (include "rsim.publicOrigins" . | fromJsonArray) }}
-            - --public-origin
-            - {{ . | quote }}
-            {{- end }}
-            {{- range .Values.api.trustedProxies }}
-            - --trusted-proxy
-            - {{ . | quote }}
-            {{- end }}
-          env: {{- include "rsim.databaseEnv" . | nindent 12 }}
-          ports:
-            - name: http
-              containerPort: 8787
-          livenessProbe:
-            httpGet: { path: /healthz, port: http }
-            periodSeconds: 10
-          readinessProbe:
-            httpGet: { path: /readyz, port: http }
-            periodSeconds: 5
-          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
-          resources: {{- toYaml .Values.api.resources | nindent 12 }}
-          volumeMounts:
-            - name: data
-              mountPath: /data
-              readOnly: true
-            {{- if .Values.scenarios.enabled }}
-            - name: scenarios
-              mountPath: /var/lib/rsim/scenarios
-            {{- end }}
-            {{- if and .Values.suites.enabled (or .Values.suites.existingConfigMap .Values.suites.existingClaim) }}
-            - name: suites
-              mountPath: /etc/rsim/suites
-              readOnly: true
-            {{- end }}
-        {{- if .Values.collector.enabled }}
-        - name: collector
-          image: {{ include "rsim.image" (dict "repository" .Values.collector.image.repository "tag" .Values.collector.image.tag "digest" .Values.collector.image.digest "appVersion" .Chart.AppVersion) }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            {{- if .Values.collector.envSecret }}
-            - --env
-            - /run/rsim/collect.env
-            {{- end }}
-            - --data
-            - /data/rsim
-            - run
-            - --repeat
-            {{- if .Values.collector.strictPins }}
-            - --strict-pins
-            {{- end }}
-          env: {{- include "rsim.databaseEnv" . | nindent 12 }}
-          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
-          resources: {{- toYaml .Values.collector.resources | nindent 12 }}
-          volumeMounts:
-            - name: data
-              mountPath: /data
-            {{- if .Values.collector.envSecret }}
-            - name: collect-env
-              mountPath: /run/rsim
-              readOnly: true
-            {{- end }}
-        {{- end }}
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: {{ include "rsim.fullname" . }}-data
-        {{- if .Values.scenarios.enabled }}
-        - name: scenarios
-          persistentVolumeClaim:
-            claimName: {{ default (printf "%s-scenarios" (include "rsim.fullname" .)) .Values.scenarios.existingClaim }}
-        {{- end }}
-        {{- if and .Values.suites.enabled .Values.suites.existingConfigMap }}
-        - name: suites
-          configMap:
-            name: {{ .Values.suites.existingConfigMap }}
-        {{- else if and .Values.suites.enabled .Values.suites.existingClaim }}
-        - name: suites
-          persistentVolumeClaim:
-            claimName: {{ .Values.suites.existingClaim }}
-        {{- end }}
-        {{- if and .Values.collector.enabled .Values.collector.envSecret }}
-        - name: collect-env
-          secret:
-            secretName: {{ .Values.collector.envSecret }}
-            items:
-              - key: collect.env
-                path: collect.env
-        {{- end }}
-      {{- with .Values.api.nodeSelector }}
-      nodeSelector: {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.api.tolerations }}
-      tolerations: {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.api.affinity }}
-      affinity: {{- toYaml . | nindent 8 }}
-      {{- end }}
+    matchLabels: {{- include "rsim.roleLabels" $ctx | nindent 6 }}
+{{- else }}
+apiVersion: batch/v1
+kind: Job
+metadata: {{- include "rsim.metadata" $ctx | nindent 2 }}
+spec:
+  parallelism: 1
+  completions: 1
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ $.Values.jobDeadlineSeconds }}
+{{- end }}
+  template: {{- include "rsim.pod" $ctx | nindent 4 }}
+{{ end -}}

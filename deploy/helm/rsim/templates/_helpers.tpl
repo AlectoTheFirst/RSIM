@@ -1,20 +1,10 @@
-{{- define "rsim.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-
 {{- define "rsim.fullname" -}}
-{{- if .Values.fullnameOverride -}}
-{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
-{{- else if contains (include "rsim.name" .) .Release.Name -}}
-{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- else -}}
-{{- printf "%s-%s" .Release.Name (include "rsim.name" .) | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
+{{- .Release.Name -}}
 {{- end -}}
 
 {{- define "rsim.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "rsim.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
 {{- define "rsim.labels" -}}
@@ -24,65 +14,105 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{/* An image reference: repository with the digest, else with the tag, else with the app version. */}}
-{{- define "rsim.image" -}}
-{{- if .digest -}}
-{{ .repository }}@{{ .digest }}
-{{- else -}}
-{{ .repository }}:{{ default .appVersion .tag }}
-{{- end -}}
+{{- define "rsim.roleLabels" -}}
+{{ include "rsim.selectorLabels" .root }}
+app.kubernetes.io/component: {{ .role }}
 {{- end -}}
 
-{{- define "rsim.secretName" -}}
-{{- default (printf "%s-db" (include "rsim.fullname" .)) .Values.secrets.existingSecret -}}
+{{- define "rsim.metadata" -}}
+name: {{ .name }}
+labels:
+  {{- include "rsim.labels" .root | nindent 2 }}
+  app.kubernetes.io/component: {{ .role }}
 {{- end -}}
 
-{{- define "rsim.postgresHost" -}}
-{{ include "rsim.fullname" . }}-postgres
+{{/* Each job runs under a separate release. The service release never owns a migration. */}}
+{{- define "rsim.roles" -}}
+{{- $roles := list .Values.operation -}}
+{{- if eq .Values.operation "serve" -}}
+  {{- $roles = list "api" "audit" -}}
+  {{- if .Values.collector }}{{ $roles = append $roles "collector" }}{{ end -}}
+  {{- if .Values.webhook }}{{ $roles = append $roles "webhook" }}{{ end -}}
+{{- else if eq .Values.operation "verify" -}}
+  {{- $roles = list "verify-api" "verifier" -}}
+{{- end -}}
+{{- toJson $roles -}}
 {{- end -}}
 
-{{/* The environment of the inventory database URL. */}}
-{{- define "rsim.databaseEnv" -}}
-- name: RSIM_DB_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: {{ include "rsim.secretName" . }}
-      key: postgres-password
-- name: RSIM_SECRET_KEY
-  valueFrom:
-    secretKeyRef:
-      name: {{ include "rsim.secretName" . }}
-      key: secret-key
-      optional: true
-- name: RSIM_INVENTORY_URL
-  value: postgres://{{ .Values.postgres.username }}:$(RSIM_DB_PASSWORD)@{{ include "rsim.postgresHost" . }}:5432/{{ .Values.postgres.database }}
-{{- end -}}
-
-{{/* The origins of the server: the ingress host and api.publicOrigins. */}}
-{{- define "rsim.publicOrigins" -}}
-{{- $o := list -}}
-{{- if .Values.ingress.enabled -}}
-{{- $o = append $o (printf "%s://%s" (ternary "https" "http" .Values.ingress.tls.enabled) .Values.ingress.host) -}}
-{{- end -}}
-{{- range .Values.api.publicOrigins -}}
-{{- $o = append $o . -}}
-{{- end -}}
-{{- toJson $o -}}
+{{- define "rsim.context" -}}
+{{- $root := .root -}}
+{{- $grant := index (include "rsim.grants" $root | fromYaml) .role -}}
+{{- $name := printf "%s-%s" (include "rsim.fullname" $root) .role -}}
+{{- $site := printf "%s-%s" $root.Values.installation $root.Values.zone -}}
+{{- toJson (dict "role" .role "grant" $grant "name" $name "site" $site) -}}
 {{- end -}}
 
 {{- define "rsim.validate" -}}
-{{- if and .Values.ingress.enabled (not .Values.ingress.host) -}}
-{{- fail "ingress.enabled needs ingress.host" -}}
+{{- $v := .Values -}}
+{{- if or (gt (len .Release.Name) 48) (contains "." .Release.Name) -}}
+  {{- fail "The release name must be a DNS label of at most 48 characters." -}}
 {{- end -}}
-{{- if and .Values.ingress.enabled .Values.ingress.tls.enabled (not .Values.ingress.tls.secretName) -}}
-{{- fail "ingress.tls.enabled needs ingress.tls.secretName" -}}
+{{- $ops := dict "live" (list "serve" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- if not (has $v.operation (index $ops $v.zone)) -}}
+  {{- fail "The operation requires its own isolation zone." -}}
 {{- end -}}
-{{- range (include "rsim.publicOrigins" . | fromJsonArray) -}}
-{{- if and (hasPrefix "https://" .) (not $.Values.api.trustedProxies) -}}
-{{- fail (printf "the https origin %s needs api.trustedProxies: the address of the proxy that ends TLS" .) -}}
+{{- if and (ne $v.zone "live") (or $v.apiProxy $v.callbackProxy $v.audit $v.git $v.webhook $v.collector $v.devices) -}}
+  {{- fail "The isolated zone cannot include live destinations or services." -}}
 {{- end -}}
+{{- if or (and $v.verifyService (ne $v.zone "recovery")) (and $v.legacy (ne $v.zone "conversion")) -}}
+  {{- fail "Recovery and conversion need independent endpoints." -}}
 {{- end -}}
-{{- if and (not .Values.secrets.existingSecret) (not .Values.secrets.postgresPassword) -}}
-{{- fail "set secrets.existingSecret, or secrets.postgresPassword" -}}
+{{- if and (eq $v.operation "serve") (not $v.apiProxy) -}}
+  {{- fail "Set the trusted TLS proxy address." -}}
+{{- end -}}
+{{- if and $v.webhook (not $v.callbackProxy) -}}
+  {{- fail "Set the trusted callback proxy address." -}}
+{{- end -}}
+{{- if and (eq $v.operation "verify") (not $v.verifyService) -}}
+  {{- fail "Set the private verification service address." -}}
+{{- end -}}
+{{- if and (eq $v.operation "demo-seed") (ne $v.profile "demo") -}}
+  {{- fail "Only the demo profile accepts a synthetic publication." -}}
+{{- end -}}
+{{- if and (eq $v.profile "demo") (or $v.collector $v.devices $v.git $v.webhook) -}}
+  {{- fail "The demo profile cannot contact live targets." -}}
+{{- end -}}
+{{- if and $v.collector (has $v.operation (list "rotation" "prune" "migrator" "grant-admin")) -}}
+  {{- fail "Stop and fence the collector before maintenance." -}}
+{{- end -}}
+{{- $addresses := list -}}
+{{- $hosts := list -}}
+{{- range $target := list "database" "authority" "audit" "git" "legacy" -}}
+  {{- with (index $v $target) -}}
+    {{- if or (has .address $addresses) (has .host $hosts) -}}
+      {{- fail "Each target needs a separate address and server name." -}}
+    {{- end -}}
+    {{- $addresses = append $addresses .address -}}
+    {{- $hosts = append $hosts .host -}}
+  {{- end -}}
+{{- end -}}
+{{- range $peer := list $v.apiProxy $v.callbackProxy $v.verifyService -}}
+  {{- if $peer -}}
+    {{- if has $peer $addresses }}{{ fail "Use a separate address for each ingress peer." }}{{ end -}}
+    {{- $addresses = append $addresses $peer -}}
+  {{- end -}}
+{{- end -}}
+{{- range $v.devices -}}
+  {{- if has .address $addresses }}{{ fail "A device cannot share a service address." }}{{ end -}}
+{{- end -}}
+{{- range $v.evidence -}}
+  {{- if regexMatch "^sha256:0+$" . }}{{ fail "Supply the signed evidence digest." }}{{ end -}}
+{{- end -}}
+{{- $grants := include "rsim.grants" . | fromYaml -}}
+{{- range $role := include "rsim.roles" . | fromJsonArray -}}
+  {{- $image := index $v.images $role -}}
+  {{- if or (not $image) (regexMatch "@sha256:0+$" $image) -}}
+    {{- fail (printf "Pin the %s image by digest." $role) -}}
+  {{- end -}}
+  {{- range $target := (index $grants $role).targets -}}
+    {{- if and (ne $target "verify-api") (not (index $v $target)) -}}
+      {{- fail (printf "The %s role requires a %s destination." $role $target) -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}

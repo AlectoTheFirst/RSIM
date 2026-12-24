@@ -1,0 +1,5 @@
+# No local socket or plaintext connections. Only the scoped logins use TLS.
+local all all reject
+hostnossl all all all reject
+hostssl rsim rsim_authority,rsim_api,rsim_collector,rsim_rotation,rsim_prune,rsim_grant_admin,rsim_migrator,rsim_git,rsim_webhook,rsim_backup,rsim_dump,rsim_audit all scram-sha-256
+host all all all reject

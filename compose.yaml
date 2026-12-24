@@ -1,72 +1,419 @@
-# A local instance of rsim with sign-in: PostgreSQL, rsim-api on
-# http://localhost:8787 and, with the profile `collect`, the collector.
-#
-#   echo "RSIM_DB_PASSWORD=$(openssl rand -hex 16)" > .env
-#   echo "RSIM_ENV_FILE=<env file outside the repository>" >> .env
-#   echo "RSIM_SECRET_KEY=$(openssl rand -hex 32)" >> <env file>
-#   podman compose up --build
-#   podman compose --profile collect up --build
-#
-# The store, the store keys and the pins are in the volume rsim-data.
-# RSIM_ENV_FILE=<env file> mounts an env file in rsim-api and the collector:
-# the secrets of the credentials with the source env or env-url, and
-# RSIM_SECRET_KEY, the key of the secrets of the managed credentials, which
-# is the only line that rsim-api reads. The env file stays outside the
-# repository.
+# Run one signed site and one operating mode per project. There is no
+# unprofiled service. Keep the independent authority on its own host.
+# The pinned launchers must enforce the profile before every process start.
+# See deploy/tests/security/compose/README.md for the host requirements.
+name: "${RSIM_PROJECT:?}"
 
-name: rsim
+x-bind: &bind
+  type: bind
+  read_only: true
+  bind: {create_host_path: false}
+
+x-runtime: &runtime
+  image: "${RSIM_PILOT_REPOSITORY:?}@sha256:${RSIM_PILOT_DIGEST:?}"
+  pull_policy: never
+  entrypoint: ["/usr/local/bin/rsim-pilot"]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    core: {soft: 0, hard: 0}
+  restart: "no"
+  logging: {driver: "none"}
+
+x-client: &client
+  RSIM_INVENTORY_CA_FILE: /run/rsim/db/ca.pem
+  RSIM_INVENTORY_PASSWORD_FILE: /run/rsim/db/password
+
+x-postgres: &postgres
+  <<: *runtime
+  image: "${RSIM_PG_REPOSITORY:?}@sha256:${RSIM_PG_DIGEST:?}"
+  user: "999:999"
+  environment:
+    PGDATA: /var/lib/postgresql/data
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "postgres", "--profile", "/etc/rsim/profile.json"]
+    interval: 5s
+    timeout: 4s
+    retries: 12
 
 services:
   postgres:
-    image: docker.io/library/postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
-    environment:
-      POSTGRES_USER: rsim
-      POSTGRES_DB: rsim
-      POSTGRES_PASSWORD: ${RSIM_DB_PASSWORD:?set RSIM_DB_PASSWORD in .env}
+    <<: *postgres
+    profiles: [live, collect, rotate, prune, demo, grants, migrate, git, webhook, backup]
+    command: ["run", "--role", "postgres", "--profile", "/etc/rsim/profile.json"]
+    networks: [db-api, db-collector, db-rotation, db-prune, db-demo-seed, db-grant-admin, db-migrator, db-git, db-webhook, db-backup, db-audit, db-authority]
     volumes:
-      - rsim-db:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "rsim", "-d", "rsim"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/postgres/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/postgres/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/postgres/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/postgres/data", target: /var/lib/postgresql/data, read_only: false}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/postgres/tls", target: /run/rsim/tls}
+      - {<<: *bind, source: "./deploy/tests/security/compose/postgresql.conf", target: /etc/rsim/postgresql.conf}
+      - {<<: *bind, source: "./deploy/tests/security/compose/live.hba", target: /etc/rsim/pg_hba.conf}
 
   api:
-    build:
-      context: .
-      dockerfile: Containerfile
-      target: rsim
-    image: localhost/rsim:dev
+    <<: *runtime
+    profiles: [live]
+    user: "65531:65532"
+    command: ["run", "--role", "api", "--profile", "/etc/rsim/profile.json"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "api", "--profile", "/etc/rsim/profile.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
     environment:
-      RSIM_INVENTORY_URL: postgres://rsim:${RSIM_DB_PASSWORD}@postgres:5432/rsim
-    command: ["--listen", "0.0.0.0:8787", "--store", "/data", "--env", "/run/rsim/collect.env"]
-    volumes:
-      - rsim-data:/data:ro
-      - ${RSIM_ENV_FILE:-/dev/null}:/run/rsim/collect.env:ro
-    ports:
-      - "127.0.0.1:8787:8787"
-    read_only: true
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_api@postgres:5432/rsim?sslmode=require"
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+    networks: [db-api]
+    ports: ["127.0.0.1:8787:8787"]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/api/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/api/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/api/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/api/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/api/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/store", target: /var/lib/rsim/store}
 
   collector:
-    profiles: ["collect"]
-    build:
-      context: .
-      dockerfile: Containerfile
-      target: rsim-collect
-    image: localhost/rsim-collect:dev
+    <<: *runtime
+    profiles: [collect]
+    user: "65532:65532"
+    command: ["run", "--role", "collector", "--profile", "/etc/rsim/profile.json"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "collector", "--profile", "/etc/rsim/profile.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
     environment:
-      RSIM_INVENTORY_URL: postgres://rsim:${RSIM_DB_PASSWORD}@postgres:5432/rsim
-    volumes:
-      - rsim-data:/data
-      - ${RSIM_ENV_FILE:-/dev/null}:/run/rsim/collect.env:ro
-    read_only: true
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_collector@postgres:5432/rsim?sslmode=require"
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+    networks: [db-collector]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/collector/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/collector/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/collector/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/collector/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/collector/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/writers/collector/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/fence", target: /var/lib/rsim/fence}
 
-volumes:
-  rsim-db:
-  rsim-data:
+  rotation:
+    <<: *runtime
+    profiles: [rotate]
+    user: "65530:65532"
+    command: ["run", "--role", "rotation", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_rotation@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-rotation]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/rotation/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/rotation/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/rotation/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/rotation/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/rotation/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/writers/rotation/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/fence", target: /var/lib/rsim/fence}
+
+  prune:
+    <<: *runtime
+    profiles: [prune]
+    user: "65529:65532"
+    command: ["run", "--role", "prune", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_prune@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-prune]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/prune/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/prune/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/prune/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/prune/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/writers/prune/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/fence", target: /var/lib/rsim/fence}
+
+  demo-seed:
+    <<: *runtime
+    profiles: [demo]
+    user: "65528:65532"
+    command: ["run", "--role", "demo-seed", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_collector@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-demo-seed]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/demo-seed/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/demo-seed/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/demo-seed/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/demo-seed/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/demo-seed/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/writers/demo-seed/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/fence", target: /var/lib/rsim/fence}
+
+  grant-admin:
+    <<: *runtime
+    profiles: [grants]
+    user: "65523:65523"
+    command: ["run", "--role", "grant-admin", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_grant_admin@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-grant-admin]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/grant-admin/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/grant-admin/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/grant-admin/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/grant-admin/db", target: /run/rsim/db}
+
+  migrator:
+    <<: *runtime
+    profiles: [migrate]
+    user: "65522:65522"
+    command: ["run", "--role", "migrator", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_migrator@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-migrator]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/migrator/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/migrator/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/migrator/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/migrator/db", target: /run/rsim/db}
+
+  git:
+    <<: *runtime
+    profiles: [git]
+    user: "65521:65521"
+    command: ["run", "--role", "git", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_git@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-git]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/git/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/git/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/git/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/git/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/git/keys", target: /run/rsim/keys}
+
+  webhook:
+    <<: *runtime
+    profiles: [webhook]
+    user: "65520:65520"
+    command: ["run", "--role", "webhook", "--profile", "/etc/rsim/profile.json"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "webhook", "--profile", "/etc/rsim/profile.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_webhook@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-webhook]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/webhook/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/webhook/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/webhook/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/webhook/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/webhook/keys", target: /run/rsim/keys}
+
+  backup:
+    <<: *runtime
+    profiles: [backup]
+    user: "65519:65532"
+    command: ["run", "--role", "backup", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      PGPASSFILE: /run/rsim/db/dump.pgpass
+      RSIM_INVENTORY_URL: "postgresql://rsim_backup@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-backup]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/backup/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/backup/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/backup/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/backup/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/backup/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/store", target: /var/lib/rsim/store}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/live/archive", target: /var/lib/rsim/archive, read_only: false}
+
+  audit:
+    <<: *runtime
+    profiles: [live]
+    user: "65518:65518"
+    command: ["run", "--role", "audit", "--profile", "/etc/rsim/profile.json"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "audit", "--profile", "/etc/rsim/profile.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_audit@postgres:5432/rsim?sslmode=require"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [db-audit]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/audit/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/audit/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/live/audit/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/audit/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/live/audit/keys", target: /run/rsim/keys}
+
+  recovery-postgres:
+    <<: *postgres
+    profiles: [restore, verify]
+    command: ["run", "--role", "postgres", "--profile", "/etc/rsim/profile.json"]
+    networks: [db-restore, db-verify-api, db-recovery-authority]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/postgres/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/postgres/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/postgres/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/recovery/postgres/data", target: /var/lib/postgresql/data, read_only: false}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/postgres/tls", target: /run/rsim/tls}
+      - {<<: *bind, source: "./deploy/tests/security/compose/postgresql.conf", target: /etc/rsim/postgresql.conf}
+      - {<<: *bind, source: "./deploy/tests/security/compose/recovery.hba", target: /etc/rsim/pg_hba.conf}
+
+  restore:
+    <<: *runtime
+    profiles: [restore]
+    user: "65527:65532"
+    command: ["run", "--role", "restore", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_restore@recovery-postgres:5432/rsim?sslmode=require"
+    depends_on:
+      recovery-postgres: {condition: service_healthy}
+    networks: [db-restore]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/restore/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/restore/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/restore/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/restore/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/recovery/writers/restore/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/recovery/fence", target: /var/lib/rsim/fence}
+
+  verify-api:
+    <<: *runtime
+    profiles: [verify]
+    user: "65525:65532"
+    command: ["run", "--role", "verify-api", "--profile", "/etc/rsim/profile.json"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rsim-pilot", "ready", "--role", "verify-api", "--profile", "/etc/rsim/profile.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_api@recovery-postgres:5432/rsim?sslmode=require"
+    depends_on:
+      recovery-postgres: {condition: service_healthy}
+    networks: [db-verify-api, verification]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verify-api/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verify-api/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verify-api/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/verify-api/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/verify-api/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/recovery/store", target: /var/lib/rsim/store}
+
+  verifier:
+    <<: *runtime
+    profiles: [verify]
+    user: "65524:65524"
+    command: ["run", "--role", "verifier", "--profile", "/etc/rsim/profile.json"]
+    depends_on:
+      verify-api: {condition: service_healthy}
+    networks: [verification]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verifier/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verifier/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/verifier/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/verifier/client", target: /run/rsim/client}
+
+  key-release:
+    <<: *runtime
+    profiles: [key-release]
+    user: "65517:65517"
+    command: ["run", "--role", "key-release", "--profile", "/etc/rsim/profile.json"]
+    network_mode: "none"
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/key-release/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/key-release/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/recovery/key-release/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/recovery/archive", target: /var/lib/rsim/archive}
+
+  conversion-postgres:
+    <<: *postgres
+    profiles: [convert]
+    command: ["run", "--role", "postgres", "--profile", "/etc/rsim/profile.json"]
+    networks: [db-converter]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/postgres/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/postgres/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/postgres/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/conversion/postgres/data", target: /var/lib/postgresql/data, read_only: false}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/conversion/postgres/tls", target: /run/rsim/tls}
+      - {<<: *bind, source: "./deploy/tests/security/compose/postgresql.conf", target: /etc/rsim/postgresql.conf}
+      - {<<: *bind, source: "./deploy/tests/security/compose/conversion.hba", target: /etc/rsim/pg_hba.conf}
+
+  converter:
+    <<: *runtime
+    profiles: [convert]
+    user: "65526:65532"
+    command: ["run", "--role", "converter", "--profile", "/etc/rsim/profile.json"]
+    environment:
+      <<: *client
+      RSIM_INVENTORY_URL: "postgresql://rsim_converter@conversion-postgres:5432/rsim?sslmode=require"
+    depends_on:
+      conversion-postgres: {condition: service_healthy}
+    networks: [db-converter]
+    volumes:
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/converter/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/converter/proof", target: /run/rsim/proof}
+      - {<<: *bind, source: "${RSIM_CONTROL_ROOT:?}/conversion/converter/control", target: /run/rsim/control}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/conversion/converter/db", target: /run/rsim/db}
+      - {<<: *bind, source: "${RSIM_PRIVATE_ROOT:?}/conversion/converter/keys", target: /run/rsim/keys}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/conversion/writers/converter/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/conversion/fence", target: /var/lib/rsim/fence}
+      - {<<: *bind, source: "${RSIM_DATA_ROOT:?}/conversion/legacy", target: /var/lib/rsim/legacy}
+
+networks:
+  db-authority: {internal: true}
+  db-recovery-authority: {internal: true}
+  db-api: {internal: true}
+  db-collector: {internal: true}
+  db-rotation: {internal: true}
+  db-prune: {internal: true}
+  db-demo-seed: {internal: true}
+  db-grant-admin: {internal: true}
+  db-migrator: {internal: true}
+  db-git: {internal: true}
+  db-webhook: {internal: true}
+  db-backup: {internal: true}
+  db-audit: {internal: true}
+  db-restore: {internal: true}
+  db-verify-api: {internal: true}
+  db-converter: {internal: true}
+  verification: {internal: true}

@@ -234,6 +234,11 @@ jobs:
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
             helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
           done
+      - name: Check role isolation and refusal cases
+        run: |
+          ruby deploy/tests/security/helm/check.rb
+          python3 -B deploy/tests/security/compose/check.py
+          bash deploy/tests/security/compose/tls.sh
 
   audit:
     needs: changes

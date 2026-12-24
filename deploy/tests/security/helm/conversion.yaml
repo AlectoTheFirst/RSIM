@@ -1,0 +1,31 @@
+# Synthetic render fixture. The image references do not resolve.
+installation: convert-a
+profile: development
+zone: conversion
+operation: converter
+storage:
+  node: convert-a-node
+  writerEpoch: 50
+  fencing: host-and-rwop
+evidence:
+  deployment: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  database: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  storage: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  network: sha256:4444444444444444444444444444444444444444444444444444444444444444
+  admission: sha256:5555555555555555555555555555555555555555555555555555555555555555
+database:
+  host: db-convert-a.example.invalid
+  address: 192.0.2.50
+  name: convert_a
+  major: 17
+  encryption: guest-luks2
+authority:
+  host: authority-convert-a.example.invalid
+  address: 192.0.2.51
+  port: 9443
+legacy:
+  host: source-convert-a.example.invalid
+  address: 192.0.2.54
+  port: 5432
+images:
+  converter: registry.example.invalid/rsim/converter@sha256:1111111111111111111111111111111111111111111111111111111111111111
