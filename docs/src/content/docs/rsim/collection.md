@@ -29,7 +29,7 @@ When a switch reports its parent switch and the parent port but omits its own up
 
 ## UniFi wireless clients
 
-When a client reports the native network and the VLAN tag of its active WLAN, rsim checks the joined router. A unique neighbour at the client address can confirm the MAC and VLAN. If the router has no entry for the IPv4 address, an IPv6 link-local neighbour with the same MAC can confirm the VLAN. The IPv4 address must belong to the subnet on that interface. Duplicate client identities, a conflicting tagged network or a usable neighbour on another interface prevent this fallback.
+For a wireless client with conflicting network information, collect the client, WLAN, access point and network records along with the connected router's ARP and IPv6 neighbour tables. [Decisions and assumptions](/RSIM/rsim/assumptions/) describes when a neighbour can confirm the client's VLAN.
 
 ## VyOS WireGuard
 
