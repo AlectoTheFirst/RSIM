@@ -16,6 +16,7 @@ use rsim_functions::{
     WirelessAttachment,
 };
 
+use crate::collected::NeighbourRow;
 use crate::links::{External, VlanInfo};
 use crate::unifi::site::{Client, Device, DeviceKind, Forward, Network, Port, Site, Vap, Wlan};
 
@@ -764,26 +765,129 @@ fn ssid_ports<'s>(site: &'s Site, vaps: &[Vap]) -> (Vec<SsidPort<'s>>, BTreeMap<
     (out, errs)
 }
 
-/// A neighbour on the VLAN of the active WLAN and the joined physical port.
-fn confirms_client(
-    router: Option<&RouterPort>,
-    row: &crate::collected::NeighbourRow,
-    client: &Client,
-    net: &Network,
-) -> bool {
-    let (Some(r), Some(vlan), Some(m)) = (router, net.vlan, mac(&client.mac)) else {
-        return false;
-    };
-    (1..=4094).contains(&vlan)
-        && r.vlans.contains_key(&net.vlan)
-        && row.interface.as_ref() == format!("{}.{vlan}", r.interface)
-        && row.mac.as_ref().and_then(|a| a.value()) == Some(m)
-        // STALE, DELAY and PROBE retain a usable MAC. The snapshot reader
-        // excludes observations from old sections before this lookup.
-        && matches!(
-            row.state.as_deref(),
-            Some("REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT")
-        )
+// STALE, DELAY and PROBE retain a usable MAC. The snapshot reader
+// excludes observations from old sections before this lookup.
+fn usable(row: &NeighbourRow) -> bool {
+    matches!(
+        row.state.as_deref(),
+        Some("REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT")
+    )
+}
+
+/// Neighbours of the joined router, scoped to station addresses and MACs.
+#[derive(Default)]
+struct StationEvidence<'a> {
+    by_ip: BTreeMap<IpAddr, Vec<&'a NeighbourRow>>,
+    by_mac: BTreeMap<Mac, Vec<&'a NeighbourRow>>,
+    duplicate_ips: BTreeSet<IpAddr>,
+    ambiguous_nd: BTreeSet<(&'a str, IpAddr)>,
+    duplicate_macs: BTreeSet<Mac>,
+    default: Option<&'a Network>,
+}
+
+impl<'a> StationEvidence<'a> {
+    fn new(site: &'a Site, state: Option<&'a crate::collected::Collected>) -> Self {
+        let mut evidence = Self::default();
+        let Some(state) = state else { return evidence };
+        evidence.default = default_network_of(site).ok();
+        let mut ips = BTreeSet::new();
+        let mut macs = BTreeSet::new();
+        for c in &site.clients {
+            if let Some(ip) = c.ip.as_deref().and_then(|a| a.parse::<IpAddr>().ok())
+                && !ips.insert(ip)
+            {
+                evidence.duplicate_ips.insert(ip);
+            }
+            if let Some(m) = mac(&c.mac)
+                && !macs.insert(m)
+            {
+                evidence.duplicate_macs.insert(m);
+            }
+        }
+        let mut link_local = BTreeSet::new();
+        for row in state.read_neighbours() {
+            if let Some(ip) = row.ip.value()
+                && ips.contains(&ip)
+            {
+                evidence.by_ip.entry(ip).or_default().push(row);
+            }
+            if !usable(row) {
+                continue;
+            }
+            if let Some(IpAddr::V6(a)) = row.ip.value()
+                && a.is_unicast_link_local()
+            {
+                let key = (row.interface.as_ref(), IpAddr::V6(a));
+                if !link_local.insert(key) {
+                    evidence.ambiguous_nd.insert(key);
+                }
+            }
+            if let Some(m) = row.mac.as_ref().and_then(|a| a.value())
+                && macs.contains(&m)
+            {
+                evidence.by_mac.entry(m).or_default().push(row);
+            }
+        }
+        evidence
+    }
+
+    fn exact(&self, c: &Client) -> &[&'a NeighbourRow] {
+        c.ip.as_deref()
+            .and_then(|a| a.parse::<IpAddr>().ok())
+            .and_then(|ip| self.by_ip.get(&ip))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// An exact address observation takes precedence, including a conflict.
+    /// A link-local neighbour can confirm the station's VLAN when the client
+    /// reports the native network and the tag of its active WLAN.
+    fn confirmation(&self, r: &RouterPort, c: &Client, net: &Network) -> Option<&'a NeighbourRow> {
+        let vlan = net.vlan.filter(|v| (1..=4094).contains(v))?;
+        let addresses = r.vlans.get(&net.vlan)?;
+        let m = mac(&c.mac)?;
+        let interface = format!("{}.{vlan}", r.interface);
+        match self.exact(c) {
+            [row] => {
+                return (row.interface.as_ref() == interface
+                    && row.mac.as_ref().and_then(|a| a.value()) == Some(m)
+                    && usable(row))
+                .then_some(*row);
+            }
+            [] => {}
+            _ => return None,
+        }
+        let native = self.default?;
+        let ip = c.ip.as_deref()?.parse::<IpAddr>().ok()?;
+        if c.network_error.is_some()
+            || c.unmapped_uuid.is_some()
+            || c.network.as_ref() != Some(&native.id)
+            || c.named_network
+                .as_ref()
+                .is_some_and(|id| id != &native.id && id != &net.id)
+            || c.reported_vlan != Some(vlan)
+            || self.duplicate_ips.contains(&ip)
+            || self.duplicate_macs.contains(&m)
+            || m.0 == [0; 6]
+            || m.0[0] & 1 != 0
+            || !ip.is_ipv4()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || addresses.iter().any(|(a, _)| *a == ip)
+            || !addresses.iter().any(|(a, len)| {
+                a.is_ipv4() && (1..32).contains(len) && Prefix::new(*a, *len).contains(ip)
+            })
+        {
+            return None;
+        }
+        let rows = self.by_mac.get(&m)?;
+        if rows.iter().any(|row| row.interface.as_ref() != interface) {
+            return None;
+        }
+        rows.iter().copied().find(|row| {
+            matches!(row.ip.value(), Some(IpAddr::V6(a)) if a.is_unicast_link_local()
+                && !self.ambiguous_nd.contains(&(row.interface.as_ref(), IpAddr::V6(a))))
+        })
+    }
 }
 
 /// Lowers a site. `prefix` names the bridge domains, for example the
@@ -867,22 +971,7 @@ pub fn lower(
     let mut located: Vec<(&Client, Location, &Network)> = Vec::new();
     let mut refused = Vec::new();
     let mut client_wlan: BTreeMap<usize, &Wlan> = BTreeMap::new();
-    let mut observations: BTreeMap<IpAddr, Vec<_>> = BTreeMap::new();
-    if let Some(state) = joins.router_state {
-        let clients: BTreeSet<IpAddr> = site
-            .clients
-            .iter()
-            .filter(|c| !c.wired)
-            .filter_map(|c| c.ip.as_deref()?.parse().ok())
-            .collect();
-        for row in state.read_neighbours() {
-            if let Some(ip) = row.ip.value()
-                && clients.contains(&ip)
-            {
-                observations.entry(ip).or_default().push(row);
-            }
-        }
-    }
+    let evidence = StationEvidence::new(site, joins.router_state);
     let mut proof = BTreeMap::new();
     let mut unplaced: Vec<(&Client, String, String)> = Vec::new();
     for c in &site.clients {
@@ -992,21 +1081,12 @@ pub fn lower(
             );
             continue;
         };
-        // A unique active neighbour on the WLAN VLAN confirms the station
-        // even when the controller reports a different network for it.
-        let neighbours =
-            c.ip.as_deref()
-                .and_then(|a| a.parse::<IpAddr>().ok())
-                .and_then(|ip| observations.get(&ip))
-                .map_or(&[][..], Vec::as_slice);
         if !c.wired
-            && let [row] = neighbours
-            && confirms_client(router, row, c, net)
+            && let Some(r) = router
+            && let Some(row) = evidence.confirmation(r, c, net)
         {
             let mut spans = vec![row.span.clone()];
-            if let Some(r) = router {
-                spans.extend(r.provenance.iter().cloned());
-            }
+            spans.extend(r.provenance.iter().cloned());
             proof.insert(c.index, spans);
         } else {
             if let Some(why) = &c.network_error {
@@ -1040,7 +1120,7 @@ pub fn lower(
                 continue;
             }
             if let Some(id) = &c.unmapped_uuid
-                && (!neighbours.is_empty()
+                && (!evidence.exact(c).is_empty()
                     || c.named_network.is_none()
                     || c.reported_vlan.is_none())
             {

@@ -27,6 +27,10 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `pa
 
 When a switch reports its parent switch and the parent port but omits its own uplink port, rsim checks LLDP for a unique local port. An LLDP port ID or the parent’s downlink table must confirm the connection. Conflicting records leave the link unresolved. VLAN membership, port state and spanning tree still determine which frames can cross the link.
 
+## UniFi wireless clients
+
+When a client reports the native network and the VLAN tag of its active WLAN, rsim checks the joined router. A unique neighbour at the client address can confirm the MAC and VLAN. If the router has no entry for the IPv4 address, an IPv6 link-local neighbour with the same MAC can confirm the VLAN. The IPv4 address must belong to the subnet on that interface. Duplicate client identities, a conflicting tagged network or a usable neighbour on another interface prevent this fallback.
+
 ## VyOS WireGuard
 
 For routers with enabled WireGuard interfaces, the collector requests the listen port, peer endpoints, allowed IPs, keepalive, last handshake and traffic counters with six field-specific `wg show all` commands. It requests UDP conntrack rows in both directions for each distinct listen port and peer endpoint in the default routing context. These reads use the SSH account's permissions. The operational sections exclude private and preshared keys.
