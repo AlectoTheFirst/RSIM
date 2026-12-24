@@ -19,14 +19,14 @@
 //! ```
 
 mod blob;
-pub mod codec;
 mod canonical;
+pub mod codec;
 mod error;
 mod hash;
 mod manifest;
+pub mod parts;
 mod prune;
 mod store;
-pub mod parts;
 mod table;
 
 pub use blob::Entropy;

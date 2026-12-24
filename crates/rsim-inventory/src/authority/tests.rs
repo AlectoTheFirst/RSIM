@@ -441,3 +441,36 @@ fn the_authority_process_requires_an_independent_signature_and_fresh_position() 
     );
     assert!(j.head() == t.successor);
 }
+
+#[test]
+fn loss_of_the_journal_or_signer_evicts_existing_leases() {
+    let f = Fixture::new();
+    let mut journal = f.create();
+    for dir in [&f.log.path, &f.keys.path] {
+        let held = journal.changes();
+        journal.verify_authority(first(), USER, BOOT).unwrap();
+        assert!(!held.has_changed().unwrap());
+
+        fs::set_permissions(dir, Permissions::from_mode(0o400)).unwrap();
+        assert!(journal.verify_authority(first(), USER, BOOT).is_err());
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+
+        journal.verify_authority(first(), USER, BOOT).unwrap();
+        assert!(held.has_changed().unwrap());
+    }
+
+    let change = transition(first(), ChangeKind::Denial, 8);
+    let held = journal.changes();
+    fs::set_permissions(&f.log.path, Permissions::from_mode(0o400)).unwrap();
+    assert!(journal.emergency_deny(change).is_err());
+    fs::set_permissions(&f.log.path, Permissions::from_mode(0o700)).unwrap();
+    assert!(held.has_changed().unwrap());
+    assert!(journal.next_denial().is_none());
+
+    let held = journal.changes();
+    fs::set_permissions(&f.keys.path, Permissions::from_mode(0o400)).unwrap();
+    assert!(journal.prepare(change).is_err());
+    fs::set_permissions(&f.keys.path, Permissions::from_mode(0o700)).unwrap();
+    assert!(held.has_changed().unwrap());
+    assert!(journal.pending().is_none());
+}

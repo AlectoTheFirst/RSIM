@@ -17,6 +17,8 @@ pub mod audit;
 #[cfg(target_os = "linux")]
 pub mod authority;
 #[cfg(target_os = "linux")]
+pub mod lease;
+#[cfg(target_os = "linux")]
 pub use db::witness;
 pub mod custody;
 mod db;

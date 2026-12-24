@@ -7,12 +7,14 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod output;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use output::{Frames, Socket};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -173,13 +175,69 @@ impl Limits {
     }
 }
 
-fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
+fn to_hyper(r: Response) -> hyper::Response<Frames> {
     let mut b = hyper::Response::builder().status(r.status);
     for (k, v) in &r.headers {
         b = b.header(k, v);
     }
-    b.body(Full::new(Bytes::from(r.body)))
-        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
+    b.body(Frames(Bytes::from(r.body)))
+        .unwrap_or_else(|_| hyper::Response::new(Frames(Bytes::new())))
+}
+
+/// Run one protected HTTP exchange. A connection cannot carry a second
+/// request under the first request's lease. The handler must still authorize
+/// the action and record its release intent before returning the response.
+#[cfg(target_os = "linux")]
+pub async fn leased_exchange<F, R>(
+    stream: tokio::net::TcpStream,
+    lease: rsim_inventory::lease::Lease,
+    handler: F,
+) -> std::io::Result<()>
+where
+    F: Fn(hyper::Request<Incoming>) -> R,
+    R: Future<Output = std::io::Result<Response>>,
+{
+    if lease.service() != "rsim_api"
+        || lease.key().purpose != rsim_inventory::custody::Purpose::Store
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    exchange(stream, lease.clone(), lease.cancelled(), handler).await
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn exchange<P, F, R>(
+    stream: tokio::net::TcpStream,
+    lease: P,
+    cancelled: impl Future<Output = ()>,
+    handler: F,
+) -> std::io::Result<()>
+where
+    P: output::Permit + Unpin + Clone,
+    F: Fn(hyper::Request<Incoming>) -> R,
+    R: Future<Output = std::io::Result<Response>>,
+{
+    use output::Permit;
+    Permit::check(&lease)?;
+    let socket = TokioIo::new(Socket(stream, lease.clone()));
+    let svc = service_fn(|req| async {
+        Permit::check(&lease)?;
+        let answer = handler(req).await?;
+        Permit::check(&lease)?;
+        Ok::<_, std::io::Error>(to_hyper(answer))
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(64 * 1024);
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(ErrorKind::PermissionDenied.into()),
+        result = builder.serve_connection(socket, svc) =>
+            result.map_err(|_| ErrorKind::ConnectionAborted.into()),
+    }
 }
 
 /// True for the resource of a query, `/v1/twins/{twin}/queries/{qid}`,
@@ -245,7 +303,7 @@ async fn serve_one(
     limits: Arc<Limits>,
     peer: std::net::IpAddr,
     req: hyper::Request<Incoming>,
-) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+) -> Result<hyper::Response<Frames>, Infallible> {
     let (parts, body) = req.into_parts();
     let max = state.settings.max_body;
     let collect = Limited::new(body, max).collect();
@@ -394,7 +452,7 @@ pub async fn serve_with(
             }
         };
         let peer = addr.ip();
-        let io = TokioIo::new(stream);
+        let io = TokioIo::new(Socket(stream, output::Legacy));
         let state = Arc::clone(&state);
         let limits = Arc::clone(&limits);
         tokio::spawn(async move {

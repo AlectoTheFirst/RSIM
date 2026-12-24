@@ -1,4 +1,6 @@
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+use rsim_inventory::lease::{Fence, Request, Watchdog, acquire_lease};
+use rsim_inventory::security::Fault;
 use rsim_inventory::{
     Db,
     authority::{Journal, Namespace},
@@ -7,7 +9,18 @@ use rsim_inventory::{
     witness::{Revocation, revoke_service, verify_authority},
 };
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
-use std::io::Write;
+use std::{io::Write, sync::Arc, time::Duration};
+
+struct TestWatchdog;
+impl Watchdog for TestWatchdog {
+    fn arm(&self, _: Fence) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn check(&self, _: Fence) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn fence(&self, _: Fence) {}
+}
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio_postgres::{Client, Config};
 
@@ -104,6 +117,47 @@ pub async fn witnessed_revocation(admin: &Client, mut config: Config, ca: &str, 
         .await
         .unwrap();
     assert!(verified.tuple() == initial);
+    let store_mount = tempfile::tempdir().unwrap();
+    let store_key = KeyRef {
+        purpose: Purpose::Store,
+        recipient: InstanceId([9; 16]),
+        id: aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"key")
+            .as_ref()
+            .try_into()
+            .unwrap(),
+        ..key
+    };
+    let store_pin = device(&store_mount)
+        .provision(store_key, recipient, custodian, |record| {
+            Ok(archive
+                .sign(&record.receipt_message())
+                .as_ref()
+                .try_into()
+                .unwrap())
+        })
+        .unwrap();
+    let mut keys = Inventory::new(site);
+    keys.register(store_pin, Status::Active).unwrap();
+    let store = Arc::new(FileProvider::open(device(&store_mount), keys).unwrap());
+    let access = || Request {
+        service: "rsim_api",
+        instance: store_key.recipient,
+        boot,
+        key: store_key,
+        max_age: Duration::from_secs(60),
+    };
+    let lease = acquire_lease(
+        &db,
+        &journal,
+        store.clone(),
+        Arc::new(TestWatchdog),
+        access(),
+    )
+    .await
+    .unwrap();
+    lease.check().unwrap();
+    assert!(lease.tuple() == initial);
+    let held = lease.clone();
     let request = Revocation {
         operation: OperationId([17; 16]),
         actor: InstanceId([8; 16]),
@@ -113,6 +167,11 @@ pub async fn witnessed_revocation(admin: &Client, mut config: Config, ca: &str, 
     };
     let change = request.transition(initial).unwrap();
     journal.emergency_deny(change).unwrap();
+    assert!(lease.check().is_err());
+    tokio::time::timeout(Duration::from_secs(1), held.cancelled())
+        .await
+        .unwrap();
+    assert!(held.check().is_err());
     assert!(
         verify_authority(&db, &journal, key.recipient, boot)
             .await
@@ -152,6 +211,14 @@ pub async fn witnessed_revocation(admin: &Client, mut config: Config, ca: &str, 
         .tuple();
     assert!(current == change.successor);
     assert!(current.publication == initial.publication);
+    assert!(
+        acquire_lease(&db, &journal, store, Arc::new(TestWatchdog), access())
+            .await
+            .is_err()
+    );
+    println!(
+        "E07 held lease invalidated before database write, reissue denied after restart with key mounted"
+    );
     let row = admin
         .query_one(
             "SELECT revoked, (SELECT count(*) FROM authority_history) FROM service_grants",

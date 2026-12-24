@@ -185,6 +185,7 @@ impl Log {
 
 /// The operating system holds the writer lock for the lifetime of the journal.
 pub struct Journal {
+    changes: tokio::sync::watch::Sender<()>,
     disk: Disk,
     log: Log,
 }
@@ -207,6 +208,7 @@ impl Journal {
         Ok(Self {
             disk,
             log: Log::new(initial),
+            changes: tokio::sync::watch::channel(()).0,
         })
     }
 
@@ -219,7 +221,21 @@ impl Journal {
     ) -> Result<Self> {
         let mut disk = Disk::access(mount, provider, key, namespace, false)?;
         let log = disk.replay()?;
-        Ok(Self { disk, log })
+        Ok(Self {
+            disk,
+            log,
+            changes: tokio::sync::watch::channel(()).0,
+        })
+    }
+
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    fn evict_on_loss<T>(&self, result: Result<T>) -> Result<T> {
+        result.inspect_err(|_| {
+            self.changes.send_replace(());
+        })
     }
 
     pub fn head(&self) -> AuthorityTuple {
@@ -237,6 +253,8 @@ impl Journal {
 
     fn record(&mut self, event: Event, t: Transition) -> Result<()> {
         self.log.validate(self.disk.namespace, event, t)?;
+        // Evict old leases before a durable change, even if the append fails.
+        self.changes.send_replace(());
         self.disk.append(self.log.head, event, Some(t))?;
         self.log.apply(event, t);
         Ok(())
@@ -250,7 +268,7 @@ impl Journal {
     }
 
     fn prepare_inner(&mut self, t: Transition) -> Result<()> {
-        self.disk.check()?;
+        self.evict_on_loss(self.disk.check())?;
         if self.log.pending == Some(t) {
             if !self.log.denials.is_empty()
                 && matches!(t.kind, ChangeKind::Grant | ChangeKind::Publish)
@@ -294,7 +312,7 @@ impl Journal {
 
     /// An independent denial suspends all issuance until the primary imports it.
     pub fn emergency_deny(&mut self, t: Transition) -> Result<()> {
-        self.disk.check()?;
+        self.evict_on_loss(self.disk.check())?;
         if t.kind != ChangeKind::Denial {
             return Err(Fault::Forbidden);
         }
@@ -315,7 +333,7 @@ impl Journal {
         history: Option<Transition>,
         fenced: bool,
     ) -> Result<Reconciliation> {
-        self.disk.check()?;
+        self.evict_on_loss(self.disk.check())?;
         let decision = t.reconcile(&primary, history.as_ref(), fenced);
         if let Some((prior, event)) = self.log.completed.get(&t.operation.0) {
             if *prior != t

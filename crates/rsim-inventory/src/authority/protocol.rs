@@ -196,7 +196,7 @@ pub fn verify_receipt(public: [u8; 32], request: &[u8], receipt: &[u8]) -> Resul
 
 impl Journal {
     pub fn respond(&self, request: &[u8]) -> Result<Vec<u8>> {
-        self.disk.check()?;
+        self.evict_on_loss(self.disk.check())?;
         let mut input = Decode(request);
         input.record(43, 5)?;
         if input.bytes::<16>()? != self.disk.namespace.id()
@@ -215,7 +215,7 @@ impl Journal {
         out.record(44, 3);
         out.position(self.checkpoint());
         out.0.extend_from_slice(request);
-        self.disk.sign(ANSWER, out.0)
+        self.evict_on_loss(self.disk.sign(ANSWER, out.0))
     }
 
     pub fn verify_authority(
@@ -281,7 +281,7 @@ impl Journal {
                 self.prepare_primary_change(transition, keys.supervisor, supervisor_signature)?;
             }
             5 => {
-                self.disk.check()?;
+                self.evict_on_loss(self.disk.check())?;
                 if input.0.first() != Some(&0x82) {
                     return Err(Fault::Integrity);
                 }
@@ -306,7 +306,7 @@ impl Journal {
                 out.0.push(0xf6);
             }
         }
-        self.disk.sign(RECEIPT, out.0)
+        self.evict_on_loss(self.disk.sign(RECEIPT, out.0))
     }
 }
 

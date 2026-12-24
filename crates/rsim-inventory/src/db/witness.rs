@@ -87,7 +87,7 @@ impl Revocation {
 }
 
 /// A new authenticated connection is required even if a pool has an idle one.
-async fn connect(db: &Db) -> Result<Client> {
+pub(crate) async fn connect(db: &Db) -> Result<Client> {
     let fresh = db.reopen();
     let mut slot = fresh.client.lock().await;
     let client = fresh.client(&mut slot).await.map_err(unavailable)?;
@@ -95,7 +95,10 @@ async fn connect(db: &Db) -> Result<Client> {
     slot.take().ok_or(Fault::Authority)
 }
 
-async fn read(client: &Client, expected: AuthorityTuple) -> Result<(AuthorityTuple, String)> {
+pub(crate) async fn read(
+    client: &Client,
+    expected: AuthorityTuple,
+) -> Result<(AuthorityTuple, String)> {
     let rows = client
         .query(
             "SELECT i.*, i::text AS expected_row FROM public.verify_authority($1) i",

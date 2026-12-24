@@ -237,6 +237,19 @@ async fn installation_roles_and_audit_capacity() {
         &admin,
     )
     .await;
+    super::security_b06_e07::mutation_guard(
+        &admin,
+        connect_as(&admin, &config, &ca, "rsim_authority").await,
+        connect_as(&admin, &config, &ca, "rsim_collector").await,
+        connect_as(&admin, &config, &ca, "rsim_api").await,
+    )
+    .await;
+    super::security_b06_e07::backup_grant(
+        &admin,
+        connect_as(&admin, &config, &ca, "rsim_authority").await,
+        connect_as(&admin, &config, &ca, "rsim_backup").await,
+    )
+    .await;
     admin
         .batch_execute("GRANT DELETE ON audit_events TO rsim_api")
         .await
