@@ -106,7 +106,7 @@ export function tunnelOf(b: Branch): string | null {
 export interface PartRow {
   /** The index of the branch of the part. */
   branch: number;
-  /** Raw forward indices in a serialized forwarding group. */
+  /** Original forward branch indices in this group. */
   branches?: number[];
   packets?: PacketSet;
   sourceCount?: number;
@@ -321,7 +321,7 @@ function scopeLabel(query: Range[], ranges: Range[]): string {
   return text.length > 64 ? addressCount(ranges) + " addresses" : text;
 }
 
-function lastPolicy(b: Branch) {
+export function lastPolicy(b: Branch) {
   for (let i = b.steps.length - 1; i >= 0; i--) {
     const s = b.steps[i]!;
     if (s.kind === "firewall_policy" || s.kind === "acl_match") return s;
@@ -381,6 +381,103 @@ export function unresolvedPaths(a: Answer) {
   return [...groups.values()];
 }
 
+type Axis = "source.ip" | "destination.ip";
+
+/** Keep an exact address set for each distinct combination of the other fields.
+ * Only factor the address out when every combination covers that same set. */
+function factor(packets: PacketSet, axis: Axis) {
+  const groups = new Map<string, PacketSet>();
+  for (const m of packets.members) {
+    if (m.original.inner || m.original.encap?.length) return null;
+    const key = JSON.stringify({ ...m.original, [axis]: undefined });
+    const set = groups.get(key) ?? { members: [] };
+    set.members.push(m);
+    groups.set(key, set);
+  }
+  let ranges: Range[] | undefined;
+  for (const group of groups.values()) {
+    const next = sourceRanges(group, axis);
+    if (!next || (ranges && JSON.stringify(next) !== JSON.stringify(ranges))) return null;
+    ranges = next;
+  }
+  return ranges && { ranges, keys: [...groups.keys()].sort() };
+}
+
+/** A search by address also finds a path whose original sources are prefixes. */
+export function includesSource(packets: PacketSet, address: string): boolean {
+  const ip = parseIp(address);
+  if (!ip) return false;
+  if (ip.width === 32) {
+    const n = Number(ip.bits);
+    return sourceRanges(packets)?.some(([lo, hi]) => lo <= n && n < hi) ?? false;
+  }
+  return packets.members.some(({ original }) => {
+    const field = original["source.ip"];
+    if (typeof field === "string" || "translated" in field) return false;
+    return ("known" in field ? [field.known] : field.in).some((value) => {
+      if (typeof value !== "string") return false;
+      const [address, bits = "128"] = value.split("/");
+      const network = parseIp(address!);
+      if (network?.width !== ip.width || !/^\d+$/.test(bits) || +bits > ip.width) return false;
+      return (ip.bits ^ network.bits) >> BigInt(ip.width - +bits) === 0n;
+    });
+  });
+}
+
+/** Source, destination and service columns are independent only when the
+ * packets are a product of the address sets and the exact service tuples. */
+export function packetColumns(input: PacketSet, packets: PacketSet) {
+  if (!packets.members.length) return null;
+  const first = packets.members[0]!.original;
+  const labels = new Map<Axis, string>();
+  for (const axis of ["source.ip", "destination.ip"] as const) {
+    const query = sourceRanges(input, axis);
+    const domain = factor(packets, axis);
+    if (domain && query) labels.set(axis, scopeLabel(query, domain.ranges));
+    else {
+      if (packets.members.some(({ original }) => original.inner || original.encap?.length ||
+        JSON.stringify(original[axis]) !== JSON.stringify(first[axis]))) return null;
+      const text = fieldText(first[axis], axis).text;
+      if (text.length > 64) return null;
+      labels.set(axis, text);
+    }
+  }
+  const services = new Set<string>();
+  const query = headerValues(input, true);
+  const primary = new Set(["source.ip", "destination.ip", "network.transport", "destination.port", "tcp_flags"]);
+  const seen = new Set<string>();
+  for (const member of packets.members) {
+    const { original } = member;
+    const profile = JSON.stringify({ ...original, "source.ip": undefined, "destination.ip": undefined });
+    if (seen.has(profile)) continue;
+    seen.add(profile);
+    const transport = fieldText(original["network.iana_number"], "network.transport").text;
+    const port = fieldText(original["destination.port"], "destination.port").text;
+    const flags = fieldText(original.tcp_flags, "tcp_flags").text;
+    const service = [transport, port === "absent" ? "" : port, flags === "absent" ? "" : flags].filter(Boolean).join(" ");
+    const other = [...headerValues({ members: [member] }, true)]
+      .filter(([name, value]) => !primary.has(name) && query.get(name) !== value)
+      .map(([name, value]) => name + " " + value);
+    services.add([service, ...other].join(", "));
+  }
+  return { source: labels.get("source.ip")!, destination: labels.get("destination.ip")!, service: [...services].join(" or ") };
+}
+
+/** Use the shorter summary representation only for an exact match of the original packets. */
+export function decisionCoverage(answer: Answer, part: PartRow): PacketSet | undefined {
+  const branch = answer.branches.find((b) => b.index === part.branch);
+  const packets = part.packets ?? branch?.packets;
+  if (!branch || !packets || answer.branches_cut || answer.branches_overflow) return packets;
+  const coverage = factor(packets, "source.ip");
+  if (!coverage) return packets;
+  const signature = JSON.stringify(coverage);
+  for (const row of answer.summary) {
+    if (row.result.verdict && verdictKey(row.result.verdict) === verdictKey(branch.verdict)
+      && JSON.stringify(factor(row.packets, "source.ip")) === signature) return row.packets;
+  }
+  return packets;
+}
+
 /** Combine one address axis only when every other original field agrees. */
 export function packetScope(input: PacketSet, packets: PacketSet): string {
   if (!packets.members.length) return "No packet details";
@@ -406,28 +503,30 @@ export function packetScope(input: PacketSet, packets: PacketSet): string {
     const fields = partFields(input, packets);
     return fields.length ? fields.map(([k, v]) => k + " " + v).join(", ") : "All queried packets";
   }
+  const cols = packetColumns(input, packets);
+  if (cols) return cols.source + " to " + cols.destination + ", " + cols.service;
   return packets.members.length + " original packet sets";
 }
 
 /** Branch groups describe listed paths only. The engine summary remains authoritative. */
 export function decisionParts(a: Answer): PartRow[] {
-  const parts = partList(a);
-  if (parts.some((p) => p.branches) || a.branches_cut || a.branches_overflow) return parts;
+  if (forwardingGroups(a).length) return partList(a);
+  if (a.branches_cut || a.branches_overflow) return rawParts(a);
   const groups = new Map<string, PartRow>();
   const compactGroups: PartRow[] = [];
   const query = sourceRanges(a.input);
-  for (const [i, b] of a.branches.entries()) {
-    const compact = b.packets.members.length > 0 && sameOtherFields(b.packets)
-      && !b.packets.members.some((m) => m.original.inner || m.original.encap?.length)
-      && query && sourceRanges(b.packets);
-    const policy = lastPolicy(b);
-    const p = parts[i]!;
+  for (const b of a.branches) {
+    const compact = query && factor(b.packets, "source.ip");
+    const p = { ...outcomeOf(b), branch: b.index, fields: [], policy: permitDetail(b) };
     if (!compact) {
-      groups.set(String(i), { ...p, branches: [b.index], packets: b.packets });
+      groups.set(String(b.index), { ...p, branches: [b.index], packets: b.packets });
       continue;
     }
-    const key = JSON.stringify([b.verdict, p.at?.step.function, p.tunnel, policy?.device, policy?.reason,
-      { ...b.packets.members[0]!.original, "source.ip": undefined }]);
+    // A later permit must not hide a different earlier ACL or translation.
+    const decisions = b.steps.filter((s) => s.kind === "firewall_policy" || s.kind === "acl_match"
+      || s.kind === "source_nat" || s.kind === "destination_nat" || s.assumption)
+      .map((s) => [s.kind, s.device, s.function, s.reason, s.assumption]);
+    const key = JSON.stringify([b.verdict, p.at?.step.device, p.at?.step.function, p.tunnel, decisions, compact.keys]);
     let group = groups.get(key);
     if (!group) {
       group = { ...p, branches: [], packets: { members: [] } };
@@ -448,6 +547,7 @@ export function decisionParts(a: Answer): PartRow[] {
 export function outcomeHeadline(answer: Answer): string {
   const kinds = new Set(resultRows(answer).map((row) => row.kind));
   if (answer.branches_cut || answer.branches_overflow) return "Partial path listing";
+  if (kinds.has("depends_on_path")) return kinds.size === 1 ? "Depends on path" : "Some outcomes depend on the path";
   if (kinds.size === 1 && kinds.has("drop")) return "All packets dropped";
   if (kinds.size === 1 && kinds.has("deliver")) return "All packets delivered";
   if (kinds.size === 1 && kinds.has("exit")) return "All packets exit the modelled network";

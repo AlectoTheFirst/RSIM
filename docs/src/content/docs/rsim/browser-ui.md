@@ -52,19 +52,17 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 
 Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Under Packet assumptions, New connection applies defaults to omitted fields. In Trace, expand Applied defaults to inspect them. Select All packet combinations for unrestricted fields. Explicit values apply in both modes.
 
-## Forwarding groups
+## Set traces
 
-The outcome summary counts packet sets. The path count shows how many execution paths the engine found. Expand a result to inspect its original packets and exact prefixes. Long IPv4 lists show a count of distinct addresses.
+The headline reports the engine's outcome for the query. Select Packet sets to see the engine summary, filter by outcome and inspect the original packets. A partial path listing may cover only some of those packets.
 
-A firewall can permit a packet even when the router lacks a neighbour entry for the next hop. The delivery outcome then remains unknown. A client with unresolved placement can stop at ingress before any policy runs. Expand Reasons by path to see the evidence for the listed paths in that direction.
+The table groups listed forward paths by decision. For example, a router can accept UDP and TCP traffic to port 53 on its own address and deny that traffic to the rest of the subnet. The two rows show the address and the subnet with that address excluded. Each row counts paths. The same addresses can follow several paths.
 
-Select Inspect paths and policies to open the path list and ladder. When paths share a decision and differ only by source address, the path list can combine those sources. The reply summary applies to the selected forward path. Expand it to inspect the reply packet sets.
+Select a row to see its first path in the ladder. Use Forward path to find another path by number, device or source IP. Selected coverage shows the original packets for the row. Path details shows those for the selected path. Long IPv4 lists show a count of distinct addresses. Expand the original packets in the side panel to read the exact prefixes.
 
-A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic.
+The reply summary applies to the selected forward path. Select it to see the reply packet sets. In reply or both, use Reply path to choose among several replies.
 
-When the groups cover all queried IPv4 sources without overlap, a group whose other packet fields agree shows compact source ranges and a count of distinct addresses. For example, `192.0.2.43/32` and `192.0.2.44/31` cover three addresses. Select the group and expand Original packets for the selected group to inspect the exact prefixes.
-
-Select Show path for a single path or Show 2 paths for a group with two paths. Select a row under Group paths to inspect that path in the ladder. The group list stays visible.
+A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic. A firewall can permit a packet even when the router lacks a neighbour entry for the next hop. The delivery outcome then remains unknown. A client with unresolved placement can stop at ingress before any policy runs. Expand Reasons by path in the packet sets panel to see the evidence for the listed paths in that direction.
 
 ## TCP traces
 
