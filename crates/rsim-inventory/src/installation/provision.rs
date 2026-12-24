@@ -1,9 +1,11 @@
+mod packet;
 use super::*;
 use crate::{
     custody::{FileProvider, KeyRef, Mount, Provider, Purpose},
     publication::InitialGraph,
     security::InstallationId,
 };
+pub use packet::Packet;
 use rsim_store::{
     codec::RegistryPage,
     immutable::{Access, StagedGraph, Store},
@@ -174,45 +176,7 @@ impl Installation {
 
     /// The caller creates the journal with initial() before this transaction.
     pub async fn commit(self, admin: &Db, journal: &Journal) -> Result<Secret> {
-        let t = self.initial;
-        let verified = journal.verify_authority(t, InstanceId(random()?), InstanceId(random()?))?;
-        if verified.namespace() != Namespace::Live || journal.checkpoint().revision != 1 {
-            return Err(Error::Authority);
-        }
-        let ids: Vec<&[u8]> = self.keys.iter().map(|k| &k.key.id[..]).collect();
-        let versions: Vec<i64> = self.keys.iter().map(|k| k.key.version as i64).collect();
-        let purposes: Vec<i32> = self.keys.iter().map(|k| k.key.purpose as i32).collect();
-        let recipients: Vec<&[u8]> = self.keys.iter().map(|k| &k.key.recipient.0[..]).collect();
-        let receipts: Vec<&[u8]> = self.keys.iter().map(|k| &k.receipt.0[..]).collect();
-        let mut client = connect(admin).await?;
-        let tx = bounded(&mut client).await?;
-        tx.query_one(
-            "SELECT public.provision_site($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
-            &[
-                &&t.installation.0[..],
-                &&t.primary.0[..],
-                &&t.writer.0[..],
-                &&proof(&t.installation.0, self.credential.expose())[..],
-                &&t.authorization.digest.0[..],
-                &&self.owner[..],
-                &self.graph.descriptor_bytes(),
-                &self.graph.registry_bytes(),
-                &&self.graph.descriptor().record().index.digest[..],
-                &self.activity,
-                &self.denial,
-                &ids,
-                &versions,
-                &purposes,
-                &recipients,
-                &receipts,
-            ],
-        )
-        .await
-        .map_err(lost)?;
-        tx.commit().await.map_err(lost)?;
-        let fresh = connect(admin).await?;
-        let (actual, _) = read(&fresh, t).await?;
-        journal.verify_authority(actual, InstanceId(random()?), InstanceId(random()?))?;
+        self.packet().commit(admin, journal).await?;
         Ok(self.credential)
     }
 }
@@ -268,5 +232,35 @@ impl Reissue {
         )
         .await?;
         Ok(self.credential)
+    }
+}
+
+impl RegisteredKey {
+    /// Verify custody for externally held roots without opening the authority
+    /// signing device or the audit device in the installation job.
+    pub fn witnessed(
+        record: &crate::custody::Escrow,
+        archive: [u8; 32],
+        receipt: &[u8; 64],
+    ) -> Result<Self> {
+        let key = record.pin.key;
+        if !matches!(
+            key.purpose,
+            Purpose::Audit | Purpose::AuthoritySignature | Purpose::Backup | Purpose::SetSignature
+        ) || record.recipient.key().installation != key.installation
+            || record.recipient.key().purpose != Purpose::Recovery
+            || key.version == 0
+            || key.id == [0; 32]
+            || archive == [0; 32]
+            || record.ciphertext.is_empty()
+        {
+            return Err(Error::Forbidden);
+        }
+        verify_approval(archive, &record.receipt_message(), receipt)?;
+        Ok(Self {
+            key,
+            receipt: Digest(hash(&[receipt])),
+            public: None,
+        })
     }
 }

@@ -253,3 +253,32 @@ impl<S: Receiver> Delivery<S> {
         Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+impl<S: Receiver> Delivery<S> {
+    /// Bind each delivery round to a fresh primary and continuity challenge.
+    pub async fn deliver_current(
+        &mut self,
+        db: &crate::Db,
+        journal: &crate::authority::Journal,
+        peer: &crate::authority::peer::Endpoint,
+        stream: Stream,
+        limit: u16,
+    ) -> Result<usize> {
+        use crate::{
+            db::witness::{connect, read},
+            security::InstanceId,
+        };
+        if self.site != journal.head().installation || peer.site != self.site.0 {
+            return Err(Error::Integrity);
+        }
+        let mut client = connect(db).await.map_err(|_| Error::Unavailable)?;
+        let (actual, _) = read(&client, journal.head())
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        journal
+            .verify_authority(actual, InstanceId(peer.instance), InstanceId(peer.boot))
+            .map_err(|_| Error::Stale)?;
+        self.deliver(&mut client, stream, limit).await
+    }
+}

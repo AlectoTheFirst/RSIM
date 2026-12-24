@@ -226,11 +226,11 @@ impl Store {
     pub fn copy_pinned(
         &self,
         destination: &Store,
-        graph: &StagedGraph,
+        graph: &dyn CopySource,
         reference: &Reference,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        graph.contains(self, reference)?;
+        graph.check_member(self, reference)?;
         if self.identity == destination.identity {
             return Err(Error::Conflict);
         }

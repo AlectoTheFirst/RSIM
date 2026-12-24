@@ -1,0 +1,37 @@
+# Supply an approved immutable PostgreSQL 17 base with client tools.
+ARG PG17_IMAGE
+FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY ui/ ui/
+RUN cargo build --locked --release -p rsim-inventory -p rsim-api -p rsim-collect -p rsim-store \
+      --bin rsim-pilot --bin rsim-stage --bin rsim-grant-admin --bin rsim-migrate \
+      --bin rsim-pilot-api --bin rsim-pilot-collector --bin rsim-audit --bin rsim-backup --bin rsim-rotation \
+      --bin rsim-key-release --bin rsim-restore --bin rsim-table-decoder \
+      --bin rsim-supervisor --bin rsim-pilot-relay --bin rsim-authority \
+    && mkdir -p /out/roles /out/bin /out/host \
+    && cd target/release \
+    && cp rsim-pilot rsim-migrate rsim-table-decoder /out/bin/ \
+    && cp rsim-supervisor rsim-pilot-relay rsim-authority /out/host/ \
+    && cp rsim-pilot-api /out/roles/api \
+    && cp rsim-pilot-collector /out/roles/collector \
+    && for role in stage grant-admin audit backup rotation key-release restore; do cp rsim-$role /out/roles/$role; done
+RUN --mount=type=secret,id=pilot_pub,required=true \
+    test "$(wc -c </run/secrets/pilot_pub)" = 32 && cp /run/secrets/pilot_pub /out/pilot.pub
+
+FROM scratch AS host-tools
+COPY --from=build /out/host/ /
+
+FROM ${PG17_IMAGE} AS pilot-postgres
+COPY --from=build --chmod=0555 /out/bin/rsim-pilot /usr/local/bin/
+COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub
+USER 999:999
+ENTRYPOINT ["/usr/local/bin/rsim-pilot"]
+
+FROM ${PG17_IMAGE} AS pilot
+COPY --from=build --chmod=0555 /out/bin/ /usr/local/bin/
+COPY --from=build --chmod=0555 /out/roles/ /usr/local/libexec/rsim/
+COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub
+USER 65531:65532
+ENTRYPOINT ["/usr/local/bin/rsim-pilot"]

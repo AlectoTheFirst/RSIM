@@ -42,6 +42,10 @@ labels:
 {{- define "rsim.context" -}}
 {{- $root := .root -}}
 {{- $grant := index (include "rsim.grants" $root | fromYaml) .role -}}
+{{- if and $root.Values.pilot (eq .role "collector") -}}
+  {{- $_ := set $grant "server" false -}}
+  {{- $_ := set $grant "targets" (list "database" "authority") -}}
+{{- end -}}
 {{- $name := printf "%s-%s" (include "rsim.fullname" $root) .role -}}
 {{- $site := printf "%s-%s" $root.Values.installation $root.Values.zone -}}
 {{- toJson (dict "role" .role "grant" $grant "name" $name "site" $site) -}}

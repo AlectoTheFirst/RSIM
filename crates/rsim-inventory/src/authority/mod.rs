@@ -11,6 +11,7 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use std::collections::{BTreeMap, VecDeque};
 
 mod disk;
+pub mod peer;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -188,7 +189,7 @@ impl Log {
 /// The operating system holds the writer lock for the lifetime of the journal.
 pub struct Journal {
     changes: tokio::sync::watch::Sender<()>,
-    disk: Disk,
+    disk: peer::Backing,
     log: Log,
 }
 
@@ -208,7 +209,7 @@ impl Journal {
         let mut disk = Disk::access(mount, provider, key, namespace, true)?;
         disk.append(initial, Event::Initial, None)?;
         Ok(Self {
-            disk,
+            disk: peer::Backing::local(disk),
             log: Log::new(initial),
             changes: tokio::sync::watch::channel(()).0,
         })
@@ -224,7 +225,7 @@ impl Journal {
         let mut disk = Disk::access(mount, provider, key, namespace, false)?;
         let log = disk.replay()?;
         Ok(Self {
-            disk,
+            disk: peer::Backing::local(disk),
             log,
             changes: tokio::sync::watch::channel(()).0,
         })

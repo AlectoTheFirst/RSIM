@@ -120,6 +120,21 @@ impl Candidate {
     pub fn seal(update: Update, record: &Policy, generation: &Generation<'_>) -> Result<Self> {
         let policy = Zeroizing::new(record.encode().map_err(invalid)?);
         let digest = Digest(sha256(&policy));
+        Self::validate_update(&update, record, digest)?;
+        let sealed = generation
+            .seal(Purpose::OperationalTrust, &policy)
+            .map_err(invalid)?;
+        let body = sealed.reference.encode().map_err(invalid)?;
+        Ok(Self {
+            update,
+            revision: record.revision,
+            policy: digest,
+            sealed,
+            body,
+        })
+    }
+
+    fn validate_update(update: &Update, record: &Policy, digest: Digest) -> Result<()> {
         let mut matched = false;
         for (device, t) in &record.targets {
             for ((protocol, name), key) in &t.pins {
@@ -159,13 +174,52 @@ impl Candidate {
             return Err(Fault::Forbidden);
         }
         sql(update.inventory_version)?;
-        let sealed = generation
-            .seal(Purpose::OperationalTrust, &policy)
+        Ok(())
+    }
+
+    /// Retain the exact encrypted candidate across the independent approval.
+    pub fn stage(&self, store: &rsim_store::immutable::Store) -> Result<Digest> {
+        let mut e = rsim_store::codec::cbor::Encoder(Vec::new());
+        e.record(75, 5);
+        e.reference(&self.sealed.reference);
+        e.bytes(&self.sealed.payload);
+        e.bytes(&self.sealed.wrap);
+        let bytes = e.finish().map_err(invalid)?;
+        store.put_envelope(&bytes).map(Digest).map_err(invalid)
+    }
+
+    pub fn resume(
+        store: &rsim_store::immutable::Store,
+        staged: Digest,
+        update: Update,
+        revision: u64,
+        digest: Digest,
+        generation: &Generation<'_>,
+    ) -> Result<Self> {
+        let bytes = store.envelope(staged.0).map_err(invalid)?;
+        let mut d = rsim_store::codec::cbor::Decoder::new(&bytes).map_err(invalid)?;
+        d.record(75, 5).map_err(invalid)?;
+        let reference = d.reference().map_err(invalid)?;
+        reference
+            .require(Purpose::OperationalTrust)
             .map_err(invalid)?;
-        let body = sealed.reference.encode().map_err(invalid)?;
+        let payload = d.bytes(MAX_PLAINTEXT).map_err(invalid)?;
+        let wrap = d.bytes(rsim_store::codec::WRAP_LENGTH).map_err(invalid)?;
+        d.finish().map_err(invalid)?;
+        let plaintext = generation
+            .open(&reference, payload, wrap, MAX_PLAINTEXT)
+            .map_err(invalid)?;
+        let record = Policy::decode(&plaintext, revision, digest.0).map_err(invalid)?;
+        Self::validate_update(&update, &record, digest)?;
+        let body = reference.encode().map_err(invalid)?;
+        let sealed = Sealed {
+            reference,
+            payload: payload.to_vec(),
+            wrap: wrap.to_vec(),
+        };
         Ok(Self {
             update,
-            revision: record.revision,
+            revision,
             policy: digest,
             sealed,
             body,
@@ -344,6 +398,15 @@ pub async fn reconcile(
 ) -> Result<Position> {
     if change.kind != ChangeKind::DeviceTrust {
         return Err(Fault::Forbidden);
+    }
+    if journal.is_remote() {
+        if journal.reconcile(change, change.successor, Some(change), false)?
+            != Reconciliation::Finalize
+            || journal.next_denial().is_some()
+        {
+            return Err(Fault::Authority);
+        }
+        return Ok(change.successor.authorization);
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         let client = connect(authority).await?;

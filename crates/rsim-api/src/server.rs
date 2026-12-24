@@ -187,9 +187,9 @@ fn to_hyper(r: Response) -> hyper::Response<Frames> {
 #[cfg(target_os = "linux")]
 mod pilot;
 #[cfg(target_os = "linux")]
-pub use pilot::query_exchange;
+pub use pilot::{PilotService, query_exchange, serve_pilot};
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 async fn exchange<P, F, R>(
     stream: tokio::net::TcpStream,
     lease: P,

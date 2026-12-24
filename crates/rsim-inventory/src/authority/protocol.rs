@@ -215,6 +215,9 @@ impl Journal {
         out.record(44, 3);
         out.position(self.checkpoint());
         out.0.extend_from_slice(request);
+        if let Some(remote) = &self.disk.remote {
+            return self.evict_on_loss(remote.call(request));
+        }
         self.evict_on_loss(self.disk.sign(ANSWER, out.0))
     }
 
@@ -226,7 +229,16 @@ impl Journal {
     ) -> Result<VerifiedAuthority> {
         let challenge = Challenge::new(instance, boot)?;
         let answer = self.respond(&challenge.request(self.disk.namespace, primary))?;
-        challenge.verify(self.disk.namespace, self.disk.public, primary, &answer)
+        let verified = self.evict_on_loss(challenge.verify(
+            self.disk.namespace,
+            self.disk.public,
+            primary,
+            &answer,
+        ))?;
+        if verified.checkpoint() != self.checkpoint() {
+            return self.evict_on_loss(Err(Fault::Authority));
+        }
+        Ok(verified)
     }
 
     // Only the independently pinned coordinator can submit commands. The

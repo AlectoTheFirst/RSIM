@@ -64,6 +64,7 @@ mod service {
         supervisor: [u8; 32],
         recovery: Option<[u8; 16]>,
         tls: Option<Tls>,
+        services: Option<Services>,
     }
 
     #[derive(Deserialize)]
@@ -222,6 +223,7 @@ mod service {
         authority::write_frame(&mut session, response.as_deref().unwrap_or(&[0xf6])).ok()
     }
 
+    include!("authority/services.rs");
     pub fn run() -> Option<()> {
         let args = Args::parse();
         let data = private_file(&args.config)?;
@@ -260,6 +262,12 @@ mod service {
                     coordinator: cfg.coordinator,
                     supervisor: cfg.supervisor,
                 };
+                if let Some(services) = cfg.services {
+                    if cfg.tls.is_some() || namespace != Namespace::Live {
+                        return None;
+                    }
+                    return services.listen(journal, keys);
+                }
                 if let Some(tls) = cfg.tls {
                     return tls.listen(journal, keys);
                 }

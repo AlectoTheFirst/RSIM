@@ -201,6 +201,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "verifier",
         include_str!("../migrations/0037_verifier.sql"),
     ),
+    (
+        38,
+        "pilot_approvals",
+        include_str!("../migrations/0038_pilot_approvals.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

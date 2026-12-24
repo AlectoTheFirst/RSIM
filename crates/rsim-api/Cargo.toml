@@ -30,8 +30,10 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 url = "2.5.9"
 webpki-roots = "=1.0.12"
 
+zeroize = "1.9.1"
+rustix = { version = "1.1.6", features = ["fs", "time"] }
+
 [dev-dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
 tempfile = "3"
 rsim-test-support.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }

@@ -252,6 +252,15 @@ pub async fn reconcile_publication(
     if change.kind != ChangeKind::Publish {
         return Err(Fault::Forbidden);
     }
+    if journal.is_remote() {
+        if journal.reconcile(change, change.successor, Some(change), false)?
+            != Reconciliation::Finalize
+            || journal.next_denial().is_some()
+        {
+            return Err(Fault::Authority);
+        }
+        return Ok(WitnessedReceipt(change));
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
         let client = connect(authority).await?;
         let (actual, _) = read(&client, change.successor).await?;

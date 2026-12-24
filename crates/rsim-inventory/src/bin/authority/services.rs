@@ -1,0 +1,147 @@
+use rsim_inventory::{Db, authority::peer::Principal, installation::channel};
+use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Services {
+    database: String,
+    ca: PathBuf,
+    bindings: Vec<Binding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    socket: PathBuf,
+    uid: u32,
+    channel: Kind,
+    approvals: Option<rsim_inventory::installation::approvals::Approvals>,
+    principal: Principal,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Approval,
+    Identity,
+    Lease,
+    Control,
+}
+
+impl Services {
+    fn listen(self, journal: Journal, keys: authority::ControlKeys) -> Option<()> {
+        let config = self.database.parse::<tokio_postgres::Config>().ok()?;
+        if config.get_user() != Some("rsim_authority")
+            || config.get_password().is_some()
+            || config.get_ssl_mode() != tokio_postgres::config::SslMode::Require
+            || self.bindings.is_empty()
+            || self.bindings.len() > 32
+        {
+            return None;
+        }
+        let ca = private_file(&self.ca)?;
+        let db = Db::new(&self.database, Some(std::str::from_utf8(&ca).ok()?)).ok()?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .ok()?,
+        );
+        let journal = Arc::new(Mutex::new(journal));
+        let mut listeners = Vec::new();
+        for binding in self.bindings {
+            if binding.uid == 0
+                || !binding.socket.is_absolute()
+                || matches!(binding.channel, Kind::Identity)
+                    && binding.principal.service != "rsim_api"
+                || matches!(binding.channel, Kind::Control | Kind::Approval)
+                    && binding.principal.service != "rsim_authority"
+            {
+                return None;
+            }
+            let listener = UnixListener::bind(&binding.socket).ok()?;
+            std::fs::set_permissions(&binding.socket, std::fs::Permissions::from_mode(0o660))
+                .ok()?;
+            listeners.push((listener, binding));
+        }
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        for (listener, binding) in listeners {
+            let done = done.clone();
+            let runtime = runtime.clone();
+            let db = db.reopen();
+            let journal = journal.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for next in listener.incoming() {
+                        let Ok(mut stream) = next else { break };
+                        let Ok(peer) = rustix::net::sockopt::socket_peercred(&stream) else {
+                            continue;
+                        };
+                        if peer.uid.as_raw() != binding.uid {
+                            continue;
+                        }
+                        let limit = Some(Duration::from_secs(2));
+                        if stream.set_read_timeout(limit).is_err()
+                            || stream.set_write_timeout(limit).is_err()
+                        {
+                            continue;
+                        }
+                        let _ = binding.handle(&mut stream, &runtime, &db, &journal, keys);
+                    }
+                    let _ = done.send(());
+                })
+                .ok()?;
+        }
+        drop(done);
+        let _ = wait.recv();
+        None
+    }
+}
+impl Binding {
+    fn handle(
+        &self,
+        stream: &mut (impl Read + Write),
+        runtime: &tokio::runtime::Runtime,
+        db: &Db,
+        journal: &Mutex<Journal>,
+        keys: authority::ControlKeys,
+    ) -> Option<()> {
+        match self.channel {
+            Kind::Approval => {
+                let request = channel::read(stream).ok()?;
+                let answer = {
+                    let mut j = journal.lock().ok()?;
+                    runtime
+                        .block_on(self.approvals.as_ref()?.apply(db, &mut j, &request))
+                        .ok()?
+                };
+                authority::write_frame(stream, &answer).ok()
+            }
+            Kind::Identity => {
+                let request = channel::read(stream).ok()?;
+                let answer = {
+                    let mut j = journal.lock().ok()?;
+                    runtime
+                        .block_on(channel::exchange(db, &mut j, &request))
+                        .ok()?
+                };
+                channel::write(stream, &answer).ok()
+            }
+            Kind::Control | Kind::Lease => {
+                let request = authority::read_frame(stream).ok()??;
+                let response = {
+                    let mut j = journal.lock().ok()?;
+                    match self.channel {
+                        Kind::Control => j.exchange(keys, &request),
+                        Kind::Lease => {
+                            runtime.block_on(self.principal.exchange(db, &mut j, &request))
+                        }
+                        Kind::Identity | Kind::Approval => return None,
+                    }
+                };
+                authority::write_frame(stream, response.as_deref().unwrap_or(&[0xf6])).ok()
+            }
+        }
+    }
+}

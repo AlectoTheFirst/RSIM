@@ -86,6 +86,11 @@ spec:
     runAsNonRoot: true
     runAsUser: {{ .grant.uid }}
     runAsGroup: {{ if .grant.graph }}65532{{ else }}{{ .grant.uid }}{{ end }}
+    {{- if and $v.pilot (eq .role "key-release") }}
+    supplementalGroups: [65532]
+    {{- else if and $v.pilot (eq .role "restore") }}
+    supplementalGroups: [65517]
+    {{- end }}
     seccompProfile: { type: RuntimeDefault }
   dnsPolicy: None
   dnsConfig:

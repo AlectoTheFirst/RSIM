@@ -13,7 +13,7 @@ const CHUNK: usize = 8 * 1024 * 1024;
 
 pub struct Archive<'a> {
     pub source: &'a Store,
-    pub graph: &'a StagedGraph,
+    pub graph: &'a dyn immutable::CopySource,
     pub target: Target<'a>,
 }
 

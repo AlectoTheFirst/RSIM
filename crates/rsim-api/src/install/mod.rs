@@ -12,6 +12,10 @@ use rsim_inventory::{
 };
 use serde::Deserialize;
 use std::future::Future;
+use zeroize::Zeroize;
+
+mod unix;
+pub use unix::UnixExchange;
 
 type Result<T> = std::result::Result<T, Fault>;
 const COOKIE: &str = "__Host-rsim_session";
@@ -47,6 +51,13 @@ struct Login {
     name: String,
     password: String,
     credential: Option<String>,
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.credential.zeroize();
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +144,20 @@ impl Pilot {
         })
     }
 
+    pub(crate) fn matches_server_name(&self, name: Option<&str>) -> bool {
+        let Ok(authority) = self.host.parse::<hyper::http::uri::Authority>() else {
+            return false;
+        };
+        let host = authority.host();
+        match name {
+            Some(sni) => host.eq_ignore_ascii_case(sni),
+            None => host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok(),
+        }
+    }
+
     fn validate(&self, req: &Request) -> Result<Source> {
         if req.method != "POST"
             || !req.query.is_empty()
@@ -142,6 +167,13 @@ impl Pilot {
                 k == "forwarded"
                     || k.starts_with("x-forwarded-")
                     || k == "authorization"
+                    || k == "proxy-authorization"
+                    || k == "x-real-ip"
+                    || k == "upgrade"
+                    || k == "expect"
+                    || k == "transfer-encoding"
+                    || k == "content-encoding"
+                    || k == "trailer"
                     || k.starts_with("if-")
                     || k == "range"
             })

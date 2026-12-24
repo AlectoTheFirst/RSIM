@@ -1,5 +1,7 @@
 //! Standalone enrollment and identity changes witnessed by the authority.
 //! The API only receives opaque session material and request-scoped permits.
+pub mod approvals;
+pub mod channel;
 mod provision;
 mod query;
 mod recovery;
@@ -19,7 +21,7 @@ use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
     signature::{ED25519, UnparsedPublicKey},
 };
-pub use provision::{Installation, RegisteredKey, Reissue, Standalone};
+pub use provision::{Installation, Packet, RegisteredKey, Reissue, Standalone};
 pub use query::{QueryAction, QueryPermit, QueryTarget, Release, authorize_query, deny_request};
 pub use recovery::{Recovery, RecoveryAccess, Verification};
 use tokio_postgres::{Client, Transaction};
@@ -65,6 +67,17 @@ async fn bounded(client: &mut Client) -> Result<Transaction<'_>> {
 
 pub struct Secret(Zeroizing<String>);
 impl Secret {
+    pub fn from_session(token: &str) -> Result<Self> {
+        if token.len() != 64
+            || !token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(Self(Zeroizing::new(token.to_owned())))
+    }
+
     fn new() -> Result<Self> {
         Ok(Self(Zeroizing::new(crate::new_secret("").map_err(lost)?.0)))
     }
@@ -86,6 +99,10 @@ fn verify_approval(owner: [u8; 32], message: &[u8], signature: &[u8; 64]) -> Res
 #[derive(Clone, Copy)]
 pub struct Source([u8; 32]);
 impl Source {
+    pub fn digest(self) -> [u8; 32] {
+        self.0
+    }
+
     pub fn peer(peer: std::net::IpAddr) -> Self {
         Self(hash(&[
             b"rsim.source.v2\0",

@@ -1,0 +1,58 @@
+# Merge with compose.yaml only on the dedicated pilot host.
+x-private: &private
+  type: bind
+  read_only: true
+  bind: {create_host_path: false}
+services:
+  stage:
+    profiles: [stage]
+    image: "${RSIM_PILOT_REPOSITORY:?}@sha256:${RSIM_PILOT_DIGEST:?}"
+    pull_policy: never
+    network_mode: none
+    user: "65532:65532"
+    entrypoint: ["/usr/local/bin/rsim-pilot"]
+    command: ["run", "--role", "stage", "--profile", "/etc/rsim/profile.json"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      core: {soft: 0, hard: 0}
+    restart: "no"
+    logging: {driver: "none"}
+    volumes:
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/live/stage/profile.json", target: /etc/rsim/profile.json}
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/live/stage/proof", target: /run/rsim/proof}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/stage/keys", target: /run/rsim/keys}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/stage/publisher", target: /run/rsim/publisher}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/stage/registrar", target: /run/rsim/registrar}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/stage/setup", target: /var/lib/rsim/setup, read_only: false}
+      - {<<: *private, source: "${RSIM_DATA_ROOT:?}/live/writers/collector/store", target: /var/lib/rsim/store, read_only: false}
+      - {<<: *private, source: "${RSIM_DATA_ROOT:?}/live/fence", target: /var/lib/rsim/fence}
+  api:
+    volumes:
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/api/tls", target: /run/rsim/tls}
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/live/copy", target: /run/rsim/copy, read_only: false}
+  collector:
+    volumes:
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/collector/device", target: /run/rsim/device}
+  rotation:
+    volumes:
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/rotation/registry", target: /run/rsim/registry}
+      - {<<: *private, source: "${RSIM_DATA_ROOT:?}/live/rotation/checkpoints", target: /var/lib/rsim/checkpoints, read_only: false}
+  backup:
+    volumes:
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/live/copy", target: /run/rsim/copy}
+  key-release:
+    group_add: ["65532"]
+    volumes:
+      - {<<: *private, source: "${RSIM_DATA_ROOT:?}/recovery/writers/restore/store", target: /var/lib/rsim/archive}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/approval", target: /run/rsim/approval}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/custody", target: /var/lib/rsim/custody, read_only: false}
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/recovery/handoff", target: /run/rsim/handoff, read_only: false}
+  restore:
+    group_add: ["65517"]
+    volumes:
+      - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/recovery/handoff", target: /run/rsim/handoff}
+  verify-api:
+    volumes:
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/verify-api/tls", target: /run/rsim/tls}

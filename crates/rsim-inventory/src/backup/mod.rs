@@ -2,6 +2,7 @@
 //! Only a separate, isolated restoration can establish eligibility.
 
 mod archive;
+pub mod channel;
 mod export;
 mod schedule;
 mod verify;

@@ -231,7 +231,13 @@ pub async fn acquire_lease(
         let lease = Lease::arm(scope, Arc::new(boottime), provider, watchdog, changes)?;
         tokio::select! {
             _ = lease.cancelled() => return Err(Fault::Authority),
-            result = grant(&mut client, &encoded, &lease, checked, expires) => result?,
+            result = async {
+                if journal.is_remote() {
+                    journal.remote_grant(scope, checked, expires)
+                } else {
+                    grant(&mut client, &encoded, &lease, checked, expires).await
+                }
+            } => result?,
         }
         let later = Sample::read(&client).await?;
         sample.consistent(&later)?;
