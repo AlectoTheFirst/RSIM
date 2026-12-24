@@ -20,7 +20,9 @@ impl Request {
         let allowed = match self.service {
             "rsim_api" => reader || self.key.purpose == Federation,
             "rsim_collector" => reader || matches!(self.key.purpose, Device | PublicationSignature),
-            "rsim_rotation" => reader || self.key.purpose == RegistrySignature,
+            "rsim_rotation" => {
+                reader || matches!(self.key.purpose, RegistrySignature | PublicationSignature)
+            }
             "rsim_git" => self.key.purpose == Git,
             "rsim_webhook" => self.key.purpose == Webhook,
             "rsim_backup" => matches!(self.key.purpose, Backup | SetSignature),
@@ -222,6 +224,7 @@ pub async fn acquire_lease(
             request,
             tuple: primary,
             lease_id,
+            publication: None,
             started_at,
             deadline,
         };

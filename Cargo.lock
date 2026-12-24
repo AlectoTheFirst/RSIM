@@ -3425,6 +3425,7 @@ dependencies = [
  "clap",
  "hpke",
  "rcgen",
+ "rsim-store",
  "rustix",
  "rustls",
  "schemars",

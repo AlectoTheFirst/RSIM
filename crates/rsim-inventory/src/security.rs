@@ -159,7 +159,14 @@ impl Transition {
                     return Isolate;
                 }
                 expected.publication = after.publication;
-                expected.state = State::Serving;
+                if after.registry_revision == before.registry_revision {
+                    expected.state = State::Serving;
+                } else if before.registry_revision.checked_add(1) == Some(after.registry_revision) {
+                    // A registry rotation preserves the lifecycle and the visible cycle.
+                    expected.registry_revision = after.registry_revision;
+                } else {
+                    return Isolate;
+                }
             }
             ChangeKind::Grant | ChangeKind::Denial | ChangeKind::CloseEnrollment => {
                 if !advances(before.authorization, after.authorization) {

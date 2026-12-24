@@ -11,7 +11,7 @@ use rsim_inventory::{
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::{io::Write, sync::Arc, time::Duration};
 
-struct TestWatchdog;
+pub(super) struct TestWatchdog;
 impl Watchdog for TestWatchdog {
     fn arm(&self, _: Fence) -> Result<(), Fault> {
         Ok(())
@@ -24,7 +24,7 @@ impl Watchdog for TestWatchdog {
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio_postgres::{Client, Config};
 
-fn device(dir: &tempfile::TempDir) -> Mount {
+pub(super) fn device(dir: &tempfile::TempDir) -> Mount {
     let path = dir.path().to_owned();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let meta = path.metadata().unwrap();

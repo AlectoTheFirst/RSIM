@@ -5,7 +5,7 @@ use crate::Db;
 use crate::authority::Journal;
 use crate::custody::{KeyRef, Provider};
 use crate::security::{
-    AuthorityTuple, CheckStart, Fault, InstanceId, MAX_CHUNK_BYTES, RENEW_AFTER,
+    AuthorityTuple, CheckStart, Fault, InstanceId, MAX_CHUNK_BYTES, RENEW_AFTER, Transition,
 };
 use rustix::time::{DynamicClockId, clock_gettime_dynamic};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
+mod guard;
 mod issue;
 pub use issue::acquire_lease;
 #[cfg(test)]
@@ -47,6 +48,8 @@ pub struct Fence {
     pub request: Request,
     pub tuple: AuthorityTuple,
     pub lease_id: [u8; 16],
+    /// The supervisor fences each publication operation independently of the ordinary lease.
+    pub publication: Option<Transition>,
     pub started_at: Duration,
     pub deadline: Duration,
 }
@@ -74,6 +77,14 @@ pub struct Report {
     pub cancelled: bool,
 }
 
+#[must_use]
+pub(crate) struct CommitGuard {
+    permits: Vec<guard::Permit>,
+    transition: Transition,
+    changes: watch::Receiver<()>,
+    failed: AtomicBool,
+}
+
 struct Inner {
     scope: Fence,
     clock: Clock,
@@ -82,6 +93,7 @@ struct Inner {
     watchdog: Arc<dyn Watchdog>,
     changes: watch::Receiver<()>,
     cancelled: AtomicBool,
+    revoked: AtomicBool,
     renewing: AtomicBool,
     wake: Notify,
     report: Mutex<Report>,
@@ -158,6 +170,7 @@ impl Lease {
             watchdog,
             changes,
             cancelled: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             renewing: AtomicBool::new(false),
             wake: Notify::new(),
             report: Mutex::default(),
@@ -188,11 +201,24 @@ impl Lease {
         self.0.scope.request.key
     }
 
+    /// Resolve only the key version assigned to this lease.
+    pub fn verification_key(&self) -> Result<[u8; 32]> {
+        self.check()?;
+        let key = self
+            .0
+            .provider
+            .verification_key(self.key())
+            .map_err(|_| Fault::Integrity);
+        self.check()?;
+        key.inspect_err(|_| self.cancel())
+    }
+
     pub fn service(&self) -> &'static str {
         self.0.scope.request.service
     }
 
     pub fn cancel(&self) {
+        self.0.revoked.store(true, Ordering::Release);
         self.0.cancel();
     }
 
@@ -201,7 +227,13 @@ impl Lease {
             .remaining()
             .and_then(|_| self.0.watchdog.check(self.0.scope))
             .and_then(|_| self.0.remaining())
-            .inspect_err(|_| self.cancel())
+            .inspect_err(|_| {
+                if self.0.changes.has_changed().unwrap_or(true) {
+                    self.0.cancel();
+                } else {
+                    self.cancel();
+                }
+            })
     }
 
     pub fn check(&self) -> Result<()> {
@@ -217,7 +249,7 @@ impl Lease {
             tokio::select! {
                 _ = wake => return,
                 _ = changes.changed() => {
-                    self.cancel();
+                    self.0.cancel();
                     return;
                 }
                 _ = tokio::time::sleep(left.min(Duration::from_millis(100))) => {}

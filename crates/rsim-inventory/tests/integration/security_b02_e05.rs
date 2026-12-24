@@ -18,7 +18,7 @@ INSERT INTO audit_cursors (installation_id,stream,capacity,last_confirmed)
     CROSS JOIN unnest(ARRAY['activity','denial']) AS s;
 COMMIT;";
 
-async fn issue(admin: &Client, role: &str) -> String {
+pub(super) async fn issue(admin: &Client, role: &str) -> String {
     let (secret, _) = new_secret("").unwrap();
     assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
     admin
@@ -87,6 +87,13 @@ async fn installation_roles_and_audit_capacity() {
     };
     assert!(migrate().success());
     assert!(migrate().success());
+    // Give the signed-graph test its own empty schema, with the same role model.
+    #[cfg(target_os = "linux")]
+    let admin = {
+        drop(admin);
+        super::security_b09_e01::installation(config.clone(), &ca).await;
+        super::tls_client(config.clone(), &ca).await
+    };
     admin.batch_execute(INSTALL).await.unwrap();
     let mut denied = 0;
     for role in [
@@ -248,6 +255,15 @@ async fn installation_roles_and_audit_capacity() {
         &admin,
         connect_as(&admin, &config, &ca, "rsim_authority").await,
         connect_as(&admin, &config, &ca, "rsim_backup").await,
+    )
+    .await;
+    super::security_b09_sql::publication(
+        &admin,
+        connect_as(&admin, &config, &ca, "rsim_authority").await,
+        connect_as(&admin, &config, &ca, "rsim_collector").await,
+        connect_as(&admin, &config, &ca, "rsim_rotation").await,
+        connect_as(&admin, &config, &ca, "rsim_prune").await,
+        connect_as(&admin, &config, &ca, "rsim_api").await,
     )
     .await;
     admin

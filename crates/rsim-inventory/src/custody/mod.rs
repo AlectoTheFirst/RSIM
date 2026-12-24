@@ -205,6 +205,9 @@ impl Pin {
 }
 
 pub trait Provider: Send + Sync {
+    fn verification_key(&self, _key: KeyRef) -> Result<[u8; 32]> {
+        Err(Error::Denied)
+    }
     fn validate(&self, key: KeyRef) -> Result<()>;
     fn wrap(&self, key: KeyRef, binding: Binding, material: &KeyMaterial) -> Result<Vec<u8>>;
     fn unwrap(&self, key: KeyRef, binding: Binding, bytes: &[u8]) -> Result<KeyMaterial>;

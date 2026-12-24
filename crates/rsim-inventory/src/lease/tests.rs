@@ -43,6 +43,7 @@ fn scope() -> Fence {
         request,
         tuple,
         lease_id: [9; 16],
+        publication: None,
         started_at: Duration::ZERO,
         deadline: LEASE_LIMIT,
     }
@@ -302,4 +303,150 @@ fn only_accepted_bytes_and_acknowledged_commits_count() {
             cancelled: true,
         }
     );
+}
+
+fn writer(service: &'static str) -> (Fence, Transition) {
+    use crate::security::{ChangeKind, OperationId};
+    let mut store = scope();
+    store.request.service = service;
+    store.tuple.writer = store.request.instance;
+    let before = store.tuple;
+    let transition = Transition {
+        operation: OperationId([20; 16]),
+        kind: ChangeKind::Publish,
+        predecessor: before,
+        successor: AuthorityTuple {
+            publication: Position {
+                revision: before.publication.revision + 1,
+                digest: Digest([21; 32]),
+            },
+            registry_revision: before.registry_revision + u64::from(service == "rsim_rotation"),
+            ..before
+        },
+        change: Digest([22; 32]),
+    };
+    (store, transition)
+}
+
+fn signer(mut scope: Fence, purpose: Purpose) -> Fence {
+    scope.request.key.purpose = purpose;
+    scope.request.key.id = [purpose as u8; 32];
+    scope.lease_id = [purpose as u8; 16];
+    scope
+}
+
+#[test]
+fn committing_requires_separate_matching_signing_grants() {
+    let host = Arc::new(Fixture::default());
+    let journal = watch::channel(()).0;
+    for service in ["rsim_collector", "rsim_rotation"] {
+        let (scope, transition) = writer(service);
+        let store = host.issue(scope, &journal).unwrap();
+        let signing = signer(scope, Purpose::PublicationSignature);
+        signing.request.validate(signing.tuple).unwrap();
+        let publisher = host.issue(signing, &journal).unwrap();
+        let registry = signer(scope, Purpose::RegistrySignature);
+        let registrar = host.issue(registry, &journal).unwrap();
+        let mut wrong_boot = signing;
+        wrong_boot.request.boot = InstanceId([24; 16]);
+        let stale = host.issue(wrong_boot, &journal).unwrap();
+        assert!(store.publication_permits(transition, &[]).is_err());
+        assert!(store.publication_permits(transition, &[&stale]).is_err());
+        assert!(
+            store
+                .publication_permits(transition, &[&publisher, &publisher])
+                .is_err()
+        );
+        let both = [&publisher, &registrar];
+        if service == "rsim_rotation" {
+            registry.request.validate(registry.tuple).unwrap();
+            assert!(
+                store
+                    .publication_permits(transition, &[&publisher])
+                    .is_err()
+            );
+            assert!(
+                store
+                    .publication_permits(transition, &[&stale, &registrar])
+                    .is_err()
+            );
+            assert!(store.publication_permits(transition, &both).is_ok());
+        } else {
+            assert!(registry.request.validate(registry.tuple).is_err());
+            assert!(store.publication_permits(transition, &both).is_err());
+            assert!(store.publication_permits(transition, &[&publisher]).is_ok());
+        }
+    }
+}
+
+#[test]
+fn commit_permits_observe_expiry_cancellation_and_the_independent_watchdog() {
+    let (scope, transition) = writer("rsim_collector");
+    for failure in 0..3 {
+        let journal = watch::channel(()).0;
+        let host = Arc::new(Fixture::default());
+        let store = host.issue(scope, &journal).unwrap();
+        let mut signing = signer(scope, Purpose::PublicationSignature);
+        signing.deadline = Duration::from_secs(3);
+        let publisher = host.issue(signing, &journal).unwrap();
+        let guards = store
+            .publication_permits(transition, &[&publisher])
+            .unwrap();
+        journal.send_replace(());
+        assert!(store.check().is_err());
+        assert!(publisher.check().is_err());
+        host.at(2);
+        assert!(guards.iter().all(|permit| permit.check().is_ok()));
+        match failure {
+            0 => host.at(3),
+            1 => publisher.cancel(),
+            _ => host.lost.store(true, Ordering::SeqCst),
+        }
+        assert!(guards.iter().any(|permit| permit.check().is_err()));
+        drop(guards);
+        assert_eq!(host.fenced.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[test]
+fn emergency_denial_after_prepare_stops_the_pending_commit() {
+    use crate::security::{ChangeKind, OperationId};
+    let (writer, change) = writer("rsim_collector");
+    let (_files, mut journal) = crate::authority::test_journal(change.predecessor);
+    let host = Arc::new(Fixture::default());
+    let issue = |scope| {
+        Lease::arm(
+            scope,
+            Arc::new(|| Ok(Duration::ZERO)),
+            host.clone(),
+            host.clone(),
+            journal.changes(),
+        )
+        .unwrap()
+    };
+    let data = issue(writer);
+    let publisher = issue(signer(writer, Purpose::PublicationSignature));
+    let guard = data
+        .prepare_publication(&mut journal, change, &[&publisher])
+        .unwrap();
+    assert!(data.check().is_err());
+    assert!(publisher.check().is_err());
+    guard.check(&journal).unwrap();
+    let denial = Transition {
+        operation: OperationId([30; 16]),
+        kind: ChangeKind::Denial,
+        predecessor: change.predecessor,
+        successor: AuthorityTuple {
+            authorization: Position {
+                revision: change.predecessor.authorization.revision + 1,
+                digest: Digest([31; 32]),
+            },
+            ..change.predecessor
+        },
+        change: Digest([32; 32]),
+    };
+    journal.emergency_deny(denial).unwrap();
+    assert!(journal.pending() == Some(change));
+    assert!(journal.next_denial() == Some(denial));
+    assert_eq!(guard.check(&journal), Err(Fault::Authority));
 }

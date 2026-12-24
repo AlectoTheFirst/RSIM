@@ -11,7 +11,7 @@ repository.workspace = true
 arrow-array = { version = "60.1.0", features = ["pool"] }
 arrow-buffer = { version = "60.1.0", features = ["pool"] }
 bytes = "1.12.2"
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process", "fs"] }
 arrow-schema = "60.1.0"
 arrow-select = "60.1.0"
 aws-lc-rs = "1.19.0"

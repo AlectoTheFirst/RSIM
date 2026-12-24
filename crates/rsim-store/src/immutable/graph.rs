@@ -1,0 +1,461 @@
+use super::*;
+use crate::{SnapshotManifest, TableRef};
+
+const MAX_DEPTH: usize = 32;
+
+/// Ordered key for a snapshot in the encrypted history index.
+pub fn snapshot_key(snapshot: Snapshot) -> Digest {
+    let mut name = [0; 32];
+    name[..8].copy_from_slice(&snapshot.cycle.to_be_bytes());
+    name[8..16].copy_from_slice(&snapshot.time_ms.to_be_bytes());
+    name[16..24].copy_from_slice(&snapshot.inventory_version.to_be_bytes());
+    name[24] = u8::from(snapshot.checkpoint);
+    name
+}
+
+fn snapshot_from_key(name: Digest) -> Result<Snapshot> {
+    let snapshot = Snapshot {
+        cycle: u64::from_be_bytes(name[..8].try_into().unwrap()),
+        time_ms: u64::from_be_bytes(name[8..16].try_into().unwrap()),
+        inventory_version: u64::from_be_bytes(name[16..24].try_into().unwrap()),
+        checkpoint: name[24] == 1,
+    };
+    if snapshot_key(snapshot) != name
+        || (snapshot.cycle.is_multiple_of(crate::CHECKPOINT_INTERVAL) && !snapshot.checkpoint)
+    {
+        return Err(Error::Integrity);
+    }
+    Ok(snapshot)
+}
+
+pub fn table_key(table: &str, cycle: u64) -> Digest {
+    sha256(&[&cycle.to_be_bytes()[..], table.as_bytes()].concat())
+}
+
+fn context(snapshot: Snapshot) -> SnapshotManifest {
+    SnapshotManifest {
+        cycle: snapshot.cycle,
+        time: snapshot.time_ms,
+        inventory_version: Some(snapshot.inventory_version),
+        parent: snapshot.cycle.checked_sub(1),
+        checkpoint: snapshot.checkpoint,
+        devices: BTreeMap::new(),
+        schemas: BTreeMap::new(),
+        sites: BTreeMap::new(),
+        removed: BTreeSet::new(),
+    }
+}
+
+impl Store {
+    fn seal(
+        &self,
+        generation: &Generation<'_>,
+        purpose: Purpose,
+        bytes: &[u8],
+    ) -> Result<Reference> {
+        let sealed = generation.seal(purpose, bytes)?;
+        self.put(&sealed)?;
+        Ok(sealed.reference)
+    }
+
+    /// Build the first checkpoint of a collection with no devices.
+    /// The caller signs its publication only after staging succeeds.
+    pub fn stage_checkpoint(
+        &self,
+        snapshot: Snapshot,
+        generation: &Generation<'_>,
+        index: &Generation<'_>,
+    ) -> Result<Reference> {
+        if snapshot.cycle != 0 || !snapshot.checkpoint {
+            return Err(Error::Integrity);
+        }
+        let empty = IndexPage {
+            level: 0,
+            entries: vec![],
+        }
+        .encode()?;
+        let links = SnapshotGraph {
+            devices: self.seal(index, Purpose::IndexPage, &empty)?,
+            tables: self.seal(index, Purpose::IndexPage, &empty)?,
+            parent: None,
+        };
+        let reference = self.seal(
+            generation,
+            Purpose::Checkpoint,
+            &links.encode(&context(snapshot))?,
+        )?;
+        let root = IndexPage {
+            level: 0,
+            entries: vec![IndexEntry {
+                name: snapshot_key(snapshot),
+                reference,
+            }],
+        };
+        self.seal(index, Purpose::IndexPage, &root.encode()?)
+    }
+
+    /// The expected digest comes from a signed candidate or a pinned primary row.
+    pub fn verify(
+        &self,
+        trust: &Trust,
+        access: &impl Access,
+        counter: u64,
+        digest: Digest,
+    ) -> Result<StagedGraph> {
+        access.check()?;
+        let remaining = trust.max_bytes.checked_sub(16 * 1024).ok_or(Error::Limit)?;
+        if trust.publication_key == trust.registry_key {
+            return Err(Error::Integrity);
+        }
+        let descriptor_bytes = self.signed(false, digest)?;
+        access.check()?;
+        let descriptor = Descriptor::verify(
+            &descriptor_bytes,
+            &trust.publication_key,
+            trust.installation,
+            counter,
+            digest,
+        )?;
+        let registry_bytes = self.signed(true, descriptor.record().registry_digest)?;
+        access.check()?;
+        let registry = descriptor.verify_registry(&registry_bytes, &trust.registry_key)?;
+        let mut graph = StagedGraph {
+            descriptor,
+            registry,
+            descriptor_bytes,
+            registry_bytes,
+            trust: *trust,
+            identity: self.identity,
+            references: BTreeMap::new(),
+            generations: BTreeSet::new(),
+            snapshots: BTreeMap::new(),
+            contents: BTreeMap::new(),
+        };
+        let root = graph.registry.record().root;
+        let mut walk = Traversal {
+            store: self,
+            access,
+            graph: &mut graph,
+            remaining,
+            visits: trust.max_objects,
+        };
+        walk.registry(root, 0)?;
+        walk.history()?;
+        self.sync()?;
+        access.check()?;
+        Ok(graph)
+    }
+
+    /// Authenticate one exact object retained by the caller's pin.
+    pub fn read(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        reference: &Reference,
+        plaintext_budget: usize,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        access.check()?;
+        graph.contains(self, reference)?;
+        if reference.plaintext_length()? > plaintext_budget {
+            return Err(Error::Limit);
+        }
+        self.decrypt(graph, access, reference)
+    }
+
+    fn decrypt(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        reference: &Reference,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let length = reference.plaintext_length()?;
+        let mut payload = vec![0; length + codec::PAYLOAD_OVERHEAD];
+        let mut wrap = [0; WRAP_LENGTH];
+        self.files(access, reference, &mut payload, &mut wrap)?;
+        if wrap[6..22] != graph.trust.installation {
+            return Err(Error::Integrity);
+        }
+        let id = reference.generation_id(&wrap)?;
+        let scope = match reference.purpose {
+            Purpose::IndexPage => Scope::IndexBootstrap,
+            Purpose::RegistryPage => Scope::RegistryBootstrap,
+            Purpose::BackupManifest | Purpose::BackupChunk => return Err(Error::Integrity),
+            _ if graph.generations.contains(&id) => Scope::Generation,
+            _ => return Err(Error::Authority),
+        };
+        access.check()?;
+        let generation = access.generation(scope, id)?;
+        access.check()?;
+        let bytes = generation.open(reference, &payload, &wrap, length)?;
+        access.check()?;
+        Ok(bytes)
+    }
+}
+
+impl StagedGraph {
+    pub fn check_parent(&self, parent: &Self) -> Result<()> {
+        self.descriptor.record().check_parent(parent.descriptor())?;
+        if self.identity != parent.identity || self.trust != parent.trust {
+            return Err(Error::Integrity);
+        }
+        for r in self.references() {
+            if let Some(old) = parent.references.get(&r.object)
+                && old != r
+                && (old.digest != r.digest
+                    || old.purpose != r.purpose
+                    || old.length != r.length
+                    || old.wrap_version.checked_add(1) != Some(r.wrap_version)
+                    || old.wrap_digest == r.wrap_digest)
+            {
+                return Err(Error::Integrity);
+            }
+        }
+        // A key change can replace the encrypted metadata. Its logical
+        // history and every retained snapshot must remain the same.
+        if self.descriptor.record().snapshot == parent.descriptor.record().snapshot
+            && self.contents != parent.contents
+        {
+            return Err(Error::Integrity);
+        }
+        for (cycle, (snapshot, _)) in &self.snapshots {
+            if let Some((old, _)) = parent.snapshots.get(cycle)
+                && (snapshot.time_ms != old.time_ms
+                    || snapshot.inventory_version != old.inventory_version
+                    || (old.checkpoint && !snapshot.checkpoint)
+                    || (old.checkpoint == snapshot.checkpoint
+                        && self.contents[cycle] != parent.contents[cycle]))
+            {
+                return Err(Error::Integrity);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Traversal<'a, A> {
+    store: &'a Store,
+    access: &'a A,
+    graph: &'a mut StagedGraph,
+    remaining: usize,
+    visits: usize,
+}
+
+impl<A: Access> Traversal<'_, A> {
+    fn open(&mut self, r: Reference, depth: usize) -> Result<Zeroizing<Vec<u8>>> {
+        if depth >= MAX_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.visits = self.visits.checked_sub(1).ok_or(Error::Limit)?;
+        // Charge both wire buffers, parsed metadata, the retained index and
+        // traversal scratch up front. Repeated links also consume the budget.
+        let cost = r
+            .plaintext_length()?
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or(Error::Limit)?;
+        self.remaining = self.remaining.checked_sub(cost).ok_or(Error::Limit)?;
+        if self
+            .graph
+            .references
+            .insert(r.object, r)
+            .is_some_and(|old| old != r)
+        {
+            return Err(Error::Integrity);
+        }
+        self.store.decrypt(self.graph, self.access, &r)
+    }
+
+    fn registry(&mut self, r: Reference, depth: usize) -> Result<()> {
+        r.require(Purpose::RegistryPage)?;
+        if self.graph.references.contains_key(&r.object) {
+            return Err(Error::Integrity);
+        }
+        let data = self.open(r, depth)?;
+        let page = RegistryPage::decode(&data, decode_budget(&data))?;
+        if depth > 0 && page.children.is_empty() && page.generations.is_empty() {
+            return Err(Error::Integrity);
+        }
+        for entry in &page.generations {
+            if self
+                .graph
+                .generations
+                .last()
+                .is_some_and(|id| *id >= entry.generation)
+            {
+                return Err(Error::Integrity);
+            }
+            self.access.check()?;
+            self.access.validate(entry)?;
+            self.access.check()?;
+            self.graph.generations.insert(entry.generation);
+        }
+        for child in page.children {
+            self.registry(child, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn leaves(&mut self, r: Reference, depth: usize) -> Result<(usize, Vec<IndexEntry>)> {
+        let mut entries = Vec::new();
+        let level = self.collect(r, depth, None, &mut entries)?;
+        Ok((depth + level as usize + 1, entries))
+    }
+
+    fn collect(
+        &mut self,
+        r: Reference,
+        depth: usize,
+        parent: Option<(&IndexPage, usize)>,
+        entries: &mut Vec<IndexEntry>,
+    ) -> Result<u8> {
+        r.require(Purpose::IndexPage)?;
+        let bytes = self.open(r, depth)?;
+        let page = IndexPage::decode(&bytes, decode_budget(&bytes))?;
+        if let Some((parent, position)) = parent {
+            parent.check_child(position, &page)?;
+        }
+        if page.level == 0 {
+            if let (Some(a), Some(b)) = (entries.last(), page.entries.first())
+                && a.name >= b.name
+            {
+                return Err(Error::Integrity);
+            }
+            entries.extend(page.entries);
+        } else {
+            for (position, child) in page.entries.iter().enumerate() {
+                self.collect(child.reference, depth + 1, Some((&page, position)), entries)?;
+            }
+        }
+        Ok(page.level)
+    }
+
+    fn history(&mut self) -> Result<()> {
+        let descriptor = *self.graph.descriptor.record();
+        let (depth, snapshots) = self.leaves(descriptor.index, 0)?;
+        let mut previous: Option<(Snapshot, Reference)> = None;
+        for entry in snapshots {
+            let snapshot = snapshot_from_key(entry.name)?;
+            let r = entry.reference;
+            r.require(if snapshot.checkpoint {
+                Purpose::Checkpoint
+            } else {
+                Purpose::SnapshotManifest
+            })?;
+            let data = self.open(r, depth)?;
+            let links = SnapshotGraph::decode(&data, &context(snapshot))?;
+            if let Some((before, parent)) = previous {
+                if before.cycle >= snapshot.cycle
+                    || before.time_ms / 1000 >= snapshot.time_ms / 1000
+                    || before.inventory_version > snapshot.inventory_version
+                    || (!snapshot.checkpoint
+                        && (before.cycle.checked_add(1) != Some(snapshot.cycle)
+                            || links.parent != Some(parent)))
+                {
+                    return Err(Error::Integrity);
+                }
+            } else if !snapshot.checkpoint {
+                return Err(Error::Integrity);
+            }
+            let mut contents = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+            contents.update(&entry.name);
+            self.devices(links.devices, depth + 1, &mut contents)?;
+            self.tables(links.tables, depth + 1, snapshot.cycle, &mut contents)?;
+            let digest = contents
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Integrity)?;
+            self.graph.contents.insert(snapshot.cycle, digest);
+            self.graph.snapshots.insert(snapshot.cycle, (snapshot, r));
+            previous = Some((snapshot, r));
+        }
+        if previous.map(|(snapshot, _)| snapshot) != descriptor.snapshot {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    fn devices(
+        &mut self,
+        root: Reference,
+        depth: usize,
+        contents: &mut aws_lc_rs::digest::Context,
+    ) -> Result<()> {
+        let (depth, entries) = self.leaves(root, depth)?;
+        contents.update(&(entries.len() as u64).to_be_bytes());
+        for entry in entries {
+            entry.reference.require(Purpose::DeviceManifest)?;
+            let data = self.open(entry.reference, depth)?;
+            let capture = Capture::decode(&data, decode_budget(&data))?;
+            if entry.name != capture.logical_name.0 {
+                return Err(Error::Integrity);
+            }
+            self.access.check()?;
+            contents.update(&entry.name);
+            contents.update(&capture.digest);
+            let naming = self.access.naming_key()?;
+            self.access.check()?;
+            let mut name = blake3::Hasher::new_keyed(naming);
+            let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+            for part in capture.parts {
+                let piece = self.open(part.reference, depth + 1)?;
+                digest.update(&piece);
+                name.update(&piece);
+            }
+            if digest.finish().as_ref() != capture.digest
+                || name.finalize().as_bytes() != &capture.logical_name.0
+            {
+                return Err(Error::Integrity);
+            }
+        }
+        Ok(())
+    }
+
+    fn tables(
+        &mut self,
+        root: Reference,
+        depth: usize,
+        cycle: u64,
+        contents: &mut aws_lc_rs::digest::Context,
+    ) -> Result<()> {
+        let (depth, entries) = self.leaves(root, depth)?;
+        contents.update(&(entries.len() as u64).to_be_bytes());
+        for entry in entries {
+            entry.reference.require(Purpose::TablePart)?;
+            let data = self.open(entry.reference, depth)?;
+            let page = TablePage::decode(&data, decode_budget(&data))?;
+            if page.cycle > cycle || entry.name != table_key(&page.table, page.cycle) {
+                return Err(Error::Integrity);
+            }
+            let table = crate::table(&page.table).ok_or(Error::Integrity)?;
+            contents.update(&entry.name);
+            contents.update(&page.schema.to_be_bytes());
+            contents.update(&page.rows.to_be_bytes());
+            contents.update(&(page.parts.len() as u64).to_be_bytes());
+            for part in &page.parts {
+                contents.update(&part.first_row.to_be_bytes());
+                contents.update(&part.rows.to_be_bytes());
+                contents.update(&sha256(&self.open(part.reference, depth + 1)?));
+                self.access.check()?;
+                let (request, decoder) = self.access.table_reader()?;
+                let source = self.store.table_source(self.graph, self.access);
+                let range = TableRef {
+                    cycle: page.cycle,
+                    version: page.schema,
+                    first_row: part.first_row,
+                    rows: part.rows,
+                };
+                let result = request.read(decoder, &source, &page, table, &range)?;
+                if result.len() != 1 || result[0].num_rows() as u64 != part.rows {
+                    return Err(Error::Integrity);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_budget(data: &[u8]) -> usize {
+    // All structured records passed here were authenticated and capped at 16 MiB.
+    2 * data.len() + 1024
+}

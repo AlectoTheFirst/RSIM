@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rsim-store.workspace = true
 aws-lc-rs = "1.19.0"
 argon2 = "0.6.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }

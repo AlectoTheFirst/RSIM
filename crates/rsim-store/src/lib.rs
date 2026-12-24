@@ -23,6 +23,8 @@ mod canonical;
 pub mod codec;
 mod error;
 mod hash;
+#[cfg(target_os = "linux")]
+pub mod immutable;
 mod manifest;
 pub mod parts;
 mod prune;

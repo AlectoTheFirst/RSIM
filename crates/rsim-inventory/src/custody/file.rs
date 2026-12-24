@@ -213,6 +213,10 @@ impl FileProvider {
 }
 
 impl Provider for FileProvider {
+    fn verification_key(&self, key: KeyRef) -> Result<[u8; 32]> {
+        FileProvider::verification_key(self, key)
+    }
+
     fn validate(&self, key: KeyRef) -> Result<()> {
         self.root(key, false).map(drop)
     }

@@ -160,6 +160,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "mutation_guard",
         include_str!("../migrations/0028_mutation_guard.sql"),
     ),
+    (
+        29,
+        "publication",
+        include_str!("../migrations/0029_publication.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

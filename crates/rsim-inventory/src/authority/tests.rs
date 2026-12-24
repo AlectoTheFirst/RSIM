@@ -474,3 +474,16 @@ fn loss_of_the_journal_or_signer_evicts_existing_leases() {
     assert!(held.has_changed().unwrap());
     assert!(journal.pending().is_none());
 }
+
+pub(crate) fn test_journal(initial: AuthorityTuple) -> (TempDir, Journal) {
+    let f = Fixture::new();
+    let journal = Journal::create(
+        f.log.clone(),
+        f.provider(),
+        f.pin.key,
+        Namespace::Live,
+        initial,
+    )
+    .unwrap();
+    (f._root, journal)
+}

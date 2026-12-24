@@ -14,6 +14,8 @@ mod disk;
 mod protocol;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_journal;
 mod wire;
 
 use disk::Disk;
