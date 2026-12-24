@@ -273,7 +273,14 @@ impl Journal {
         self.evict_on_loss(self.disk.check())?;
         if self.log.pending == Some(t) {
             if !self.log.denials.is_empty()
-                && matches!(t.kind, ChangeKind::Grant | ChangeKind::Publish)
+                && matches!(
+                    t.kind,
+                    ChangeKind::Grant
+                        | ChangeKind::Publish
+                        | ChangeKind::ReissueEnrollment
+                        | ChangeKind::RecoveryBinding
+                        | ChangeKind::DeviceTrust
+                )
             {
                 return Err(Fault::Authority);
             }

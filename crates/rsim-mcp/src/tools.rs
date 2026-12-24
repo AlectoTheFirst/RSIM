@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use rsim_cli::commands::Loaded;
+use rsim_cli::commands::{Loaded, load_at_time};
 use rsim_cli::json::{self, ErrorOut};
 use rsim_cli::scenarios::{Bases, Resolved, Scenarios, Written};
 use rsim_cli::{QueryError, args, commands, tables};
@@ -513,27 +513,6 @@ fn time_of(t: &Loaded) -> Option<u64> {
     t.source.as_ref().map(|s| s.snapshot.manifest.time)
 }
 
-/// A background reload follows HEAD if retention expired its target
-/// between the head read and the acquisition of the snapshot lock.
-fn load_at_time(folder: &str, time: u64) -> Result<Loaded, String> {
-    let store = commands::open_store(folder).map_err(|e| e.detail)?;
-    let cycle = || store.cycle_at(time / 1000).map_err(|e| e.to_string());
-    let result = match cycle() {
-        Ok(Some(c)) => commands::load_store_at(folder, Some(c), &[]).map_err(|e| e.detail),
-        Ok(None) => Err(format!("{} not in the store", snapshot_name(time))),
-        Err(e) => Err(e),
-    };
-    if result.is_err()
-        && store
-            .head_manifest()
-            .is_ok_and(|head| head.is_some_and(|m| m.time > time))
-        && matches!(cycle(), Ok(None))
-    {
-        return commands::load_store(folder).map_err(|e| e.detail);
-    }
-    result
-}
-
 impl Tools {
     /// Tools with the topology `store` for the store in a data folder.
     pub fn with_store(folder: String) -> Tools {
@@ -586,7 +565,10 @@ impl Tools {
     fn store_head(&self, held: Option<&Loaded>) -> Result<Option<u64>, String> {
         let opened;
         let store = match held.and_then(|t| t.source.as_ref()) {
-            Some(s) => &s.store,
+            Some(s) => s
+                .store
+                .folder()
+                .ok_or("the snapshot has no folder reader")?,
             None => {
                 let Some(folder) = &self.store else {
                     return Ok(None);

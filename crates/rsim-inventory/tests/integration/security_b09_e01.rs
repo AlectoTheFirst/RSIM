@@ -40,7 +40,7 @@ const BINDING: Binding = Binding {
     version: 1,
 };
 
-fn key(purpose: Purpose, identity: u8, recipient: InstanceId) -> KeyRef {
+pub(super) fn key(purpose: Purpose, identity: u8, recipient: InstanceId) -> KeyRef {
     KeyRef {
         installation: SITE,
         purpose,
@@ -50,7 +50,7 @@ fn key(purpose: Purpose, identity: u8, recipient: InstanceId) -> KeyRef {
     }
 }
 
-fn provision<'a>(dir: &'a TempDir, keys: &[KeyRef]) -> impl Fn() -> FileProvider + 'a {
+pub(super) fn provision<'a>(dir: &'a TempDir, keys: &[KeyRef]) -> impl Fn() -> FileProvider + 'a {
     let signer = Ed25519KeyPair::generate().unwrap();
     let custodian = Custodian {
         id: InstanceId([55; 16]),
@@ -122,7 +122,12 @@ impl Access for Roots {
     }
 }
 
-async fn service(admin: &Client, mut config: Config, ca: &str, role: &str) -> (Db, NamedTempFile) {
+pub(super) async fn service(
+    admin: &Client,
+    mut config: Config,
+    ca: &str,
+    role: &str,
+) -> (Db, NamedTempFile) {
     let mut credential = NamedTempFile::new().unwrap();
     credential
         .write_all(issue(admin, role).await.as_bytes())
@@ -446,7 +451,7 @@ pub async fn installation(config: Config, ca: &str) {
     let fresh = acquire_lease(
         &authority,
         &journal,
-        publisher,
+        publisher.clone(),
         Arc::new(TestWatchdog),
         request(store_key),
     )
@@ -475,6 +480,17 @@ pub async fn installation(config: Config, ca: &str) {
             .get::<_, i64>(0),
         0
     );
+    super::security_b10_e02::claimed_work(&admin, &writer, &fresh).await;
+    super::security_b10_trust::approved_replacement(
+        &admin,
+        &writer,
+        &authority,
+        &mut journal,
+        &fresh,
+        publisher,
+        &roots,
+    )
+    .await;
     println!(
         "E01 signed publication 0 to 1, history 1, audit 2, retry unchanged. E04 cycle 0 pinned through clone"
     );

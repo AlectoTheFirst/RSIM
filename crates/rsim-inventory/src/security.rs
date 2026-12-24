@@ -98,6 +98,9 @@ pub enum ChangeKind {
     CloseEnrollment,
     Publish,
     Failover,
+    ReissueEnrollment,
+    RecoveryBinding,
+    DeviceTrust,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,6 +171,29 @@ impl Transition {
                     return Isolate;
                 }
             }
+            ChangeKind::ReissueEnrollment | ChangeKind::RecoveryBinding => {
+                let allowed = match self.kind {
+                    ChangeKind::ReissueEnrollment => {
+                        before.state == State::Enrolling && !before.enrollment_closed
+                    }
+                    _ => before.state == State::Recovery && before.enrollment_closed,
+                };
+                if !allowed || !advances(before.authorization, after.authorization) {
+                    return Isolate;
+                }
+                expected.authorization = after.authorization;
+            }
+            ChangeKind::DeviceTrust => {
+                if !matches!(before.state, State::Empty | State::Serving)
+                    || !before.enrollment_closed
+                    || !advances(before.authorization, after.authorization)
+                    || before.trust_revision.checked_add(1) != Some(after.trust_revision)
+                {
+                    return Isolate;
+                }
+                expected.authorization = after.authorization;
+                expected.trust_revision = after.trust_revision;
+            }
             ChangeKind::Grant | ChangeKind::Denial | ChangeKind::CloseEnrollment => {
                 if !advances(before.authorization, after.authorization) {
                     return Isolate;
@@ -198,7 +224,11 @@ impl Transition {
         }
         match self.kind {
             ChangeKind::Denial | ChangeKind::CloseEnrollment | ChangeKind::Failover => CarryForward,
-            ChangeKind::Grant | ChangeKind::Publish => CancelUnderFence,
+            ChangeKind::Grant
+            | ChangeKind::Publish
+            | ChangeKind::ReissueEnrollment
+            | ChangeKind::RecoveryBinding
+            | ChangeKind::DeviceTrust => CancelUnderFence,
         }
     }
 }
@@ -400,6 +430,41 @@ mod tests {
             publish.reconcile(&publish.successor, Some(&publish), false),
             Reconciliation::Finalize
         );
+    }
+
+    #[test]
+    fn new_credentials_only_advance_their_own_lifecycle() {
+        let p = prepare();
+        for (kind, state) in [
+            (ChangeKind::ReissueEnrollment, State::Enrolling),
+            (ChangeKind::RecoveryBinding, State::Recovery),
+        ] {
+            for scope in [State::Enrolling, State::Recovery, State::Serving] {
+                let predecessor = AuthorityTuple {
+                    state: scope,
+                    enrollment_closed: scope != State::Enrolling,
+                    ..p.predecessor
+                };
+                let successor = AuthorityTuple {
+                    authorization: p.successor.authorization,
+                    ..predecessor
+                };
+                let t = Transition {
+                    kind,
+                    predecessor,
+                    successor,
+                    ..p
+                };
+                assert_eq!(
+                    t.reconcile(&successor, Some(&t), false),
+                    if scope == state {
+                        Reconciliation::Finalize
+                    } else {
+                        Reconciliation::Isolate
+                    }
+                );
+            }
+        }
     }
 
     #[test]

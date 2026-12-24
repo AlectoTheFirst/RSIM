@@ -108,11 +108,13 @@ pub fn parts(t: &Loaded, name: &str) -> Result<Vec<Arc<Frame>>, QueryError> {
         .iter()
         .position(|x| x.name == d.name)
         .expect("a table of the catalog");
-    Ok(t.tables.0[i]
+    let frames = t.tables.0[i]
         .get()
         .and_then(|b| b.as_ref().ok())
         .map(|(_, p)| p.clone())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    t.check_source()?;
+    Ok(frames)
 }
 
 /// A table of a twin: its columns, and for a table of the collected state
@@ -142,11 +144,14 @@ pub fn frame<'a>(t: &'a Loaded, def: &'static TableDef) -> Result<&'a Frame, Que
         .iter()
         .position(|d| d.name == def.name)
         .expect("a table of the catalog");
-    t.tables.0[i]
+    t.check_source()?;
+    let frame = t.tables.0[i]
         .get_or_init(|| build(t, def))
         .as_ref()
         .map(|(f, _)| f)
-        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))
+        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))?;
+    t.check_source()?;
+    Ok(frame)
 }
 
 /// The text by which a prefix sorts in the key order: its family, its

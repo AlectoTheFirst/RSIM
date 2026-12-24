@@ -198,6 +198,10 @@ impl<'a> Journal<'a> {
         })
     }
 
+    pub fn config(&self) -> &JournalConfig {
+        &self.config
+    }
+
     pub fn wrapped_key(&self) -> &[u8] {
         &self.wrapped
     }

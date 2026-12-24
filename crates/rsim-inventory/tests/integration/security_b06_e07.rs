@@ -299,6 +299,7 @@ pub async fn backup_grant(admin: &Client, authority: Client, backup: Client) {
         .get(0);
     assert_eq!(descriptor, b"descriptor");
     backup.batch_execute("COMMIT").await.unwrap();
+    super::security_b13_e12::cut(admin, &backup, lease, instance, boot, pin).await;
     drop(backup);
     assert!(
         admin

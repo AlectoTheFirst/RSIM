@@ -1,0 +1,375 @@
+use super::*;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The controller creates this context after fencing the live deployment and
+/// binding the restored primary to a new recovery epoch.
+pub struct Recovery<'a, 'p> {
+    db: &'a Db,
+    journal: &'a mut Journal,
+    audit: &'a mut audit::Journal<'p>,
+    isolation: [u8; 16],
+    owner: [u8; 32],
+}
+
+pub struct RecoveryAccess {
+    pub emergency: Secret,
+    pub verifier: Secret,
+}
+
+pub struct Verification {
+    target: [u8; 32],
+    current: AuthorityTuple,
+    isolation: [u8; 16],
+    expires: Duration,
+    changes: tokio::sync::watch::Receiver<()>,
+}
+impl Verification {
+    pub fn check(&self, target: &QueryTarget) -> Result<()> {
+        if self.target != target.digest()
+            || self.changes.has_changed().map_err(lost)?
+            || query::elapsed()? >= self.expires
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+    pub fn authority(&self) -> AuthorityTuple {
+        self.current
+    }
+    pub fn isolation(&self) -> [u8; 16] {
+        self.isolation
+    }
+}
+
+fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(lost)?
+        .as_micros()
+        .try_into()
+        .map_err(lost)
+}
+
+impl<'a, 'p> Recovery<'a, 'p> {
+    pub async fn new(
+        db: &'a Db,
+        journal: &'a mut Journal,
+        audit: &'a mut audit::Journal<'p>,
+        owner: [u8; 32],
+    ) -> Result<Self> {
+        let cfg = audit.config();
+        let isolation = match cfg.namespace {
+            audit::Namespace::Recovery(id) | audit::Namespace::Drill(id) => id,
+            audit::Namespace::Emergency => return Err(Error::Forbidden),
+        };
+        let ctx = Context::fresh(db, journal, Namespace::Recovery(isolation)).await?;
+        if ctx.before.state != State::Recovery
+            || ctx.before.recovery_epoch != cfg.epoch
+            || ctx.before.installation != cfg.key.installation
+            || owner == [0; 32]
+        {
+            return Err(Error::Authority);
+        }
+        Ok(Self {
+            db,
+            journal,
+            audit,
+            isolation,
+            owner,
+        })
+    }
+
+    async fn context(&self) -> Result<Context> {
+        Context::fresh(self.db, self.journal, Namespace::Recovery(self.isolation)).await
+    }
+
+    fn record(
+        &mut self,
+        ctx: &Context,
+        action: u16,
+        actor: [u8; 16],
+        resource: Digest,
+        phase: audit::Phase,
+        reason: u16,
+    ) -> Result<()> {
+        self.audit
+            .append(&audit::OfflineEvent {
+                operation: ctx.op,
+                actor: audit::ActorId(actor),
+                resource,
+                phase,
+                action: 100 + action,
+                permission: u16::from(phase != audit::Phase::Denial),
+                reason,
+                time_us: now()?,
+            })
+            .map_err(audit_error)?;
+        Ok(())
+    }
+
+    fn deny<T>(&mut self, ctx: &Context, action: u16, reason: Error) -> Result<T> {
+        self.record(
+            ctx,
+            action,
+            [0; 16],
+            Digest(random()?),
+            audit::Phase::Denial,
+            reason.http_status(),
+        )?;
+        Err(reason)
+    }
+
+    pub fn approval_message(&self, target: &QueryTarget) -> [u8; 32] {
+        let t = self.journal.head();
+        hash(&[
+            b"rsim.reset.v2\0",
+            &t.installation.0,
+            &t.primary.0,
+            &t.recovery_epoch.to_be_bytes(),
+            &t.authorization.digest.0,
+            &t.publication.digest.0,
+            &self.isolation,
+            &target.digest(),
+        ])
+    }
+
+    pub async fn reset(
+        &mut self,
+        target: &QueryTarget,
+        signature: [u8; 64],
+    ) -> Result<RecoveryAccess> {
+        let mut ctx = self.context().await?;
+        let message = self.approval_message(target);
+        if let Err(e) = verify_approval(self.owner, &message, &signature) {
+            return self.deny(&ctx, 14, e);
+        }
+        let access = RecoveryAccess {
+            emergency: Secret::new()?,
+            verifier: Secret::new()?,
+        };
+        let actor = ctx.before.primary.0;
+        let emergency = proof(&ctx.before.installation.0, access.emergency.expose());
+        let verifier = proof(&ctx.before.installation.0, access.verifier.expose());
+        let transition = ctx.transition(14, actor, &[&message, &emergency, &verifier])?;
+        self.record(&ctx, 14, actor, transition.change, audit::Phase::Intent, 0)?;
+        self.journal.prepare(transition)?;
+        let tx = bounded(&mut ctx.client).await?;
+        tx.query_one(
+            "SELECT public.reset_identity($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9)",
+            &[
+                &ctx.expected,
+                &&ctx.op.0[..],
+                &&actor[..],
+                &&self.isolation[..],
+                &&self.owner[..],
+                &&emergency[..],
+                &&verifier[..],
+                &&target.digest()[..],
+                &&transition.change.0[..],
+            ],
+        )
+        .await
+        .map_err(lost)?;
+        tx.commit().await.map_err(lost)?;
+        reconcile_identity(self.db, self.journal).await?;
+        self.record(
+            &ctx,
+            14,
+            actor,
+            transition.change,
+            audit::Phase::Completed,
+            0,
+        )?;
+        Ok(access)
+    }
+
+    /// The verifier is restricted to the approved action, body and snapshot.
+    pub async fn verify(&mut self, token: &str, target: &QueryTarget) -> Result<Verification> {
+        let mut ctx = self.context().await?;
+        let verifier = proof(&ctx.before.installation.0, token);
+        let start = query::elapsed()?;
+        let tx = bounded(&mut ctx.client).await?;
+        let row = tx
+            .query_one(
+                "SELECT public.check_recovery($1::text::public.installation,$2,$3,$4)",
+                &[
+                    &ctx.expected,
+                    &&self.isolation[..],
+                    &&verifier[..],
+                    &&target.digest()[..],
+                ],
+            )
+            .await;
+        let row = match row {
+            Ok(row) => {
+                tx.commit().await.map_err(lost)?;
+                row
+            }
+            Err(e) => {
+                tx.rollback().await.map_err(lost)?;
+                let error =
+                    if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
+                        Error::Forbidden
+                    } else {
+                        Error::Authority
+                    };
+                return self.deny(&ctx, 17, error);
+            }
+        };
+        let left: u64 = row
+            .try_get::<_, i64>(0)
+            .map_err(lost)?
+            .try_into()
+            .map_err(lost)?;
+        self.record(
+            &ctx,
+            17,
+            ctx.before.primary.0,
+            Digest(target.digest()),
+            audit::Phase::Verification,
+            0,
+        )?;
+        let grant = Verification {
+            target: target.digest(),
+            current: ctx.before,
+            isolation: self.isolation,
+            expires: start
+                .checked_add(Duration::from_micros(left))
+                .ok_or(Error::Authority)?,
+            changes: self.journal.changes(),
+        };
+        grant.check(target)?;
+        Ok(grant)
+    }
+
+    /// The independent owner approves the permanent administrator and the
+    /// local sign-in policy for this destination and recovery revision.
+    pub fn binding_message(&self, name: &str, allow_local: bool) -> [u8; 32] {
+        let t = self.journal.head();
+        hash(&[
+            b"rsim.bind-local.v2\0",
+            &t.installation.0,
+            &t.primary.0,
+            &t.recovery_epoch.to_be_bytes(),
+            &t.authorization.digest.0,
+            &self.isolation,
+            &[u8::from(allow_local)],
+            name.as_bytes(),
+        ])
+    }
+
+    pub async fn bind(
+        &mut self,
+        source: Source,
+        credential: &str,
+        name: &str,
+        password: &str,
+        allow_local: bool,
+        signature: [u8; 64],
+    ) -> Result<()> {
+        let mut ctx = self.context().await?;
+        let message = self.binding_message(name, allow_local);
+        if !crate::valid_user_name(name)
+            || crate::check_password(password).is_err()
+            || verify_approval(self.owner, &message, &signature).is_err()
+        {
+            return self.deny(&ctx, 15, Error::Forbidden);
+        }
+        let proof = proof(&ctx.before.installation.0, credential);
+        let attempt = ctx.attempt(15, source, name, &proof, allow_local).await?;
+        if let Err(e) = attempt.valid() {
+            return self.deny(&ctx, 15, e);
+        }
+        let actor = attempt.actor.ok_or(Error::Authority)?;
+        let phc = password_hash(password).await?;
+        self.commit(
+            ctx,
+            Local {
+                code: 15,
+                actor,
+                name,
+                password: &phc,
+                proof: &proof,
+                token: &message,
+            },
+            allow_local,
+        )
+        .await
+    }
+
+    /// Perform the same password and rate checks as normal local sign-in
+    /// while listeners and normal session issuance remain closed.
+    pub async fn confirm(&mut self, source: Source, name: &str, password: &str) -> Result<()> {
+        let mut ctx = self.context().await?;
+        let attempt = ctx.attempt(16, source, name, &[], false).await?;
+        let proof = match attempt.password(password).await {
+            Ok(v) => v,
+            Err(e) => return self.deny(&ctx, 16, e),
+        };
+        let actor = attempt.actor.ok_or(Error::Authority)?;
+        self.commit(
+            ctx,
+            Local {
+                code: 16,
+                actor,
+                name,
+                password: "",
+                proof: &proof,
+                token: &[],
+            },
+            false,
+        )
+        .await
+    }
+
+    async fn commit(
+        &mut self,
+        mut ctx: Context,
+        change: Local<'_>,
+        allow_local: bool,
+    ) -> Result<()> {
+        let Local {
+            code,
+            actor,
+            name,
+            password,
+            proof,
+            token,
+        } = change;
+        let transition = ctx.transition(
+            code,
+            actor,
+            &[
+                &self.isolation,
+                name.as_bytes(),
+                password.as_bytes(),
+                proof,
+                token,
+            ],
+        )?;
+        self.record(
+            &ctx,
+            code,
+            actor,
+            transition.change,
+            audit::Phase::Intent,
+            0,
+        )?;
+        self.journal.prepare(transition)?;
+        let tx = bounded(&mut ctx.client).await?;
+        tx.query_one("SELECT public.recover_local($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            &[&ctx.expected,&&ctx.op.0[..],&&actor[..],&i32::from(code),&&self.isolation[..],
+                &name,&password,&proof,&&self.owner[..],&allow_local,&&transition.change.0[..]]).await.map_err(lost)?;
+        tx.commit().await.map_err(lost)?;
+        reconcile_identity(self.db, self.journal).await?;
+        self.record(
+            &ctx,
+            code,
+            actor,
+            transition.change,
+            audit::Phase::Completed,
+            0,
+        )?;
+        Ok(())
+    }
+}

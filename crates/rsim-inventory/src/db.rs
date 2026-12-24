@@ -165,6 +165,26 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "publication",
         include_str!("../migrations/0029_publication.sql"),
     ),
+    (
+        30,
+        "installation",
+        include_str!("../migrations/0030_installation.sql"),
+    ),
+    (
+        31,
+        "collection_jobs",
+        include_str!("../migrations/0031_collection_jobs.sql"),
+    ),
+    (
+        32,
+        "backup",
+        include_str!("../migrations/0032_backup.sql"),
+    ),
+    (
+        33,
+        "device_trust",
+        include_str!("../migrations/0033_device_trust.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

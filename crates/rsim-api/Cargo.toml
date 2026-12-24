@@ -18,6 +18,7 @@ rsim-cli.workspace = true
 rsim-contract.workspace = true
 rsim-ingest.workspace = true
 rsim-inventory.workspace = true
+rsim-store.workspace = true
 rsim-mcp.workspace = true
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 schemars = "=1.2.3"
@@ -30,13 +31,13 @@ url = "2.5.9"
 webpki-roots = "=1.0.12"
 
 [dev-dependencies]
+tempfile = "3"
 rsim-test-support.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
 boon = "=0.6.1"
 getrandom = "0.4.3"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rsim-collect.workspace = true
-rsim-store.workspace = true
 tokio = { version = "1.54.1", features = ["io-util"] }
 
 [lints]

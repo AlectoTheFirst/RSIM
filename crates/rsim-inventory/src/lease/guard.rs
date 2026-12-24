@@ -133,6 +133,52 @@ impl Lease {
             return Err(Fault::Authority);
         }
         let permits = self.publication_permits(transition, signers)?;
+        Self::prepare(journal, transition, permits)
+    }
+
+    pub(crate) fn prepare_trust(
+        &self,
+        journal: &mut Journal,
+        transition: Transition,
+    ) -> Result<CommitGuard> {
+        self.check()?;
+        if self.service() != "rsim_collector"
+            || self.instance() != self.tuple().writer
+            || self.key().purpose != Purpose::Store
+            || transition.kind != ChangeKind::DeviceTrust
+            || transition.predecessor != self.tuple()
+            || !self.0.changes.same_channel(&journal.changes())
+            || journal
+                .verify_authority(self.tuple(), self.instance(), self.boot())?
+                .namespace()
+                != Namespace::Live
+        {
+            return Err(Fault::Forbidden);
+        }
+        let deadline = self
+            .0
+            .elapsed()?
+            .checked_add(Duration::from_secs(5))
+            .ok_or(Fault::Authority)?
+            .min(self.0.scope.deadline);
+        let permit = Permit {
+            source: self.clone(),
+            fence: Fence {
+                publication: Some(transition),
+                deadline,
+                ..self.0.scope
+            },
+        };
+        self.0.watchdog.arm(permit.fence)?;
+        permit.check()?;
+        Self::prepare(journal, transition, vec![permit])
+    }
+
+    fn prepare(
+        journal: &mut Journal,
+        transition: Transition,
+        permits: Vec<Permit>,
+    ) -> Result<CommitGuard> {
         for permit in &permits {
             permit.source.check()?;
         }

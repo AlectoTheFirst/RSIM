@@ -1045,19 +1045,22 @@ async fn sign_in_wait(
 }
 
 impl Db {
-    /// True while the database has no user: the one-time setup is open.
+    /// Legacy setup is available only in an empty, unprovisioned schema.
     pub async fn setup_open(&self) -> Result<bool> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         check_schema(&*client).await?;
-        let n: i64 = client
-            .query_one("SELECT count(*) FROM users", &[])
+        let occupied: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM installation)",
+                &[],
+            )
             .await?
             .get(0);
-        Ok(n == 0)
+        Ok(!occupied)
     }
 
-    /// Makes the first local admin user with a session while the database has no user.
+    /// A provisioned installation closes this path even when every user is absent.
     pub async fn setup(
         &self,
         name: &str,
@@ -1070,13 +1073,16 @@ impl Db {
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
-        tx.batch_execute("LOCK TABLE users IN EXCLUSIVE MODE")
+        tx.batch_execute("LOCK TABLE installation, users IN EXCLUSIVE MODE")
             .await?;
-        let n: i64 = tx
-            .query_one("SELECT count(*) FROM users", &[])
+        let occupied: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM installation)",
+                &[],
+            )
             .await?
             .get(0);
-        if n > 0 {
+        if occupied {
             return Err(Error::Conflict("a user exists".into()));
         }
         let admin_tier = tier_id_by_name(&tx, TIER_ADMIN).await?;

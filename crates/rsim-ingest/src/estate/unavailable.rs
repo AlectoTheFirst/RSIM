@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use crate::estate::SnapshotReader;
 use rsim_core::{FunctionId, InterfaceId, SourceSpan};
 use rsim_engine::TwinBuilder;
 use rsim_functions::{Meta, forwarding::UnavailableIngress};
-use rsim_store::{DeviceManifest, SectionStatus, Store, StoreError};
+use rsim_store::{DeviceManifest, SectionStatus, StoreError};
 
 use crate::{equinix, pve, unifi, velocloud};
 
@@ -84,7 +85,7 @@ impl Unavailable {
     }
 
     pub(super) fn read(
-        store: &Store,
+        store: &dyn SnapshotReader,
         manifest: &DeviceManifest,
     ) -> Result<Option<Self>, StoreError> {
         if !crate::scenario::VENDORS.contains(&manifest.vendor.as_str()) {
@@ -122,7 +123,7 @@ impl Unavailable {
     /// Reconstruct only terminal identities when the source has no current
     /// inventory. A fresh empty inventory removes the children.
     pub(super) fn children(
-        store: &Store,
+        store: &dyn SnapshotReader,
         manifest: &DeviceManifest,
     ) -> Result<Vec<Self>, StoreError> {
         let vendor = manifest.vendor.as_str();

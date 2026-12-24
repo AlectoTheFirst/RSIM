@@ -24,10 +24,68 @@ use crate::commands::Loaded;
 use crate::error::{ErrorCode, QueryError};
 use crate::json::VERSION;
 
+/// A protected reader holds its graph pin for all lazy reads and scenarios.
+pub struct Reader(Backend);
+
+enum Backend {
+    Folder(Box<Store>),
+    #[cfg(target_os = "linux")]
+    Pinned(std::sync::Arc<dyn rsim_ingest::estate::SnapshotReader>),
+}
+
+impl From<Store> for Reader {
+    fn from(store: Store) -> Self {
+        Self(Backend::Folder(Box::new(store)))
+    }
+}
+
+impl Reader {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pinned(source: std::sync::Arc<dyn rsim_ingest::estate::SnapshotReader>) -> Self {
+        Self(Backend::Pinned(source))
+    }
+
+    pub fn folder(&self) -> Option<&Store> {
+        match &self.0 {
+            Backend::Folder(store) => Some(store),
+            #[cfg(target_os = "linux")]
+            Backend::Pinned(_) => None,
+        }
+    }
+
+    pub(crate) fn read_handle(&self) -> Self {
+        match &self.0 {
+            Backend::Folder(store) => store.read_handle().into(),
+            #[cfg(target_os = "linux")]
+            Backend::Pinned(source) => Self(Backend::Pinned(source.clone())),
+        }
+    }
+
+    pub(crate) fn reader(&self) -> &dyn rsim_ingest::estate::SnapshotReader {
+        match &self.0 {
+            Backend::Folder(store) => store.as_ref(),
+            #[cfg(target_os = "linux")]
+            Backend::Pinned(source) => source.as_ref(),
+        }
+    }
+
+    pub fn read_blob(&self, name: &rsim_store::Hash) -> Result<Vec<u8>, rsim_store::StoreError> {
+        self.reader().read_blob(name)
+    }
+
+    pub fn read_table(
+        &self,
+        snapshot: &Snapshot,
+        table: &rsim_store::TableSchema,
+    ) -> Result<Vec<(String, arrow_array::RecordBatch)>, rsim_store::StoreError> {
+        self.reader().read_table_of(snapshot, table, &|_| true)
+    }
+}
+
 /// The store and the snapshot of a store twin. The store is open for
 /// reading only.
 pub struct SourceStore {
-    pub store: Store,
+    pub store: Reader,
     pub snapshot: Snapshot,
     /// The line ranges of the source spans of the functions of the twin,
     /// built when a request first asks for source lines.
@@ -40,6 +98,10 @@ pub struct SourceStore {
 
 impl SourceStore {
     pub fn new(store: Store, snapshot: Snapshot) -> Self {
+        Self::from_reader(store.into(), snapshot)
+    }
+
+    pub(crate) fn from_reader(store: Reader, snapshot: Snapshot) -> Self {
         SourceStore {
             store,
             snapshot,
@@ -136,7 +198,7 @@ impl SourceStore {
             let Some(parent) = m.parent.filter(|_| m.checkpoint) else {
                 return Some(m.devices.len());
             };
-            let before = self.store.snapshot(parent).ok()?;
+            let before = self.store.folder()?.snapshot(parent).ok()?;
             Some(
                 self.snapshot
                     .devices

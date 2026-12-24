@@ -89,6 +89,9 @@ pub struct StagedGraph {
     generations: BTreeSet<Digest>,
     snapshots: BTreeMap<u64, (Snapshot, Reference)>,
     contents: BTreeMap<u64, Digest>,
+    devices: BTreeMap<u64, BTreeMap<String, Reference>>,
+    tables: BTreeMap<(u64, String), Reference>,
+    untyped: BTreeSet<u64>,
 }
 
 impl StagedGraph {

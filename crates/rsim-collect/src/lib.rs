@@ -32,6 +32,8 @@ pub mod nxos;
 pub mod ospf;
 mod path;
 mod pipeline;
+#[cfg(target_os = "linux")]
+pub mod protected;
 #[cfg(feature = "pve")]
 pub mod pve;
 #[cfg(feature = "https")]

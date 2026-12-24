@@ -1,0 +1,303 @@
+use super::*;
+use crate::{
+    audit::{self, Kind},
+    custody::Purpose,
+    lease::Lease,
+};
+use rustix::time::{DynamicClockId, clock_gettime_dynamic};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum QueryAction {
+    Status = 120,
+    Point = 121,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct QueryTarget {
+    action: QueryAction,
+    snapshot: Option<String>,
+    digest: [u8; 32],
+}
+
+impl QueryTarget {
+    pub fn new(action: QueryAction, snapshot: Option<&str>, body: &[u8]) -> Result<Self> {
+        if body.len() > 1_048_576 {
+            return Err(Error::Oversize);
+        }
+        if snapshot.is_some_and(|s| s.is_empty() || s.len() > 128 || !s.is_ascii()) {
+            return Err(Error::Forbidden);
+        }
+        let name = snapshot.unwrap_or_default().as_bytes();
+        let digest = hash(&[
+            b"rsim.pilot.v2\0",
+            &(action as u16).to_be_bytes(),
+            &(name.len() as u16).to_be_bytes(),
+            name,
+            body,
+        ]);
+        Ok(Self {
+            action,
+            snapshot: snapshot.map(str::to_owned),
+            digest,
+        })
+    }
+    pub fn action(&self) -> QueryAction {
+        self.action
+    }
+    pub fn snapshot(&self) -> Option<&str> {
+        self.snapshot.as_deref()
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+pub(super) fn elapsed() -> Result<Duration> {
+    clock_gettime_dynamic(DynamicClockId::Boottime)
+        .map_err(lost)?
+        .try_into()
+        .map_err(lost)
+}
+
+async fn session(
+    db: &Db,
+    lease: &Lease,
+    verifier: &[u8],
+    action: u16,
+    reservation: Option<OperationId>,
+) -> Result<([u8; 16], bool, Duration)> {
+    lease.check()?;
+    if lease.service() != "rsim_api" || lease.key().purpose != Purpose::Store {
+        return Err(Error::Authority);
+    }
+    let before = lease.tuple();
+    let mut client = connect(db).await?;
+    let (active, encoded) = read(&client, before).await?;
+    if active != before {
+        return Err(Error::Authority);
+    }
+    let tx = bounded(&mut client).await?;
+    let started = elapsed()?;
+    lease.check()?;
+    let row = tx
+        .query_opt(
+            "SELECT * FROM public.session_check($1::text::public.installation,
+        $2,$3,$4,$5,$6,$7,$8,$9)",
+            &[
+                &encoded,
+                &&lease.lease_id()[..],
+                &&lease.instance().0[..],
+                &&lease.boot().0[..],
+                &&lease.key().id[..],
+                &(lease.key().version as i64),
+                &verifier,
+                &i32::from(action),
+                &reservation.as_ref().map(|id| &id.0[..]),
+            ],
+        )
+        .await
+        .map_err(lost)?;
+    lease.check()?;
+    tx.commit().await.map_err(lost)?;
+    lease.check()?;
+    let row = row.ok_or(Error::MissingIdentity)?;
+    let subject = row
+        .try_get::<_, &[u8]>(0)
+        .map_err(lost)?
+        .try_into()
+        .map_err(lost)?;
+    let duration: u64 = row
+        .try_get::<_, i64>(2)
+        .map_err(lost)?
+        .try_into()
+        .map_err(lost)?;
+    let end = started
+        .checked_add(Duration::from_micros(duration))
+        .ok_or(Error::Authority)?;
+    if elapsed()? >= end {
+        return Err(Error::MissingIdentity);
+    }
+    Ok((subject, row.try_get(1).map_err(lost)?, end))
+}
+
+#[must_use]
+pub struct QueryPermit {
+    db: Db,
+    lease: Lease,
+    subject: [u8; 16],
+    target: QueryTarget,
+    receipt: audit::Receipt,
+    verifier: Zeroizing<Vec<u8>>,
+    expires: Duration,
+}
+
+async fn decide(
+    db: &Db,
+    lease: &Lease,
+    credential: Option<&str>,
+    target: Option<QueryTarget>,
+) -> Result<QueryPermit> {
+    let code = target.as_ref().map_or(122, |t| t.action() as u16);
+    let digest = target
+        .as_ref()
+        .map_or_else(|| hash(&[b"unmapped"]), QueryTarget::digest);
+    let verifier = Zeroizing::new(crate::secret_hash(credential.unwrap_or_default()));
+    let (subject, valid, expires) = match session(db, lease, &verifier, code, None).await {
+        Ok(v) => v,
+        Err(Error::MissingIdentity) => ([0; 16], false, Duration::ZERO),
+        Err(e) => return Err(e),
+    };
+    let allowed = valid && target.is_some() && credential.is_some();
+    let denied = if subject == [0; 16] {
+        Error::MissingIdentity
+    } else {
+        Error::Forbidden
+    };
+    let op = OperationId(random()?);
+    let request = audit::Request::new(audit::Decision {
+        operation: op,
+        actor: audit::ActorId(subject),
+        delegation: None,
+        resource: Digest(hash(&[&digest, &lease.tuple().publication.digest.0])),
+        action: code,
+        permission: u16::from(allowed),
+        reason: if allowed { 0 } else { denied.http_status() },
+        outcomes: if allowed { 2 } else { 0 },
+        key: None,
+    })
+    .map_err(audit_error)?;
+    let mut client = connect(db).await?;
+    lease.check()?;
+    let receipt = audit::reserve_audit(&mut client, lease.tuple().installation, &request)
+        .await
+        .map_err(audit_error)?;
+    if !allowed {
+        return Err(denied);
+    }
+    let permit = QueryPermit {
+        db: db.reopen(),
+        lease: lease.clone(),
+        subject,
+        target: target.ok_or(Error::Forbidden)?,
+        receipt,
+        verifier,
+        expires,
+    };
+    if let Err(e) = permit.revalidate().await {
+        permit.interrupt().await?;
+        return Err(e);
+    }
+    Ok(permit)
+}
+
+pub async fn authorize_query(
+    db: &Db,
+    lease: &Lease,
+    credential: Option<&str>,
+    target: QueryTarget,
+) -> Result<QueryPermit> {
+    decide(db, lease, credential, Some(target)).await
+}
+
+pub async fn deny_request(db: &Db, lease: &Lease, credential: Option<&str>) -> Result<()> {
+    decide(db, lease, credential, None)
+        .await
+        .and(Err(Error::Forbidden))
+}
+
+impl QueryPermit {
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+    pub fn subject(&self) -> [u8; 16] {
+        self.subject
+    }
+    pub fn graph(&self) -> Position {
+        self.lease.tuple().publication
+    }
+    pub fn target(&self) -> &QueryTarget {
+        &self.target
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.lease.check()?;
+        if elapsed()? >= self.expires {
+            return Err(Error::MissingIdentity);
+        }
+        Ok(())
+    }
+
+    pub async fn revalidate(&self) -> Result<()> {
+        self.check()?;
+        let (actor, allowed, _) = session(
+            &self.db,
+            &self.lease,
+            &self.verifier,
+            self.target.action as u16,
+            Some(self.receipt.reservation().ok_or(Error::Audit)?.operation()),
+        )
+        .await?;
+        self.check()?;
+        if actor != self.subject || !allowed {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn record(&self, kind: Kind, reason: u16) -> Result<()> {
+        let reservation = self.receipt.reservation().ok_or(Error::Audit)?;
+        let mut client = connect(&self.db).await?;
+        let tx = bounded(&mut client).await?;
+        let outcome = audit::Outcome::new(kind, reason).map_err(audit_error)?;
+        audit::finish_action(tx, reservation, &outcome)
+            .await
+            .map_err(audit_error)?;
+        Ok(())
+    }
+
+    pub async fn interrupt(self) -> Result<()> {
+        self.record(Kind::Interrupted, 0).await?;
+        self.record(Kind::Failed, 0).await
+    }
+
+    pub async fn release(self, status: u16) -> Result<Release> {
+        if let Err(e) = self.revalidate().await {
+            self.interrupt().await?;
+            return Err(e);
+        }
+        self.record(Kind::Release, status).await?;
+        if let Err(e) = self.revalidate().await {
+            self.record(Kind::Interrupted, 0).await?;
+            return Err(e);
+        }
+        Ok(Release(self))
+    }
+}
+
+#[must_use]
+pub struct Release(QueryPermit);
+impl Release {
+    pub fn check(&self) -> Result<()> {
+        self.0.check()
+    }
+    pub async fn revalidate(&self) -> Result<()> {
+        self.0.revalidate().await
+    }
+    pub fn lease(&self) -> &Lease {
+        self.0.lease()
+    }
+    pub async fn finish(self, handed_off: bool) -> Result<()> {
+        self.0
+            .record(
+                if handed_off {
+                    Kind::Completed
+                } else {
+                    Kind::Interrupted
+                },
+                0,
+            )
+            .await
+    }
+}

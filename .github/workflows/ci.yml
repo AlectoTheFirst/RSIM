@@ -107,6 +107,16 @@ jobs:
           set -euo pipefail
           cargo test --locked -p rsim-inventory --test integration security_b02_e05:: -- --ignored --nocapture | tee "$RUNNER_TEMP/role-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/role-test.log"
+      - name: Exercise protected collection with the installed decoder
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rsim-store --bin rsim-table-decoder
+          export RSIM_TEST_TABLE_DECODER="$PWD/target/debug/rsim-table-decoder"
+          test -x "$RSIM_TEST_TABLE_DECODER"
+          cargo test --locked -p rsim-collect --lib protected::tests::two_encrypted_cycles_with_real_tables -- --ignored | tee "$RUNNER_TEMP/collection-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/collection-test.log"
+          cargo test --locked -p rsim-api --lib twins::estate::cold_restart_ -- --ignored | tee "$RUNNER_TEMP/twin-test.log"
+          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/twin-test.log"
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
       - name: Stop the test database

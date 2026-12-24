@@ -647,12 +647,24 @@ impl Collector {
 /// own time limits. A fetch keeps its permits until the next stage takes
 /// its capture, so a full channel stops new fetches.
 pub(crate) async fn fetch_stage(
+    jobs: mpsc::Receiver<Due>,
+    out: mpsc::Sender<(Capture, bool)>,
+    sources: BTreeMap<Vendor, Arc<dyn Source>>,
+    limits: Limits,
+    times: Arc<BTreeMap<String, TimeLimits>>,
+    clock: Arc<dyn Clock>,
+) {
+    fetch_checked(jobs, out, sources, limits, times, clock, Arc::new(|_| true)).await;
+}
+
+pub(crate) async fn fetch_checked(
     mut jobs: mpsc::Receiver<Due>,
     out: mpsc::Sender<(Capture, bool)>,
     sources: BTreeMap<Vendor, Arc<dyn Source>>,
     limits: Limits,
     times: Arc<BTreeMap<String, TimeLimits>>,
     clock: Arc<dyn Clock>,
+    admitted: Arc<dyn Fn(&Device) -> bool + Send + Sync>,
 ) {
     let global = Arc::new(Semaphore::new(limits.devices));
     let per: BTreeMap<Vendor, Arc<Semaphore>> = Vendor::ALL
@@ -674,7 +686,11 @@ pub(crate) async fn fetch_stage(
             section: limits.section_timeout,
             device: limits.device_timeout,
         });
+        let admitted = admitted.clone();
         tasks.spawn(async move {
+            if !admitted(&job.device) {
+                return;
+            }
             let collected_at = clock.now_ms();
             let sections = match source {
                 Some(s) => {
@@ -682,10 +698,16 @@ pub(crate) async fn fetch_stage(
                         section: time.section,
                         deadline: Some(tokio::time::Instant::now() + time.device),
                     };
+                    if !admitted(&job.device) {
+                        return;
+                    }
                     s.fetch(&job.device, timeouts).await
                 }
                 None => Vec::new(),
             };
+            if !admitted(&job.device) {
+                return;
+            }
             let capture = Capture {
                 device: job.device,
                 collected_at,

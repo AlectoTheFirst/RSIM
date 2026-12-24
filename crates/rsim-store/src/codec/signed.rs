@@ -24,7 +24,7 @@ fn message(domain: &[u8], bytes: &[u8]) -> Vec<u8> {
     [domain, bytes].concat()
 }
 
-fn signed(
+pub(super) fn signed(
     domain: &[u8],
     mut bytes: Vec<u8>,
     sign: impl FnOnce(&[u8]) -> Result<[u8; 64]>,
@@ -33,7 +33,7 @@ fn signed(
     Ok(bytes)
 }
 
-fn verified<'a>(
+pub(super) fn verified<'a>(
     domain: &[u8],
     bytes: &'a [u8],
     key: &[u8; 32],

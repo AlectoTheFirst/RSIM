@@ -1,17 +1,21 @@
 //! Version 2 immutable payloads, authenticated references and signed roots.
 //! Key resolution, authority renewal and I/O belong to the caller.
 
+pub mod backup;
 mod cbor;
 mod graph;
 mod manifest;
 mod object;
+mod observation;
 mod signed;
+pub mod trust;
 
 pub use graph::{
     Capture, CapturePart, IndexEntry, IndexPage, RegistryPage, Walk, WrappedGeneration,
 };
 pub use manifest::{SectionEvidence, SnapshotGraph, TablePage, TablePart};
 pub use object::{Generation, Scope, Sealed, WRAP_LENGTH};
+pub use observation::{Observation, device_key};
 pub use signed::{Descriptor, Registry, Snapshot, Verified};
 
 #[cfg(test)]

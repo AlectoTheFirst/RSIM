@@ -1,5 +1,8 @@
 use super::*;
-use crate::{SnapshotManifest, TableRef};
+use crate::{
+    SnapshotManifest, TableRef,
+    codec::{Observation, device_key},
+};
 
 const MAX_DEPTH: usize = 32;
 
@@ -130,6 +133,9 @@ impl Store {
             generations: BTreeSet::new(),
             snapshots: BTreeMap::new(),
             contents: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            untyped: BTreeSet::new(),
         };
         let root = graph.registry.record().root;
         let mut walk = Traversal {
@@ -358,8 +364,14 @@ impl<A: Access> Traversal<'_, A> {
             }
             let mut contents = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
             contents.update(&entry.name);
-            self.devices(links.devices, depth + 1, &mut contents)?;
-            self.tables(links.tables, depth + 1, snapshot.cycle, &mut contents)?;
+            let pages = self.tables(links.tables, depth + 1, snapshot.cycle, &mut contents)?;
+            self.devices(
+                links.devices,
+                depth + 1,
+                snapshot.cycle,
+                &pages,
+                &mut contents,
+            )?;
             let digest = contents
                 .finish()
                 .as_ref()
@@ -375,39 +387,86 @@ impl<A: Access> Traversal<'_, A> {
         Ok(())
     }
 
+    fn check_capture(&mut self, capture: &Capture, depth: usize) -> Result<()> {
+        self.access.check()?;
+        let mut name = blake3::Hasher::new_keyed(self.access.naming_key()?);
+        self.access.check()?;
+        let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        for part in &capture.parts {
+            let piece = self.open(part.reference, depth)?;
+            digest.update(&piece);
+            name.update(&piece);
+        }
+        if digest.finish().as_ref() != capture.digest
+            || name.finalize().as_bytes() != &capture.logical_name.0
+        {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
     fn devices(
         &mut self,
         root: Reference,
         depth: usize,
+        cycle: u64,
+        pages: &BTreeMap<Digest, TablePage>,
         contents: &mut aws_lc_rs::digest::Context,
     ) -> Result<()> {
         let (depth, entries) = self.leaves(root, depth)?;
+        let mut devices = BTreeMap::new();
+        let mut used = BTreeSet::new();
         contents.update(&(entries.len() as u64).to_be_bytes());
         for entry in entries {
             entry.reference.require(Purpose::DeviceManifest)?;
             let data = self.open(entry.reference, depth)?;
-            let capture = Capture::decode(&data, decode_budget(&data))?;
-            if entry.name != capture.logical_name.0 {
+            contents.update(&entry.name);
+            if data.starts_with(&[0x86, 4, 2]) {
+                // A standalone capture is verifiable but cannot serve as a typed device.
+                let capture = Capture::decode(&data, decode_budget(&data))?;
+                if entry.name != capture.logical_name.0 {
+                    return Err(Error::Integrity);
+                }
+                self.check_capture(&capture, depth + 1)?;
+                contents.update(&capture.digest);
+                self.graph.untyped.insert(cycle);
+                continue;
+            }
+            let observation = Observation::decode(&data, 6 * data.len() + 4096)?;
+            self.access.check()?;
+            let naming = self.access.naming_key()?;
+            if entry.name != device_key(naming, &observation.manifest.device) {
                 return Err(Error::Integrity);
             }
-            self.access.check()?;
-            contents.update(&entry.name);
-            contents.update(&capture.digest);
-            let naming = self.access.naming_key()?;
-            self.access.check()?;
-            let mut name = blake3::Hasher::new_keyed(naming);
-            let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-            for part in capture.parts {
-                let piece = self.open(part.reference, depth + 1)?;
-                digest.update(&piece);
-                name.update(&piece);
+            contents.update(&observation.logical_name(naming)?.0);
+            for section in &observation.evidence {
+                if let Some(c) = &section.capture {
+                    self.check_capture(c, depth + 1)?;
+                }
             }
-            if digest.finish().as_ref() != capture.digest
-                || name.finalize().as_bytes() != &capture.logical_name.0
+            for (name, range) in &observation.manifest.tables {
+                let key = table_key(name, range.cycle);
+                pages
+                    .get(&key)
+                    .ok_or(Error::Integrity)?
+                    .select(name, range)?;
+                used.insert(key);
+            }
+            if devices
+                .insert(observation.manifest.device, entry.reference)
+                .is_some()
             {
                 return Err(Error::Integrity);
             }
         }
+        // A table with no rows retains its schema even when no device names a range.
+        if pages
+            .iter()
+            .any(|(key, page)| page.rows > 0 && !used.contains(key))
+        {
+            return Err(Error::Integrity);
+        }
+        self.graph.devices.insert(cycle, devices);
         Ok(())
     }
 
@@ -417,7 +476,8 @@ impl<A: Access> Traversal<'_, A> {
         depth: usize,
         cycle: u64,
         contents: &mut aws_lc_rs::digest::Context,
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<Digest, TablePage>> {
+        let mut pages = BTreeMap::new();
         let (depth, entries) = self.leaves(root, depth)?;
         contents.update(&(entries.len() as u64).to_be_bytes());
         for entry in entries {
@@ -450,12 +510,163 @@ impl<A: Access> Traversal<'_, A> {
                     return Err(Error::Integrity);
                 }
             }
+            if self
+                .graph
+                .tables
+                .insert((page.cycle, page.table.clone()), entry.reference)
+                .is_some_and(|r| r != entry.reference)
+            {
+                return Err(Error::Integrity);
+            }
+            pages.insert(entry.name, page);
         }
-        Ok(())
+        Ok(pages)
     }
 }
 
 fn decode_budget(data: &[u8]) -> usize {
     // All structured records passed here were authenticated and capped at 16 MiB.
     2 * data.len() + 1024
+}
+
+impl StagedGraph {
+    pub fn device_reference(&self, cycle: u64, device: &str) -> Option<Reference> {
+        self.devices.get(&cycle)?.get(device).copied()
+    }
+    pub fn table_reference(&self, cycle: u64, table: &str) -> Option<Reference> {
+        self.tables.get(&(cycle, table.to_owned())).copied()
+    }
+}
+
+impl Store {
+    pub fn observations(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        cycle: u64,
+    ) -> Result<BTreeMap<String, Observation>> {
+        access.check()?;
+        if graph.identity != self.identity || graph.untyped.contains(&cycle) {
+            return Err(Error::Integrity);
+        }
+        let mut devices = BTreeMap::new();
+        let mut left = graph.trust.max_bytes;
+        for (device, r) in graph.devices.get(&cycle).ok_or(Error::Integrity)? {
+            let budget = 6 * r.plaintext_length()? + 4096;
+            left = left.checked_sub(budget).ok_or(Error::Limit)?;
+            let data = self.read(graph, access, r, budget)?;
+            let observation = Observation::decode(&data, budget)?;
+            if &observation.manifest.device != device {
+                return Err(Error::Integrity);
+            }
+            devices.insert(device.clone(), observation);
+        }
+        access.check()?;
+        Ok(devices)
+    }
+
+    pub fn capture(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        capture: &Capture,
+        max_bytes: usize,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        access.check()?;
+        let length = usize::try_from(capture.length).map_err(|_| Error::Limit)?;
+        if length > max_bytes || length > graph.trust.max_bytes || capture.parts.len() > 4096 {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes.try_reserve_exact(length).map_err(|_| Error::Limit)?;
+        let mut offsets = Vec::with_capacity(capture.parts.len());
+        for part in &capture.parts {
+            part.reference.require(Purpose::RawSection)?;
+            let begin = bytes.len();
+            if part.first_byte != begin as u64 {
+                return Err(Error::Integrity);
+            }
+            let piece = self.read(graph, access, &part.reference, length - begin)?;
+            bytes.extend_from_slice(&piece);
+            offsets.push(begin..bytes.len());
+        }
+        access.check()?;
+        capture.verify(
+            access.naming_key()?,
+            offsets.into_iter().map(|range| &bytes[range]),
+        )?;
+        access.check()?;
+        Ok(bytes)
+    }
+
+    pub fn table_page(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        cycle: u64,
+        table: &str,
+    ) -> Result<TablePage> {
+        access.check()?;
+        let r = graph
+            .table_reference(cycle, table)
+            .ok_or(Error::Integrity)?;
+        let data = self.read(graph, access, &r, codec::MAX_PLAINTEXT)?;
+        let page = TablePage::decode(&data, decode_budget(&data))?;
+        if page.cycle != cycle || page.table != table {
+            return Err(Error::Integrity);
+        }
+        access.check()?;
+        Ok(page)
+    }
+
+    pub fn snapshot_manifest(
+        &self,
+        graph: &StagedGraph,
+        access: &impl Access,
+        cycle: u64,
+    ) -> Result<SnapshotManifest> {
+        access.check()?;
+        let snapshot = graph.snapshots.get(&cycle).ok_or(Error::Integrity)?.0;
+        let mut result = context(snapshot);
+        let observations = self.observations(graph, access, cycle)?;
+        let previous = if snapshot.checkpoint {
+            None
+        } else {
+            Some(
+                graph
+                    .devices
+                    .get(&cycle.checked_sub(1).ok_or(Error::Integrity)?)
+                    .ok_or(Error::Integrity)?,
+            )
+        };
+        result.schemas = crate::TABLES
+            .iter()
+            .map(|table| (table.name.to_owned(), table.version))
+            .collect();
+        for (name, record) in &observations {
+            access.check()?;
+            if let Some(site) = &record.site {
+                result.sites.insert(name.clone(), site.clone());
+            }
+            for (table, r) in &record.manifest.tables {
+                if r.cycle == cycle {
+                    result.schemas.insert(table.clone(), r.version);
+                }
+            }
+            if previous.and_then(|m| m.get(name)).copied() != graph.device_reference(cycle, name) {
+                result
+                    .devices
+                    .insert(name.clone(), record.logical_name(access.naming_key()?)?);
+            }
+        }
+        if let Some(old) = previous {
+            result.removed = old
+                .keys()
+                .filter(|id| !observations.contains_key(*id))
+                .cloned()
+                .collect();
+        }
+        access.check()?;
+        Ok(result)
+    }
 }

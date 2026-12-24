@@ -59,6 +59,8 @@ pub struct Due {
 pub struct Scheduler {
     schedule: Schedule,
     states: BTreeMap<String, State>,
+    #[cfg(target_os = "linux")]
+    domain: Option<(u64, u64, u64, [u8; 32])>,
 }
 
 fn ms(d: Duration) -> u64 {
@@ -77,6 +79,30 @@ impl Scheduler {
         Scheduler {
             schedule,
             states: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            domain: None,
+        }
+    }
+
+    /// A recovered installation or a different trust revision starts with
+    /// no pending retries. Only a new approved claim can make devices due.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_publication(
+        &self,
+        recovery: u64,
+        writer: u64,
+        revision: u64,
+        approved: [u8; 32],
+    ) -> Self {
+        let domain = (recovery, writer, revision, approved);
+        if self.domain == Some(domain) {
+            self.clone()
+        } else {
+            Self {
+                schedule: self.schedule,
+                states: BTreeMap::new(),
+                domain: Some(domain),
+            }
         }
     }
 

@@ -184,26 +184,10 @@ fn to_hyper(r: Response) -> hyper::Response<Frames> {
         .unwrap_or_else(|_| hyper::Response::new(Frames(Bytes::new())))
 }
 
-/// Run one protected HTTP exchange. A connection cannot carry a second
-/// request under the first request's lease. The handler must still authorize
-/// the action and record its release intent before returning the response.
 #[cfg(target_os = "linux")]
-pub async fn leased_exchange<F, R>(
-    stream: tokio::net::TcpStream,
-    lease: rsim_inventory::lease::Lease,
-    handler: F,
-) -> std::io::Result<()>
-where
-    F: Fn(hyper::Request<Incoming>) -> R,
-    R: Future<Output = std::io::Result<Response>>,
-{
-    if lease.service() != "rsim_api"
-        || lease.key().purpose != rsim_inventory::custody::Purpose::Store
-    {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    exchange(stream, lease.clone(), lease.cancelled(), handler).await
-}
+mod pilot;
+#[cfg(target_os = "linux")]
+pub use pilot::query_exchange;
 
 #[cfg(any(test, target_os = "linux"))]
 async fn exchange<P, F, R>(
