@@ -123,16 +123,17 @@ pub(super) fn password(_: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Err(invalid_file())
 }
 
+pub(super) fn password_file() -> Result<PathBuf> {
+    std::env::var_os(PASSWORD_FILE)
+        .map(PathBuf::from)
+        .ok_or_else(invalid_file)
+}
+
 pub(super) fn settings(
     config: Config,
     ca_pem: Option<&str>,
-) -> Result<(Config, MakeRustlsConnect, PathBuf)> {
-    let config = endpoint(config)?;
-    let tls = tls(ca_pem)?;
-    let path = std::env::var_os(PASSWORD_FILE)
-        .map(PathBuf::from)
-        .ok_or_else(invalid_file)?;
-    Ok((config, tls, path))
+) -> Result<(Config, MakeRustlsConnect)> {
+    Ok((endpoint(config)?, tls(ca_pem)?))
 }
 
 pub(super) fn credentials(mut config: Config, path: &Path) -> Result<Config> {
@@ -145,7 +146,8 @@ pub fn verified_connection(
     config: Config,
     ca_pem: Option<&str>,
 ) -> Result<(Config, MakeRustlsConnect)> {
-    let (config, tls, path) = settings(config, ca_pem)?;
+    let (config, tls) = settings(config, ca_pem)?;
+    let path = password_file()?;
     Ok((credentials(config, &path)?, tls))
 }
 

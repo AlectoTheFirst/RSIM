@@ -97,6 +97,7 @@ pub enum ChangeKind {
     Denial,
     CloseEnrollment,
     Publish,
+    Failover,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,9 +132,25 @@ impl Transition {
         let advances = |old: Position, new: Position| {
             old.revision.checked_add(1) == Some(new.revision) && old.digest != new.digest
         };
-        // These operations have no authority to transfer a writer or change trust.
         let mut expected = before;
         match self.kind {
+            ChangeKind::Failover => {
+                if before.primary == after.primary
+                    || before.writer == after.writer
+                    || !before.enrollment_closed
+                    || !matches!(before.state, State::Empty | State::Serving | State::Blocked)
+                    || before.recovery_epoch.checked_add(1) != Some(after.recovery_epoch)
+                    || before.writer_epoch.checked_add(1) != Some(after.writer_epoch)
+                    || !advances(before.authorization, after.authorization)
+                {
+                    return Isolate;
+                }
+                expected.primary = after.primary;
+                expected.writer = after.writer;
+                expected.recovery_epoch = after.recovery_epoch;
+                expected.writer_epoch = after.writer_epoch;
+                expected.authorization = after.authorization;
+            }
             ChangeKind::Publish => {
                 if !matches!(before.state, State::Empty | State::Serving)
                     || !before.enrollment_closed
@@ -173,7 +190,7 @@ impl Transition {
             return Isolate;
         }
         match self.kind {
-            ChangeKind::Denial | ChangeKind::CloseEnrollment => CarryForward,
+            ChangeKind::Denial | ChangeKind::CloseEnrollment | ChangeKind::Failover => CarryForward,
             ChangeKind::Grant | ChangeKind::Publish => CancelUnderFence,
         }
     }

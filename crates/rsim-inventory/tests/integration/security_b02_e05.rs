@@ -8,7 +8,7 @@ const INSTALL: &str = "
 BEGIN;
 INSERT INTO installation VALUES (decode(repeat('01',16),'hex'),decode(repeat('02',16),'hex'),
     decode(repeat('03',16),'hex'),1,1,'empty',true,0,sha256('auth'::bytea),0,
-    sha256('descriptor'::bytea),0,0,26,1);
+    sha256('descriptor'::bytea),0,0,(SELECT max(version) FROM schema_migrations),1);
 INSERT INTO registry_versions SELECT installation_id,0,sha256('registry'::bytea),
     'registry'::bytea FROM installation;
 INSERT INTO publications SELECT installation_id,0,NULL,publication_digest,'descriptor'::bytea,
@@ -127,9 +127,14 @@ async fn installation_roles_and_audit_capacity() {
         .unwrap();
     use rsim_inventory::security::{InstallationId, InstanceId, State, primary::decode_primary};
     assert_eq!(
-        decode_primary(&row, InstallationId([1; 16]), InstanceId([2; 16]), 26)
-            .unwrap()
-            .state,
+        decode_primary(
+            &row,
+            InstallationId([1; 16]),
+            InstanceId([2; 16]),
+            rsim_inventory::schema_version()
+        )
+        .unwrap()
+        .state,
         State::Empty
     );
     assert!(
@@ -218,6 +223,20 @@ async fn installation_roles_and_audit_capacity() {
     );
     assert!(prune.query_one(reclaim, &[&site]).await.is_err());
     assert!(api.query_one(reserve, &[&site, &op]).await.is_err());
+    #[cfg(target_os = "linux")]
+    super::security_b03_e01::witnessed_revocation(
+        &admin,
+        config.clone(),
+        &ca,
+        issue(&admin, "rsim_authority").await,
+    )
+    .await;
+    super::security_b05_e08::delivery(
+        connect_as(&admin, &config, &ca, "rsim_api").await,
+        connect_as(&admin, &config, &ca, "rsim_audit").await,
+        &admin,
+    )
+    .await;
     admin
         .batch_execute("GRANT DELETE ON audit_events TO rsim_api")
         .await

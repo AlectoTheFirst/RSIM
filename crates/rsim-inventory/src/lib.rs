@@ -13,6 +13,11 @@
 //! The schema is in `migrations/`, applied in order by [`Db::migrate_installation`],
 //! which records each version in the table `schema_migrations`.
 
+pub mod audit;
+#[cfg(target_os = "linux")]
+pub mod authority;
+#[cfg(target_os = "linux")]
+pub use db::witness;
 pub mod custody;
 mod db;
 pub mod env;

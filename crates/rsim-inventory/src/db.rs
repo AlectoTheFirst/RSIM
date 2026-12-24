@@ -150,6 +150,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "privileges",
         include_str!("../migrations/0026_privileges.sql"),
     ),
+    (
+        27,
+        "audit_progress",
+        include_str!("../migrations/0027_audit_progress.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
@@ -247,6 +252,8 @@ fn db_error(
 type Result<T> = std::result::Result<T, Error>;
 
 mod transport;
+#[cfg(target_os = "linux")]
+pub mod witness;
 pub use transport::verified_connection;
 
 /// The channel of the notifications of a requested collection.
@@ -283,7 +290,16 @@ impl Db {
 
     /// Checks the endpoint, the CA bundle and the password file before first use.
     pub fn with_config(config: Config, ca_pem: Option<&str>) -> Result<Db> {
-        let (config, tls, password_file) = transport::settings(config, ca_pem)?;
+        Self::with_password_file(config, ca_pem, transport::password_file()?)
+    }
+
+    /// The supervisor pins the credential file separately for each database role.
+    pub fn with_password_file(
+        config: Config,
+        ca_pem: Option<&str>,
+        password_file: std::path::PathBuf,
+    ) -> Result<Db> {
+        let (config, tls) = transport::settings(config, ca_pem)?;
         transport::password(&password_file)?;
         Ok(Db {
             config,

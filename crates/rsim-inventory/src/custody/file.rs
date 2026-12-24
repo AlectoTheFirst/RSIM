@@ -36,7 +36,7 @@ fn name(id: &[u8; 32]) -> String {
 }
 
 impl Mount {
-    fn directory(&self) -> Result<File> {
+    pub(crate) fn directory(&self) -> Result<File> {
         if !self.path.is_absolute() || self.owner != rustix::process::geteuid().as_raw() {
             return Err(Error::Denied);
         }
