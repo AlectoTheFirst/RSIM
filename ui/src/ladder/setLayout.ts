@@ -1,7 +1,7 @@
 // The layout of the answer of a set query: one row for each part, with the
 // fields in which the part differs from the query, its outcome and the
 // tunnel of an outer packet. No drawing code.
-import type { Answer, Branch, FieldValue, Header, PacketSet, TraceStep } from "../api/types";
+import type { Answer, Branch, FieldValue, Header, PacketSet, TraceStep, Verdict } from "../api/types";
 import { parseIp } from "../page/fields";
 import { type DecidingStep, decidingStep, destinationOf, fieldText, functionLabel, headerField, headerFieldKeys } from "./layout";
 
@@ -155,6 +155,7 @@ export function rawParts(a: Answer, indices?: number[]): PartRow[] {
   return a.branches.filter((b) => !selected || selected.has(b.index)).map((b) => ({
     branch: b.index, fields: partFields(a.input, b.packets), ...outcomeOf(b),
     members: memberFields(a.input, b.packets),
+    policy: permitDetail(b),
   }));
 }
 
@@ -253,7 +254,13 @@ export function partList(a: Answer): PartRow[] {
     && JSON.stringify(union(all)) === JSON.stringify(query);
   return groups.map(({ packets, branches, tunnels }, i) => {
     const branch = branches[0]!;
-    const outcome = outcomeOf(byIndex.get(branch)!);
+    const first = byIndex.get(branch)!;
+    const outcome = outcomeOf(first);
+    const policy = lastPolicy(first);
+    const shared = policy?.reason.code === "permitted" && branches.every((index) => {
+      const step = lastPolicy(byIndex.get(index)!);
+      return step?.device === policy.device && step?.reason.code === "permitted" && step.reason.detail === policy.reason.detail;
+    });
     const ranges = domains[i];
     const fields = partFields(a.input, packets);
     let sourceCount: number | undefined;
@@ -266,6 +273,7 @@ export function partList(a: Answer): PartRow[] {
     }
     return {
       ...outcome, branch, branches, packets, fields, sourceCount,
+      policy: shared ? policy.reason.detail : undefined,
       members: sourceCount === undefined ? memberFields(a.input, packets) : undefined,
       tunnel: outcome.tunnel ?? (tunnels.length ? tunnels.join(", ") : outcome.kind === "exit" ? "direct" : null),
     };
@@ -307,6 +315,72 @@ export function listing(a: Answer): string {
   return a.branches_cut ? `${a.branches_cut.listed} of ${a.branches_cut.total} listed` : String(a.branches.length);
 }
 
+/** Limit address lists in the summary. Expanded packets keep the exact prefixes. */
+function scopeLabel(query: Range[], ranges: Range[]): string {
+  const text = sources(query, ranges);
+  return text.length > 64 ? addressCount(ranges) + " addresses" : text;
+}
+
+function lastPolicy(b: Branch) {
+  for (let i = b.steps.length - 1; i >= 0; i--) {
+    const s = b.steps[i]!;
+    if (s.kind === "firewall_policy" || s.kind === "acl_match") return s;
+  }
+  return undefined;
+}
+
+function permitDetail(b: Branch) {
+  const step = lastPolicy(b);
+  return step?.reason.code === "permitted" ? step.reason.detail : undefined;
+}
+
+function verdictKey(v: Verdict): string {
+  return JSON.stringify([v.kind, v.destination?.device, v.destination?.endpoint, v.reason?.code, v.reason?.detail]);
+}
+
+/** A policy belongs on a summary row only when all paths with that verdict agree. */
+export function commonPermits(a: Answer) {
+  const permits = new Map<string, string | null>();
+  if (!a.branches_cut && !a.branches_overflow) {
+    for (const b of a.branches) {
+      if (b.verdict.kind !== "deliver" && b.verdict.kind !== "unknown") continue;
+      const key = verdictKey(b.verdict);
+      const step = lastPolicy(b);
+      const permit = step?.reason.code === "permitted" ? [step.device, step.reason.detail].filter(Boolean).join(" ") : null;
+      permits.set(key, permits.has(key) && permits.get(key) !== permit ? null : permit);
+    }
+  }
+  return (v: Verdict) => permits.get(verdictKey(v));
+}
+
+export function unknownLabel(v: Verdict): string {
+  const reason = v.reason;
+  if (reason?.code === "unknown_attribute" && /^client .+ not placed:/.test(reason.detail)) return "Client placement unresolved";
+  if (reason?.code === "incomplete_table" && /not in the (ARP|neighbour|ARP or neighbour) table/.test(reason.detail)) {
+    return "Neighbour entry missing";
+  }
+  return reason?.detail || reason?.code.replaceAll("_", " ") || "No reason recorded";
+}
+
+/** Summary sets and paths can overlap. Keep evidence scoped to the listed paths of one direction. */
+export function unresolvedPaths(a: Answer) {
+  const groups = new Map<string, { detail: string; policy: string; paths: number[] }>();
+  for (const b of a.branches) {
+    if (b.verdict.kind !== "unknown") continue;
+    const at = decidingStep(b)?.step;
+    const reason = b.verdict.reason ?? at?.reason;
+    const detail = reason?.detail || reason?.code.replaceAll("_", " ") || "No reason recorded";
+    const step = lastPolicy(b);
+    const policy = step ? [step.device, step.reason.detail].filter(Boolean).join(" ")
+      : at?.kind === "ingress" && /(^|\/)unplaced\//.test(at.function) ? "Policy not evaluated" : "";
+    const key = JSON.stringify([reason?.code, detail, policy, at?.device, at?.function]);
+    const group = groups.get(key) ?? { detail, policy, paths: [] };
+    group.paths.push(b.index + 1);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
 /** Combine one address axis only when every other original field agrees. */
 export function packetScope(input: PacketSet, packets: PacketSet): string {
   if (!packets.members.length) return "No packet details";
@@ -318,11 +392,11 @@ export function packetScope(input: PacketSet, packets: PacketSet): string {
     const ranges = sourceRanges(packets, key);
     const query = sourceRanges(input, key);
     if (!ranges || !query) continue;
-    values.set(key, sources(query, ranges));
+    values.set(key, scopeLabel(query, ranges));
     const other = key === "source.ip" ? "destination.ip" : "source.ip";
     const otherRanges = sourceRanges(packets, other);
     const otherQuery = sourceRanges(input, other);
-    if (otherRanges && otherQuery) values.set(other, sources(otherQuery, otherRanges));
+    if (otherRanges && otherQuery) values.set(other, scopeLabel(otherQuery, otherRanges));
     const extra = partFields(input, { members: [packets.members[0]!] })
       .filter(([name]) => name !== "source.ip" && name !== "destination.ip")
       .map(([name, value]) => name + " " + value);
@@ -346,8 +420,7 @@ export function decisionParts(a: Answer): PartRow[] {
     const compact = b.packets.members.length > 0 && sameOtherFields(b.packets)
       && !b.packets.members.some((m) => m.original.inner || m.original.encap?.length)
       && query && sourceRanges(b.packets);
-    const policies = b.steps.filter((s) => s.kind === "firewall_policy" || s.kind === "acl_match");
-    const policy = policies.at(-1);
+    const policy = lastPolicy(b);
     const p = parts[i]!;
     if (!compact) {
       groups.set(String(i), { ...p, branches: [b.index], packets: b.packets });
@@ -357,7 +430,7 @@ export function decisionParts(a: Answer): PartRow[] {
       { ...b.packets.members[0]!.original, "source.ip": undefined }]);
     let group = groups.get(key);
     if (!group) {
-      group = { ...p, branches: [], packets: { members: [] }, policy: p.kind === "deliver" ? policy?.reason.detail : undefined };
+      group = { ...p, branches: [], packets: { members: [] } };
       groups.set(key, group);
       compactGroups.push(group);
     }
@@ -379,5 +452,6 @@ export function outcomeHeadline(answer: Answer): string {
   if (kinds.size === 1 && kinds.has("deliver")) return "All packets delivered";
   if (kinds.size === 1 && kinds.has("exit")) return "All packets exit the modelled network";
   if (kinds.size === 2 && kinds.has("drop") && kinds.has("deliver")) return "Some packets delivered, others dropped";
+  if (kinds.size > 1 && kinds.has("unknown")) return "Some packets unresolved";
   return kinds.size > 1 ? "Multiple outcomes" : "Outcome unresolved";
 }

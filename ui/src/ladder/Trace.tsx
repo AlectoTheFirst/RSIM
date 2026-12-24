@@ -50,7 +50,10 @@ import {
   tally,
 } from "./paths";
 import { PartList, PathList } from "./SetLadder";
-import { outcomeHeadline, forwardingGroups, headerValues, listing, partAnswer, decisionParts, packetScope, rawParts, recentOutcome, resultRows } from "./setLayout";
+import {
+  commonPermits, decisionParts, forwardingGroups, headerValues, listing, outcomeHeadline,
+  packetScope, partAnswer, rawParts, recentOutcome, resultRows, unknownLabel, unresolvedPaths,
+} from "./setLayout";
 import { StepPanel } from "./StepPanel";
 import { collapseDiffBranches, replyDiffSummary, summarizeDiffParts } from "./traceDiff";
 
@@ -149,37 +152,72 @@ function OriginalPackets({ packets }: { packets: Answer["input"] }) {
   );
 }
 
-function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFilter: (k: string | null) => void }) {
+function Results(props: {
+  answer: Answer;
+  dir: Dir;
+  filter: string | null;
+  onFilter: (k: string | null) => void;
+  forwardNumber?: string;
+}) {
   const { answer, dir, filter } = props;
-  const rows = useMemo(() => resultRows(answer).map((row) => ({
-    ...row, scope: answer.mode === "set" ? packetScope(answer.input, row.packets) : null,
-  })), [answer]);
+  const rows = useMemo(() => {
+    const permit = commonPermits(answer);
+    return resultRows(answer).map((row) => ({
+      ...row,
+      scope: answer.mode === "set" ? packetScope(answer.input, row.packets) : null,
+      policy: row.verdict ? permit(row.verdict) : null,
+    }));
+  }, [answer]);
+  const unresolved = useMemo(() => unresolvedPaths(answer), [answer]);
+  const count = listing(answer);
   return (
     <div class="trace-results">
-      {answer.mode === "set" ? <strong>{outcomeHeadline(answer)} </strong> : null}
-      {rows.length > 1 ? (
-        <span class="group">
-          <span class="t-label muted">Packet sets</span>
-          <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
-        </span>
-      ) : null}
-      <span class="t-index muted"> {listing(answer)} {dir} {listing(answer) === "1" ? "path" : "paths"}</span>
-      {rows.filter((row) => !filter || row.kind === filter).map(({ index, kind, outcomes, verdict, packets, scope }) => (
+      <div class="result-heading">
+        {answer.mode === "set" ? <strong>{outcomeHeadline(answer)}</strong> : null}
+        {rows.length > 1 ? (
+          <span class="group">
+            <span class="t-label muted">Packet sets</span>
+            <Tally kinds={rows.map((r) => r.kind)} filter={filter} label={`${dir} outcomes`} onFilter={props.onFilter} />
+          </span>
+        ) : null}
+        <span class="t-index muted">{count} {dir} {count === "1" ? "path" : "paths"}</span>
+      </div>
+      {rows.filter((row) => !filter || row.kind === filter).map(({ index, kind, outcomes, verdict, packets, scope, policy }) => (
         <details key={index}>
           <summary>
-            <span class={answer.mode === "set" ? "decision-row" : undefined}>
-              {scope ? <span class="t-value">{scope}</span> : null}
+            <span class={scope ? "decision-row" : undefined}>
               <span>
-                {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
+                {kind === "unknown" ? (
+                  <>
+                    <OutcomeWord kind={kind} /> {verdict?.reason ? unknownLabel(verdict)
+                      : unresolved.length ? "See reasons by path" : "No path reason available"}
+                  </>
+                ) : verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
                 {outcomes ? <span class="t-value"> ({outcomes})</span> : null}
-                {kind === "unknown" && !verdict?.reason?.detail ? <span class="muted"> No single reason reported</span> : null}
+                {policy ? <span class="muted policy-evidence">{policy}</span> : null}
               </span>
+              {scope ? <span class="t-value">{scope}</span> : null}
             </span>
           </summary>
+          {kind === "unknown" && verdict?.reason ? <div>{verdict.reason.detail}</div> : null}
           {verdict?.reason?.code ? <span class="muted">Reason code {verdict.reason.code}</span> : null}
           <OriginalPackets packets={packets} />
         </details>
       ))}
+      {unresolved.length && (!filter || filter === "unknown") ? (
+        <details class="path-reasons">
+          <summary>Reasons by path ({unresolved.length})</summary>
+          {unresolved.map(({ detail, paths, policy }) => (
+            <div class="reason-group">
+              <span class="t-label muted">
+                {paths.length === 1 ? "Path" : "Paths"} {paths.map((n) => props.forwardNumber ? props.forwardNumber + "." + n : n).join(", ")}
+              </span>
+              <div>{detail}</div>
+              {policy ? <span class="muted">{policy}</span> : null}
+            </div>
+          ))}
+        </details>
+      ) : null}
     </div>
   );
 }
@@ -339,6 +377,7 @@ export function TraceView(props: {
   const [fwdSel, setFwdSel] = useState<PathRef | null>(null);
   const [repSel, setRepSel] = useState<PathRef | null>(null);
   const [filter, setFilter] = useState<{ forward: string | null; reply: string | null }>({ forward: null, reply: null });
+  const [showPaths, setShowPaths] = useState(false);
   const [showMembers, setShowMembers] = useState(false);
   const [part, setPart] = useState<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -365,6 +404,7 @@ export function TraceView(props: {
   const answer: Answer | null = out?.answer ?? null;
   const setMode = out?.kind === "set_answer";
   const reply = out ? asksReply(out) : true;
+  const pathsVisible = !setMode || showPaths;
 
   const resultDown = result?.down ?? [];
   const diffBase =
@@ -430,12 +470,13 @@ export function TraceView(props: {
     setFwdSel(null);
     setRepSel(null);
     setFilter({ forward: null, reply: null });
+    setShowPaths(false);
     setShowMembers(false);
     setPart(answer && setMode ? (answer.branches[0]?.index ?? null) : null);
     setSelected(null);
     setOpen(false);
     setShowFloodCopies(false);
-    autoOpen.current = true;
+    autoOpen.current = !setMode;
   }, [result]);
 
   const grouped = useMemo(() => !!answer && forwardingGroups(answer).length > 0, [answer]);
@@ -483,6 +524,7 @@ export function TraceView(props: {
   /** Selects the deciding step of a path and opens its panel. */
   function openStep(s: DecidingStep) {
     if (!shown) return;
+    setShowPaths(true);
     const keep = dir === "both";
     if (s.path.replyOf === null) {
       if (!keep) setDir("forward");
@@ -543,6 +585,7 @@ export function TraceView(props: {
   }
 
   function selectPart(branch: number) {
+    setShowPaths(true);
     if (branch === partSel) return;
     setPart(branch);
     setFwdSel(null);
@@ -562,6 +605,7 @@ export function TraceView(props: {
   }
 
   function setDirection(x: Shown) {
+    setShowPaths(true);
     if (x === view) return;
     setDir(x);
     resetRow();
@@ -604,10 +648,12 @@ export function TraceView(props: {
       }
       switch (e.key) {
         case "j":
-          if (rows.length) setSelected(rows[Math.min(rows.length - 1, at + 1)]!.key);
-          break;
         case "k":
-          if (rows.length) setSelected(rows[Math.max(0, at - 1)]!.key);
+          if (rows.length) {
+            setShowPaths(true);
+            const next = e.key === "j" ? Math.min(rows.length - 1, at + 1) : Math.max(0, at - 1);
+            setSelected(rows[next]!.key);
+          }
           break;
         case "Enter":
           if (selected) setOpen(!open);
@@ -619,7 +665,10 @@ export function TraceView(props: {
         case "[":
         case "]": {
           const i = LEVELS.indexOf(level) + (e.key === "]" ? 1 : -1);
-          if (i >= 0 && i < LEVELS.length) setLevel(LEVELS[i]!);
+          if (i >= 0 && i < LEVELS.length) {
+            setShowPaths(true);
+            setLevel(LEVELS[i]!);
+          }
           break;
         }
         case "/":
@@ -665,7 +714,7 @@ export function TraceView(props: {
   const headline = singlePath && fwdItem ? (
     <VerdictText v={fwdItem.verdict} at={fwdItem.at} onStep={openStep} tunnel={fwdItem.tunnel} />
   ) : answer ? (
-    <Results answer={answer} dir="forward" filter={filter.forward} onFilter={(k) => setKind("forward", k)} />
+    <Results key={result?.qid} answer={answer} dir="forward" filter={filter.forward} onFilter={(k) => setKind("forward", k)} />
   ) : null;
   const replyAnswer = answer?.replies.find((r) => r.forward_branch === fwd?.branch)?.answer;
   const rs = shown && fwdItem ? replyState(shown, fwdItem.ref.branch, reply) : { kind: "none" as const };
@@ -675,7 +724,20 @@ export function TraceView(props: {
   if (singleReply && rs.kind === "paths") {
     replyLine = <ReplyOutcome p={rs.paths[0]!} onStep={openStep} />;
   } else if (replyAnswer) {
-    replyLine = <Results key={fwd?.branch} answer={replyAnswer} dir="reply" filter={filter.reply} onFilter={(k) => setKind("reply", k)} />;
+    const details = <Results key={fwd?.branch} answer={replyAnswer} dir="reply" forwardNumber={fwdItem?.number}
+      filter={filter.reply} onFilter={(k) => setKind("reply", k)} />;
+    replyLine = setMode ? (
+      <details class="reply-summary" key={result?.qid + "/" + fwd?.branch}>
+        <summary>
+          For forward path {fwdItem?.number}
+          <span class="reply-count muted">Packet sets</span>
+          {tally(resultRows(replyAnswer).map((r) => r.kind)).map(([kind, n]) => (
+            <span class="reply-count"><OutcomeWord kind={kind} /> {n}</span>
+          ))}
+        </summary>
+        {details}
+      </details>
+    ) : details;
   } else if (rs.kind === "not_run") replyLine = <span class="muted">{rs.reason}</span>;
   else if (rs.kind === "no_reply") replyLine = <span class="muted">No reply generated</span>;
 
@@ -743,6 +805,7 @@ export function TraceView(props: {
                   {replyLine ? (
                     <div class="outcome-line">
                       <span class="t-label muted outcome-dir">reply</span>
+                      {setMode && !replyAnswer && fwdItem ? <span class="muted">Forward path {fwdItem.number}</span> : null}
                       {replyLine}
                     </div>
                   ) : null}
@@ -753,7 +816,7 @@ export function TraceView(props: {
                       <VerdictText v={fwdItem.verdict} at={fwdItem.at} onStep={openStep} tunnel={fwdItem.tunnel} />
                     </div>
                   ) : null}
-                  {rs.kind === "paths" && rs.paths.length === 1 && !singleReply ? (
+                  {!setMode && rs.kind === "paths" && rs.paths.length === 1 && !singleReply ? (
                     <div class="outcome-line">
                       <span class="t-label muted">Reply path {rs.paths[0]!.number}</span>
                       <ReplyOutcome p={rs.paths[0]!} onStep={openStep} />
@@ -781,7 +844,7 @@ export function TraceView(props: {
             {answer && !props.busy && !props.problem ? (
               <span class="group outcome-controls">
                 {props.timing ? <span class="t-index muted">{props.timing}</span> : null}
-                {hiddenFloodCopies > 0 ? (
+                {pathsVisible && hiddenFloodCopies > 0 ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -793,17 +856,25 @@ export function TraceView(props: {
                     {showFloodCopies ? "Collapse flood copies" : `Show flood copies (${floodBranchCount})`}
                   </button>
                 ) : null}
-                {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
-                <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
+                {setMode && partsShown.length ? (
+                  <button type="button" aria-expanded={showPaths} onClick={() => {
+                    setShowPaths(!showPaths);
+                    resetRow();
+                  }}>
+                    {showPaths ? "Hide paths and policies" : "Inspect paths and policies"}
+                  </button>
+                ) : null}
+                {pathsVisible && hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
+                {pathsVisible ? <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} /> : null}
                 {result && props.onTopology && fwd ? (
                   <button type="button" onClick={() => props.onTopology!(result.qid, fwd.branch)}>
-                    Show in topology
+                    {setMode ? `Show path ${fwd.branch + 1} in topology` : "Show in topology"}
                   </button>
                 ) : null}
               </span>
             ) : null}
           </div>
-          {strip && pathDevices.length > 1 && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
+          {pathsVisible && strip && pathDevices.length > 1 && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
         </Card>
       ) : recent.length > 0 ? (
         <Card title="Recent queries" flush>
@@ -1004,7 +1075,7 @@ export function TraceView(props: {
           ) : null}
         </Card>
       ) : null}
-      {answer && !props.busy ? (
+      {answer && !props.busy && pathsVisible ? (
         <PanelLayout panel={panel}>
           {setMode ? (
             <Card
