@@ -277,6 +277,19 @@ impl<'a, 'p> Controller<'a, 'p> {
         }
         ORDER.get(self.completed).copied()
     }
+    pub fn matches_release(
+        &self,
+        installation: [u8; 16],
+        set: [u8; 32],
+        operation: [u8; 16],
+        destination: [u8; 16],
+    ) -> bool {
+        self.request.installation.0 == installation
+            && self.request.set.0 == set
+            && self.request.operation.0 == operation
+            && self.request.destination.0 == destination
+    }
+
     pub fn input(&self) -> [u8; 32] {
         self.input
     }

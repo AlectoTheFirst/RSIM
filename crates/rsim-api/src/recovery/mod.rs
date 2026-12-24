@@ -15,6 +15,7 @@ pub use plan::{Controls, Expected, Plan, Verdict};
 use rsim_inventory::{
     audit::Checkpoint,
     installation::{QueryAction, QueryTarget, Recovery, Verification},
+    recovery::{Check, Controller, Outcome, Step},
     security::Fault,
 };
 use rsim_store::{
@@ -48,6 +49,60 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    /// Bind the independently approved checks to the exact restore operation.
+    /// The witness inspects the retained evidence before countersigning. A
+    /// failed signature or journal append leaves the controller at Verify.
+    pub fn record(
+        &self,
+        plan: &Plan,
+        controller: &mut Controller<'_, '_>,
+        now_us: u64,
+        witness: impl FnOnce(&[u8]) -> Result<[u8; 64]>,
+    ) -> Result<Outcome> {
+        let c = plan.controls();
+        if controller.next_step() != Some(Step::Verify)
+            || !controller.matches_release(
+                self.installation,
+                self.set,
+                self.operation,
+                self.destination,
+            )
+            || self.plan != plan.digest()
+            || self.installation != c.installation
+            || self.set != c.set
+            || self.operation != c.operation
+            || self.destination != c.destination
+            || self.marker != c.marker
+            || self.publication_counter != c.publication_counter
+            || self.publication_digest != c.publication_digest
+            || self.time_us < c.not_before_us
+            || self.time_us > now_us
+            || now_us >= c.expires_us
+            || self.allowed != read::requests(c).len() as u64
+            || self.denied != 2
+            || self.egress != 0
+            || self.checkpoint.position == 0
+        {
+            return Err(Fault::Forbidden);
+        }
+        let mut outcome = Outcome {
+            step: Step::Verify,
+            previous: controller.input(),
+            observed: self.time_us / 1_000_000,
+            evidence: vec![
+                (Check::Answers, self.answers),
+                (Check::DeniedQueries, self.digest()),
+                (Check::NoTraffic, self.monitor),
+                (Check::AuditCheckpoint, self.checkpoint.digest),
+                (Check::VerifierRevoked, self.revocation),
+            ],
+            signature: [0; 64],
+        };
+        outcome.signature = witness(&outcome.message()?)?;
+        controller.advance(&outcome, now_us / 1_000_000)?;
+        Ok(outcome)
+    }
+
     pub fn digest(&self) -> Digest {
         let mut e = Encoder(Vec::new());
         e.record(62, 19);
