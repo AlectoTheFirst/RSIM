@@ -33,7 +33,7 @@ impl Entropy for Os {
 /// The keys of the data folder: those of its file `keys`, else new random
 /// keys, which the file then holds.
 #[allow(clippy::disallowed_methods)]
-fn keys(dir: &Path) -> Keys {
+pub(crate) fn keys(dir: &Path) -> Keys {
     let path = dir.join("keys");
     if let Ok(text) = std::fs::read_to_string(&path) {
         return Keys::from_hex(&text).unwrap();
@@ -329,7 +329,7 @@ pub fn config_hash(dir: &Path, device: &str) -> String {
 /// names r2 by `lldp_name.0`, and with `lldp_name.1` the manifest of r2 has
 /// the other name `lldp_name.0`.
 #[allow(dead_code, clippy::disallowed_methods)]
-fn triangle_updates(
+pub(crate) fn triangle_updates(
     store: &Store,
     change: Option<(&str, &str)>,
     lldp_name: Option<(&str, bool)>,

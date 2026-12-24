@@ -12,6 +12,7 @@ mod pve;
 mod scenario;
 mod schema;
 mod search;
+mod security_estate;
 mod span_index;
 mod table_diff;
 mod velocloud;

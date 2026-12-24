@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "installations": ["install-a", "install-b"],
+  "subjects": ["owner-a", "admin-a", "reader-a", "delegate-a", "disabled-a"],
+  "draft_owner": "owner-a",
+  "services": [
+    "migrator", "authority", "grant-admin", "api", "collector", "rotation",
+    "git", "webhook", "audit", "backup", "prune", "restore", "verifier",
+    "key-release", "converter"
+  ],
+  "marker": "FIXTURE_RECOVERY_ACL",
+  "prefixes": {
+    "estate-0": [],
+    "estate-1": [0],
+    "estate-2": [0, 1],
+    "estate-3": [0, 1, 2]
+  },
+  "query": {
+    "ingress": "r1/Ethernet1/3",
+    "source.ip": "203.0.113.10",
+    "destination.ip": "203.0.113.65",
+    "network.transport": "tcp",
+    "source.port": 40000,
+    "destination.port": 22,
+    "reply": false
+  },
+  "neighbor": {"destination.ip": "203.0.113.129", "verdict": "deliver"},
+  "source": {"device": "r1", "section": "config"},
+  "row": {"table": "links", "device": "r1", "interface": "Ethernet1/3"},
+  "answers": [
+    {"cycle": 0, "time_ms": 1795356312000, "verdict": "deliver", "line": 2, "mtu": 1500},
+    {"cycle": 1, "time_ms": 1795356313000, "verdict": "drop", "line": 2, "mtu": 1450},
+    {"cycle": 2, "time_ms": 1795356314000, "verdict": "deliver", "line": 3, "mtu": 1492}
+  ]
+}

@@ -17,6 +17,7 @@ mod db;
 pub mod env;
 mod resolve;
 mod secret;
+pub mod security;
 mod types;
 
 pub use db::{
