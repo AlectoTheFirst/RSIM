@@ -26,6 +26,7 @@ mod hash;
 mod manifest;
 mod prune;
 mod store;
+pub mod parts;
 mod table;
 
 pub use blob::Entropy;
