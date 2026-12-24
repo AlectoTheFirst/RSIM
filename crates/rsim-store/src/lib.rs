@@ -19,6 +19,7 @@
 //! ```
 
 mod blob;
+pub mod codec;
 mod canonical;
 mod error;
 mod hash;
