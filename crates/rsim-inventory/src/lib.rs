@@ -13,6 +13,7 @@
 //! The schema is in `migrations/`, applied in order by [`Db::migrate`],
 //! which records each version in the table `schema_migrations`.
 
+pub mod custody;
 mod db;
 pub mod env;
 mod resolve;
