@@ -68,7 +68,7 @@ export function MapCanvas(props: {
     fitted.current = { layout: props.layout, key: props.viewKey };
     // A layer with the same cards in the same drawing keeps the zoom and the pan.
     if (had !== null && had.key === props.viewKey && sameCards(had.layout, props.layout)) return;
-    setView(openView(props.layout, [...props.marks.cards], size.w, size.h));
+    setView(openView(props.layout, [...props.marks.cards], size.w, size.h, props.marks.cards.size > 0));
   }, [props.layout, size.w, size.h]);
 
   useEffect(() => {
@@ -183,6 +183,11 @@ export function MapCanvas(props: {
     >
       {drawing}
       <span class="map-zoom" role="group" aria-label="Zoom">
+        {props.marks.cards.size ? (
+          <button type="button" onClick={() => setView(openView(props.layout, [...props.marks.cards], size.w, size.h, true))}>
+            Focus path
+          </button>
+        ) : null}
         <button type="button" class="icon" aria-label="Zoom in" onClick={() => zoomBy(zoomIn)}>
           <Icon name="zoom-in" />
         </button>
@@ -320,11 +325,12 @@ function MapLayers(props: {
             </g>
           ))}
         </g>
-        <g class="map-lines">
-          {under.map((l) => (
+        <g class={marks.cards.size && layer === "physical" ? "map-lines tracing" : "map-lines"}>
+          {under.filter((l) => !marks.pairs.has(l.key)).map((l) => (
             <path key={l.key} class={`map-line under${l.pair.dashed ? " dashed" : ""}`} d={pathData(l.pts)} />
           ))}
           {plain.map((l) => lineEl(l, false))}
+          {under.filter((l) => marks.pairs.has(l.key)).map((l) => lineEl(l, false))}
           {onPath.map((l) => lineEl(l, false))}
           {lit.map((l) => lineEl(l, true))}
         </g>
@@ -341,7 +347,7 @@ function MapLayers(props: {
               selected={props.selected === c.id}
               hover={props.hover === c.id}
               focus={props.focus === c.id}
-              quiet={quiet.has(c.id)}
+              quiet={quiet.has(c.id) || (marks.cards.size > 0 && !marks.cards.has(c.id) && layer === "physical")}
               whatIfState={
                 whatIf && c.node.kind === "device" && c.node.device !== null
                   ? whatIf.downDevices.has(c.node.device)

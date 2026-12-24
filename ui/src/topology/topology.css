@@ -406,3 +406,20 @@
 .map-row.head > .t-label {
   font-weight: var(--weight-control);
 }
+
+.route-context {
+  display: flex;
+  gap: var(--card-pad);
+  white-space: nowrap;
+  overflow-x: auto;
+  flex: none;
+}
+
+.map-lines.tracing .map-line:not(.path):not(.active):not(.whatif-down) {
+  stroke: var(--map-colour-line-below);
+}
+
+.map-line.layer-overlay.path {
+  stroke: var(--map-colour-tunnel);
+  stroke-dasharray: var(--map-dash) var(--map-dash);
+}

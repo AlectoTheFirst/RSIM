@@ -234,11 +234,11 @@ button.icon.swap {
 }
 
 .outcome-main {
-  flex: 1 1 0;
+  flex: 1 1 var(--col-function);
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--hairline);
+  gap: var(--group-gap);
 }
 
 .outcome-line {
@@ -279,7 +279,7 @@ button.icon.swap {
   align-items: center;
 }
 
-/* An outcome with the number of its paths: a click filters the list. */
+/* Filter the summary by the outcome of each packet set. */
 button.tally {
   display: inline-flex;
   align-items: center;
@@ -685,4 +685,224 @@ button.span-label {
 
 .ladder-head > .lanes {
   padding: var(--group-gap) 0 var(--button-gap);
+}
+
+.query-assumptions {
+  flex-basis: 100%;
+}
+
+.query-assumptions summary,
+.trace-results summary {
+  cursor: pointer;
+}
+
+.trace-results {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.trace-results details {
+  margin-top: var(--mark-gap);
+}
+
+.trace-results .group {
+  flex-wrap: wrap;
+}
+
+.decision-row {
+  display: inline-flex;
+  width: calc(100% - var(--button));
+  vertical-align: top;
+  flex-wrap: wrap;
+  gap: var(--mark-gap) var(--card-pad);
+}
+
+.decision-row > span {
+  flex: 1 1 var(--col-function);
+  min-width: 0;
+}
+
+.trace-results .list-field {
+  display: block;
+}
+
+.outcome-line:has(.trace-results) {
+  align-items: baseline;
+}
+
+.outcome-controls {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.result-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--mark-gap) var(--card-pad);
+}
+
+.reason-group {
+  margin-top: var(--mark-gap);
+  padding-left: var(--card-pad);
+}
+
+.policy-evidence {
+  display: block;
+}
+
+.trace-set .query {
+  column-gap: var(--group-gap);
+}
+
+.trace-set .query > button[type="submit"] {
+  margin-left: auto;
+  padding-inline: var(--button-pad);
+}
+
+.trace-set .query .grow {
+  display: none;
+}
+
+.trace-set .trace-tools .menu-wrap > button {
+  max-width: var(--menu);
+  white-space: normal;
+  height: auto;
+  min-height: var(--button);
+}
+
+.trace-set .trace-tools .menu-wrap > button .group {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Set answers keep the selected path below a bounded list of decisions. */
+.trace-set > .query-card,
+.trace-overview,
+.trace-selection {
+  flex: none;
+}
+
+.trace-overview .result-heading,
+.trace-overview .outcome-line,
+.trace-tools {
+  padding: var(--group-gap) var(--card-pad);
+}
+
+.trace-time,
+.trace-tools .outcome-controls {
+  margin-left: auto;
+}
+
+.trace-decisions {
+  max-height: min(calc(var(--row) * 7), calc(100dvh / 4));
+}
+
+.trace-decision {
+  display: grid;
+  grid-template-columns: minmax(var(--fact-label), 1fr) minmax(var(--fact-label), 1fr)
+    minmax(var(--col-reason), 1.6fr) minmax(var(--fact-label), 1fr)
+    minmax(var(--col-reason), 3fr) var(--col-step);
+  column-gap: var(--cell-pad);
+  min-height: var(--row);
+  padding: calc((var(--row) - var(--body-line)) / 2) var(--card-pad);
+  line-height: var(--body-line);
+  align-items: baseline;
+  overflow-wrap: anywhere;
+  box-shadow: inset 0 var(--hairline) var(--rule);
+}
+
+.trace-decision > :last-child {
+  text-align: right;
+}
+
+.trace-combinations {
+  grid-column: span 3;
+}
+
+.trace-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--group-gap) var(--card-pad);
+}
+
+.trace-selection > .card-body {
+  overflow: visible;
+}
+
+.trace-selection .strip {
+  margin: 0 var(--card-pad);
+  padding-bottom: var(--group-gap);
+}
+
+.trace-set .with-panel-main {
+  gap: 0;
+}
+
+.trace-set .with-panel.fill {
+  min-height: calc(var(--row) * 10);
+}
+
+.trace-set .with-panel.fill .panel {
+  position: static;
+  min-height: 0;
+  max-height: 100%;
+}
+
+.trace-selection:has(+ .trace-ladder) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom: 0;
+}
+
+.trace-selection + .trace-ladder,
+.trace-ladder > .card-body:first-child {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.trace-ladder {
+  min-height: 0;
+}
+
+.trace-ladder .card-body {
+  overflow: auto;
+}
+
+.trace-ladder .ladder-head:not(:has(.upright)) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.trace-path-menu {
+  width: var(--menu);
+  max-height: min(var(--picker-list), calc(100dvh / 3));
+}
+
+.trace-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+  min-height: 0;
+}
+
+.trace-choice {
+  display: grid;
+  grid-template-columns: var(--lane) 1fr auto;
+  align-items: baseline;
+  column-gap: var(--group-gap);
+  padding: calc((var(--row) - var(--body-line)) / 2) var(--cell-pad);
+  min-height: var(--row);
+  overflow-wrap: anywhere;
+}
+
+.trace-evidence .panel-body {
+  overflow-wrap: anywhere;
+}
+
+.trace-evidence summary {
+  cursor: pointer;
 }

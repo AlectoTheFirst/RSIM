@@ -5191,3 +5191,107 @@ fn a_fresh_neighbour_with_no_remote_port_cannot_prove_an_external_handoff() {
         Some(Verdict::Exit(_))
     ));
 }
+
+#[test]
+fn link_local_neighbour_confirms_only_an_unambiguous_station_on_the_reported_tag() {
+    use serde_json::json;
+
+    for case in [
+        "confirmed",
+        "missing",
+        "no tag",
+        "other tag",
+        "tagged network",
+        "conflicting name",
+        "other MAC",
+        "other interface",
+        "other subnet",
+        "failed",
+        "unread",
+        "conflicting ARP",
+        "multiple interfaces",
+        "ambiguous neighbour",
+        "global address",
+        "duplicate MAC",
+        "missing VAP",
+    ] {
+        let t = guest_identity(
+            |name, rows| match name {
+                "clients" => {
+                    rows[1]["network_id"] = json!("n-default");
+                    rows[1]["network"] = json!("Default");
+                    rows[1]["vlan"] = json!(110);
+                    match case {
+                        "no tag" => rows[1]["vlan"] = json!(null),
+                        "other tag" => rows[1]["vlan"] = json!(10),
+                        "tagged network" => rows[1]["network_id"] = json!("n-lan"),
+                        "conflicting name" => rows[1]["network"] = json!("LAN"),
+                        "other subnet" => rows[1]["ip"] = json!("192.0.2.51"),
+                        "duplicate MAC" => rows[3]["mac"] = rows[1]["mac"].clone(),
+                        _ => {}
+                    }
+                }
+                "devices" if case == "missing VAP" => rows[1]["vap_table"] = json!([]),
+                _ => {}
+            },
+            |col| {
+                let mut row = guest_neighbour();
+                row.ip = "fe80::52".into();
+                row.state = Some("STALE".into());
+                match case {
+                    "missing" => return,
+                    "other MAC" => row.mac = Some("00:00:5e:00:53:99".into()),
+                    "other interface" => row.interface = "eth0.10".into(),
+                    "failed" => row.state = Some("FAILED".into()),
+                    "global address" => row.ip = "2001:db8::52".into(),
+                    "unread" => col.unread_rows.push(UnreadRow {
+                        table: "neighbours",
+                        interface: Some("eth0.110".into()),
+                        span: row_span("r1", "neighbours", "b3", 1),
+                    }),
+                    "conflicting ARP" => {
+                        let mut arp = guest_neighbour();
+                        arp.mac = Some("00:00:5e:00:53:99".into());
+                        col.neighbours.push(arp);
+                    }
+                    "ambiguous neighbour" => {
+                        col.neighbours.push(row.clone());
+                        row.mac = Some("00:00:5e:00:53:99".into());
+                    }
+                    "multiple interfaces" => {
+                        col.neighbours.push(row.clone());
+                        row.interface = "eth0.10".into();
+                    }
+                    _ => {}
+                }
+                col.neighbours.push(row);
+            },
+        );
+        if case == "confirmed" {
+            guest_exit(&t);
+            let host = t
+                .attachments()
+                .iter()
+                .find(|a| a.address == ip("192.0.2.70"))
+                .unwrap();
+            assert!(host.provenance.contains(&guest_neighbour().span));
+        } else {
+            let src = if case == "other subnet" {
+                "192.0.2.51"
+            } else {
+                "192.0.2.70"
+            };
+            let a = run(&t, src, "198.18.0.1", 443);
+            assert_eq!(
+                unknown_reason(&a).code,
+                ReasonCode::UnknownAttribute,
+                "{case}"
+            );
+            assert_eq!(
+                a.branches().next().unwrap().steps[0].function.as_str(),
+                "ap1/unplaced/g1-005352",
+                "{case}"
+            );
+        }
+    }
+}

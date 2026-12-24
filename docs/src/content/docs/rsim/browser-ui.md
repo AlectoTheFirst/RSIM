@@ -17,6 +17,8 @@ A build of `rsim-api` without a built UI serves a page that gives the build comm
 
 In Live mode the URL has no parameter `twin`. The page shows the newest built snapshot of the store and follows each new snapshot. In Pinned mode the URL has `twin=snapshot-YYYY-MM-DD-HHMMSS`, and the page stays on that snapshot.
 
+A live refresh keeps the open trace on its original snapshot. Select "Run on latest" to repeat the submitted query on the newer snapshot. "Show in topology" opens the snapshot of the answer.
+
 The control shows the UTC time of the snapshot and one state.
 
 | State | Meaning |
@@ -48,15 +50,19 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 
 ## Query defaults
 
-Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Select All values under Unstated fields to use unrestricted fields. Explicit values apply in both modes.
+Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Under Packet assumptions, New connection applies defaults to omitted fields. In Trace, expand Applied defaults to inspect them. Select All packet combinations for unrestricted fields. Explicit values apply in both modes.
 
-## Forwarding groups
+## Set traces
 
-A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic.
+The headline reports the engine's outcome for the query. Select Packet sets to see the engine summary, filter by outcome and inspect the original packets. A partial path listing may cover only some of those packets.
 
-When the groups cover all queried IPv4 sources without overlap, a group whose other packet fields agree shows compact source ranges and a count of distinct addresses. For example, `192.0.2.43/32` and `192.0.2.44/31` cover three addresses. Select the group and expand Original packets for the selected group to inspect the exact prefixes.
+The table groups listed forward paths by decision. For example, a router can accept UDP and TCP traffic to port 53 on its own address and deny that traffic to the rest of the subnet. The two rows show the address and the subnet with that address excluded. Each row counts paths. The same addresses can follow several paths.
 
-Select Show path for a single path or Show 2 paths for a group with two paths. Select a row under Group paths to inspect that path in the ladder. The group list stays visible.
+Select a row to see its first path in the ladder. Use Forward path to find another path by number, device or source IP. Selected coverage shows the original packets for the row. Path details shows those for the selected path. Long IPv4 lists show a count of distinct addresses. Expand the original packets in the side panel to read the exact prefixes.
+
+The reply summary applies to the selected forward path. Select it to see the reply packet sets. In reply or both, use Reply path to choose among several replies.
+
+A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic. A firewall can permit a packet even when the router lacks a neighbour entry for the next hop. The delivery outcome then remains unknown. A client with unresolved placement can stop at ingress before any policy runs. Expand Reasons by path in the packet sets panel to see the evidence for the listed paths in that direction.
 
 ## TCP traces
 
@@ -79,6 +85,8 @@ The control Layer shows underlay when the scope has a BGP session or an OSPF adj
 The underlay line of 2 devices with a physical link is on the points of that link. The underlay line of 2 devices with no physical link has a route of its own.
 
 The checkboxes "Port names" and "Link speed" show in the layer physical.
+
+Focus path fits the selected route. Fit the map restores the wider view. Overlay keeps the traced physical links visible beneath the tunnels. A dashed exit marks the edge of the model. The trace cannot verify delivery beyond it.
 
 In the layers overlay and underlay, a card with no line of the layer is a quiet card. It has the colours "Quiet card border" and "Quiet card text". A card of a path of the query is not quiet.
 

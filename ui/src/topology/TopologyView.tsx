@@ -16,7 +16,7 @@ import { LAYERS, PROTOCOLS, type Layer, type MapGraph, type PathEndpoint, type P
 import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
-import { type MapPath, overlayOf, pathGraphInput, pathMarks, pathsOf, queryText, withPeers } from "./paths";
+import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathsOf, queryText, withPeers } from "./paths";
 import { type Scope, collapseScope, expandScope, resolveScope, scopeApi, scopeExtras, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
 import { type MapIndex, indexLayout } from "./view";
 import type { EditIn, TopologyOverlay } from "../whatif/model";
@@ -233,7 +233,7 @@ export function TopologyView(props: TopologyProps) {
   );
 
   const marks = useMemo(
-    () => (graph ? pathMarks(graph, pathList ?? [], null, shownLayer, pathsNow?.overlay ?? null) : null),
+    () => (graph ? visiblePathMarks(graph, pathList ?? [], shownLayer, pathsNow?.overlay ?? null) : null),
     [graph, pathsNow, shownLayer],
   );
 
@@ -245,6 +245,8 @@ export function TopologyView(props: TopologyProps) {
   };
   const deviceField = <DeviceField twin={twin} device="" onDevice={onDevice} autoFocus={current?.state === "too-many"} />;
 
+  const single = pathList?.length === 1 ? pathList[0] : null;
+  const noTunnel = single && shownLayer === "overlay" && !pathsNow?.overlay.has(single.index);
   const chips = (
     <>
       {qid && pathsNow?.text ? <Chip column={branch === null ? "All paths" : `Forward path ${branch + 1}`} value={pathsNow.text} onRemove={() => props.navigate(withoutQuery(props.search))} /> : null}
@@ -405,6 +407,13 @@ export function TopologyView(props: TopologyProps) {
   return (
     <>
       <PageHead tabs={controls} actions={exportMenu} />
+      {single && single.devices.length ? (
+        <div class="route-context t-label muted">
+          <span class="t-value">{single.devices.join(" to ")}</span>
+          {noTunnel ? <span>No overlay tunnel shown for this path.</span> : null}
+          {single.exit ? <span>Exit via {single.exit.port ?? single.exit.device}. Delivery beyond the modelled network is unverified.</span> : null}
+        </div>
+      ) : null}
       <PanelLayout fill panel={panel}>
         <Card flush fill>
           {body}

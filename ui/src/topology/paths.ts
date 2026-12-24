@@ -4,7 +4,7 @@ import type { PathAnswer, SetAnswer } from "../api/types";
 import { branchIngress } from "../ladder/layout";
 import { headerValues } from "../ladder/setLayout";
 import type { components } from "../api/schema";
-import { type Layer, type MapGraph, type PathEndpoint, type PathExit, apiNodeId, deviceId, egressPort, endpointId, pairKey, peerId, portOf } from "./graph";
+import { type Layer, type MapGraph, type PathEndpoint, type PathExit, apiNodeId, deviceId, egressPort, exitId, endpointId, pairKey, portOf } from "./graph";
 
 export type PathBriefOut = components["schemas"]["PathBriefOut"];
 export type SetBriefOut = components["schemas"]["SetBriefOut"];
@@ -111,7 +111,7 @@ export function pathGraphInput(paths: readonly MapPath[]): { pathEndpoints: Path
   for (const p of paths) {
     if (p.source) pathEndpoints.push(p.source);
     if (p.destination) pathEndpoints.push(p.destination);
-    if (p.exit?.peer) pathExits.push(p.exit);
+    if (p.exit) pathExits.push(p.exit);
     for (const [x, y] of p.hops) {
       const k = x <= y ? `${x}\u0000${y}` : `${y}\u0000${x}`;
       if (seenHop.has(k)) continue;
@@ -180,7 +180,7 @@ export function pathMarks(
         for (const id of [q.a, q.b]) if (id.startsWith("p:")) cards.add(id);
       }
     }
-    const peer = p.exit?.peer ? peerId(p.exit.peer) : null;
+    const peer = p.exit ? exitId(p.exit) : null;
     if (peer !== null && g.node.has(peer)) {
       cards.add(peer);
       const k = pairKey("physical", deviceId(p.exit!.device), peer);
@@ -207,4 +207,14 @@ export function pathMarks(
     }
   }
   return { cards, pairs, ends };
+}
+
+/** Overlay keeps the selected physical route beneath its tunnel segments. */
+export function visiblePathMarks(g: MapGraph, paths: readonly MapPath[], layer: Layer, overlay: ReadonlyMap<number, string[]> | null) {
+  const marks = pathMarks(g, paths, null, layer, overlay);
+  if (layer === "overlay") {
+    const physical = pathMarks(g, paths, null, "physical");
+    for (const key of physical.pairs) marks.pairs.add(key);
+  }
+  return marks;
 }

@@ -382,14 +382,14 @@ export const FACT_LABELS: Record<string, string> = {
 export const TEXT_ZOOM = SIZE.mapTextMin / TYPE.value.size;
 
 /**
- * The view of a map when it opens: the whole map when its text shows at
+ * Focus path fits the marked cards. Otherwise show the whole map when its text shows at
  * that zoom; else the cards `focus`, or the whole map with no such card, at
  * the zoom that fits them and at least the zoom at which text shows,
  * centred.
  */
-export function openView(layout: MapLayout, focus: readonly string[], w: number, h: number): MapView {
+export function openView(layout: MapLayout, focus: readonly string[], w: number, h: number, focusPath = false): MapView {
   const whole = fitView(layout, w, h);
-  if (showsText(whole.zoom)) return whole;
+  if (!focusPath && showsText(whole.zoom)) return whole;
   const cards = focus.map((id) => layout.card.get(id)).filter((c) => c !== undefined);
   let r = { x: 0, y: 0, w: layout.width, h: layout.height };
   if (cards.length > 0) {
@@ -400,7 +400,7 @@ export function openView(layout: MapLayout, focus: readonly string[], w: number,
     const y1 = Math.max(...cards.map((c) => c.y + c.h)) + m;
     r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
-  const zoom = Math.max(TEXT_ZOOM, Math.min(1, w / Math.max(1, r.w), h / Math.max(1, r.h)));
+  const zoom = Math.max(focusPath ? 0 : TEXT_ZOOM, Math.min(focusPath ? 1.5 : 1, w / Math.max(1, r.w), h / Math.max(1, r.h)));
   // A rectangle wider or higher than the window starts at its left or top edge.
   const x = r.w * zoom > w ? r.x : r.x + r.w / 2 - w / 2 / zoom;
   const y = r.h * zoom > h ? r.y : r.y + r.h / 2 - h / 2 / zoom;

@@ -1,5 +1,6 @@
 // The query of the query bar: its fields, its request body, and its forms
 // as an rsim command and as an MCP tool call.
+import { isSnapshot } from "./url";
 import { flagNamesOf } from "./tcpFlags";
 import { type Mode, QUERY_FIELDS, type QueryField, kindOf, queryMode, takes } from "./fields";
 
@@ -252,9 +253,14 @@ export class TraceRequests {
     this.pending = null;
   }
 
-  switchTo(twin: string) {
-    if (!this.pending || this.pending.twin === twin || this.pending.twin === "store") return false;
+  switchTo(twin: string, live = false) {
+    if (!this.pending || this.pending.twin === "store" || keepTrace(this.pending.twin, twin, live)) return false;
     this.cancel();
     return true;
   }
+}
+
+/** Only automatic live snapshot changes can carry a trace between twins. */
+export function keepTrace(previous: string, next: string, live: boolean): boolean {
+  return previous === next || (live && isSnapshot(previous) && isSnapshot(next));
 }
