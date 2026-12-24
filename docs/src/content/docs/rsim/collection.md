@@ -71,13 +71,17 @@ A failed operational section with a current configuration leaves the other curre
 
 The inventory can also stay in PostgreSQL. Device groups hold the credential, route, SSH settings, TLS trust, collection interval (`interval_seconds`), collection mode (`auto` or `manual`) and collector settings, and a device inherits each setting from its group unless it overrides it. A credential has one of 3 sources: `env` references a prefix in the env file, `env-url` references a key whose URL holds a login, and `managed` holds the kind (`password`, `ssh-key` or `api-key`), the user and the secret in the database sealed with `RSIM_SECRET_KEY`. The Inventory page and `PUT /v1/inventory/credentials/<name>` write a managed secret, and no response returns it. Each change increments the inventory version and writes an audit record, and each snapshot records the inventory version that its cycle read.
 
+Database connections require a PostgreSQL 17 primary with TLS. The endpoint includes the login and database. Set `RSIM_INVENTORY_CA_FILE` to the trusted CA bundle. Set `RSIM_INVENTORY_PASSWORD_FILE` to an absolute path without symlinks. The service account must own the password file with mode 0400 or 0600. The driver reads it again on reconnect.
+
+The isolated installation tests use `crates/rsim-inventory/security/roles.sql` once on a dedicated cluster. The database administrator issues a temporary login for `rsim_migrator`. The migration command checks role permissions and the ordered schema history.
+
 ```sh
-export RSIM_INVENTORY_URL=postgres://rsim:<password>@127.0.0.1:5432/rsim
-rsim-inventory migrate
-rsim-inventory import-env <env file>     # the groups, devices and routes of the env file
-rsim-collect --env <env file> --data <data folder> run --repeat
-rsim-api --inventory "$RSIM_INVENTORY_URL" --env <env file>   # GET and PUT /v1/inventory/...
+export RSIM_INVENTORY_CA_FILE=/run/rsim/db/ca.pem
+export RSIM_INVENTORY_PASSWORD_FILE=/run/rsim/db/migrator
+rsim-migrate --database postgres://rsim_migrator@db.example.test/rsim
 ```
+
+The API and collector check the schema at startup. The restricted roles do not support the full application yet. Keep this build out of production.
 
 With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
 

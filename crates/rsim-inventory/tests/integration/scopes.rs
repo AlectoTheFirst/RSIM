@@ -144,9 +144,9 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
         return;
     };
     let schema = format!("t_scope_config_migration_{}", std::process::id());
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
     let mut config: tokio_postgres::Config = url.parse().unwrap();
-    let (admin, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let admin = super::tls_client(config.clone(), &ca).await;
     admin
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
@@ -154,8 +154,7 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
         .await
         .unwrap();
     config.options(format!("-c search_path={schema}"));
-    let (old, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let old = super::tls_client(config.clone(), &ca).await;
     old.batch_execute(
         "CREATE TABLE schema_migrations (
              version integer PRIMARY KEY,
@@ -186,7 +185,7 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
     .await
     .unwrap();
 
-    let db = Db::with_config(config, None).unwrap();
+    let db = Db::with_config(config, Some(&ca)).unwrap();
     assert!(db.migrate().await.unwrap().contains(&15));
     let tiers = db.tiers().await.unwrap();
     let holders: Vec<&str> = tiers

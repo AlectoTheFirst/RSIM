@@ -191,13 +191,11 @@ fn main() -> ExitCode {
                         .map_err(|e| std::io::Error::other(format!("{p}: {e}")))
                 })
                 .transpose()?;
-            let start = rsim_api::inventory::migration_database(url, ca.as_deref(), db_limit)
-                .map_err(std::io::Error::other)?;
-            for v in start.migrate().await.map_err(std::io::Error::other)? {
-                eprintln!("applied inventory migration {v}");
-            }
-            drop(start);
             let db = rsim_api::inventory::database(url, ca.as_deref(), db_limit)
+                .map_err(std::io::Error::other)?;
+            tokio::time::timeout(db_limit, db.verify_schema())
+                .await
+                .map_err(|_| std::io::Error::other("inventory schema check timed out"))?
                 .map_err(std::io::Error::other)?;
             eprintln!("rsim-api serves the inventory at /v1/inventory, with sign-in");
             if db.setup_open().await.map_err(std::io::Error::other)? {

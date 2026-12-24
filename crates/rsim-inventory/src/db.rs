@@ -115,6 +115,41 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "long_queries",
         include_str!("../migrations/0019_long_queries.sql"),
     ),
+    (
+        20,
+        "installation",
+        include_str!("../migrations/0020_installation.sql"),
+    ),
+    (
+        21,
+        "audit_queue",
+        include_str!("../migrations/0021_audit_queue.sql"),
+    ),
+    (
+        22,
+        "publications",
+        include_str!("../migrations/0022_publications.sql"),
+    ),
+    (
+        23,
+        "recovery",
+        include_str!("../migrations/0023_recovery.sql"),
+    ),
+    (
+        24,
+        "identity",
+        include_str!("../migrations/0024_identity.sql"),
+    ),
+    (
+        25,
+        "workspace",
+        include_str!("../migrations/0025_workspace.sql"),
+    ),
+    (
+        26,
+        "privileges",
+        include_str!("../migrations/0026_privileges.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
@@ -158,13 +193,8 @@ impl std::error::Error for Error {}
 impl From<tokio_postgres::Error> for Error {
     fn from(e: tokio_postgres::Error) -> Self {
         let Some(db) = e.as_db_error() else {
-            return Error::Database(format!("the inventory database: {e}"));
+            return Error::Database("inventory database connection failed".into());
         };
-        let code = db.code().code();
-        match db.detail() {
-            Some(d) => eprintln!("inventory database error {code}: {}: {d}", db.message()),
-            None => eprintln!("inventory database error {code}: {}", db.message()),
-        }
         db_error(db.code(), db.constraint(), db.table(), db.column())
     }
 }
@@ -203,8 +233,8 @@ fn db_error(
         })
     } else if *code == SqlState::UNDEFINED_TABLE {
         Error::Schema(match table {
-            Some(t) => format!("the database has no table {t}; run rsim-inventory migrate"),
-            None => "the database has no inventory schema; run rsim-inventory migrate".into(),
+            Some(t) => format!("the database has no table {t}; run rsim-migrate"),
+            None => "the database has no inventory schema; run rsim-migrate".into(),
         })
     } else {
         Error::Database(format!(
@@ -216,33 +246,8 @@ fn db_error(
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// The TLS connector: the CA bundle of a PEM file, or no root when no file
-/// is given. A server with no TLS gets a plain connection with the
-/// default `sslmode=prefer`.
-fn tls(ca_pem: Option<&str>) -> Result<MakeRustlsConnect> {
-    use rustls::pki_types::CertificateDer;
-    use rustls::pki_types::pem::PemObject;
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(pem) = ca_pem {
-        for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-            let c = c.map_err(|e| Error::Invalid(format!("the CA bundle: {e}")))?;
-            roots
-                .add(c)
-                .map_err(|e| Error::Invalid(format!("the CA bundle: {e}")))?;
-        }
-        if roots.is_empty() {
-            return Err(Error::Invalid("the CA bundle has no certificate".into()));
-        }
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Invalid(e.to_string()))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
-}
+mod transport;
+pub use transport::verified_connection;
 
 /// The channel of the notifications of a requested collection.
 pub const COLLECT_CHANNEL: &str = "rsim_collect";
@@ -253,6 +258,7 @@ pub const COLLECT_CHANNEL: &str = "rsim_collect";
 pub struct Db {
     config: Config,
     tls: MakeRustlsConnect,
+    password_file: std::path::PathBuf,
     client: Mutex<Option<Client>>,
 }
 
@@ -266,20 +272,23 @@ impl fmt::Debug for Db {
 }
 
 impl Db {
-    /// The database of a URL `postgres://user:password@host:port/db`, with
-    /// the CA bundle of the server in PEM, if any. It does not connect yet.
+    /// The URL identifies one primary and login. The password comes from
+    /// the private file in `RSIM_INVENTORY_PASSWORD_FILE`.
     pub fn new(url: &str, ca_pem: Option<&str>) -> Result<Db> {
         let config: Config = url
             .parse()
-            .map_err(|e| Error::Invalid(format!("the inventory URL: {e}")))?;
+            .map_err(|_| Error::Invalid("invalid inventory endpoint".into()))?;
         Db::with_config(config, ca_pem)
     }
 
-    /// The database of a configuration.
+    /// Checks the endpoint, the CA bundle and the password file before first use.
     pub fn with_config(config: Config, ca_pem: Option<&str>) -> Result<Db> {
+        let (config, tls, password_file) = transport::settings(config, ca_pem)?;
+        transport::password(&password_file)?;
         Ok(Db {
             config,
-            tls: tls(ca_pem)?,
+            tls,
+            password_file,
             client: Mutex::new(None),
         })
     }
@@ -289,6 +298,7 @@ impl Db {
         Db {
             config: self.config.clone(),
             tls: self.tls.clone(),
+            password_file: self.password_file.clone(),
             client: Mutex::new(None),
         }
     }
@@ -299,15 +309,10 @@ impl Db {
     ) -> Result<&'a mut Client> {
         if slot.as_ref().is_none_or(Client::is_closed) {
             let (client, connection) =
-                self.config.connect(self.tls.clone()).await.map_err(|e| {
-                    if e.as_db_error().is_some() {
-                        return Error::from(e);
-                    }
-                    Error::Database(format!(
-                        "the inventory database cannot be reached: {e}; with TLS, give the CA \
-                     bundle of the server"
-                    ))
-                })?;
+                transport::credentials(self.config.clone(), &self.password_file)?
+                    .connect(self.tls.clone())
+                    .await
+                    .map_err(|_| Error::Database("the inventory connection failed".into()))?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -533,9 +538,13 @@ impl Db {
     pub fn listen_collect(&self, wake: Arc<tokio::sync::Notify>) -> tokio::task::JoinHandle<()> {
         let config = self.config.clone();
         let tls = self.tls.clone();
+        let password_file = self.password_file.clone();
         tokio::spawn(async move {
             loop {
-                if let Ok((client, mut connection)) = config.connect(tls.clone()).await {
+                if let Ok(attempt) = transport::credentials(config.clone(), &password_file)
+                    && let Ok((client, mut connection)) = attempt.connect(tls.clone()).await
+                {
+                    drop(attempt);
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
                     let messages = tokio::spawn(async move {
                         while let Some(Ok(m)) =
@@ -563,12 +572,55 @@ impl Db {
         })
     }
 
-    /// Applies the migrations that the database does not have, in one
-    /// transaction under an advisory lock. Gives the versions applied.
+    /// Checks the complete migration history without changing the database.
+    pub async fn verify_schema(&self) -> Result<()> {
+        let mut slot = self.client.lock().await;
+        check_schema(self.client(&mut slot).await?).await
+    }
+
+    /// The dedicated migrator assumes the non-login schema owner for one transaction.
+    pub async fn migrate_installation(&self) -> Result<Vec<u32>> {
+        self.apply_schema(true).await
+    }
+
+    /// Apply the migrations in the test database's own schema.
     pub async fn migrate(&self) -> Result<Vec<u32>> {
+        self.apply_schema(false).await
+    }
+
+    async fn apply_schema(&self, installation: bool) -> Result<Vec<u32>> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
+        if installation {
+            let allowed: bool = tx
+                .query_one(
+                    "SELECT session_user = 'rsim_migrator' AND NOT pg_is_in_recovery()
+                 AND current_setting('server_version_num')::int / 10000 = 17
+                 AND current_setting('fsync') = 'on'
+                 AND current_setting('synchronous_commit') = 'on'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if !allowed {
+                return Err(Error::Schema(
+                    "migration requires the designated PostgreSQL 17 migrator and durable primary"
+                        .into(),
+                ));
+            }
+            tx.batch_execute("SET LOCAL ROLE rsim_owner; SET LOCAL search_path = public, pg_temp; SET LOCAL lock_timeout = '5s'").await?;
+        } else {
+            let schema: String = tx
+                .query_one("SELECT current_schema()::text", &[])
+                .await?
+                .try_get(0)?;
+            if !schema.starts_with("t_") {
+                return Err(Error::Schema(
+                    "run rsim-migrate for the installation".into(),
+                ));
+            }
+        }
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
             .await?;
         tx.batch_execute(
@@ -579,22 +631,10 @@ impl Db {
              )",
         )
         .await?;
-        let have: i32 = tx
-            .query_one(
-                "SELECT coalesce(max(version), 0) FROM schema_migrations",
-                &[],
-            )
-            .await?
-            .get(0);
-        if have > schema_version() as i32 {
-            return Err(Error::Schema(format!(
-                "the inventory schema is version {have}, newer than version {} of this build",
-                schema_version()
-            )));
-        }
+        let have = migration_prefix(&tx).await?;
         let mut applied = Vec::new();
         for (version, name, sql) in MIGRATIONS {
-            if *version as i32 <= have {
+            if *version <= have {
                 continue;
             }
             tx.batch_execute(sql).await?;
@@ -604,6 +644,10 @@ impl Db {
             )
             .await?;
             applied.push(*version);
+        }
+        check_schema(&tx).await?;
+        if installation {
+            tx.batch_execute("SELECT verify_runtime_grants()").await?;
         }
         tx.commit().await?;
         Ok(applied)
@@ -764,18 +808,31 @@ impl Db {
     }
 }
 
-async fn check_schema(c: &impl GenericClient) -> Result<()> {
-    let have: i32 = c
-        .query_one(
-            "SELECT coalesce(max(version), 0) FROM schema_migrations",
-            &[],
+async fn migration_prefix(c: &impl GenericClient) -> Result<u32> {
+    let rows = c
+        .query(
+            "SELECT version, name FROM schema_migrations ORDER BY version LIMIT $1",
+            &[&(MIGRATIONS.len() as i64 + 1)],
         )
-        .await?
-        .get(0);
-    if have != schema_version() as i32 {
+        .await?;
+    if rows.len() > MIGRATIONS.len() {
+        return Err(Error::Schema("unsupported inventory schema".into()));
+    }
+    for (row, (version, name, _)) in rows.iter().zip(MIGRATIONS) {
+        if row.try_get::<_, i32>(0)? != *version as i32 || row.try_get::<_, &str>(1)? != *name {
+            return Err(Error::Schema(
+                "inconsistent inventory migration history".into(),
+            ));
+        }
+    }
+    Ok(rows.len() as u32)
+}
+
+async fn check_schema(c: &impl GenericClient) -> Result<()> {
+    let have = migration_prefix(c).await?;
+    if have != schema_version() {
         return Err(Error::Schema(format!(
-            "the inventory schema is version {have} and this build needs version {}; run \
-             rsim-inventory migrate with the newer of the two builds",
+            "inventory schema version {have} requires rsim-migrate to version {}",
             schema_version()
         )));
     }
@@ -1979,13 +2036,11 @@ mod tests {
     fn an_undefined_table_is_a_schema_error_with_the_migrate_command() {
         assert_eq!(
             db_error(&SqlState::UNDEFINED_TABLE, None, None, None),
-            Error::Schema(
-                "the database has no inventory schema; run rsim-inventory migrate".into()
-            )
+            Error::Schema("the database has no inventory schema; run rsim-migrate".into())
         );
         assert_eq!(
             db_error(&SqlState::UNDEFINED_TABLE, None, Some("sites"), None),
-            Error::Schema("the database has no table sites; run rsim-inventory migrate".into())
+            Error::Schema("the database has no table sites; run rsim-migrate".into())
         );
     }
 

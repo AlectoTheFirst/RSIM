@@ -57,22 +57,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:17.12
-        env:
-          POSTGRES_USER: rsim
-          POSTGRES_PASSWORD: rsim-test
-          POSTGRES_DB: rsim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U rsim -d rsim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      RSIM_TEST_DATABASE_URL: postgres://rsim:rsim-test@localhost:5432/rsim_test
+      RSIM_TEST_DATABASE_URL: postgres://rsim@127.0.0.1:55432/rsim_test
       # rsim-api embeds the built UI; a missing UI is a build error.
       RSIM_UI_REQUIRED: "1"
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
@@ -109,8 +95,23 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Lint the routing calibration workloads
         run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
+      - name: Start the isolated TLS database
+        run: |
+          if ! test -x /usr/lib/postgresql/17/bin/initdb; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-17
+          fi
+          PATH="/usr/lib/postgresql/17/bin:$PATH" bash deploy/tests/security/postgres.sh
+      - name: Verify the database permissions
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration security_b02_e05:: -- --ignored --nocapture | tee "$RUNNER_TEMP/role-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/role-test.log"
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
+      - name: Stop the test database
+        if: always() && env.RSIM_TEST_PGDATA != ''
+        run: /usr/lib/postgresql/17/bin/pg_ctl -D "$RSIM_TEST_PGDATA" stop
       - name: Verify the EVPN packet path with one host per leaf
         env:
           RSIM_ROUTING_CASE: evpn

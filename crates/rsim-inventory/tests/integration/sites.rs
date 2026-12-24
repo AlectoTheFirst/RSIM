@@ -272,9 +272,9 @@ async fn the_migration_gives_the_source_manual_to_a_stored_site_or_location() {
         return;
     };
     let schema = format!("t_sites_migration_{}", std::process::id());
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
     let mut config: tokio_postgres::Config = url.parse().unwrap();
-    let (admin, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let admin = super::tls_client(config.clone(), &ca).await;
     admin
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
@@ -282,8 +282,7 @@ async fn the_migration_gives_the_source_manual_to_a_stored_site_or_location() {
         .await
         .unwrap();
     config.options(format!("-c search_path={schema}"));
-    let (old, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let old = super::tls_client(config.clone(), &ca).await;
     old.batch_execute(
         "CREATE TABLE schema_migrations (
              version integer PRIMARY KEY,
@@ -312,7 +311,7 @@ async fn the_migration_gives_the_source_manual_to_a_stored_site_or_location() {
     .await
     .unwrap();
 
-    let db = Db::with_config(config, None).unwrap();
+    let db = Db::with_config(config, Some(&ca)).unwrap();
     let later: Vec<u32> = MIGRATIONS
         .iter()
         .map(|m| m.0)

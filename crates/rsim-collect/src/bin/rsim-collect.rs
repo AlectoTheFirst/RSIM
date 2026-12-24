@@ -1975,6 +1975,12 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
         None => BTreeMap::new(),
     };
     let db = inventory_db(cli, &env)?;
+    if let Some(db) = &db {
+        tokio::time::timeout(Duration::from_secs(5), db.verify_schema())
+            .await
+            .map_err(|_| "inventory schema check timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+    }
     if db.is_none() && cli.env.is_none() {
         return Err(
             "give --env, or an inventory database with --inventory or RSIM_INVENTORY_URL".into(),

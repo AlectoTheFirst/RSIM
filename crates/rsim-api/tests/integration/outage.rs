@@ -169,12 +169,10 @@ fn a_new_request_is_served_after(name: &str, outage: Mode) {
         .user(direct.get_user().unwrap())
         .dbname(direct.get_dbname().unwrap())
         .options(format!("-c search_path=t_{name}_{}", std::process::id()));
-    if let Some(p) = direct.get_password() {
-        config.password(p);
-    }
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
     connection_limits(&mut config, DB_LIMIT);
     statement_limit(&mut config, DB_LIMIT);
-    let db = rsim_inventory::Db::with_config(config, None).unwrap();
+    let db = rsim_inventory::Db::with_config(config, Some(&ca)).unwrap();
 
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();

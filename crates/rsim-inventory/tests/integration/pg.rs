@@ -759,10 +759,10 @@ async fn raw_sql(name: &str, sql: &str) {
             .collect::<String>(),
         std::process::id()
     );
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
     let mut config: tokio_postgres::Config = url.parse().unwrap();
     config.options(format!("-c search_path={schema}"));
-    let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let client = super::tls_client(config, &ca).await;
     client.batch_execute(sql).await.unwrap();
 }
 

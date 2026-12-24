@@ -10,7 +10,7 @@
 //! kind, its user and its secret, sealed by the secret key of [`SecretKey`],
 //! and no reader of the inventory gives the secret back.
 //!
-//! The schema is in `migrations/`, applied in order by [`Db::migrate`],
+//! The schema is in `migrations/`, applied in order by [`Db::migrate_installation`],
 //! which records each version in the table `schema_migrations`.
 
 pub mod custody;
@@ -36,7 +36,7 @@ pub use db::{
     TIER_ADMIN, TIER_CHANGE_ASSESSOR, TIER_MCP_ACCESS, TIER_READ_ALL, TIER_SRE, TIER_SUPERUSER,
     TOKEN_PREFIX, TOKEN_SCOPES, TokenInfo, User, Via, check_password, hash_password,
     import_changes, new_secret, schema_version, secret_hash, valid_provider_slug, valid_tier_name,
-    valid_user_name, verify_nothing, verify_password,
+    valid_user_name, verified_connection, verify_nothing, verify_password,
 };
 pub use resolve::{
     DEFAULT_BRANCH, DEFAULT_CONCURRENCY, DEFAULT_INTERVAL_SECONDS, DEFAULT_PAGE_SIZE,
@@ -83,7 +83,9 @@ pub async fn test_database(name: &str) -> Option<Db> {
             .collect::<String>(),
         std::process::id()
     );
-    let admin = Db::new(&url, None).expect("the test database URL");
+    let ca = std::fs::read_to_string(std::env::var(CA_FILE_VAR).expect("test database CA path"))
+        .expect("test database CA");
+    let admin = Db::new(&url, Some(&ca)).expect("the test database URL");
     admin
         .batch(&format!(
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
@@ -92,7 +94,7 @@ pub async fn test_database(name: &str) -> Option<Db> {
         .expect("the schema of the test");
     let mut config: tokio_postgres::Config = url.parse().expect("the test database URL");
     config.options(format!("-c search_path={schema}"));
-    let db = Db::with_config(config, None).expect("the test database");
+    let db = Db::with_config(config, Some(&ca)).expect("the test database");
     db.migrate().await.expect("the migrations");
     Some(db)
 }
