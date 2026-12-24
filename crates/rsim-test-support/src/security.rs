@@ -123,9 +123,13 @@ pub enum Interrupt {
     Restore,
 }
 
+pub type GitRevision = ([u8; 32], Vec<u8>);
+
 #[derive(Default)]
 pub struct Controls {
     elapsed: std::time::Duration,
+    revoked: std::collections::BTreeSet<&'static str>,
+    git: Option<GitRevision>,
     unavailable: std::collections::BTreeSet<Endpoint>,
     attempts: std::collections::BTreeMap<Endpoint, usize>,
     interrupt: Option<(Interrupt, usize)>,
@@ -180,13 +184,34 @@ impl Controls {
 
     pub fn groups(&mut self, subject: &str) -> Result<&'static [&'static str], Failure> {
         self.request(Endpoint::Identity)?;
+        if self.revoked.contains(subject) {
+            return Ok(&[]);
+        }
         match subject {
             OWNER => Ok(&["owners"]),
             "admin-a" => Ok(&["admins"]),
+            "delegate-a" => Ok(&["delegates"]),
             "reader-a" => Ok(&["readers"]),
             "disabled-a" => Ok(&[]),
             _ => Err(Failure::UnknownSubject),
         }
+    }
+
+    pub fn remove_groups(&mut self, subject: &'static str) -> Result<(), Failure> {
+        if !SUBJECTS.contains(&subject) {
+            return Err(Failure::UnknownSubject);
+        }
+        self.revoked.insert(subject);
+        Ok(())
+    }
+
+    pub fn set_git_revision(&mut self, revision: [u8; 32], contents: Vec<u8>) {
+        self.git = Some((revision, contents));
+    }
+
+    pub fn fetch_git(&mut self) -> Result<Option<GitRevision>, Failure> {
+        self.request(Endpoint::Git)?;
+        Ok(self.git.clone())
     }
 
     /// The receiver acknowledges an identical retry once per logical event.
@@ -219,6 +244,31 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_changes_and_outages_are_isolated_by_site() {
+        let mut a = Controls::default();
+        let mut b = Controls::default();
+        assert_eq!(a.groups("delegate-a").unwrap(), &["delegates"]);
+        a.remove_groups("delegate-a").unwrap();
+        a.advance(std::time::Duration::from_secs(300));
+        assert!(a.groups("delegate-a").unwrap().is_empty());
+        assert_eq!(b.groups("delegate-a").unwrap(), &["delegates"]);
+        assert_eq!(b.elapsed(), std::time::Duration::ZERO);
+        a.set_git_revision([1; 32], vec![1]);
+        a.disconnect(Endpoint::Git);
+        assert_eq!(a.fetch_git(), Err(Failure::Offline(Endpoint::Git)));
+        assert_eq!(b.fetch_git(), Ok(None));
+        a.reconnect(Endpoint::Git);
+        assert_eq!(a.fetch_git(), Ok(Some(([1; 32], vec![1]))));
+        assert_eq!(a.attempts(Endpoint::Git), 2);
+        a.disconnect(Endpoint::KeyProvider);
+        assert_eq!(
+            a.request(Endpoint::KeyProvider),
+            Err(Failure::Offline(Endpoint::KeyProvider))
+        );
+        b.request(Endpoint::KeyProvider).unwrap();
+    }
 
     #[test]
     fn interruption_is_scoped_and_fires_once() {

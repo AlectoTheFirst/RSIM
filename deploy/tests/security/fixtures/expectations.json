@@ -1,0 +1,20 @@
+{
+  "E01": {"finalizations_per_commit":1,"stale_renewals":0},
+  "E02": {"verification_egress":0,"resumed_old_jobs":0},
+  "E03": {"enrollment_winners":1,"restored_sessions":0,"second_uses":0},
+  "E04": {"cycles":[2,1,0],"status":[200,200,410],"new_cycles":0},
+  "E05": {"runtime_ddl":false,"api_device_open":false,"api_device_seal":true},
+  "E06": {"missing_identity":401,"missing_scope":403,"private_miss":404},
+  "E07": {"local_limit_s":60,"federation_limit_s":300,"chunk_limit_bytes":65536},
+  "E08": {"offline_limit_s":3600,"logical_events_per_retry_group":1},
+  "E09": {"commits_per_parent":1,"deleted_pins":0},
+  "E10": {"kek_changed_payloads":0,"enterprise_approvers":2},
+  "E11": {"part_limit_bytes":16777216,"batch_limit_bytes":67108864},
+  "E12": {"incomplete_sets_eligible":0,"unverified_executions":0},
+  "E13": {"publishers":1,"recovery_credentials_remaining":0},
+  "E14": {"ordinary_marker_hits":0,"authorized_marker_present":true},
+  "E15": {"foreign_status":404,"expired_status":404,"absent_status":404},
+  "E16": {"ambiguous_in_live_graph":0,"first_cycle_changed":false,"next_cycle_changed":true},
+  "E17": {"routers":10000,"endpoints":50000,"audit_p95_ms":5,"audit_p99_ms":10,"cut_age_s":7200,"reads_s":14400,"publish_s":28800},
+  "E18": {"profiles":["compose","helm"],"exercises":["copied_artifacts","site_loss"]}
+}

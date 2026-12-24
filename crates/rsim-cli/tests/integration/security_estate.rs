@@ -128,3 +128,37 @@ fn separate_installations_share_no_blob_names_for_the_same_capture() {
     assert!(left.read_blob(&two).is_err());
     assert!(right.read_blob(&one).is_err());
 }
+
+#[test]
+fn deployment_controls_cover_all_cases_and_distinct_service_identities() {
+    let controls: Value = serde_json::from_str(include_str!(
+        "../../../../deploy/tests/security/fixtures/estate.json"
+    ))
+    .unwrap();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../deploy/tests/security/fixtures/expectations.json"
+    ))
+    .unwrap();
+    assert_eq!(cases.as_object().unwrap().len(), 18);
+    for id in 1..=18 {
+        assert!(!cases[format!("E{id:02}")].as_object().unwrap().is_empty());
+    }
+    assert_eq!(
+        controls["subjects"],
+        serde_json::json!(rsim_test_support::security::SUBJECTS)
+    );
+    for (field, count) in [("installations", 2), ("services", 15)] {
+        let names = controls[field].as_array().unwrap();
+        assert_eq!(names.len(), count);
+        let unique: std::collections::BTreeSet<_> =
+            names.iter().map(|name| name.as_str().unwrap()).collect();
+        assert_eq!(unique.len(), count);
+        assert!(!unique.contains(""));
+    }
+    for count in 0..=3 {
+        assert_eq!(
+            controls["prefixes"][format!("estate-{count}")],
+            serde_json::json!((0..count).collect::<Vec<_>>())
+        );
+    }
+}
