@@ -54,7 +54,11 @@ Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Un
 
 ## Forwarding groups
 
-The outcome summary counts packet sets. The path count shows how many execution paths the engine found. Expand a result to inspect the exact packet sets. When paths share a decision and differ only by source address, the path list can combine those sources. Select a row and show its paths to inspect the individual steps. The reply shown belongs to the selected forward path.
+The outcome summary counts packet sets. The path count shows how many execution paths the engine found. Expand a result to inspect its original packets and exact prefixes. Long IPv4 lists show a count of distinct addresses.
+
+A firewall can permit a packet even when the router lacks a neighbour entry for the next hop. The delivery outcome then remains unknown. A client with unresolved placement can stop at ingress before any policy runs. Expand Reasons by path to see the evidence for the listed paths in that direction.
+
+Select Inspect paths and policies to open the path list and ladder. When paths share a decision and differ only by source address, the path list can combine those sources. The reply summary applies to the selected forward path. Expand it to inspect the reply packet sets.
 
 A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic.
 

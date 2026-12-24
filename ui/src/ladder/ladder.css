@@ -735,3 +735,33 @@ button.span-label {
   flex-wrap: wrap;
   max-width: 100%;
 }
+
+.result-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--mark-gap) var(--card-pad);
+}
+
+.reply-summary {
+  flex: 1;
+  min-width: 0;
+}
+
+.reply-summary summary {
+  cursor: pointer;
+}
+
+.reply-summary > .trace-results,
+.reason-group {
+  margin-top: var(--mark-gap);
+  padding-left: var(--card-pad);
+}
+
+.reply-count {
+  margin-left: var(--group-gap);
+}
+
+.policy-evidence {
+  display: block;
+}
