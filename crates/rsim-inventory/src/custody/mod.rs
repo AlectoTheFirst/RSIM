@@ -13,6 +13,8 @@ mod inventory;
 mod release;
 
 pub use envelope::{Credential, Recipient};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use file::fixture_mount;
 #[cfg(target_os = "linux")]
 pub use file::{FileProvider, Mount, OfflineDevice, RecoveredKey};
 pub use inventory::{Dependency, Inventory, Medium, Status};

@@ -391,15 +391,7 @@ impl<'a> Journal<'a> {
         self.head = check;
     }
 
-    pub fn append(&mut self, event: &OfflineEvent) -> Result<Checkpoint> {
-        self.check()?;
-        if event.operation.0 == [0; 16]
-            || event.time_us == 0
-            || event.action == 0
-            || (self.config.namespace == Namespace::Emergency && event.phase == Phase::Verification)
-        {
-            return Err(Error::Invalid);
-        }
+    fn encode_event(event: &OfflineEvent) -> (Vec<u8>, [u8; 32]) {
         let mut payload = Vec::new();
         id(&mut payload, &event.operation.0);
         uint(&mut payload, event.phase as u64);
@@ -413,6 +405,33 @@ impl<'a> Journal<'a> {
         payload.extend(target);
         uint(&mut payload, u64::from(event.reason));
         uint(&mut payload, event.time_us);
+        (payload, context)
+    }
+
+    /// Check existing evidence without appending a missing event during replay.
+    pub(crate) fn recorded(&self, event: &OfflineEvent, position: u64) -> Result<()> {
+        self.check()?;
+        let (payload, _) = Self::encode_event(event);
+        let entry = self
+            .entries
+            .get(&event.operation.0)
+            .ok_or(Error::Integrity)?;
+        if entry.check.position != position || entry.commitment != sha(&payload) || entry.pending {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    pub fn append(&mut self, event: &OfflineEvent) -> Result<Checkpoint> {
+        self.check()?;
+        if event.operation.0 == [0; 16]
+            || event.time_us == 0
+            || event.action == 0
+            || (self.config.namespace == Namespace::Emergency && event.phase == Phase::Verification)
+        {
+            return Err(Error::Invalid);
+        }
+        let (payload, context) = Self::encode_event(event);
         let commitment = sha(&payload);
         let intent = event.phase == Phase::Intent;
         let existing = self.entries.get(&event.operation.0);

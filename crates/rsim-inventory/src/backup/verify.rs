@@ -175,6 +175,12 @@ pub struct VerifiedDump<'a> {
 }
 
 impl VerifiedDump<'_> {
+    pub fn sequence(&self) -> u64 {
+        self.root.sequence
+    }
+    pub fn dump_digest(&self) -> Digest {
+        self.root.dump_digest
+    }
     pub fn marker(&self) -> Digest {
         self.root.marker
     }

@@ -167,7 +167,7 @@ impl Context {
             }
             12 | 14 => ChangeKind::Denial,
             13 => ChangeKind::ReissueEnrollment,
-            15 | 16 => ChangeKind::RecoveryBinding,
+            15 | 16 | 18 => ChangeKind::RecoveryBinding,
             _ => ChangeKind::Grant,
         };
         Ok(Transition {

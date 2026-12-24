@@ -161,7 +161,7 @@ async fn empty_database(mut config: Config, ca: &str) -> (Client, Config) {
 
 pub async fn installation(config: Config, ca: &str) {
     let (admin, config) = empty_database(config, ca).await;
-    let (authority, _ac) = service(&admin, config.clone(), ca, "rsim_authority").await;
+    let (authority, authority_login) = service(&admin, config.clone(), ca, "rsim_authority").await;
     let (writer, _wc) = service(&admin, config.clone(), ca, "rsim_collector").await;
     let store_dir = tempfile::tempdir().unwrap();
     let store = Store::open(&device(&store_dir).path).unwrap();
@@ -487,6 +487,7 @@ pub async fn installation(config: Config, ca: &str) {
         &authority,
         &journal,
         (&store, &proposed, &roots),
+        (&publisher, publication_signer, authority_login.path()),
     )
     .await;
     super::security_b10_e02::claimed_work(&admin, &writer, &fresh).await;

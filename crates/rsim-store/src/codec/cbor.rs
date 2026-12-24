@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) struct Encoder(pub Vec<u8>);
+pub struct Encoder(pub Vec<u8>);
 
 impl Encoder {
     fn argument(&mut self, major: u8, value: u64) {
@@ -57,7 +57,7 @@ impl Encoder {
     }
 }
 
-pub(super) struct Decoder<'a>(&'a [u8]);
+pub struct Decoder<'a>(&'a [u8]);
 
 impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {

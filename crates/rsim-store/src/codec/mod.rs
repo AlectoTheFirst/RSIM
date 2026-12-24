@@ -2,11 +2,12 @@
 //! Key resolution, authority renewal and I/O belong to the caller.
 
 pub mod backup;
-mod cbor;
+pub mod cbor;
 mod graph;
 mod manifest;
 mod object;
 mod observation;
+pub mod rotation;
 mod signed;
 pub mod trust;
 

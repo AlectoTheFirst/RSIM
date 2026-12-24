@@ -119,6 +119,11 @@ impl<'a, 'p> Recovery<'a, 'p> {
         Err(reason)
     }
 
+    /// Last durable entry in this independent recovery or drill stream.
+    pub fn checkpoint(&self) -> audit::Checkpoint {
+        self.audit.checkpoint()
+    }
+
     pub fn approval_message(&self, target: &QueryTarget) -> [u8; 32] {
         let t = self.journal.head();
         hash(&[
@@ -240,6 +245,104 @@ impl<'a, 'p> Recovery<'a, 'p> {
         };
         grant.check(target)?;
         Ok(grant)
+    }
+
+    /// Persist the exact response commitment before the verifier releases
+    /// any result. An expired or superseded capability cannot finish a read.
+    pub async fn verification_outcome(
+        &mut self,
+        permit: &Verification,
+        target: &QueryTarget,
+        status: u16,
+        digest: [u8; 32],
+    ) -> Result<()> {
+        permit.check(target)?;
+        let ctx = self.context().await?;
+        if permit.authority() != ctx.before
+            || permit.isolation() != self.isolation
+            || digest == [0; 32]
+            || !matches!(status, 200 | 403 | 404 | 410 | 429 | 503)
+        {
+            return self.deny(&ctx, 17, Error::Forbidden);
+        }
+        let resource = Digest(hash(&[
+            b"rsim.recovery.outcome.v2\0",
+            &target.digest(),
+            &status.to_be_bytes(),
+            &digest,
+        ]));
+        permit.check(target)?;
+        self.record(
+            &ctx,
+            17,
+            ctx.before.primary.0,
+            resource,
+            audit::Phase::Verification,
+            status,
+        )?;
+        permit.check(target)
+    }
+
+    /// Close the verifier at the approved cut. The journal change cancels all
+    /// outstanding grants, including one issued before the database commit.
+    pub async fn retire_verifier(
+        &mut self,
+        permit: &Verification,
+        token: &str,
+        target: &QueryTarget,
+        answers: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        permit.check(target)?;
+        let fresh = self.verify(token, target).await?;
+        let mut ctx = self.context().await?;
+        if answers == [0; 32]
+            || permit.isolation() != self.isolation
+            || permit.authority() != ctx.before
+            || fresh.authority() != ctx.before
+        {
+            return self.deny(&ctx, 18, Error::Forbidden);
+        }
+        let actor = ctx.before.primary.0;
+        let verifier = proof(&ctx.before.installation.0, token);
+        let change = ctx.transition(18, actor, &[&self.isolation, &target.digest(), &answers])?;
+        permit.check(target)?;
+        fresh.check(target)?;
+        self.record(&ctx, 18, actor, change.change, audit::Phase::Intent, 0)?;
+        self.journal.prepare(change)?;
+        let tx = bounded(&mut ctx.client).await?;
+        tx.query_one(
+            "SELECT public.retire_verifier($1::text::public.installation,$2,$3,$4,$5,$6,$7)",
+            &[
+                &ctx.expected,
+                &&ctx.op.0[..],
+                &&actor[..],
+                &&self.isolation[..],
+                &&verifier[..],
+                &&target.digest()[..],
+                &&change.change.0[..],
+            ],
+        )
+        .await
+        .map_err(lost)?;
+        tx.commit().await.map_err(lost)?;
+        reconcile_identity(self.db, self.journal).await?;
+        self.record(&ctx, 18, actor, change.change, audit::Phase::Completed, 0)?;
+        if permit.check(target).is_ok() || fresh.check(target).is_ok() {
+            return Err(Error::Authority);
+        }
+        match self.verify(token, target).await {
+            Err(Error::Forbidden) => Ok(hash(&[
+                b"rsim.recovery.retired.v2\0",
+                &self.isolation,
+                &target.digest(),
+                &change.operation.0,
+                &change.change.0,
+                &change.successor.authorization.digest.0,
+                &self.checkpoint().digest,
+            ])),
+            Err(e) => Err(e),
+            Ok(_) => Err(Error::Integrity),
+        }
     }
 
     /// The independent owner approves the permanent administrator and the

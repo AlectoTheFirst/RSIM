@@ -16,6 +16,8 @@ pub mod oidc;
 pub mod openapi;
 pub mod problem;
 pub mod qid;
+#[cfg(target_os = "linux")]
+pub mod recovery;
 pub mod saml;
 pub mod scenarios;
 pub mod server;

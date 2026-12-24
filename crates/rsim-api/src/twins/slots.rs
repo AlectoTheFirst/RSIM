@@ -6,13 +6,13 @@ use rsim_inventory::security::Fault;
 use rsim_store::codec::{Reference, Snapshot};
 use std::collections::BTreeSet;
 
-pub(super) struct Slot<T> {
+pub(crate) struct Slot<T> {
     pub name: String,
     pub manifest: Reference,
     pub value: T,
 }
 
-pub(super) struct Slots<T> {
+pub(crate) struct Slots<T> {
     current: Option<Slot<T>>,
     previous: Option<Slot<T>>,
     newest: Option<String>,

@@ -127,6 +127,11 @@ pub async fn export(
         &rsim_store::immutable::StagedGraph,
         &impl rsim_store::immutable::Access,
     ),
+    (publisher, signer, authority_file): (
+        &rsim_inventory::custody::FileProvider,
+        rsim_inventory::custody::KeyRef,
+        &std::path::Path,
+    ),
 ) {
     use super::{
         security_b02_e05::issue,
@@ -151,7 +156,7 @@ pub async fn export(
         )
         .await
         .unwrap();
-    let (backup, _login) = service(admin, config, ca, "rsim_backup").await;
+    let (backup, _login) = service(admin, config.clone(), ca, "rsim_backup").await;
     let private = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let recovery = tempfile::tempdir().unwrap();
@@ -162,6 +167,13 @@ pub async fn export(
     let provider = Arc::new(provision(&private, &[root, sign])());
     let archive = Ed25519KeyPair::generate().unwrap();
     let owner = Ed25519KeyPair::generate().unwrap();
+    admin
+        .execute(
+            "INSERT INTO installation_policy SELECT installation_id,$1 FROM installation",
+            &[&owner.public_key().as_ref()],
+        )
+        .await
+        .unwrap();
     let owner_id = InstanceId([118; 16]);
     let policy = ApprovalPolicy::Owner(Custodian {
         id: owner_id,
@@ -249,6 +261,7 @@ pub async fn export(
         ca: &ca_path,
         passfile: pass.path(),
     };
+    super::security_b14_restore::pending(admin).await;
     let cut = Cut::begin(&backup, bind().await.unwrap(), op(125))
         .await
         .unwrap();
@@ -344,6 +357,15 @@ pub async fn export(
         graph.references().count()
     );
     verified.stream(&mut std::io::sink()).unwrap();
+    super::security_b14_restore::restore(
+        config.clone(),
+        ca,
+        &verified,
+        &owner,
+        (roots, &store, publisher, signer),
+        authority_file,
+    )
+    .await;
     let rows=admin.query("SELECT state, inventory_at_cut, inventory_at_collection, envelope_digest,restore_proof
         FROM recovery_markers JOIN backup_sets USING(installation_id,set_sequence) ORDER BY set_sequence",&[]).await.unwrap();
     assert_eq!(rows.len(), 2);

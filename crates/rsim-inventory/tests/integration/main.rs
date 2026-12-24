@@ -20,6 +20,10 @@ mod security_b10_trust;
 #[cfg(target_os = "linux")]
 mod security_b12_e03;
 mod security_b13_e12;
+#[cfg(target_os = "linux")]
+mod security_b14_restore;
+#[cfg(target_os = "linux")]
+mod security_b17_e10;
 
 async fn tls_client(config: tokio_postgres::Config, ca: &str) -> tokio_postgres::Client {
     let (config, tls) = rsim_inventory::verified_connection(config, Some(ca)).unwrap();

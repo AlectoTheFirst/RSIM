@@ -175,15 +175,31 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "collection_jobs",
         include_str!("../migrations/0031_collection_jobs.sql"),
     ),
-    (
-        32,
-        "backup",
-        include_str!("../migrations/0032_backup.sql"),
-    ),
+    (32, "backup", include_str!("../migrations/0032_backup.sql")),
     (
         33,
         "device_trust",
         include_str!("../migrations/0033_device_trust.sql"),
+    ),
+    (
+        34,
+        "backup_reviews",
+        include_str!("../migrations/0034_backup_reviews.sql"),
+    ),
+    (
+        35,
+        "rotation",
+        include_str!("../migrations/0035_rotation.sql"),
+    ),
+    (
+        36,
+        "restore",
+        include_str!("../migrations/0036_restore.sql"),
+    ),
+    (
+        37,
+        "verifier",
+        include_str!("../migrations/0037_verifier.sql"),
     ),
 ];
 

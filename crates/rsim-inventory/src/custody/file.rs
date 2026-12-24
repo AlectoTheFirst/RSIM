@@ -395,7 +395,7 @@ impl<T: Fn() -> Result<u64>> ReleaseDevice for OfflineDevice<T> {
 }
 
 #[cfg(test)]
-pub(super) fn fixture_mount(path: PathBuf) -> Mount {
+pub(crate) fn fixture_mount(path: PathBuf) -> Mount {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let dir = File::open(&path).unwrap();

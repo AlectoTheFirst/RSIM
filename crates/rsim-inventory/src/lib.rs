@@ -29,6 +29,10 @@ pub mod lease;
 #[cfg(target_os = "linux")]
 pub mod publication;
 #[cfg(target_os = "linux")]
+pub mod recovery;
+#[cfg(target_os = "linux")]
+pub mod rotation;
+#[cfg(target_os = "linux")]
 pub use db::witness;
 pub mod custody;
 mod db;

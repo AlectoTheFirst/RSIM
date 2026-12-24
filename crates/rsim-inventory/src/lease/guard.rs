@@ -141,11 +141,33 @@ impl Lease {
         journal: &mut Journal,
         transition: Transition,
     ) -> Result<CommitGuard> {
+        if self.service() != "rsim_collector" || transition.kind != ChangeKind::DeviceTrust {
+            return Err(Fault::Forbidden);
+        }
+        self.prepare_writer_change(journal, transition)
+    }
+
+    pub(crate) fn prepare_transfer(
+        &self,
+        journal: &mut Journal,
+        transition: Transition,
+    ) -> Result<CommitGuard> {
+        if !matches!(self.service(), "rsim_collector" | "rsim_rotation")
+            || transition.kind != ChangeKind::WriterTransfer
+        {
+            return Err(Fault::Forbidden);
+        }
+        self.prepare_writer_change(journal, transition)
+    }
+
+    fn prepare_writer_change(
+        &self,
+        journal: &mut Journal,
+        transition: Transition,
+    ) -> Result<CommitGuard> {
         self.check()?;
-        if self.service() != "rsim_collector"
-            || self.instance() != self.tuple().writer
+        if self.instance() != self.tuple().writer
             || self.key().purpose != Purpose::Store
-            || transition.kind != ChangeKind::DeviceTrust
             || transition.predecessor != self.tuple()
             || !self.0.changes.same_channel(&journal.changes())
             || journal

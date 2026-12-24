@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 
 #[cfg(test)]
-mod estate;
+pub(crate) mod estate;
 mod gate;
-mod slots;
+pub(crate) mod slots;
 #[cfg(test)]
 mod tests;
 
@@ -86,8 +86,8 @@ pub struct Point {
     pub answer: PathAnswerOut,
 }
 
-struct Ready {
-    slots: Slots<Loaded>,
+pub(crate) struct Ready {
+    pub(crate) slots: Slots<Loaded>,
     descriptor: rsim_store::codec::Digest,
     reopen: Box<dyn Fn() -> Result<StagedGraph> + Send + Sync>,
 }
@@ -95,7 +95,7 @@ struct Ready {
 impl Ready {
     /// The public name can survive a rotation. Bind the pair to the exact
     /// signed publication too, including its registry digest and epochs.
-    fn build(
+    pub(crate) fn build(
         reopen: impl Fn() -> Result<StagedGraph> + Send + Sync + 'static,
         mut load: impl FnMut(Arc<StagedGraph>, u64) -> std::result::Result<Loaded, LoadError>,
     ) -> Result<Self> {
@@ -113,7 +113,7 @@ impl Ready {
         Ok(ready)
     }
 
-    fn verify(&self) -> Result<StagedGraph> {
+    pub(crate) fn verify(&self) -> Result<StagedGraph> {
         let graph = (self.reopen)()?;
         if graph.descriptor().digest() != self.descriptor {
             return Err(Error::Service(Fault::Integrity));
@@ -366,7 +366,7 @@ impl Twins {
 }
 
 impl Slots<Loaded> {
-    fn point(
+    pub(crate) fn point(
         &self,
         graph: &StagedGraph,
         name: Option<&str>,

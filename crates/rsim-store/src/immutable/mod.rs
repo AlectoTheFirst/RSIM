@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 mod files;
 mod graph;
+pub mod rotation;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,7 @@ pub struct StagedGraph {
     identity: (u64, u64),
     references: BTreeMap<ObjectId, Reference>,
     generations: BTreeSet<Digest>,
+    redirects: BTreeMap<ObjectId, codec::rotation::Redirect>,
     snapshots: BTreeMap<u64, (Snapshot, Reference)>,
     contents: BTreeMap<u64, Digest>,
     devices: BTreeMap<u64, BTreeMap<String, Reference>>,

@@ -374,6 +374,17 @@ fn history(tables: Option<(parts::Request, parts::Decoder)>) -> History {
     }
 }
 
+/// Reopen the same signed fixture for the isolated restore verifier.
+pub(crate) fn restored() -> (
+    tempfile::TempDir,
+    Trust,
+    Vec<Digest>,
+    Arc<impl Access + Send + Sync + 'static>,
+) {
+    let h = history(Some(decoder()));
+    (h.dir, h.trust, h.digests, h.grants)
+}
+
 fn controls() -> serde_json::Value {
     serde_json::from_str(include_str!(
         "../../../../deploy/tests/security/fixtures/estate.json"

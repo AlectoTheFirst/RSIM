@@ -101,6 +101,7 @@ pub enum ChangeKind {
     ReissueEnrollment,
     RecoveryBinding,
     DeviceTrust,
+    WriterTransfer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +184,19 @@ impl Transition {
                 }
                 expected.authorization = after.authorization;
             }
+            ChangeKind::WriterTransfer => {
+                if !matches!(before.state, State::Empty | State::Serving)
+                    || !before.enrollment_closed
+                    || !advances(before.authorization, after.authorization)
+                    || before.writer_epoch.checked_add(1) != Some(after.writer_epoch)
+                    || after.writer.0 == [0; 16]
+                {
+                    return Isolate;
+                }
+                expected.writer = after.writer;
+                expected.writer_epoch = after.writer_epoch;
+                expected.authorization = after.authorization;
+            }
             ChangeKind::DeviceTrust => {
                 if !matches!(before.state, State::Empty | State::Serving)
                     || !before.enrollment_closed
@@ -228,7 +242,8 @@ impl Transition {
             | ChangeKind::Publish
             | ChangeKind::ReissueEnrollment
             | ChangeKind::RecoveryBinding
-            | ChangeKind::DeviceTrust => CancelUnderFence,
+            | ChangeKind::DeviceTrust
+            | ChangeKind::WriterTransfer => CancelUnderFence,
         }
     }
 }
@@ -329,6 +344,21 @@ mod tests {
             },
             change: Digest([5; 32]),
         }
+    }
+
+    #[test]
+    fn writer_transfer_demands_fresh_epoch_and_authorization() {
+        use Reconciliation::*;
+        let mut t = prepare();
+        t.kind = ChangeKind::WriterTransfer;
+        assert_eq!(t.reconcile(&t.successor, Some(&t), true), Isolate);
+        t.successor.writer_epoch += 1;
+        assert_eq!(t.reconcile(&t.successor, Some(&t), true), Finalize);
+        t.successor.writer = InstanceId([9; 16]);
+        assert_eq!(t.reconcile(&t.successor, Some(&t), true), Finalize);
+        assert_eq!(t.reconcile(&t.predecessor, None, true), CancelUnderFence);
+        t.successor.authorization = t.predecessor.authorization;
+        assert_eq!(t.reconcile(&t.successor, Some(&t), true), Isolate);
     }
 
     #[test]

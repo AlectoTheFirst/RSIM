@@ -31,6 +31,7 @@ url = "2.5.9"
 webpki-roots = "=1.0.12"
 
 [dev-dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 tempfile = "3"
 rsim-test-support.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }

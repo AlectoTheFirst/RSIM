@@ -131,6 +131,7 @@ impl Store {
             identity: self.identity,
             references: BTreeMap::new(),
             generations: BTreeSet::new(),
+            redirects: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             contents: BTreeMap::new(),
             devices: BTreeMap::new(),
@@ -147,6 +148,13 @@ impl Store {
         };
         walk.registry(root, 0)?;
         walk.history()?;
+        if graph
+            .redirects
+            .values()
+            .any(|r| graph.references.get(&r.current.object) != Some(&r.current))
+        {
+            return Err(Error::Integrity);
+        }
         self.sync()?;
         access.check()?;
         Ok(graph)
@@ -161,6 +169,8 @@ impl Store {
         plaintext_budget: usize,
     ) -> Result<Zeroizing<Vec<u8>>> {
         access.check()?;
+        let resolved = graph.resolve(*reference)?;
+        let reference = &resolved;
         graph.contains(self, reference)?;
         if reference.plaintext_length()? > plaintext_budget {
             return Err(Error::Limit);
@@ -251,6 +261,7 @@ impl<A: Access> Traversal<'_, A> {
         if depth >= MAX_DEPTH {
             return Err(Error::Limit);
         }
+        let r = self.graph.resolve(r)?;
         self.visits = self.visits.checked_sub(1).ok_or(Error::Limit)?;
         // Charge both wire buffers, parsed metadata, the retained index and
         // traversal scratch up front. Repeated links also consume the budget.
@@ -277,6 +288,27 @@ impl<A: Access> Traversal<'_, A> {
             return Err(Error::Integrity);
         }
         let data = self.open(r, depth)?;
+        if codec::rotation::Page::recognizes(&data) {
+            if depth == 0 || self.graph.generations.is_empty() {
+                return Err(Error::Integrity);
+            }
+            let page = codec::rotation::Page::decode(&data, decode_budget(&data))?;
+            for r in page.0 {
+                if self
+                    .graph
+                    .redirects
+                    .last_key_value()
+                    .is_some_and(|(id, _)| id >= &r.original.object)
+                {
+                    return Err(Error::Integrity);
+                }
+                self.graph.redirects.insert(r.original.object, r);
+            }
+            return Ok(());
+        }
+        if !self.graph.redirects.is_empty() {
+            return Err(Error::Integrity);
+        }
         let page = RegistryPage::decode(&data, decode_budget(&data))?;
         if depth > 0 && page.children.is_empty() && page.generations.is_empty() {
             return Err(Error::Integrity);
@@ -483,7 +515,10 @@ impl<A: Access> Traversal<'_, A> {
         for entry in entries {
             entry.reference.require(Purpose::TablePart)?;
             let data = self.open(entry.reference, depth)?;
-            let page = TablePage::decode(&data, decode_budget(&data))?;
+            let mut page = TablePage::decode(&data, decode_budget(&data))?;
+            for part in &mut page.parts {
+                part.reference = self.graph.resolve(part.reference)?;
+            }
             if page.cycle > cycle || entry.name != table_key(&page.table, page.cycle) {
                 return Err(Error::Integrity);
             }
@@ -611,7 +646,10 @@ impl Store {
             .table_reference(cycle, table)
             .ok_or(Error::Integrity)?;
         let data = self.read(graph, access, &r, codec::MAX_PLAINTEXT)?;
-        let page = TablePage::decode(&data, decode_budget(&data))?;
+        let mut page = TablePage::decode(&data, decode_budget(&data))?;
+        for part in &mut page.parts {
+            part.reference = graph.resolve(part.reference)?;
+        }
         if page.cycle != cycle || page.table != table {
             return Err(Error::Integrity);
         }

@@ -280,6 +280,7 @@ impl Journal {
                         | ChangeKind::ReissueEnrollment
                         | ChangeKind::RecoveryBinding
                         | ChangeKind::DeviceTrust
+                        | ChangeKind::WriterTransfer
                 )
             {
                 return Err(Fault::Authority);

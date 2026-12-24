@@ -92,6 +92,7 @@ async fn installation_roles_and_audit_capacity() {
     let admin = {
         drop(admin);
         super::security_b09_e01::installation(config.clone(), &ca).await;
+        super::security_b17_e10::rotation(config.clone(), &ca).await;
         let mut identity = config.clone();
         identity.dbname("postgres");
         let setup = super::tls_client(identity.clone(), &ca).await;
@@ -103,6 +104,19 @@ async fn installation_roles_and_audit_capacity() {
             .batch_execute(
                 "REVOKE ALL ON DATABASE rsim_identity FROM PUBLIC;
             GRANT CONNECT ON DATABASE rsim_identity TO rsim_authority,rsim_grant_admin,rsim_api,
+            rsim_collector,rsim_rotation,rsim_git,rsim_webhook,rsim_backup,rsim_audit,rsim_prune,
+            rsim_restore,rsim_verifier,rsim_converter,rsim_migrator",
+            )
+            .await
+            .unwrap();
+        setup
+            .batch_execute("CREATE DATABASE rsim_verification TEMPLATE rsim_test")
+            .await
+            .unwrap();
+        setup
+            .batch_execute(
+                "REVOKE ALL ON DATABASE rsim_verification FROM PUBLIC;
+            GRANT CONNECT ON DATABASE rsim_verification TO rsim_authority,rsim_grant_admin,rsim_api,
             rsim_collector,rsim_rotation,rsim_git,rsim_webhook,rsim_backup,rsim_audit,rsim_prune,
             rsim_restore,rsim_verifier,rsim_converter,rsim_migrator",
             )
