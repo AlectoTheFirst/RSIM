@@ -339,6 +339,14 @@ impl Db {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn backup_host(&self) -> Option<&str> {
+        match self.config.get_hosts() {
+            [tokio_postgres::config::Host::Tcp(host)] => Some(host),
+            _ => None,
+        }
+    }
+
     /// The same database on a connection of its own.
     pub fn reopen(&self) -> Db {
         Db {

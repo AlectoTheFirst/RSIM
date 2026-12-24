@@ -303,11 +303,28 @@ impl<T: Fn() -> Result<u64>> OfflineDevice<T> {
 
 /// Isolated key jobs install recovered roots on new, private mounts.
 pub struct RecoveredKey {
+    request: ReleaseRequest,
     pin: Pin,
     material: KeyMaterial,
 }
 
 impl RecoveredKey {
+    pub fn request(&self) -> ReleaseRequest {
+        self.request
+    }
+
+    pub(crate) fn backup_generation(
+        &self,
+        set: Digest,
+    ) -> Result<rsim_store::codec::Generation<'_>> {
+        if self.pin.key.purpose != Purpose::Backup || self.request.set != set {
+            return Err(Error::Denied);
+        }
+        self.material
+            .backup_generation(self.pin.key.installation.0, self.pin.key.id)
+            .map_err(|_| Error::Integrity)
+    }
+
     pub fn pin(&self) -> Pin {
         self.pin
     }
@@ -367,6 +384,7 @@ impl<T: Fn() -> Result<u64>> ReleaseDevice for OfflineDevice<T> {
                 return Err(Error::Integrity);
             }
             recovered.push(RecoveredKey {
+                request,
                 pin: record.pin,
                 material,
             });

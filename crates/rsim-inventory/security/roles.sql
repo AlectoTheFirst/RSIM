@@ -61,7 +61,7 @@ BEGIN
     FOREACH r IN ARRAY ARRAY[
         'rsim_authority', 'rsim_grant_admin', 'rsim_api', 'rsim_collector',
         'rsim_rotation', 'rsim_git', 'rsim_webhook', 'rsim_audit', 'rsim_backup',
-        'rsim_prune', 'rsim_restore', 'rsim_verifier', 'rsim_converter'
+        'rsim_prune', 'rsim_dump', 'rsim_restore', 'rsim_verifier', 'rsim_converter'
     ] LOOP
         EXECUTE format('CREATE ROLE %I NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB
             NOCREATEROLE NOREPLICATION NOBYPASSRLS', r);
@@ -71,9 +71,12 @@ BEGIN
         EXECUTE format('ALTER ROLE %I SET synchronous_commit = on', r);
         EXECUTE format('ALTER ROLE %I SET lock_timeout = 2000', r);
         EXECUTE format('ALTER ROLE %I SET idle_in_transaction_session_timeout = 5000', r);
-        IF r NOT IN ('rsim_backup', 'rsim_restore', 'rsim_converter') THEN
+        IF r NOT IN ('rsim_backup', 'rsim_dump', 'rsim_restore', 'rsim_converter') THEN
             EXECUTE format('ALTER ROLE %I SET transaction_timeout = 5000', r);
         END IF;
     END LOOP;
+    -- The supervisor issues a separate short-lived login only for the dump.
+    ALTER ROLE rsim_dump SET default_transaction_read_only = on;
+    ALTER ROLE rsim_dump CONNECTION LIMIT 1;
 END $$;
 COMMIT;

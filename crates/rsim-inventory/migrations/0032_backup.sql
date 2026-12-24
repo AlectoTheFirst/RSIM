@@ -123,6 +123,16 @@ BEGIN
     IF current_user<>'rsim_owner' THEN
         RAISE EXCEPTION 'installation owner required' USING ERRCODE='42501';
     END IF;
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='rsim_dump'
+        AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls OR rolinherit)
+        AND rolconnlimit=1)
+        OR EXISTS (SELECT FROM pg_auth_members WHERE member='rsim_dump'::regrole)
+    THEN RAISE EXCEPTION 'invalid dump role' USING ERRCODE='42501'; END IF;
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO rsim_dump;
+    REVOKE SELECT ON TABLE schema_migrations FROM rsim_dump;
+    GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO rsim_dump;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO rsim_dump;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON SEQUENCES TO rsim_dump;
     ALTER FUNCTION check_backup_fence SET search_path = pg_catalog, public, pg_temp;
     FOR rel IN SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace
         AND relkind='r' AND relowner='rsim_owner'::regrole LOOP

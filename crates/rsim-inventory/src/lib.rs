@@ -17,6 +17,8 @@ pub mod audit;
 #[cfg(target_os = "linux")]
 pub mod authority;
 #[cfg(target_os = "linux")]
+pub mod backup;
+#[cfg(target_os = "linux")]
 pub mod device_trust;
 #[cfg(target_os = "linux")]
 pub mod installation;

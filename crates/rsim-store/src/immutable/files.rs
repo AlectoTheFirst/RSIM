@@ -196,19 +196,97 @@ impl Store {
         payload: &mut [u8],
         wrap: &mut [u8; WRAP_LENGTH],
     ) -> Result<()> {
+        self.read_pair(&|| access.check(), reference, payload, wrap)
+    }
+
+    fn read_pair(
+        &self,
+        check: &impl Fn() -> Result<()>,
+        reference: &Reference,
+        payload: &mut [u8],
+        wrap: &mut [u8; WRAP_LENGTH],
+    ) -> Result<()> {
         reference.plaintext_length()?;
         if payload.len() as u64 != reference.length {
             return Err(Error::Integrity);
         }
-        access.check()?;
+        check()?;
         Self::exact(&mut self.file(&payload_name(reference), false)?, payload)?;
-        access.check()?;
+        check()?;
         Self::exact(&mut self.file(&wrap_name(reference), false)?, wrap)?;
-        access.check()?;
+        check()?;
         if sha256(payload) != reference.digest || sha256(wrap) != reference.wrap_digest {
             return Err(Error::Integrity);
         }
         Ok(())
+    }
+
+    /// Copy an exact, pinned payload and wrap, including later wrap versions.
+    /// The backup caller needs no store decryption capability.
+    pub fn copy_pinned(
+        &self,
+        destination: &Store,
+        graph: &StagedGraph,
+        reference: &Reference,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        graph.contains(self, reference)?;
+        if self.identity == destination.identity {
+            return Err(Error::Conflict);
+        }
+        let mut payload = vec![0; reference.plaintext_length()? + crate::codec::PAYLOAD_OVERHEAD];
+        let mut wrap = [0; WRAP_LENGTH];
+        self.read_pair(check, reference, &mut payload, &mut wrap)?;
+        destination.append(&payload_name(reference), &payload)?;
+        check()?;
+        destination.append(&wrap_name(reference), &wrap)?;
+        destination.read_pair(check, reference, &mut payload, &mut wrap)
+    }
+
+    /// Check exact lengths and both digests before delivering backup ciphertext.
+    pub fn read_backup<T>(
+        &self,
+        reference: &Reference,
+        check: &impl Fn() -> Result<()>,
+        receive: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        use crate::codec::Purpose;
+        if !matches!(
+            reference.purpose,
+            Purpose::BackupManifest | Purpose::BackupChunk
+        ) {
+            return Err(Error::Integrity);
+        }
+        let mut payload = vec![0; reference.plaintext_length()? + crate::codec::PAYLOAD_OVERHEAD];
+        let mut wrap = [0; WRAP_LENGTH];
+        self.read_pair(check, reference, &mut payload, &mut wrap)?;
+        receive(&payload, &wrap)
+    }
+
+    pub fn put_envelope(&self, bytes: &[u8]) -> Result<Digest> {
+        if !(65..=4096).contains(&bytes.len()) {
+            return Err(Error::Integrity);
+        }
+        let digest = sha256(bytes);
+        self.append(&format!("b-{}", crate::Hash(digest)), bytes)?;
+        if self.envelope(digest)? != bytes {
+            return Err(Error::Integrity);
+        }
+        Ok(digest)
+    }
+
+    pub fn envelope(&self, digest: Digest) -> Result<Vec<u8>> {
+        let mut file = self.file(&format!("b-{}", crate::Hash(digest)), false)?;
+        let n = file.metadata().map_err(storage)?.len();
+        if !(65..=4096).contains(&n) {
+            return Err(Error::Integrity);
+        }
+        let mut bytes = vec![0; n as usize];
+        Self::exact(&mut file, &mut bytes)?;
+        if sha256(&bytes) != digest {
+            return Err(Error::Integrity);
+        }
+        Ok(bytes)
     }
 
     pub fn put(&self, sealed: &Sealed) -> Result<()> {

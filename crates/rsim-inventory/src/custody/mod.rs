@@ -176,6 +176,15 @@ impl KeyMaterial {
         Ok(Self(out))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn backup_generation(
+        &self,
+        site: [u8; 16],
+        id: [u8; 32],
+    ) -> rsim_store::codec::Result<rsim_store::codec::Generation<'_>> {
+        rsim_store::codec::Generation::new(site, id, rsim_store::codec::Scope::Backup, &self.0)
+    }
+
     pub fn with_bytes<R>(&self, use_key: impl FnOnce(&[u8; 32]) -> R) -> R {
         use_key(&self.0)
     }
