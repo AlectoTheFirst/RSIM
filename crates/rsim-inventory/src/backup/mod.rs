@@ -4,11 +4,13 @@
 mod archive;
 pub mod channel;
 mod commitment;
+mod confirmation;
 mod export;
 mod schedule;
 mod verify;
 pub use archive::{Archive, Receipt, ReceiptRequest, SealedSet};
 pub use commitment::RecoveryInfo;
+pub use confirmation::Confirmation;
 pub use export::Dump;
 pub use schedule::{Age, Schedule};
 pub use verify::{Package, Retention, SetTrust, VerifiedDump};

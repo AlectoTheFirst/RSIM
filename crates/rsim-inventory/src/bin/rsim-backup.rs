@@ -14,7 +14,7 @@ mod live {
     };
     use rsim_store::immutable::Store;
     use serde::Deserialize;
-    use std::{path::Path, sync::Arc, time::Duration};
+    use std::{path::Path, sync::Arc};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixStream,
@@ -37,6 +37,17 @@ mod live {
         decision: [u8; 16],
         outcome: [u8; 16],
     }
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Job {
+        Copy(Settings),
+        Confirm {
+            confirm: Settings,
+            pin: [u8; 16],
+            receipt: Box<backup::Confirmation>,
+        },
+    }
+
     fn lost<T>(_: T) -> Fault {
         Fault::Authority
     }
@@ -45,7 +56,14 @@ mod live {
     pub async fn run() -> Result<(), Fault> {
         let p = pilot::role("backup")?;
         let db = pilot::database(&p)?;
-        let c: Settings = serde_json::from_value(p.settings).map_err(lost)?;
+        let (c, pending) = match serde_json::from_value(p.settings).map_err(lost)? {
+            Job::Copy(settings) => (settings, None),
+            Job::Confirm {
+                confirm,
+                pin,
+                receipt,
+            } => (confirm, Some((pin, receipt))),
+        };
         let endpoint = &c.endpoint;
         if c.manifest.site != endpoint.site
             || c.mount.path != Path::new("/run/rsim/keys")
@@ -99,19 +117,7 @@ mod live {
         .await?;
         let signer =
             acquire_lease(&db, &journal, provider.clone(), watchdog, request(signing)).await?;
-        let pin = pin_publication(
-            &db,
-            &lease,
-            PinKind::Backup,
-            Selector::Current,
-            c.manifest.trust(),
-        )
-        .await?;
-        let source = Store::open(Path::new("/var/lib/rsim/store")).map_err(lost)?;
         let store = Store::open(Path::new("/var/lib/rsim/archive")).map_err(lost)?;
-        let inventory = backup::channel::receive(&source, &pin).await?;
-        c.manifest
-            .copy_bootstrap(&source, &store, || lease.check())?;
         let recipient = Recipient::new(
             KeyRef {
                 installation: site,
@@ -130,6 +136,23 @@ mod live {
             signer: &provider,
             archive_key: c.archive_key,
         };
+        if let Some((pin, receipt)) = pending {
+            receipt.record(&db, &target, &lease, pin).await?;
+            println!("original copy confirmed");
+            return Ok(());
+        }
+        let pin = pin_publication(
+            &db,
+            &lease,
+            PinKind::Backup,
+            Selector::Current,
+            c.manifest.trust(),
+        )
+        .await?;
+        let source = Store::open(Path::new("/var/lib/rsim/store")).map_err(lost)?;
+        let inventory = backup::channel::receive(&source, &pin).await?;
+        c.manifest
+            .copy_bootstrap(&source, &store, || lease.check())?;
         let op = Operation {
             id: OperationId(c.operation),
             decision: c.decision,
@@ -179,9 +202,15 @@ mod live {
                 .map_err(lost)?;
             Ok::<_, Fault>(receipt)
         };
-        let receipt = tokio::time::timeout(lease.remaining()?.min(Duration::from_secs(5)), receive)
-            .await
-            .map_err(lost)??;
+        // The archive copies and synchronizes every object before signing.
+        // Remain bounded by both grants, including cancellation during I/O.
+        let budget = lease.remaining()?.min(signer.remaining()?);
+        let receipt = tokio::select! {
+            _ = lease.cancelled() => return Err(Fault::Authority),
+            _ = signer.cancelled() => return Err(Fault::Authority),
+            reply = tokio::time::timeout(budget, receive) => reply,
+        }
+        .map_err(lost)??;
         signer.check()?;
         set.record_copy(&db, &receipt).await?;
         println!("copy recorded for set {}", set.sequence());

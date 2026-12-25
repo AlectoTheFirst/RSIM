@@ -44,9 +44,18 @@ impl ReceiptRequest {
 
 impl<'a> Package<'a> {
     pub fn authenticate(store: &'a Store, trust: &SetTrust, receipt: &Receipt) -> Result<Self> {
+        Ok(Self::with_proof(store, trust, receipt)?.0)
+    }
+
+    pub(super) fn with_proof(
+        store: &'a Store,
+        trust: &SetTrust,
+        receipt: &Receipt,
+    ) -> Result<(Self, Digest)> {
         let package = Self::signed(store, trust)?;
-        ReceiptRequest::new(package.escrow(), trust.digest).verify(trust.archive_key, receipt)?;
-        Ok(package)
+        let proof = ReceiptRequest::new(package.escrow(), trust.digest)
+            .verify(trust.archive_key, receipt)?;
+        Ok((package, proof))
     }
 
     fn signed(store: &'a Store, trust: &SetTrust) -> Result<Self> {

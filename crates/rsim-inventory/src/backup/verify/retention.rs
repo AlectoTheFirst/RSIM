@@ -107,13 +107,31 @@ impl Retention {
 
     /// Check the commitments against the exact copy and its independently held receipts.
     pub fn recovery_receipt(&self) -> Result<(Digest, Receipt, RecoveryInfo)> {
+        let (digest, receipt, info, _) = self.retained()?;
+        Ok((digest, receipt, info))
+    }
+
+    /// Return the original signed commitment. A summary alone cannot be
+    /// presented to the backup role as proof that the archive replied.
+    pub fn confirmation(&self) -> Result<Confirmation> {
+        let (digest, receipt, _, commitment) = self.retained()?;
+        Ok(Confirmation {
+            sequence: self.sequence,
+            digest,
+            set: receipt.set.to_vec(),
+            escrow: receipt.escrow.to_vec(),
+            commitment,
+        })
+    }
+
+    fn retained(&self) -> Result<(Digest, Receipt, RecoveryInfo, Vec<u8>)> {
         let (digest, receipt) = self.receipt()?;
         let receipts: Mount = self.receipts.clone().into();
         let signed = receipts
             .retained_record(b"backup-import", &self.key())
             .map_err(invalid)?
             .ok_or(Fault::Integrity)?;
-        Ok((digest, receipt, self.verify_info(digest, &signed)?))
+        Ok((digest, receipt, self.verify_info(digest, &signed)?, signed))
     }
 
     pub fn receive_signed(

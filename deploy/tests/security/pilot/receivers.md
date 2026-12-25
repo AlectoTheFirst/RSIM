@@ -25,6 +25,18 @@ The receiver verifies the signed publication, registry, set and requested receip
 
 Run `rsim-receive receipt` with the same configuration to read the verified digest and release evidence from the retained copy. Keep the output on the private operator channel. Copy `import.marker`, `import.dump` and `import.length` into both restore targets. The `release` object provides the two signatures for the [custodian request](operator.md). It contains no custodian approval.
 
+### Confirm a copy after a lost reply
+
+Keep the original staging files, durable pin, receiver destination and both receipt records. Check the original operation, installation, graph, holder, marker and sequence against the independent record and the primary. If the set is already copied, compare the envelope and receipt digests. Stop on any mismatch.
+
+For a matching set still in `copying`, run `rsim-receive confirmation --config` with the original receiver settings file. This reads back the sealed set and returns its signed import commitment and both archive signatures. Keep the output on the private operator channel. Prepare a new signed backup profile with exactly three settings fields.
+
+- Set `confirm` to the original backup settings, with the current endpoint and measured key mount.
+- Set `pin` to the original 16-byte backup pin ID from the matching export.
+- Set `receipt` to the returned confirmation object.
+
+Run the backup role once under fresh grants. It verifies the original signed envelope, both receipts and the commitment to the current graph. The primary matches the existing pin, holder, sequence and marker in a single transaction. No reader, dump login, new export or archive listener is needed. Verify that only the original row changed to `copied`. Retain the pin through isolated verification.
+
 ## Audit
 
 Set `role.kind` to `audit`, `role.site` to the installation ID and `role.mount` to a private 0700 retention directory. The receiver checks the installation, event format, lane position and event ID. A retry of the same event returns the same signed receipt. A changed event, a gap or an unretained heartbeat position stops delivery. Retain the directory across restarts. On the live worker connect `control/delivery.sock` to this receiver.

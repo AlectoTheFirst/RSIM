@@ -32,6 +32,7 @@ struct Args {
 enum Action {
     Serve,
     Receipt,
+    Confirmation,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +150,12 @@ pub(super) fn run() -> Option<()> {
     let cfg: Settings = serde_json::from_slice(&pilot::credential(&args.config).ok()?).ok()?;
     match args.command {
         Action::Serve => cfg.serve(),
+        Action::Confirmation => {
+            let Role::Backup { set } = cfg.role else {
+                return None;
+            };
+            serde_json::to_writer(std::io::stdout().lock(), &set.confirmation().ok()?).ok()
+        }
         Action::Receipt => {
             let document = match cfg.role {
                 Role::Backup { set } => {

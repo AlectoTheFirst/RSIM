@@ -68,7 +68,28 @@ impl SealedSet {
     /// active lease or the pinned marker leaves the attempt incomplete.
     pub async fn record_copy(&self, db: &Db, receipt: &Receipt) -> Result<()> {
         let proof = self.request.verify(self.key, receipt)?;
-        let lease = self.pin.lease();
+        CopyRecord {
+            sequence: self.sequence,
+            pin: self.pin.pin_id(),
+            marker: self.marker,
+            digest: self.digest,
+            proof,
+        }
+        .record(db, self.pin.lease())
+        .await
+    }
+}
+
+pub(super) struct CopyRecord {
+    pub sequence: i64,
+    pub pin: [u8; 16],
+    pub marker: Digest,
+    pub digest: Digest,
+    pub proof: Digest,
+}
+
+impl CopyRecord {
+    pub async fn record(&self, db: &Db, lease: &Lease) -> Result<()> {
         lease.check()?;
         let claim = async {
             let client = connect(db).await?;
@@ -82,8 +103,8 @@ impl SealedSet {
             client.query_one(
                 "SELECT public.record_copy($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
                 &[&row,&&lease.lease_id()[..],&&lease.instance().0[..],&&lease.boot().0[..],
-                  &&key.id[..],&version,&self.sequence,&&self.pin.pin_id()[..],&&self.marker[..],
-                  &&self.digest[..],&&proof[..]]
+                  &&key.id[..],&version,&self.sequence,&&self.pin[..],&&self.marker[..],
+                  &&self.digest[..],&&self.proof[..]]
             ).await.map_err(unavailable)?;
             lease.check()?;
             client.batch_execute("COMMIT").await.map_err(unavailable)?;

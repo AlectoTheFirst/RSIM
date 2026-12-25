@@ -72,3 +72,39 @@ impl RecoveryInfo {
         Ok(info)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn retained_confirmation_binds_the_original_copy() {
+        let signer = Ed25519KeyPair::generate().unwrap();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let site = [7; 16];
+        let set = [6; 32];
+        let graph = [5; 32];
+        let mut signed = [[4; 32].as_slice(), &[3; 32], &4096u64.to_be_bytes()].concat();
+        let signature = signer.sign(&RecoveryInfo::message(site, 1, set, graph, &signed));
+        signed.extend_from_slice(signature.as_ref());
+        let check = |raw: &[u8], site, seq, set, graph| {
+            RecoveryInfo::verify(raw, key, site, seq, set, graph)
+        };
+        let info = check(&signed, site, 1, set, graph).unwrap();
+        assert_eq!(
+            (info.marker, info.dump, info.length),
+            ([4; 32], [3; 32], 4096)
+        );
+        assert!(check(&signed[..72], site, 1, set, graph).is_err());
+        assert!(check(&signed, [8; 16], 1, set, graph).is_err());
+        assert!(check(&signed, site, 2, set, graph).is_err());
+        assert!(check(&signed, site, 1, [9; 32], graph).is_err());
+        assert!(check(&signed, site, 1, set, [9; 32]).is_err());
+        for pos in [0, 32, 71, 72] {
+            let mut changed = signed.clone();
+            changed[pos] ^= 1;
+            assert!(check(&changed, site, 1, set, graph).is_err());
+        }
+    }
+}
