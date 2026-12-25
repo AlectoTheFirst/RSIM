@@ -42,6 +42,9 @@ impl Database {
             ALTER ROLE rsim_rotation NOLOGIN;
             ALTER ROLE rsim_dump NOLOGIN;
             ALTER ROLE rsim_backup NOLOGIN;
+            ALTER ROLE rsim_git NOLOGIN;
+            ALTER ROLE rsim_webhook NOLOGIN;
+            ALTER ROLE rsim_audit NOLOGIN;
             GRANT CONNECT ON DATABASE {name} TO rsim_authority,rsim_grant_admin,rsim_api,
             rsim_collector,rsim_rotation,rsim_git,rsim_webhook,rsim_backup,rsim_audit,rsim_prune,
             rsim_dump,rsim_restore,rsim_verifier,rsim_converter,rsim_migrator;

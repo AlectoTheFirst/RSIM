@@ -1,8 +1,10 @@
 //! A single empty installation across setup, trust, collection, HTTPS reads,
 //! cold reopen and logout. Run only on the dedicated role fixture.
+mod activity;
 mod archive;
 mod client;
 mod destination;
+mod drill;
 mod recording;
 mod replacement;
 mod rotation;
@@ -299,6 +301,16 @@ async fn authenticated_cycles() {
     backup.authenticate(&offline);
     let stage = replacement::Replacement::stage(&backup, &mut offline);
     let database = destination::Database::new(&stage).await;
+    let mut observer = activity::Observer::start(&database.admin).await;
+    let plan = drill::plan(&stage, &estate, &observer, &owner.second);
     let restored = stage.recover(&backup, &offline, &owner.key, &database);
     database.verify(&restored, &stage).await;
+    drill::Drill {
+        stage: &stage,
+        database: &database,
+        restored: &restored,
+        plan: &plan,
+    }
+    .verify(&mut offline, &owner.key, &mut observer, &before)
+    .await;
 }

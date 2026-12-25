@@ -7,7 +7,7 @@ mod gate;
 #[cfg(target_os = "linux")]
 mod isolated;
 #[cfg(target_os = "linux")]
-pub use isolated::{IsolationMonitor, verify_remote};
+pub use isolated::{IsolationMonitor, verify_remote, verify_runtime};
 #[cfg(target_os = "linux")]
 mod witness;
 #[cfg(target_os = "linux")]

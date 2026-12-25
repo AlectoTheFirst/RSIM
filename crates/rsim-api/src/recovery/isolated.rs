@@ -45,9 +45,48 @@ pub async fn verify_remote(
     scope: ReaderScope,
     monitor: &mut impl Monitor,
 ) -> Result<Evidence> {
-    run(
+    batch(
         &mut Session::Remote(link),
         "",
+        plan,
+        runtime,
+        scope,
+        monitor,
+    )
+    .await
+}
+
+/// Run the same signed batch under a local recovery authority.
+pub async fn verify_runtime(
+    control: &mut Recovery<'_, '_>,
+    token: &str,
+    plan: &Plan,
+    runtime: &Runtime,
+    scope: ReaderScope,
+    monitor: &mut impl Monitor,
+) -> Result<Evidence> {
+    batch(
+        &mut Session::Local(control),
+        token,
+        plan,
+        runtime,
+        scope,
+        monitor,
+    )
+    .await
+}
+
+async fn batch(
+    session: &mut Session<'_, '_, '_>,
+    token: &str,
+    plan: &Plan,
+    runtime: &Runtime,
+    scope: ReaderScope,
+    monitor: &mut impl Monitor,
+) -> Result<Evidence> {
+    run(
+        session,
+        token,
         plan,
         scope,
         |permit| {

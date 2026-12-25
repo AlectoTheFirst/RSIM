@@ -106,7 +106,7 @@ impl Api {
         body: Value,
         cookie: Option<&str>,
         expected: u16,
-    ) -> (Option<String>, Value) {
+    ) -> (Option<String>, Value, [u8; 32]) {
         let addr = self.listener.local_addr().unwrap();
         let server = async {
             let (stream, _) = self.listener.accept().await.unwrap();
@@ -161,7 +161,7 @@ impl Api {
             } else {
                 serde_json::from_slice(&bytes).unwrap()
             };
-            (returned, data)
+            (returned, data, sha256(&bytes))
         };
         tokio::join!(server, client).1
     }
@@ -222,12 +222,13 @@ impl Api {
         let current = rows.last().map(name);
         let previous = rows.iter().rev().nth(1).map(name);
         let cookie = Some(cookie);
-        let (_, status) = self.request("twins/status", Value::Null, cookie, 200).await;
+        let (_, status, status_digest) =
+            self.request("twins/status", Value::Null, cookie, 200).await;
         assert_eq!(
             status,
             json!({"current":current,"previous":previous,"newest":current,"stale":false})
         );
-        let mut commitments = vec![sha256(&serde_json::to_vec(&status).unwrap())];
+        let mut commitments = vec![status_digest];
         if count == 0 {
             self.request("twins/query", json!({"query":estate["query"]}), cookie, 404)
                 .await;
@@ -239,7 +240,7 @@ impl Api {
                     query["destination.ip"] = estate["neighbor"]["destination.ip"].clone();
                 }
                 let body = json!({"query":query,"snapshot":name(row)});
-                let (_, point) = self.request("twins/query", body, cookie, 200).await;
+                let (_, point, point_digest) = self.request("twins/query", body, cookie, 200).await;
                 assert_eq!(point["served"], name(row));
                 assert_eq!(point["stale"], false);
                 let branches = point["answer"]["answer"]["branches"].as_array().unwrap();
@@ -266,7 +267,7 @@ impl Api {
                         })
                     }));
                 }
-                commitments.push(sha256(&serde_json::to_vec(&point).unwrap()));
+                commitments.push(point_digest);
             }
         }
         commitments
