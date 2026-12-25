@@ -33,6 +33,7 @@ services:
       - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/api/tls", target: /run/rsim/tls}
       - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/live/copy", target: /run/rsim/copy, read_only: false}
   collector:
+    healthcheck: {disable: true}
     volumes:
       - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/live/collector/device", target: /run/rsim/device}
   rotation:

@@ -107,13 +107,14 @@ struct Control<'a> {
 
 impl Approvals {
     pub async fn apply(&self, db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Vec<u8>> {
-        let mut input = Decoder::new(bytes).map_err(lost)?;
-        input.record(74, 6).map_err(lost)?;
-        let payload = input.bytes(8192).map_err(lost)?;
-        let signature = input.fixed().map_err(lost)?;
-        let second = input.bytes(64).map_err(lost)?;
-        let password = std::str::from_utf8(input.bytes(4096).map_err(lost)?).map_err(lost)?;
-        input.finish().map_err(lost)?;
+        let mut input = Decoder::new(bytes).map_err(|_| Error::Forbidden)?;
+        input.record(74, 6).map_err(|_| Error::Forbidden)?;
+        let payload = input.bytes(8192).map_err(|_| Error::Forbidden)?;
+        let signature = input.fixed().map_err(|_| Error::Forbidden)?;
+        let second = input.bytes(64).map_err(|_| Error::Forbidden)?;
+        let password = std::str::from_utf8(input.bytes(4096).map_err(|_| Error::Forbidden)?)
+            .map_err(|_| Error::Forbidden)?;
+        input.finish().map_err(|_| Error::Forbidden)?;
         let message = [b"rsim.pilot.approval.v1\0".as_slice(), payload].concat();
         if self.owner == [0; 32] {
             return Err(Error::Forbidden);
@@ -217,7 +218,10 @@ impl Approvals {
                 verify_approval(
                     custody.archive,
                     &record.receipt_message(),
-                    receipt.as_slice().try_into().map_err(lost)?,
+                    receipt
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Forbidden)?,
                 )?;
                 extended = Some(Control {
                     kind: "register",
@@ -287,7 +291,14 @@ impl Approvals {
                     &request.expires.to_be_bytes(),
                     action.as_bytes(),
                 ]);
-                verify_approval(key, &data, witness.as_slice().try_into().map_err(lost)?)?;
+                verify_approval(
+                    key,
+                    &data,
+                    witness
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Forbidden)?,
+                )?;
                 let mut fields: Vec<&[u8]> = vec![marker, envelope, receipt, evidence];
                 if let Some(id) = drill {
                     fields.push(id);
@@ -352,7 +363,11 @@ impl Approvals {
                     {
                         return Err(Error::Forbidden);
                     }
-                    verify_approval(self.second, &message, second.try_into().map_err(lost)?)?;
+                    verify_approval(
+                        self.second,
+                        &message,
+                        second.try_into().map_err(|_| Error::Forbidden)?,
+                    )?;
                     co = Some(approver.as_slice());
                     12
                 } else {
@@ -370,7 +385,11 @@ impl Approvals {
             {
                 return Err(Error::Forbidden);
             }
-            verify_approval(self.second, &message, second.try_into().map_err(lost)?)?;
+            verify_approval(
+                self.second,
+                &message,
+                second.try_into().map_err(|_| Error::Forbidden)?,
+            )?;
         } else if co.is_none() && !second.is_empty() {
             return Err(Error::Forbidden);
         }

@@ -13,7 +13,13 @@ mod client {
     };
     use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
     use serde::Deserialize;
-    use std::{net::TcpStream, os::unix::net::UnixStream, sync::Arc, time::Duration};
+    use std::{
+        io::ErrorKind,
+        net::{SocketAddr, TcpStream},
+        os::unix::net::UnixStream,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
     use zeroize::Zeroizing;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -23,6 +29,33 @@ mod client {
         authority_uid: u32,
         witness_uid: u32,
         witness: [u8; 32],
+    }
+
+    // A Job can start before the private Service has a ready endpoint.
+    // Retry only TCP setup. A TLS exchange or credential is never replayed.
+    fn connect(
+        address: SocketAddr,
+        plan: &rsim_api::recovery::Plan,
+        until: u64,
+    ) -> Result<TcpStream> {
+        let start = Instant::now();
+        let budget = Duration::from_secs(30);
+        while let Some(left) = budget.checked_sub(start.elapsed()) {
+            check_window(plan, until)?;
+            match TcpStream::connect_timeout(&address, left.min(Duration::from_secs(3))) {
+                Ok(stream) => return Ok(stream),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(250))
+                }
+                Err(_) => return Err(Fault::Authority),
+            }
+        }
+        Err(Fault::Authority)
     }
 
     fn local(path: &str, uid: u32) -> Result<UnixStream> {
@@ -66,8 +99,7 @@ mod client {
             .map_err(lost)?;
         tls.resumption = rustls::client::Resumption::disabled();
         tls.alpn_protocols = vec![PROTOCOL.to_vec()];
-        let mut socket = TcpStream::connect_timeout(&cfg.endpoint.address, Duration::from_secs(3))
-            .map_err(lost)?;
+        let mut socket = connect(cfg.endpoint.address, &identity.plan, profile.until)?;
         limit(&socket, 5)?;
         let name = ServerName::try_from(cfg.server_name).map_err(lost)?;
         let mut conn = ClientConnection::new(Arc::new(tls), name).map_err(lost)?;
@@ -77,6 +109,10 @@ mod client {
         limit(&socket, 65)?;
         let mut wire = StreamOwned::new(conn, socket);
         {
+            check_window(&identity.plan, profile.until)?;
+            if pilot::role("verifier")?.deployment != profile.deployment {
+                return Err(Fault::Authority);
+            }
             let mut issuer = local("/run/rsim/client/credential.sock", cfg.authority_uid)?;
             write_frame(&mut issuer, &identity.plan.digest())?;
             let token = channel::read(&mut issuer)?;

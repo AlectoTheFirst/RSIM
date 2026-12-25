@@ -1,6 +1,6 @@
 {{- define "rsim.container" -}}
 {{- $v := .root.Values -}}
-{{- $server := and .grant.server (has .role (list "api" "webhook" "verify-api")) -}}
+{{- $listener := has .role (list "api" "webhook" "verify-api") -}}
 name: {{ ternary "preflight" .role .init }}
 image: {{ index $v.images .role | quote }}
 imagePullPolicy: IfNotPresent
@@ -53,11 +53,11 @@ volumeMounts:
     mountPath: {{ $m.path }}
     readOnly: {{ or $.init $m.ro }}
   {{- end }}
-{{- if and $server (not .init) }}
+{{- if and $listener (not .init) }}
 ports:
   - { name: https, containerPort: 8787, protocol: TCP }
 {{- end }}
-{{- if and .grant.server (not .init) }}
+{{- if and (or .grant.server $listener) (not .init) }}
 readinessProbe:
   exec:
     command: ["/usr/local/bin/rsim-pilot", "ready", "--role", {{ .role | quote }}, "--profile", "/etc/rsim/profile.json"]

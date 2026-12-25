@@ -107,6 +107,11 @@ jobs:
           set -euo pipefail
           cargo test --locked -p rsim-inventory --test integration security_b02_e05:: -- --ignored --nocapture | tee "$RUNNER_TEMP/role-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/role-test.log"
+      - name: Verify pilot approvals and replacement on an isolated database
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration pilot_controls::owner_approvals_and_replacement -- --ignored --exact | tee "$RUNNER_TEMP/pilot-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/pilot-test.log"
       - name: Exercise protected collection with the installed decoder
         run: |
           set -euo pipefail
@@ -241,6 +246,7 @@ jobs:
       - name: Check role isolation and refusal cases
         run: |
           ruby deploy/tests/security/helm/check.rb
+          ruby deploy/tests/security/pilot/check.rb
           python3 -B deploy/tests/security/compose/check.py
           bash deploy/tests/security/compose/tls.sh
 

@@ -45,9 +45,8 @@ mod server {
             .endpoint
             .identity("/run/rsim/tls", "/run/rsim/control/plan.cbor")?;
         let c = identity.plan.controls();
-        if c.installation != cfg.graph.site
-            || c.expires_us > profile.until.saturating_mul(1_000_000)
-        {
+        check_window(&identity.plan, profile.until)?;
+        if c.installation != cfg.graph.site {
             return Err(Fault::Forbidden);
         }
         let scope = ReaderScope {
@@ -79,7 +78,18 @@ mod server {
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         tls.alpn_protocols = vec![PROTOCOL.to_vec()];
         let listener = TcpListener::bind(cfg.endpoint.address).map_err(lost)?;
-        let (mut socket, _) = listener.accept().map_err(lost)?;
+        listener.set_nonblocking(true).map_err(lost)?;
+        let mut socket = loop {
+            check_window(&identity.plan, profile.until)?;
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(_) => return Err(Fault::Authority),
+            }
+        };
+        socket.set_nonblocking(false).map_err(lost)?;
         drop(listener);
         limit(&socket, 5)?;
         let mut conn = ServerConnection::new(Arc::new(tls)).map_err(lost)?;
@@ -92,6 +102,7 @@ mod server {
             return Err(Fault::Forbidden);
         }
         let token = std::str::from_utf8(&request[32..]).map_err(lost)?;
+        check_window(&identity.plan, profile.until)?;
         let mut link = Link::open(
             db,
             cfg.authority_uid,

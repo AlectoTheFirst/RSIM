@@ -5,6 +5,8 @@ mod pins;
 mod scopes;
 mod sites;
 
+#[cfg(target_os = "linux")]
+mod pilot_controls;
 mod security_b02_e05;
 #[cfg(target_os = "linux")]
 mod security_b03_e01;

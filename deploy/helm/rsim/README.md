@@ -6,6 +6,7 @@ Run the static checks from the repository root with Helm and Ruby.
 
 ```sh
 ruby deploy/tests/security/helm/check.rb
+ruby deploy/tests/security/pilot/check.rb
 ```
 
 The check lints and renders the three profiles and isolated jobs. It checks each pod, network policy and mount against an independent role list. The check cannot measure live storage fencing, certificate validity or network enforcement.
@@ -36,3 +37,9 @@ Start a fresh installation with explicit `migrator` and `grant-admin` operations
 Use a separate release and a fresh approval for each job. The jobs have one attempt and a deadline. Use `backup` for an approved cut and `git` for an approved sync. Use the recovery zone for `key-release`, `restore` and `verify` and the conversion zone for `converter`. Verification exposes only the isolated API to its verifier. Reserve the private service address and issue the certificate for `verify-api.rsim.invalid`. Stop and fence the verification deployment after the check.
 
 Before migration, rotation, pruning or failover, stop collection, drain work and fence the old writer at the host and storage controller. Verify detachment and the independent journal before changing the approved node or writer epoch. Reconcile interrupted operations by ID. Start exactly one approved writer and test denial of the old lease before reopening. A Helm rollback cannot restore the database, graph or authority. Keep the installation isolated if the committed state cannot be proved.
+
+## Isolated pilot jobs
+
+Set `pilot: true`, leave `devices` empty and supply only recorded replies on the collector's read-only device claim. Keep `collector: false` on the service release. For each approved cycle, use a fresh release with `operation: collect` and the pinned collector image. Wait for the previous writer to finish and fence it before the next dispatch. API, collector, audit and maintenance pods use private host sockets for the authority and external receivers. Their only IP destination is the database.
+
+With `operation: verify`, both the reader and verifier run as single-attempt Jobs. The reader keeps its readiness probe and private Service. The verifier waits up to 30 seconds for TCP startup within the signed plan window. Once connected, any failure ends the attempt. Confirm both Jobs completed, the verifier was retired and the witness retained the receipt before removing the release.

@@ -8,7 +8,7 @@
   ],
   "properties": {
     "pilot": { "type": "boolean" },
-    "operation": { "enum": ["serve", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
+    "operation": { "enum": ["serve", "collect", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
     "zone": { "enum": ["live", "recovery", "conversion"] },
     "installation": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$" },
     "profile": { "enum": ["standard", "development", "demo"] },

@@ -33,6 +33,8 @@ labels:
   {{- $roles = list "api" "audit" -}}
   {{- if .Values.collector }}{{ $roles = append $roles "collector" }}{{ end -}}
   {{- if .Values.webhook }}{{ $roles = append $roles "webhook" }}{{ end -}}
+{{- else if eq .Values.operation "collect" -}}
+  {{- $roles = list "collector" -}}
 {{- else if eq .Values.operation "verify" -}}
   {{- $roles = list "verify-api" "verifier" -}}
 {{- end -}}
@@ -42,9 +44,14 @@ labels:
 {{- define "rsim.context" -}}
 {{- $root := .root -}}
 {{- $grant := index (include "rsim.grants" $root | fromYaml) .role -}}
-{{- if and $root.Values.pilot (eq .role "collector") -}}
-  {{- $_ := set $grant "server" false -}}
-  {{- $_ := set $grant "targets" (list "database" "authority") -}}
+{{- if $root.Values.pilot -}}
+  {{- if has .role (list "collector" "verify-api") -}}
+    {{- $_ := set $grant "server" false -}}
+  {{- end -}}
+  {{/* The pilot uses host sockets for authority and delivery. */}}
+  {{- if $grant.db -}}
+    {{- $_ := set $grant "targets" (list "database") -}}
+  {{- end -}}
 {{- end -}}
 {{- $name := printf "%s-%s" (include "rsim.fullname" $root) .role -}}
 {{- $site := printf "%s-%s" $root.Values.installation $root.Values.zone -}}
@@ -56,7 +63,13 @@ labels:
 {{- if or (gt (len .Release.Name) 48) (contains "." .Release.Name) -}}
   {{- fail "The release name must be a DNS label of at most 48 characters." -}}
 {{- end -}}
-{{- $ops := dict "live" (list "serve" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- $ops := dict "live" (list "serve" "collect" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- if and (eq $v.operation "collect") (or (not $v.pilot) $v.collector) -}}
+  {{- fail "Use collect only for a separate pilot job with the service collector disabled." -}}
+{{- end -}}
+{{- if and $v.pilot (or $v.devices $v.git $v.webhook (has $v.operation (list "git" "demo-seed" "prune" "converter"))) -}}
+  {{- fail "Use recorded device replies and supported roles only in the isolated pilot." -}}
+{{- end -}}
 {{- if not (has $v.operation (index $ops $v.zone)) -}}
   {{- fail "The operation requires its own isolation zone." -}}
 {{- end -}}
@@ -107,13 +120,13 @@ labels:
 {{- range $v.evidence -}}
   {{- if regexMatch "^sha256:0+$" . }}{{ fail "Supply the signed evidence digest." }}{{ end -}}
 {{- end -}}
-{{- $grants := include "rsim.grants" . | fromYaml -}}
 {{- range $role := include "rsim.roles" . | fromJsonArray -}}
   {{- $image := index $v.images $role -}}
   {{- if or (not $image) (regexMatch "@sha256:0+$" $image) -}}
     {{- fail (printf "Pin the %s image by digest." $role) -}}
   {{- end -}}
-  {{- range $target := (index $grants $role).targets -}}
+  {{- $ctx := include "rsim.context" (dict "root" $ "role" $role) | fromJson -}}
+  {{- range $target := $ctx.grant.targets -}}
     {{- if and (ne $target "verify-api") (not (index $v $target)) -}}
       {{- fail (printf "The %s role requires a %s destination." $role $target) -}}
     {{- end -}}

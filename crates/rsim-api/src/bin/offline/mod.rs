@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::{
     net::{SocketAddr, TcpStream},
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub type Result<T> = std::result::Result<T, Fault>;
@@ -32,6 +32,20 @@ pub struct Identity {
     pub certs: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
     pub plan: Plan,
+}
+
+pub fn check_window(plan: &Plan, until: u64) -> Result<()> {
+    let c = plan.controls();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(lost)?
+        .as_micros();
+    if c.expires_us > until.saturating_mul(1_000_000)
+        || !(u128::from(c.not_before_us)..u128::from(c.expires_us)).contains(&now)
+    {
+        return Err(Fault::Forbidden);
+    }
+    Ok(())
 }
 
 impl Endpoint {
