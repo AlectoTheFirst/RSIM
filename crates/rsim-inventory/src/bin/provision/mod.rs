@@ -69,6 +69,11 @@ enum Job {
     Recovery {
         custodians: Vec<Identity>,
     },
+    Verification {
+        record: Box<Archived>,
+        archive: [u8; 32],
+        recovery: Recovery,
+    },
     Root {
         link: Link,
     },
@@ -284,6 +289,30 @@ pub fn run() -> Option<()> {
                 root: pin.into(),
                 public_key: receiver.public_key(),
             })
+        }
+        Job::Verification {
+            record,
+            archive,
+            recovery,
+        } => {
+            if record.deposit.slot != slot || archive == signer {
+                return None;
+            }
+            let (escrow, _) = record
+                .verified(key.installation, key.purpose, recovery, archive)
+                .ok()?;
+            let mut inventory = custody::Inventory::new(key.installation);
+            inventory
+                .register(escrow.pin, custody::Status::Active)
+                .ok()?;
+            // Only a signing purpose can produce a verification key. Opening
+            // the selected file rechecks its mount, owner and fingerprint.
+            let provider = custody::FileProvider::open(mount, inventory).ok()?;
+            let public = provider.verification_key(key).ok()?;
+            if !valid() || [signer, archive, recovery.public_key].contains(&public) {
+                return None;
+            }
+            output(&public)
         }
         Job::Root { link } => {
             link.check(signer)?;

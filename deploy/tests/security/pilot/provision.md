@@ -14,6 +14,12 @@ The `mount` object gives the path, Linux mount ID, device number, inode and nonz
 
 For the last two actions, `job.link` holds the verified descriptor as `recovery`, the archive's public identity as `archive` with `id` and `key`, the absolute local stream socket path as `socket` and the expected peer UID as `peer_uid`. The archive creates the socket with mode 0660. Limit its group to the intended peer. For separate machines use the mutually authenticated pilot relays and pin their local UIDs. Keep the live and archive signing keys separate. Both sides check the deployment and exact slot. The archive writes and syncs the deposit and directory before signing. An interrupted or disputed deposit requires reconciliation against the retained file. Never overwrite the version or substitute a new receipt.
 
+## Pin a verification key
+
+The authority and backup signer each keep their private signing seed on their own mount. To obtain the public key for a client or the offline kit, run a separate signed action under the provider's account. Use the original `mount` and `slot`. Set `job.action` to `verification`, `job.record` to the complete archived root record, `job.recovery` to the independently pinned recovery descriptor and `job.archive` to the 32-byte archive public key.
+
+The command checks the receipt, selected slot, mount and key fingerprint. It returns only the 32-byte Ed25519 public key as a JSON array. It refuses non-signing roots. Compare the output with the independently approved signing identity before distributing it or using it to authenticate any response.
+
 ## Stage the installation
 
 Set `settings.recovery` in the signed stage profile to the offline descriptor. Set `settings.archive` to the verified archive public key. Assign the complete JSON record from each root action to the corresponding field.

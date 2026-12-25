@@ -51,6 +51,61 @@ mod host {
         Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
     }
 
+    fn registration(
+        mut client: UnixStream,
+        mut control: UnixStream,
+        deadline: Duration,
+        until: u64,
+    ) -> Option<()> {
+        client.set_nonblocking(true).ok()?;
+        control.set_nonblocking(true).ok()?;
+        while boottime()? < deadline && seconds()? < until {
+            if !matches!(control.read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return None;
+            }
+            // Only explicit scope retirement releases an armed deadline.
+            let mut retirement = [0; 2];
+            match client.read(&mut retirement) {
+                Ok(1) if retirement[0] == 1 && boottime()? < deadline && seconds()? < until => {
+                    return control.write_all(&[1]).ok();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                _ => return None,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_a_timely_retirement_releases_the_registration() {
+        for (frame, lifetime, accepted) in [
+            (&[1][..], 5, true),
+            (&[][..], 5, false),
+            (&[2][..], 5, false),
+            (&[1, 0][..], 5, false),
+            (&[1][..], 0, false),
+        ] {
+            let (mut role, client) = UnixStream::pair().unwrap();
+            let (mut controller, control) = UnixStream::pair().unwrap();
+            role.write_all(frame).unwrap();
+            drop(role);
+            let deadline = boottime().unwrap() + Duration::from_secs(lifetime);
+            assert_eq!(
+                registration(client, control, deadline, u64::MAX).is_some(),
+                accepted
+            );
+            let mut observed = Vec::new();
+            controller.read_to_end(&mut observed).unwrap();
+            assert_eq!(
+                observed.as_slice(),
+                if accepted { &[1][..] } else { &[][..] }
+            );
+        }
+    }
+
     impl Host {
         fn new(cfg: Settings) -> Option<Self> {
             let bytes = credential(&cfg.profile).ok()?;
@@ -164,17 +219,7 @@ mod host {
                 .sign(&[&b"rsim.pilot.admit.v1\0"[..], &frame].concat());
             client.write_all(sig.as_ref()).ok()?;
             if let Some(deadline) = deadline {
-                client.set_nonblocking(true).ok()?;
-                control.set_nonblocking(true).ok()?;
-                while boottime()? < deadline && seconds()? < self.profile.until {
-                    for socket in [&mut client, &mut control] {
-                        if !matches!(socket.read(&mut [0;1]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
-                        {
-                            return None;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+                registration(client, control, deadline, self.profile.until)?;
             }
             Some(())
         }
