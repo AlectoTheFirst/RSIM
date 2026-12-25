@@ -63,6 +63,7 @@ pub struct Current<'a, A> {
     provider: &'a dyn Provider,
     key: KeyRef,
     generations: BTreeMap<[u8; 32], OnceLock<Opened>>,
+    grant: Option<&'a Lease>,
 }
 
 impl<'a, A: Access> Current<'a, A> {
@@ -91,7 +92,18 @@ impl<'a, A: Access> Current<'a, A> {
             provider,
             key,
             generations,
+            grant: None,
         })
+    }
+
+    /// Bind the independently issued destination lease throughout rewrapping.
+    pub(crate) fn with_grant(mut self, grant: &'a Lease) -> Result<Self> {
+        if grant.key() != self.key || grant.service() != "rsim_rotation" {
+            return Err(Fault::Forbidden);
+        }
+        grant.check()?;
+        self.grant = Some(grant);
+        Ok(self)
     }
 
     fn accepts(&self, entry: &WrappedGeneration) -> bool {
@@ -104,11 +116,17 @@ impl<'a, A: Access> Current<'a, A> {
 
 impl<A: Access> Access for Current<'_, A> {
     fn check(&self) -> immutable::Result<()> {
-        self.bootstrap.check()?;
+        let guard = || {
+            if let Some(grant) = self.grant {
+                grant.check().map_err(|_| immutable::Error::Authority)?;
+            }
+            self.bootstrap.check()
+        };
+        guard()?;
         self.provider
             .validate(self.key)
             .map_err(|_| immutable::Error::Authority)?;
-        self.bootstrap.check()
+        guard()
     }
 
     fn validate(&self, entry: &WrappedGeneration) -> immutable::Result<()> {
@@ -314,10 +332,12 @@ impl Maintenance<'_> {
                 object: generation,
                 version: 1,
             };
+            destination.check().map_err(invalid)?;
             let envelope = destination
                 .provider
                 .wrap(destination.key, binding, material)
                 .map_err(provider_fault)?;
+            destination.check().map_err(invalid)?;
             self.check()?;
             let entry = WrappedGeneration {
                 generation,

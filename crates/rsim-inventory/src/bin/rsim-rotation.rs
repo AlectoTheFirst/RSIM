@@ -3,13 +3,10 @@
 mod live {
     use rsim_inventory::{
         authority::peer::Endpoint,
-        custody::{FileProvider, Inventory, KeyRef, Pin, Purpose, Status},
-        lease::{Request, acquire_lease},
         pilot::{self, HostWatchdog},
-        publication::{Operation, PinKind},
-        rotation::{Checkpoints, Current, Maintenance, Plan},
-        runtime::{Config, MountConfig, Runtime, Version},
-        security::{Digest, Fault, InstanceId, LEASE_LIMIT, OperationId},
+        publication::Operation,
+        runtime::{Config, MountConfig, Rotation, Runtime, Version},
+        security::{Fault, InstanceId, OperationId},
     };
     use serde::Deserialize;
     use std::{path::Path, sync::Arc};
@@ -58,115 +55,26 @@ mod live {
         }
         let mut journal = c.endpoint.open()?;
         let watchdog = Arc::new(HostWatchdog::new("rotation", &c.endpoint)?);
-        let rt = Runtime::new(c.graph)?;
-        let boot = InstanceId(c.endpoint.boot);
-        let live = rt
-            .open(
+        let job = Rotation {
+            registry: c.registry,
+            registrar: c.registrar,
+            destination: c.destination,
+            checkpoints: c.checkpoints,
+            operation: Operation {
+                id: OperationId(c.operation),
+                decision: c.decision,
+                outcome: c.outcome,
+            },
+        };
+        Runtime::new(c.graph)?
+            .rotate(
                 &db,
                 &db,
-                &journal,
-                watchdog.clone(),
-                boot,
-                PinKind::Rotation,
+                &mut journal,
+                watchdog,
+                InstanceId(c.endpoint.boot),
+                job,
             )
-            .await?;
-        let instance = rt.instance();
-        let mut keys = Inventory::new(rt.site());
-        let mut register = |purpose, v: Version| -> Result<KeyRef, Fault> {
-            let key = KeyRef {
-                installation: rt.site(),
-                purpose,
-                recipient: instance,
-                id: v.id,
-                version: v.version,
-            };
-            keys.register(
-                Pin {
-                    key,
-                    fingerprint: Digest(v.fingerprint),
-                },
-                Status::Active,
-            )
-            .map_err(lost)?;
-            Ok(key)
-        };
-        let registrar = register(Purpose::RegistrySignature, c.registrar)?;
-        let destination = register(Purpose::Store, c.destination)?;
-        let provider = Arc::new(FileProvider::open(c.registry.into(), keys).map_err(lost)?);
-        let request = |key| Request {
-            key,
-            service: "rsim_rotation",
-            instance,
-            boot,
-            max_age: LEASE_LIMIT,
-        };
-        let signing = acquire_lease(
-            &db,
-            &journal,
-            provider.clone(),
-            watchdog.clone(),
-            request(registrar),
-        )
-        .await?;
-        let grant = acquire_lease(
-            &db,
-            &journal,
-            provider.clone(),
-            watchdog,
-            request(destination),
-        )
-        .await?;
-        let source = Current::new(
-            live.access.as_ref(),
-            live.provider.as_ref(),
-            live.pin.lease().key(),
-            [live.generation],
-        )?;
-        let next = Current::new(
-            live.access.as_ref(),
-            provider.as_ref(),
-            destination,
-            [live.generation],
-        )?;
-        let worker = Maintenance {
-            store: &live.store,
-            parent: &live.graph,
-            pin: &live.pin,
-            publisher: live.signer.as_ref().ok_or(Fault::Forbidden)?,
-            registrar: &signing,
-            publication_keys: &live.provider,
-            registry_keys: &provider,
-        };
-        let operation = Operation {
-            id: OperationId(c.operation),
-            decision: c.decision,
-            outcome: c.outcome,
-        };
-        let mut checkpoints = Checkpoints::open(
-            c.checkpoints.into(),
-            operation.id,
-            Digest(live.graph.descriptor().digest()),
-            None,
-        )?;
-        let plan = Plan {
-            registry_bootstrap: Digest(m.registry.id),
-            inventory_version: live.graph.descriptor().record().inventory_version,
-            retirement: None,
-        };
-        grant.check()?;
-        let graph = worker.stage(&source, &next, plan, &mut checkpoints)?;
-        grant.check()?;
-        worker
-            .stage_trust(&db, &graph, &source, &next, None)
-            .await?;
-        grant.check()?;
-        let mut successor = m;
-        successor.store = c.destination;
-        let digest = graph.descriptor().digest();
-        checkpoints.stage_manifest(digest, &successor)?;
-        grant.check()?;
-        worker
-            .publish(&db, &db, &mut journal, &graph, operation)
             .await?;
         Ok(())
     }

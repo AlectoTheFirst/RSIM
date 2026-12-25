@@ -31,13 +31,17 @@ fn number(n: u64) -> Result<i64> {
 }
 
 impl Transfer {
-    pub fn transition(&self, lease: &Lease) -> Result<Transition> {
-        lease.check()?;
-        let source = lease.key();
-        let before = lease.tuple();
+    /// The two signers commit to this target before the departing service
+    /// opens a fresh lease. The authority revision changes on approval.
+    pub fn target(
+        &self,
+        before: AuthorityTuple,
+        source: KeyRef,
+        departing: &str,
+    ) -> Result<Digest> {
         let dest = self.destination;
         let op = self.operation;
-        let role = match lease.service() {
+        let role = match departing {
             "rsim_rotation" => "rsim_collector",
             "rsim_collector" => "rsim_rotation",
             _ => return Err(Fault::Forbidden),
@@ -46,8 +50,9 @@ impl Transfer {
             || dest.purpose != Purpose::Store
             || source.installation != dest.installation
             || source.installation != before.installation
-            || before.writer != lease.instance()
             || source.recipient != before.writer
+            || source.id == [0; 32]
+            || source.version == 0
             || self.evidence.0 == [0; 32]
             || dest.id == [0; 32]
             || dest.version == 0
@@ -65,6 +70,7 @@ impl Transfer {
         {
             return Err(Fault::Forbidden);
         }
+        number(source.version)?;
         number(dest.version)?;
         let target = sha256(
             &[
@@ -84,6 +90,18 @@ impl Transfer {
             ]
             .concat(),
         );
+        Ok(Digest(target))
+    }
+
+    pub fn transition(&self, lease: &Lease) -> Result<Transition> {
+        lease.check()?;
+        let before = lease.tuple();
+        if before.writer != lease.instance() {
+            return Err(Fault::Forbidden);
+        }
+        let dest = self.destination;
+        let op = self.operation;
+        let target = self.target(before, lease.key(), lease.service())?.0;
         let change = Digest(sha256(
             &[
                 b"rsim.writer-change.v2\0".as_slice(),

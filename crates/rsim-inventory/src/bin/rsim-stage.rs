@@ -97,6 +97,11 @@ mod stage {
         let (publisher, publisher_receipt) =
             checked(&s.publication, Purpose::PublicationSignature)?;
         let (registrar, registrar_receipt) = checked(&s.signer, Purpose::RegistrySignature)?;
+        // Rotation opens both signers for one logical writer. Keep their
+        // providers separate, but reject an unusable recipient before staging.
+        if registrar.key.recipient != publisher.key.recipient {
+            return None;
+        }
         let roots = Roots {
             store,
             registry: registry_root,

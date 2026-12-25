@@ -13,3 +13,6 @@ mod sources;
 mod ssh_pins;
 mod sso;
 mod ui;
+
+#[cfg(target_os = "linux")]
+mod pilot;

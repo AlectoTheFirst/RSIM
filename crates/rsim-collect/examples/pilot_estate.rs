@@ -186,21 +186,33 @@ mod inputs {
                 },
             );
         }
-        let policy = Record {
-            revision: 1,
-            targets,
+        // Each reviewed transition authorizes exactly one new pin. Every
+        // later record contains the prior approved set and the new device.
+        let mut policy = Record {
+            revision: 0,
+            targets: BTreeMap::new(),
         };
-        let encoded = policy.encode().ok()?;
-        write(&root.join("policy.cbor"), &encoded)?;
-        let digest = sha256(&encoded);
-        let r1 = policy.targets.get("r1")?;
-        let ((_, pin), key) = r1.pins.first_key_value()?;
-        let id = Identity::for_pin("r1", Transport::Ssh, pin, Digest(r1.endpoint));
-        Some(
-            json!({"policy":digest,"device":id.device.0,"endpoint_hash":r1.endpoint,
-                "approved_pin":sha256(key.as_bytes()),"history":r1.history,
-                "previous_pin":null,"previous_policy":null}),
-        )
+        let mut previous: Option<[u8; 32]> = None;
+        let mut proposals = Vec::new();
+        for (device, entry) in targets {
+            policy.revision += 1;
+            policy.targets.insert(device.clone(), entry);
+            let encoded = policy.encode().ok()?;
+            let file = format!("policy-{}.cbor", policy.revision);
+            write(&root.join(&file), &encoded)?;
+            let digest = sha256(&encoded);
+            let t = policy.targets.get(&device)?;
+            let ((_, pin), key) = t.pins.first_key_value()?;
+            let id = Identity::for_pin(&device, Transport::Ssh, pin, Digest(t.endpoint));
+            proposals.push(json!({"file":file,"revision":policy.revision,"policy":digest,
+                "device":id.device.0,"endpoint_hash":t.endpoint,"approved_pin":sha256(key.as_bytes()),
+                "history":t.history,"previous_pin":null,"previous_policy":previous}));
+            previous = Some(digest);
+        }
+        write(&root.join("policy.cbor"), &policy.encode().ok()?)?;
+        let first = proposals.first()?;
+        Some(json!({"policy":previous?,"revision":policy.revision,
+            "device":first["device"],"endpoint_hash":first["endpoint_hash"],"proposals":proposals}))
     }
 
     #[derive(Deserialize)]
@@ -216,7 +228,7 @@ mod inputs {
     fn target(root: &Path, r: Request) -> Option<Value> {
         let devices: Vec<Device> = demo::devices(root).ok()?;
         let bytes = std::fs::read(root.join("policy.cbor")).ok()?;
-        let record = Record::decode(&bytes, 1, r.policy).ok()?;
+        let record = Record::decode(&bytes, u64::try_from(devices.len()).ok()?, r.policy).ok()?;
         let first = record.targets.get("r1")?;
         let ((_, pin), _) = first.pins.first_key_value()?;
         let id = Identity::for_pin("r1", Transport::Ssh, pin, Digest(first.endpoint));

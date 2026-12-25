@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 mod access;
 mod config;
+mod rotation;
 mod setup;
 mod transfer;
 mod trust;
@@ -32,6 +33,7 @@ mod tests;
 
 pub use access::Keys;
 pub use config::{Bootstrap, Config, Manifest, MountConfig, Roots, Version};
+pub use rotation::Rotation;
 pub use setup::stage;
 
 type Result<T> = std::result::Result<T, Fault>;
@@ -122,10 +124,15 @@ pub struct Live {
 
 impl Runtime {
     pub fn new(config: Config) -> Result<Self> {
-        let provider = Arc::new(config.startup_provider()?);
-        let store = Arc::new(Store::open(&config.root).map_err(store_fault)?);
         let decoder = parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into())
             .map_err(|_| Fault::ProviderUnavailable)?;
+        Self::with_decoder(config, decoder)
+    }
+
+    /// The caller must provision the trusted decoder executable independently of the store.
+    pub fn with_decoder(config: Config, decoder: parts::Decoder) -> Result<Self> {
+        let provider = Arc::new(config.startup_provider()?);
+        let store = Arc::new(Store::open(&config.root).map_err(store_fault)?);
         let budget = parts::Budget::new(config.table_bytes, config.headroom, config.workers)
             .map_err(|_| Fault::Oversize)?;
         budget

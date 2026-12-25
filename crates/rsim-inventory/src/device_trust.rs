@@ -106,10 +106,46 @@ pub struct Update {
     pub approver: InstanceId,
 }
 
+type PinIndex = BTreeMap<([u8; 16], &'static str), ([u8; 32], [u8; 32])>;
+
+fn index(record: &Policy) -> Result<PinIndex> {
+    let mut pins = BTreeMap::new();
+    for (device, t) in &record.targets {
+        for ((protocol, name), key) in &t.pins {
+            let transport = match protocol {
+                Protocol::Ssh => Transport::Ssh,
+                Protocol::Tls => Transport::Tls,
+            };
+            let id = Identity::for_pin(device, transport, name, Digest(t.endpoint));
+            if pins
+                .insert(
+                    (id.device.0, transport.name()),
+                    (t.endpoint, sha256(key.as_bytes())),
+                )
+                .is_some()
+            {
+                return Err(Fault::Integrity);
+            }
+        }
+    }
+    Ok(pins)
+}
+
+fn commitment(pins: PinIndex) -> Digest {
+    let mut map = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    for ((id, transport), (endpoint, pin)) in pins {
+        for part in [&id[..], transport.as_bytes(), &endpoint[..], &pin[..]] {
+            map.update(part);
+        }
+    }
+    Digest(map.finish().as_ref().try_into().expect("SHA-256 width"))
+}
+
 /// An independent approval binds the actual encrypted candidate, including its
 /// authenticated reference and DEK wrap. Do not regenerate it after approval.
 pub struct Candidate {
     update: Update,
+    previous: Option<(Identity, Digest)>,
     revision: u64,
     policy: Digest,
     sealed: Sealed,
@@ -120,12 +156,13 @@ impl Candidate {
     pub fn seal(update: Update, record: &Policy, generation: &Generation<'_>) -> Result<Self> {
         let policy = Zeroizing::new(record.encode().map_err(invalid)?);
         let digest = Digest(sha256(&policy));
-        Self::validate_update(&update, record, digest)?;
+        let previous = Self::validate_update(&update, record, digest)?;
         let sealed = generation
             .seal(Purpose::OperationalTrust, &policy)
             .map_err(invalid)?;
         let body = sealed.reference.encode().map_err(invalid)?;
         Ok(Self {
+            previous,
             update,
             revision: record.revision,
             policy: digest,
@@ -134,7 +171,11 @@ impl Candidate {
         })
     }
 
-    fn validate_update(update: &Update, record: &Policy, digest: Digest) -> Result<()> {
+    fn validate_update(
+        update: &Update,
+        record: &Policy,
+        digest: Digest,
+    ) -> Result<Option<(Identity, Digest)>> {
         let mut matched = false;
         for (device, t) in &record.targets {
             for ((protocol, name), key) in &t.pins {
@@ -174,7 +215,34 @@ impl Candidate {
             return Err(Fault::Forbidden);
         }
         sql(update.inventory_version)?;
-        Ok(())
+        // Undo precisely the proposed pin change. Before sealing a first
+        // proposal there must be no other pins. On later changes compare the
+        // reconstructed predecessor to the primary's whole approved index.
+        let mut prior = index(record)?;
+        let key = (update.identity.device.0, update.identity.transport.name());
+        if let Some(old) = update.previous_pin {
+            prior.insert(key, (update.identity.endpoint.0, old.0));
+        } else {
+            prior.remove(&key);
+        }
+        if update.previous_policy.is_none() {
+            if record.revision != 1 || !prior.is_empty() {
+                return Err(Fault::Forbidden);
+            }
+            return Ok(None);
+        }
+        let (&(device, transport), &(endpoint, _)) =
+            prior.first_key_value().ok_or(Fault::Forbidden)?;
+        let identity = Identity {
+            device: InstanceId(device),
+            transport: match transport {
+                "ssh" => Transport::Ssh,
+                "tls" => Transport::Tls,
+                _ => return Err(Fault::Integrity),
+            },
+            endpoint: Digest(endpoint),
+        };
+        Ok(Some((identity, commitment(prior))))
     }
 
     /// Retain the exact encrypted candidate across the independent approval.
@@ -204,9 +272,10 @@ impl Candidate {
             .map_err(invalid)?;
         access.check().map_err(invalid)?;
         let record = Policy::decode(&plaintext, revision, digest.0).map_err(invalid)?;
-        Self::validate_update(&update, &record, digest)?;
+        let previous = Self::validate_update(&update, &record, digest)?;
         let body = sealed.reference.encode().map_err(invalid)?;
         Ok(Self {
+            previous,
             update,
             revision,
             policy: digest,
@@ -303,6 +372,29 @@ impl Candidate {
         })
     }
 
+    async fn verify_previous(
+        &self,
+        tx: &Transaction<'_>,
+        encoded: &str,
+        claim: &Claim,
+    ) -> Result<()> {
+        let lease = claim.lease();
+        let key = lease.key();
+        let u = &self.update;
+        if let Some((id, expected)) = self.previous {
+            let previous = u.previous_policy.ok_or(Fault::Integrity)?;
+            let row=tx.query_one(
+                "SELECT pin_map FROM public.read_device_trust($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                &[&encoded,&&lease.lease_id()[..],&&lease.instance().0[..],&&lease.boot().0[..],
+                &&key.id[..],&sql(key.version)?,&&id.device.0[..],&id.transport.name(),&&id.endpoint.0[..],&&previous.0[..]],
+            ).await.map_err(denied)?;
+            if row.try_get::<_, &[u8]>(0).map_err(invalid)? != expected.0 {
+                return Err(Fault::Forbidden);
+            }
+        }
+        Ok(())
+    }
+
     async fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -358,6 +450,8 @@ pub async fn commit(
         }
         let tx = bounded(&mut client).await?;
         claim.check()?;
+        candidate.verify_previous(&tx, &encoded, claim).await?;
+        claim.check()?;
         candidate
             .apply(&tx, &encoded, claim, &event, true, digest)
             .await?;
@@ -365,6 +459,8 @@ pub async fn commit(
         claim.check()?;
         let guard = lease.prepare_trust(journal, transition)?;
         let tx = bounded(&mut client).await?;
+        guard.check(journal)?;
+        candidate.verify_previous(&tx, &encoded, claim).await?;
         guard.check(journal)?;
         candidate
             .apply(&tx, &encoded, claim, &event, false, digest)
@@ -512,32 +608,7 @@ pub async fn load(
     }
     let record =
         Policy::decode(&opened.bytes, lease.tuple().trust_revision, policy.0).map_err(invalid)?;
-    let mut pins = BTreeMap::new();
-    for (device, t) in &record.targets {
-        for ((protocol, name), key) in &t.pins {
-            let transport = match protocol {
-                Protocol::Ssh => Transport::Ssh,
-                Protocol::Tls => Transport::Tls,
-            };
-            let id = Identity::for_pin(device, transport, name, Digest(t.endpoint));
-            if pins
-                .insert(
-                    (id.device.0, transport.name()),
-                    (t.endpoint, sha256(key.as_bytes())),
-                )
-                .is_some()
-            {
-                return Err(Fault::Integrity);
-            }
-        }
-    }
-    let mut map = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    for ((id, transport), (endpoint, pin)) in pins {
-        for part in [&id[..], transport.as_bytes(), &endpoint[..], &pin[..]] {
-            map.update(part);
-        }
-    }
-    if map.finish().as_ref() != opened.pin_map.0 {
+    if commitment(index(&record)?) != opened.pin_map {
         return Err(Fault::Integrity);
     }
     access.check().map_err(lost)?;

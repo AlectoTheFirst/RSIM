@@ -28,6 +28,8 @@ Set `settings.recovery` in the signed stage profile to the offline descriptor. S
 | signer | 14 | registrar |
 | external array | 9, 10, 12, 15 | Separate Audit, Backup, authority signing and set signing mounts |
 
+Use the same logical writer recipient for the four graph roots, publication signer and registry signer. Keep their private files on the assigned separate mounts. The reader receives only the four graph roots. Rotation needs both signing grants under one fenced writer epoch.
+
 Stage checks the archive signature, recovery recipient and slot for every record. It also opens each local key and compares its fingerprint. Only the external records reach stage from the other identities. Keep the recovery device and private signing files outside the setup directory. The descriptor's `root` supplies the recovery version for the [key job](offline.md). For any other version use the deposit's `slot.id`, `slot.version` and `fingerprint`.
 
 ## Sign a replacement publication
