@@ -280,7 +280,7 @@ impl Offline {
             }
             channel::write(&mut socket, access.verifier.expose().as_bytes()).ok()?;
         }
-        let revocation = link::serve(
+        let batch = link::serve(
             &mut control,
             bounded_peer(reader, 65525, t)?,
             self.plan,
@@ -292,12 +292,13 @@ impl Offline {
         let (verified, proof) = operator.outcome(
             Step::Verify,
             reset_proof,
-            &[self.plan.as_slice(), &revocation, &checkpoint(end)].concat(),
+            &batch.encode().ok()?,
             self.witness,
         )?;
         if proof.observed < reset_outcome.observed
+            || proof.evidence[0].1 != batch.answers()
             || proof.evidence[3].1 != end.digest
-            || proof.evidence[4].1 != revocation
+            || proof.evidence[4].1 != batch.revocation()
         {
             return None;
         }

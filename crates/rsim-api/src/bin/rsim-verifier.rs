@@ -139,7 +139,9 @@ mod client {
             &receipt.digest(),
             &signature,
         )
-        .ok_or(Fault::Forbidden)
+        .ok_or(Fault::Forbidden)?;
+        check_window(&identity.plan, profile.until)?;
+        write_frame(&mut witness, &receipt.digest())
     }
 }
 fn main() -> std::process::ExitCode {

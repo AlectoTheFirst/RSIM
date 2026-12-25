@@ -6,6 +6,10 @@ mod gate;
 mod isolated;
 #[cfg(target_os = "linux")]
 pub use isolated::{IsolationMonitor, verify_remote};
+#[cfg(target_os = "linux")]
+mod witness;
+#[cfg(target_os = "linux")]
+pub use witness::Review;
 mod monitor;
 mod plan;
 mod read;
@@ -106,9 +110,16 @@ impl Evidence {
         {
             return Err(Fault::Forbidden);
         }
-        let mut outcome = Outcome {
+        let mut outcome = self.verification(controller.input());
+        outcome.signature = witness(&outcome.message()?)?;
+        controller.advance(&outcome, now_us / 1_000_000)?;
+        Ok(outcome)
+    }
+
+    fn verification(&self, previous: Digest) -> Outcome {
+        Outcome {
             step: Step::Verify,
-            previous: controller.input(),
+            previous,
             observed: self.time_us / 1_000_000,
             evidence: vec![
                 (Check::Answers, self.answers),
@@ -118,10 +129,7 @@ impl Evidence {
                 (Check::VerifierRevoked, self.revocation),
             ],
             signature: [0; 64],
-        };
-        outcome.signature = witness(&outcome.message()?)?;
-        controller.advance(&outcome, now_us / 1_000_000)?;
-        Ok(outcome)
+        }
     }
 
     pub fn digest(&self) -> Digest {

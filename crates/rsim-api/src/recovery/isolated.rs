@@ -139,7 +139,7 @@ impl Observation {
         e.bytes(&self.signature);
         e.0
     }
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Decoder::new(bytes).map_err(lost)?;
         r.record(78, 13).map_err(lost)?;
         let counters = Counters {

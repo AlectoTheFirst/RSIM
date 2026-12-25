@@ -5,6 +5,9 @@ use crate::authority::{decode_initial, initial_record, write_frame};
 use rsim_store::codec::cbor::{Decoder, Encoder};
 use std::{os::unix::net::UnixStream, sync::Arc};
 
+mod batch;
+pub use batch::Batch;
+
 const API: u32 = 65525;
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -48,14 +51,14 @@ pub async fn serve(
     mut stream: UnixStream,
     plan: [u8; 32],
     count: u64,
-) -> Result<[u8; 32]> {
+) -> Result<Batch> {
     configure(&stream, API)?;
-    if !(2..=6).contains(&count) {
+    if !matches!(count, 2 | 3 | 5 | 6) {
         return Err(Error::Forbidden);
     }
     let approved = target(plan)?;
     let bad = QueryTarget::new(QueryAction::Status, None, &[])?;
-    let mut answers = plan;
+    let mut batch = Batch::begin(plan);
     let mut token = None;
     let mut pending = None;
     let mut first = None;
@@ -113,25 +116,25 @@ pub async fn serve(
                 control
                     .verification_outcome(&grant, &approved, status, digest)
                     .await?;
-                if !matches!(status, 200 | 404 | 410) {
-                    return Err(Error::Integrity);
-                }
-                answers = hash(&[&answers, &status.to_be_bytes(), &digest]);
+                batch.respond(status, digest, count)?;
                 done += 1;
             }
-            4 if done == count && pending.is_none() && digest == answers => {
+            4 if done == count && pending.is_none() && digest == batch.answers() => {
                 retired = control
                     .retire_verifier(
                         first.as_ref().ok_or(Error::Forbidden)?,
                         secret,
                         &approved,
-                        answers,
+                        digest,
                     )
                     .await?;
             }
             _ => return Err(Error::Forbidden),
         }
         let check = control.checkpoint();
+        if matches!(action, 0 | 2 | 3 | 4) {
+            batch.checkpoint(check);
+        }
         let mut w = Encoder(Vec::new());
         w.record(76, 10);
         w.bytes(&challenge);
@@ -144,7 +147,7 @@ pub async fn serve(
         w.bytes(&retired);
         write_frame(&mut stream, &w.0)?;
         if action == 4 {
-            return Ok(retired);
+            return batch.finish(retired);
         }
     }
     Err(Error::Forbidden)

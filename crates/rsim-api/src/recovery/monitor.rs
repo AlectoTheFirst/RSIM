@@ -113,10 +113,33 @@ impl Chain {
             checkpoint,
             answers,
         };
+        let observation = monitor.observe(&challenge)?;
+        self.accept(plan, &challenge, observation)
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        plan: &Plan,
+        challenge: &Challenge,
+        observation: Observation,
+    ) -> Result<()> {
+        let controls = plan.controls();
+        if challenge.plan != plan.digest()
+            || challenge.operation != controls.operation
+            || challenge.destination != controls.destination
+            || challenge.isolation != controls.isolation
+            || challenge.previous != self.digest
+            || challenge.nonce == [0; 32]
+            || challenge.answers == [0; 32]
+            || challenge.checkpoint.position == 0
+            || challenge.checkpoint.digest == [0; 32]
+        {
+            return Err(Fault::Forbidden);
+        }
         let Observation {
             counters: c,
             signature,
-        } = monitor.observe(&challenge)?;
+        } = observation;
         let mut message = challenge.message(c);
         UnparsedPublicKey::new(&ED25519, controls.monitor_key)
             .verify(&message, &signature)
