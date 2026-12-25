@@ -3,7 +3,10 @@
 //! the original signed evidence against that journal before resuming.
 pub mod import;
 mod retained;
-pub use retained::{Artifact, Retained};
+pub use retained::{
+    Artifact, Restart, Retained,
+    anchor::{Anchor, Anchors, CHECKPOINT},
+};
 
 use crate::{
     audit::{ActorId, Checkpoint, Journal, Namespace, OfflineEvent, Phase},
@@ -185,6 +188,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    pub fn verified_digest(&self, witnesses: Witnesses) -> Result<[u8; 32]> {
+        witnesses.validate()?;
+        let message = self.message()?;
+        UnparsedPublicKey::new(&ED25519, witnesses.key(self.step))
+            .verify(&message, &self.signature)
+            .map_err(|_| Fault::Forbidden)?;
+        Ok(sha256(&[message.as_slice(), &self.signature].concat()))
+    }
+
     pub fn message(&self) -> Result<Vec<u8>> {
         let required = self.step.required();
         if self.previous == [0; 32]
@@ -334,12 +346,7 @@ impl<'a, 'p> Controller<'a, 'p> {
         {
             return Err(Fault::Forbidden);
         }
-        let message = outcome.message()?;
-        let key = self.witnesses.key(outcome.step);
-        UnparsedPublicKey::new(&ED25519, key)
-            .verify(&message, &outcome.signature)
-            .map_err(|_| Fault::Forbidden)?;
-        Ok(sha256(&[message.as_slice(), &outcome.signature].concat()))
+        outcome.verified_digest(self.witnesses)
     }
 
     fn accept(&mut self, outcome: &Outcome, now: u64, replay: bool) -> Result<()> {

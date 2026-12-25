@@ -7,7 +7,7 @@ use rsim_inventory::{
     custody::{FileProvider, Inventory, KeyRef, Pin, Purpose, Recipient, Status, VerifiedRelease},
     pilot,
     recovery::{
-        Artifact, Controller, Outcome, Retained, Step, Witnesses,
+        Artifact, Controller, Outcome, Restart, Retained, Step, Witnesses,
         import::handoff::{Approver, Evidence, Target},
     },
     runtime::{MountConfig, Version},
@@ -239,22 +239,16 @@ pub fn run() -> Result<()> {
     let mut journal = operation
         .records
         .journal(config, &provider, trusted.map(|(cp, _)| cp))?;
+    let mode = match (args.command, trusted) {
+        (Command::Initialize, None) => Restart::Initialize,
+        (Command::Reconcile, Some(anchor)) => Restart::Reconcile(Some(anchor)),
+        (Command::Review | Command::Serve, Some((cp, input))) => Restart::Continue(cp, input),
+        _ => return Err(Fault::Audit),
+    };
     let mut controller =
         operation
             .records
-            .resume(&mut journal, &approval, cfg.witnesses, cfg.now()?)?;
-    if let Some((checkpoint, input)) = trusted {
-        let current = controller.checkpoint().position;
-        if current == checkpoint.position {
-            if controller.input() != input {
-                return Err(Fault::Forbidden);
-            }
-        } else if checkpoint.position.checked_add(1) != Some(current)
-            || args.command != Command::Reconcile
-        {
-            return Err(Fault::Audit);
-        }
-    }
+            .restart(&mut journal, &approval, cfg.witnesses, cfg.now()?, mode)?;
     match args.command {
         Command::Initialize | Command::Reconcile => operation.confirm(&controller),
         Command::Review => operation.review(&mut controller),

@@ -17,7 +17,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ANCHOR: &[u8] = b"rsim.recovery.checkpoint.v2\0";
+use rsim_inventory::recovery::CHECKPOINT as ANCHOR;
 const LIVE: &[u8] = b"rsim.recovery.staged.v2\0";
 
 fn peer(socket: UnixStream, uid: u32, seconds: u64) -> Result<UnixStream> {
@@ -108,7 +108,7 @@ impl Operation<'_> {
 
     pub(super) fn confirm(&self, ctl: &Controller<'_, '_>) -> Result<()> {
         let cp = ctl.checkpoint();
-        let data = [&cp.position.to_be_bytes()[..], &cp.digest, &ctl.input()].concat();
+        let data = self.records.confirmation(cp, ctl.input())?;
         let reply = self.station(11, &data)?;
         let signed = [self.id.as_slice(), &self.cfg.target.operation, &[11], &data].concat();
         check(&self.cfg.witnesses.operator, ANCHOR, &signed, &reply)

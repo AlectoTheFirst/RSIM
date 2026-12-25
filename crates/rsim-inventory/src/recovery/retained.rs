@@ -1,5 +1,6 @@
 //! Retain signed outcomes separately from the encrypted audit journal.
 //! One durable outcome may precede its journal event during a power loss.
+pub mod anchor;
 use super::{
     Checkpoint, Controller, Fault, Journal, ORDER, Outcome, Result, Step, VerifiedRelease,
     Witnesses,
@@ -83,6 +84,36 @@ impl Artifact {
             Self::Permanent => "permanent",
             Self::Activation => "activation",
             Self::Live => "live",
+        }
+    }
+}
+
+pub enum Restart {
+    Initialize,
+    Continue(Checkpoint, Digest),
+    Reconcile(Option<(Checkpoint, Digest)>),
+}
+
+impl Restart {
+    fn check(&self, current: Checkpoint, input: Digest, history: &[Outcome]) -> Result<()> {
+        let n = usize::try_from(current.position).map_err(invalid)?;
+        match *self {
+            Self::Initialize if n == 0 && history.is_empty() => Ok(()),
+            Self::Continue(cp, previous)
+                if current == cp && input == previous && history.len() == n =>
+            {
+                Ok(())
+            }
+            Self::Reconcile(Some((cp, previous))) if current == cp && input == previous => Ok(()),
+            Self::Reconcile(Some((cp, previous)))
+                if cp.position.checked_add(1) == Some(current.position)
+                    && history.len() == n
+                    && history.last().is_some_and(|o| o.previous == previous) =>
+            {
+                Ok(())
+            }
+            Self::Reconcile(None) => Ok(()),
+            _ => Err(Fault::Audit),
         }
     }
 }
@@ -219,6 +250,19 @@ impl Retained {
         witnesses: Witnesses,
         now: u64,
     ) -> Result<Controller<'a, 'p>> {
+        self.restart(journal, approval, witnesses, now, Restart::Reconcile(None))
+    }
+
+    /// The caller obtains the station checkpoint and input together under a
+    /// fresh challenge before opening the journal.
+    pub fn restart<'a, 'p>(
+        &self,
+        journal: &'a mut Journal<'p>,
+        approval: &VerifiedRelease<'_>,
+        witnesses: Witnesses,
+        now: u64,
+        mode: Restart,
+    ) -> Result<Controller<'a, 'p>> {
         let n = usize::try_from(journal.checkpoint().position).map_err(invalid)?;
         let mut history = Vec::new();
         for (i, &step) in ORDER.iter().enumerate() {
@@ -238,6 +282,7 @@ impl Retained {
             return Err(Fault::Audit);
         }
         let mut controller = Controller::restore(journal, approval, witnesses, &history[..n], now)?;
+        mode.check(controller.checkpoint(), controller.input(), &history)?;
         self.save(controller.checkpoint())?;
         if let Some(pending) = history.get(n) {
             self.save(controller.advance(pending, now)?)?;

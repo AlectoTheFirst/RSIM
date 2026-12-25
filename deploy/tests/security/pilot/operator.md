@@ -20,12 +20,35 @@ Run `reconcile` after an interrupted journal update. The operator authenticates 
 
 ## Approval station
 
+Run `rsim-recovery-station serve --config /etc/rsim/station.json` before initialization. Supply a private 0400 [configuration](../../../../crates/rsim-inventory/src/bin/station/mod.rs). Use the same `target`, `isolation`, `plan`, `requests` and `witnesses` as the operator. Pin the SHA-256 of the exact operator settings as `operator_config`. Supply the private path to the operator witness's 32-byte Ed25519 seed as `signing_key`. Give the station its own 0700 `retention` mount. Preserve its files independently. Reopening verifies the signed predecessor of each checkpoint. An incomplete authority session must remain isolated.
+
+Set `operator_socket` to the operator's `station_socket`. Set `console_socket` to a separate private stream socket. Restrict each socket's group to the assigned peer. Pin `operator_uid` and `reviewer_uid` to two distinct non-root accounts. The station uses a third account. Start each process with fresh socket paths or freshly mounted socket directories. Keep the signed operation records intact across restarts.
+
+### Review an action
+
+The reviewer runs `rsim-recovery-station inspect` with `--socket` and `--station-uid` while a request is pending. Review the operation, position, input, action and exact request against the independent records. The review for action 10 shows only the operation, isolation ID and checkpoint. The digest covers the complete packet. A request expires after 90 seconds or at operation expiry, whichever comes first.
+
+After verifying the evidence, run `rsim-recovery-station approve` with the same socket and UID, the displayed hex value under `--challenge` and the absolute path of a private binary file under `--reply` when needed. The reviewer owns this 0400 file. Keep passwords in separate temporary credential mounts. An acknowledgement confirms receipt of the review only. Check the operator checkpoint to confirm completion. Withhold approval if a check fails.
+
+| Action | Contents of the reviewer's reply |
+|---|---|
+| 33, 34, 35 | The full signed outcome from the independent infrastructure or custody witness |
+| 36, 5, 7, 40 | The 32-byte digests of the verified evidence, concatenated in the step's required order |
+| 1 | The owner's detached signature over the last 32 bytes of the request body |
+| 2, 8 | The owner's detached signature over the permanent binding or activation digest |
+| 3, 4 | The independently supplied password bytes for binding and authentication, without a newline |
+| 9, 10 | Omit `--reply` after verifying the authority state or audit commitment |
+
+The station signs the operator's outcomes after review. Only the independent verifier can confirm step 6. The station requires a valid outcome for every new checkpoint after initialization. An exact retry is safe. A conflicting position, skipped outcome, different signer or expired request stops the operation.
+
+### Station protocol
+
 Use a private stream socket and a separate non-root UID. Frames start with a four-byte big-endian size. The operator opens a fresh connection per request. Each request starts with the SHA-256 of the exact operator configuration, the 16-byte operation ID and an action byte. Bind these values to the independently approved site record. Verify the peer UID. The station must refuse missing evidence and unexpected actions. All timestamps use Unix seconds.
 
 | Action | Request after the action byte | Required reply |
 |---|---|---|
 | 0 | New 32-byte nonce | Latest checkpoint and input, followed by a signature over the request and both values |
-| 11 | Checkpoint and input | Signature over the request after durable, monotonic retention |
+| 11 | Checkpoint and input, followed by the signed outcome unless the position is zero | Signature over the request after durable, monotonic retention |
 | 33, 34, 35, 36, 40 | Previous input for isolation, authentication, inspection, import or resumption | Signed outcome from the assigned witness |
 | 1, 2, 5, 7, 8, 9, 10 | [Authority request](../../../../crates/rsim-inventory/src/bin/authority/recovery.rs) without its action byte | Exact approval or signed outcome requested by the authority |
 | 3, 4 | Permanent binding digest | Password supplied independently for each request through the protected operator channel |
