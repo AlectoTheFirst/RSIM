@@ -14,7 +14,8 @@ const MAX_PLAN: usize = 32 * 1024;
 const MAX_QUERY: usize = 8192;
 const MAX_NAME: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Verdict {
     Deliver,
     Drop,
@@ -29,7 +30,8 @@ impl Verdict {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Expected {
     pub cycle: u64,
     pub time_ms: u64,
@@ -136,7 +138,7 @@ impl Controls {
         Ok(())
     }
 
-    pub fn sign(&self, sign: impl FnOnce(&[u8]) -> Result<[u8; 64]>) -> Result<Vec<u8>> {
+    pub fn signing_message(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut e = Encoder(Vec::new());
         e.record(60, 22);
@@ -172,8 +174,17 @@ impl Controls {
             e.uint(a.line.into());
             e.uint(a.mtu);
         }
-        let mut bytes = e.finish().map_err(|_| Fault::Oversize)?;
-        bytes.extend(sign(&[DOMAIN, &bytes].concat())?);
+        let body = e.finish().map_err(|_| Fault::Oversize)?;
+        if body.len() > MAX_PLAN - 64 {
+            return Err(Fault::Oversize);
+        }
+        Ok([DOMAIN, &body].concat())
+    }
+
+    pub fn sign(&self, sign: impl FnOnce(&[u8]) -> Result<[u8; 64]>) -> Result<Vec<u8>> {
+        let message = self.signing_message()?;
+        let mut bytes = message[DOMAIN.len()..].to_vec();
+        bytes.extend(sign(&message)?);
         Ok(bytes)
     }
 
@@ -261,6 +272,10 @@ impl Plan {
 
     pub fn digest(&self) -> Digest {
         self.digest
+    }
+
+    pub fn request_count(&self) -> usize {
+        super::read::requests(&self.controls).len()
     }
 
     pub fn controls(&self) -> &Controls {
