@@ -16,6 +16,7 @@
   ],
   "properties": {
     "networkPolicy": { "enum": ["chart", "platform"] },
+    "admissionWaitSeconds": { "type": "integer", "minimum": 1, "maximum": 120 },
     "installation": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$"

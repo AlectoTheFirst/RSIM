@@ -13,6 +13,8 @@ Deploy this release separately from [the application](../rsim/README.md). It sta
 
 The database accepts TLS 1.3, a role-matched client certificate and SCRAM credentials. The ConfigMap derives its database allowlist from the admitted clients. Use a fresh release configuration and signed profile when the client set changes.
 
+For admission after container creation, set `admissionWaitSeconds` to an integer from 1 to 120. Use the same [separate preflight and run directories](../rsim/README.md#admit-each-container-after-creation) on the database profile and proof claims. Verify the claim UID, primary identity and data directory on both starts. The service requires a fresh decision for its writable mount. Leave the option unset when using pre-provisioned profiles.
+
 ## Static qualification
 
 Run these commands from the repository root. The input files use synthetic identities, private test endpoints and non-resolving image references.

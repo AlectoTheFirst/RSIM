@@ -56,6 +56,9 @@ imagePullPolicy: IfNotPresent
 command: ["/usr/local/bin/rsim-pilot"]
 args: [{{ ternary "preflight" "run" .init | quote }}, "--role", "postgres", "--profile", "/etc/rsim/profile.json"]
 env:
+  {{- with .root.Values.admissionWaitSeconds }}
+  - {name: RSIM_ADMISSION_WAIT_SECONDS, value: {{ . | int | quote }}}
+  {{- end }}
   - {name: RSIM_INSTALLATION, value: {{ .root.Values.installation | quote }}}
   - {name: RSIM_ZONE, value: {{ .root.Values.zone | quote }}}
   - {name: RSIM_WRITER_EPOCH, value: {{ .root.Values.storage.writerEpoch | int64 | quote }}}
@@ -76,8 +79,14 @@ resources: {{- toYaml .root.Values.resources | nindent 2 }}
 volumeMounts:
   - {name: database, mountPath: /var/lib/postgresql/data, subPath: data, readOnly: {{ .init }}}
   - {name: configuration, mountPath: /etc/rsim-postgres, readOnly: true}
-  - {name: profile, mountPath: /etc/rsim, readOnly: true}
-  - {name: proof, mountPath: /run/rsim/proof, readOnly: true}
+  {{- range $name := list "profile" "proof" }}
+  - name: {{ $name }}
+    mountPath: {{ ternary "/etc/rsim" "/run/rsim/proof" (eq $name "profile") }}
+    readOnly: true
+    {{- if $.root.Values.admissionWaitSeconds }}
+    subPath: {{ ternary "preflight" "run" $.init }}
+    {{- end }}
+  {{- end }}
   - {name: tls, mountPath: /run/rsim/tls, readOnly: true}
 {{- if not .init }}
 ports:

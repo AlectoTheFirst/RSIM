@@ -7,6 +7,10 @@ imagePullPolicy: IfNotPresent
 command: ["/usr/local/bin/rsim-pilot"]
 args: [{{ ternary "preflight" "run" .init | quote }}, "--role", {{ .role | quote }}, "--profile", "/etc/rsim/profile.json"]
 env:
+  {{- with $v.admissionWaitSeconds }}
+  - name: RSIM_ADMISSION_WAIT_SECONDS
+    value: {{ . | int | quote }}
+  {{- end }}
   - name: RSIM_INSTALLATION
     value: {{ $v.installation | quote }}
   - name: RSIM_ZONE
@@ -55,6 +59,9 @@ volumeMounts:
   {{- range $m := include "rsim.mounts" . | fromJsonArray }}
   - name: {{ $m.name }}
     mountPath: {{ $m.path }}
+    {{- if and $v.admissionWaitSeconds (has $m.name (list "profile" "proof")) }}
+    subPath: {{ ternary "preflight" "run" $.init }}
+    {{- end }}
     readOnly: {{ or $.init $m.ro }}
   {{- end }}
 {{- if and $listener (not .init) }}

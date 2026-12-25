@@ -30,6 +30,12 @@ An independent controller supplies all existing claims. An uninstall leaves them
 - The archive claim is `<installation>-<zone>-archive`. Backup writes sealed sets to the approved immutable destination. Offline key release reads a separately supplied recovery copy. Individual read-only handoff mounts expose an authenticated one-use channel under `/run/rsim/handoff`. Never spool a plaintext dump. The restore job receives verified data without the recovery key.
 - The converter has a separate read-only source at `/var/lib/rsim/legacy`. Conversion uses isolated database endpoints, staging storage and credentials.
 
+### Admit each container after creation
+
+Set `admissionWaitSeconds` to an integer from 1 to 120 when the host needs to measure the live mount namespace before signing. On both the profile and proof claims, provide separate `preflight` and `run` directories. Only the matching directory is mounted in each container. Leave the option unset for pre-provisioned profiles with the original claim layout.
+
+For each phase verify the Pod UID, placement, image, boot, process, grants and actual mounts. The init container has read-only views. The service or job gets its own cgroup, mount IDs and approved write access. Issue the corresponding signed profile and private supervisor socket only after all checks pass. Use a fresh proof for every attempt. A preflight approval cannot authorize the subsequent process. Missing evidence, an expired decision or a timeout stops the attempt.
+
 ## Operations
 
 Start a fresh installation with explicit `migrator` and `grant-admin` operations under the installation fence. Complete authenticated enrollment before enabling collection. The `serve` operation starts the API and audit delivery. Collector and webhook are separate optional deployments. Only the demo profile accepts the explicit `demo-seed` publication. It cannot reach devices.
