@@ -67,62 +67,67 @@ impl TrustJob {
                 PinKind::Publish,
             )
             .await?;
-        let update = Update {
-            identity: Identity {
-                device: InstanceId(self.device),
-                transport: Transport::Ssh,
-                endpoint: Hash(self.endpoint_hash),
-            },
-            inventory_version: self.inventory_version,
-            previous_pin: self.previous_pin.map(Hash),
-            approved_pin: Hash(self.approved_pin),
-            previous_policy: self.previous_policy.map(Hash),
-            history: Hash(self.history),
-            approver: InstanceId(self.approver),
-        };
-        let generation = live
-            .access
-            .generation(Scope::Generation, live.generation)
-            .map_err(store_fault)?;
-        let Some(approval) = self.commit else {
-            let bytes = pilot::credential(std::path::Path::new("/run/rsim/device/policy.cbor"))?;
-            let policy = rsim_store::codec::trust::Policy::decode(&bytes, revision, self.policy)
-                .map_err(|_| Fault::Integrity)?;
-            let candidate = Candidate::seal(update, &policy, &generation)?;
-            let target = candidate.target(journal.head())?;
+        live.run_pinned(async |live| {
+            let update = Update {
+                identity: Identity {
+                    device: InstanceId(self.device),
+                    transport: Transport::Ssh,
+                    endpoint: Hash(self.endpoint_hash),
+                },
+                inventory_version: self.inventory_version,
+                previous_pin: self.previous_pin.map(Hash),
+                approved_pin: Hash(self.approved_pin),
+                previous_policy: self.previous_policy.map(Hash),
+                history: Hash(self.history),
+                approver: InstanceId(self.approver),
+            };
+            let generation = live
+                .access
+                .generation(Scope::Generation, live.generation)
+                .map_err(store_fault)?;
+            let Some(approval) = self.commit else {
+                let bytes =
+                    pilot::credential(std::path::Path::new("/run/rsim/device/policy.cbor"))?;
+                let policy =
+                    rsim_store::codec::trust::Policy::decode(&bytes, revision, self.policy)
+                        .map_err(|_| Fault::Integrity)?;
+                let candidate = Candidate::seal(update, &policy, &generation)?;
+                let target = candidate.target(journal.head())?;
+                live.access.check().map_err(store_fault)?;
+                let staged = candidate.stage(&live.store)?;
+                live.access.check().map_err(store_fault)?;
+                return self
+                    .receiver
+                    .as_ref()
+                    .ok_or(Fault::Forbidden)?
+                    .confirm(&self, revision, staged.0, target.0, live.access.as_ref())
+                    .await;
+            };
+            let candidate = Candidate::resume(
+                &live.store,
+                Hash(approval.staged),
+                update,
+                revision,
+                Hash(self.policy),
+                &generation,
+                live.access.as_ref(),
+            )?;
+            let job = Job {
+                id: OperationId(approval.job),
+                subject: InstanceId(approval.subject),
+                delegation: None,
+                purpose: jobs::Purpose::ReplacePin,
+                approval_revision: approval.approval_revision,
+                target: Hash(approval.target),
+                idempotency: Hash(approval.idempotency),
+            };
+            candidate.transition(journal.head(), job)?;
             live.access.check().map_err(store_fault)?;
-            let staged = candidate.stage(&live.store)?;
-            live.access.check().map_err(store_fault)?;
-            return self
-                .receiver
-                .as_ref()
-                .ok_or(Fault::Forbidden)?
-                .confirm(&self, revision, staged.0, target.0, live.access.as_ref())
-                .await;
-        };
-        let candidate = Candidate::resume(
-            &live.store,
-            Hash(approval.staged),
-            update,
-            revision,
-            Hash(self.policy),
-            &generation,
-            live.access.as_ref(),
-        )?;
-        let job = Job {
-            id: OperationId(approval.job),
-            subject: InstanceId(approval.subject),
-            delegation: None,
-            purpose: jobs::Purpose::ReplacePin,
-            approval_revision: approval.approval_revision,
-            target: Hash(approval.target),
-            idempotency: Hash(approval.idempotency),
-        };
-        candidate.transition(journal.head(), job)?;
-        live.access.check().map_err(store_fault)?;
-        let claim = jobs::claim(db, live.pin.lease(), job).await?;
-        jobs::start(db, &claim).await?;
-        device_trust::commit(db, db, &mut journal, &claim, &candidate).await?;
-        Ok(())
+            let claim = jobs::claim(db, live.pin.lease(), job).await?;
+            jobs::start(db, &claim).await?;
+            device_trust::commit(db, db, &mut journal, &claim, &candidate).await?;
+            Ok(())
+        })
+        .await
     }
 }

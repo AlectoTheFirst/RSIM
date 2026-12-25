@@ -122,6 +122,20 @@ pub struct Live {
     pub index: Digest,
 }
 
+impl Live {
+    /// Finish the release before stopping the service's executor.
+    /// Drop the key provider's reference first. A surviving reader still owns
+    /// its own pin and prevents early removal.
+    pub async fn run_pinned<T>(self, job: impl AsyncFnOnce(&Self) -> Result<T>) -> Result<T> {
+        let outcome = job(&self).await;
+        let pin = self.pin.clone();
+        drop(self);
+        let release = pin.release().await;
+        let value = outcome?;
+        release.map(|()| value)
+    }
+}
+
 impl Runtime {
     pub fn new(config: Config) -> Result<Self> {
         let decoder = parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into())

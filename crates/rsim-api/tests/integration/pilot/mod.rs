@@ -8,6 +8,7 @@ mod copies;
 mod destination;
 mod drill;
 mod pending;
+mod pins;
 mod recording;
 mod rekey;
 mod replacement;

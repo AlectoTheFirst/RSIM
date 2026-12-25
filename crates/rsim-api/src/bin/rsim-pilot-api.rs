@@ -10,11 +10,11 @@ mod live {
     use rsim_inventory::{
         Db,
         audit::{Admission, Capacity},
-        authority::peer::Endpoint,
+        authority::{Journal, peer::Endpoint},
         lease::Lease,
         pilot::{self, HostWatchdog},
         publication::PinKind,
-        runtime::{Config, Runtime},
+        runtime::{Config, Live, Runtime},
         security::{Fault, InstanceId, State},
     };
     use rustls::{
@@ -23,7 +23,12 @@ mod live {
     };
     use serde::Deserialize;
     use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
-    use tokio::{net::TcpListener, sync::watch, time::sleep};
+    use tokio::{
+        net::TcpListener,
+        signal::unix::{SignalKind, signal},
+        sync::watch,
+        time::sleep,
+    };
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -75,7 +80,7 @@ mod live {
         inventory: Option<tokio::net::UnixListener>,
     }
     impl Reader {
-        async fn cycle(&self) -> Result<(), Fault> {
+        async fn cycle(&self, stop: &mut watch::Receiver<bool>) -> Result<(), Fault> {
             let endpoint = self.endpoint.clone();
             let journal = tokio::task::spawn_blocking(move || endpoint.open())
                 .await
@@ -96,20 +101,46 @@ mod live {
                     PinKind::Read,
                 )
                 .await?;
+            live.run_pinned(async |live| {
+                let result = if *stop.borrow() {
+                    Ok(())
+                } else {
+                    self.read(live, &journal, boot, stop).await
+                };
+                if let Some(old) = self.tx.send_replace(None) {
+                    old.cancel();
+                }
+                self.twins.invalidate();
+                result
+            })
+            .await
+        }
+
+        async fn read(
+            &self,
+            live: &Live,
+            journal: &Journal,
+            boot: InstanceId,
+            stop: &mut watch::Receiver<bool>,
+        ) -> Result<(), Fault> {
             let lease = live.pin.lease().clone();
             self.twins
-                .preload(live.pin, live.store, live.access)
+                .preload(live.pin.clone(), live.store.clone(), live.access.clone())
                 .await
                 .map_err(lost)?;
             // A login, logout or publication may have committed while the
             // graph was loading, when there was no selected lease to cancel.
-            rsim_inventory::witness::verify_authority(&self.db, &journal, lease.instance(), boot)
+            rsim_inventory::witness::verify_authority(&self.db, journal, lease.instance(), boot)
                 .await?;
             lease.check()?;
+            if *stop.borrow() {
+                return Ok(());
+            }
             self.tx.send(Some(lease.clone())).map_err(lost)?;
             let mut next = tokio::time::Instant::now() + Duration::from_secs(1);
             while !lease.renewal_due()? {
                 tokio::select! {
+                    _=stop.changed()=>return Ok(()),
                     _=lease.cancelled()=>return Err(Fault::Authority),
                     _=tokio::time::sleep_until(next)=>{},
                     peer=async{
@@ -127,7 +158,7 @@ mod live {
                 next = tokio::time::Instant::now() + Duration::from_secs(1);
                 rsim_inventory::witness::verify_authority(
                     &self.db,
-                    &journal,
+                    journal,
                     lease.instance(),
                     boot,
                 )
@@ -136,15 +167,20 @@ mod live {
             }
             Ok(())
         }
-        async fn run(self) -> Result<(), Fault> {
+        async fn run(self, mut stop: watch::Receiver<bool>) -> Result<(), Fault> {
             loop {
-                let result = self.cycle().await;
-                if let Some(old) = self.tx.send_replace(None) {
-                    old.cancel();
+                let result = self.cycle(&mut stop).await;
+                if *stop.borrow() {
+                    return result;
                 }
-                self.twins.invalidate();
                 if result.is_err() {
-                    sleep(Duration::from_secs(1)).await;
+                    tokio::select! {
+                        _ = stop.changed() => return Ok(()),
+                        _ = sleep(Duration::from_secs(1)) => {},
+                    }
+                }
+                if *stop.borrow() {
+                    return Ok(());
                 }
                 if self.tx.is_closed() {
                     return Err(Fault::Authority);
@@ -203,10 +239,19 @@ mod live {
         .map_err(lost)?;
         let tls = tls()?;
         let listener = TcpListener::bind(cfg.listen).await.map_err(lost)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(lost)?;
+        let (shutdown, stop) = watch::channel(false);
+        let run = reader.run(stop);
+        tokio::pin!(run);
         tokio::select! {
-            result=reader.run()=>result,
-            result=serve_pilot(listener,tls,Arc::new(service))=>result.map_err(lost),
+            result=&mut run=>return result,
+            result=serve_pilot(listener,tls,Arc::new(service))=>return result.map_err(lost),
+            _=terminate.recv()=>{},
         }
+        // Close admission and drop the connection set before retiring the
+        // reader. Never cancel an in-progress pin transaction on shutdown.
+        shutdown.send_replace(true);
+        run.await
     }
 }
 fn main() -> std::process::ExitCode {

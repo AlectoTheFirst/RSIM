@@ -108,86 +108,90 @@ mod pilot_role {
                 PinKind::Publish,
             )
             .await?;
-        let lease = live.pin.lease();
-        let policy = Policy::load(
-            &db,
-            lease,
-            Identity {
-                device: InstanceId(c.device),
-                transport: Transport::Ssh,
-                endpoint: Digest(c.device_endpoint),
-            },
-            c.policy,
-            live.access.as_ref(),
-            c.inventory_version,
-        )
-        .await?;
-        let job = Job {
-            id: OperationId(c.job),
-            subject: InstanceId(c.subject),
-            delegation: None,
-            purpose: Purpose::Collect,
-            approval_revision: c.approval_revision,
-            target: Digest(c.target),
-            idempotency: Digest(c.idempotency),
-        };
-        let config = Config {
-            generation: live.generation,
-            index: live.index,
-            recovery_epoch: lease.tuple().recovery_epoch,
-            writer_epoch: lease.tuple().writer_epoch,
-            inventory_version: c.inventory_version,
-            time_ms: c.time_ms,
-            max_capture_bytes: c.max_capture_bytes,
-            rows_per_part: c.rows_per_part,
-            rules: Rules {
-                classifier: c.classifier,
-                extractor: c.extractor,
-            },
-        };
-        let dispatch = Dispatch {
-            job,
-            requested: devices.iter().map(|d| d.id.clone()).collect(),
-            manual: Default::default(),
-            inventory: InventoryList {
-                devices,
-                version: Some(c.inventory_version),
-            },
-            limits: Limits::default(),
-            times: Default::default(),
-        };
-        let mut scheduler = Scheduler::new(Schedule {
-            spread: false,
-            ..Schedule::default()
-        });
-        let mut collection = Collection {
-            store: &live.store,
-            access: live.access.as_ref(),
-            policy: &policy,
-            parent: &live.graph,
-            scheduler: &mut scheduler,
-            clock: Arc::new(TokioClock::new(c.time_ms)),
-        };
-        let target = PublicationTarget {
-            db: &db,
-            authority: &db,
-            journal: &mut journal,
-            pin: &live.pin,
-            signer: live.signer.as_ref().ok_or(Fault::Forbidden)?,
-            provider: &live.provider,
-            operation: Operation {
-                id: OperationId(c.operation),
-                decision: c.decision,
-                outcome: c.outcome,
-            },
-        };
-        let published = collection
-            .run(config, dispatch, target, move |_| {
-                let mut sources: BTreeMap<Vendor, Arc<dyn Source>> = BTreeMap::new();
-                sources.insert(Vendor::Nxos, Arc::new(NxosSource::new(fake.clone())));
-                sources.insert(Vendor::Iosxe, Arc::new(IosxeSource::new(fake.clone())));
-                sources.insert(Vendor::Iosxr, Arc::new(IosxrSource::new(fake)));
-                sources
+        let published = live
+            .run_pinned(async |live| {
+                let lease = live.pin.lease();
+                let policy = Policy::load(
+                    &db,
+                    lease,
+                    Identity {
+                        device: InstanceId(c.device),
+                        transport: Transport::Ssh,
+                        endpoint: Digest(c.device_endpoint),
+                    },
+                    c.policy,
+                    live.access.as_ref(),
+                    c.inventory_version,
+                )
+                .await?;
+                let job = Job {
+                    id: OperationId(c.job),
+                    subject: InstanceId(c.subject),
+                    delegation: None,
+                    purpose: Purpose::Collect,
+                    approval_revision: c.approval_revision,
+                    target: Digest(c.target),
+                    idempotency: Digest(c.idempotency),
+                };
+                let config = Config {
+                    generation: live.generation,
+                    index: live.index,
+                    recovery_epoch: lease.tuple().recovery_epoch,
+                    writer_epoch: lease.tuple().writer_epoch,
+                    inventory_version: c.inventory_version,
+                    time_ms: c.time_ms,
+                    max_capture_bytes: c.max_capture_bytes,
+                    rows_per_part: c.rows_per_part,
+                    rules: Rules {
+                        classifier: c.classifier,
+                        extractor: c.extractor,
+                    },
+                };
+                let dispatch = Dispatch {
+                    job,
+                    requested: devices.iter().map(|d| d.id.clone()).collect(),
+                    manual: Default::default(),
+                    inventory: InventoryList {
+                        devices,
+                        version: Some(c.inventory_version),
+                    },
+                    limits: Limits::default(),
+                    times: Default::default(),
+                };
+                let mut scheduler = Scheduler::new(Schedule {
+                    spread: false,
+                    ..Schedule::default()
+                });
+                let mut collection = Collection {
+                    store: &live.store,
+                    access: live.access.as_ref(),
+                    policy: &policy,
+                    parent: &live.graph,
+                    scheduler: &mut scheduler,
+                    clock: Arc::new(TokioClock::new(c.time_ms)),
+                };
+                let target = PublicationTarget {
+                    db: &db,
+                    authority: &db,
+                    journal: &mut journal,
+                    pin: &live.pin,
+                    signer: live.signer.as_ref().ok_or(Fault::Forbidden)?,
+                    provider: &live.provider,
+                    operation: Operation {
+                        id: OperationId(c.operation),
+                        decision: c.decision,
+                        outcome: c.outcome,
+                    },
+                };
+                collection
+                    .run(config, dispatch, target, move |_| {
+                        let mut sources: BTreeMap<Vendor, Arc<dyn Source>> = BTreeMap::new();
+                        sources.insert(Vendor::Nxos, Arc::new(NxosSource::new(fake.clone())));
+                        sources.insert(Vendor::Iosxe, Arc::new(IosxeSource::new(fake.clone())));
+                        sources.insert(Vendor::Iosxr, Arc::new(IosxrSource::new(fake)));
+                        sources
+                    })
+                    .await
             })
             .await?;
         if published.is_some() {
