@@ -94,7 +94,7 @@ impl Mount {
         Ok(file)
     }
 
-    fn append(&self, id: &[u8; 32], bytes: &[u8]) -> Result<()> {
+    pub(super) fn append(&self, id: &[u8; 32], bytes: &[u8]) -> Result<()> {
         let dir = self.directory()?;
         let mut file = self.file(&dir, id, true)?;
         file.write_all(bytes).map_err(unavailable)?;

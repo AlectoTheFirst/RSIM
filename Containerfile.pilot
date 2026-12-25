@@ -9,11 +9,11 @@ RUN cargo build --locked --release -p rsim-inventory -p rsim-api -p rsim-collect
       --bin rsim-pilot --bin rsim-stage --bin rsim-grant-admin --bin rsim-migrate \
       --bin rsim-pilot-api --bin rsim-verify-api --bin rsim-verifier --bin rsim-pilot-collector --bin rsim-audit --bin rsim-backup --bin rsim-rotation \
       --bin rsim-key-release --bin rsim-restore --bin rsim-table-decoder \
-      --bin rsim-supervisor --bin rsim-pilot-relay --bin rsim-authority --bin rsim-recovery-witness --bin rsim-recovery-operator \
+      --bin rsim-supervisor --bin rsim-pilot-relay --bin rsim-authority --bin rsim-recovery-witness --bin rsim-recovery-operator --bin rsim-provision \
     && mkdir -p /out/roles /out/bin /out/host \
     && cd target/release \
     && cp rsim-pilot rsim-migrate rsim-table-decoder /out/bin/ \
-    && cp rsim-supervisor rsim-pilot-relay rsim-authority rsim-recovery-witness rsim-recovery-operator /out/host/ \
+    && cp rsim-supervisor rsim-pilot-relay rsim-authority rsim-recovery-witness rsim-recovery-operator rsim-provision /out/host/ \
     && cp rsim-pilot-api /out/roles/api \
     && cp rsim-pilot-collector /out/roles/collector \
     && for role in stage grant-admin audit backup rotation key-release restore verify-api verifier; do cp rsim-$role /out/roles/$role; done
@@ -22,6 +22,7 @@ RUN --mount=type=secret,id=pilot_pub,required=true \
 
 FROM scratch AS host-tools
 COPY --from=build /out/host/ /
+COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub
 
 FROM ${PG17_IMAGE} AS pilot-postgres
 COPY --from=build --chmod=0555 /out/bin/rsim-pilot /usr/local/bin/

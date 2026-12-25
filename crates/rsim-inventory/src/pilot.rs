@@ -241,10 +241,12 @@ impl Profile {
     }
 }
 
+pub fn signing_root() -> Option<[u8; 32]> {
+    read("/usr/local/share/rsim/pilot.pub", 32)?.try_into().ok()
+}
+
 fn signed(role: &str) -> Option<(Profile, [u8; 32])> {
-    let root: [u8; 32] = read("/usr/local/share/rsim/pilot.pub", 32)?
-        .try_into()
-        .ok()?;
+    let root = signing_root()?;
     let bytes = read(PROFILE, 65536)?;
     let signature = read("/run/rsim/proof/profile.sig", 64)?;
     verified(&root, b"rsim.pilot.profile.v1\0", &bytes, &signature)?;

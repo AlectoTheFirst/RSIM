@@ -4,13 +4,14 @@ mod stage {
     use rsim_inventory::{
         authority::initial_record,
         custody::{
-            Escrow, FileProvider, Inventory, KeyRef, Mount, Pin, Purpose, Recipient, Status,
+            FileProvider, Inventory, Mount, Pin, Purpose, Status,
+            provision::{Archived, Recovery},
         },
         installation::{RegisteredKey, Standalone},
         pilot,
         publication::InitialGraph,
-        runtime::{self, MountConfig, Roots, Version},
-        security::{Digest, InstallationId, InstanceId},
+        runtime::{self, MountConfig, Roots},
+        security::{InstallationId, InstanceId},
     };
     use rsim_store::immutable::Trust;
     use serde::Deserialize;
@@ -23,54 +24,23 @@ mod stage {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Key {
-        recipient: [u8; 16],
-        root: Version,
-        receipt: [u8; 32],
-    }
-    impl Key {
-        fn pin(&self, installation: InstallationId, purpose: Purpose) -> Pin {
-            Pin {
-                key: KeyRef {
-                    installation,
-                    purpose,
-                    recipient: InstanceId(self.recipient),
-                    id: self.root.id,
-                    version: self.root.version,
-                },
-                fingerprint: Digest(self.root.fingerprint),
-            }
-        }
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct External {
-        key: Key,
-        purpose: u8,
-        ciphertext: Vec<u8>,
-        signature: Vec<u8>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Stage {
         site: [u8; 16],
         primary: [u8; 16],
         owner: [u8; 32],
         archive: [u8; 32],
-        recovery: Key,
-        recovery_public: [u8; 32],
+        recovery: Recovery,
         root: MountConfig,
         keys: MountConfig,
         publisher: MountConfig,
         registrar: MountConfig,
-        store: Key,
-        registry: Key,
-        index: Key,
-        naming: Key,
-        publication: Key,
-        signer: Key,
-        external: Vec<External>,
+        store: Archived,
+        registry: Archived,
+        index: Archived,
+        naming: Archived,
+        publication: Archived,
+        signer: Archived,
+        external: Vec<Archived>,
         registry_bootstrap: [u8; 32],
         index_bootstrap: [u8; 32],
         max_objects: usize,
@@ -116,53 +86,41 @@ mod stage {
         {
             return None;
         }
-        let roots = Roots {
-            store: s.store.pin(site, Purpose::Store),
-            registry: s.registry.pin(site, Purpose::RegistryBootstrap),
-            index: s.index.pin(site, Purpose::IndexBootstrap),
-            naming: s.naming.pin(site, Purpose::ContentNaming),
+        let checked = |entry: &Archived, purpose| {
+            let (record, receipt) = entry.verified(site, purpose, s.recovery, s.archive).ok()?;
+            Some((record.pin, receipt))
         };
-        let publisher = s.publication.pin(site, Purpose::PublicationSignature);
-        let registrar = s.signer.pin(site, Purpose::RegistrySignature);
-        let shared = provider(
-            s.keys,
-            &[roots.store, roots.registry, roots.index, roots.naming],
-        )?;
+        let (store, store_receipt) = checked(&s.store, Purpose::Store)?;
+        let (registry_root, registry_receipt) = checked(&s.registry, Purpose::RegistryBootstrap)?;
+        let (index, index_receipt) = checked(&s.index, Purpose::IndexBootstrap)?;
+        let (naming, naming_receipt) = checked(&s.naming, Purpose::ContentNaming)?;
+        let (publisher, publisher_receipt) =
+            checked(&s.publication, Purpose::PublicationSignature)?;
+        let (registrar, registrar_receipt) = checked(&s.signer, Purpose::RegistrySignature)?;
+        let roots = Roots {
+            store,
+            registry: registry_root,
+            index,
+            naming,
+        };
+        let shared = provider(s.keys, &[store, registry_root, index, naming])?;
         let publication = provider(s.publisher, &[publisher])?;
         let registry = provider(s.registrar, &[registrar])?;
         let mut registered = Vec::new();
-        for (provider, pin, key) in [
-            (&shared, roots.store, &s.store),
-            (&shared, roots.registry, &s.registry),
-            (&shared, roots.index, &s.index),
-            (&shared, roots.naming, &s.naming),
-            (&publication, publisher, &s.publication),
-            (&registry, registrar, &s.signer),
+        for (provider, pin, receipt) in [
+            (&shared, store, store_receipt),
+            (&shared, registry_root, registry_receipt),
+            (&shared, index, index_receipt),
+            (&shared, naming, naming_receipt),
+            (&publication, publisher, publisher_receipt),
+            (&registry, registrar, registrar_receipt),
         ] {
-            registered.push(RegisteredKey::new(provider, pin.key, Digest(key.receipt)).ok()?);
+            registered.push(RegisteredKey::new(provider, pin.key, receipt).ok()?);
         }
-        let recipient = Recipient::new(
-            s.recovery.pin(site, Purpose::Recovery).key,
-            s.recovery_public,
-        )
-        .ok()?;
         for entry in s.external {
-            let purpose = match entry.purpose {
-                9 => Purpose::Audit,
-                10 => Purpose::Backup,
-                12 => Purpose::AuthoritySignature,
-                15 => Purpose::SetSignature,
-                _ => return None,
-            };
-            let escrow = Escrow {
-                pin: entry.key.pin(site, purpose),
-                recipient,
-                ciphertext: entry.ciphertext,
-            };
+            let purpose = entry.deposit.slot.key().ok()?.purpose;
+            let (escrow, _) = entry.verified(site, purpose, s.recovery, s.archive).ok()?;
             let signature = entry.signature.as_slice().try_into().ok()?;
-            if rsim_store::codec::sha256(&entry.signature) != entry.key.receipt {
-                return None;
-            }
             registered.push(RegisteredKey::witnessed(&escrow, s.archive, signature).ok()?);
         }
         let graph = InitialGraph {

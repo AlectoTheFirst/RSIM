@@ -134,7 +134,7 @@ impl Recipient {
         [b'R', b'S', b'H', b'2', 1, self.key.purpose as u8]
     }
 
-    fn context(&self, binding: Binding) -> Result<Vec<u8>> {
+    pub(super) fn context(&self, binding: Binding) -> Result<Vec<u8>> {
         let mut aad = binding.header(b"RSH2", self.key)?;
         aad.extend_from_slice(&self.public);
         Ok(aad)

@@ -10,6 +10,8 @@ mod envelope;
 #[cfg(target_os = "linux")]
 mod file;
 mod inventory;
+#[cfg(target_os = "linux")]
+pub mod provision;
 mod release;
 
 pub use envelope::{Credential, Recipient};
