@@ -58,6 +58,15 @@ Keep the original site, normal API, writers, integrations and delivery workers f
 4. Start the witness after the signed reset. Admit `verify-api` as UID 65525 with a read-only graph, no signer, a fresh reader grant, boot identity, authority UID and distinct monitor UID. Admit `verifier` as UID 65524 with the authority UID, distinct witness UID and witness public key. The connection requires mutual TLS 1.3, both leaf pins and ALPN `rsim-verify/2`. The client submits the 32-byte plan digest and a one-use 64-byte credential. The only response is a receipt of the verified cut. Both processes exit after the batch.
 5. Confirm that the witness retained the entire batch and the verifier acknowledged the receipt. Record the signed outcome in the independent recovery journal. Stop and fence the drill instance here.
 
+## Reconcile unfinished actions before reset
+
+With the former workers fenced and the imported primary still in recovery, check both audit cursors. Outstanding outcome reservations can survive an otherwise consistent backup. Preserve the cut and all original events. For each affected login, use a fresh, short-lived, verified TLS connection under that service's replacement identity. Start no ordinary worker. Run [the bounded reconciliation script](../../../../crates/rsim-inventory/security/reconcile-restored.sql) with `psql -X -f` in its own process. Supply these `-v` variables from the independently approved import record.
+
+- Set `site`, `primary`, `publication` and `authorization` to the lowercase hex identifiers and digests for the committed replacement, without a prefix.
+- Set `epoch` to its recovery epoch, `expires` to the authorization deadline in Unix seconds and `service` to the exact database login.
+
+Retain the reported operation IDs, source epochs, intent flags and positions only after a successful commit. Each batch closes up to 256 old reservations through the existing per-service procedure. It appends an unknown outcome and preserves any earlier release or intent. A lost reply requires rechecking pending operations and retained events. Repeat until the remaining count is zero. Keep uncertain actions quarantined for separate reconciliation. Check that the reserved count is zero and include the appended events in the pending count for the signed reset and in subsequent delivery. Never reset a cursor to bypass a backlog.
+
 ## Retain verification evidence
 
 Run `rsim-recovery-witness --config /etc/rsim/witness.json` on the host as a dedicated non-root user. Keep the witness outside both Jobs. Use a fresh retention directory and new sockets for each operation. Set these [fields](../../../../crates/rsim-api/src/bin/rsim-recovery-witness.rs) in the private configuration.
