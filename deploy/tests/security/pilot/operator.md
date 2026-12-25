@@ -1,0 +1,35 @@
+# Independent recovery journal
+
+Run `rsim-recovery-operator` from the host tools on a dedicated Linux identity. The operator validates the archive receipt and the custodian signatures on each invocation. Only the key job consumes the release nonce and opens the set. Keep the operator's Audit key, journal and retention directory separate from the recovery authority and the restored primary.
+
+## Start and reconcile
+
+Prepare the owner-only [operator settings](../../../../crates/rsim-inventory/src/bin/operator/mod.rs) in an immutable file with mode 0400. Use the same `target`, recipient, approved release and archived set as the [key job](offline.md). Set `recovery_recipient`, `recovery_id`, `recovery_version` and `public_key` to that recovery identity. Set `recipient` and `audit` to the operator's separate Audit identity. Use the same `isolation`, signed plan digest and request count as the authority. Pin the four independent witness public keys and the peer UID for each private socket. The operator public key must match the authority's supervisor key.
+
+Use absolute paths. Mount the encrypted archive read-only. Set `release` to a separate private copy of the signed release evidence. Supply the observed path, mount ID, device, inode and owner for each of `keys`, `journal` and `retention`. Use a fresh private directory with mode 0700 for retention. Preserve the exact configuration bytes, wrapped key, signed outcomes and checkpoints outside the restored database. Restrict changes to independent administrators.
+
+Run each command with `--config /etc/rsim/operator.json`. The operator connects only to local sockets. The approval station retains the current checkpoint independently.
+
+1. Run `initialize` once for a fresh operation. Start no application process until isolation has been confirmed.
+2. Run `review` for each of isolation, authentication, inspection and import. The station must receive the signed outcome from the assigned witness. Require separate proof of nonce consumption. The operator checks signatures and ordering. The station must check the evidence behind every digest.
+3. Run `serve` after import, then `rsim-authority recover`. The operator accepts one authority session. It retains the wrapped audit key before acknowledging the starting checkpoint. The station verifies the reset report and retains its signed outcome. Pass the resulting input digest to the verification witness.
+4. The operator forwards the batch to the independent witness. The first audit checkpoint must match the reset report. A drill ends after the signed verification outcome. For replacement, supply the permanent account approval, password and independent sign-in confirmation on the private channel. After activation, verify the live frame against the authorized successor. Keep the new publisher fenced until the operator retains the signed frame.
+5. For replacement only, run `review` after separate integration approvals, exclusive publication, verification of the successor backup and the loss and recovery report.
+
+Run `reconcile` after an interrupted journal update. The operator authenticates the station's last checkpoint and replays the signed outcomes against the encrypted journal. It can finish one signed append that was interrupted before the station confirmed it. The station must reconcile any uncertainty about an external action separately. The command never reissues a credential, repeats a reset or starts a writer. Preserve incomplete records. If a session ended before retirement or activation was confirmed, keep it isolated and require fresh authorization for a new attempt.
+
+## Approval station
+
+Use a private stream socket and a separate non-root UID. Frames start with a four-byte big-endian size. The operator opens a fresh connection per request. Each request starts with the SHA-256 of the exact operator configuration, the 16-byte operation ID and an action byte. Bind these values to the independently approved site record. Verify the peer UID. The station must refuse missing evidence and unexpected actions. All timestamps use Unix seconds.
+
+| Action | Request after the action byte | Required reply |
+|---|---|---|
+| 0 | New 32-byte nonce | Latest checkpoint and input, followed by a signature over the request and both values |
+| 11 | Checkpoint and input | Signature over the request after durable, monotonic retention |
+| 33, 34, 35, 36, 40 | Previous input for isolation, authentication, inspection, import or resumption | Signed outcome from the assigned witness |
+| 1, 2, 5, 7, 8, 9, 10 | [Authority request](../../../../crates/rsim-inventory/src/bin/authority/recovery.rs) without its action byte | Exact approval or signed outcome requested by the authority |
+| 3, 4 | Permanent binding digest | Password supplied independently for each request through the protected operator channel |
+
+Encode the checkpoint as its eight-byte big-endian position and 32-byte digest. The input is the 32-byte digest for the next step. For actions 0 and 11 prepend `rsim.recovery.checkpoint.v2` and a zero byte to the signed bytes. Use the pinned operator key. Never sign a changed checkpoint at the same position. Allow only an identical retry or the next confirmed position.
+
+For a signed outcome, return the eight-byte big-endian observation time, each required digest in [step order](../../../../crates/rsim-inventory/src/recovery/mod.rs) and a 64-byte Ed25519 signature over `Outcome::message`. The signer checks the previous input, deployment, operation, evidence, current authority and clock before signing. Keep the station's private keys, passwords and all plaintext authentication material outside receipts and logs. Action 6 goes directly to the independent retention witness.

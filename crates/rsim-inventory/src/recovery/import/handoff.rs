@@ -3,6 +3,11 @@ use super::{
     Db, Descriptor, Error, InstanceId, OperationId, Plan, Restored, Result, StagedGraph,
     VerifiedDump,
 };
+use crate::{
+    backup::Receipt,
+    custody::{Approval, ApprovalPolicy, Custodian, RecoveryOperation, ReleaseRequest},
+    security::{Digest, Fault, InstallationId},
+};
 use rsim_store::{codec::sha256, immutable::Access};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,6 +46,21 @@ pub struct Target {
     pub drill: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approver {
+    id: [u8; 16],
+    key: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    set: Vec<u8>,
+    escrow: Vec<u8>,
+    signatures: Vec<Vec<u8>>,
+}
+
 fn rejected<T>(_: T) -> Error {
     Error::Source
 }
@@ -55,6 +75,84 @@ fn valid_peer(socket: &UnixStream, own: u32, peer: u32) -> Result<()> {
 }
 
 impl Target {
+    pub fn authorization(
+        &self,
+        signers: &[Approver],
+        input: Evidence,
+    ) -> std::result::Result<(Receipt, ApprovalPolicy, Vec<Approval>), Fault> {
+        let custodians: Vec<_> = signers
+            .iter()
+            .map(|u| Custodian {
+                id: InstanceId(u.id),
+                verification_key: u.key,
+            })
+            .collect();
+        let policy = match custodians.as_slice() {
+            [owner] if owner.verification_key == self.owner => ApprovalPolicy::Owner(*owner),
+            [a, b] => ApprovalPolicy::Enterprise([*a, *b]),
+            _ => return Err(Fault::Forbidden),
+        };
+        if input.signatures.len() != custodians.len() {
+            return Err(Fault::Forbidden);
+        }
+        let approvals = custodians
+            .iter()
+            .zip(input.signatures)
+            .map(|(who, s)| {
+                Ok(Approval {
+                    signer: who.id,
+                    signature: s.try_into().map_err(|_| Fault::Integrity)?,
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, Fault>>()?;
+        let receipt = Receipt {
+            set: input.set.try_into().map_err(|_| Fault::Integrity)?,
+            escrow: input.escrow.try_into().map_err(|_| Fault::Integrity)?,
+        };
+        Ok((receipt, policy, approvals))
+    }
+
+    pub fn request(&self) -> ReleaseRequest {
+        let t = self;
+        ReleaseRequest {
+            installation: InstallationId(t.site),
+            operation: OperationId(t.operation),
+            destination: InstanceId(t.primary),
+            set: Digest(t.set),
+            purpose: if t.drill {
+                RecoveryOperation::Drill
+            } else {
+                RecoveryOperation::ReplaceSite
+            },
+            nonce: t.nonce,
+            expires_at: t.expires_at,
+        }
+    }
+
+    pub fn admission(
+        &self,
+        reset: [u8; 32],
+        plan: [u8; 32],
+        requests: u64,
+        witness: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        self.check()?;
+        if !matches!(requests, 2 | 3 | 5 | 6) || [reset, plan, witness].contains(&[0; 32]) {
+            return Err(Error::Source);
+        }
+        Ok(sha256(
+            &[
+                b"rsim.recovery.admission.v2\0".as_slice(),
+                &reset,
+                &plan,
+                &sha256(&serde_json::to_vec(self).map_err(rejected)?),
+                &requests.to_be_bytes(),
+                &witness,
+            ]
+            .concat(),
+        ))
+    }
+
     pub fn check(&self) -> Result<()> {
         if [self.site, self.operation, self.primary, self.writer].contains(&[0; 16])
             || self.primary == self.writer

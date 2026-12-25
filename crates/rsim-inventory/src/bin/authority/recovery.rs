@@ -91,11 +91,8 @@ impl Operator {
         key: [u8; 32],
     ) -> Option<([u8; 32], Outcome)> {
         let response = self.request(step as u8, &[previous.as_slice(), payload].concat())?;
-        let checks = step.required();
-        if response.len() != 8 + checks.len() * 32 + 64 {
-            return None;
-        }
-        let observed = u64::from_be_bytes(response[..8].try_into().ok()?);
+        let outcome = Outcome::from_response(step, previous, &response).ok()?;
+        let observed = outcome.observed;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -103,19 +100,6 @@ impl Operator {
         if observed > now || now - observed > 300 {
             return None;
         }
-        let evidence = checks
-            .iter()
-            .zip(response[8..].chunks_exact(32))
-            .map(|(check, bytes)| Some((*check, bytes.try_into().ok()?)))
-            .collect::<Option<Vec<_>>>()?;
-        let signature = response[response.len() - 64..].try_into().ok()?;
-        let outcome = Outcome {
-            step,
-            previous,
-            observed,
-            evidence,
-            signature,
-        };
         let message = outcome.message().ok()?;
         rsim_inventory::pilot::verified(&key, &[], &message, &outcome.signature)?;
         Some((
@@ -236,17 +220,9 @@ impl Offline {
             .await
             .ok()?;
         let reset = control.approval_message(&target);
-        let binding = sha256(
-            &[
-                b"rsim.recovery.admission.v2\0".as_slice(),
-                &reset,
-                &self.plan,
-                &sha256(&serde_json::to_vec(t).ok()?),
-                &self.requests.to_be_bytes(),
-                &self.witness,
-            ]
-            .concat(),
-        );
+        let binding = t
+            .admission(reset, self.plan, self.requests, self.witness)
+            .ok()?;
         let approved = operator.request(1, &[binding.as_slice(), &reset].concat())?;
         if approved.len() != 160 {
             return None;

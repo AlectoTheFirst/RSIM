@@ -2,14 +2,13 @@ use crate::offline::{self, Result, failed};
 use rsim_inventory::{
     backup::{Package, Receipt, SetTrust},
     custody::{
-        self, Approval, ApprovalPolicy, Binding, Custodian, FileProvider, Inventory, KeyRef,
-        OfflineDevice, Pin, Provider, Purpose, Recipient, RecoveryOperation, ReleaseDevice,
-        ReleaseRequest, Status,
+        self, Approval, ApprovalPolicy, Binding, FileProvider, Inventory, KeyRef, OfflineDevice,
+        Pin, Provider, Purpose, Recipient, ReleaseDevice, Status,
     },
-    recovery::import::handoff::{RELEASE, Target},
+    recovery::import::handoff::{Approver, Evidence, RELEASE, Target},
     rotation::Current,
     runtime::{Bootstrap, Manifest, MountConfig, Version},
-    security::{Digest, Fault, InstallationId, InstanceId, OperationId, Position},
+    security::{Digest, Fault, InstallationId, InstanceId, Position},
 };
 use rsim_store::{
     codec::{Generation, Scope, WrappedGeneration},
@@ -30,13 +29,6 @@ const ROOT: &str = "/var/lib/rsim/archive";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approver {
-    id: [u8; 16],
-    key: [u8; 32],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     target: Target,
     source: Manifest,
@@ -49,14 +41,6 @@ struct Settings {
     signing_key: [u8; 32],
     archive_key: [u8; 32],
     custodians: Vec<Approver>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Evidence {
-    set: Vec<u8>,
-    escrow: Vec<u8>,
-    signatures: Vec<Vec<u8>>,
 }
 
 impl Settings {
@@ -81,54 +65,7 @@ impl Settings {
             return Err(Fault::Oversize);
         }
         let input: Evidence = serde_json::from_slice(&bytes).map_err(failed)?;
-        let custodians: Vec<_> = self
-            .custodians
-            .iter()
-            .map(|u| Custodian {
-                id: InstanceId(u.id),
-                verification_key: u.key,
-            })
-            .collect();
-        let policy = match custodians.as_slice() {
-            [owner] if owner.verification_key == self.target.owner => ApprovalPolicy::Owner(*owner),
-            [a, b] => ApprovalPolicy::Enterprise([*a, *b]),
-            _ => return Err(Fault::Forbidden),
-        };
-        if input.signatures.len() != custodians.len() {
-            return Err(Fault::Forbidden);
-        }
-        let approvals = custodians
-            .iter()
-            .zip(input.signatures)
-            .map(|(who, s)| {
-                Ok(Approval {
-                    signer: who.id,
-                    signature: s.try_into().map_err(failed)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let receipt = Receipt {
-            set: input.set.try_into().map_err(failed)?,
-            escrow: input.escrow.try_into().map_err(failed)?,
-        };
-        Ok((receipt, policy, approvals))
-    }
-
-    fn request(&self) -> ReleaseRequest {
-        let t = &self.target;
-        ReleaseRequest {
-            installation: InstallationId(t.site),
-            operation: OperationId(t.operation),
-            destination: InstanceId(t.primary),
-            set: Digest(t.set),
-            purpose: if t.drill {
-                RecoveryOperation::Drill
-            } else {
-                RecoveryOperation::ReplaceSite
-            },
-            nonce: t.nonce,
-            expires_at: t.expires_at,
-        }
+        self.target.authorization(&self.custodians, input)
     }
 
     fn recovery_pin(&self) -> Pin {
@@ -295,7 +232,7 @@ pub(super) fn run() -> Result<()> {
             .map(|d| d.as_secs())
             .map_err(|_| custody::Error::Denied)
     };
-    let request = config.request();
+    let request = target.request();
     let device = OfflineDevice::open(
         config.custody.clone().into(),
         pin,

@@ -222,7 +222,7 @@ mod host {
         let mut downstream = window.accept(&verifier, 65524)?;
         let bytes = receive(&mut downstream)?;
         let receipt = Evidence::decode(&bytes)?;
-        let proof = review.verify(
+        let mut proof = review.verify(
             &batch,
             &receipt,
             request[1..33].try_into().map_err(lost)?,
@@ -240,11 +240,8 @@ mod host {
             return Err(Fault::Forbidden);
         }
         window.now()?;
-        let mut outcome = proof.observed.to_be_bytes().to_vec();
-        for (_, value) in proof.evidence {
-            outcome.extend(value);
-        }
-        outcome.extend(key.sign(&message).as_ref());
+        proof.signature = key.sign(&message).as_ref().try_into().map_err(lost)?;
+        let outcome = proof.response()?;
         write_frame(&mut log, retained.as_ref())?;
         write_frame(&mut log, &digest)?;
         write_frame(&mut log, &outcome)?;

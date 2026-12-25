@@ -2,6 +2,8 @@
 //! journal is independent of the database being replaced. On restart, replay
 //! the original signed evidence against that journal before resuming.
 pub mod import;
+mod retained;
+pub use retained::{Artifact, Retained};
 
 use crate::{
     audit::{ActorId, Checkpoint, Journal, Namespace, OfflineEvent, Phase},
@@ -130,7 +132,8 @@ impl Step {
 }
 
 /// Public keys come from the offline trust record, never the restored set.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Witnesses {
     pub infrastructure: [u8; 32],
     pub custody: [u8; 32],
@@ -226,6 +229,18 @@ impl<'a, 'p> Controller<'a, 'p> {
         history: &[Outcome],
         now: u64,
     ) -> Result<Self> {
+        let mut controller = Self::restore(log, approval, witnesses, history, now)?;
+        controller.last_time = now;
+        Ok(controller)
+    }
+
+    fn restore(
+        log: &'a mut Journal<'p>,
+        approval: &VerifiedRelease<'_>,
+        witnesses: Witnesses,
+        history: &[Outcome],
+        now: u64,
+    ) -> Result<Self> {
         witnesses.validate()?;
         let request = approval.request();
         let namespace = match request.purpose {
@@ -268,7 +283,6 @@ impl<'a, 'p> Controller<'a, 'p> {
         for outcome in history {
             controller.accept(outcome, now, true)?;
         }
-        controller.last_time = now;
         Ok(controller)
     }
 
@@ -304,7 +318,7 @@ impl<'a, 'p> Controller<'a, 'p> {
         Ok(self.checkpoint())
     }
 
-    fn accept(&mut self, outcome: &Outcome, now: u64, replay: bool) -> Result<()> {
+    fn validate(&self, outcome: &Outcome, now: u64) -> Result<[u8; 32]> {
         if Some(outcome.step) != self.next_step()
             || outcome.previous != self.input
             || outcome.observed < self.last_time
@@ -318,7 +332,11 @@ impl<'a, 'p> Controller<'a, 'p> {
         UnparsedPublicKey::new(&ED25519, key)
             .verify(&message, &outcome.signature)
             .map_err(|_| Fault::Forbidden)?;
-        let digest = sha256(&[message.as_slice(), &outcome.signature].concat());
+        Ok(sha256(&[message.as_slice(), &outcome.signature].concat()))
+    }
+
+    fn accept(&mut self, outcome: &Outcome, now: u64, replay: bool) -> Result<()> {
+        let digest = self.validate(outcome, now)?;
         let mut id = self.request.operation.0;
         // The journal namespace is already unique to this operation.
         id[0] = outcome.step as u8;
