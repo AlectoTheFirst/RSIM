@@ -1,6 +1,22 @@
 use super::*;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+
+const REVIEW_LIMIT: Duration = Duration::from_secs(90);
+
+// A reviewer may disconnect while waiting for the next prompt. Only an
+// inspection can be discarded. Losing the approval channel is still fatal.
+fn display(socket: &mut UnixStream, details: &[u8]) -> Option<()> {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, details).ok()?;
+    match socket.write_all(&frame) {
+        Ok(()) => Some(()),
+        Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+            Some(())
+        }
+        Err(_) => None,
+    }
+}
 
 #[derive(clap::Args)]
 pub(super) struct Console {
@@ -45,7 +61,7 @@ impl Station {
         let details = prompt(&challenge, anchor, packet)?;
         loop {
             self.cfg.now()?;
-            if pilot::boottime()?.checked_sub(start)? >= Duration::from_secs(90) {
+            if pilot::boottime()?.checked_sub(start)? >= REVIEW_LIMIT {
                 return None;
             }
             let mut socket = match self.console.accept() {
@@ -58,12 +74,12 @@ impl Station {
             };
             let reply = channel::read(&mut socket).ok()?;
             if reply.as_slice() == [0] {
-                write_frame(&mut socket, &details).ok()?;
+                display(&mut socket, &details)?;
                 continue;
             }
             if reply.first() != Some(&1)
                 || reply.get(1..33)? != challenge
-                || pilot::boottime()?.checked_sub(start)? >= Duration::from_secs(90)
+                || pilot::boottime()?.checked_sub(start)? >= REVIEW_LIMIT
             {
                 return None;
             }
@@ -88,6 +104,9 @@ impl Console {
 
     pub(super) fn inspect(self) -> Option<()> {
         let mut socket = self.open()?;
+        // The operator may still be opening its journal. This wait only affects
+        // the CLI. The station checks the original challenge and operation clocks.
+        socket.set_read_timeout(Some(REVIEW_LIMIT)).ok()?;
         write_frame(&mut socket, &[0]).ok()?;
         let data = read_frame(&mut socket).ok()??;
         let display: serde_json::Value = serde_json::from_slice(&data).ok()?;
@@ -123,5 +142,21 @@ impl Console {
         }
         println!("The station received the review. Check the operator checkpoint for completion.");
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_inspection_leaves_the_prompt_for_the_reviewer() {
+        let (mut abandoned, first) = UnixStream::pair().unwrap();
+        drop(first);
+        let prompt = b"review";
+        display(&mut abandoned, prompt).unwrap();
+        let (mut station, mut reviewer) = UnixStream::pair().unwrap();
+        display(&mut station, prompt).unwrap();
+        assert_eq!(read_frame(&mut reviewer).unwrap().unwrap(), prompt);
     }
 }

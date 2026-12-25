@@ -28,7 +28,7 @@ Set `operator_socket` to the operator's `station_socket`. Set `console_socket` t
 
 ### Review an action
 
-The reviewer runs `rsim-recovery-station inspect` with `--socket` and `--station-uid` while a request is pending. Review the operation, position, input, action and exact request against the independent records. The review for action 10 shows only the operation, isolation ID and checkpoint. The digest covers the complete packet. A request expires after 90 seconds or at operation expiry, whichever comes first.
+The reviewer runs `rsim-recovery-station inspect` with `--socket` and `--station-uid` while a request is pending. The command waits up to 90 seconds for a prompt. If the reviewer disconnects during inspection, inspect the pending request again. This keeps the original approval deadline and grants no access. Review the operation, position, input, action and exact request against the independent records. The review for action 10 shows only the operation, isolation ID and checkpoint. The digest covers the complete packet. A request expires after 90 seconds or at operation expiry, whichever comes first.
 
 After verifying the evidence, run `rsim-recovery-station approve` with the same socket and UID, the displayed hex value under `--challenge` and the absolute path of a private binary file under `--reply` when needed. The reviewer owns this 0400 file. Keep passwords in separate temporary credential mounts. An acknowledgement confirms receipt of the review only. Check the operator checkpoint to confirm completion. Withhold approval if a check fails.
 
