@@ -16,7 +16,13 @@ pub struct RecoveryAccess {
     pub verifier: Secret,
 }
 
+#[cfg(target_os = "linux")]
+pub mod link;
+
+#[derive(Clone)]
 pub struct Verification {
+    #[cfg(target_os = "linux")]
+    socket: Option<std::sync::Arc<std::os::unix::net::UnixStream>>,
     target: [u8; 32],
     current: AuthorityTuple,
     isolation: [u8; 16],
@@ -25,6 +31,10 @@ pub struct Verification {
 }
 impl Verification {
     pub fn check(&self, target: &QueryTarget) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(socket) = &self.socket {
+            link::connected(socket)?;
+        }
         if self.target != target.digest()
             || self.changes.has_changed().map_err(lost)?
             || query::elapsed()? >= self.expires
@@ -235,6 +245,8 @@ impl<'a, 'p> Recovery<'a, 'p> {
             0,
         )?;
         let grant = Verification {
+            #[cfg(target_os = "linux")]
+            socket: None,
             target: target.digest(),
             current: ctx.before,
             isolation: self.isolation,
@@ -474,5 +486,117 @@ impl<'a, 'p> Recovery<'a, 'p> {
             0,
         )?;
         Ok(())
+    }
+}
+
+impl Recovery<'_, '_> {
+    /// Count quarantined work only after the importer and reset agree.
+    pub async fn inventory(&self, operation: [u8; 16]) -> Result<[u64; 4]> {
+        let ctx = self.context().await?;
+        let epoch = i64::try_from(ctx.before.recovery_epoch).map_err(lost)?;
+        let row = ctx
+            .client
+            .query_one(
+                "SELECT * FROM public.restored_inventory($1,$2,$3)",
+                &[&&ctx.before.installation.0[..], &epoch, &&operation[..]],
+            )
+            .await
+            .map_err(lost)?;
+        let mut counts = [0; 4];
+        for (i, n) in counts.iter_mut().enumerate() {
+            *n = row
+                .try_get::<_, i64>(i)
+                .map_err(lost)?
+                .try_into()
+                .map_err(lost)?;
+        }
+        Ok(counts)
+    }
+
+    pub fn activation_message(
+        &self,
+        operation: [u8; 16],
+        proof: [u8; 32],
+        has_snapshot: bool,
+        expires: u64,
+    ) -> Result<[u8; 32]> {
+        if self.audit.config().namespace != audit::Namespace::Recovery(self.isolation)
+            || operation == [0; 16]
+            || proof == [0; 32]
+            || self.audit.pending().next().is_some()
+            || now()? / 1_000_000 >= expires
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(hash(&[
+            b"rsim.replacement.v2\0",
+            &crate::authority::initial_record(self.journal.head()),
+            &self.isolation,
+            &operation,
+            &proof,
+            &self.checkpoint().digest,
+            &[u8::from(has_snapshot)],
+            &expires.to_be_bytes(),
+        ]))
+    }
+
+    /// The recovery namespace becomes terminal. Starting the designated
+    /// writer still requires a separate live journal and fresh service grants.
+    pub async fn activate(
+        &mut self,
+        operation: [u8; 16],
+        proof: [u8; 32],
+        has_snapshot: bool,
+        expires: u64,
+        signature: [u8; 64],
+    ) -> Result<AuthorityTuple> {
+        let mut ctx = self.context().await?;
+        let message = self.activation_message(operation, proof, has_snapshot, expires)?;
+        verify_approval(self.owner, &message, &signature)?;
+        let actor = ctx.before.primary.0;
+        let mut change = ctx.transition(20, actor, &[&message, &signature])?;
+        change.kind = ChangeKind::ActivateReplacement;
+        change.successor.state = if has_snapshot {
+            State::Serving
+        } else {
+            State::Empty
+        };
+        let deadline = i64::try_from(expires).map_err(lost)?;
+        self.record(&ctx, 20, actor, change.change, audit::Phase::Intent, 0)?;
+        self.journal.prepare_replacement(change)?;
+        let tx = bounded(&mut ctx.client).await?;
+        tx.query_one(
+            "SELECT public.activate_replacement($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)",
+            &[&ctx.expected,&&ctx.op.0[..],&&operation[..],&&self.isolation[..],&&self.owner[..],
+                &&change.change.0[..],&has_snapshot,&deadline],
+        ).await.map_err(lost)?;
+        tx.commit().await.map_err(lost)?;
+        reconcile_identity(self.db, self.journal).await?;
+        self.record(&ctx, 20, actor, change.change, audit::Phase::Completed, 0)?;
+        Ok(self.journal.head())
+    }
+}
+
+impl Recovery<'_, '_> {
+    pub async fn confirm_emergency_denied(
+        &mut self,
+        source: Source,
+        credential: &str,
+        name: &str,
+    ) -> Result<()> {
+        let mut ctx = self.context().await?;
+        let proof = proof(&ctx.before.installation.0, credential);
+        let attempt = ctx.attempt(15, source, name, &proof, true).await?;
+        if !matches!(attempt.valid(), Err(Error::MissingIdentity)) {
+            return Err(Error::Integrity);
+        }
+        self.record(
+            &ctx,
+            15,
+            [0; 16],
+            Digest(random()?),
+            audit::Phase::Denial,
+            401,
+        )
     }
 }

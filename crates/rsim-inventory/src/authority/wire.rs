@@ -81,6 +81,7 @@ impl Encode {
             ChangeKind::RecoveryBinding => 7,
             ChangeKind::DeviceTrust => 8,
             ChangeKind::WriterTransfer => 9,
+            ChangeKind::ActivateReplacement => 10,
         });
         self.tuple(t.predecessor);
         self.tuple(t.successor);
@@ -203,6 +204,7 @@ impl Decode<'_> {
                 7 => ChangeKind::RecoveryBinding,
                 8 => ChangeKind::DeviceTrust,
                 9 => ChangeKind::WriterTransfer,
+                10 => ChangeKind::ActivateReplacement,
                 _ => return Err(Fault::Integrity),
             },
             predecessor: self.tuple()?,

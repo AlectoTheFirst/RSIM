@@ -102,6 +102,7 @@ pub enum ChangeKind {
     RecoveryBinding,
     DeviceTrust,
     WriterTransfer,
+    ActivateReplacement,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,17 @@ impl Transition {
                 }
                 expected.authorization = after.authorization;
             }
+            ChangeKind::ActivateReplacement => {
+                if before.state != State::Recovery
+                    || !before.enrollment_closed
+                    || !matches!(after.state, State::Empty | State::Serving)
+                    || !advances(before.authorization, after.authorization)
+                {
+                    return Isolate;
+                }
+                expected.state = after.state;
+                expected.authorization = after.authorization;
+            }
             ChangeKind::WriterTransfer => {
                 if !matches!(before.state, State::Empty | State::Serving)
                     || !before.enrollment_closed
@@ -243,7 +255,8 @@ impl Transition {
             | ChangeKind::ReissueEnrollment
             | ChangeKind::RecoveryBinding
             | ChangeKind::DeviceTrust
-            | ChangeKind::WriterTransfer => CancelUnderFence,
+            | ChangeKind::WriterTransfer
+            | ChangeKind::ActivateReplacement => CancelUnderFence,
         }
     }
 }

@@ -26,6 +26,7 @@ mod service {
     #[derive(Clone, ValueEnum)]
     enum Command {
         Initialize,
+        Recover,
         Serve,
     }
 
@@ -65,6 +66,7 @@ mod service {
         recovery: Option<[u8; 16]>,
         tls: Option<Tls>,
         services: Option<Services>,
+        offline: Option<Offline>,
     }
 
     #[derive(Deserialize)]
@@ -224,6 +226,7 @@ mod service {
     }
 
     include!("authority/services.rs");
+    include!("authority/recovery.rs");
     pub fn run() -> Option<()> {
         let args = Args::parse();
         let data = private_file(&args.config)?;
@@ -256,7 +259,24 @@ mod service {
                 let initial = authority::decode_initial(&frame).ok()?;
                 Journal::create(mount, provider, key, namespace, initial).ok()?;
             }
+            Command::Recover => {
+                if cfg.services.is_some() || cfg.tls.is_some() || cfg.recovery.is_none() {
+                    return None;
+                }
+                let mut journal = Journal::open(mount, provider, key, namespace).ok()?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                runtime.block_on(
+                    cfg.offline?
+                        .run(&mut journal, cfg.recovery?, cfg.supervisor),
+                )?;
+            }
             Command::Serve => {
+                if cfg.offline.is_some() {
+                    return None;
+                }
                 let mut journal = Journal::open(mount, provider, key, namespace).ok()?;
                 let keys = authority::ControlKeys {
                     coordinator: cfg.coordinator,

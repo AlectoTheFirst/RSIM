@@ -206,6 +206,16 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "pilot_approvals",
         include_str!("../migrations/0038_pilot_approvals.sql"),
     ),
+    (
+        39,
+        "replacement",
+        include_str!("../migrations/0039_replacement.sql"),
+    ),
+    (
+        40,
+        "pilot_control",
+        include_str!("../migrations/0040_pilot_control.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

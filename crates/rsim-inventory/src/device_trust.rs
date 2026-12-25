@@ -179,13 +179,8 @@ impl Candidate {
 
     /// Retain the exact encrypted candidate across the independent approval.
     pub fn stage(&self, store: &rsim_store::immutable::Store) -> Result<Digest> {
-        let mut e = rsim_store::codec::cbor::Encoder(Vec::new());
-        e.record(75, 5);
-        e.reference(&self.sealed.reference);
-        e.bytes(&self.sealed.payload);
-        e.bytes(&self.sealed.wrap);
-        let bytes = e.finish().map_err(invalid)?;
-        store.put_envelope(&bytes).map(Digest).map_err(invalid)
+        store.put(&self.sealed).map_err(invalid)?;
+        store.put_envelope(&self.body).map(Digest).map_err(invalid)
     }
 
     pub fn resume(
@@ -195,28 +190,22 @@ impl Candidate {
         revision: u64,
         digest: Digest,
         generation: &Generation<'_>,
+        access: &impl Access,
     ) -> Result<Self> {
-        let bytes = store.envelope(staged.0).map_err(invalid)?;
-        let mut d = rsim_store::codec::cbor::Decoder::new(&bytes).map_err(invalid)?;
-        d.record(75, 5).map_err(invalid)?;
-        let reference = d.reference().map_err(invalid)?;
-        reference
-            .require(Purpose::OperationalTrust)
-            .map_err(invalid)?;
-        let payload = d.bytes(MAX_PLAINTEXT).map_err(invalid)?;
-        let wrap = d.bytes(rsim_store::codec::WRAP_LENGTH).map_err(invalid)?;
-        d.finish().map_err(invalid)?;
+        let sealed = store.staged_policy(staged.0, access).map_err(invalid)?;
+        access.check().map_err(invalid)?;
         let plaintext = generation
-            .open(&reference, payload, wrap, MAX_PLAINTEXT)
+            .open(
+                &sealed.reference,
+                &sealed.payload,
+                &sealed.wrap,
+                MAX_PLAINTEXT,
+            )
             .map_err(invalid)?;
+        access.check().map_err(invalid)?;
         let record = Policy::decode(&plaintext, revision, digest.0).map_err(invalid)?;
         Self::validate_update(&update, &record, digest)?;
-        let body = reference.encode().map_err(invalid)?;
-        let sealed = Sealed {
-            reference,
-            payload: payload.to_vec(),
-            wrap: wrap.to_vec(),
-        };
+        let body = sealed.reference.encode().map_err(invalid)?;
         Ok(Self {
             update,
             revision,

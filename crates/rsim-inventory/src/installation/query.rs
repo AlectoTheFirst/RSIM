@@ -14,7 +14,7 @@ pub enum QueryAction {
     Point = 121,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryTarget {
     action: QueryAction,
     snapshot: Option<String>,

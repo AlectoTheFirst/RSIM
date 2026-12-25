@@ -7,7 +7,7 @@ COPY crates/ crates/
 COPY ui/ ui/
 RUN cargo build --locked --release -p rsim-inventory -p rsim-api -p rsim-collect -p rsim-store \
       --bin rsim-pilot --bin rsim-stage --bin rsim-grant-admin --bin rsim-migrate \
-      --bin rsim-pilot-api --bin rsim-pilot-collector --bin rsim-audit --bin rsim-backup --bin rsim-rotation \
+      --bin rsim-pilot-api --bin rsim-verify-api --bin rsim-verifier --bin rsim-pilot-collector --bin rsim-audit --bin rsim-backup --bin rsim-rotation \
       --bin rsim-key-release --bin rsim-restore --bin rsim-table-decoder \
       --bin rsim-supervisor --bin rsim-pilot-relay --bin rsim-authority \
     && mkdir -p /out/roles /out/bin /out/host \
@@ -16,7 +16,7 @@ RUN cargo build --locked --release -p rsim-inventory -p rsim-api -p rsim-collect
     && cp rsim-supervisor rsim-pilot-relay rsim-authority /out/host/ \
     && cp rsim-pilot-api /out/roles/api \
     && cp rsim-pilot-collector /out/roles/collector \
-    && for role in stage grant-admin audit backup rotation key-release restore; do cp rsim-$role /out/roles/$role; done
+    && for role in stage grant-admin audit backup rotation key-release restore verify-api verifier; do cp rsim-$role /out/roles/$role; done
 RUN --mount=type=secret,id=pilot_pub,required=true \
     test "$(wc -c </run/secrets/pilot_pub)" = 32 && cp /run/secrets/pilot_pub /out/pilot.pub
 

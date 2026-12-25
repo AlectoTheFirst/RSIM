@@ -110,6 +110,7 @@ impl TrustJob {
             revision,
             Hash(self.policy),
             &generation,
+            live.access.as_ref(),
         )?;
         let job = Job {
             id: OperationId(approval.job),

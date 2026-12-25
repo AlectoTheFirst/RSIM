@@ -131,7 +131,15 @@ impl Log {
     }
 
     fn validate(&self, namespace: Namespace, event: Event, t: Transition) -> Result<()> {
-        namespace.validate(t.successor)?;
+        namespace.validate(t.predecessor)?;
+        if t.kind == ChangeKind::ActivateReplacement {
+            if !matches!(namespace, Namespace::Recovery(_)) {
+                return Err(Fault::Forbidden);
+            }
+            Namespace::Live.validate(t.successor)?;
+        } else {
+            namespace.validate(t.successor)?;
+        }
         if t.operation.0 == [0; 16]
             || t.change.0 == [0; 32]
             || t.predecessor != self.head
@@ -264,7 +272,17 @@ impl Journal {
     }
 
     pub fn prepare(&mut self, t: Transition) -> Result<()> {
-        if t.kind == ChangeKind::Failover {
+        if matches!(
+            t.kind,
+            ChangeKind::Failover | ChangeKind::ActivateReplacement
+        ) {
+            return Err(Fault::Forbidden);
+        }
+        self.prepare_inner(t)
+    }
+
+    pub(crate) fn prepare_replacement(&mut self, t: Transition) -> Result<()> {
+        if t.kind != ChangeKind::ActivateReplacement || !self.log.denials.is_empty() {
             return Err(Fault::Forbidden);
         }
         self.prepare_inner(t)
@@ -282,6 +300,7 @@ impl Journal {
                         | ChangeKind::RecoveryBinding
                         | ChangeKind::DeviceTrust
                         | ChangeKind::WriterTransfer
+                        | ChangeKind::ActivateReplacement
                 )
             {
                 return Err(Fault::Authority);

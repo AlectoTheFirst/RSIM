@@ -263,6 +263,21 @@ impl Store {
         receive(&payload, &wrap)
     }
 
+    /// Reopen the exact encrypted policy approved by the operator.
+    pub fn staged_policy(&self, digest: Digest, access: &impl Access) -> Result<Sealed> {
+        access.check()?;
+        let reference = Reference::decode(&self.envelope(digest)?)?;
+        reference.require(Purpose::OperationalTrust)?;
+        let mut payload = vec![0; reference.plaintext_length()? + codec::PAYLOAD_OVERHEAD];
+        let mut wrap = [0; WRAP_LENGTH];
+        self.read_pair(&|| access.check(), &reference, &mut payload, &mut wrap)?;
+        Ok(Sealed {
+            reference,
+            payload,
+            wrap: wrap.to_vec(),
+        })
+    }
+
     pub fn put_envelope(&self, bytes: &[u8]) -> Result<Digest> {
         if !(65..=4096).contains(&bytes.len()) {
             return Err(Error::Integrity);

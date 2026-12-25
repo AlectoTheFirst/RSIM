@@ -2,6 +2,10 @@
 //! restored primary. It returns a receipt through the local interface.
 
 mod gate;
+#[cfg(target_os = "linux")]
+mod isolated;
+#[cfg(target_os = "linux")]
+pub use isolated::{IsolationMonitor, verify_remote};
 mod monitor;
 mod plan;
 mod read;
@@ -49,6 +53,35 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    pub fn validate(&self, plan: &Plan) -> Result<()> {
+        let c = plan.controls();
+        if self.time_us >= c.expires_us
+            || [
+                self.answers,
+                self.checkpoint.digest,
+                self.monitor,
+                self.revocation,
+            ]
+            .contains(&[0; 32])
+            || self.plan != plan.digest()
+            || self.installation != c.installation
+            || self.set != c.set
+            || self.operation != c.operation
+            || self.destination != c.destination
+            || self.marker != c.marker
+            || self.publication_counter != c.publication_counter
+            || self.publication_digest != c.publication_digest
+            || self.time_us < c.not_before_us
+            || self.allowed != read::requests(c).len() as u64
+            || self.denied != 2
+            || self.egress != 0
+            || self.checkpoint.position == 0
+        {
+            return Err(Fault::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Bind the independently approved checks to the exact restore operation.
     /// The witness inspects the retained evidence before countersigning. A
     /// failed signature or journal append leaves the controller at Verify.
@@ -59,6 +92,7 @@ impl Evidence {
         now_us: u64,
         witness: impl FnOnce(&[u8]) -> Result<[u8; 64]>,
     ) -> Result<Outcome> {
+        self.validate(plan)?;
         let c = plan.controls();
         if controller.next_step() != Some(Step::Verify)
             || !controller.matches_release(
@@ -67,21 +101,8 @@ impl Evidence {
                 self.operation,
                 self.destination,
             )
-            || self.plan != plan.digest()
-            || self.installation != c.installation
-            || self.set != c.set
-            || self.operation != c.operation
-            || self.destination != c.destination
-            || self.marker != c.marker
-            || self.publication_counter != c.publication_counter
-            || self.publication_digest != c.publication_digest
-            || self.time_us < c.not_before_us
             || self.time_us > now_us
             || now_us >= c.expires_us
-            || self.allowed != read::requests(c).len() as u64
-            || self.denied != 2
-            || self.egress != 0
-            || self.checkpoint.position == 0
         {
             return Err(Fault::Forbidden);
         }
@@ -104,6 +125,10 @@ impl Evidence {
     }
 
     pub fn digest(&self) -> Digest {
+        sha256(&self.encode())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder(Vec::new());
         e.record(62, 19);
         e.bytes(&self.installation);
@@ -123,7 +148,7 @@ impl Evidence {
         e.uint(self.allowed);
         e.uint(self.denied);
         e.uint(self.egress);
-        sha256(&e.0)
+        e.0
     }
 }
 
@@ -137,14 +162,70 @@ fn appended(before: Checkpoint, after: Checkpoint) -> Result<()> {
     Ok(())
 }
 
-async fn admit(control: &mut Recovery<'_, '_>, token: &str, plan: &Plan) -> Result<Verification> {
+enum Session<'a, 'b, 'c> {
+    Local(&'a mut Recovery<'b, 'c>),
+    #[cfg(target_os = "linux")]
+    Remote(&'a mut rsim_inventory::installation::link::Link),
+}
+
+impl Session<'_, '_, '_> {
+    fn checkpoint(&self) -> Checkpoint {
+        match self {
+            Self::Local(c) => c.checkpoint(),
+            #[cfg(target_os = "linux")]
+            Self::Remote(c) => c.checkpoint(),
+        }
+    }
+
+    async fn verify(&mut self, token: &str, target: &QueryTarget) -> Result<Verification> {
+        match self {
+            Self::Local(c) => c.verify(token, target).await,
+            #[cfg(target_os = "linux")]
+            Self::Remote(c) => c.verify(target).await,
+        }
+    }
+
+    async fn verification_outcome(
+        &mut self,
+        grant: &Verification,
+        target: &QueryTarget,
+        status: u16,
+        digest: Digest,
+    ) -> Result<()> {
+        match self {
+            Self::Local(c) => c.verification_outcome(grant, target, status, digest).await,
+            #[cfg(target_os = "linux")]
+            Self::Remote(c) => c.outcome(grant, status, digest),
+        }
+    }
+
+    async fn retire_verifier(
+        &mut self,
+        grant: &Verification,
+        token: &str,
+        target: &QueryTarget,
+        answers: Digest,
+    ) -> Result<Digest> {
+        match self {
+            Self::Local(c) => c.retire_verifier(grant, token, target, answers).await,
+            #[cfg(target_os = "linux")]
+            Self::Remote(c) => c.retire(grant, answers),
+        }
+    }
+}
+
+async fn admit(
+    control: &mut Session<'_, '_, '_>,
+    token: &str,
+    plan: &Plan,
+) -> Result<Verification> {
     let before = control.checkpoint();
     let grant = control.verify(token, plan.target()).await?;
     appended(before, control.checkpoint())?;
     Ok(grant)
 }
 
-async fn denial(control: &mut Recovery<'_, '_>, token: &str) -> Result<()> {
+async fn denial(control: &mut Session<'_, '_, '_>, token: &str) -> Result<()> {
     let target = QueryTarget::new(QueryAction::Status, None, &[])?;
     let before = control.checkpoint();
     match control.verify(token, &target).await {
@@ -155,7 +236,7 @@ async fn denial(control: &mut Recovery<'_, '_>, token: &str) -> Result<()> {
 }
 
 async fn outcome(
-    control: &mut Recovery<'_, '_>,
+    control: &mut Session<'_, '_, '_>,
     grant: &Verification,
     plan: &Plan,
     result: Result<read::Outcome>,
@@ -186,12 +267,31 @@ pub async fn verify<A: Reader>(
     reader: Arc<A>,
     monitor: &mut impl Monitor,
 ) -> Result<Evidence> {
-    let scope = reader.scope();
+    run(
+        &mut Session::Local(control),
+        token,
+        plan,
+        reader.scope(),
+        |_| Ok((store, reader)),
+        monitor,
+    )
+    .await
+}
+
+async fn run<A: Reader>(
+    control: &mut Session<'_, '_, '_>,
+    token: &str,
+    plan: &Plan,
+    scope: ReaderScope,
+    open: impl FnOnce(&Verification) -> Result<(Arc<Store>, Arc<A>)>,
+    monitor: &mut impl Monitor,
+) -> Result<Evidence> {
     scope.validate(plan)?;
     let mut chain = monitor::Chain::default();
     let mut answers = plan.digest();
     chain.sample(monitor, plan, scope, control.checkpoint(), answers)?;
     let admitted = admit(control, token, plan).await?;
+    let (store, reader) = open(&admitted)?;
     let hold = gate::Hold::new(reader, scope, admitted, plan)?;
     let access = hold.0.clone();
     denial(control, token).await?;

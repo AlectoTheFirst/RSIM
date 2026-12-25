@@ -160,6 +160,11 @@ mod live {
             .stage_trust(&db, &graph, &source, &next, None)
             .await?;
         grant.check()?;
+        let mut successor = m;
+        successor.store = c.destination;
+        let digest = graph.descriptor().digest();
+        checkpoints.stage_manifest(digest, &successor)?;
+        grant.check()?;
         worker
             .publish(&db, &db, &mut journal, &graph, operation)
             .await?;

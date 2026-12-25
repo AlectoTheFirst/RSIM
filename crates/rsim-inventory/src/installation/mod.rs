@@ -5,6 +5,8 @@ pub mod channel;
 mod provision;
 mod query;
 mod recovery;
+#[cfg(target_os = "linux")]
+pub use recovery::link;
 
 pub use crate::security::Fault as Error;
 use crate::{
