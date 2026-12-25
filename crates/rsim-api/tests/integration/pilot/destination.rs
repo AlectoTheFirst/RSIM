@@ -15,7 +15,7 @@ pub(super) struct Database {
     pub admin: Client,
     pub authority: Db,
     importer: Db,
-    name: String,
+    pub name: String,
     _secrets: Vec<NamedTempFile>,
 }
 

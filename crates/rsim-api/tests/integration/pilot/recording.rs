@@ -24,7 +24,42 @@ pub(super) struct Recording {
     _root: tempfile::TempDir,
 }
 
+pub(super) struct Publisher<'a> {
+    pub collector: &'a Db,
+    pub authority: &'a Db,
+    pub config: &'a rsim_inventory::runtime::Config,
+}
+
+impl Publisher<'_> {
+    async fn pin(&self, log: &Journal, boot: u8) -> Live {
+        runtime(self.config)
+            .open(
+                self.collector,
+                self.authority,
+                log,
+                Arc::new(Supervisor(boot, Mutex::default())),
+                InstanceId([boot; 16]),
+                PinKind::Publish,
+            )
+            .await
+            .unwrap()
+    }
+}
+
 impl Recording {
+    // The devices survive the site. Keep only the external mock responses
+    // and reviewed identities. Reopen the policy from encrypted storage.
+    pub fn devices_only(mut self) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for name in std::iter::once(demo::DEVICES.to_owned()).chain((1..=3).map(demo::cycle_dir)) {
+            fs::rename(self.folder.join(&name), root.path().join(name)).unwrap();
+        }
+        self.folder = root.path().to_owned();
+        self._root = root;
+        assert!(!self.folder.join("policy.cbor").exists());
+        self
+    }
+
     pub async fn prepare(site: &Site, log: &mut Journal, owner: &Owner) -> Self {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("devices");
@@ -96,7 +131,13 @@ impl Recording {
                 )
             };
             let job = owner
-                .authorize(site, log, 30 + pos as u8, target, Purpose::ReplacePin)
+                .authorize(
+                    &site.authority,
+                    log,
+                    30 + pos as u8,
+                    target,
+                    Purpose::ReplacePin,
+                )
                 .await;
             let live = open(site, log, 151 + pos as u8 * 2, PinKind::Publish).await;
             let generation = live
@@ -152,13 +193,13 @@ impl Recording {
             )
             .unwrap();
         owner
-            .authorize(site, log, 90, target, Purpose::Collect)
+            .authorize(&site.authority, log, 90, target, Purpose::Collect)
             .await;
     }
 
     pub async fn collect(
         &self,
-        site: &Site,
+        publisher: Publisher<'_>,
         log: &mut Journal,
         owner: &Owner,
         cycle: u8,
@@ -173,20 +214,27 @@ impl Recording {
         };
         let before = log.head().publication;
         let target = {
-            let bytes = fs::read(self.folder.join("policy.cbor")).unwrap();
-            let record = Record::decode(&bytes, log.head().trust_revision, self.policy).unwrap();
-            Policy::from_record(record, self.policy)
-                .unwrap()
-                .recorded_target(&devices, self.version, rules, before.digest.0)
-                .unwrap()
+            let reviewed = publisher.pin(log, n + 4).await;
+            Policy::load(
+                publisher.collector,
+                reviewed.pin.lease(),
+                self.identity,
+                self.policy,
+                reviewed.access.as_ref(),
+                self.version,
+            )
+            .await
+            .unwrap()
+            .recorded_target(&devices, self.version, rules, before.digest.0)
+            .unwrap()
         };
         let job = owner
-            .authorize(site, log, n, target, Purpose::Collect)
+            .authorize(publisher.authority, log, n, target, Purpose::Collect)
             .await;
-        let live = open(site, log, n + 1, PinKind::Publish).await;
+        let live = publisher.pin(log, n + 1).await;
         let lease = live.pin.lease();
         let policy = Policy::load(
-            &site.collector,
+            publisher.collector,
             lease,
             self.identity,
             self.policy,
@@ -230,8 +278,8 @@ impl Recording {
             clock: Arc::new(TokioClock::new(time_ms)),
         };
         let publication = PublicationTarget {
-            db: &site.collector,
-            authority: &site.authority,
+            db: publisher.collector,
+            authority: publisher.authority,
             journal: log,
             pin: &live.pin,
             signer: live.signer.as_ref().unwrap(),
@@ -259,7 +307,7 @@ impl Recording {
 impl Owner {
     async fn authorize(
         &self,
-        site: &Site,
+        authority: &Db,
         log: &mut Journal,
         n: u8,
         target: Digest,
@@ -272,7 +320,7 @@ impl Owner {
             action["kind"] = json!("trust");
             action["approver"] = json!(SECOND.0);
         }
-        self.approve(site, log, n + 100, action, trust).await;
+        self.apply(authority, log, n + 100, action, trust).await;
         Job {
             id: OperationId([n; 16]),
             subject: InstanceId(self.subject),

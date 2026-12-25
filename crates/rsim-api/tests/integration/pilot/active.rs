@@ -159,16 +159,27 @@ fn project(from: &Mount, to: &Mount) {
     }
 }
 
+pub(super) struct Continuation<'a> {
+    pub estate: &'a Value,
+    pub before: &'a [[u8; 32]],
+    pub old_session: &'a str,
+    pub devices: &'a recording::Recording,
+}
+
 impl Active {
     pub async fn resume(
         self,
         owner: &mut Owner,
         offline: &mut archive::Offline,
         drill: &drill::Drill<'_>,
-        estate: &Value,
-        before: &[[u8; 32]],
-        old_session: &str,
-    ) {
+        continuation: Continuation<'_>,
+    ) -> (archive::Backup, Vec<[u8; 32]>) {
+        let Continuation {
+            estate,
+            before,
+            old_session,
+            devices,
+        } = continuation;
         let stage = drill.stage;
         let db = drill.database;
         let temporary = tempfile::tempdir().unwrap();
@@ -316,6 +327,84 @@ impl Active {
         eprintln!(
             "pilot: one new writer admitted, stale credentials refused and permanent HTTPS answers unchanged"
         );
+        drop(live);
+        devices
+            .collect(
+                recording::Publisher {
+                    collector: &collector,
+                    authority: &db.authority,
+                    config: &write,
+                },
+                &mut log,
+                owner,
+                2,
+                estate["answers"][2]["time_ms"].as_u64().unwrap(),
+            )
+            .await;
+        let (reader, watchdog, boot) = open(&read, 234);
+        let live = reader
+            .open(&api, &db.authority, &log, watchdog, boot, PinKind::Read)
+            .await
+            .unwrap();
+        https.install(live).await;
+        let after = https.verify(&cookie, estate, 3).await;
+        assert_ne!(after[1], before[1]);
+        assert_eq!(&after[3..], &before[1..3]);
+        https.retire();
+        let held = db.admin.query_one("SELECT count(*)=1 AND bool_and(state='quarantined') FROM service_jobs WHERE job_id=$1", &[&&[90_u8;16][..]]).await.unwrap();
+        assert!(held.get::<_, bool>(0));
+        eprintln!(
+            "pilot: new approval published cycle 2, current and previous HTTPS answers correct, restored job still held"
+        );
+
+        let key_mount = site::mount(temporary.path(), "backup");
+        let pins = [Purpose::Backup, Purpose::SetSignature].map(|purpose| {
+            let key = rsim_inventory::custody::KeyRef {
+                version: 2,
+                ..site::key(purpose, InstanceId([235; 16]))
+            };
+            offline.deposit(&key_mount, key).0
+        });
+        for pin in pins {
+            register(owner, &db.authority, &mut log, offline, n, pin).await;
+            n += 1;
+            let k = pin.key;
+            owner
+                .apply(
+                    &db.authority,
+                    &mut log,
+                    n,
+                    json!({"kind":"grant","instance":k.recipient.0,"service":"rsim_backup",
+                       "purpose":k.purpose as u8,"key":k.id,"version":k.version}),
+                    false,
+                )
+                .await;
+            n += 1;
+        }
+        let (backup, _credential) = db.issue("rsim_backup").await;
+        let passfile = site::dump_passfile(&db.admin, &db.name).await;
+        let (reader, watchdog, boot) = open(&read, 236);
+        let live = reader
+            .open(&api, &db.authority, &log, watchdog, boot, PinKind::Read)
+            .await
+            .unwrap();
+        assert_eq!(live.graph.snapshots().count(), 3);
+        let retained = archive::Sender {
+            source: read.manifest,
+            live,
+            db: &backup,
+            authority: &db.authority,
+            key_mount: &key_mount,
+            pins,
+            staging: temporary.path(),
+            passfile: passfile.path(),
+            boot: 237,
+        }
+        .send(&log, offline)
+        .await;
+        assert!(retained.trust.sequence > stage.target.sequence);
+        assert_ne!(retained.trust.digest, stage.target.set);
+        (retained, after)
     }
 }
 

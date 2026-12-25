@@ -88,6 +88,22 @@ pub(super) async fn connect(config: tokio_postgres::Config, ca: &str) -> Client 
     client
 }
 
+pub(super) async fn dump_passfile(admin: &Client, name: &str) -> NamedTempFile {
+    let mut passfile = NamedTempFile::new().unwrap();
+    let secret = rsim_inventory::new_secret("").unwrap().0;
+    assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
+    admin
+        .batch_execute(&format!("ALTER ROLE rsim_dump LOGIN PASSWORD '{secret}'"))
+        .await
+        .unwrap();
+    writeln!(passfile, "127.0.0.1:55432:{name}:rsim_dump:{secret}").unwrap();
+    passfile
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))
+        .unwrap();
+    passfile
+}
+
 impl Site {
     pub fn into_offline(self) -> archive::Offline {
         self.offline
@@ -213,18 +229,7 @@ impl Site {
             );
             credentials.insert(role, file);
         }
-        let mut passfile = NamedTempFile::new().unwrap();
-        let secret = rsim_inventory::new_secret("").unwrap().0;
-        assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
-        admin
-            .batch_execute(&format!("ALTER ROLE rsim_dump LOGIN PASSWORD '{secret}'"))
-            .await
-            .unwrap();
-        writeln!(passfile, "127.0.0.1:55432:{name}:rsim_dump:{secret}").unwrap();
-        passfile
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o400))
-            .unwrap();
+        let passfile = dump_passfile(&admin, &name).await;
         let [installer, authority, api, collector, rotation, backup]: [Db; 6] =
             roles.try_into().ok().unwrap();
         let state = tempfile::tempdir().unwrap();

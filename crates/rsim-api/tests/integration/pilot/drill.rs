@@ -16,13 +16,18 @@ pub(super) fn plan(
     approver: &Ed25519KeyPair,
 ) -> Plan {
     let t = &stage.target;
+    let history = if stage.pass == replacement::Pass::SuccessorDrill {
+        3
+    } else {
+        2
+    };
     let c = Controls {
         installation: t.site,
         set: t.set,
         operation: t.operation,
         destination: t.primary,
         primary: t.primary,
-        isolation: if t.drill { [129; 16] } else { [149; 16] },
+        isolation: [t.operation[0] + 8; 16],
         recovery_epoch: t.recovery_epoch,
         publication_counter: t.counter,
         publication_digest: t.successor,
@@ -34,7 +39,7 @@ pub(super) fn plan(
             - 1_000_000,
         expires_us: t.expires_at * 1_000_000,
         monitor_key: monitor.verification_key(),
-        history_count: 2,
+        history_count: history as u64,
         query: serde_json::to_vec(&estate["query"]).unwrap(),
         neighbor_ip: estate["neighbor"]["destination.ip"]
             .as_str()
@@ -47,8 +52,9 @@ pub(super) fn plan(
             .as_array()
             .unwrap()
             .iter()
-            .take(2)
+            .take(history)
             .rev()
+            .take(2)
             .map(|v| serde_json::from_value(v.clone()).unwrap())
             .collect(),
     };
@@ -80,7 +86,11 @@ impl Drill<'_> {
         let independent = tempfile::tempdir_in("/dev/shm").unwrap();
         let witness = site::mount(keys.path(), "journal-signer");
         let audit_keys = site::mount(keys.path(), "audit-keys");
-        let version = if self.stage.target.drill { 2 } else { 3 };
+        let version = match self.stage.pass {
+            replacement::Pass::Drill => 2,
+            replacement::Pass::Replace => 3,
+            replacement::Pass::SuccessorDrill => 5,
+        };
         let (witness_pin, _) = offline.deposit(
             &witness,
             KeyRef {
@@ -121,8 +131,8 @@ impl Drill<'_> {
         let mut trail = audit::Journal::create(config.clone(), &provider).unwrap();
         let wrapped = trail.wrapped_key().to_vec();
         let scope = ReaderScope {
-            grant: [131; 16],
-            boot: [132; 16],
+            grant: [self.stage.target.operation[0] + 10; 16],
+            boot: [self.stage.target.operation[0] + 11; 16],
             destination: c.destination,
             operation: c.operation,
             isolation: c.isolation,
@@ -163,11 +173,17 @@ impl Drill<'_> {
                 .await
                 .unwrap();
             result.validate(self.plan).unwrap();
-            assert_eq!(result.allowed, 5);
+            assert_eq!(result.allowed, if c.history_count > 2 { 6 } else { 5 });
             assert_eq!(result.denied, 2);
             let expected = before.iter().fold(self.plan.digest(), |prior, body| {
                 sha256(&[prior.as_slice(), &200_u16.to_be_bytes(), body].concat())
             });
+            let expected = if c.history_count > 2 {
+                let gone = 410_u16.to_be_bytes();
+                sha256(&[expected.as_slice(), &gone, &sha256(&gone)].concat())
+            } else {
+                expected
+            };
             assert_eq!(result.answers, expected);
             assert!(result.checkpoint == control.checkpoint());
             if !self.stage.target.drill {

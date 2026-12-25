@@ -244,7 +244,11 @@ async fn authenticated_cycles() {
         let row = &estate["answers"][cycle];
         recorded
             .collect(
-                &site,
+                recording::Publisher {
+                    collector: &site.collector,
+                    authority: &site.authority,
+                    config: &site.write,
+                },
                 &mut journal,
                 &owner,
                 cycle as u8,
@@ -299,14 +303,18 @@ async fn authenticated_cycles() {
     );
     drop(api);
     recorded.queue(&site, &mut journal, &owner).await;
-    drop(recorded);
-    let backup = archive::copy(&site, &journal).await;
+    let devices = recorded.devices_only();
+    let mut backup = archive::copy(&site, &journal).await;
     drop(journal);
     drop(previous);
     let mut offline = site.into_offline();
     backup.authenticate(&offline);
-    for drill in [true, false] {
-        let stage = replacement::Replacement::stage(&backup, &mut offline, &owner.key, drill);
+    use replacement::Pass;
+    for pass in [Pass::Drill, Pass::Replace, Pass::SuccessorDrill] {
+        if pass == Pass::SuccessorDrill {
+            backup.authenticate(&offline);
+        }
+        let stage = replacement::Replacement::stage(&backup, &mut offline, &owner.key, pass);
         let database = destination::Database::new(&stage).await;
         let mut observer = activity::Observer::start(&database.admin).await;
         let plan = drill::plan(&stage, &estate, &observer, &owner.second);
@@ -321,11 +329,24 @@ async fn authenticated_cycles() {
         let activation = run
             .verify(&mut offline, &owner.key, &mut observer, &before)
             .await;
-        assert_eq!(activation.is_none(), drill);
+        assert_eq!(activation.is_none(), pass != Pass::Replace);
         if let Some(active) = activation {
-            active
-                .resume(&mut owner, &mut offline, &run, &estate, &before, &cookie)
+            (backup, before) = active
+                .resume(
+                    &mut owner,
+                    &mut offline,
+                    &run,
+                    active::Continuation {
+                        estate: &estate,
+                        before: &before,
+                        old_session: &cookie,
+                        devices: &devices,
+                    },
+                )
                 .await;
         }
     }
+    eprintln!(
+        "pilot: restored the new backup, current and previous answers matched, older slot refused"
+    );
 }

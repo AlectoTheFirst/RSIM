@@ -22,7 +22,15 @@ fn now() -> u64 {
         .as_secs()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    Drill,
+    Replace,
+    SuccessorDrill,
+}
+
 pub(super) struct Replacement {
+    pub pass: Pass,
     pub root: Mount,
     pub target: Target,
     pub source: Manifest,
@@ -45,8 +53,9 @@ impl Replacement {
         backup: &Backup,
         offline: &mut Offline,
         owner: &Ed25519KeyPair,
-        drill: bool,
+        pass: Pass,
     ) -> Self {
+        let drill = pass != Pass::Replace;
         let state = tempfile::tempdir().unwrap();
         let private = tempfile::tempdir_in("/dev/shm").unwrap();
         let root = site::mount(state.path(), "replacement");
@@ -94,9 +103,13 @@ impl Replacement {
         } else {
             site::mount(private.path(), "next-keys")
         };
-        let primary = if drill { [122; 16] } else { [142; 16] };
-        let writer = if drill { [123; 16] } else { [143; 16] };
-        let version = if drill { 2 } else { 3 };
+        let (op, version) = match pass {
+            Pass::Drill => (121, 2),
+            Pass::Replace => (141, 3),
+            Pass::SuccessorDrill => (161, 4),
+        };
+        let primary = [op + 1; 16];
+        let writer = [op + 2; 16];
         let new_signer = |purpose| KeyRef {
             version,
             ..site::key(
@@ -139,7 +152,7 @@ impl Replacement {
         let successor: Manifest = serde_json::from_value(staged["manifest"].clone()).unwrap();
         let target = Target {
             site: source.site,
-            operation: if drill { [121; 16] } else { [141; 16] },
+            operation: [op; 16],
             primary,
             writer,
             owner: offline.owner.verification_key,
@@ -192,6 +205,7 @@ impl Replacement {
             Some(provisioned)
         };
         Self {
+            pass,
             root,
             target,
             source,
