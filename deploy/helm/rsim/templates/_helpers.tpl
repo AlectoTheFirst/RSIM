@@ -67,7 +67,10 @@ labels:
 {{- if or (gt (len .Release.Name) 48) (contains "." .Release.Name) -}}
   {{- fail "The release name must be a DNS label of at most 48 characters." -}}
 {{- end -}}
-{{- $ops := dict "live" (list "serve" "collect" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- $ops := dict "live" (list "serve" "api" "audit" "collect" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- if and (has $v.operation (list "api" "audit")) (or (not $v.pilot) $v.collector $v.webhook) -}}
+  {{- fail "Use standalone api or audit only for a pilot with the other services disabled." -}}
+{{- end -}}
 {{- if and (eq $v.operation "collect") (or (not $v.pilot) $v.collector) -}}
   {{- fail "Use collect only for a separate pilot job with the service collector disabled." -}}
 {{- end -}}
@@ -83,7 +86,7 @@ labels:
 {{- if or (and $v.verifyService (ne $v.zone "recovery")) (and $v.legacy (ne $v.zone "conversion")) -}}
   {{- fail "Recovery and conversion need independent endpoints." -}}
 {{- end -}}
-{{- if and (eq $v.networkPolicy "chart") (eq $v.operation "serve") (not $v.apiProxy) -}}
+{{- if and (eq $v.networkPolicy "chart") (has $v.operation (list "serve" "api")) (not $v.apiProxy) -}}
   {{- fail "Set the trusted TLS proxy address." -}}
 {{- end -}}
 {{- if and (eq $v.networkPolicy "chart") $v.webhook (not $v.callbackProxy) -}}

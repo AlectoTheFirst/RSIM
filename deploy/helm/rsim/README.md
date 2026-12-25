@@ -7,9 +7,16 @@ Run the static checks from the repository root with Helm and Ruby.
 ```sh
 ruby deploy/tests/security/helm/check.rb
 ruby deploy/tests/security/pilot/check.rb
+ruby deploy/tests/security/pilot/services.rb
 ```
 
 The check lints and renders the three profiles and isolated jobs. It checks each pod, network policy and mount against an independent role list. The check cannot measure live storage fencing or certificate validity.
+
+## Start one pilot service
+
+For enrollment or selective recovery, set `pilot: true`, `collector: false` and `webhook: false`. Use `operation: api` and `operation: audit` in separate releases. Match each release name and role in the database client list. Authorize each service independently. Keep the audit worker stopped during isolated verification. The recovery operator uses its own reconciliation channel.
+
+Use `operation: serve` to manage the live services together. Retire the separate releases and their admissions first. Never reuse a profile or proof across processes.
 
 ## Site prerequisites
 
