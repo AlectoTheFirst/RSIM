@@ -168,7 +168,8 @@ impl Drill<'_> {
                 .unwrap();
             let token = credentials.verifier.expose();
             let report = self.restored.inventory(authority).await.unwrap();
-            assert_eq!(report.quarantined, 1);
+            assert_eq!(report.quarantined, pending::COUNT);
+            assert_eq!(report.uncertain, 2);
             let result = verify_runtime(&mut control, token, self.plan, &runtime, scope, monitor)
                 .await
                 .unwrap();
@@ -209,7 +210,7 @@ impl Drill<'_> {
                     .await
                     .unwrap()
                     .quarantined,
-                1
+                pending::COUNT
             );
         }
         let end = trail.checkpoint();

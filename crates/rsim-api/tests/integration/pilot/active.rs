@@ -353,6 +353,7 @@ impl Active {
         https.retire();
         let held = db.admin.query_one("SELECT count(*)=1 AND bool_and(state='quarantined') FROM service_jobs WHERE job_id=$1", &[&&[90_u8;16][..]]).await.unwrap();
         assert!(held.get::<_, bool>(0));
+        pending::held(db).await;
         eprintln!(
             "pilot: new approval published cycle 2, current and previous HTTPS answers correct, restored job still held"
         );

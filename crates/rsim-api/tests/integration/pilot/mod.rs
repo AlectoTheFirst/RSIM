@@ -4,8 +4,10 @@ mod active;
 mod activity;
 mod archive;
 mod client;
+mod copies;
 mod destination;
 mod drill;
+mod pending;
 mod recording;
 mod rekey;
 mod replacement;
@@ -303,8 +305,10 @@ async fn authenticated_cycles() {
     );
     drop(api);
     recorded.queue(&site, &mut journal, &owner).await;
+    pending::seed(&site).await;
     let devices = recorded.devices_only();
     let mut backup = archive::copy(&site, &journal).await;
+    copies::frozen(&site, &backup).await;
     drop(journal);
     drop(previous);
     let mut offline = site.into_offline();
@@ -315,6 +319,7 @@ async fn authenticated_cycles() {
             backup.authenticate(&offline);
         }
         let stage = replacement::Replacement::stage(&backup, &mut offline, &owner.key, pass);
+        copies::denied(&backup, &stage);
         let database = destination::Database::new(&stage).await;
         let mut observer = activity::Observer::start(&database.admin).await;
         let plan = drill::plan(&stage, &estate, &observer, &owner.second);
@@ -330,6 +335,7 @@ async fn authenticated_cycles() {
             .verify(&mut offline, &owner.key, &mut observer, &before)
             .await;
         assert_eq!(activation.is_none(), pass != Pass::Replace);
+        pending::held(&database).await;
         if let Some(active) = activation {
             (backup, before) = active
                 .resume(

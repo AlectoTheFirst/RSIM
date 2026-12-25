@@ -296,6 +296,17 @@ impl Replacement {
                 target.successor,
             )
             .unwrap();
+        copies::recovered(
+            &store,
+            &fresh,
+            &access,
+            &target.set,
+            if self.pass == Pass::SuccessorDrill {
+                3
+            } else {
+                2
+            },
+        );
         let plan = target.plan(&dump, &fresh).unwrap();
         eprintln!(
             "pilot: approved one offline release, denied replay, matched the dump and both signed graphs"
