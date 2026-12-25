@@ -1,6 +1,7 @@
 //! Two separate invocations. The second requires a job for the exact
 //! encrypted candidate staged by the first, under the same graph.
 use super::*;
+mod receipt;
 use crate::{
     authority::peer::Endpoint,
     device_trust::{self, Candidate, Identity, Transport, Update},
@@ -8,6 +9,7 @@ use crate::{
     pilot::{self, HostWatchdog},
     security::{Digest as Hash, OperationId},
 };
+pub use receipt::TrustRetention;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -24,6 +26,7 @@ pub struct TrustJob {
     policy: Digest,
     history: Digest,
     approver: [u8; 16],
+    receiver: Option<receipt::Receiver>,
     commit: Option<Approval>,
 }
 #[derive(Deserialize)]
@@ -38,7 +41,8 @@ struct Approval {
 }
 impl TrustJob {
     pub async fn run(self, db: &Db) -> Result<()> {
-        if self.graph.site != self.endpoint.site
+        if self.receiver.is_some() == self.commit.is_some()
+            || self.graph.site != self.endpoint.site
             || self.graph.instance != self.endpoint.instance
             || self.graph.root != std::path::Path::new("/var/lib/rsim/store")
             || self.graph.mount.path != std::path::Path::new("/run/rsim/keys")
@@ -52,7 +56,7 @@ impl TrustJob {
             .checked_add(1)
             .ok_or(Fault::Integrity)?;
         let watchdog = Arc::new(HostWatchdog::new("collector", &self.endpoint)?);
-        let rt = Runtime::new(self.graph)?;
+        let rt = Runtime::new(self.graph.clone())?;
         let live = rt
             .open(
                 db,
@@ -89,19 +93,12 @@ impl TrustJob {
             live.access.check().map_err(store_fault)?;
             let staged = candidate.stage(&live.store)?;
             live.access.check().map_err(store_fault)?;
-            let mut socket = tokio::net::UnixStream::connect("/run/rsim/control/trust.sock")
-                .await
-                .map_err(|_| Fault::Authority)?;
-            if socket.peer_cred().map_err(|_| Fault::Authority)?.uid() != self.endpoint.uid {
-                return Err(Fault::Forbidden);
-            }
-            use tokio::io::AsyncWriteExt;
-            live.access.check().map_err(store_fault)?;
-            socket
-                .write_all(&[&staged.0[..], &target.0[..]].concat())
-                .await
-                .map_err(|_| Fault::Authority)?;
-            return Ok(());
+            return self
+                .receiver
+                .as_ref()
+                .ok_or(Fault::Forbidden)?
+                .confirm(&self, revision, staged.0, target.0, live.access.as_ref())
+                .await;
         };
         let candidate = Candidate::resume(
             &live.store,

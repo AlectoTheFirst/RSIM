@@ -34,24 +34,68 @@ impl Dispatch {
         {
             return Err(Fault::Forbidden);
         }
+        policy.target_digest(
+            &self.inventory.devices,
+            config.inventory_version,
+            config.rules,
+            parent.descriptor().digest(),
+            &self.manual,
+            &self.requested,
+        )
+    }
+}
+
+impl Policy {
+    /// Prepare a manual collection request for all recorded devices. Dispatch
+    /// checks the same commitment against the pinned parent and live policy.
+    pub fn recorded_target(
+        &self,
+        devices: &[Device],
+        inventory_version: u64,
+        rules: Rules,
+        parent: Digest,
+    ) -> Result<Target> {
+        if devices.is_empty() || [parent, rules.classifier, rules.extractor].contains(&[0; 32]) {
+            return Err(Fault::Forbidden);
+        }
+        let requested = devices.iter().map(|d| d.id.clone()).collect();
+        self.target_digest(
+            devices,
+            inventory_version,
+            rules,
+            parent,
+            &BTreeSet::new(),
+            &requested,
+        )
+    }
+
+    fn target_digest(
+        &self,
+        devices: &[Device],
+        inventory_version: u64,
+        rules: Rules,
+        parent: Digest,
+        manual: &BTreeSet<String>,
+        requested: &BTreeSet<String>,
+    ) -> Result<Target> {
         let mut bytes = b"rsim.collect.v2\0".to_vec();
-        bytes.extend_from_slice(&parent.descriptor().digest());
-        bytes.extend_from_slice(&policy.digest());
-        bytes.extend_from_slice(&config.inventory_version.to_be_bytes());
-        bytes.extend_from_slice(&config.rules.classifier);
-        bytes.extend_from_slice(&config.rules.extractor);
+        bytes.extend_from_slice(&parent);
+        bytes.extend_from_slice(&self.digest());
+        bytes.extend_from_slice(&inventory_version.to_be_bytes());
+        bytes.extend_from_slice(&rules.classifier);
+        bytes.extend_from_slice(&rules.extractor);
         let mut ids = BTreeSet::new();
-        for d in &self.inventory.devices {
-            let approval = policy.for_device(d)?;
+        for d in devices {
+            let approval = self.for_device(d)?;
             if !ids.insert(d.id.clone()) {
                 return Err(Fault::Integrity);
             }
             bytes.extend_from_slice(&approval.endpoint);
-            bytes.push(u8::from(self.manual.contains(&d.id)));
-            bytes.push(u8::from(self.requested.contains(&d.id)));
+            bytes.push(u8::from(manual.contains(&d.id)));
+            bytes.push(u8::from(requested.contains(&d.id)));
             bytes.extend_from_slice(&d.interval.as_nanos().to_be_bytes());
         }
-        if !self.manual.is_subset(&ids) || !self.requested.is_subset(&ids) {
+        if !manual.is_subset(&ids) || !requested.is_subset(&ids) {
             return Err(Fault::Forbidden);
         }
         Ok(Target(sha256(&bytes)))

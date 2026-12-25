@@ -26,7 +26,7 @@ mod setup;
 mod transfer;
 mod trust;
 pub use transfer::Handover;
-pub use trust::TrustJob;
+pub use trust::{TrustJob, TrustRetention};
 #[cfg(test)]
 mod tests;
 

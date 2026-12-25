@@ -12,7 +12,7 @@ Sign the bytes of `rsim.pilot.approval.v1`, one zero byte and the exact JSON req
 | `register` | Both signatures and an archive receipt for the exact key, version, purpose, recipient, fingerprint and ciphertext. Pin the archive verification key and recovery recipient in the authority's custody settings. |
 | `grant` | Owner signature for one service login, instance, purpose and active key version. Each instance needs all required grants before startup. |
 | `collect` | Owner signature for the exact job, collection target digest and idempotency digest. Run one collector per approved cycle. |
-| `trust` | Both signatures over the target reported on `trust.sock`. Retain the staged reference digest and pass it to the commit invocation. The payload and wrap stay encrypted in the store. |
+| `trust` | Both signatures over the target from the [retained proposal](receivers.md#device-trust-proposals). Retain the staged reference digest and pass it to the commit invocation. The payload and wrap stay encrypted in the store. |
 | `transfer` | Both signatures over the transfer ID, target digest, independent approver, decision and outcome IDs. Issue this last. A later authorization revision invalidates it. |
 | `review` | Both signatures and the configured independent reviewer's signature over the set, receipt, decision, evidence and attempt. A verified restore requires a distinct drill ID. |
 

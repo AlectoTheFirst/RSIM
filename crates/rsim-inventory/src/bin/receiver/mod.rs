@@ -2,10 +2,10 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use clap::{Parser, ValueEnum};
 use rsim_inventory::{
     audit,
-    authority::read_frame,
+    authority::{read_frame, write_frame},
     backup::{ReceiptRequest, Retention},
     pilot,
-    runtime::MountConfig,
+    runtime::{MountConfig, TrustRetention},
     security::InstallationId,
 };
 use serde::Deserialize;
@@ -38,6 +38,7 @@ enum Action {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Role {
     Backup { set: Box<Retention> },
+    Trust { proposal: Box<TrustRetention> },
     Audit { site: [u8; 16], mount: MountConfig },
 }
 
@@ -116,6 +117,18 @@ impl Settings {
                 socket.write_all(&proof.set).ok()?;
                 socket.write_all(&proof.escrow).ok()
             }
+            Role::Trust { proposal } => {
+                let mut socket = self.accept(&server)?;
+                let message = read_frame(&mut socket).ok()??;
+                if !self.valid() {
+                    return None;
+                }
+                let signature = proposal.retain(&message, &pair).ok()?;
+                if !self.valid() {
+                    return None;
+                }
+                write_frame(&mut socket, &signature).ok()
+            }
             Role::Audit { site, mount } => {
                 let audit =
                     audit::Retention::open(mount.clone().into(), InstallationId(*site)).ok()?;
@@ -139,13 +152,19 @@ pub(super) fn run() -> Option<()> {
     match args.command {
         Action::Serve => cfg.serve(),
         Action::Receipt => {
-            let Role::Backup { set } = cfg.role else {
-                return None;
+            let document = match cfg.role {
+                Role::Backup { set } => {
+                    let (digest, receipt) = set.receipt().ok()?;
+                    serde_json::json!({"digest":digest,"release":{
+                        "set":receipt.set.as_slice(),"escrow":receipt.escrow.as_slice(),"signatures":[],
+                    }})
+                }
+                Role::Trust { proposal } => {
+                    let (staged, target, signature) = proposal.receipt(cfg.public).ok()?;
+                    serde_json::json!({"staged":staged,"target":target,"receipt":signature.as_slice()})
+                }
+                Role::Audit { .. } => return None,
             };
-            let (digest, receipt) = set.receipt().ok()?;
-            let document = serde_json::json!({"digest":digest,"release":{
-                "set":receipt.set.as_slice(),"escrow":receipt.escrow.as_slice(),"signatures":[],
-            }});
             serde_json::to_writer(std::io::stdout().lock(), &document).ok()
         }
     }

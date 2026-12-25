@@ -94,3 +94,7 @@ workspace = true
 [[example]]
 name = "demo_enterprise"
 required-features = ["nxos", "iosxe", "iosxr"]
+
+[[example]]
+name = "pilot_estate"
+required-features = ["nxos", "iosxe", "iosxr"]

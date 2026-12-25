@@ -186,6 +186,14 @@ impl Policy {
             inventory_version,
         )
         .await?;
+        let policy = Self::from_record(record, digest)?;
+        lease.check()?;
+        Ok(policy)
+    }
+
+    /// Check a proposed policy against its independently supplied digest.
+    /// The live collector still loads the approved record under a lease.
+    pub fn from_record(record: trust::Policy, digest: Digest) -> Result<Self> {
         let targets = record
             .targets
             .into_iter()
@@ -219,7 +227,6 @@ impl Policy {
         if policy.digest() != digest {
             return Err(Fault::Integrity);
         }
-        lease.check()?;
         Ok(policy)
     }
 

@@ -4,6 +4,15 @@ Use `python3 -B deploy/tests/security/pilot/exercise.py` only with the [syntheti
 
 Use a separate JSON profile for each step. Include `profile` (`compose` or `helm`), `installation` (`install-a` or `install-b`), `operation` (32 lowercase hex digits) and `history_count` (0 through 3). The first cycle has number 0. Keep the fixture UTC timestamps and source lines.
 
+## Prepare the recorded devices
+
+On the isolated Linux builder use `cargo build --locked -p rsim-collect --example pilot_estate`. Keep this example with the test tools. It has no role in a normal installation. Use a private directory outside the backup boundary. The recordings contain the known plaintext marker.
+
+1. For each installation run `pilot_estate record` with the absolute path of a new directory. Redirect standard output to a separate private file. The directory holds `devices.txt`, three sets of recorded NX-OS command replies and a proposed `policy.cbor` for trust revision 1. The fixture generates three distinct SSH public keys and discards the private keys. The recorded transport makes no SSH connections.
+2. Check the three endpoint names, public pins and history against the proposed policy. Project the files read-only under `/run/rsim/device` with the collector as owner. Preserve 0400 for files and 0700 for directories. For the trust staging job, use the JSON output for the initial pin and policy fields in [TrustJob](../../../../crates/rsim-inventory/src/runtime/trust.rs). Add the approved graph, endpoint, approver, inventory version, [trust receiver](receivers.md#device-trust-proposals) and a null `commit`. Require the signed stage, independent [approval](approvals.md) and commit for that exact candidate.
+3. Before each collection run `pilot_estate target` with the same directory. Supply private JSON on standard input containing `parent` (current signed publication digest), `policy` (approved policy digest), `inventory_version`, `classifier` and `extractor`. Encode digests as arrays of 32 bytes. Use the same rule digests and inventory version in the signed job. Confirm the resulting `target` before signing the collection approval. Use the output fields in the [collector profile](../../../../crates/rsim-collect/src/bin/rsim-pilot-collector.rs). A new publication requires a new target.
+4. The collector setting `cycle` selects a recording directory from 1 to 3. Use `time_ms` from the corresponding estate answer. The first directory produces snapshot cycle 0, the second cycle 1 and the third cycle 2. Run one job for each prefix extension. A restart, KEK rotation or recovery verification uses the existing history.
+
 ## Exercise the signed-in API
 
 For `enroll` and `verify` supply the exact HTTPS `origin` without a path, the pinned leaf certificate SHA-256 as lowercase hex in `leaf`, the absolute path to the private PEM trust anchor in `ca`, the account name as `account` and the path to the password file as `password`. Use Unix seconds for the approved `from` and `until` fields. Passwords and enrollment credentials are exact bytes without a trailing newline.

@@ -1,8 +1,17 @@
 # Independent pilot receivers
 
-Use the host tool `rsim-receive serve --config /etc/rsim/receiver.json`. Run each receiver under a separate non-root account from its sender. Use separate retention directories and signing identities for audit and backup. Keep the receiver files outside all application mounts.
+Use the host tool `rsim-receive serve --config /etc/rsim/receiver.json`. Run each receiver under a separate non-root account from its sender. Use separate retention directories and signing identities for trust proposals, audit and backup. Keep the receiver files outside all application mounts.
 
 The [receiver settings](../../../../crates/rsim-inventory/src/bin/receiver/mod.rs) use a private regular file with mode 0400. Supply the absolute stream socket path as `socket`, the permitted sender's UID as `peer_uid`, the receiver's 32-byte public verification key as `public`, the absolute path of its private 0400 Ed25519 seed file as `signing_key` and the approved interval as `from` and `until` in UTC seconds. Restrict each socket's group to the intended peer. The receiver checks the peer UID. Only the receiver can write its retention mounts.
+
+## Device trust proposals
+
+Use a one-shot receiver for each proposed pin or policy change. Set `role.kind` to `trust`. Set `role.proposal.mount` to the private retention directory and `role.proposal.stage` to the approved `site`, a fresh 16-byte `operation`, the next trust `revision`, the current `inventory_version` and the digest of the proposed `policy`. The receiver accepts a single request on the collector's `control/trust.sock`. With a private relay, pin the local relay UID on each side.
+
+1. For the staging run, set `trust.receiver` in the signed collector settings to the receiver's `uid`, public key as `public` and the same `operation`. Leave `commit` absent. Use a separate signing identity from the journal.
+2. The framed request contains the installation ID, operation, two big-endian u64 versions, policy digest, encrypted reference digest and job target digest. The receiver checks the first five fields. It durably retains the request and a detached Ed25519 signature over `rsim.trust.stage.v1`, a zero byte and the 144-byte request. It returns the framed signature after checking both records. The collector verifies that signature and rechecks its grant.
+3. Run `rsim-receive receipt` with the same configuration. Compare the returned `staged` and `target` against the proposed change. Obtain the [two approvals](approvals.md) for the exact target. On the committing run omit `receiver` and supply the matching `commit` object. The receipt alone grants no permission.
+4. If acknowledgement is interrupted, read the retained receipt before retrying. A different encrypted reference or target for the same installation and operation is a conflict. Preserve partial records for reconciliation.
 
 ## Backup
 
