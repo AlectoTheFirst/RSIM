@@ -7,6 +7,7 @@
     "images", "storage", "evidence", "database", "authority", "resources", "jobDeadlineSeconds"
   ],
   "properties": {
+    "networkPolicy": { "enum": ["chart", "platform"] },
     "pilot": { "type": "boolean" },
     "operation": { "enum": ["serve", "collect", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
     "zone": { "enum": ["live", "recovery", "conversion"] },
@@ -49,7 +50,7 @@
     "evidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["deployment", "database", "storage", "network", "admission"],
+      "required": ["deployment", "database", "storage", "admission"],
       "properties": {
         "deployment": { "$ref": "#/definitions/digest" },
         "database": { "$ref": "#/definitions/digest" },

@@ -1,4 +1,4 @@
-//! Independently signed, cumulative isolation observations. The counter
+//! Independently signed observations of RSim recovery activity. The counter
 //! source must cover the entire isolated operation, including failed attempts.
 use super::{Checkpoint, Digest, Fault, Plan, ReaderScope, Result, sha256};
 use aws_lc_rs::{
@@ -32,7 +32,9 @@ pub struct Challenge {
 pub struct Counters {
     pub time_us: u64,
     pub sequence: u64,
+    /// Only the approved recovery roles are active.
     pub isolated: bool,
+    /// Normal RSim service listeners admitted during the attempt.
     pub public_listeners: u64,
     pub device: u64,
     pub identity: u64,

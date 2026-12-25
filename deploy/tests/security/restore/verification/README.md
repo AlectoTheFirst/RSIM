@@ -15,6 +15,6 @@ The status check identifies the current and previous snapshots. The empty histor
 
 `Controls::sign` encodes record 60 with the approved cut and exact query. The query contains the compact JSON object used by the point API, with the topology supplied by the verifier. `Plan::verify` checks the independent signature and derives the single target for `Recovery::approval_message` and `Recovery::reset`.
 
-The test monitor signs record 61 with a fresh challenge and cumulative counters. The test injects every counter and an invalid clock independently. A real observer must measure the isolated host and retain its signed samples for the complete operation. The fixture checks the protocol only.
+The test monitor signs record 61 with a fresh challenge and cumulative counters. The test injects every counter and an invalid clock independently. An independent observer must measure RSim activity and retain its signed samples for the complete operation. The fixture checks the protocol only.
 
 `Evidence::digest` commits to record 62, including the set, destination, answers, journal checkpoint and verifier retirement. Only a completed run returns evidence. A failed or interrupted run stays isolated. Reconcile any pending authority change against its database receipt and journal before resuming. A retired verifier cannot repeat a query.

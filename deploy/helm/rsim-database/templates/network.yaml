@@ -1,3 +1,4 @@
+{{ if eq .Values.networkPolicy "chart" -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {{- include "rsimdb.metadata" . | nindent 2 }}
@@ -24,3 +25,4 @@ spec:
         - ipBlock: {cidr: {{ printf "%s/32" . | quote }}}
         {{- end }}
       ports: [{port: 5432, protocol: TCP}]
+{{ end -}}

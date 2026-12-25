@@ -249,6 +249,7 @@ jobs:
           ruby deploy/tests/security/pilot/check.rb
           helm lint --strict deploy/helm/rsim-database -f deploy/helm/rsim-database/ci/live.yaml
           ruby deploy/tests/security/pilot/primary.rb
+          ruby deploy/tests/security/pilot/platform.rb
           python3 -B deploy/tests/security/compose/check.py
           bash deploy/tests/security/compose/tls.sh
 

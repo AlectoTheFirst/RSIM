@@ -83,10 +83,10 @@ labels:
 {{- if or (and $v.verifyService (ne $v.zone "recovery")) (and $v.legacy (ne $v.zone "conversion")) -}}
   {{- fail "Recovery and conversion need independent endpoints." -}}
 {{- end -}}
-{{- if and (eq $v.operation "serve") (not $v.apiProxy) -}}
+{{- if and (eq $v.networkPolicy "chart") (eq $v.operation "serve") (not $v.apiProxy) -}}
   {{- fail "Set the trusted TLS proxy address." -}}
 {{- end -}}
-{{- if and $v.webhook (not $v.callbackProxy) -}}
+{{- if and (eq $v.networkPolicy "chart") $v.webhook (not $v.callbackProxy) -}}
   {{- fail "Set the trusted callback proxy address." -}}
 {{- end -}}
 {{- if and (eq $v.operation "verify") (not $v.verifyService) -}}

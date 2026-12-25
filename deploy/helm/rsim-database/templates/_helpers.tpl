@@ -16,9 +16,12 @@ labels: {{- include "rsimdb.selector" . | nindent 2 }}
 {{- if or (gt (len .Release.Name) 48) (not (regexMatch "^[a-z][a-z0-9-]*$" .Release.Name)) -}}
   {{- fail "Use a database Service name of at most 48 characters starting with a letter." -}}
 {{- end -}}
+{{- if and (eq $v.networkPolicy "chart") (not $v.applicationNamespace) -}}
+  {{- fail "Set the client namespace for the chart network policy." -}}
+{{- end -}}
 {{- if eq $v.zone "conversion" -}}
   {{- if $v.authorityAddress }}{{ fail "Do not attach a live authority during conversion." }}{{ end -}}
-{{- else if or (not $v.authorityAddress) (eq $v.authorityAddress $v.serviceAddress) -}}
+{{- else if and (eq $v.networkPolicy "chart") (or (not $v.authorityAddress) (eq $v.authorityAddress $v.serviceAddress)) -}}
   {{- fail "Set a separate source address for the independent authority." -}}
 {{- end -}}
 {{- if regexMatch "@sha256:0+$" $v.image -}}

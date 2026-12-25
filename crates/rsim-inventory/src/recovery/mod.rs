@@ -45,8 +45,8 @@ const ORDER: [Step; 8] = [
 #[repr(u8)]
 pub enum Check {
     Clock = 1,
-    HostIsolation,
-    FormerSiteFenced,
+    // Check 2 is reserved.
+    FormerSiteFenced = 3,
     IndependentAuthority,
     Software,
     Certificate,
@@ -70,8 +70,8 @@ pub enum Check {
     PreservedAudit,
     Answers,
     DeniedQueries,
-    NoTraffic,
-    AuditCheckpoint,
+    // Check 27 is reserved.
+    AuditCheckpoint = 28,
     VerifierRevoked,
     NewAdmin,
     LocalSignIn,
@@ -83,13 +83,20 @@ pub enum Check {
     SuccessorBackup,
     LossAndTimeReport,
     IsolatedDestination = 39,
+    NormalServicesDisabled = 40,
+    NoOperationalActions = 41,
 }
 
 impl Step {
     pub fn required(self) -> &'static [Check] {
         use Check::*;
         match self {
-            Self::Isolate => &[Clock, HostIsolation, FormerSiteFenced, IndependentAuthority],
+            Self::Isolate => &[
+                Clock,
+                NormalServicesDisabled,
+                FormerSiteFenced,
+                IndependentAuthority,
+            ],
             Self::Authenticate => &[
                 Software,
                 Certificate,
@@ -110,7 +117,7 @@ impl Step {
             Self::Verify => &[
                 Answers,
                 DeniedQueries,
-                NoTraffic,
+                NoOperationalActions,
                 AuditCheckpoint,
                 VerifierRevoked,
             ],

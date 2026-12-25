@@ -1,5 +1,5 @@
 //! Host-only service. The infrastructure controller must independently
-//! authorize the peer and enforce the process and egress deadline.
+//! authorize the peer and enforce the process deadline.
 #[cfg(target_os = "linux")]
 mod host {
     use aws_lc_rs::{

@@ -11,3 +11,5 @@ jobDeadlineSeconds: 3600
 
 # Supply the installation, placement, endpoints, signed evidence digests and
 # immutable image references in a site file. The ci directory uses test values.
+
+networkPolicy: chart

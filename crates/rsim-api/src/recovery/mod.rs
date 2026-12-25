@@ -124,7 +124,7 @@ impl Evidence {
             evidence: vec![
                 (Check::Answers, self.answers),
                 (Check::DeniedQueries, self.digest()),
-                (Check::NoTraffic, self.monitor),
+                (Check::NoOperationalActions, self.monitor),
                 (Check::AuditCheckpoint, self.checkpoint.digest),
                 (Check::VerifierRevoked, self.revocation),
             ],

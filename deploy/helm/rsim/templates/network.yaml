@@ -4,6 +4,7 @@
   ports: [{ port: {{ .port | default 5432 }}, protocol: TCP }]
 {{- end -}}
 
+{{ if eq .Values.networkPolicy "chart" -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -15,10 +16,12 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress: []
+{{ end -}}
 {{ range $role := include "rsim.roles" . | fromJsonArray -}}
 {{- $ctx := include "rsim.context" (dict "root" $ "role" $role) | fromJson -}}
 {{- $_ := set $ctx "root" $ -}}
 {{- $server := has $role (list "api" "webhook" "verify-api") -}}
+{{ if eq $.Values.networkPolicy "chart" -}}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -74,6 +77,7 @@ spec:
   {{- else }}
   egress: []
   {{- end }}
+{{ end -}}
 {{ if $server -}}
 ---
 apiVersion: v1

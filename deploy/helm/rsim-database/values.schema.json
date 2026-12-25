@@ -8,7 +8,6 @@
     "database",
     "major",
     "serviceAddress",
-    "applicationNamespace",
     "clients",
     "image",
     "storage",
@@ -16,6 +15,7 @@
     "resources"
   ],
   "properties": {
+    "networkPolicy": { "enum": ["chart", "platform"] },
     "installation": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$"
@@ -128,7 +128,6 @@
         "deployment",
         "database",
         "storage",
-        "network",
         "admission"
       ],
       "properties": {
