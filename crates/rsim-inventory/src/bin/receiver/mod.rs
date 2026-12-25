@@ -113,7 +113,10 @@ impl Settings {
                     set: read_frame(&mut socket).ok()??,
                     escrow: read_frame(&mut socket).ok()??,
                 };
-                let proof = set.receive(request, &pair, || self.valid()).ok()?;
+                let signed = read_frame(&mut socket).ok()??;
+                let proof = set
+                    .receive_signed(request, &signed, &pair, || self.valid())
+                    .ok()?;
                 socket.write_all(&proof.set).ok()?;
                 socket.write_all(&proof.escrow).ok()
             }
@@ -154,8 +157,8 @@ pub(super) fn run() -> Option<()> {
         Action::Receipt => {
             let document = match cfg.role {
                 Role::Backup { set } => {
-                    let (digest, receipt) = set.receipt().ok()?;
-                    serde_json::json!({"digest":digest,"release":{
+                    let (digest, receipt, import) = set.recovery_receipt().ok()?;
+                    serde_json::json!({"digest":digest,"import":import,"release":{
                         "set":receipt.set.as_slice(),"escrow":receipt.escrow.as_slice(),"signatures":[],
                     }})
                 }

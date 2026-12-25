@@ -47,11 +47,15 @@ pub struct SealedSet {
     digest: Digest,
     key: Digest,
     request: ReceiptRequest,
+    recovery: Vec<u8>,
 }
 
 impl SealedSet {
     pub fn request(&self) -> &ReceiptRequest {
         &self.request
+    }
+    pub fn recovery(&self) -> &[u8] {
+        &self.recovery
     }
     pub fn digest(&self) -> Digest {
         self.digest
@@ -200,7 +204,12 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
-    fn finish(mut self, site: [u8; 16], graph: Digest, marker: Digest) -> Result<Reference> {
+    fn finish(
+        mut self,
+        site: [u8; 16],
+        graph: Digest,
+        marker: Digest,
+    ) -> Result<(Reference, Manifest)> {
         self.flush()?;
         let manifest = Manifest {
             installation: site,
@@ -224,7 +233,7 @@ impl<'a> Stream<'a> {
             last_page: self.page.previous.ok_or(Fault::Integrity)?,
         };
         let bytes = Zeroizing::new(manifest.encode().map_err(invalid)?);
-        self.seal(Purpose::BackupManifest, &bytes)
+        Ok((self.seal(Purpose::BackupManifest, &bytes)?, manifest))
     }
 }
 
@@ -329,7 +338,7 @@ impl Archive<'_> {
             check()?;
             stream.finish(site, cut.pin.descriptor().digest(), cut.marker)
         };
-        let manifest = tokio::select! {
+        let (manifest, root) = tokio::select! {
             _=lease.cancelled()=>return Err(Fault::Authority),
             _=signer.cancelled()=>return Err(Fault::Authority),
             result=copy=>result?,
@@ -361,6 +370,10 @@ impl Archive<'_> {
         )
         .map_err(invalid)?;
         check()?;
+        let recovery = RecoveryInfo::sign(&root, digest, |msg| {
+            self.target.signer.sign(signer.key(), msg).map_err(invalid)
+        })?;
+        check()?;
         store.put_envelope(&bytes).map_err(invalid)?;
         check()?;
         let request = ReceiptRequest::new(&escrow, digest);
@@ -371,6 +384,7 @@ impl Archive<'_> {
             digest,
             key: self.target.archive_key,
             request,
+            recovery,
         })
     }
 }

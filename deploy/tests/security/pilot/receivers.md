@@ -21,9 +21,9 @@ Set `role.kind` to `backup`. Provide one [set configuration](../../../../crates/
 - Set `destination` to the empty private store and `receipts` to a separate private receipt directory. Supply the approved file and byte limits as `max_files` and `max_bytes`.
 - Pin the runtime `manifest`, graph digest `graph`, publication `counter`, set `sequence` and offline descriptor `recovery`. Pin the set signer's public key as `signing_key` inside the set configuration and the independent receiver's public key as `archive_key`.
 
-The receiver verifies the signed publication, registry, set and requested receipt messages. It retains the two bootstrap envelopes, set envelope, signed roots and matched ciphertext and wrap files. It checks readback and syncs the destination before signing and retaining both receipts. The worker can record a copy after it verifies the signatures. Eligibility requires a separate authorized restore. Preserve partial destinations for reconciliation.
+The receiver verifies the signed publication, registry, set and requested receipt messages. It retains the two bootstrap envelopes, set envelope, signed roots and matched ciphertext and wrap files. The set signer binds the database marker, dump digest and byte length to the installation, sequence, encrypted set digest and archived graph. The receiver verifies that signature and stores the record on the independent receipt device. It checks readback and syncs the destination before signing and retaining both receipts. The worker can record a copy after it verifies the signatures. Eligibility requires a separate authorized restore. Preserve partial destinations for reconciliation.
 
-Run `rsim-receive receipt` with the same configuration to read the verified digest and release evidence from the retained copy. Keep the output private. The `release` object provides the two signatures for the [custodian request](operator.md). It contains no custodian approval.
+Run `rsim-receive receipt` with the same configuration to read the verified digest and release evidence from the retained copy. Keep the output on the private operator channel. Copy `import.marker`, `import.dump` and `import.length` into both restore targets. The `release` object provides the two signatures for the [custodian request](operator.md). It contains no custodian approval.
 
 ## Audit
 

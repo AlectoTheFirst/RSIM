@@ -27,6 +27,13 @@ pub struct Retention {
     max_bytes: u64,
 }
 
+impl ReceiptRequest {
+    fn digest(&self) -> Result<Digest> {
+        let start = self.set.len().checked_sub(32).ok_or(Fault::Integrity)?;
+        self.set[start..].try_into().map_err(invalid)
+    }
+}
+
 impl Retention {
     fn trust(&self, digest: Digest) -> Result<SetTrust> {
         self.manifest.validate(None)?;
@@ -58,7 +65,7 @@ impl Retention {
         [self.manifest.site.as_slice(), &self.sequence.to_be_bytes()].concat()
     }
 
-    pub fn receipt(&self) -> Result<(Digest, Receipt)> {
+    fn receipt(&self) -> Result<(Digest, Receipt)> {
         let receipts: Mount = self.receipts.clone().into();
         let data = receipts
             .retained_record(b"backup-receipt", &self.key())
@@ -87,7 +94,49 @@ impl Retention {
         Ok((digest, receipt))
     }
 
-    pub fn receive(
+    fn verify_info(&self, digest: Digest, signed: &[u8]) -> Result<RecoveryInfo> {
+        RecoveryInfo::verify(
+            signed,
+            self.signing_key,
+            self.manifest.site,
+            self.sequence,
+            digest,
+            self.graph,
+        )
+    }
+
+    /// Check the commitments against the exact copy and its independently held receipts.
+    pub fn recovery_receipt(&self) -> Result<(Digest, Receipt, RecoveryInfo)> {
+        let (digest, receipt) = self.receipt()?;
+        let receipts: Mount = self.receipts.clone().into();
+        let signed = receipts
+            .retained_record(b"backup-import", &self.key())
+            .map_err(invalid)?
+            .ok_or(Fault::Integrity)?;
+        Ok((digest, receipt, self.verify_info(digest, &signed)?))
+    }
+
+    pub fn receive_signed(
+        &self,
+        request: ReceiptRequest,
+        signed: &[u8],
+        signer: &Ed25519KeyPair,
+        valid: impl Fn() -> bool,
+    ) -> Result<Receipt> {
+        let digest = request.digest()?;
+        self.verify_info(digest, signed)?;
+        let receipt = self.receive(request, signer, &valid)?;
+        let receipts: Mount = self.receipts.clone().into();
+        receipts
+            .retain_record(b"backup-import", &self.key(), signed)
+            .map_err(invalid)?;
+        if !valid() {
+            return Err(Fault::Forbidden);
+        }
+        Ok(receipt)
+    }
+
+    fn receive(
         &self,
         request: ReceiptRequest,
         signer: &Ed25519KeyPair,
@@ -96,8 +145,7 @@ impl Retention {
         if signer.public_key().as_ref() != self.archive_key || !valid() {
             return Err(Fault::Forbidden);
         }
-        let n = request.set.len().checked_sub(32).ok_or(Fault::Integrity)?;
-        let digest = request.set[n..].try_into().map_err(invalid)?;
+        let digest = request.digest()?;
         let trust = self.trust(digest)?;
         let source = Store::open(&self.source).map_err(invalid)?;
         let identity = (self.device, self.inode);

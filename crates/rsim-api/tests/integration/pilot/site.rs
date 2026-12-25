@@ -3,10 +3,7 @@
 use super::*;
 use rsim_inventory::{
     authority::Namespace,
-    custody::{
-        ApprovalPolicy, Custodian, FileProvider, Inventory, KeyRef, Mount, OfflineDevice, Pin,
-        Purpose, Status,
-    },
+    custody::{FileProvider, Inventory, KeyRef, Mount, Pin, Purpose, Status},
     installation::{RegisteredKey, Standalone},
     publication::InitialGraph,
     runtime::{self, Config, Roots},
@@ -19,7 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use tempfile::{NamedTempFile, TempDir};
 use tokio_postgres::Client;
 
-const SITE: InstallationId = InstallationId([1; 16]);
+pub(super) const SITE: InstallationId = InstallationId([1; 16]);
 const PRIMARY: InstanceId = InstanceId([2; 16]);
 const WRITER: InstanceId = InstanceId([3; 16]);
 
@@ -29,6 +26,11 @@ pub(super) struct Site {
     pub api: Db,
     pub collector: Db,
     pub rotation: Db,
+    pub backup: Db,
+    pub backup_keys: [Pin; 2],
+    pub backup_mount: Mount,
+    pub passfile: NamedTempFile,
+    pub offline: archive::Offline,
     pub registrar: Pin,
     pub replacement: Pin,
     pub registry: Mount,
@@ -43,7 +45,7 @@ pub(super) struct Site {
     witness: Pin,
     name: String,
     credentials: std::collections::BTreeMap<&'static str, NamedTempFile>,
-    _state: TempDir,
+    pub _state: TempDir,
 }
 
 pub(super) fn mount(base: &Path, name: &str) -> Mount {
@@ -69,7 +71,7 @@ pub(super) fn provider(dir: &Mount, pins: &[Pin]) -> FileProvider {
     FileProvider::open(dir.clone(), inventory).unwrap()
 }
 
-fn key(purpose: Purpose, recipient: InstanceId) -> KeyRef {
+pub(super) fn key(purpose: Purpose, recipient: InstanceId) -> KeyRef {
     KeyRef {
         installation: SITE,
         recipient,
@@ -87,6 +89,10 @@ async fn connect(config: tokio_postgres::Config, ca: &str) -> Client {
 }
 
 impl Site {
+    pub fn into_offline(self) -> archive::Offline {
+        self.offline
+    }
+
     pub fn reopen(&self) -> Journal {
         Journal::open(
             self.journal.clone(),
@@ -97,9 +103,33 @@ impl Site {
         .unwrap()
     }
 
+    /// A concurrent database clone can block a pending release connection.
+    pub async fn wait_unpinned(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let free = self
+                    .admin
+                    .query_one(
+                        "SELECT NOT EXISTS(SELECT FROM graph_pins WHERE kind<>'backup')",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0);
+                if free {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     /// Take an actual database copy at the accepted point. Verify the copy
     /// positively before advancing the journal and trying the same copy again.
     pub async fn previous(&self, log: &Journal) -> Db {
+        self.wait_unpinned().await;
         let name = format!("{}_prior", self.name);
         self.admin
             .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {}", self.name))
@@ -145,7 +175,7 @@ impl Site {
             .await
             .unwrap();
         setup.batch_execute(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC;
-            GRANT CONNECT ON DATABASE {name} TO rsim_grant_admin, rsim_authority, rsim_collector, rsim_api, rsim_rotation")).await.unwrap();
+            GRANT CONNECT ON DATABASE {name} TO rsim_grant_admin, rsim_authority, rsim_collector, rsim_api, rsim_rotation, rsim_backup, rsim_dump")).await.unwrap();
         config.dbname(&name);
         let admin = connect(config.clone(), &ca).await;
         let present = admin
@@ -162,6 +192,7 @@ impl Site {
             "rsim_api",
             "rsim_collector",
             "rsim_rotation",
+            "rsim_backup",
         ] {
             let password = rsim_inventory::new_secret("").unwrap().0;
             assert!(password.bytes().all(|c| c.is_ascii_hexdigit()));
@@ -182,7 +213,19 @@ impl Site {
             );
             credentials.insert(role, file);
         }
-        let [installer, authority, api, collector, rotation]: [Db; 5] =
+        let mut passfile = NamedTempFile::new().unwrap();
+        let secret = rsim_inventory::new_secret("").unwrap().0;
+        assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
+        admin
+            .batch_execute(&format!("ALTER ROLE rsim_dump LOGIN PASSWORD '{secret}'"))
+            .await
+            .unwrap();
+        writeln!(passfile, "127.0.0.1:55432:{name}:rsim_dump:{secret}").unwrap();
+        passfile
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        let [installer, authority, api, collector, rotation, backup]: [Db; 6] =
             roles.try_into().ok().unwrap();
         let state = tempfile::tempdir().unwrap();
         let folder = |name| mount(state.path(), name);
@@ -198,46 +241,11 @@ impl Site {
         let signing = folder("journal-key");
         let journal = folder("journal");
         let audit = folder("audit");
-        let escrow = folder("escrow");
-        let archive = Ed25519KeyPair::generate().unwrap();
-        let receiver = Custodian {
-            id: InstanceId([12; 16]),
-            verification_key: public(&archive),
-        };
-        let custodian = Custodian {
-            id: InstanceId([13; 16]),
-            verification_key: owner,
-        };
-        let (_, destination) =
-            OfflineDevice::<fn() -> Result<u64, rsim_inventory::custody::Error>>::provision(
-                &folder("offline"),
-                key(Purpose::Recovery, InstanceId([14; 16])),
-                &ApprovalPolicy::Owner(custodian),
-            )
-            .unwrap();
+        let mut offline = archive::Offline::new(owner);
         let mut entries = Vec::new();
         let mut deposit = |dir: &Mount, k: KeyRef| {
-            let mut receipt = None;
-            let pin = dir
-                .provision(k, destination, receiver, |record| {
-                    let message = record.receipt_message();
-                    let signature = archive.sign(&message);
-                    let mut file = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(
-                            escrow
-                                .path
-                                .join(format!("{}-{}", k.purpose as u8, k.version)),
-                        )
-                        .unwrap();
-                    file.write_all(&record.ciphertext).unwrap();
-                    file.sync_all().unwrap();
-                    receipt = Some(Digest(sha256(signature.as_ref())));
-                    Ok(signature.as_ref().try_into().unwrap())
-                })
-                .unwrap();
-            entries.push(RegisteredKey::new(&provider(dir, &[pin]), k, receipt.unwrap()).unwrap());
+            let (pin, receipt) = offline.deposit(dir, k);
+            entries.push(RegisteredKey::new(&provider(dir, &[pin]), k, receipt).unwrap());
             pin
         };
         let project = |from: &Mount, to: &Mount| {
@@ -283,6 +291,9 @@ impl Site {
         let registrar = deposit(&signer, key(Purpose::RegistrySignature, WRITER));
         let witness = deposit(&signing, key(Purpose::AuthoritySignature, PRIMARY));
         deposit(&audit, key(Purpose::Audit, InstanceId([6; 16])));
+        let backup_mount = folder("backup");
+        let backup_keys = [Purpose::Backup, Purpose::SetSignature]
+            .map(|p| deposit(&backup_mount, key(p, InstanceId([7; 16]))));
         let writing = provider(&keys, &roots);
         let registrar_keys = provider(&signer, &[registrar]);
         let graph = InitialGraph {
@@ -344,6 +355,11 @@ impl Site {
             api,
             collector,
             rotation,
+            backup,
+            backup_keys,
+            backup_mount,
+            passfile,
+            offline,
             registrar,
             replacement,
             registry: signer,

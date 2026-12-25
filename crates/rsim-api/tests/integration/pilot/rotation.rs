@@ -33,27 +33,7 @@ async fn handover(
     } else {
         &site.rotation
     };
-    // The test supervisor retires the previous holder before handing
-    // over. Wait for the durable drop of all its ordinary graph pins.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let free = site
-                .admin
-                .query_one(
-                    "SELECT NOT EXISTS(SELECT FROM graph_pins WHERE kind<>'backup')",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get::<_, bool>(0);
-            if free {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    site.wait_unpinned().await;
     let dest = if next == source {
         site.write.mount.clone().into()
     } else {

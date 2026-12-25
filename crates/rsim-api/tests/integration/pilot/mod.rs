@@ -1,5 +1,6 @@
 //! A single empty installation across setup, trust, collection, HTTPS reads,
 //! cold reopen and logout. Run only on the dedicated role fixture.
+mod archive;
 mod client;
 mod recording;
 mod rotation;
@@ -183,6 +184,20 @@ impl Owner {
                 n += 1;
             }
         }
+        for pin in &site.backup_keys {
+            let k = pin.key;
+            owner
+                .approve(
+                    &site,
+                    &mut log,
+                    n,
+                    json!({"kind":"grant","service":"rsim_backup",
+                "instance":k.recipient.0,"purpose":k.purpose as u8,"key":k.id,"version":k.version}),
+                    false,
+                )
+                .await;
+            n += 1;
+        }
         assert_eq!(log.head().publication.revision, 0);
         (site, log, owner)
     }
@@ -196,7 +211,7 @@ async fn authenticated_cycles() {
     ))
     .unwrap();
     let (mut site, mut journal, owner) = Owner::enroll().await;
-    eprintln!("pilot: committed empty installation, enrolled owner, issued nine grants");
+    eprintln!("pilot: committed empty installation, enrolled owner, issued scoped service grants");
     let api = client::Api::new(&site.api).await;
     let cookie = api
         .authenticate(
@@ -272,4 +287,10 @@ async fn authenticated_cycles() {
     eprintln!(
         "pilot: cold reopen preserved both answers, logged-out credential denied after restart"
     );
+    drop(api);
+    let backup = archive::copy(&site, &journal).await;
+    drop(journal);
+    drop(previous);
+    let offline = site.into_offline();
+    backup.authenticate(&offline);
 }

@@ -155,7 +155,11 @@ mod live {
             if channel.peer_cred().map_err(lost)?.uid() != c.archive_uid {
                 return Err(Fault::Forbidden);
             }
-            for msg in [&set.request().set, &set.request().escrow] {
+            for msg in [
+                set.request().set.as_slice(),
+                &set.request().escrow,
+                set.recovery(),
+            ] {
                 lease.check()?;
                 signer.check()?;
                 channel
