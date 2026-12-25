@@ -256,7 +256,40 @@ impl<S: Receiver> Delivery<S> {
 
 #[cfg(target_os = "linux")]
 impl<S: Receiver> Delivery<S> {
-    /// Bind each delivery round to a fresh primary and continuity challenge.
+    /// A signed head can advance while a lane is connecting to the primary.
+    /// Retry only the read-only admission step. A batch that reached the
+    /// receiver or the acknowledgement transaction is never replayed here.
+    pub async fn deliver_live(
+        &mut self,
+        db: &crate::Db,
+        peer: &crate::authority::peer::Endpoint,
+        stream: Stream,
+        limit: u16,
+    ) -> Result<usize> {
+        use crate::security::Fault;
+
+        if peer.site != self.site.0 {
+            return Err(Error::Integrity);
+        }
+        let mut retries = 0;
+        loop {
+            let checked = match peer.open() {
+                Ok(journal) => self.authorized_client(db, &journal, peer).await,
+                Err(Fault::Authority) => Err(Error::Stale),
+                Err(_) => return Err(Error::Integrity),
+            };
+            match checked {
+                Ok(mut client) => return self.deliver(&mut client, stream, limit).await,
+                Err(Error::Stale) if retries < 3 => {
+                    tokio::time::sleep(Duration::from_millis(100 << retries)).await;
+                    retries += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The caller can pin a specific head. This form never advances it.
     pub async fn deliver_current(
         &mut self,
         db: &crate::Db,
@@ -265,20 +298,33 @@ impl<S: Receiver> Delivery<S> {
         stream: Stream,
         limit: u16,
     ) -> Result<usize> {
+        let mut client = self.authorized_client(db, journal, peer).await?;
+        self.deliver(&mut client, stream, limit).await
+    }
+
+    async fn authorized_client(
+        &self,
+        db: &crate::Db,
+        journal: &crate::authority::Journal,
+        peer: &crate::authority::peer::Endpoint,
+    ) -> Result<Client> {
         use crate::{
             db::witness::{connect, read},
-            security::InstanceId,
+            security::{Fault, InstanceId},
         };
         if self.site != journal.head().installation || peer.site != self.site.0 {
             return Err(Error::Integrity);
         }
-        let mut client = connect(db).await.map_err(|_| Error::Unavailable)?;
+        let client = connect(db).await.map_err(|_| Error::Unavailable)?;
         let (actual, _) = read(&client, journal.head())
             .await
             .map_err(|_| Error::Unavailable)?;
         journal
             .verify_authority(actual, InstanceId(peer.instance), InstanceId(peer.boot))
-            .map_err(|_| Error::Stale)?;
-        self.deliver(&mut client, stream, limit).await
+            .map_err(|error| match error {
+                Fault::Authority => Error::Stale,
+                _ => Error::Integrity,
+            })?;
+        Ok(client)
     }
 }

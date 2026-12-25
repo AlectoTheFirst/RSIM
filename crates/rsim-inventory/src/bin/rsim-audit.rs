@@ -36,12 +36,11 @@ mod live {
             Socket::new("/run/rsim/control/delivery.sock".into(), c.uid, p.until).ok()?,
         );
         loop {
-            pilot::load("audit").ok()?;
-            let journal = c.endpoint.open().ok()?;
             let mut count = 0;
             for lane in [Stream::Denial, Stream::Activity] {
+                pilot::load("audit").ok()?;
                 count += worker
-                    .deliver_current(&db, &journal, &c.endpoint, lane, c.batch)
+                    .deliver_live(&db, &c.endpoint, lane, c.batch)
                     .await
                     .ok()?;
             }
