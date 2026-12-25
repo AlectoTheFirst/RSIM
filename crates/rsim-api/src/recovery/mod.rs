@@ -1,6 +1,8 @@
 //! The verifier authenticates an independently approved batch against the
 //! restored primary. It returns a receipt through the local interface.
 
+#[cfg(test)]
+mod copies;
 mod gate;
 #[cfg(target_os = "linux")]
 mod isolated;

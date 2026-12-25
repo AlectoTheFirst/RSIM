@@ -122,6 +122,8 @@ jobs:
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/collection-test.log"
           cargo test --locked -p rsim-api --lib twins::estate::cold_restart_ -- --ignored | tee "$RUNNER_TEMP/twin-test.log"
           grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/twin-test.log"
+          cargo test --locked -p rsim-api --lib recovery::copies:: -- --ignored --nocapture | tee "$RUNNER_TEMP/copies-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/copies-test.log"
           cargo test --locked -p rsim-api --lib recovery::tests::restored_history_controls -- --ignored | tee "$RUNNER_TEMP/recovery-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/recovery-test.log"
           cargo test --locked -p rsim-api --lib recovery::tests::authenticated_restore -- --ignored | tee "$RUNNER_TEMP/verification-test.log"
@@ -251,6 +253,7 @@ jobs:
           ruby deploy/tests/security/pilot/primary.rb
           ruby deploy/tests/security/pilot/platform.rb
           python3 -B deploy/tests/security/compose/check.py
+          python3 -B deploy/tests/security/pilot/copies_check.py
           bash deploy/tests/security/compose/tls.sh
 
   audit:

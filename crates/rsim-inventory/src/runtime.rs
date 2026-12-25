@@ -122,7 +122,7 @@ pub struct Live {
 
 impl Runtime {
     pub fn new(config: Config) -> Result<Self> {
-        let provider = Arc::new(config.provider()?);
+        let provider = Arc::new(config.startup_provider()?);
         let store = Arc::new(Store::open(&config.root).map_err(store_fault)?);
         let decoder = parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into())
             .map_err(|_| Fault::ProviderUnavailable)?;

@@ -232,6 +232,14 @@ impl Config {
             .map(|v| self.manifest.pin(v, Purpose::PublicationSignature))
     }
 
+    pub(super) fn startup_provider(&self) -> Result<FileProvider> {
+        let provider = self.provider()?;
+        for pin in self.manifest.roots().all().into_iter().chain(self.signer()) {
+            provider.require_file(pin.key).map_err(provider_fault)?;
+        }
+        Ok(provider)
+    }
+
     pub(super) fn provider(&self) -> Result<FileProvider> {
         if self.site != self.manifest.site
             || self.instance != self.manifest.instance
@@ -253,5 +261,95 @@ impl Config {
                 .map_err(provider_fault)?;
         }
         FileProvider::open(self.mount.clone().into(), inventory).map_err(provider_fault)
+    }
+}
+
+#[cfg(test)]
+mod startup {
+    use super::*;
+    use crate::custody::{Custodian, Recipient, fixture_mount};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn copied_profile_requires_each_independent_application_key() {
+        let copies = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        let missing = tempfile::tempdir().unwrap();
+        let keys = fixture_mount(private.path().into());
+        let archive = Ed25519KeyPair::generate().unwrap();
+        let custodian = Custodian {
+            id: InstanceId([19; 16]),
+            verification_key: archive.public_key().as_ref().try_into().unwrap(),
+        };
+        let key = |purpose: Purpose| KeyRef {
+            installation: InstallationId([17; 16]),
+            purpose,
+            id: [purpose as u8; 32],
+            recipient: InstanceId([18; 16]),
+            version: 1,
+        };
+        let recipient = Recipient::new(key(Purpose::Recovery), [29; 32]).unwrap();
+        let provision = |purpose| {
+            keys.provision(key(purpose), recipient, custodian, |record| {
+                Ok(archive
+                    .sign(&record.receipt_message())
+                    .as_ref()
+                    .try_into()
+                    .unwrap())
+            })
+            .unwrap()
+        };
+        let signer = provision(Purpose::PublicationSignature);
+        let manifest = Manifest {
+            site: [17; 16],
+            instance: [18; 16],
+            publication_key: [50; 32],
+            registry_key: [51; 32],
+            max_objects: 32,
+            max_bytes: 1 << 20,
+            store: provision(Purpose::Store).into(),
+            registry: Bootstrap {
+                key: provision(Purpose::RegistryBootstrap).into(),
+                id: [52; 32],
+                envelope: [53; 32],
+            },
+            index: Bootstrap {
+                key: provision(Purpose::IndexBootstrap).into(),
+                id: [54; 32],
+                envelope: [55; 32],
+            },
+            naming: provision(Purpose::ContentNaming).into(),
+            generation: [56; 32],
+        };
+        let config = manifest
+            .config(keys, copies.path().into(), Some(signer))
+            .unwrap();
+        let encoded = serde_json::to_vec(&config).unwrap();
+        let profile = || serde_json::from_slice::<Config>(&encoded).unwrap();
+        let granted = profile().startup_provider().unwrap();
+        for pin in manifest.roots().all().into_iter().chain(Some(signer)) {
+            granted.validate(pin.key).unwrap();
+        }
+        let mut no_keys = profile();
+        no_keys.mount = fixture_mount(missing.path().into()).into();
+        assert!(matches!(Runtime::new(no_keys), Err(Fault::MissingVersion)));
+        let mut no_directory = profile();
+        no_directory.mount.path = copies.path().join("unmounted");
+        assert!(matches!(
+            Runtime::new(no_directory),
+            Err(Fault::ProviderUnavailable)
+        ));
+        for i in 0..5 {
+            let mut other = profile();
+            match i {
+                0 => other.manifest.store.version += 1,
+                1 => other.manifest.registry.key.version += 1,
+                2 => other.manifest.index.key.version += 1,
+                3 => other.manifest.naming.version += 1,
+                _ => other.signer.as_mut().unwrap().version += 1,
+            }
+            assert!(matches!(Runtime::new(other), Err(Fault::MissingVersion)));
+        }
+        assert!(profile().startup_provider().is_ok());
     }
 }

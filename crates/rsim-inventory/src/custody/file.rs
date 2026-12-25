@@ -102,12 +102,17 @@ impl Mount {
         dir.sync_all().map_err(unavailable)
     }
 
-    fn read_key(&self, pin: Pin) -> Result<KeyMaterial> {
+    fn key_file(&self, pin: Pin) -> Result<File> {
         let dir = self.directory()?;
-        let mut file = self.file(&dir, &pin.key.index(), false)?;
+        let file = self.file(&dir, &pin.key.index(), false)?;
         if file.metadata().map_err(unavailable)?.len() != 32 {
             return Err(Error::Integrity);
         }
+        Ok(file)
+    }
+
+    fn read_key(&self, pin: Pin) -> Result<KeyMaterial> {
+        let mut file = self.key_file(pin)?;
         let mut material = KeyMaterial(Zeroizing::new([0; 32]));
         file.read_exact(&mut material.0[..]).map_err(unavailable)?;
         if Pin::new(pin.key, &material) != pin {
@@ -152,6 +157,14 @@ impl FileProvider {
     pub fn open(mount: Mount, inventory: Inventory) -> Result<Self> {
         mount.directory()?;
         Ok(Self { mount, inventory })
+    }
+
+    /// Check the assigned file's identity, permissions and size at startup.
+    /// Key use still requires a current grant and a matching fingerprint.
+    pub(crate) fn require_file(&self, key: KeyRef) -> Result<()> {
+        self.mount
+            .key_file(self.inventory.live(key, false)?)
+            .map(drop)
     }
 
     fn root(&self, key: KeyRef, write: bool) -> Result<KeyMaterial> {

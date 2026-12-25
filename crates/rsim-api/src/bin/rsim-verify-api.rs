@@ -60,6 +60,7 @@ mod server {
             trust: cfg.graph.manifest.trust(),
         };
         let mut monitor = IsolationMonitor::new(c.monitor_key, cfg.monitor_uid)?;
+        let runtime = Runtime::new(cfg.graph)?;
         db.verify_schema().await.map_err(lost)?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -111,7 +112,6 @@ mod server {
             token,
         )?;
         drop(request);
-        let runtime = Runtime::new(cfg.graph)?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(60),
             verify_remote(&mut link, &identity.plan, &runtime, scope, &mut monitor),
