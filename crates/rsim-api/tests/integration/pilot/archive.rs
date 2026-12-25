@@ -26,7 +26,7 @@ pub(super) struct Offline {
     pub recovery: Recovery,
     pub archive: Ed25519KeyPair,
     pub deposits: BTreeMap<(u8, u64), Archived>,
-    escrow: Mount,
+    pub escrow: Mount,
 }
 
 impl Offline {

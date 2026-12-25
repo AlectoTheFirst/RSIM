@@ -36,6 +36,8 @@ pub struct Candidate {
     writer_epoch: u64,
     recovery_epoch: u64,
     manifest: Manifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<GraphKeys>,
 }
 
 fn signer(mount: Mount, pin: Pin) -> Result<(FileProvider, [u8; 32])> {
@@ -53,9 +55,54 @@ impl Successor {
         key: KeyRef,
         valid: impl Fn() -> bool,
     ) -> Result<Candidate> {
+        self.sign(publisher, key, None, valid)
+    }
+
+    pub fn replacement(
+        &self,
+        publisher: Mount,
+        key: KeyRef,
+        prepared: Prepared,
+        set: [u8; 32],
+        primary: [u8; 16],
+        valid: impl Fn() -> bool,
+    ) -> Result<Candidate> {
+        if prepared.set != set
+            || set == [0; 32]
+            || prepared.primary != primary
+            || primary == [0; 16]
+            || prepared.parent != self.parent
+            || prepared.counter != self.source_counter
+            || primary == key.recipient.0
+        {
+            return Err(Fault::Forbidden);
+        }
+        self.sign(publisher, key, Some(prepared), valid)
+    }
+
+    fn sign(
+        &self,
+        publisher: Mount,
+        key: KeyRef,
+        prepared: Option<Prepared>,
+        valid: impl Fn() -> bool,
+    ) -> Result<Candidate> {
         let roots = GraphKeys::load(&self.graph, self.graph_digest)?;
         roots.deposits()?;
         let source = roots.source;
+        let output = if let Some(p) = &prepared {
+            if p.graph.recovery.recipient().map_err(denied)?
+                != roots.recovery.recipient().map_err(denied)?
+                || p.graph.archive_key != roots.archive_key
+                || p.graph.recovery.root.fingerprint != roots.recovery.root.fingerprint
+            {
+                return Err(Fault::Integrity);
+            }
+            p.graph.replacement_for(&source, key.recipient.0)?;
+            p.graph.source
+        } else {
+            source
+        };
         let site = InstallationId(source.site);
         let publication = self
             .publication
@@ -87,7 +134,7 @@ impl Successor {
             || registry.key.id == key.id
             || self.parent == [0; 32]
             || self.recovery.site != source.site
-            || registry.key.recipient.0 != source.instance
+            || registry.key.recipient.0 != output.instance
             || dirs.iter().enumerate().any(|(i, m)| {
                 dirs[..i]
                     .iter()
@@ -108,7 +155,7 @@ impl Successor {
         let manifest = Manifest {
             publication_key,
             registry_key,
-            ..source
+            ..output
         };
         manifest.validate(Some(publication))?;
         let counter = self.source_counter.checked_add(1).ok_or(Fault::Integrity)?;
@@ -130,6 +177,10 @@ impl Successor {
         }
         let registry_bytes = Registry {
             revision,
+            root: match prepared.as_ref() {
+                Some(p) => p.page()?,
+                None => prior.record().root,
+            },
             ..*prior.record()
         }
         .sign(|data| {
@@ -177,6 +228,10 @@ impl Successor {
             writer_epoch: self.writer_epoch,
             recovery_epoch: self.recovery_epoch,
             manifest,
+            graph: prepared.map(|p| GraphKeys {
+                source: manifest,
+                ..p.graph
+            }),
         })
     }
 }

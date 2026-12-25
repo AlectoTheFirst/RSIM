@@ -32,12 +32,21 @@ pub(super) struct Replacement {
     pub index_digest: [u8; 32],
     pub recovered: Mount,
     pub material: GraphKeys,
+    pub next: Option<GraphKeys>,
+    pub read: Mount,
+    pub publisher: Mount,
+    pub signer: rsim_inventory::custody::Pin,
     _state: TempDir,
     _private: TempDir,
 }
 
 impl Replacement {
-    pub fn stage(backup: &Backup, offline: &mut Offline) -> Self {
+    pub fn stage(
+        backup: &Backup,
+        offline: &mut Offline,
+        owner: &Ed25519KeyPair,
+        drill: bool,
+    ) -> Self {
         let state = tempfile::tempdir().unwrap();
         let private = tempfile::tempdir_in("/dev/shm").unwrap();
         let root = site::mount(state.path(), "replacement");
@@ -80,9 +89,20 @@ impl Replacement {
         let material = GraphKeys::load(graph.path(), digest).unwrap();
         let publisher = site::mount(state.path(), "publisher");
         let registry = site::mount(state.path(), "registrar");
+        let read = if drill {
+            recovered.clone()
+        } else {
+            site::mount(private.path(), "next-keys")
+        };
+        let primary = if drill { [122; 16] } else { [142; 16] };
+        let writer = if drill { [123; 16] } else { [143; 16] };
+        let version = if drill { 2 } else { 3 };
         let new_signer = |purpose| KeyRef {
-            version: 2,
-            ..site::key(purpose, InstanceId(source.instance))
+            version,
+            ..site::key(
+                purpose,
+                InstanceId(if drill { source.instance } else { writer }),
+            )
         };
         let (publication, _) =
             offline.deposit(&publisher, new_signer(Purpose::PublicationSignature));
@@ -90,22 +110,38 @@ impl Replacement {
         let signer: Successor = serde_json::from_value(json!({
             "graph":graph.path(),"graph_digest":digest,"root":MountConfig::from(root.clone()),
             "registrar":MountConfig::from(registry),
-            "publication":offline.deposits[&(publication.key.purpose as u8,2)],
-            "registry":offline.deposits[&(registrar.key.purpose as u8,2)],
+            "publication":offline.deposits[&(publication.key.purpose as u8,version)],
+            "registry":offline.deposits[&(registrar.key.purpose as u8,version)],
             "recovery":offline.recovery,"archive_key":archive_key,
             "parent":backup.parent,"source_counter":backup.counter,
             "writer_epoch":backup.writer_epoch+1,"recovery_epoch":backup.recovery_epoch+1
         }))
         .unwrap();
-        let staged =
-            serde_json::to_value(signer.stage(publisher, publication.key, || true).unwrap())
-                .unwrap();
+        let proposal = if drill {
+            signer
+                .stage(publisher.clone(), publication.key, || true)
+                .unwrap()
+        } else {
+            let prepared =
+                rekey::prepare(backup, offline, graph.path(), &root, &read, &private, owner);
+            signer
+                .replacement(
+                    publisher.clone(),
+                    publication.key,
+                    prepared,
+                    backup.trust.digest,
+                    primary,
+                    || true,
+                )
+                .unwrap()
+        };
+        let staged = serde_json::to_value(proposal).unwrap();
         let successor: Manifest = serde_json::from_value(staged["manifest"].clone()).unwrap();
         let target = Target {
             site: source.site,
-            operation: [121; 16],
-            primary: [122; 16],
-            writer: [123; 16],
+            operation: if drill { [121; 16] } else { [141; 16] },
+            primary,
+            writer,
             owner: offline.owner.verification_key,
             set: backup.trust.digest,
             sequence: backup.trust.sequence,
@@ -121,12 +157,40 @@ impl Replacement {
             registry_key: successor.registry_key,
             nonce: sha256(&rsim_inventory::new_secret("").unwrap().0.into_bytes()),
             expires_at: now() + 300,
-            drill: true,
+            drill,
         };
         target.check().unwrap();
-        material
-            .destination(&recovered, &offline.custody, offline.pin, &successor)
-            .unwrap();
+        let next = if drill {
+            material
+                .destination(&recovered, &offline.custody, offline.pin, &successor)
+                .unwrap();
+            None
+        } else {
+            let provisioned: GraphKeys = serde_json::from_value(staged["graph"].clone()).unwrap();
+            material
+                .replacement_destination(
+                    &recovered,
+                    &offline.custody,
+                    offline.pin,
+                    &provisioned,
+                    writer,
+                )
+                .unwrap();
+            assert!(
+                material
+                    .destination(&recovered, &offline.custody, offline.pin, &successor)
+                    .is_err()
+            );
+            assert!(
+                provisioned
+                    .replacement(&material, source.instance, read.clone(), &successor)
+                    .is_err()
+            );
+            provisioned
+                .replacement(&material, writer, read.clone(), &successor)
+                .unwrap();
+            Some(provisioned)
+        };
         Self {
             root,
             target,
@@ -137,6 +201,10 @@ impl Replacement {
             index_digest: serde_json::from_value(staged["index_digest"].clone()).unwrap(),
             recovered,
             material,
+            read,
+            publisher,
+            signer: publication,
+            next,
             _state: state,
             _private: private,
         }
@@ -188,7 +256,23 @@ impl Replacement {
         assert_eq!(dump.marker(), backup.info.marker);
         assert_eq!(dump.dump_length(), backup.info.length);
         assert_eq!(dump.dump_digest(), backup.info.dump);
-        let next = Reader::open(&keys, target, &self.successor, &store, decoder()).unwrap();
+        let provider = self.next.as_ref().map(|g| {
+            g.replacement(
+                &self.material,
+                target.writer,
+                self.read.clone(),
+                &self.successor,
+            )
+            .unwrap()
+        });
+        let next = Reader::open(
+            provider.as_ref().unwrap_or(&keys),
+            target,
+            &self.successor,
+            &store,
+            decoder(),
+        )
+        .unwrap();
         let access = next.access().unwrap();
         let fresh = store
             .verify(

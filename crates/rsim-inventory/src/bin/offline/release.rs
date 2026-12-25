@@ -2,8 +2,8 @@ use crate::offline::{self, Result, failed};
 use rsim_inventory::{
     backup::{Package, Receipt, SetTrust},
     custody::{
-        self, Approval, ApprovalPolicy, KeyRef, OfflineDevice, Pin, Purpose, Recipient,
-        ReleaseDevice,
+        self, Approval, ApprovalPolicy, FileProvider, KeyRef, OfflineDevice, Pin, Purpose,
+        Recipient, ReleaseDevice,
     },
     recovery::import::{
         graph_keys::{GraphKeys, Reader},
@@ -29,6 +29,7 @@ const ROOT: &str = "/var/lib/rsim/archive";
 struct Settings {
     target: Target,
     graph_digest: [u8; 32],
+    replacement: Option<Replacement>,
     successor: Manifest,
     recovered: MountConfig,
     custody: MountConfig,
@@ -38,6 +39,13 @@ struct Settings {
     signing_key: [u8; 32],
     archive_key: [u8; 32],
     custodians: Vec<Approver>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    graph_digest: [u8; 32],
+    mount: MountConfig,
 }
 
 impl Settings {
@@ -78,7 +86,7 @@ impl Settings {
         }
     }
 
-    fn deposits(&self) -> Result<GraphKeys> {
+    fn deposits(&self) -> Result<(GraphKeys, Option<FileProvider>)> {
         if self.recovered.path != Path::new("/var/lib/rsim/recovered")
             || self.custody.path != Path::new("/var/lib/rsim/custody")
             || self.recovered.owner != RELEASE
@@ -90,13 +98,40 @@ impl Settings {
             return Err(Fault::Forbidden);
         }
         let roots = GraphKeys::load(Path::new("/run/rsim/keys/graph.json"), self.graph_digest)?;
-        roots.destination(
-            &self.recovered.clone().into(),
-            &self.custody.clone().into(),
-            self.recovery_pin(),
-            &self.successor,
-        )?;
-        Ok(roots)
+        let recovered = self.recovered.clone().into();
+        let custody = self.custody.clone().into();
+        if let Some(replacement) = &self.replacement {
+            if replacement.mount.owner != RELEASE
+                || replacement.mount.path != Path::new("/run/rsim/keys/replacement")
+                || replacement.mount.mount_id == self.custody.mount_id
+            {
+                return Err(Fault::Forbidden);
+            }
+            let graph = GraphKeys::load(
+                Path::new("/run/rsim/keys/replacement.json"),
+                replacement.graph_digest,
+            )?;
+            roots.replacement_destination(
+                &recovered,
+                &custody,
+                self.recovery_pin(),
+                &graph,
+                self.target.writer,
+            )?;
+            let provider = graph.replacement(
+                &roots,
+                self.target.writer,
+                replacement.mount.clone().into(),
+                &self.successor,
+            )?;
+            Ok((roots, Some(provider)))
+        } else {
+            if !self.target.drill {
+                return Err(Fault::Forbidden);
+            }
+            roots.destination(&recovered, &custody, self.recovery_pin(), &self.successor)?;
+            Ok((roots, None))
+        }
     }
 }
 
@@ -106,7 +141,7 @@ pub(super) fn run() -> Result<()> {
     let target = &config.target;
     offline::check(&p, target)?;
     let (receipt, policy, approvals) = config.approvals()?;
-    let roots = config.deposits()?;
+    let (roots, replacement) = config.deposits()?;
     let store = Store::open(Path::new(ROOT)).map_err(failed)?;
     let pin = config.recovery_pin();
     let trust = SetTrust {
@@ -149,7 +184,13 @@ pub(super) fn run() -> Result<()> {
         digest: Digest(target.parent),
     };
     let verified = package.inspect(&key, &roots.source.trust(), previous, &access)?;
-    let next = Reader::open(&keys, target, &config.successor, &store, decoder()?)?;
+    let next = Reader::open(
+        replacement.as_ref().unwrap_or(&keys),
+        target,
+        &config.successor,
+        &store,
+        decoder()?,
+    )?;
     let next_access = next.access()?;
     let successor = store
         .verify(

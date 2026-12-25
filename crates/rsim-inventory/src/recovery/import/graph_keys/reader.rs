@@ -18,7 +18,7 @@ fn failed<T>(_: T) -> Fault {
 type Secret = Zeroizing<[u8; 32]>;
 pub struct Reader<'a> {
     keys: &'a FileProvider,
-    target: &'a Target,
+    valid: Box<dyn Fn() -> Result<()> + 'a>,
     manifest: &'a Manifest,
     index: Secret,
     registry: Secret,
@@ -35,14 +35,26 @@ impl<'a> Reader<'a> {
         root: &Store,
         decoder: parts::Decoder,
     ) -> Result<Self> {
-        target.check().map_err(failed)?;
-        manifest.validate(None)?;
         if manifest.site != target.site {
             return Err(Fault::Integrity);
         }
+        Self::checked(keys, manifest, root, decoder, move || {
+            target.check().map_err(failed)
+        })
+    }
+
+    pub(super) fn checked(
+        keys: &'a FileProvider,
+        manifest: &'a Manifest,
+        root: &Store,
+        decoder: parts::Decoder,
+        valid: impl Fn() -> Result<()> + 'a,
+    ) -> Result<Self> {
+        valid()?;
+        manifest.validate(None)?;
         let pins = manifest.roots();
         let unwrap = |pin: Pin, entry: Bootstrap| -> Result<Secret> {
-            target.check().map_err(failed)?;
+            valid()?;
             let bytes = root.envelope(entry.envelope).map_err(failed)?;
             let material = keys
                 .unwrap(
@@ -67,7 +79,7 @@ impl<'a> Reader<'a> {
             .map_err(failed)?;
         Ok(Self {
             keys,
-            target,
+            valid: Box::new(valid),
             manifest,
             index,
             registry,
@@ -87,9 +99,7 @@ impl<'a> Reader<'a> {
 }
 impl Access for Reader<'_> {
     fn check(&self) -> immutable::Result<()> {
-        self.target
-            .check()
-            .map_err(|_| immutable::Error::Authority)?;
+        (self.valid)().map_err(|_| immutable::Error::Authority)?;
         let pins = self.manifest.roots();
         for pin in [pins.index, pins.registry, pins.naming] {
             self.keys

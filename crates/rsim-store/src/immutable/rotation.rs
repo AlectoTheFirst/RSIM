@@ -238,6 +238,32 @@ impl Store {
         )
     }
 
+    /// Stage a replacement registry for the same graph. The signer commits
+    /// its reference only after the offline provider has reopened each wrap.
+    pub fn replacement_registry(
+        &self,
+        parent: &StagedGraph,
+        registry: Digest,
+        entries: Vec<WrappedGeneration>,
+        access: &impl Access,
+    ) -> Result<Reference> {
+        access.check()?;
+        if parent.identity != self.identity
+            || registry == [0; 32]
+            || entries.is_empty()
+            || entries
+                .iter()
+                .map(|e| e.generation)
+                .ne(parent.generations.iter().copied())
+        {
+            return Err(Error::Integrity);
+        }
+        for entry in &entries {
+            access.validate(entry)?;
+        }
+        self.registry_root(registry, access, entries, parent.redirects.clone())
+    }
+
     /// Stage the next signed registry and descriptor. A separate destination
     /// access verifies the result before the coordinator can request publication.
     pub fn rotate(

@@ -22,7 +22,7 @@ pub(super) fn plan(
         operation: t.operation,
         destination: t.primary,
         primary: t.primary,
-        isolation: [129; 16],
+        isolation: if t.drill { [129; 16] } else { [149; 16] },
         recovery_epoch: t.recovery_epoch,
         publication_counter: t.counter,
         publication_digest: t.successor,
@@ -72,7 +72,7 @@ impl Drill<'_> {
         owner: &Ed25519KeyPair,
         monitor: &mut impl Monitor,
         before: &[[u8; 32]],
-    ) {
+    ) -> Option<active::Active> {
         let c = self.plan.controls();
         let authority = &self.database.authority;
         let head = self.restored.head();
@@ -80,17 +80,18 @@ impl Drill<'_> {
         let independent = tempfile::tempdir_in("/dev/shm").unwrap();
         let witness = site::mount(keys.path(), "journal-signer");
         let audit_keys = site::mount(keys.path(), "audit-keys");
+        let version = if self.stage.target.drill { 2 } else { 3 };
         let (witness_pin, _) = offline.deposit(
             &witness,
             KeyRef {
-                version: 2,
+                version,
                 ..site::key(Purpose::AuthoritySignature, head.primary)
             },
         );
         let (audit_pin, _) = offline.deposit(
             &audit_keys,
             KeyRef {
-                version: 2,
+                version,
                 ..site::key(Purpose::Audit, InstanceId([130; 16]))
             },
         );
@@ -110,7 +111,11 @@ impl Drill<'_> {
             database_device: fs::metadata(db_path).unwrap().dev(),
             key: audit_pin.key,
             epoch: head.recovery_epoch,
-            namespace: audit::Namespace::Drill(c.isolation),
+            namespace: if self.stage.target.drill {
+                audit::Namespace::Drill(c.isolation)
+            } else {
+                audit::Namespace::Recovery(c.isolation)
+            },
             capacity: 48,
         };
         let mut trail = audit::Journal::create(config.clone(), &provider).unwrap();
@@ -128,13 +133,17 @@ impl Drill<'_> {
         let cfg = self
             .stage
             .successor
-            .config(
-                self.stage.recovered.clone(),
-                self.stage.root.path.clone(),
-                None,
-            )
+            .config(self.stage.read.clone(), self.stage.root.path.clone(), None)
             .unwrap();
         let runtime = runtime(&cfg);
+        let mut active = None;
+        if !self.stage.target.drill {
+            self.database
+                .admin
+                .batch_execute("UPDATE auth_settings SET local_enabled=false WHERE id=1")
+                .await
+                .unwrap();
+        }
         let evidence = {
             let mut control = self
                 .restored
@@ -161,20 +170,37 @@ impl Drill<'_> {
             });
             assert_eq!(result.answers, expected);
             assert!(result.checkpoint == control.checkpoint());
+            if !self.stage.target.drill {
+                let records = site::mount(offline.root.path(), "audit-replay");
+                active = Some(
+                    active::activate(
+                        self,
+                        &mut control,
+                        &result,
+                        credentials.emergency.expose(),
+                        owner,
+                        &records,
+                    )
+                    .await,
+                );
+            }
             result
         };
-        assert_eq!(
-            self.restored
-                .inventory(authority)
-                .await
-                .unwrap()
-                .quarantined,
-            1
-        );
+        if self.stage.target.drill {
+            assert_eq!(
+                self.restored
+                    .inventory(authority)
+                    .await
+                    .unwrap()
+                    .quarantined,
+                1
+            );
+        }
+        let end = trail.checkpoint();
+        assert!(end.position >= evidence.checkpoint.position);
         drop(trail);
-        let reopened =
-            audit::Journal::open(config, &provider, wrapped, evidence.checkpoint).unwrap();
-        assert!(reopened.checkpoint() == evidence.checkpoint);
+        let reopened = audit::Journal::open(config, &provider, wrapped, end).unwrap();
+        assert!(reopened.checkpoint() == end);
         let checkpoint = journal.checkpoint();
         drop(journal);
         let log = Journal::open(
@@ -188,5 +214,6 @@ impl Drill<'_> {
         eprintln!(
             "pilot: recovery matched the five live HTTPS responses, denied two requests and reopened both journals"
         );
+        active
     }
 }

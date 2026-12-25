@@ -174,13 +174,25 @@ impl Api {
         body: Value,
         cookie: Option<&str>,
     ) -> Option<String> {
+        self.exchange(&site.authority, log, route, body, cookie)
+            .await
+    }
+
+    pub async fn exchange(
+        &self,
+        db: &Db,
+        log: &mut Journal,
+        route: &str,
+        body: Value,
+        cookie: Option<&str>,
+    ) -> Option<String> {
         let authority = async {
             let (mut socket, _) = self.identity.accept().await.unwrap();
             let length = socket.read_u32().await.unwrap() as usize;
             assert!((1..=16_384).contains(&length));
             let mut packet = Zeroizing::new(vec![0; length]);
             socket.read_exact(&mut packet).await.unwrap();
-            let reply = installation::channel::exchange(&site.authority, log, &packet)
+            let reply = installation::channel::exchange(db, log, &packet)
                 .await
                 .unwrap();
             socket.write_u32(reply.len() as u32).await.unwrap();
@@ -197,6 +209,10 @@ impl Api {
     pub async fn load(&self, site: &Site, journal: &Journal, boot: u8) {
         self.retire();
         let live = super::open(site, journal, boot, PinKind::Read).await;
+        self.install(live).await;
+    }
+
+    pub async fn install(&self, live: Live) {
         let lease = live.pin.lease().clone();
         self.twins
             .preload(live.pin, live.store, live.access)

@@ -15,6 +15,7 @@ pub(super) struct Database {
     pub admin: Client,
     pub authority: Db,
     importer: Db,
+    name: String,
     _secrets: Vec<NamedTempFile>,
 }
 
@@ -26,7 +27,11 @@ impl Database {
         let mut config: tokio_postgres::Config = url.parse().unwrap();
         config.dbname("postgres");
         let setup = site::connect(config.clone(), &ca).await;
-        let name = format!("rsim_import_{}", std::process::id());
+        let name = format!(
+            "rsim_import_{}_{}",
+            std::process::id(),
+            stage.target.operation[0]
+        );
         setup
             .batch_execute(&format!(
                 "CREATE DATABASE {name} TEMPLATE rsim_verification"
@@ -112,8 +117,31 @@ impl Database {
             admin,
             authority,
             importer,
+            name,
             _secrets: files,
         }
+    }
+
+    pub async fn issue(&self, role: &str) -> (Db, NamedTempFile) {
+        assert!(matches!(
+            role,
+            "rsim_api" | "rsim_collector" | "rsim_audit" | "rsim_backup" | "rsim_rotation"
+        ));
+        let url = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
+        let ca = fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
+        let mut config: tokio_postgres::Config = url.parse().unwrap();
+        config.dbname(&self.name).user(role);
+        let secret = rsim_inventory::new_secret("").unwrap().0;
+        assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
+        self.admin
+            .batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{secret}'"))
+            .await
+            .unwrap();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(secret.as_bytes()).unwrap();
+        let db =
+            Db::with_password_file(config, Some(&ca), file.path().canonicalize().unwrap()).unwrap();
+        (db, file)
     }
 
     pub fn transfer(&self, plan: &Plan, dump: &VerifiedDump<'_>) -> Restored {

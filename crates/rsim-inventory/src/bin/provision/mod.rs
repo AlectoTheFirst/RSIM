@@ -6,8 +6,12 @@ use rsim_inventory::{
         provision::{Archived, Deposit, Recovery, Slot},
     },
     pilot,
-    recovery::import::graph_keys::Successor,
+    recovery::import::{
+        graph_keys::{Prepared, Rewrap, Successor},
+        handoff::Evidence,
+    },
     runtime::MountConfig,
+    security::Fault,
     security::InstanceId,
 };
 use serde::Deserialize;
@@ -49,10 +53,38 @@ impl Identity {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Job {
-    Successor { profile: Box<Successor> },
-    Recovery { custodians: Vec<Identity> },
-    Root { link: Link },
-    Archive { link: Link, signing_key: PathBuf },
+    Successor {
+        profile: Box<Successor>,
+        prepared: Option<Approval>,
+    },
+    RewrapRequest {
+        profile: Box<Rewrap>,
+        proof: PathBuf,
+    },
+    Rewrap {
+        profile: Box<Rewrap>,
+        proof: PathBuf,
+        link: Link,
+    },
+    Recovery {
+        custodians: Vec<Identity>,
+    },
+    Root {
+        link: Link,
+    },
+    Archive {
+        link: Link,
+        signing_key: PathBuf,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    path: PathBuf,
+    digest: [u8; 32],
+    primary: [u8; 16],
+    set: [u8; 32],
 }
 
 #[derive(Deserialize)]
@@ -169,7 +201,70 @@ pub fn run() -> Option<()> {
         return None;
     }
     match cfg.job {
-        Job::Successor { profile } => output(&profile.stage(mount, key, valid).ok()?),
+        Job::Successor {
+            profile,
+            prepared: None,
+        } => output(&profile.stage(mount, key, valid).ok()?),
+        Job::Successor {
+            profile,
+            prepared: Some(record),
+        } => {
+            let input = Prepared::load(&record.path, record.digest).ok()?;
+            output(
+                &profile
+                    .replacement(mount, key, input, record.set, record.primary, valid)
+                    .ok()?,
+            )
+        }
+        Job::RewrapRequest { profile, proof } => {
+            let evidence: Evidence =
+                serde_json::from_slice(&pilot::credential(&proof).ok()?).ok()?;
+            let payload = profile.message(&mount, key, &evidence).ok()?;
+            if !valid() {
+                return None;
+            }
+            output(&serde_json::json!({"message":payload}))
+        }
+        Job::Rewrap {
+            profile,
+            proof,
+            link,
+        } => {
+            link.check(signer)?;
+            let evidence: Evidence =
+                serde_json::from_slice(&pilot::credential(&proof).ok()?).ok()?;
+            let deposit = |record: &Deposit| {
+                let mut socket = link
+                    .session(
+                        UnixStream::connect(&link.socket)
+                            .map_err(|_| custody::Error::ProviderUnavailable)?,
+                    )
+                    .ok_or(custody::Error::Denied)?;
+                send(&mut socket, cfg.deployment, record)?;
+                let mut receipt = [0; 64];
+                socket
+                    .read_exact(&mut receipt)
+                    .map_err(|_| custody::Error::ProviderUnavailable)?;
+                Ok(receipt)
+            };
+            let decoder = || {
+                rsim_store::parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into())
+                    .map_err(|_| Fault::ProviderUnavailable)
+            };
+            output(
+                &profile
+                    .prepare(
+                        mount,
+                        key,
+                        evidence,
+                        deposit,
+                        link.archive.custodian(),
+                        decoder,
+                        valid,
+                    )
+                    .ok()?,
+            )
+        }
         Job::Recovery { custodians } => {
             if custodians.iter().any(|c| c.key == signer) {
                 return None;

@@ -98,21 +98,41 @@ impl Relay {
 
     /// The recovery audit identity has no authority login or journal key.
     pub async fn queue(&self, db: &Db, head: AuthorityTuple, until: u64) -> Result<[u8; 32]> {
-        if head.state != State::Recovery {
+        let mut worker = self.delivery(head.installation, until)?;
+        worker
+            .reconcile(db, head, self.batch, |socket| socket.check())
+            .await
+    }
+}
+
+impl<S: Receiver> Delivery<S> {
+    /// Confirm both positions at the same witnessed recovery head after
+    /// the receiver has durably acknowledged every item.
+    pub async fn reconcile(
+        &mut self,
+        db: &Db,
+        head: AuthorityTuple,
+        batch: u16,
+        check: impl Fn(&S) -> Result<()>,
+    ) -> Result<[u8; 32]> {
+        if head.state != State::Recovery
+            || self.site != head.installation
+            || !(1..=256).contains(&batch)
+        {
             return Err(Error::Invalid);
         }
-        let mut worker = self.delivery(head.installation, until)?;
+        check(&self.sink)?;
         let mut client = connect(db).await.map_err(unavailable)?;
         let mut report = b"rsim.recovery.queue.v2\0".to_vec();
         report.extend(crate::authority::initial_record(head));
-        report.extend(self.sink);
+        report.extend(self.verification_key);
         for lane in [Stream::Denial, Stream::Activity] {
             loop {
-                worker.sink.check()?;
+                check(&self.sink)?;
                 if read(&client, head).await.map_err(unavailable)?.0 != head {
                     return Err(Error::Stale);
                 }
-                if worker.deliver(&mut client, lane, self.batch).await? == 0 {
+                if self.deliver(&mut client, lane, batch).await? == 0 {
                     break;
                 }
             }
@@ -134,7 +154,7 @@ impl Relay {
         if read(&client, head).await.map_err(unavailable)?.0 != head {
             return Err(Error::Stale);
         }
-        worker.sink.check()?;
+        check(&self.sink)?;
         Ok(sha256(&report))
     }
 }

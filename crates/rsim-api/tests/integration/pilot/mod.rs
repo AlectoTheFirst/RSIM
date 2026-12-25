@@ -1,11 +1,13 @@
 //! A single empty installation across setup, trust, collection, HTTPS reads,
 //! cold reopen and logout. Run only on the dedicated role fixture.
+mod active;
 mod activity;
 mod archive;
 mod client;
 mod destination;
 mod drill;
 mod recording;
+mod rekey;
 mod replacement;
 mod rotation;
 mod site;
@@ -104,6 +106,10 @@ struct Owner {
 
 impl Owner {
     async fn approve(&self, site: &Site, log: &mut Journal, n: u8, action: Value, second: bool) {
+        self.apply(&site.authority, log, n, action, second).await
+    }
+
+    async fn apply(&self, db: &Db, log: &mut Journal, n: u8, action: Value, second: bool) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -126,7 +132,7 @@ impl Owner {
         let signed = frame.finish().unwrap();
         let accepted = self
             .approvals
-            .apply(&site.authority, log, &signed)
+            .apply(db, log, &signed)
             .await
             .unwrap_or_else(|e| panic!("approval {n}: {e:?}"));
         assert_eq!(accepted, initial_record(log.head()));
@@ -214,7 +220,7 @@ async fn authenticated_cycles() {
         "../../../../../deploy/tests/security/fixtures/estate.json"
     ))
     .unwrap();
-    let (mut site, mut journal, owner) = Owner::enroll().await;
+    let (mut site, mut journal, mut owner) = Owner::enroll().await;
     eprintln!("pilot: committed empty installation, enrolled owner, issued scoped service grants");
     let api = client::Api::new(&site.api).await;
     let cookie = api
@@ -299,18 +305,27 @@ async fn authenticated_cycles() {
     drop(previous);
     let mut offline = site.into_offline();
     backup.authenticate(&offline);
-    let stage = replacement::Replacement::stage(&backup, &mut offline);
-    let database = destination::Database::new(&stage).await;
-    let mut observer = activity::Observer::start(&database.admin).await;
-    let plan = drill::plan(&stage, &estate, &observer, &owner.second);
-    let restored = stage.recover(&backup, &offline, &owner.key, &database);
-    database.verify(&restored, &stage).await;
-    drill::Drill {
-        stage: &stage,
-        database: &database,
-        restored: &restored,
-        plan: &plan,
+    for drill in [true, false] {
+        let stage = replacement::Replacement::stage(&backup, &mut offline, &owner.key, drill);
+        let database = destination::Database::new(&stage).await;
+        let mut observer = activity::Observer::start(&database.admin).await;
+        let plan = drill::plan(&stage, &estate, &observer, &owner.second);
+        let restored = stage.recover(&backup, &offline, &owner.key, &database);
+        database.verify(&restored, &stage).await;
+        let run = drill::Drill {
+            stage: &stage,
+            database: &database,
+            restored: &restored,
+            plan: &plan,
+        };
+        let activation = run
+            .verify(&mut offline, &owner.key, &mut observer, &before)
+            .await;
+        assert_eq!(activation.is_none(), drill);
+        if let Some(active) = activation {
+            active
+                .resume(&mut owner, &mut offline, &run, &estate, &before, &cookie)
+                .await;
+        }
     }
-    .verify(&mut offline, &owner.key, &mut observer, &before)
-    .await;
 }

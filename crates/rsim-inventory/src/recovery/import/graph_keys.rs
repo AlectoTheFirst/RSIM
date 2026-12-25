@@ -1,5 +1,7 @@
 //! Release the dump and its graph dependencies under one custodian decision.
 mod reader;
+mod rewrap;
+pub use rewrap::{Prepared, Rewrap};
 mod successor;
 use crate::{
     custody::{
@@ -19,7 +21,7 @@ pub use successor::{Candidate, Successor};
 
 type Result<T> = std::result::Result<T, Fault>;
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphKeys {
     pub source: Manifest,
@@ -78,12 +80,90 @@ impl GraphKeys {
         Ok(records)
     }
 
+    fn replacement_for(&self, source: &Manifest, writer: [u8; 16]) -> Result<()> {
+        self.source.validate(None)?;
+        let m = self.source;
+        if m.site != source.site
+            || writer == source.instance
+            || m.instance != writer
+            || m.generation != source.generation
+            || m.registry.id != source.registry.id
+            || m.index.id != source.index.id
+            || m.registry.envelope == source.registry.envelope
+            || m.index.envelope == source.index.envelope
+            || m.max_objects != source.max_objects
+            || m.max_bytes != source.max_bytes
+            || m.roots()
+                .all()
+                .into_iter()
+                .zip(source.roots().all())
+                .any(|(new, old)| new.key.version <= old.key.version)
+        {
+            return Err(Fault::Integrity);
+        }
+        self.deposits()?;
+        Ok(())
+    }
+
+    /// Check the independently provisioned replacement against the signed
+    /// target and the original graph custody record before releasing any keys.
+    pub fn replacement(
+        &self,
+        source: &GraphKeys,
+        writer: [u8; 16],
+        mount: Mount,
+        successor: &Manifest,
+    ) -> Result<FileProvider> {
+        self.replacement_for(&source.source, writer)?;
+        if self.recovery.recipient().map_err(denied)?
+            != source.recovery.recipient().map_err(denied)?
+            || self.recovery.root.fingerprint != source.recovery.root.fingerprint
+            || self.archive_key != source.archive_key
+            || serde_json::to_vec(&self.source).map_err(denied)?
+                != serde_json::to_vec(successor).map_err(denied)?
+        {
+            return Err(Fault::Forbidden);
+        }
+        let mut inventory = Inventory::new(InstallationId(successor.site));
+        for pin in successor.roots().all() {
+            inventory.register(pin, Status::ReadOnly).map_err(denied)?;
+        }
+        let keys = FileProvider::open(mount, inventory).map_err(denied)?;
+        for pin in successor.roots().all() {
+            keys.validate(pin.key).map_err(denied)?;
+        }
+        Ok(keys)
+    }
+
     pub fn destination(
         &self,
         mount: &Mount,
         custody: &Mount,
         offline: Pin,
         successor: &Manifest,
+    ) -> Result<()> {
+        self.check_destination(mount, custody, offline, successor, false)
+    }
+
+    pub fn replacement_destination(
+        &self,
+        mount: &Mount,
+        custody: &Mount,
+        offline: Pin,
+        replacement: &GraphKeys,
+        writer: [u8; 16],
+    ) -> Result<()> {
+        replacement.replacement_for(&self.source, writer)?;
+        self.check_destination(mount, custody, offline, &replacement.source, true)
+    }
+
+    fn check_destination(
+        &self,
+        mount: &Mount,
+        custody: &Mount,
+        offline: Pin,
+        successor: &Manifest,
+        changed: bool,
     ) -> Result<()> {
         let key = self.recovery.recipient().map_err(denied)?.key();
         successor.validate(None)?;
@@ -93,14 +173,15 @@ impl GraphKeys {
             || mount.mount_id == custody.mount_id
             || (mount.device, mount.inode) == (custody.device, custody.inode)
             || mount.owner != custody.owner
-            || self.source.roots() != successor.roots()
+            || (!changed && self.source.roots() != successor.roots())
             || prior.contains(&successor.publication_key)
             || prior.contains(&successor.registry_key)
             || self.source.generation != successor.generation
             || self.source.registry.id != successor.registry.id
             || self.source.index.id != successor.index.id
-            || self.source.registry.envelope != successor.registry.envelope
-            || self.source.index.envelope != successor.index.envelope
+            || (!changed
+                && (self.source.registry.envelope != successor.registry.envelope
+                    || self.source.index.envelope != successor.index.envelope))
         {
             return Err(Fault::Forbidden);
         }

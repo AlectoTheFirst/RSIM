@@ -97,35 +97,45 @@ impl Target {
         signers: &[Approver],
         input: Evidence,
     ) -> std::result::Result<(Receipt, ApprovalPolicy, Vec<Approval>), Fault> {
-        let receipt = input.receipt()?;
-        let custodians: Vec<_> = signers
-            .iter()
-            .map(|u| Custodian {
-                id: InstanceId(u.id),
-                verification_key: u.key,
-            })
-            .collect();
-        let policy = match custodians.as_slice() {
-            [owner] if owner.verification_key == self.owner => ApprovalPolicy::Owner(*owner),
-            [a, b] => ApprovalPolicy::Enterprise([*a, *b]),
-            _ => return Err(Fault::Forbidden),
-        };
-        if input.signatures.len() != custodians.len() {
-            return Err(Fault::Forbidden);
-        }
-        let approvals = custodians
-            .iter()
-            .zip(input.signatures)
-            .map(|(who, s)| {
-                Ok(Approval {
-                    signer: who.id,
-                    signature: s.try_into().map_err(|_| Fault::Integrity)?,
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, Fault>>()?;
-        Ok((receipt, policy, approvals))
+        authorize(self.owner, signers, input)
     }
+}
 
+pub(crate) fn authorize(
+    owner_key: [u8; 32],
+    signers: &[Approver],
+    input: Evidence,
+) -> std::result::Result<(Receipt, ApprovalPolicy, Vec<Approval>), Fault> {
+    let receipt = input.receipt()?;
+    let custodians: Vec<_> = signers
+        .iter()
+        .map(|u| Custodian {
+            id: InstanceId(u.id),
+            verification_key: u.key,
+        })
+        .collect();
+    let policy = match custodians.as_slice() {
+        [owner] if owner.verification_key == owner_key => ApprovalPolicy::Owner(*owner),
+        [a, b] => ApprovalPolicy::Enterprise([*a, *b]),
+        _ => return Err(Fault::Forbidden),
+    };
+    if input.signatures.len() != custodians.len() {
+        return Err(Fault::Forbidden);
+    }
+    let approvals = custodians
+        .iter()
+        .zip(input.signatures)
+        .map(|(who, s)| {
+            Ok(Approval {
+                signer: who.id,
+                signature: s.try_into().map_err(|_| Fault::Integrity)?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, Fault>>()?;
+    Ok((receipt, policy, approvals))
+}
+
+impl Target {
     pub fn request(&self) -> ReleaseRequest {
         let t = self;
         ReleaseRequest {

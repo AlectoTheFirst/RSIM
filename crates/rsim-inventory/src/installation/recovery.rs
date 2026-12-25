@@ -135,9 +135,9 @@ impl<'a, 'p> Recovery<'a, 'p> {
     }
 
     /// Reconcile the independent recovery stream after the verifier retires.
-    pub async fn replay(
+    pub async fn replay<S: audit::Receiver>(
         &mut self,
-        worker: &mut audit::Delivery<audit::Socket>,
+        worker: &mut audit::Delivery<S>,
         batch: u16,
     ) -> Result<()> {
         if !matches!(self.audit.config().namespace, audit::Namespace::Recovery(_))

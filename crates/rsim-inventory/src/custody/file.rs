@@ -394,6 +394,37 @@ impl RecoveredKey {
         self.pin
     }
 
+    /// Preserve the keyed logical identifiers when changing the writer.
+    /// The new binding requires its own independently acknowledged deposit.
+    pub(crate) fn reissue_naming(
+        &self,
+        mount: &Mount,
+        next: KeyRef,
+        recipient: Recipient,
+        archive: Custodian,
+        deposit: impl FnOnce(&Escrow) -> Result<[u8; 64]>,
+    ) -> Result<Pin> {
+        next.check()?;
+        let old = self.pin.key;
+        if self.request.purpose != RecoveryOperation::ReplaceSite
+            || old.purpose != Purpose::ContentNaming
+            || next.purpose != old.purpose
+            || next.installation != old.installation
+            || next.recipient == old.recipient
+            || next.version <= old.version
+            || recipient.key.installation != next.installation
+            || recipient.key.purpose != Purpose::Recovery
+        {
+            return Err(Error::Denied);
+        }
+        mount.directory()?;
+        let escrow = recipient.escrow(next, &self.material)?;
+        let receipt = deposit(&escrow)?;
+        archive.verify(&escrow.receipt_message(), &receipt)?;
+        mount.append(&next.index(), &self.material.0[..])?;
+        Ok(escrow.pin)
+    }
+
     pub fn install(self, mount: &Mount) -> Result<Pin> {
         if self.pin.key.purpose.signing() || self.pin.key.purpose == Purpose::Recovery {
             return Err(Error::Denied);
