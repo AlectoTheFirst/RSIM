@@ -1,5 +1,6 @@
 //! Compare the authority's decisions with the reader's receipt and every
-//! signed observation from the independent traffic monitor.
+//! signed observation from the independent application monitor.
+mod retained;
 use super::{
     Challenge, Checkpoint, Digest, Evidence, Fault, Observation, Outcome, Plan, Result, monitor,
     read,
@@ -260,5 +261,108 @@ mod tests {
         receipt.monitor = review.chain.digest;
         review.trace.pop();
         assert!(review.verify(&batch, &receipt, reset, now).is_err());
+    }
+
+    #[test]
+    fn retained_review_requires_both_signatures_and_complete_transcript() {
+        use rsim_inventory::{authority::write_frame, recovery::Step};
+        let meter = Ed25519KeyPair::generate().unwrap();
+        let witness = Ed25519KeyPair::generate().unwrap();
+        let public = witness.public_key().as_ref().try_into().unwrap();
+        let plan = plan(&meter);
+        let c = plan.controls();
+        let reset = [31; 32];
+        let start = || Review::new(&plan, [21; 16], [22; 16], reset).unwrap();
+        let mut review = start();
+        let batch = decisions(&plan, 2);
+        let trace = batch.observations(plan.digest()).unwrap();
+        let mut data = Vec::new();
+        let mut push = |frame: &[u8]| write_frame(&mut data, frame).unwrap();
+        push(b"rsim.recovery.witness.v2");
+        push(&plan.digest());
+        push(&reset);
+        for (i, &(checkpoint, answers)) in trace.iter().enumerate() {
+            let challenge = Challenge {
+                nonce: [i as u8 + 1; 32],
+                plan: plan.digest(),
+                operation: c.operation,
+                destination: c.destination,
+                isolation: c.isolation,
+                reader: [21; 16],
+                boot: [22; 16],
+                previous: review.chain.digest,
+                checkpoint,
+                answers,
+            };
+            let counters = Counters {
+                time_us: c.not_before_us + i as u64,
+                sequence: i as u64 + 1,
+                isolated: true,
+                public_listeners: 0,
+                device: 0,
+                identity: 0,
+                git: 0,
+                webhook: 0,
+                audit_delivery: 0,
+                other_egress: 0,
+            };
+            let sample = Observation {
+                counters,
+                signature: meter
+                    .sign(&challenge.message(counters))
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            };
+            push(&challenge.encode());
+            push(&sample.encode());
+            review.observe(&challenge, sample).unwrap();
+        }
+        let receipt = Evidence {
+            installation: c.installation,
+            set: c.set,
+            operation: c.operation,
+            destination: c.destination,
+            plan: plan.digest(),
+            publication_counter: c.publication_counter,
+            publication_digest: c.publication_digest,
+            marker: c.marker,
+            time_us: review.chain.time_us,
+            checkpoint: trace.last().unwrap().0,
+            answers: batch.answers(),
+            monitor: review.chain.digest,
+            revocation: batch.revocation(),
+            allowed: 2,
+            denied: 2,
+            egress: 0,
+        };
+        let mut proof = review
+            .verify(&batch, &receipt, reset, receipt.time_us)
+            .unwrap();
+        proof.signature = witness
+            .sign(&proof.message().unwrap())
+            .as_ref()
+            .try_into()
+            .unwrap();
+        push(&[&[Step::Verify as u8][..], &reset, &batch.encode().unwrap()].concat());
+        push(&receipt.encode());
+        push(
+            witness
+                .sign(&[b"rsim.recovery.retained.v2\0".as_slice(), &receipt.digest()].concat())
+                .as_ref(),
+        );
+        push(&receipt.digest());
+        let signed = proof.response().unwrap();
+        push(&signed);
+        let check = |mut bytes: &[u8]| start().inspect(&mut bytes, public);
+        assert_eq!(check(&data).unwrap().digest(), receipt.digest());
+        assert!(check(&data[..data.len() - 1]).is_err());
+        for pos in [data.len() - 1, data.len() - signed.len() - 41] {
+            let mut changed = data.clone();
+            changed[pos] ^= 1;
+            assert!(check(&changed).is_err());
+        }
+        data.push(0);
+        assert!(check(&data).is_err());
     }
 }

@@ -135,7 +135,12 @@ class Pilot:
             if expected == 204:
                 self.check(not raw, "empty body")
                 return None
-            return json.loads(raw, object_pairs_hook=unique)
+            parsed = json.loads(raw, object_pairs_hook=unique)
+            self.check(isinstance(parsed, dict), "response object")
+            if expected >= 400:
+                label = "no_snapshot" if expected == 404 else "unavailable"
+                self.check(parsed == {"error": label}, "refusal body")
+            return parsed
         finally:
             connection.close()
 
@@ -204,9 +209,100 @@ class Pilot:
                          {"query": self.controls["query"], "snapshot": name(older)}, session)
 
 
+def hex_id(values, size):
+    require(isinstance(values, list) and len(values) == size and
+            all(type(v) is int and 0 <= v < 256 for v in values) and any(values), "identity")
+    return bytes(values).hex()
+
+
+def load_report(entry):
+    raw = private(entry["path"])
+    require(hashlib.sha256(raw).hexdigest() == entry["digest"], "report digest")
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def answer_chain(report, profile):
+    n = profile["history_count"]
+    require(report["action"] == "verify" and digest(report["profile_digest"])
+            and report["history_count"] == n and report["assertions"] > 0
+            and all(report[k] == profile[k] for k in ("operation", "profile", "installation")),
+            "live identity")
+    # Compare in the reader's exact schedule. A 503 is admissible only while
+    # waiting for a status after a grant change, never as the terminal result.
+    plan = bytes.fromhex(profile["plan"])
+    replies = report["requests"]
+    i = 0
+
+    def take(path, status):
+        nonlocal i
+        while i < len(replies):
+            event = replies[i]
+            i += 1
+            require(event["path"] == path and digest(event["digest"])
+                    and report["started_ns"] <= event["at_ns"] <= report["ended_ns"],
+                    "request order")
+            if path == "twins/status" and event["status"] == 503:
+                continue
+            require(event["status"] == status, "unexpected status")
+            return bytes.fromhex(event["digest"])
+        raise Refused("incomplete requests")
+
+    take("twins/status", 401)
+    take("auth/login", 204)
+    commands = [200] + [200] * (2 * min(2, n))
+    if n == 0:
+        commands.append(404)
+    if n > 2:
+        commands.append(410)
+    for position, code in enumerate(commands):
+        payload = take("twins/query" if position else "twins/status", code)
+        status = code.to_bytes(2, "big")
+        if code != 200:
+            payload = hashlib.sha256(status).digest()
+        plan = hashlib.sha256(plan + status + payload).digest()
+    take("auth/logout", 204)
+    take("twins/status", 401)
+    require(i == len(replies), "extra request")
+    return plan.hex(), len(commands)
+
+
+def compare(profile, estate):
+    controls(estate, profile["history_count"])
+    require(all(digest(profile[k]) for k in ("plan", "set", "inventory")), "approved pins")
+    inputs = profile["reports"]
+    require(set(inputs) == {"before", "after", "ordinary", "witness"}
+            and len({entry["digest"] for entry in inputs.values()}) == 4, "separate reports")
+    ordinary, witness, before, after = (load_report(inputs[k]) for k in
+                                        ("ordinary", "witness", "before", "after"))
+    require(ordinary["case"] == "E14" and ordinary["test"] == "ordinary_inventory"
+            and all(ordinary[k] == profile[k] for k in
+                    ("installation", "profile", "operation", "set", "inventory"))
+            and ordinary["files"] > 0 and ordinary["bytes"] > 0 and ordinary["assertions"] > 0,
+            "copy inventory")
+    require(witness["case"] == "retained_verification"
+            and all(hex_id(witness[k], size) == profile[k] for k, size in
+                    (("operation", 16), ("site", 16), ("destination", 16),
+                     ("plan", 32), ("set", 32), ("marker", 32), ("publication", 32)))
+            and witness["history_count"] == profile["history_count"] and witness["denied"] == 2,
+            "witness identity")
+    for field in ("receipt", "monitor", "retirement", "checkpoint"):
+        hex_id(witness[field], 32)
+    require(before["profile_digest"] != after["profile_digest"], "distinct live profiles")
+    require(0 < before["started_ns"] <= before["ended_ns"] < witness["time_us"] * 1000
+            < after["started_ns"] <= after["ended_ns"], "exercise order")
+    chain = (hex_id(witness["answers"], 32), witness["allowed"])
+    require(answer_chain(before, profile) == chain == answer_chain(after, profile),
+            "restored answers")
+    return dict(case="recorded_answer_comparison", operation=profile["operation"],
+                profile=profile["profile"], installation=profile["installation"],
+                set=profile["set"], inventory=profile["inventory"], plan=profile["plan"],
+                receipt=hex_id(witness["receipt"], 32), answers=chain[0], responses=chain[1],
+                files=ordinary["files"], inputs={k: v["digest"] for k, v in inputs.items()})
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["enroll", "verify", "controls"])
+    parser.add_argument("action", choices=["enroll", "verify", "controls", "compare"])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--digest", required=True)
     args = parser.parse_args()
@@ -217,7 +313,9 @@ def main():
     require(p["installation"] in estate["installations"] and p["profile"] in ("compose", "helm")
             and re.fullmatch(r"[0-9a-f]{32}", p["operation"]) and int(p["operation"], 16),
             "synthetic installation")
-    if args.action == "controls":
+    if args.action == "compare":
+        result = compare(p, estate)
+    elif args.action == "controls":
         require(not sys.stdout.isatty(), "private output")
         request = p["replacement"]
         require(request["target"]["operation"] == list(bytes.fromhex(p["operation"]))
@@ -235,5 +333,5 @@ if __name__ == "__main__":
         main()
     except Refused as failure:
         sys.exit("Pilot refused at " + str(failure))
-    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, http.client.HTTPException):
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RecursionError, http.client.HTTPException):
         sys.exit("Pilot evidence incomplete")

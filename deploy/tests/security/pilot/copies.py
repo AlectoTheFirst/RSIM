@@ -140,6 +140,7 @@ class Inventory:
             os.close(directory)
         self.require(not self.expected, "missing copy")
         return {"case": "E14", "test": "ordinary_inventory", "profile": self.record["profile"],
+                "installation": self.record["installation"],
                 "set": self.record["set"], "operation": self.record["operation"], "inventory": self.pin,
                 "files": self.files, "bytes": self.total, "assertions": self.checks}
 

@@ -116,7 +116,7 @@ mod host {
         read_frame(stream)?.ok_or(Fault::Authority)
     }
 
-    fn retain(cfg: &Settings, uid: u32) -> Result<File> {
+    fn directory(cfg: &Settings, uid: u32) -> Result<File> {
         let directory = File::from(
             openat2(
                 CWD,
@@ -136,6 +136,11 @@ mod host {
         {
             return Err(Fault::Forbidden);
         }
+        Ok(directory)
+    }
+
+    fn retain(cfg: &Settings, uid: u32) -> Result<File> {
+        let directory = directory(cfg, uid)?;
         let mut file = File::from(
             openat(
                 &directory,
@@ -153,6 +158,50 @@ mod host {
         Ok(file)
     }
 
+    fn inspect(cfg: &Settings, uid: u32, plan: &Plan) -> Result<()> {
+        let directory = directory(cfg, uid)?;
+        let mut file = File::from(
+            openat(
+                &directory,
+                "receipt",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(lost)?,
+        );
+        let before = file.metadata().map_err(lost)?;
+        if !before.is_file()
+            || before.uid() != uid
+            || before.nlink() != 1
+            || before.mode() & 0o7777 != 0o400
+            || !(1..=65536).contains(&before.len())
+        {
+            return Err(Fault::Forbidden);
+        }
+        let receipt =
+            Review::new(plan, cfg.grant, cfg.boot, cfg.reset)?.inspect(&mut file, cfg.witness)?;
+        let after = file.metadata().map_err(lost)?;
+        if after.len() != before.len()
+            || after.ctime() != before.ctime()
+            || after.ctime_nsec() != before.ctime_nsec()
+            || receipt.time_us as u128
+                > SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(lost)?
+                    .as_micros()
+        {
+            return Err(Fault::Integrity);
+        }
+        serde_json::to_writer(std::io::stdout().lock(), &serde_json::json!({
+            "case":"retained_verification","receipt":receipt.digest(),"site":receipt.installation,
+            "set":receipt.set,"operation":receipt.operation,"destination":receipt.destination,
+            "marker":receipt.marker,"plan":receipt.plan,"history_count":plan.controls().history_count,
+            "publication":receipt.publication_digest,"answers":receipt.answers,"monitor":receipt.monitor,
+            "retirement":receipt.revocation,"checkpoint":receipt.checkpoint.digest,
+            "allowed":receipt.allowed,"denied":receipt.denied,"time_us":receipt.time_us
+        })).map_err(lost)
+    }
+
     pub fn run() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
@@ -160,6 +209,11 @@ mod host {
         }
         let path = PathBuf::from(args.next().ok_or(Fault::Forbidden)?);
         let cfg: Settings = serde_json::from_slice(&pilot::credential(&path)?).map_err(lost)?;
+        let historical = match args.next().as_deref() {
+            None => false,
+            Some(v) if v == std::ffi::OsStr::new("--inspect") => true,
+            _ => return Err(Fault::Forbidden),
+        };
         let uid = rustix::process::geteuid().as_raw();
         let ids = [uid, cfg.operator_uid, cfg.counter_uid];
         if args.next().is_some()
@@ -172,13 +226,18 @@ mod host {
             return Err(Fault::Forbidden);
         }
         let plan = Plan::verify(&pilot::credential(&cfg.signed_plan)?, cfg.approver)?;
-        let key =
-            Ed25519KeyPair::from_seed_unchecked(&pilot::credential(&cfg.key)?).map_err(lost)?;
         let c = plan.controls();
-        if key.public_key().as_ref() != cfg.witness
-            || plan.digest() != cfg.plan
+        if plan.digest() != cfg.plan
             || [[0; 32], cfg.approver, c.monitor_key].contains(&cfg.witness)
         {
+            return Err(Fault::Forbidden);
+        }
+        if historical {
+            return inspect(&cfg, uid, &plan);
+        }
+        let key =
+            Ed25519KeyPair::from_seed_unchecked(&pilot::credential(&cfg.key)?).map_err(lost)?;
+        if key.public_key().as_ref() != cfg.witness {
             return Err(Fault::Forbidden);
         }
         let window = Window {

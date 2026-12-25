@@ -69,6 +69,8 @@ Run `rsim-recovery-witness --config /etc/rsim/witness.json` on the host as a ded
 
 The witness compares every signed observation to the authority's checkpoints and ordered response digests. It syncs the transcript and receipt before acknowledging retention. It returns the signed verification outcome only after the verifier confirms the receipt digest and the witness syncs the final record. An incomplete transcript, an expired approval or an absent peer leaves the replacement fenced.
 
+After retirement, use the [read-only transcript review](exercise.md#compare-a-replacement-with-the-original-installation) to compare the signed responses with the original installation.
+
 ## Private host channels
 
 Use separate private Unix stream sockets with the approved Linux peer UIDs. Each frame has a four-byte big-endian size followed by exactly that many bytes. Use fresh socket directories for every attempt. Keep the authority process on the host that serves the socket paths. The request and response streams for one verification batch must remain connected.
