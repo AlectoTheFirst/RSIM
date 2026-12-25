@@ -25,13 +25,17 @@ COPY --from=build /out/host/ /
 COPY --from=build --chmod=0555 /out/bin/rsim-table-decoder /usr/local/bin/rsim-table-decoder
 COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub
 
-FROM ${PG17_IMAGE} AS pilot-postgres
+FROM ${PG17_IMAGE} AS pg-root
+FROM pg-root AS pilot-postgres
 COPY --from=build --chmod=0555 /out/bin/rsim-pilot /usr/local/bin/
 COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub
 USER 999:999
 ENTRYPOINT ["/usr/local/bin/rsim-pilot"]
 
-FROM ${PG17_IMAGE} AS pilot
+# Copy only the filesystem into the application image. The database image's
+# declared data volume would give every role an extra writable mount.
+FROM scratch AS pilot
+COPY --from=pg-root / /
 COPY --from=build --chmod=0555 /out/bin/ /usr/local/bin/
 COPY --from=build --chmod=0555 /out/roles/ /usr/local/libexec/rsim/
 COPY --from=build --chmod=0444 /out/pilot.pub /usr/local/share/rsim/pilot.pub

@@ -285,6 +285,31 @@ pub fn database(profile: &Profile) -> Result<Db, Fault> {
     Db::new(endpoint, Some(&ca)).map_err(|_| Fault::Authority)
 }
 
+// A bind mount ID and the final cgroup exist only after the runtime has
+// created the workload. During the optional provisioning interval the
+// launcher has no grant. It never reads a key or starts the role.
+fn await_admission() -> Option<()> {
+    let Some(value) = std::env::var_os("RSIM_ADMISSION_WAIT_SECONDS") else {
+        return Some(());
+    };
+    let seconds = value.to_str()?.parse::<u64>().ok()?;
+    if !(1..=120).contains(&seconds) {
+        return None;
+    }
+    let start = boottime()?;
+    loop {
+        if boottime()?.checked_sub(start)? >= Duration::from_secs(seconds) {
+            return None;
+        }
+        if Path::new(PROOF).try_exists().ok()?
+            && Path::new("/run/rsim/proof/profile.sig").try_exists().ok()?
+        {
+            return Some(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn launch() -> Option<()> {
     let args = Args::try_parse().ok()?;
     if args.profile != Path::new(PROFILE) {
@@ -292,6 +317,9 @@ pub fn launch() -> Option<()> {
     }
     if args.command == Action::Attach {
         return None;
+    }
+    if matches!(args.command, Action::Run | Action::Preflight) {
+        await_admission()?;
     }
     let (profile, digest) = signed(&args.role)?;
     if args.command == Action::Ready {
