@@ -6,9 +6,9 @@ mod host {
         rand::{SecureRandom, SystemRandom},
         signature::{Ed25519KeyPair, KeyPair},
     };
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
     use rsim_inventory::pilot::{Profile, boottime, credential, verified};
     use rsim_store::codec::sha256;
-    use rustix::net::sockopt::socket_peercred;
     use serde::Deserialize;
     use std::{
         io::{Read, Write},
@@ -143,9 +143,10 @@ mod host {
 
         fn serve(&self, mut client: UnixStream) -> Option<()> {
             let start = boottime()?;
-            let peer = socket_peercred(&client).ok()?;
-            let pid = peer.pid.as_raw_nonzero().get();
-            if peer.uid.as_raw() != self.profile.uid
+            let peer = getsockopt(&client, PeerCredentials).ok()?;
+            let pid = peer.pid();
+            if pid <= 0
+                || peer.uid() != self.profile.uid
                 || !(self.profile.from..self.profile.until).contains(&seconds()?)
             {
                 return None;
@@ -185,12 +186,12 @@ mod host {
             SystemRandom::new().fill(&mut nonce).ok()?;
             let mut evidence = nonce.to_vec();
             evidence.extend(pid.to_be_bytes());
-            evidence.extend(peer.uid.as_raw().to_be_bytes());
+            evidence.extend(peer.uid().to_be_bytes());
             evidence.extend(cgroup);
             evidence.extend(self.profile.deployment);
             evidence.extend(&frame);
             let mut control = UnixStream::connect(&self.cfg.controller).ok()?;
-            if socket_peercred(&control).ok()?.uid.as_raw() != self.cfg.controller_uid {
+            if rsim_inventory::pilot::peer_uid(&control).ok()? != self.cfg.controller_uid {
                 return None;
             }
             configure(&control)?;

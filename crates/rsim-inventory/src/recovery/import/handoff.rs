@@ -83,8 +83,8 @@ fn rejected<T>(_: T) -> Error {
 }
 
 fn valid_peer(socket: &UnixStream, own: u32, peer: u32) -> Result<()> {
-    let identity = rustix::net::sockopt::socket_peercred(socket).map_err(rejected)?;
-    if identity.uid.as_raw() != peer || rustix::process::geteuid().as_raw() != own {
+    let uid = crate::pilot::peer_uid(socket).map_err(rejected)?;
+    if uid != peer || rustix::process::geteuid().as_raw() != own {
         return Err(Error::Source);
     }
     socket.set_read_timeout(Some(INTERVAL)).map_err(rejected)?;

@@ -65,12 +65,7 @@ impl Settings {
         while self.valid() {
             match server.accept() {
                 Ok((socket, _)) => {
-                    if rustix::net::sockopt::socket_peercred(&socket)
-                        .ok()?
-                        .uid
-                        .as_raw()
-                        != self.peer_uid
-                    {
+                    if rsim_inventory::pilot::peer_uid(&socket).ok()? != self.peer_uid {
                         return None;
                     }
                     socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;

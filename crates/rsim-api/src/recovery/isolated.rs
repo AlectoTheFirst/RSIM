@@ -211,12 +211,7 @@ impl Monitor for IsolationMonitor {
     }
     fn observe(&mut self, challenge: &Challenge) -> Result<Observation> {
         let mut peer = UnixStream::connect("/run/rsim/control/monitor.sock").map_err(lost)?;
-        if rustix::net::sockopt::socket_peercred(&peer)
-            .map_err(lost)?
-            .uid
-            .as_raw()
-            != self.uid
-        {
+        if rsim_inventory::pilot::peer_uid(&peer).map_err(lost)? != self.uid {
             return Err(Fault::Forbidden);
         }
         let limit = Some(Duration::from_secs(2));

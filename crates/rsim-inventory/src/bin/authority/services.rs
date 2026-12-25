@@ -75,10 +75,10 @@ impl Services {
                 .spawn(move || {
                     for next in listener.incoming() {
                         let Ok(mut stream) = next else { break };
-                        let Ok(peer) = rustix::net::sockopt::socket_peercred(&stream) else {
+                        let Ok(uid) = rsim_inventory::pilot::peer_uid(&stream) else {
                             continue;
                         };
-                        if peer.uid.as_raw() != binding.uid {
+                        if uid != binding.uid {
                             continue;
                         }
                         let limit = Some(Duration::from_secs(2));

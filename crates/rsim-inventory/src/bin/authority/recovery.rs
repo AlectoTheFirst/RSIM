@@ -57,12 +57,7 @@ impl Replay {
             return None;
         }
         let mut channel = UnixStream::connect(&self.queue_socket).ok()?;
-        if rustix::net::sockopt::socket_peercred(&channel)
-            .ok()?
-            .uid
-            .as_raw()
-            != self.queue_uid
-        {
+        if rsim_inventory::pilot::peer_uid(&channel).ok()? != self.queue_uid {
             return None;
         }
         channel
@@ -115,12 +110,7 @@ fn bounded_peer(listener: UnixListener, uid: u32, target: &Target) -> Option<Uni
         }
         match listener.accept() {
             Ok((socket, _)) => {
-                if rustix::net::sockopt::socket_peercred(&socket)
-                    .ok()?
-                    .uid
-                    .as_raw()
-                    != uid
-                {
+                if rsim_inventory::pilot::peer_uid(&socket).ok()? != uid {
                     return None;
                 }
                 socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
@@ -219,12 +209,7 @@ impl Offline {
             Db::with_password_file(config, Some(std::str::from_utf8(&ca).ok()?), self.password)
                 .ok()?;
         let mut operator = Operator(UnixStream::connect(&self.operator_socket).ok()?);
-        if rustix::net::sockopt::socket_peercred(&operator.0)
-            .ok()?
-            .uid
-            .as_raw()
-            != self.operator_uid
-        {
+        if rsim_inventory::pilot::peer_uid(&operator.0).ok()? != self.operator_uid {
             return None;
         }
         operator

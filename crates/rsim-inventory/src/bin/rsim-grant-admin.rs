@@ -81,12 +81,7 @@ fn approve(cfg: Approval, epoch: u64) -> Option<()> {
     }
     let before = cfg.endpoint.open().ok()?.head();
     let mut socket = UnixStream::connect("/run/rsim/control/approval.sock").ok()?;
-    if rustix::net::sockopt::socket_peercred(&socket)
-        .ok()?
-        .uid
-        .as_raw()
-        != cfg.endpoint.uid
-    {
+    if rsim_inventory::pilot::peer_uid(&socket).ok()? != cfg.endpoint.uid {
         return None;
     }
     socket.set_read_timeout(Some(Duration::from_secs(5))).ok()?;

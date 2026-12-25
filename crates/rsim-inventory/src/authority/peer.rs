@@ -41,8 +41,8 @@ impl Endpoint {
     pub(super) fn call(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let now = crate::pilot::boottime().ok_or(Fault::Authority)?;
         let mut stream = UnixStream::connect(&self.socket).map_err(io)?;
-        let cred = rustix::net::sockopt::socket_peercred(&stream).map_err(io)?;
-        if cred.uid.as_raw() != self.uid {
+        let uid = crate::pilot::peer_uid(&stream).map_err(io)?;
+        if uid != self.uid {
             return Err(Fault::Forbidden);
         }
         stream.set_read_timeout(Some(WINDOW)).map_err(io)?;

@@ -87,12 +87,7 @@ fn listen(path: &Path) -> Option<UnixListener> {
 }
 
 fn peer(socket: UnixStream, uid: u32) -> Option<UnixStream> {
-    if rustix::net::sockopt::socket_peercred(&socket)
-        .ok()?
-        .uid
-        .as_raw()
-        != uid
-    {
+    if rsim_inventory::pilot::peer_uid(&socket).ok()? != uid {
         return None;
     }
     socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;

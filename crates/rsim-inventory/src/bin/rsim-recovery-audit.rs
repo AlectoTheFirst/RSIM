@@ -73,12 +73,7 @@ mod replay {
                 _ => return None,
             }
         };
-        if rustix::net::sockopt::socket_peercred(&socket)
-            .ok()?
-            .uid
-            .as_raw()
-            != cfg.authority_uid
-        {
+        if rsim_inventory::pilot::peer_uid(&socket).ok()? != cfg.authority_uid {
             return None;
         }
         socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;

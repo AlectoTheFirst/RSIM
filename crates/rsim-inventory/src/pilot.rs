@@ -65,6 +65,13 @@ fn clock() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
+/// A peer outside the caller's PID namespace can have a kernel-reported
+/// PID of zero. Its credential still provides an authenticated UID.
+pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    Ok(getsockopt(stream, PeerCredentials)?.uid())
+}
+
 pub fn boottime() -> Option<Duration> {
     let t = rustix::time::clock_gettime_dynamic(rustix::time::DynamicClockId::Boottime).ok()?;
     Some(Duration::new(
@@ -159,7 +166,7 @@ impl Profile {
             "postgres" => "/usr/lib/postgresql/17/bin/postgres".to_string(),
             role => format!("/usr/local/libexec/rsim/{role}"),
         };
-        let mut file = File::open(path).ok()?;
+        let mut file = File::open(&path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file()
             || meta.uid() != 0
@@ -182,7 +189,9 @@ impl Profile {
         }
         // Execute the same open inode that was hashed, without a shell.
         let mut command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        command.env_clear().current_dir("/");
+        // PostgreSQL locates its support files from argv[0]. The verified
+        // descriptor closes on exec, so its procfs name is no longer usable.
+        command.arg0(&path).env_clear().current_dir("/");
         command
             .env("RSIM_INSTALLATION", &self.installation)
             .env("RSIM_WRITER_EPOCH", self.writer_epoch.to_string())

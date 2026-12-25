@@ -55,12 +55,7 @@ mod host {
         stream.set_write_timeout(Some(TIME)).ok()
     }
     fn local(stream: &UnixStream, uid: u32) -> Option<()> {
-        if rustix::net::sockopt::socket_peercred(stream)
-            .ok()?
-            .uid
-            .as_raw()
-            != uid
-        {
+        if rsim_inventory::pilot::peer_uid(stream).ok()? != uid {
             return None;
         }
         stream.set_read_timeout(Some(TIME)).ok()?;

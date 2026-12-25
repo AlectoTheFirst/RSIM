@@ -64,12 +64,7 @@ pub(super) fn bind(path: &Path) -> Result<UnixListener> {
 }
 
 pub(super) fn peer(socket: UnixStream, uid: u32) -> Result<UnixStream> {
-    if rustix::net::sockopt::socket_peercred(&socket)
-        .map_err(lost)?
-        .uid
-        .as_raw()
-        != uid
-    {
+    if rsim_inventory::pilot::peer_uid(&socket).map_err(lost)? != uid {
         return Err(Fault::Forbidden);
     }
     let timeout = Some(Duration::from_secs(2));

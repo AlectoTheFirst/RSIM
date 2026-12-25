@@ -61,11 +61,7 @@ mod client {
     fn local(path: &str, uid: u32) -> Result<UnixStream> {
         let socket = UnixStream::connect(path).map_err(lost)?;
         if [0, 65524, 65525].contains(&uid)
-            || rustix::net::sockopt::socket_peercred(&socket)
-                .map_err(lost)?
-                .uid
-                .as_raw()
-                != uid
+            || rsim_inventory::pilot::peer_uid(&socket).map_err(lost)? != uid
         {
             return Err(Fault::Forbidden);
         }

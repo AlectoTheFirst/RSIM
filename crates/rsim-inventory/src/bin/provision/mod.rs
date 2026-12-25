@@ -113,12 +113,7 @@ impl Link {
     }
 
     fn session(&self, socket: UnixStream) -> Option<UnixStream> {
-        if rustix::net::sockopt::socket_peercred(&socket)
-            .ok()?
-            .uid
-            .as_raw()
-            != self.peer_uid
-        {
+        if rsim_inventory::pilot::peer_uid(&socket).ok()? != self.peer_uid {
             return None;
         }
         let wait = Some(Duration::from_secs(10));

@@ -20,13 +20,7 @@ pub(super) fn connected(socket: &UnixStream) -> Result<()> {
 }
 
 fn configure(stream: &UnixStream, uid: u32) -> Result<()> {
-    if uid == 0
-        || rustix::net::sockopt::socket_peercred(stream)
-            .map_err(lost)?
-            .uid
-            .as_raw()
-            != uid
-    {
+    if uid == 0 || crate::pilot::peer_uid(stream).map_err(lost)? != uid {
         return Err(Error::Forbidden);
     }
     stream

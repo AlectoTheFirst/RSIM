@@ -21,12 +21,7 @@ use rsim_inventory::recovery::CHECKPOINT as ANCHOR;
 const LIVE: &[u8] = b"rsim.recovery.staged.v2\0";
 
 fn peer(socket: UnixStream, uid: u32, seconds: u64) -> Result<UnixStream> {
-    if rustix::net::sockopt::socket_peercred(&socket)
-        .map_err(lost)?
-        .uid
-        .as_raw()
-        != uid
-    {
+    if rsim_inventory::pilot::peer_uid(&socket).map_err(lost)? != uid {
         return Err(Fault::Forbidden);
     }
     socket
