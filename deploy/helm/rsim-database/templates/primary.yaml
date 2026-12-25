@@ -1,0 +1,63 @@
+{{- include "rsimdb.validate" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {{- include "rsimdb.metadata" . | nindent 2 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata: {{- include "rsimdb.metadata" . | nindent 2 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ .Values.serviceAddress | quote }}
+  selector: {{- include "rsimdb.selector" . | nindent 4 }}
+  ports: [{name: postgres, port: 5432, targetPort: postgres, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {{- include "rsimdb.metadata" . | nindent 2 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "rsimdb.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "rsimdb.selector" . | nindent 8 }}
+      annotations:
+        rsim.io/deployment: {{ .Values.evidence.deployment | quote }}
+        rsim.io/data-claim-uid: {{ .Values.storage.claimUID | quote }}
+        rsim.io/database: {{ .Values.evidence.database | quote }}
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ .Release.Name }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      dnsPolicy: None
+      dnsConfig: {nameservers: ["127.0.0.1"]}
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/hostname: {{ .Values.storage.node | quote }}
+        rsim.io.node-restriction.kubernetes.io/installation: {{ printf "%s-%s" .Values.installation .Values.zone | quote }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - {{- include "rsimdb.container" (dict "root" . "init" true) | nindent 10 }}
+      containers:
+        - {{- include "rsimdb.container" (dict "root" . "init" false) | nindent 10 }}
+      volumes:
+        - name: configuration
+          configMap:
+            name: {{ .Release.Name }}
+        - name: database
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.claim | quote }}
+        {{- range $type := list "profile" "proof" "tls" }}
+        - name: {{ $type }}
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-%s-postgres-%s" $.Values.installation $.Values.zone $type | quote }}
+            readOnly: true
+        {{- end }}

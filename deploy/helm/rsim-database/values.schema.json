@@ -1,0 +1,209 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "installation",
+    "zone",
+    "database",
+    "major",
+    "serviceAddress",
+    "applicationNamespace",
+    "clients",
+    "image",
+    "storage",
+    "evidence",
+    "resources"
+  ],
+  "properties": {
+    "installation": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$"
+    },
+    "zone": {
+      "enum": [
+        "live",
+        "recovery",
+        "conversion"
+      ]
+    },
+    "database": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+    },
+    "major": {
+      "enum": [
+        17
+      ]
+    },
+    "serviceAddress": {
+      "$ref": "#/definitions/address"
+    },
+    "applicationNamespace": {
+      "$ref": "#/definitions/label"
+    },
+    "clients": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "release",
+          "role"
+        ],
+        "properties": {
+          "release": {
+            "$ref": "#/definitions/label"
+          },
+          "role": {
+            "enum": [
+              "api",
+              "collector",
+              "audit",
+              "webhook",
+              "migrator",
+              "grant-admin",
+              "backup",
+              "git",
+              "prune",
+              "rotation",
+              "demo-seed",
+              "restore",
+              "verify-api",
+              "converter"
+            ]
+          }
+        }
+      }
+    },
+    "image": {
+      "type": "string",
+      "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "writerEpoch",
+        "fencing",
+        "claim",
+        "claimUID",
+        "className"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$"
+        },
+        "writerEpoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "fencing": {
+          "enum": [
+            "host-and-rwop"
+          ]
+        },
+        "claim": {
+          "$ref": "#/definitions/label"
+        },
+        "claimUID": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
+        "className": {
+          "$ref": "#/definitions/label"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deployment",
+        "database",
+        "storage",
+        "network",
+        "admission"
+      ],
+      "properties": {
+        "deployment": {
+          "$ref": "#/definitions/digest"
+        },
+        "database": {
+          "$ref": "#/definitions/digest"
+        },
+        "storage": {
+          "$ref": "#/definitions/digest"
+        },
+        "network": {
+          "$ref": "#/definitions/digest"
+        },
+        "admission": {
+          "$ref": "#/definitions/digest"
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "limits"
+      ],
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/quantities"
+        },
+        "limits": {
+          "$ref": "#/definitions/quantities"
+        }
+      }
+    },
+    "authorityAddress": {
+      "$ref": "#/definitions/address"
+    }
+  },
+  "definitions": {
+    "address": {
+      "type": "string",
+      "format": "ipv4",
+      "pattern": "^([1-9][0-9]?|1[0-9][0-9]|2[01][0-9]|22[0-3])([.](0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])){3}$",
+      "not": {
+        "pattern": "^(127[.]|169[.]254[.])"
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "label": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$"
+    },
+    "quantities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory"
+      ],
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*m?$"
+        },
+        "memory": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Mi|Gi)$"
+        }
+      }
+    }
+  }
+}

@@ -132,7 +132,8 @@ impl Profile {
             }
         }
         let login = match role {
-            "stage" | "postgres" | "key-release" | "verifier" => {
+            "postgres" => return postgres::check(self),
+            "stage" | "key-release" | "verifier" => {
                 return self.database.is_none().then_some(());
             }
             "demo-seed" => "collector",
@@ -192,13 +193,23 @@ impl Profile {
                 .env("RSIM_INVENTORY_PASSWORD_FILE", "/run/rsim/db/password")
                 .env("RSIM_INVENTORY_CA_FILE", "/run/rsim/db/ca.pem");
         }
+        if crate::db::transport::client_auth().ok()? {
+            if self.database.is_none() {
+                return None;
+            }
+            command.env(crate::db::transport::CLIENT_AUTH, "required");
+        }
         match self.role.as_str() {
             "postgres" => {
                 command.args([
                     "-D",
                     "/var/lib/postgresql/data",
                     "-c",
-                    "config_file=/etc/rsim/postgresql.conf",
+                    if std::env::var_os("RSIM_DATABASE_CLAIM").is_some() {
+                        "config_file=/etc/rsim-postgres/postgresql.conf"
+                    } else {
+                        "config_file=/etc/rsim/postgresql.conf"
+                    },
                 ]);
             }
             "migrator" => (),
@@ -293,6 +304,7 @@ pub fn launch() -> Option<()> {
     Some(())
 }
 
+mod postgres;
 mod watchdog;
 pub use watchdog::HostWatchdog;
 

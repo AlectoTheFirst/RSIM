@@ -41,8 +41,16 @@ impl Dump<'_> {
             return Err(Fault::Integrity);
         }
         cut.pin.lease().check()?;
-        Command::new(self.executable)
-            .env_clear()
+        let mut command = Command::new(self.executable);
+        command.env_clear();
+        if crate::db::transport::client_auth().map_err(invalid)? {
+            let (cert, key) =
+                crate::db::transport::client_files(self.passfile, "dump").map_err(invalid)?;
+            crate::pilot::credential(&cert)?;
+            crate::pilot::credential(&key)?;
+            command.env("PGSSLCERT", cert).env("PGSSLKEY", key);
+        }
+        command
             .env("PGHOST", &cut.host)
             .env("PGHOSTADDR", address)
             .env("PGPORT", port)

@@ -17,6 +17,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "rsim.roleLabels" -}}
 {{ include "rsim.selectorLabels" .root }}
 app.kubernetes.io/component: {{ .role }}
+{{- if .root.Values.database.release }}
+rsim.io/installation: {{ .root.Values.installation | quote }}
+rsim.io/zone: {{ .root.Values.zone | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "rsim.metadata" -}}
@@ -96,6 +100,12 @@ labels:
 {{- end -}}
 {{- if and $v.collector (has $v.operation (list "rotation" "prune" "migrator" "grant-admin")) -}}
   {{- fail "Stop and fence the collector before maintenance." -}}
+{{- end -}}
+{{- if $v.database.release -}}
+  {{- $db := $v.database -}}
+  {{- if or (gt (len $db.release) 48) (not (hasPrefix (printf "%s.%s.svc." $db.release $db.namespace) $db.host)) -}}
+    {{- fail "Bind the database certificate host to its private Service and namespace." -}}
+  {{- end -}}
 {{- end -}}
 {{- $addresses := list -}}
 {{- $hosts := list -}}

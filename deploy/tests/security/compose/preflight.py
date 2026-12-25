@@ -12,7 +12,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -34,8 +33,8 @@ class Mount:
     target: str
     mount_id: int
     device: str
-    backing: str
-    luks_uuid: str
+    backing: str | None
+    luks_uuid: str | None
     filesystem: str
     writable: bool
     uid: int
@@ -46,11 +45,8 @@ class Mount:
 def match_mount(expected: Mount, actual: Mount):
     need(expected == actual, "mount identity")
     need(actual.mount_id > 0 and actual.filesystem in ("ext4", "xfs"), "filesystem")
-    need(actual.device != actual.backing, "backing device")
-    for number in [actual.device, actual.backing]:
-        need(re.fullmatch(r"[0-9]+:[0-9]+", number), "device number")
-    for value in [actual.boot, actual.luks_uuid]:
-        need(UUID(value).int != 0 and str(UUID(value)) == value, "storage identifier")
+    need(re.fullmatch(r"[0-9]+:[0-9]+", actual.device), "device number")
+    need(UUID(actual.boot).int != 0 and str(UUID(actual.boot)) == actual.boot, "boot identity")
     need(type(actual.writable) is bool, "mount flags")
     need(actual.mode & 0o007 == 0, "mount permissions")
 
@@ -71,15 +67,10 @@ def mount_fields(target: str, table: str):
 
 
 def check_mapping(dm_uuid: str, luks_uuid: str, suspended: str, status: str):
+    """Validate an explicit legacy mapper record independently of role admission."""
     need(suspended == "0", "mapping suspended")
     need(re.search(r"^\s*type:\s+LUKS2\s*$", status, re.MULTILINE), "mapping type")
     need(dm_uuid.startswith(f"CRYPT-LUKS2-{UUID(luks_uuid).hex}-"), "mapping identity")
-
-
-def cryptsetup(action: str, name: str):
-    command = ["/usr/sbin/cryptsetup", action, name]
-    return subprocess.run(command, env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin"},
-                          capture_output=True, timeout=5, check=True, text=True).stdout.strip()
 
 
 def canonical(path: Path):
@@ -96,20 +87,8 @@ def observe(path: Path):
     need(stat.S_ISDIR(meta.st_mode), "mount directory")
     mount, dev, fs, writable = mount_fields(str(path), Path("/proc/self/mountinfo").read_text())
     need(device_id(meta.st_dev) == dev, "mount device")
-    mapper = Path("/sys/dev/block") / dev
-    dm = mapper / "dm"
-    name = (dm / "name").read_text().strip()
-    need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name), "mapping name")
-    children = list((mapper / "slaves").iterdir())
-    need(len(children) == 1, "backing count")
-    backing = (children[0] / "dev").read_text().strip()
-    node = "/dev/block/" + backing
-    need(device_id(os.stat(node).st_rdev) == backing, "backing identity")
-    luks_uuid = cryptsetup("luksUUID", node)
-    check_mapping((dm / "uuid").read_text().strip(), luks_uuid,
-                  (dm / "suspended").read_text().strip(), cryptsetup("status", name))
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    return Mount(boot, str(path), mount, dev, backing, luks_uuid, fs, writable,
+    return Mount(boot, str(path), mount, dev, None, None, fs, writable,
                  meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode))
 
 
@@ -155,6 +134,7 @@ def main():
     args = parser.parse_args()
     try:
         expected = json.loads(args.expected.read_text())
+        need(isinstance(expected, dict), "expected record")
         if args.asset in ("db", "backup-db", "tls"):
             names = {"server.key", "server.pem"} if args.asset == "tls" else {"password", "ca.pem"}
             if args.asset == "backup-db":
@@ -162,11 +142,13 @@ def main():
             role_files(Path(expected["target"]), expected["uid"], names)
             print("private file checks passed")
         else:
+            # Provider metadata is not part of mount identity or launch approval.
+            expected.update(backing=None, luks_uuid=None)
             print("mount digest", verify_storage(Mount(**expected), args.asset == "postgres"))
         return 0
     except Refused as error:
         print("preflight refused", error, file=sys.stderr)
-    except (OSError, ValueError, TypeError, LookupError, subprocess.SubprocessError, RuntimeError):
+    except (OSError, ValueError, TypeError, LookupError, RuntimeError):
         print("preflight refused unavailable evidence", file=sys.stderr)
     return 1
 

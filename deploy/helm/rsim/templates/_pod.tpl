@@ -26,6 +26,10 @@ env:
     value: {{ $digest | quote }}
   {{- end }}
   {{- if .grant.db }}
+  {{- if $v.database.release }}
+  - name: RSIM_INVENTORY_CLIENT_AUTH
+    value: required
+  {{- end }}
   - name: RSIM_INVENTORY_URL
     value: {{ printf "postgresql://%s@%s:5432/%s?sslmode=require" .grant.db $v.database.host $v.database.name | quote }}
   - name: RSIM_INVENTORY_PASSWORD_FILE

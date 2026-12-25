@@ -50,6 +50,19 @@ spec:
             matchLabels: {{- include "rsim.selectorLabels" $ | nindent 14 }}
               app.kubernetes.io/component: verify-api
       ports: [{ port: 8787, protocol: TCP }]
+    {{- else if and (eq $target "database") $.Values.database.release }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.database.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsim-database
+              app.kubernetes.io/instance: {{ $.Values.database.release | quote }}
+              app.kubernetes.io/component: postgres
+              rsim.io/installation: {{ $.Values.installation | quote }}
+              rsim.io/zone: {{ $.Values.zone | quote }}
+      ports: [{ port: 5432, protocol: TCP }]
     {{- else if eq $target "devices" }}
     {{- range $.Values.devices }}
     {{- include "rsim.egress" . | nindent 4 }}

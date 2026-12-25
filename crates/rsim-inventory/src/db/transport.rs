@@ -35,7 +35,32 @@ fn endpoint(mut config: Config) -> Result<Config> {
     Ok(config)
 }
 
+pub(crate) const CLIENT_AUTH: &str = "RSIM_INVENTORY_CLIENT_AUTH";
+
+pub(crate) fn client_auth() -> Result<bool> {
+    match std::env::var_os(CLIENT_AUTH) {
+        None => Ok(false),
+        Some(value) if value == "required" => Ok(true),
+        _ => Err(Error::Invalid(
+            "invalid inventory client authentication mode".into(),
+        )),
+    }
+}
+
+/// Keep each login's certificate and key on its own private mount.
+#[cfg(target_os = "linux")]
+pub(crate) fn client_files(password: &Path, stem: &str) -> Result<(PathBuf, PathBuf)> {
+    let dir = password.parent().ok_or_else(invalid_file)?;
+    let cert = dir.join(format!("{stem}.pem"));
+    let key = dir.join(format!("{stem}.key"));
+    Ok((cert, key))
+}
+
 fn tls(ca_pem: Option<&str>) -> Result<MakeRustlsConnect> {
+    build_tls(ca_pem, None)
+}
+
+fn build_tls(ca_pem: Option<&str>, identity: Option<&Path>) -> Result<MakeRustlsConnect> {
     let invalid = || Error::Invalid("the inventory requires a valid CA bundle".into());
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ca_pem.ok_or_else(invalid)?.as_bytes()) {
@@ -46,13 +71,38 @@ fn tls(ca_pem: Option<&str>) -> Result<MakeRustlsConnect> {
     if roots.is_empty() {
         return Err(invalid());
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| Error::Invalid("inventory TLS configuration failed".into()))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    .with_root_certificates(roots);
+    let mut config = match identity {
+        None => builder.with_no_client_auth(),
+        #[cfg(target_os = "linux")]
+        Some(path) => {
+            use rustls::pki_types::PrivateKeyDer;
+            let (cert, key) = client_files(path, "client")?;
+            let read = |file: &Path| {
+                crate::pilot::credential(file)
+                    .map_err(|_| Error::Invalid("private database identity unavailable".into()))
+            };
+            let invalid = || Error::Invalid("invalid database client identity".into());
+            let certificates = CertificateDer::pem_slice_iter(&read(&cert)?)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?;
+            let key = PrivateKeyDer::from_pem_slice(&read(&key)?).map_err(|_| invalid())?;
+            builder
+                .with_client_auth_cert(certificates, key)
+                .map_err(|_| invalid())?
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => {
+            return Err(Error::Invalid(
+                "database identity requires a private Linux mount".into(),
+            ));
+        }
+    };
     // Check the server certificate again on every reconnect.
     config.resumption = rustls::client::Resumption::disabled();
     Ok(MakeRustlsConnect::new(config))
@@ -132,8 +182,15 @@ pub(super) fn password_file() -> Result<PathBuf> {
 pub(super) fn settings(
     config: Config,
     ca_pem: Option<&str>,
+    password: &Path,
 ) -> Result<(Config, MakeRustlsConnect)> {
-    Ok((endpoint(config)?, tls(ca_pem)?))
+    let config = endpoint(config)?;
+    let connector = if client_auth()? {
+        build_tls(ca_pem, Some(password))?
+    } else {
+        tls(ca_pem)?
+    };
+    Ok((config, connector))
 }
 
 pub(super) fn credentials(mut config: Config, path: &Path) -> Result<Config> {
@@ -146,8 +203,8 @@ pub fn verified_connection(
     config: Config,
     ca_pem: Option<&str>,
 ) -> Result<(Config, MakeRustlsConnect)> {
-    let (config, tls) = settings(config, ca_pem)?;
     let path = password_file()?;
+    let (config, tls) = settings(config, ca_pem, &path)?;
     Ok((credentials(config, &path)?, tls))
 }
 

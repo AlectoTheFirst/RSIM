@@ -312,7 +312,7 @@ fn db_error(
 
 type Result<T> = std::result::Result<T, Error>;
 
-mod transport;
+pub(crate) mod transport;
 #[cfg(target_os = "linux")]
 pub mod witness;
 pub use transport::verified_connection;
@@ -360,7 +360,7 @@ impl Db {
         ca_pem: Option<&str>,
         password_file: std::path::PathBuf,
     ) -> Result<Db> {
-        let (config, tls) = transport::settings(config, ca_pem)?;
+        let (config, tls) = transport::settings(config, ca_pem, &password_file)?;
         transport::password(&password_file)?;
         Ok(Db {
             config,

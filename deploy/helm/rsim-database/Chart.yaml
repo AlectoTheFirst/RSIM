@@ -1,0 +1,7 @@
+apiVersion: v2
+name: rsim-database
+description: Isolated PostgreSQL 17 on a separately managed volume for one rsim installation and zone.
+type: application
+version: 0.1.23
+appVersion: "17"
+kubeVersion: ">=1.29.0-0"

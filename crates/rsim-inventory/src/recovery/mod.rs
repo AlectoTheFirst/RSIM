@@ -56,8 +56,8 @@ pub enum Check {
     FullDump,
     Graph,
     DestinationKeys,
-    EncryptedStorage,
-    Schema,
+    // Check 15 is reserved. The signed check IDs must stay stable.
+    Schema = 16,
     Sequences,
     Marker,
     NewEpochs,
@@ -80,6 +80,7 @@ pub enum Check {
     SinglePublisher,
     SuccessorBackup,
     LossAndTimeReport,
+    IsolatedDestination = 39,
 }
 
 impl Step {
@@ -96,7 +97,7 @@ impl Step {
                 ApprovalConsumed,
             ],
             Self::Inspect => &[ReleasedVersions, FullDump, Graph, DestinationKeys],
-            Self::Import => &[EncryptedStorage, Schema, Sequences, Marker, NewEpochs],
+            Self::Import => &[IsolatedDestination, Schema, Sequences, Marker, NewEpochs],
             Self::Reset => &[
                 ClosedEnrollment,
                 RevokedCredentials,
