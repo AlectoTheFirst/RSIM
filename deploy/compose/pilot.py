@@ -126,6 +126,8 @@ def main():
     parser.add_argument("--base", action="store_true", help="inspect the base configuration only")
     parser.add_argument("--admission-seconds", type=int, default=0, metavar="SECONDS",
                         help="wait for the supervisor to publish a signed profile after creation")
+    parser.add_argument("--paired-verification", action="store_true",
+                        help="measure both verification processes before either is admitted")
     parser.add_argument("action", choices=["config", "up"])
     parser.add_argument("role", nargs="?", choices=sorted(ROLES))
     args = parser.parse_args()
@@ -136,6 +138,15 @@ def main():
     # No provider-specific wildcard semantics or implicit service activation.
     modes = selected(doc, args.role) if args.role else profiles(doc)
     require(0 <= args.admission_seconds <= 120, "admission interval")
+    if args.paired_verification:
+        require(not args.base and args.admission_seconds and args.role in (None, "verifier"),
+                "paired verification requires timed pilot admission for the verifier")
+        # The independent guard needs both cgroups before it can admit the
+        # reader. Compose cannot wait for the guarded reader to report ready
+        # before creating the second process. Only these launchers can overlap.
+        deps = doc["services"]["verifier"]["depends_on"]
+        require(deps == {"verify-api": {"condition": "service_healthy"}}, "verification dependency")
+        deps["verify-api"]["condition"] = "service_started"
     if args.admission_seconds:
         for service in doc["services"].values():
             service.setdefault("environment", {})["RSIM_ADMISSION_WAIT_SECONDS"] = str(args.admission_seconds)
@@ -150,11 +161,12 @@ def main():
             json.dump(actual, sys.stdout)
             sys.stdout.write("\n")
         else:
-            found = subprocess.run(
-                [args.engine, "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
-                 "--filter", f"label=com.docker.compose.service={args.role}"],
-                capture_output=True, timeout=30, check=True)
-            require(not found.stdout.strip(), "role already exists")
+            for role in (["verify-api", "verifier"] if args.paired_verification else [args.role]):
+                found = subprocess.run(
+                    [args.engine, "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
+                     "--filter", f"label=com.docker.compose.service={role}"],
+                    capture_output=True, timeout=30, check=True)
+                require(not found.stdout.strip(), "role already exists")
             subprocess.run([*cmd, "up", "-d", "--no-recreate", args.role], check=True)
 
 
