@@ -2,7 +2,9 @@
 //! cold reopen and logout. Run only on the dedicated role fixture.
 mod archive;
 mod client;
+mod destination;
 mod recording;
+mod replacement;
 mod rotation;
 mod site;
 
@@ -279,7 +281,7 @@ async fn authenticated_cycles() {
     .await;
     drop(api);
     drop(journal);
-    let journal = site.reopen();
+    let mut journal = site.reopen();
     let api = client::Api::new(&site.api).await;
     api.load(&site, &journal, 24).await;
     api.denied(Some(&cookie)).await;
@@ -288,9 +290,15 @@ async fn authenticated_cycles() {
         "pilot: cold reopen preserved both answers, logged-out credential denied after restart"
     );
     drop(api);
+    recorded.queue(&site, &mut journal, &owner).await;
+    drop(recorded);
     let backup = archive::copy(&site, &journal).await;
     drop(journal);
     drop(previous);
-    let offline = site.into_offline();
+    let mut offline = site.into_offline();
     backup.authenticate(&offline);
+    let stage = replacement::Replacement::stage(&backup, &mut offline);
+    let database = destination::Database::new(&stage).await;
+    let restored = stage.recover(&backup, &offline, &owner.key, &database);
+    database.verify(&restored, &stage).await;
 }

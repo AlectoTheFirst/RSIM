@@ -134,6 +134,28 @@ impl Recording {
         }
     }
 
+    pub async fn queue(&self, site: &Site, log: &mut Journal, owner: &Owner) {
+        let devices = demo::devices(&self.folder).unwrap();
+        let bytes = fs::read(self.folder.join("policy.cbor")).unwrap();
+        let record = Record::decode(&bytes, log.head().trust_revision, self.policy).unwrap();
+        let rules = Rules {
+            classifier: sha256(b"recorded-classifier"),
+            extractor: sha256(b"recorded-extractor"),
+        };
+        let target = Policy::from_record(record, self.policy)
+            .unwrap()
+            .recorded_target(
+                &devices,
+                self.version,
+                rules,
+                log.head().publication.digest.0,
+            )
+            .unwrap();
+        owner
+            .authorize(site, log, 90, target, Purpose::Collect)
+            .await;
+    }
+
     pub async fn collect(
         &self,
         site: &Site,

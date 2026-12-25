@@ -238,14 +238,9 @@ impl Target {
         Ok(())
     }
 
-    pub fn send(
-        &self,
-        mut socket: UnixStream,
-        dump: &VerifiedDump<'_>,
-        graph: &StagedGraph,
-        access: &impl Access,
-    ) -> Result<()> {
-        valid_peer(&socket, RELEASE, RESTORE)?;
+    /// Check the independently authorized target against the decrypted set and signed successor.
+    pub fn plan(&self, dump: &VerifiedDump<'_>, graph: &StagedGraph) -> Result<Plan> {
+        self.check()?;
         let plan = Plan::new(
             dump,
             graph,
@@ -255,7 +250,8 @@ impl Target {
             self.owner,
         )?;
         self.check_descriptor(&plan.next)?;
-        if plan.graph != self.successor
+        if dump.graph().descriptor().digest() != self.parent
+            || plan.graph != self.successor
             || plan.marker != self.marker
             || plan.dump != self.dump
             || plan.length != self.length
@@ -265,6 +261,18 @@ impl Target {
         {
             return Err(Error::Source);
         }
+        Ok(plan)
+    }
+
+    pub fn send(
+        &self,
+        mut socket: UnixStream,
+        dump: &VerifiedDump<'_>,
+        graph: &StagedGraph,
+        access: &impl Access,
+    ) -> Result<()> {
+        valid_peer(&socket, RELEASE, RESTORE)?;
+        let plan = self.plan(dump, graph)?;
         let expected = self.fingerprint("/var/lib/rsim/archive")?;
         let mut hello = [0; 32];
         socket.read_exact(&mut hello).map_err(rejected)?;

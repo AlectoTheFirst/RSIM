@@ -2,22 +2,17 @@ use crate::offline::{self, Result, failed};
 use rsim_inventory::{
     backup::{Package, Receipt, SetTrust},
     custody::{
-        self, Approval, ApprovalPolicy, Binding, FileProvider, KeyRef, OfflineDevice, Pin,
-        Provider, Purpose, Recipient, ReleaseDevice,
+        self, Approval, ApprovalPolicy, KeyRef, OfflineDevice, Pin, Purpose, Recipient,
+        ReleaseDevice,
     },
     recovery::import::{
-        graph_keys::GraphKeys,
+        graph_keys::{GraphKeys, Reader},
         handoff::{Approver, Evidence, RELEASE, Target},
     },
-    rotation::Current,
-    runtime::{Bootstrap, Manifest, MountConfig, Version},
+    runtime::{Manifest, MountConfig, Version},
     security::{Digest, Fault, InstallationId, InstanceId, Position},
 };
-use rsim_store::{
-    codec::{Generation, Scope, WrappedGeneration},
-    immutable::{self, Access, Store},
-    parts,
-};
+use rsim_store::{immutable::Store, parts};
 use serde::Deserialize;
 use std::{
     fs::{self, File, Permissions},
@@ -26,7 +21,6 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use zeroize::Zeroizing;
 
 const ROOT: &str = "/var/lib/rsim/archive";
 
@@ -106,107 +100,6 @@ impl Settings {
     }
 }
 
-type Secret = Zeroizing<[u8; 32]>;
-struct Reader<'a> {
-    keys: &'a FileProvider,
-    target: &'a Target,
-    manifest: &'a Manifest,
-    index: Secret,
-    registry: Secret,
-    naming: Secret,
-    budget: parts::Request,
-    decoder: parts::Decoder,
-}
-
-impl<'a> Reader<'a> {
-    fn open(
-        keys: &'a FileProvider,
-        target: &'a Target,
-        manifest: &'a Manifest,
-        root: &Store,
-    ) -> Result<Self> {
-        let pins = manifest.roots();
-        let unwrap = |pin: Pin, entry: Bootstrap| -> Result<Secret> {
-            target.check().map_err(failed)?;
-            let bytes = root.envelope(entry.envelope).map_err(failed)?;
-            let material = keys
-                .unwrap(
-                    pin.key,
-                    Binding {
-                        object: entry.id,
-                        version: 1,
-                    },
-                    &bytes,
-                )
-                .map_err(failed)?;
-            Ok(material.with_bytes(|k| Zeroizing::new(*k)))
-        };
-        let index = unwrap(pins.index, manifest.index)?;
-        let registry = unwrap(pins.registry, manifest.registry)?;
-        let naming = keys
-            .with_naming_key(pins.naming.key, |k| Zeroizing::new(*k))
-            .map_err(failed)?;
-        let budget = parts::Budget::new(640 << 20, 64 << 20, 1)
-            .map_err(failed)?
-            .request(512 << 20)
-            .map_err(failed)?;
-        let decoder = parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into())
-            .map_err(failed)?;
-        Ok(Self {
-            keys,
-            target,
-            manifest,
-            index,
-            registry,
-            naming,
-            budget,
-            decoder,
-        })
-    }
-    fn access(&self) -> Result<Current<'_, Self>> {
-        Current::new(
-            self,
-            self.keys,
-            self.manifest.roots().store.key,
-            [self.manifest.generation],
-        )
-    }
-}
-impl Access for Reader<'_> {
-    fn check(&self) -> immutable::Result<()> {
-        self.target
-            .check()
-            .map_err(|_| immutable::Error::Authority)?;
-        let pins = self.manifest.roots();
-        for pin in [pins.index, pins.registry, pins.naming] {
-            self.keys
-                .validate(pin.key)
-                .map_err(|_| immutable::Error::Authority)?;
-        }
-        Ok(())
-    }
-    fn generation(&self, scope: Scope, id: [u8; 32]) -> immutable::Result<Generation<'_>> {
-        self.check()?;
-        let secret = match scope {
-            Scope::IndexBootstrap if id == self.manifest.index.id => &self.index,
-            Scope::RegistryBootstrap if id == self.manifest.registry.id => &self.registry,
-            _ => return Err(immutable::Error::Authority),
-        };
-        Ok(Generation::new(self.manifest.site, id, scope, secret)?)
-    }
-    fn validate(&self, _: &WrappedGeneration) -> immutable::Result<()> {
-        Err(immutable::Error::Authority)
-    }
-    fn naming_key(&self) -> immutable::Result<&[u8; 32]> {
-        self.check()?;
-        Ok(&self.naming)
-    }
-    fn table_reader(&self) -> immutable::Result<(&parts::Request, &parts::Decoder)> {
-        self.check()?;
-        Ok((&self.budget, &self.decoder))
-    }
-}
-
 pub(super) fn run() -> Result<()> {
     let p = offline::profile("key-release", RELEASE)?;
     let config: Settings = serde_json::from_value(p.settings.clone()).map_err(failed)?;
@@ -247,14 +140,16 @@ pub(super) fn run() -> Result<()> {
     let (key, keys) = roots.install(config.recovered.clone().into(), request, released, || {
         offline::check(&p, target)
     })?;
-    let prior = Reader::open(&keys, target, &roots.source, &store)?;
+    let decoder =
+        || parts::Decoder::installed("/usr/local/bin/rsim-table-decoder".into()).map_err(failed);
+    let prior = Reader::open(&keys, target, &roots.source, &store, decoder()?)?;
     let access = prior.access()?;
     let previous = Position {
         revision: target.counter - 1,
         digest: Digest(target.parent),
     };
     let verified = package.inspect(&key, &roots.source.trust(), previous, &access)?;
-    let next = Reader::open(&keys, target, &config.successor, &store)?;
+    let next = Reader::open(&keys, target, &config.successor, &store, decoder()?)?;
     let next_access = next.access()?;
     let successor = store
         .verify(

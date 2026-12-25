@@ -81,7 +81,7 @@ pub(super) fn key(purpose: Purpose, recipient: InstanceId) -> KeyRef {
     }
 }
 
-async fn connect(config: tokio_postgres::Config, ca: &str) -> Client {
+pub(super) async fn connect(config: tokio_postgres::Config, ca: &str) -> Client {
     let (config, tls) = rsim_inventory::verified_connection(config, Some(ca)).unwrap();
     let (client, connection) = config.connect(tls).await.unwrap();
     tokio::spawn(connection);

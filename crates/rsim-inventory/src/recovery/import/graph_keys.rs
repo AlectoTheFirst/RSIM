@@ -1,4 +1,5 @@
 //! Release the dump and its graph dependencies under one custodian decision.
+mod reader;
 mod successor;
 use crate::{
     custody::{
@@ -10,6 +11,7 @@ use crate::{
     runtime::Manifest,
     security::{Fault, InstallationId},
 };
+pub use reader::Reader;
 use rsim_store::codec::sha256;
 use serde::Deserialize;
 use std::path::Path;
