@@ -30,6 +30,7 @@ mod host {
         key: PathBuf,
         socket: PathBuf,
         cgroup: [u8; 32],
+        preflight_cgroup: Option<[u8; 32]>,
         controller: PathBuf,
         controller_uid: u32,
         controller_key: [u8; 32],
@@ -91,7 +92,6 @@ mod host {
             let pid = peer.pid.as_raw_nonzero().get();
             if peer.uid.as_raw() != self.profile.uid
                 || !(self.profile.from..self.profile.until).contains(&seconds()?)
-                || sha256(&std::fs::read(format!("/proc/{pid}/cgroup")).ok()?) != self.cfg.cgroup
             {
                 return None;
             }
@@ -103,6 +103,15 @@ mod host {
                 || frame[2..34] != self.digest
                 || frame[34..] == [0; 32]
             {
+                return None;
+            }
+            let expected = if frame[1] == 1 {
+                self.cfg.preflight_cgroup.unwrap_or(self.cfg.cgroup)
+            } else {
+                self.cfg.cgroup
+            };
+            let cgroup = sha256(&std::fs::read(format!("/proc/{pid}/cgroup")).ok()?);
+            if cgroup != expected {
                 return None;
             }
             let deadline = if frame[1] == 5 {
@@ -122,7 +131,7 @@ mod host {
             let mut evidence = nonce.to_vec();
             evidence.extend(pid.to_be_bytes());
             evidence.extend(peer.uid.as_raw().to_be_bytes());
-            evidence.extend(self.cfg.cgroup);
+            evidence.extend(cgroup);
             evidence.extend(self.profile.deployment);
             evidence.extend(&frame);
             let mut control = UnixStream::connect(&self.cfg.controller).ok()?;
@@ -145,6 +154,9 @@ mod host {
             if boottime()?.checked_sub(start)? >= Duration::from_secs(2)
                 || seconds()? >= self.profile.until
             {
+                return None;
+            }
+            if sha256(&std::fs::read(format!("/proc/{pid}/cgroup")).ok()?) != cgroup {
                 return None;
             }
             let sig = self

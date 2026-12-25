@@ -1,26 +1,21 @@
 //! Retain one recovery transcript outside both verification workloads.
 #[cfg(target_os = "linux")]
+mod recovery_host;
+#[cfg(target_os = "linux")]
 mod host {
+    use super::recovery_host::{Window, bind, directory, lost, peer, receive};
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use rsim_api::recovery::{Challenge, Evidence, Observation, Plan, Review};
     use rsim_inventory::{
-        authority::{read_frame, write_frame},
-        installation::link::Batch,
-        pilot,
-        recovery::Step,
-        security::Fault,
+        authority::write_frame, installation::link::Batch, pilot, recovery::Step, security::Fault,
     };
-    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat, openat2};
+    use rustix::fs::{Mode, OFlags, openat};
     use serde::Deserialize;
     use std::{
-        fs::{File, Permissions, set_permissions},
-        io::ErrorKind,
-        os::unix::{
-            fs::{MetadataExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
-        },
-        path::{Path, PathBuf},
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        fs::File,
+        os::unix::{fs::MetadataExt, net::UnixStream},
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     type Result<T> = std::result::Result<T, Fault>;
@@ -47,100 +42,8 @@ mod host {
         inode: u64,
     }
 
-    fn lost<T>(_: T) -> Fault {
-        Fault::Authority
-    }
-
-    struct Window {
-        start: Duration,
-        first: u64,
-        expires: u64,
-    }
-    impl Window {
-        fn now(&self) -> Result<u64> {
-            let time = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(lost)?
-                .as_micros()
-                .try_into()
-                .map_err(lost)?;
-            let elapsed = pilot::boottime()
-                .and_then(|t| t.checked_sub(self.start))
-                .ok_or(Fault::Authority)?;
-            if !(self.first..self.expires).contains(&time) || elapsed >= Duration::from_secs(900) {
-                return Err(Fault::Forbidden);
-            }
-            Ok(time)
-        }
-
-        fn accept(&self, listener: &UnixListener, uid: u32) -> Result<UnixStream> {
-            loop {
-                self.now()?;
-                match listener.accept() {
-                    Ok((socket, _)) => return peer(socket, uid),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => return Err(Fault::Authority),
-                }
-            }
-        }
-    }
-
-    fn bind(path: &Path) -> Result<UnixListener> {
-        if !path.is_absolute() {
-            return Err(Fault::Forbidden);
-        }
-        let listener = UnixListener::bind(path).map_err(lost)?;
-        set_permissions(path, Permissions::from_mode(0o660)).map_err(lost)?;
-        listener.set_nonblocking(true).map_err(lost)?;
-        Ok(listener)
-    }
-
-    fn peer(socket: UnixStream, uid: u32) -> Result<UnixStream> {
-        if rustix::net::sockopt::socket_peercred(&socket)
-            .map_err(lost)?
-            .uid
-            .as_raw()
-            != uid
-        {
-            return Err(Fault::Forbidden);
-        }
-        let timeout = Some(Duration::from_secs(2));
-        socket.set_read_timeout(timeout).map_err(lost)?;
-        socket.set_write_timeout(timeout).map_err(lost)?;
-        Ok(socket)
-    }
-
-    fn receive(stream: &mut UnixStream) -> Result<Vec<u8>> {
-        read_frame(stream)?.ok_or(Fault::Authority)
-    }
-
-    fn directory(cfg: &Settings, uid: u32) -> Result<File> {
-        let directory = File::from(
-            openat2(
-                CWD,
-                &cfg.retention,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .map_err(lost)?,
-        );
-        let meta = directory.metadata().map_err(lost)?;
-        if !cfg.retention.is_absolute()
-            || meta.dev() != cfg.device
-            || meta.ino() != cfg.inode
-            || meta.uid() != uid
-            || meta.mode() & 0o7777 != 0o700
-        {
-            return Err(Fault::Forbidden);
-        }
-        Ok(directory)
-    }
-
     fn retain(cfg: &Settings, uid: u32) -> Result<File> {
-        let directory = directory(cfg, uid)?;
+        let directory = directory(&cfg.retention, cfg.device, cfg.inode, uid)?;
         let mut file = File::from(
             openat(
                 &directory,
@@ -159,7 +62,7 @@ mod host {
     }
 
     fn inspect(cfg: &Settings, uid: u32, plan: &Plan) -> Result<()> {
-        let directory = directory(cfg, uid)?;
+        let directory = directory(&cfg.retention, cfg.device, cfg.inode, uid)?;
         let mut file = File::from(
             openat(
                 &directory,

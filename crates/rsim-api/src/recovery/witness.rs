@@ -3,7 +3,6 @@
 mod retained;
 use super::{
     Challenge, Checkpoint, Digest, Evidence, Fault, Observation, Outcome, Plan, Result, monitor,
-    read,
 };
 use rsim_inventory::installation::link::Batch;
 
@@ -23,7 +22,7 @@ impl<'a> Review<'a> {
         if [grant, boot].contains(&[0; 16]) || reset == [0; 32] {
             return Err(Fault::Forbidden);
         }
-        let expected = 2 * read::requests(plan.controls()).len() + 3;
+        let expected = plan.samples();
         Ok(Self {
             plan,
             grant,
@@ -41,22 +40,13 @@ impl<'a> Review<'a> {
     }
 
     pub fn check(&self, challenge: &Challenge) -> Result<()> {
-        let c = self.plan.controls();
-        if self.remaining() == 0
-            || challenge.reader != self.grant
-            || challenge.boot != self.boot
-            || challenge.plan != self.plan.digest()
-            || challenge.operation != c.operation
-            || challenge.destination != c.destination
-            || challenge.isolation != c.isolation
-            || challenge.previous != self.chain.digest
-            || challenge.nonce == [0; 32]
-            || self.nonces.contains(&challenge.nonce)
-            || (self.trace.len() < 3 && challenge.answers != self.plan.digest())
-        {
-            return Err(Fault::Forbidden);
-        }
-        Ok(())
+        challenge.check(
+            self.plan,
+            self.grant,
+            self.boot,
+            self.chain.digest,
+            &self.nonces,
+        )
     }
 
     pub fn observe(&mut self, challenge: &Challenge, observation: Observation) -> Result<()> {

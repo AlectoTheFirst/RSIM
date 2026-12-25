@@ -13,6 +13,10 @@ mod witness;
 #[cfg(target_os = "linux")]
 pub use witness::Review;
 mod monitor;
+#[cfg(target_os = "linux")]
+mod sampling;
+#[cfg(target_os = "linux")]
+pub use sampling::Sampling;
 mod plan;
 mod read;
 #[cfg(test)]

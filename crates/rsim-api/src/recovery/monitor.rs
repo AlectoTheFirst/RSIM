@@ -49,7 +49,45 @@ pub struct Observation {
     pub signature: [u8; 64],
 }
 
+#[cfg(target_os = "linux")]
+impl Plan {
+    /// Number of signed observations required through verifier retirement.
+    pub fn samples(&self) -> usize {
+        2 * super::read::requests(self.controls()).len() + 3
+    }
+}
+
 impl Challenge {
+    #[cfg(target_os = "linux")]
+    pub(super) fn check(
+        &self,
+        plan: &Plan,
+        grant: [u8; 16],
+        boot: [u8; 16],
+        previous: Digest,
+        nonces: &[Digest],
+    ) -> Result<()> {
+        let c = plan.controls();
+        if nonces.len() >= plan.samples()
+            || self.reader != grant
+            || self.boot != boot
+            || self.plan != plan.digest()
+            || self.operation != c.operation
+            || self.destination != c.destination
+            || self.isolation != c.isolation
+            || self.previous != previous
+            || self.nonce == [0; 32]
+            || nonces.contains(&self.nonce)
+            || (nonces.len() < 3 && self.answers != plan.digest())
+            || self.answers == [0; 32]
+            || self.checkpoint.position == 0
+            || self.checkpoint.digest == [0; 32]
+        {
+            return Err(Fault::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Record 61, version 2. Sign the complete domain-separated message.
     pub fn message(&self, c: Counters) -> Vec<u8> {
         let mut e = Encoder(Vec::new());
