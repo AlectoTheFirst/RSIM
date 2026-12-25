@@ -6,6 +6,7 @@ use rsim_inventory::{
         provision::{Archived, Deposit, Recovery, Slot},
     },
     pilot,
+    recovery::import::graph_keys::Successor,
     runtime::MountConfig,
     security::InstanceId,
 };
@@ -48,6 +49,7 @@ impl Identity {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Job {
+    Successor { profile: Box<Successor> },
     Recovery { custodians: Vec<Identity> },
     Root { link: Link },
     Archive { link: Link, signing_key: PathBuf },
@@ -167,6 +169,7 @@ pub fn run() -> Option<()> {
         return None;
     }
     match cfg.job {
+        Job::Successor { profile } => output(&profile.stage(mount, key, valid).ok()?),
         Job::Recovery { custodians } => {
             if custodians.iter().any(|c| c.key == signer) {
                 return None;

@@ -8,7 +8,10 @@ use rsim_inventory::{
     pilot,
     recovery::{
         Artifact, Controller, Outcome, Restart, Retained, Step, Witnesses,
-        import::handoff::{Approver, Evidence, Target},
+        import::{
+            graph_keys::GraphKeys,
+            handoff::{Approver, Evidence, Target},
+        },
     },
     runtime::{MountConfig, Version},
     security::{Digest, Fault, InstallationId, InstanceId},
@@ -39,6 +42,7 @@ struct Args {
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
 enum Command {
+    Request,
     Initialize,
     Reconcile,
     Review,
@@ -61,6 +65,8 @@ struct Settings {
     audit: Version,
     archive: PathBuf,
     release: PathBuf,
+    graph: PathBuf,
+    graph_digest: [u8; 32],
     custodians: Vec<Approver>,
     recovery_recipient: [u8; 16],
     recovery_id: [u8; 32],
@@ -213,17 +219,19 @@ pub fn run() -> Result<()> {
     let trust = cfg.trust()?;
     let release: Evidence =
         serde_json::from_slice(&pilot::credential(&cfg.release)?).map_err(invalid)?;
-    let (receipt, policy, approvals) = cfg.target.authorization(&cfg.custodians, release)?;
     let store = Store::open(&cfg.archive).map_err(lost)?;
-    let package = Package::authenticate(&store, &trust, &receipt)?;
-    let approval = VerifiedRelease::verify(
-        &policy,
-        cfg.target.request(),
-        std::slice::from_ref(package.escrow()),
-        &approvals,
-        now,
-    )
-    .map_err(invalid)?;
+    let package = Package::authenticate(&store, &trust, &release.receipt()?)?;
+    let roots = GraphKeys::load(&cfg.graph, cfg.graph_digest)?;
+    let records = roots.release_records(package.escrow())?;
+    if args.command == Command::Request {
+        use std::io::Write;
+        let message = cfg.target.request().message(&records).map_err(invalid)?;
+        return std::io::stdout().lock().write_all(&message).map_err(lost);
+    }
+    let (_, policy, approvals) = cfg.target.authorization(&cfg.custodians, release)?;
+    let approval =
+        VerifiedRelease::verify(&policy, cfg.target.request(), &records, &approvals, now)
+            .map_err(invalid)?;
     let id = sha256(&data);
     let operation = Operation {
         cfg: &cfg,
@@ -250,6 +258,7 @@ pub fn run() -> Result<()> {
             .records
             .restart(&mut journal, &approval, cfg.witnesses, cfg.now()?, mode)?;
     match args.command {
+        Command::Request => Err(Fault::Forbidden),
         Command::Initialize | Command::Reconcile => operation.confirm(&controller),
         Command::Review => operation.review(&mut controller),
         Command::Serve => operation.serve(&mut controller),

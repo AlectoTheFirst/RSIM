@@ -29,3 +29,15 @@ Set `settings.recovery` in the signed stage profile to the offline descriptor. S
 | external array | 9, 10, 12, 15 | Separate Audit, Backup, authority signing and set signing mounts |
 
 Stage checks the archive signature, recovery recipient and slot for every record. It also opens each local key and compares its fingerprint. Only the external records reach stage from the other identities. Keep the recovery device and private signing files outside the setup directory. The descriptor's `root` supplies the recovery version for the [key job](offline.md). For any other version use the deposit's `slot.id`, `slot.version` and `fingerprint`.
+
+## Sign a replacement publication
+
+Create a private `graph.json` for the verified cut from the independent kit. Set `source` to its exact runtime manifest, `recovery` to the pinned offline descriptor and `archive_key` to the archive verification key for the deposited roots. Include the four complete signed records in `records` in Store, registry bootstrap, index bootstrap and content naming order. Use the actual version in that cut, including any KEK replacement. Pin the SHA-256 of the exact bytes as `graph_digest` for the signing action, operator and key job.
+
+Prepare fresh publication and registry signing keys through separate deposits. Run the signed `rsim-provision` action `successor` under the offline signing identity. The outer `mount` and `slot` identify the new publication signer. Supply the following fields in `job.profile`.
+
+- Set `graph` to the absolute path of the private custody record and include its `graph_digest`.
+- Pin the private replacement store as `root` and the separate registrar mount as `registrar`. Provide the new signers' completed archive records as `publication` and `registry` with their pinned `recovery` and `archive_key`.
+- Pin the witnessed source publication digest and counter as `parent` and `source_counter`. Set the new `writer_epoch` and `recovery_epoch` above the source values.
+
+The action authenticates the public descriptor and registry. It signs an unpublished successor that preserves the encrypted references. Capture the output privately. Bind its `parent`, `counter`, `successor`, epochs and new verification keys to the target. Its `manifest` becomes the key job's successor manifest. The [release and import jobs](offline.md) still have to authenticate the full graph and dump. Only independently approved activation can make the new installation live.

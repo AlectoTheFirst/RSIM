@@ -48,6 +48,7 @@ services:
     volumes:
       - {<<: *private, source: "${RSIM_DATA_ROOT:?}/recovery/writers/restore/store", target: /var/lib/rsim/archive}
       - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/approval", target: /run/rsim/approval}
+      - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/recovered", target: /var/lib/rsim/recovered, read_only: false}
       - {<<: *private, source: "${RSIM_PRIVATE_ROOT:?}/recovery/key-release/custody", target: /var/lib/rsim/custody, read_only: false}
       - {<<: *private, source: "${RSIM_CONTROL_ROOT:?}/recovery/handoff", target: /run/rsim/handoff, read_only: false}
   restore:

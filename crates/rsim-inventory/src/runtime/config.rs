@@ -109,7 +109,7 @@ pub struct Roots {
 }
 
 impl Roots {
-    pub(super) fn all(self) -> [Pin; 4] {
+    pub(crate) fn all(self) -> [Pin; 4] {
         [self.store, self.registry, self.index, self.naming]
     }
 }
@@ -169,7 +169,7 @@ impl Manifest {
         }
     }
 
-    pub(super) fn validate(&self, signer: Option<Pin>) -> Result<()> {
+    pub(crate) fn validate(&self, signer: Option<Pin>) -> Result<()> {
         let mut ids = BTreeSet::new();
         if self.site == [0; 16]
             || self.instance == [0; 16]

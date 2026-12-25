@@ -1,6 +1,7 @@
 //! Inert data import. The key job supplies the verified stream over the approved
 //! handoff. Neither pg_restore child receives a database login or recovery keys.
 mod data;
+pub mod graph_keys;
 pub mod handoff;
 
 use crate::{

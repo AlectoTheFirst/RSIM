@@ -61,6 +61,23 @@ impl Mount {
         Ok(dir)
     }
 
+    pub(crate) fn empty_destination(&self) -> Result<()> {
+        let dir = self.directory()?;
+        if dir.metadata().map_err(unavailable)?.mode() & 0o7777 != 0o700 {
+            return Err(Error::Denied);
+        }
+        let entries = rustix::fs::Dir::read_from(&dir).map_err(unavailable)?;
+        for entry in entries {
+            if !matches!(
+                entry.map_err(unavailable)?.file_name().to_bytes(),
+                b"." | b".."
+            ) {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+
     fn file(&self, dir: &File, id: &[u8; 32], create: bool) -> Result<File> {
         let (flags, mode) = if create {
             (OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY, Mode::RUSR)

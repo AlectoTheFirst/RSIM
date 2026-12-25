@@ -97,6 +97,31 @@ impl Store {
         self.seal(index, Purpose::IndexPage, &root.encode()?)
     }
 
+    /// Authenticate only the public descriptor and registry for offline
+    /// signing. Reading the payloads still requires a complete graph walk.
+    pub fn signed_roots(
+        &self,
+        trust: &Trust,
+        expected: (u64, u64),
+        counter: u64,
+        digest: Digest,
+    ) -> Result<(Verified<Descriptor>, Verified<Registry>)> {
+        if self.identity != expected || trust.publication_key == trust.registry_key {
+            return Err(Error::Integrity);
+        }
+        let bytes = self.signed(false, digest)?;
+        let descriptor = Descriptor::verify(
+            &bytes,
+            &trust.publication_key,
+            trust.installation,
+            counter,
+            digest,
+        )?;
+        let bytes = self.signed(true, descriptor.record().registry_digest)?;
+        let registry = descriptor.verify_registry(&bytes, &trust.registry_key)?;
+        Ok((descriptor, registry))
+    }
+
     /// The expected digest comes from a signed candidate or a pinned primary row.
     pub fn verify(
         &self,

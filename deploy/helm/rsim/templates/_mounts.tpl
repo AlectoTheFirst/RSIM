@@ -29,6 +29,7 @@
     {{- $mounts = append $mounts (dict "name" "keys" "claim" (printf "%s-keys" $prefix) "path" "/run/rsim/keys" "ro" true) -}}
   {{- end -}}
   {{- if eq .role "key-release" -}}
+    {{- $mounts = append $mounts (dict "name" "recovered" "claim" (printf "%s-recovered" $prefix) "path" "/var/lib/rsim/recovered" "ro" false) -}}
     {{- $mounts = append $mounts (dict "name" "custody" "claim" (printf "%s-custody" $prefix) "path" "/var/lib/rsim/custody" "ro" false) -}}
   {{- end -}}
   {{- range $m := $mounts -}}

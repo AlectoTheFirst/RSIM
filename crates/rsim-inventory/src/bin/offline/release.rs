@@ -2,10 +2,13 @@ use crate::offline::{self, Result, failed};
 use rsim_inventory::{
     backup::{Package, Receipt, SetTrust},
     custody::{
-        self, Approval, ApprovalPolicy, Binding, FileProvider, Inventory, KeyRef, OfflineDevice,
-        Pin, Provider, Purpose, Recipient, ReleaseDevice, Status,
+        self, Approval, ApprovalPolicy, Binding, FileProvider, KeyRef, OfflineDevice, Pin,
+        Provider, Purpose, Recipient, ReleaseDevice,
     },
-    recovery::import::handoff::{Approver, Evidence, RELEASE, Target},
+    recovery::import::{
+        graph_keys::GraphKeys,
+        handoff::{Approver, Evidence, RELEASE, Target},
+    },
     rotation::Current,
     runtime::{Bootstrap, Manifest, MountConfig, Version},
     security::{Digest, Fault, InstallationId, InstanceId, Position},
@@ -31,9 +34,9 @@ const ROOT: &str = "/var/lib/rsim/archive";
 #[serde(deny_unknown_fields)]
 struct Settings {
     target: Target,
-    source: Manifest,
+    graph_digest: [u8; 32],
     successor: Manifest,
-    keys: MountConfig,
+    recovered: MountConfig,
     custody: MountConfig,
     recipient: [u8; 16],
     recovery: Version,
@@ -81,30 +84,25 @@ impl Settings {
         }
     }
 
-    fn provider(&self) -> Result<FileProvider> {
-        if self.keys.path != Path::new("/run/rsim/keys")
+    fn deposits(&self) -> Result<GraphKeys> {
+        if self.recovered.path != Path::new("/var/lib/rsim/recovered")
             || self.custody.path != Path::new("/var/lib/rsim/custody")
-            || self.keys.owner != RELEASE
+            || self.recovered.owner != RELEASE
             || self.custody.owner != RELEASE
-            || self.keys.mount_id == self.custody.mount_id
+            || self.successor.site != self.target.site
+            || self.successor.publication_key != self.target.publication_key
+            || self.successor.registry_key != self.target.registry_key
         {
             return Err(Fault::Forbidden);
         }
-        let mut inventory = Inventory::new(InstallationId(self.target.site));
-        for manifest in [&self.source, &self.successor] {
-            if manifest.site != self.target.site
-                || manifest.publication_key != self.target.publication_key
-                || manifest.registry_key != self.target.registry_key
-            {
-                return Err(Fault::Integrity);
-            }
-            manifest.config(self.keys.clone().into(), ROOT.into(), None)?;
-            let pins = manifest.roots();
-            for pin in [pins.store, pins.index, pins.registry, pins.naming] {
-                inventory.register(pin, Status::ReadOnly).map_err(failed)?;
-            }
-        }
-        FileProvider::open(self.keys.clone().into(), inventory).map_err(failed)
+        let roots = GraphKeys::load(Path::new("/run/rsim/keys/graph.json"), self.graph_digest)?;
+        roots.destination(
+            &self.recovered.clone().into(),
+            &self.custody.clone().into(),
+            self.recovery_pin(),
+            &self.successor,
+        )?;
+        Ok(roots)
     }
 }
 
@@ -215,7 +213,7 @@ pub(super) fn run() -> Result<()> {
     let target = &config.target;
     offline::check(&p, target)?;
     let (receipt, policy, approvals) = config.approvals()?;
-    let keys = config.provider()?;
+    let roots = config.deposits()?;
     let store = Store::open(Path::new(ROOT)).map_err(failed)?;
     let pin = config.recovery_pin();
     let trust = SetTrust {
@@ -241,19 +239,21 @@ pub(super) fn run() -> Result<()> {
         now,
     )
     .map_err(failed)?;
+    let records = roots.release_records(package.escrow())?;
+    offline::check(&p, target)?;
     let released = device
-        .release(request, std::slice::from_ref(package.escrow()), &approvals)
+        .release(request, &records, &approvals)
         .map_err(failed)?;
-    let [key] = released.as_slice() else {
-        return Err(Fault::Integrity);
-    };
-    let prior = Reader::open(&keys, target, &config.source, &store)?;
+    let (key, keys) = roots.install(config.recovered.clone().into(), request, released, || {
+        offline::check(&p, target)
+    })?;
+    let prior = Reader::open(&keys, target, &roots.source, &store)?;
     let access = prior.access()?;
     let previous = Position {
         revision: target.counter - 1,
         digest: Digest(target.parent),
     };
-    let verified = package.inspect(key, &config.source.trust(), previous, &access)?;
+    let verified = package.inspect(&key, &roots.source.trust(), previous, &access)?;
     let next = Reader::open(&keys, target, &config.successor, &store)?;
     let next_access = next.access()?;
     let successor = store

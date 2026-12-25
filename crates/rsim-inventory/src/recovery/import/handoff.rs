@@ -61,6 +61,23 @@ pub struct Evidence {
     signatures: Vec<Vec<u8>>,
 }
 
+impl Evidence {
+    pub fn receipt(&self) -> std::result::Result<Receipt, Fault> {
+        Ok(Receipt {
+            set: self
+                .set
+                .as_slice()
+                .try_into()
+                .map_err(|_| Fault::Integrity)?,
+            escrow: self
+                .escrow
+                .as_slice()
+                .try_into()
+                .map_err(|_| Fault::Integrity)?,
+        })
+    }
+}
+
 fn rejected<T>(_: T) -> Error {
     Error::Source
 }
@@ -80,6 +97,7 @@ impl Target {
         signers: &[Approver],
         input: Evidence,
     ) -> std::result::Result<(Receipt, ApprovalPolicy, Vec<Approval>), Fault> {
+        let receipt = input.receipt()?;
         let custodians: Vec<_> = signers
             .iter()
             .map(|u| Custodian {
@@ -105,10 +123,6 @@ impl Target {
                 })
             })
             .collect::<std::result::Result<Vec<_>, Fault>>()?;
-        let receipt = Receipt {
-            set: input.set.try_into().map_err(|_| Fault::Integrity)?,
-            escrow: input.escrow.try_into().map_err(|_| Fault::Integrity)?,
-        };
         Ok((receipt, policy, approvals))
     }
 
