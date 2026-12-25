@@ -101,6 +101,10 @@ mod live {
                 .preload(live.pin, live.store, live.access)
                 .await
                 .map_err(lost)?;
+            // A login, logout or publication may have committed while the
+            // graph was loading, when there was no selected lease to cancel.
+            rsim_inventory::witness::verify_authority(&self.db, &journal, lease.instance(), boot)
+                .await?;
             lease.check()?;
             self.tx.send(Some(lease.clone())).map_err(lost)?;
             let mut next = tokio::time::Instant::now() + Duration::from_secs(1);

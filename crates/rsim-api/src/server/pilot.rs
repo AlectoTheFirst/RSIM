@@ -220,11 +220,17 @@ async fn dispatch<'pilot>(
         request.path.as_str(),
         "/v1/auth/setup" | "/v1/auth/login" | "/v1/auth/logout"
     ) {
-        return Ok(service
-            .pilot
-            .exchange(&service.authority, request)
-            .await
-            .unwrap_or_else(refusal));
+        let result = service.pilot.exchange(&service.authority, request).await;
+        if result.is_ok() {
+            // Identity commits change the authority tuple. Retire the selected
+            // reader before acknowledging the change, so the very next request
+            // cannot start on the old lease while the reader is refreshing.
+            let previous = service.lease.borrow().clone();
+            if let Some(lease) = previous {
+                lease.cancel();
+            }
+        }
+        return Ok(result.unwrap_or_else(refusal));
     }
     let lease = match gate.activate() {
         Ok(lease) => lease,
