@@ -9,7 +9,7 @@ mod verify;
 pub use archive::{Archive, Receipt, ReceiptRequest, SealedSet};
 pub use export::Dump;
 pub use schedule::{Age, Schedule};
-pub use verify::{Package, SetTrust, VerifiedDump};
+pub use verify::{Package, Retention, SetTrust, VerifiedDump};
 
 use crate::{
     Db,

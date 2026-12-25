@@ -119,6 +119,41 @@ impl Mount {
         dir.sync_all().map_err(unavailable)
     }
 
+    pub(crate) fn retained_record(&self, domain: &[u8], id: &[u8]) -> Result<Option<Vec<u8>>> {
+        let dir = self.directory()?;
+        let name = hash(&[b"rsim.retention.v2\0", domain, id]);
+        let mut file = match self.file(&dir, &name, false) {
+            Ok(f) => f,
+            Err(Error::MissingVersion) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut data = Vec::new();
+        (&mut file)
+            .take(4097)
+            .read_to_end(&mut data)
+            .map_err(unavailable)?;
+        if !(1..=4096).contains(&data.len()) {
+            return Err(Error::Integrity);
+        }
+        file.sync_all().map_err(unavailable)?;
+        dir.sync_all().map_err(unavailable)?;
+        Ok(Some(data))
+    }
+
+    pub(crate) fn retain_record(&self, domain: &[u8], id: &[u8], data: &[u8]) -> Result<()> {
+        if id.is_empty() || !(1..=4096).contains(&data.len()) {
+            return Err(Error::Integrity);
+        }
+        if let Some(prior) = self.retained_record(domain, id)? {
+            if prior != data {
+                return Err(Error::Integrity);
+            }
+            return Ok(());
+        }
+        let name = hash(&[b"rsim.retention.v2\0", domain, id]);
+        self.append(&name, data)
+    }
+
     fn key_file(&self, pin: Pin) -> Result<File> {
         let dir = self.directory()?;
         let file = self.file(&dir, &pin.key.index(), false)?;

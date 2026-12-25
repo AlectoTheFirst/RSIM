@@ -7,6 +7,14 @@ use tokio_postgres::{Client, Row, Transaction};
 mod admission;
 mod delivery;
 #[cfg(target_os = "linux")]
+mod relay;
+#[cfg(target_os = "linux")]
+mod retention;
+#[cfg(target_os = "linux")]
+pub use relay::{Relay, Socket};
+#[cfg(target_os = "linux")]
+pub use retention::Retention;
+#[cfg(target_os = "linux")]
 mod offline;
 #[cfg(test)]
 mod tests;

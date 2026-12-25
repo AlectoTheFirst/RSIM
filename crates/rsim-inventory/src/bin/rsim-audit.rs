@@ -2,18 +2,13 @@
 #[cfg(target_os = "linux")]
 mod live {
     use rsim_inventory::{
-        audit::{self, Delivery, Record, Stream},
+        audit::{Delivery, Socket, Stream},
         authority::peer::Endpoint,
         pilot,
         security::InstallationId,
     };
     use serde::Deserialize;
     use std::time::Duration;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::UnixStream,
-    };
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Settings {
@@ -22,34 +17,6 @@ mod live {
         uid: u32,
         batch: u16,
     }
-    struct Sink(u32);
-    fn unavailable<T>(_: T) -> audit::Error {
-        audit::Error::Unavailable
-    }
-
-    impl audit::Receiver for Sink {
-        async fn submit(&mut self, record: &Record) -> audit::Result<[u8; 64]> {
-            let mut stream = UnixStream::connect("/run/rsim/control/delivery.sock")
-                .await
-                .map_err(unavailable)?;
-            if stream.peer_cred().map_err(unavailable)?.uid() != self.0 {
-                return Err(audit::Error::Integrity);
-            }
-            let bytes = record.encoded();
-            stream
-                .write_u32(bytes.len().try_into().map_err(unavailable)?)
-                .await
-                .map_err(unavailable)?;
-            stream.write_all(bytes).await.map_err(unavailable)?;
-            let mut signature = [0; 64];
-            stream
-                .read_exact(&mut signature)
-                .await
-                .map_err(unavailable)?;
-            Ok(signature)
-        }
-    }
-
     #[tokio::main(flavor = "current_thread")]
     pub async fn run() -> Option<()> {
         let p = pilot::role("audit").ok()?;
@@ -63,7 +30,11 @@ mod live {
         {
             return None;
         }
-        let mut worker = Delivery::new(InstallationId(c.endpoint.site), c.sink, Sink(c.uid));
+        let mut worker = Delivery::new(
+            InstallationId(c.endpoint.site),
+            c.sink,
+            Socket::new("/run/rsim/control/delivery.sock".into(), c.uid, p.until).ok()?,
+        );
         loop {
             pilot::load("audit").ok()?;
             let journal = c.endpoint.open().ok()?;

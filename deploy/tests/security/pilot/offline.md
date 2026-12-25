@@ -80,6 +80,6 @@ Use separate private Unix stream sockets with the approved Linux peer UIDs. Each
 
 ## Replacement only
 
-After the witness confirms retirement, the owner signs the destination-specific permanent account binding. Supply the new password twice through the protected operator channel for binding and an independent sign-in check. The authority verifies that the consumed emergency credential fails. The operator must reconcile audit and authority evidence and confirm exclusive control before signing the permanent access outcome.
+After the witness confirms retirement, the owner signs the destination-specific permanent account binding. Supply the new password twice through the protected operator channel for binding and an independent sign-in check. The authority verifies that the consumed emergency credential fails. Run the [independent audit receivers and replay worker](receivers.md#audit). The operator must reconcile audit and authority evidence and confirm exclusive control before signing the permanent access outcome.
 
 The owner separately signs activation for this operation, checkpoint, deadline and publication. The operator retains the resulting live authority frame. Initialize the new live journal from that confirmed frame only. Service grants remain revoked. Reapprove trust and each integration separately, issue fresh grants, start one authorized collector and verify a new backup through a distinct drill. Keep the incident open until the independent operator records exclusivity, audit gaps, loss and recovery times.

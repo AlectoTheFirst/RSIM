@@ -1,11 +1,13 @@
 //! Authenticate the independent receipt before requesting custody release.
 //! The importer receives bytes only after a complete, authenticated first pass.
+mod retention;
 use super::*;
 use crate::{
     custody::{Escrow, Pin, RecoveredKey},
     security,
 };
 use aws_lc_rs::digest::{Context, SHA256};
+pub use retention::Retention;
 use std::io::Write;
 use zeroize::Zeroizing;
 
@@ -42,6 +44,12 @@ impl ReceiptRequest {
 
 impl<'a> Package<'a> {
     pub fn authenticate(store: &'a Store, trust: &SetTrust, receipt: &Receipt) -> Result<Self> {
+        let package = Self::signed(store, trust)?;
+        ReceiptRequest::new(package.escrow(), trust.digest).verify(trust.archive_key, receipt)?;
+        Ok(package)
+    }
+
+    fn signed(store: &'a Store, trust: &SetTrust) -> Result<Self> {
         let recovery = trust.recipient.key();
         if recovery.purpose != custody::Purpose::Recovery
             || trust.archive_key == trust.signing_key
@@ -79,7 +87,6 @@ impl<'a> Package<'a> {
             },
             ciphertext: envelope.escrow.clone(),
         };
-        ReceiptRequest::new(&escrow, trust.digest).verify(trust.archive_key, receipt)?;
         Ok(Self {
             store,
             envelope,

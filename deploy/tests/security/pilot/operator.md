@@ -41,7 +41,7 @@ After verifying the evidence, run `rsim-recovery-station approve` with the same 
 | 3, 4 | The independently supplied password bytes for binding and authentication, without a newline |
 | 9, 10 | Omit `--reply` after verifying the authority state or audit commitment |
 
-The station signs the operator's outcomes after review. Only the independent verifier can confirm step 6. The station requires a valid outcome for every new checkpoint after initialization. An exact retry is safe. A conflicting position, skipped outcome, different signer or expired request stops the operation.
+For action 7 verify the [reconciliation digest](receivers.md#audit) before approval. The station signs the operator's outcomes after review. Only the independent verifier can confirm step 6. The station requires a valid outcome for every new checkpoint after initialization. An exact retry is safe. A conflicting position, skipped outcome, different signer or expired request stops the operation.
 
 ### Station protocol
 

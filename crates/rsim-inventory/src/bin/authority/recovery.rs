@@ -29,6 +29,71 @@ struct Offline {
     witness: [u8; 32],
     account: Option<String>,
     has_snapshot: bool,
+    replay: Option<Replay>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replay {
+    queue_socket: PathBuf,
+    queue_uid: u32,
+    journal: audit::Relay,
+}
+
+impl Replay {
+    fn queue(
+        &self,
+        target: &Target,
+        control: &Recovery<'_, '_>,
+        verified: [u8; 32],
+    ) -> Option<[u8; 32]> {
+        use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+        let own = rustix::process::geteuid().as_raw();
+        if [0, own, self.journal.uid].contains(&self.queue_uid)
+            || !self.queue_socket.is_absolute()
+            || self.queue_socket == self.journal.endpoint
+            || target.drill
+        {
+            return None;
+        }
+        let mut channel = UnixStream::connect(&self.queue_socket).ok()?;
+        if rustix::net::sockopt::socket_peercred(&channel)
+            .ok()?
+            .uid
+            .as_raw()
+            != self.queue_uid
+        {
+            return None;
+        }
+        channel
+            .set_read_timeout(Some(Duration::from_secs(300)))
+            .ok()?;
+        channel
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .ok()?;
+        let mut challenge = [0; 32];
+        SystemRandom::new().fill(&mut challenge).ok()?;
+        let head = authority::initial_record(control.authority());
+        let data = [target.operation.as_slice(), &challenge, &head].concat();
+        authority::write_frame(&mut channel, &data).ok()?;
+        let receipt = authority::read_frame(&mut channel).ok()??;
+        if receipt.len() != 64 || receipt[..32] != challenge || receipt[32..] == [0; 32] {
+            return None;
+        }
+        target.check().ok()?;
+        Some(sha256(
+            &[
+                b"rsim.recovery.reconciliation.v2\0".as_slice(),
+                &target.operation,
+                &verified,
+                &head,
+                &checkpoint(control.checkpoint()),
+                &self.journal.sink,
+                &receipt[32..],
+            ]
+            .concat(),
+        ))
+    }
 }
 
 fn private_listener(path: &Path) -> Option<UnixListener> {
@@ -135,6 +200,7 @@ impl Offline {
             || !self.operator_socket.is_absolute()
             || t.drill != self.account.is_none()
             || !(2..=6).contains(&self.requests)
+            || self.replay.is_some() == t.drill
             || self.has_snapshot != (self.requests > 2)
             || self.requests == 4
         {
@@ -282,6 +348,18 @@ impl Offline {
         if t.drill {
             return Some(());
         }
+        let replay = self.replay?;
+        if [supervisor, t.owner, self.witness].contains(&replay.journal.sink)
+            || [self.operator_uid, 65524, 65525]
+                .iter()
+                .any(|uid| [replay.queue_uid, replay.journal.uid].contains(uid))
+        {
+            return None;
+        }
+        let mut delivery = replay
+            .journal
+            .delivery(head.installation, t.expires_at)
+            .ok()?;
         let account = self.account?;
         let source = Source::peer(std::net::Ipv4Addr::LOCALHOST.into());
         let message = control.binding_message(&account, true);
@@ -314,13 +392,15 @@ impl Offline {
             .await
             .ok()?;
         control.inventory(t.operation).await.ok()?;
-        let (ready, permanent) = operator.outcome(
-            Step::PermanentAccess,
-            verified,
-            &checkpoint(control.checkpoint()),
-            supervisor,
-        )?;
-        if permanent.observed < proof.observed {
+        control
+            .replay(&mut delivery, replay.journal.batch)
+            .await
+            .ok()?;
+        let reconciliation = replay.queue(t, &control, verified)?;
+        let report = [checkpoint(control.checkpoint()), reconciliation.to_vec()].concat();
+        let (ready, permanent) =
+            operator.outcome(Step::PermanentAccess, verified, &report, supervisor)?;
+        if permanent.observed < proof.observed || permanent.evidence[3].1 != reconciliation {
             return None;
         }
         let message = control
@@ -336,6 +416,10 @@ impl Offline {
                 t.expires_at,
                 signature,
             )
+            .await
+            .ok()?;
+        control
+            .replay(&mut delivery, replay.journal.batch)
             .await
             .ok()?;
         let mut receipt = checkpoint(control.checkpoint());

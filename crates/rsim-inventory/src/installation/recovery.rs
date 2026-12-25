@@ -134,6 +134,32 @@ impl<'a, 'p> Recovery<'a, 'p> {
         self.audit.checkpoint()
     }
 
+    /// Reconcile the independent recovery stream after the verifier retires.
+    pub async fn replay(
+        &mut self,
+        worker: &mut audit::Delivery<audit::Socket>,
+        batch: u16,
+    ) -> Result<()> {
+        if !matches!(self.audit.config().namespace, audit::Namespace::Recovery(_))
+            || self.audit.pending().next().is_some()
+        {
+            return Err(Error::Forbidden);
+        }
+        let end = self.audit.checkpoint().position;
+        while self
+            .audit
+            .replay(worker, batch)
+            .await
+            .map_err(audit_error)?
+            < end
+        {}
+        Ok(())
+    }
+
+    pub fn authority(&self) -> AuthorityTuple {
+        self.journal.head()
+    }
+
     pub fn approval_message(&self, target: &QueryTarget) -> [u8; 32] {
         let t = self.journal.head();
         hash(&[

@@ -138,7 +138,7 @@ impl Event {
 pub struct Delivery<S> {
     pub(super) site: InstallationId,
     verification_key: [u8; 32],
-    sink: S,
+    pub(super) sink: S,
 }
 
 impl<S: Receiver> Delivery<S> {

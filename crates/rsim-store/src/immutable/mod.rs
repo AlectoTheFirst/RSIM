@@ -13,6 +13,7 @@ use std::fs::File;
 use zeroize::Zeroizing;
 
 mod files;
+pub use files::Cut;
 mod inventory;
 pub use inventory::{CopyInventory, CopySource};
 mod graph;

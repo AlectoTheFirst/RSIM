@@ -241,7 +241,7 @@ impl Operation<'_> {
                 }
                 (Artifact::Batch, cp, reply)
             }
-            Step::PermanentAccess if data.len() == 40 && !self.cfg.target.drill => {
+            Step::PermanentAccess if data.len() == 72 && !self.cfg.target.drill => {
                 let cp = checkpoint(data)?;
                 if !prior.is_some_and(|p| cp.position > p.position && cp.digest != p.digest) {
                     return Err(Fault::Audit);
@@ -255,6 +255,9 @@ impl Operation<'_> {
             _ => return Err(Fault::Forbidden),
         };
         let outcome = Outcome::from_response(step, ctl.input(), &response)?;
+        if step == Step::PermanentAccess && outcome.evidence[3].1 != data[40..] {
+            return Err(Fault::Audit);
+        }
         self.records.retain(kind, &request)?;
         self.commit(ctl, &outcome)?;
         write_frame(socket, &response)?;
@@ -322,7 +325,9 @@ impl Operation<'_> {
             .records
             .retained(Artifact::Permanent)?
             .ok_or(Fault::Audit)?;
-        if permanent.len() != 73 || permanent[0] != Step::PermanentAccess as u8 || data.len() <= 104
+        if permanent.len() != 105
+            || permanent[0] != Step::PermanentAccess as u8
+            || data.len() <= 104
         {
             return Err(Fault::Integrity);
         }

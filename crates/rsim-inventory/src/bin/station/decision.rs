@@ -80,7 +80,12 @@ impl Station {
             {
                 Some(Step::Reset)
             }
-            (6, 7) if self.phase == 4 && data.len() == 72 && data[40..] != [0; 32] => {
+            (6, 7)
+                if self.phase == 4
+                    && data.len() == 104
+                    && data[40..72] != [0; 32]
+                    && data[72..] != [0; 32] =>
+            {
                 Some(Step::PermanentAccess)
             }
             (7, 40) => Some(Step::Resume),
@@ -91,6 +96,9 @@ impl Station {
                 return None;
             }
             let reviewed = self.approval(anchor, packet)?;
+            if step == Step::PermanentAccess && reviewed.get(96..128)? != &data[72..] {
+                return None;
+            }
             return Some(Zeroizing::new(self.outcome(step, previous, &reviewed)?));
         }
         let reply = match (n, action) {
