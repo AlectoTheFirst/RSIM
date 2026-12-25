@@ -8,6 +8,10 @@ Start one admitted role at a time with `python3 -B deploy/compose/pilot.py --eng
 
 When the supervisor must pin a new workload's mount IDs or cgroup after creation, use `--admission-seconds 90` before `up`. Pre-create an empty, read-only profile bind and a fresh proof directory. Keep all private mounts in place. The host verifies the workload and reads the actual namespace mount records. Complete the private profile, sign it, then publish the detached signature and bind the admission socket. Freeze the profile for the lifetime of the role. The launcher waits at most 120 seconds for provisioning. The existing signature, role, clock, admission and lease checks remain mandatory. A failed or expired decision requires a fresh attempt.
 
+## Prepare a replacement for audit replay
+
+After a successful import, retire the import login and stop the measured recovery primary. For a replacement, start the same data directory with `--replacement-audit up recovery-postgres`. Sign a fresh profile over [the replacement login rules](replacement.hba). They remove the import login and accept the independent audit worker with TLS and SCRAM. Keep that worker's short-lived credentials in separate custody until the signed verification outcome. Use the ordinary recovery configuration for a drill. The [reconciliation procedure](../tests/security/pilot/receivers.md) describes the two delivery channels.
+
 ## Admit a verification pair
 
 The independent recovery guard checks both process groups before authorizing the reader. Start the recovery database first and wait for its health check. Both containers must be absent. Prepare both profiles and empty proof directories. Run the launcher with `--admission-seconds 120 --paired-verification up verifier` to create the two waiting launchers together. With this option Compose waits for the reader process to start. Waiting for the reader to report healthy at this stage would prevent the guard from measuring the verifier.

@@ -60,7 +60,7 @@ def expand(value):
     return value
 
 
-def stack(pilot):
+def stack(pilot, *, replacement_audit=False):
     base = yaml.safe_load(BASE.read_bytes())
     # Expand the exact overlay before handing it to a provider. A volume
     # replacement always uses the container path as its key.
@@ -94,6 +94,14 @@ def stack(pilot):
             address, public, inner = port.split(":")
             service["ports"][i] = {"host_ip": address, "published": public, "target": int(inner),
                                    "protocol": "tcp"}
+    if replacement_audit:
+        require(pilot, "replacement audit requires the pilot")
+        mounts = doc["services"]["recovery-postgres"]["volumes"]
+        rules = [m for m in mounts if m["target"] == "/etc/rsim/pg_hba.conf"]
+        require(len(rules) == 1 and rules[0]["read_only"]
+                and rules[0]["source"] == str(ROOT / "deploy/tests/security/compose/recovery.hba"),
+                "unexpected recovery login policy")
+        rules[0]["source"] = str(ROOT / "deploy/compose/replacement.hba")
     return doc
 
 
@@ -126,6 +134,8 @@ def main():
     parser.add_argument("--base", action="store_true", help="inspect the base configuration only")
     parser.add_argument("--admission-seconds", type=int, default=0, metavar="SECONDS",
                         help="wait for the supervisor to publish a signed profile after creation")
+    parser.add_argument("--replacement-audit", action="store_true",
+                        help="replace import access with the recovery audit login on the restored primary")
     parser.add_argument("--paired-verification", action="store_true",
                         help="measure both verification processes before either is admitted")
     parser.add_argument("action", choices=["config", "up"])
@@ -134,7 +144,9 @@ def main():
     require((args.action == "up") == bool(args.role), "select exactly one role for up")
     require(not args.base or args.action == "config", "base is for inspection")
     project = environment()
-    doc = stack(not args.base)
+    require(not args.replacement_audit or (args.role in (None, "recovery-postgres")
+            and not args.base and not args.paired_verification), "replacement audit requires the restored primary")
+    doc = stack(not args.base, replacement_audit=args.replacement_audit)
     # No provider-specific wildcard semantics or implicit service activation.
     modes = selected(doc, args.role) if args.role else profiles(doc)
     require(0 <= args.admission_seconds <= 120, "admission interval")

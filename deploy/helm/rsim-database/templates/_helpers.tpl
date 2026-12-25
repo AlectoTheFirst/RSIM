@@ -41,8 +41,14 @@ labels: {{- include "rsimdb.selector" . | nindent 2 }}
 {{- range $v.evidence -}}
   {{- if regexMatch "^sha256:0+$" . }}{{ fail "Supply the signed evidence digest." }}{{ end -}}
 {{- end -}}
+{{- if and $v.replacementAudit (ne $v.zone "recovery") -}}
+  {{- fail "Replacement audit requires the recovery zone." -}}
+{{- end -}}
 {{- $roles := dict "live" (list "api" "collector" "audit" "webhook" "migrator" "grant-admin" "backup" "git" "prune" "rotation" "demo-seed") "recovery" (list "restore" "verify-api") "conversion" (list "converter") -}}
 {{- range $peer := $v.clients -}}
+  {{- if and $v.replacementAudit (eq $peer.role "restore") -}}
+    {{- fail "Retire the importer before enabling replacement audit." -}}
+  {{- end -}}
   {{- if or (gt (len $peer.release) 48) (not (has $peer.role (index $roles $v.zone))) -}}
     {{- fail "Use only the database clients for this zone." -}}
   {{- end -}}

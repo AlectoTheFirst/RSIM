@@ -2,6 +2,9 @@
 {{- if ne .Values.zone "conversion" -}}
   {{- $roles = append $roles "rsim_authority" -}}
 {{- end -}}
+{{- if .Values.replacementAudit -}}
+  {{- $roles = append $roles "rsim_audit" -}}
+{{- end -}}
 {{- range $client := .Values.clients -}}
   {{- $name := replace "-" "_" $client.role -}}
   {{- if eq $name "demo_seed" }}{{ $name = "collector" }}{{ end -}}

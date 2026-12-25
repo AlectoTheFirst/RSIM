@@ -16,6 +16,7 @@
   ],
   "properties": {
     "networkPolicy": { "enum": ["chart", "platform"] },
+    "replacementAudit": { "type": "boolean" },
     "admissionWaitSeconds": { "type": "integer", "minimum": 1, "maximum": 120 },
     "installation": {
       "type": "string",
