@@ -26,6 +26,8 @@ mod service {
     #[derive(Clone, ValueEnum)]
     enum Command {
         Initialize,
+        /// Confirm one prepared live identity change against committed primary history.
+        ReconcileIdentity,
         Recover,
         Serve,
     }
@@ -258,6 +260,13 @@ mod service {
                 let frame = authority::read_frame(&mut input).ok()??;
                 let initial = authority::decode_initial(&frame).ok()?;
                 Journal::create(mount, provider, key, namespace, initial).ok()?;
+            }
+            Command::ReconcileIdentity => {
+                if namespace != Namespace::Live || cfg.offline.is_some() || cfg.tls.is_some() {
+                    return None;
+                }
+                let journal = Journal::open(mount, provider, key, namespace).ok()?;
+                cfg.services?.reconcile_identity(journal)?;
             }
             Command::Recover => {
                 if cfg.services.is_some() || cfg.tls.is_some() || cfg.recovery.is_none() {

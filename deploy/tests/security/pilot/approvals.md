@@ -18,6 +18,12 @@ Sign the bytes of `rsim.pilot.approval.v1`, one zero byte and the exact JSON req
 
 Use the [request types and signature inputs](../../../../crates/rsim-inventory/src/installation/approvals.rs) and [transfer target encoding](../../../../crates/rsim-inventory/src/rotation/transfer.rs). Use five-minute windows for jobs and control changes. Grants may last up to 90 days. Resolve any ambiguous commit against the journal and the primary before requesting another operation.
 
+## Interrupted sign-in or logout
+
+If the live authority has a prepared identity change and PostgreSQL may have committed it, fence the clients and stop the authority. Preserve the journal and the primary. Under the authority identity, run `rsim-authority reconcile-identity --config` with the same private service configuration, database certificate and password file used for `serve`. The command opens no listeners. It compares the operation, change digest, previous state and exact successor with the primary's committed identity history. Only a match can finalize that entry. It never submits another sign-in, issues a session, cancels a denial or rewrites history.
+
+After success, restart the authority and compare its signed head with the primary before admitting clients. Reconcile any remaining audit reservations under the owning service. A missing preparation, conflicting history, outstanding emergency denial or unavailable primary leaves the command unsuccessful. Keep the installation fenced and inspect the signed checkpoint before deciding whether a previous attempt already finished.
+
 ## Rotation and backup
 
 Register the destination Store key and escrow receipt before granting the maintenance and destination roles. Fence the departing writer, confirm the destination and retain the independent evidence digest. Transfer the writer epoch to rotation. Keep the same snapshot during a key encryption key change. The rotation job stages `manifest-<digest>.json` on its private checkpoint mount. Match the filename to the committed publication and check the new key version before signing replacement profiles. A staged manifest alone cannot authorize a read. Reconcile retained dependencies before approving the transfer back to one collector.

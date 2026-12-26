@@ -29,7 +29,7 @@ enum Kind {
 }
 
 impl Services {
-    fn listen(self, journal: Journal, keys: authority::ControlKeys) -> Option<()> {
+    fn database(&self) -> Option<Db> {
         let config = self.database.parse::<tokio_postgres::Config>().ok()?;
         if config.get_user() != Some("rsim_authority")
             || config.get_password().is_some()
@@ -40,7 +40,37 @@ impl Services {
             return None;
         }
         let ca = private_file(&self.ca)?;
-        let db = Db::new(&self.database, Some(std::str::from_utf8(&ca).ok()?)).ok()?;
+        Db::new(&self.database, Some(std::str::from_utf8(&ca).ok()?)).ok()
+    }
+
+    fn reconcile_identity(&self, mut journal: Journal) -> Option<()> {
+        use rsim_inventory::security::ChangeKind;
+        let pending = journal.pending()?;
+        if journal.next_denial().is_some()
+            || pending.predecessor != journal.head()
+            || !matches!(
+                pending.kind,
+                ChangeKind::Grant | ChangeKind::Denial | ChangeKind::CloseEnrollment
+            )
+        {
+            return None;
+        }
+        let db = self.database()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime
+            .block_on(rsim_inventory::installation::reconcile_identity(
+                &db,
+                &mut journal,
+            ))
+            .ok()?;
+        (journal.pending().is_none() && journal.head() == pending.successor).then_some(())
+    }
+
+    fn listen(self, journal: Journal, keys: authority::ControlKeys) -> Option<()> {
+        let db = self.database()?;
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
