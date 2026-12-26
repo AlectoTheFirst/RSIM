@@ -22,6 +22,7 @@ struct Fixture {
     policy: Policy,
     devices: Vec<Device>,
     keys: [Digest; 4],
+    generation_id: Digest,
     publication: Ed25519KeyPair,
     registry: Ed25519KeyPair,
     denied: Cell<bool>,
@@ -38,7 +39,7 @@ impl Access for Fixture {
     fn generation(&self, scope: Scope, id: Digest) -> immutable::Result<Generation<'_>> {
         self.check()?;
         let key = match (scope, id) {
-            (Scope::Generation, DATA) => &self.keys[0],
+            (Scope::Generation, generation) if generation == self.generation_id => &self.keys[0],
             (Scope::IndexBootstrap, INDEX) => &self.keys[1],
             (Scope::RegistryBootstrap, REGISTRY) => &self.keys[2],
             _ => return Err(immutable::Error::Authority),
@@ -47,7 +48,7 @@ impl Access for Fixture {
     }
     fn validate(&self, entry: &WrappedGeneration) -> immutable::Result<()> {
         self.check()?;
-        if entry.generation != DATA
+        if entry.generation != self.generation_id
             || entry.envelope != b"test envelope"
             || entry.key_version != 1
             || entry.key_id != [5; 32]
@@ -115,6 +116,7 @@ impl Fixture {
             _root: root,
             policy: Policy::new(1, targets).unwrap(),
             devices,
+            generation_id: DATA,
             keys: std::array::from_fn(|_| {
                 let mut key = [0; 32];
                 getrandom::fill(&mut key).unwrap();
@@ -190,6 +192,24 @@ impl Fixture {
         self.store.verify(&trust, self, 0, digest).unwrap()
     }
 
+    fn config(&self, time_ms: u64, extractor: u8, writer_epoch: u64) -> Config {
+        Config {
+            generation: self.generation_id,
+            index: INDEX,
+            writer_epoch,
+            recovery_epoch: 1,
+            inventory_version: 1,
+            time_ms,
+            history_days: 1,
+            max_capture_bytes: 1024 * 1024,
+            rows_per_part: 1,
+            rules: Rules {
+                classifier: [1; 32],
+                extractor: [extractor; 32],
+            },
+        }
+    }
+
     fn assembly<'a>(
         &'a self,
         parent: &'a StagedGraph,
@@ -201,21 +221,7 @@ impl Fixture {
             parent,
             self,
             &self.policy,
-            Config {
-                generation: DATA,
-                index: INDEX,
-                writer_epoch: 1,
-                recovery_epoch: 1,
-                inventory_version: 1,
-                time_ms,
-                history_days: 1,
-                max_capture_bytes: 1024 * 1024,
-                rows_per_part: 1,
-                rules: Rules {
-                    classifier: [1; 32],
-                    extractor: [extractor; 32],
-                },
-            },
+            self.config(time_ms, extractor, 1),
         )
         .unwrap()
     }
@@ -309,6 +315,119 @@ fn retention_relinks_the_cutoff_and_preserves_the_pinned_parent() {
     let newest = f.store.snapshot_manifest(&fifth, &f, 4).unwrap();
     assert!(newest.checkpoint);
     assert_eq!(newest.devices.len(), 2);
+}
+
+#[test]
+fn retention_after_rotation_excludes_expired_wraps_from_reads_and_backups() {
+    use immutable::rotation::{Progress, Rotation};
+    struct Fresh;
+    impl Progress for Fresh {
+        fn lookup(&self, _: &Reference) -> immutable::Result<Option<Reference>> {
+            Ok(None)
+        }
+        fn record(&mut self, _: &Reference, _: &Reference) -> immutable::Result<()> {
+            Ok(())
+        }
+    }
+
+    let f = Fixture::new();
+    let (_, second) = f.two();
+    let mut destination = Fixture::new();
+    destination.keys[1..].copy_from_slice(&f.keys[1..]);
+    destination.generation_id = [7; 32];
+    let mut entries = f.store.registry_entries(&second, &f).unwrap();
+    entries[0].generation = destination.generation_id;
+    let rotated = f
+        .store
+        .rotate(
+            &second,
+            &f,
+            &destination,
+            Rotation {
+                writer_epoch: 2,
+                inventory_version: 1,
+                registry_bootstrap: REGISTRY,
+                entries,
+                retirement: Some((DATA, destination.generation_id)),
+            },
+            &mut Fresh,
+            (signer(&f.registry), signer(&f.publication)),
+        )
+        .unwrap();
+    let expired = rotated.snapshots().next().unwrap().1;
+    let updated = *rotated
+        .references()
+        .find(|r| r.object == expired.object)
+        .unwrap();
+    assert!(updated.wrap_version > expired.wrap_version);
+    let time = 86_402_000;
+    let mut next = Assembly::new(
+        &f.store,
+        &rotated,
+        &destination,
+        &f.policy,
+        destination.config(time, 1, 2),
+    )
+    .unwrap();
+    next.apply(&f.devices[0], Some(f.captured(0, time, false)))
+        .unwrap();
+    next.apply(&f.devices[1], None).unwrap();
+    let staged = next.finish(signer(&f.publication)).unwrap().unwrap();
+    let reopened = f
+        .store
+        .verify(
+            rotated.trust(),
+            &destination,
+            staged.descriptor().record().counter,
+            staged.descriptor().digest(),
+        )
+        .unwrap();
+    reopened.check_parent(&rotated).unwrap();
+    assert_eq!(reopened.snapshots().count(), 2);
+    assert!(
+        f.store
+            .snapshot_manifest(&reopened, &destination, 1)
+            .unwrap()
+            .checkpoint
+    );
+    assert!(reopened.references().all(|r| r.object != expired.object));
+    for r in [expired, updated] {
+        assert!(
+            f.store
+                .read(&rotated, &destination, &r, codec::MAX_PLAINTEXT)
+                .is_ok()
+        );
+        assert!(matches!(
+            f.store
+                .read(&reopened, &destination, &r, codec::MAX_PLAINTEXT),
+            Err(immutable::Error::Integrity)
+        ));
+    }
+
+    // A newly signed registry cannot reissue the expired mappings.
+    let registry = Registry {
+        revision: reopened.registry().record().revision + 1,
+        ..*reopened.registry().record()
+    };
+    let signed = registry.sign(signer(&f.registry)).unwrap();
+    let descriptor = Descriptor {
+        registry_digest: f.store.put_registry(&signed).unwrap(),
+        registry_revision: registry.revision,
+        counter: reopened.descriptor().record().counter + 1,
+        parent: Some(reopened.descriptor().digest()),
+        writer_epoch: 3,
+        ..*reopened.descriptor().record()
+    };
+    let signed = descriptor.sign(signer(&f.publication)).unwrap();
+    let digest = f.store.put_descriptor(&signed).unwrap();
+    let renewal = f
+        .store
+        .verify(rotated.trust(), &destination, descriptor.counter, digest)
+        .unwrap();
+    assert_eq!(
+        renewal.check_parent(&reopened),
+        Err(immutable::Error::Integrity)
+    );
 }
 
 struct Ports;

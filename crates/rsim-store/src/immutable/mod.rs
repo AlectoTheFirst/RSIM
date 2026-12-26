@@ -94,6 +94,7 @@ pub struct StagedGraph {
     references: BTreeMap<ObjectId, Reference>,
     generations: BTreeSet<Digest>,
     redirects: BTreeMap<ObjectId, codec::rotation::Redirect>,
+    expired_redirects: bool,
     snapshots: BTreeMap<u64, (Snapshot, Reference)>,
     contents: BTreeMap<u64, Digest>,
     devices: BTreeMap<u64, BTreeMap<String, Reference>>,

@@ -164,6 +164,7 @@ impl Store {
             references: BTreeMap::new(),
             generations: BTreeSet::new(),
             redirects: BTreeMap::new(),
+            expired_redirects: false,
             snapshots: BTreeMap::new(),
             contents: BTreeMap::new(),
             devices: BTreeMap::new(),
@@ -180,6 +181,19 @@ impl Store {
         };
         walk.registry(root, 0)?;
         walk.history()?;
+        // The signed registry is shared across collections. Only live links
+        // can resolve a wrap or enter the next registry.
+        if graph
+            .snapshots
+            .first_key_value()
+            .is_some_and(|(&cycle, _)| cycle > 0)
+        {
+            let count = graph.redirects.len();
+            graph
+                .redirects
+                .retain(|id, _| graph.references.contains_key(id));
+            graph.expired_redirects = count != graph.redirects.len();
+        }
         if graph
             .redirects
             .values()
@@ -246,6 +260,32 @@ impl StagedGraph {
         if self.identity != parent.identity || self.trust != parent.trust {
             return Err(Error::Integrity);
         }
+        let oldest = self.snapshots.keys().next().copied();
+        let advanced = oldest > parent.snapshots.keys().next().copied();
+        // Retention removes a prefix. Every surviving cycle must still
+        // describe the same devices and tables, including the new checkpoint.
+        if let (Some(first), Some(&last)) = (oldest, parent.contents.keys().next_back())
+            && self
+                .contents
+                .range(..=last)
+                .ne(parent.contents.range(first..))
+        {
+            return Err(Error::Integrity);
+        }
+        // A new registry must bind every redirect to a live object. With
+        // the same registry, expiration may only remove existing bindings.
+        if self.registry.digest() != parent.registry.digest() {
+            if self.expired_redirects {
+                return Err(Error::Integrity);
+            }
+        } else if (!advanced && self.redirects.len() != parent.redirects.len())
+            || self
+                .redirects
+                .iter()
+                .any(|(id, link)| parent.redirects.get(id) != Some(link))
+        {
+            return Err(Error::Integrity);
+        }
         for r in self.references() {
             if let Some(old) = parent.references.get(&r.object)
                 && old != r
@@ -269,9 +309,7 @@ impl StagedGraph {
             if let Some((old, _)) = parent.snapshots.get(cycle)
                 && (snapshot.time_ms != old.time_ms
                     || snapshot.inventory_version != old.inventory_version
-                    || (old.checkpoint && !snapshot.checkpoint)
-                    || (old.checkpoint == snapshot.checkpoint
-                        && self.contents[cycle] != parent.contents[cycle]))
+                    || snapshot.checkpoint != (old.checkpoint || oldest == Some(*cycle)))
             {
                 return Err(Error::Integrity);
             }
@@ -427,7 +465,12 @@ impl<A: Access> Traversal<'_, A> {
                 return Err(Error::Integrity);
             }
             let mut contents = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-            contents.update(&entry.name);
+            // Promotion changes the checkpoint flag, never the snapshot's
+            // identity or its logical device and table contents.
+            contents.update(&snapshot_key(Snapshot {
+                checkpoint: false,
+                ..snapshot
+            }));
             let pages = self.tables(links.tables, depth + 1, snapshot.cycle, &mut contents)?;
             self.devices(
                 links.devices,
