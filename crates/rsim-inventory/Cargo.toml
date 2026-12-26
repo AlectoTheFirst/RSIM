@@ -32,6 +32,7 @@ tokio-postgres-rustls = { version = "0.14.0", features = ["aws-lc-rs"] }
 nix = { version = "0.31.3", default-features = false, features = ["socket"] }
 
 [dev-dependencies]
+rsim-test-support = { workspace = true, features = ["postgres"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.54.1", features = ["io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

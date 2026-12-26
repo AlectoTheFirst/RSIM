@@ -10,6 +10,7 @@ use rsim_inventory::{
     security::InstallationId,
 };
 use rsim_store::immutable::Trust;
+use rsim_test_support::security::login_statement;
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -87,14 +88,18 @@ pub(super) async fn connect(config: tokio_postgres::Config, ca: &str) -> Client 
     client
 }
 
-pub(super) async fn dump_passfile(admin: &Client, name: &str) -> NamedTempFile {
-    let mut passfile = NamedTempFile::new().unwrap();
+pub(super) async fn issue_login(admin: &Client, role: &str) -> String {
     let secret = rsim_inventory::new_secret("").unwrap().0;
-    assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
     admin
-        .batch_execute(&format!("ALTER ROLE rsim_dump LOGIN PASSWORD '{secret}'"))
+        .batch_execute(&login_statement(role, &secret))
         .await
         .unwrap();
+    secret
+}
+
+pub(super) async fn dump_passfile(admin: &Client, name: &str) -> NamedTempFile {
+    let mut passfile = NamedTempFile::new().unwrap();
+    let secret = issue_login(admin, "rsim_dump").await;
     writeln!(passfile, "127.0.0.1:55432:{name}:rsim_dump:{secret}").unwrap();
     passfile
         .as_file()
@@ -209,12 +214,7 @@ impl Site {
             "rsim_rotation",
             "rsim_backup",
         ] {
-            let password = rsim_inventory::new_secret("").unwrap().0;
-            assert!(password.bytes().all(|c| c.is_ascii_hexdigit()));
-            admin
-                .batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{password}'"))
-                .await
-                .unwrap();
+            let password = issue_login(&admin, role).await;
             let mut file = NamedTempFile::new().unwrap();
             file.write_all(password.as_bytes()).unwrap();
             config.user(role);

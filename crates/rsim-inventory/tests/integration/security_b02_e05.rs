@@ -1,5 +1,6 @@
 //! Dedicated test cluster only. The role names are global to a PostgreSQL cluster.
 use rsim_inventory::{CA_FILE_VAR, TEST_URL_VAR, new_secret, verified_connection};
+use rsim_test_support::security::login_statement;
 use std::env;
 use std::process::Command;
 use tokio_postgres::{Client, Config, error::SqlState};
@@ -20,12 +21,20 @@ COMMIT;";
 
 pub(super) async fn issue(admin: &Client, role: &str) -> String {
     let (secret, _) = new_secret("").unwrap();
-    assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
     admin
-        .batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{secret}'"))
+        .batch_execute(&login_statement(role, &secret))
         .await
         .expect("issue test credential");
     secret
+}
+
+#[test]
+fn role_sql_contains_only_a_fresh_scram_verifier() {
+    let (secret, _) = new_secret("").unwrap();
+    let sql = login_statement("rsim_api", &secret);
+    assert!(sql.starts_with("ALTER ROLE rsim_api LOGIN PASSWORD 'SCRAM-SHA-256$"));
+    assert!(!sql.contains(&secret));
+    assert!(sql != login_statement("rsim_api", &secret));
 }
 
 async fn connect_as(admin: &Client, config: &Config, ca: &str, role: &str) -> Client {
