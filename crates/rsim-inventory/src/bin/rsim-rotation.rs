@@ -22,6 +22,7 @@ mod live {
         operation: [u8; 16],
         decision: [u8; 16],
         outcome: [u8; 16],
+        review: Option<rsim_inventory::rotation::provider::Review>,
     }
     fn lost<T>(_: T) -> Fault {
         Fault::Authority
@@ -30,6 +31,20 @@ mod live {
     #[tokio::main]
     pub async fn run() -> Result<(), Fault> {
         let p = pilot::role("rotation")?;
+        if let Some(survey) = p.settings.get("lifecycle") {
+            use rsim_inventory::custody::lifecycle::Survey;
+            if p.settings.as_object().is_none_or(|m| m.len() != 1) {
+                return Err(Fault::Forbidden);
+            }
+            let survey: Survey =
+                serde_json::from_value(survey.clone()).map_err(|_| Fault::Integrity)?;
+            let report = survey.report(None).map_err(|_| Fault::Integrity)?;
+            serde_json::to_writer(std::io::stdout().lock(), &report).map_err(lost)?;
+            return report.recovery_ready().map_err(|e| match e {
+                rsim_inventory::custody::Error::MissingVersion => Fault::MissingVersion,
+                _ => Fault::Forbidden,
+            });
+        }
         let db = pilot::database(&p)?;
         if let Some(value) = p.settings.get("handover") {
             if p.settings.as_object().is_none_or(|m| m.len() != 1) {
@@ -67,13 +82,13 @@ mod live {
             },
         };
         Runtime::new(c.graph)?
-            .rotate(
+            .rotate_reviewed(
                 &db,
                 &db,
                 &mut journal,
                 watchdog,
                 InstanceId(c.endpoint.boot),
-                job,
+                (job, c.review),
             )
             .await?;
         Ok(())

@@ -11,6 +11,8 @@ mod envelope;
 mod file;
 mod inventory;
 #[cfg(target_os = "linux")]
+pub mod lifecycle;
+#[cfg(target_os = "linux")]
 pub mod provision;
 mod release;
 

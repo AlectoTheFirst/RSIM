@@ -95,6 +95,58 @@ impl Checkpoints {
     }
 }
 
+impl Checkpoints {
+    /// Commit only destination ciphertext. The operation, pinned parent,
+    /// direction, version and binding select a single durable record.
+    pub(super) fn destination(
+        &self,
+        label: [u8; 32],
+        create: impl FnOnce() -> super::Result<Vec<u8>>,
+    ) -> super::Result<Vec<u8>> {
+        let name = format!(
+            "destination-{}",
+            Hash(sha256(&[self.context.as_slice(), &label].concat()))
+        );
+        let dir = self.mount.directory().map_err(super::provider_fault)?;
+        if let Some(old) = self.file(&dir, &name, false).map_err(super::invalid)? {
+            let mut data = Vec::new();
+            old.take(513)
+                .read_to_end(&mut data)
+                .map_err(|_| Fault::ProviderUnavailable)?;
+            if !(1..=512).contains(&data.len()) {
+                return Err(Fault::Integrity);
+            }
+            return Ok(data);
+        }
+        let bytes = create()?;
+        if !(1..=512).contains(&bytes.len()) {
+            return Err(Fault::Integrity);
+        }
+        let mut nonce = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Fault::ProviderUnavailable)?;
+        let tmp = format!("stage-{}", Hash(nonce));
+        let mut file = self
+            .file(&dir, &tmp, true)
+            .map_err(super::invalid)?
+            .ok_or(Fault::ProviderUnavailable)?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Fault::ProviderUnavailable)?;
+        renameat_with(
+            &dir,
+            tmp.as_str(),
+            &dir,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| Fault::ProviderUnavailable)?;
+        dir.sync_all().map_err(|_| Fault::ProviderUnavailable)?;
+        Ok(bytes)
+    }
+}
+
 impl Progress for Checkpoints {
     fn lookup(&self, old: &Reference) -> Result<Option<Reference>> {
         let dir = self.mount.directory().map_err(unavailable)?;

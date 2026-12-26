@@ -1,3 +1,4 @@
+mod incident;
 use crate::{
     Failure,
     journal::Journal,

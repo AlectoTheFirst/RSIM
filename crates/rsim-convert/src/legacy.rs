@@ -482,6 +482,10 @@ impl Evidence {
                 devices: active,
             });
         }
+        self.complete(data)
+    }
+
+    pub(crate) fn complete(&self, data: History) -> Result<History> {
         require(
             !data.cycles.is_empty() && data.devices.keys().eq(self.manifests.keys()),
             Provenance,
@@ -502,7 +506,7 @@ impl Evidence {
         Ok(data)
     }
 
-    fn device(
+    pub(crate) fn device(
         &self,
         output: &mut History,
         id: Id,

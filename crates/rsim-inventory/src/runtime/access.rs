@@ -111,6 +111,47 @@ impl Conversion {
         })
     }
 
+    /// Retired material is admitted only by the signed conversion job. The
+    /// source has a read-only mount, no signing key and no live service lease.
+    pub fn incident_source(
+        &self,
+        config: Config,
+        counter: u64,
+        digest: Digest,
+    ) -> Result<(Arc<Store>, Keys, StagedGraph)> {
+        let retired = config.manifest;
+        let fresh = self.keys.manifest;
+        if self.profile.settings.get("mode").and_then(|v| v.as_str()) != Some("incident")
+            || config.signer.is_some()
+            || counter == 0
+            || digest == [0; 32]
+            || config.root != std::path::Path::new("/var/lib/rsim/legacy")
+            || config.mount.path != std::path::Path::new("/run/rsim/migration/retired")
+            || config.mount.owner != self.profile.uid
+            || config.site == fresh.site
+            || [retired.generation, retired.registry.id, retired.index.id]
+                .iter()
+                .any(|id| [fresh.generation, fresh.registry.id, fresh.index.id].contains(id))
+            || retired
+                .roots()
+                .all()
+                .iter()
+                .any(|r| fresh.roots().all().iter().any(|n| n.key.id == r.key.id))
+        {
+            return Err(Fault::Forbidden);
+        }
+        let permit = crate::pilot::conversion_permit(&self.profile)?;
+        let runtime = Runtime::new(config)?;
+        let keys = Keys::open(&runtime, Guard::Conversion(permit))?;
+        let graph = runtime
+            .store
+            .verify(&retired.trust(), &keys, counter, digest)
+            .map_err(store_fault)?;
+        self.keys.check().map_err(store_fault)?;
+        keys.check().map_err(store_fault)?;
+        Ok((runtime.store, keys, graph))
+    }
+
     pub fn sign(&self, candidate: &rsim_store::codec::Descriptor) -> Result<Vec<u8>> {
         self.keys.check().map_err(store_fault)?;
         let first = self.initial.descriptor();

@@ -1,6 +1,7 @@
 //! Maintenance uses the same pinned graph and witnessed publication path as
 //! collection. The active role changes at separately witnessed writer epochs.
 mod progress;
+pub mod provider;
 mod scan;
 mod transfer;
 mod trust;
@@ -298,6 +299,17 @@ impl Maintenance<'_> {
         plan: Plan<'_>,
         progress: &mut impl Progress,
     ) -> Result<StagedGraph> {
+        self.stage_with(source, destination, plan, progress, None)
+    }
+
+    pub(crate) fn stage_with(
+        &self,
+        source: &Current<'_, impl Access>,
+        destination: &Current<'_, impl Access>,
+        plan: Plan<'_>,
+        progress: &mut impl Progress,
+        change: Option<&provider::Transition>,
+    ) -> Result<StagedGraph> {
         self.check()?;
         if self.pin.lease().key() != source.key
             || source.key.installation != destination.key.installation
@@ -333,10 +345,20 @@ impl Maintenance<'_> {
                 version: 1,
             };
             destination.check().map_err(invalid)?;
-            let envelope = destination
-                .provider
-                .wrap(destination.key, binding, material)
-                .map_err(provider_fault)?;
+            let envelope = match change {
+                Some(t) => t.move_wrap(
+                    source.key,
+                    destination.key,
+                    destination.provider,
+                    &old,
+                    binding,
+                    material,
+                )?,
+                None => destination
+                    .provider
+                    .wrap(destination.key, binding, material)
+                    .map_err(provider_fault)?,
+            };
             destination.check().map_err(invalid)?;
             self.check()?;
             let entry = WrappedGeneration {

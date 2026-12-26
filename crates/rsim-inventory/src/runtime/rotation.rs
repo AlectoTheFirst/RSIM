@@ -25,6 +25,20 @@ impl Runtime {
         boot: InstanceId,
         c: Rotation,
     ) -> Result<Manifest> {
+        self.rotate_reviewed(db, authority, journal, watchdog, boot, (c, None))
+            .await
+    }
+
+    pub async fn rotate_reviewed(
+        &self,
+        db: &Db,
+        authority: &Db,
+        journal: &mut Journal,
+        watchdog: Arc<dyn Watchdog>,
+        boot: InstanceId,
+        (c, review): (Rotation, Option<crate::rotation::provider::Review>),
+    ) -> Result<Manifest> {
+        use crate::rotation::{Dependencies, Retirement, provider::Transition};
         let m = self.manifest;
         if self.signer.is_none()
             || c.destination.version <= m.store.version
@@ -34,6 +48,13 @@ impl Runtime {
         }
         let mut successor = m;
         successor.store = c.destination;
+        let retirement = review.as_ref().and_then(|r| r.retirement);
+        if let Some(id) = retirement {
+            if id == m.generation {
+                return Err(Fault::Forbidden);
+            }
+            successor.generation = id;
+        }
         successor.validate(None)?;
         let live = self
             .open(
@@ -103,7 +124,7 @@ impl Runtime {
                 live.access.as_ref(),
                 provider.as_ref(),
                 destination,
-                [live.generation],
+                [successor.generation],
             )?
             .with_grant(&grant)?;
             let worker = Maintenance {
@@ -116,21 +137,71 @@ impl Runtime {
                 registry_keys: &provider,
             };
             let operation = c.operation;
-            let mut checkpoints = Checkpoints::open(
-                c.checkpoints.into(),
-                operation.id,
-                Hash(live.graph.descriptor().digest()),
-                None,
-            )?;
+            let rotate = retirement.map(|to| (Hash(m.generation), Hash(to)));
+            let open = || {
+                Checkpoints::open(
+                    c.checkpoints.clone().into(),
+                    operation.id,
+                    Hash(live.graph.descriptor().digest()),
+                    rotate,
+                )
+            };
+            let mut checkpoints = open()?;
+            let transition = if let Some(review) = &review {
+                let scan = Dependencies::from_manifest(
+                    &live.store,
+                    &live.graph,
+                    live.access.as_ref(),
+                    &m,
+                )?;
+                review
+                    .survey
+                    .report(Some(&scan))
+                    .map_err(provider_fault)?
+                    .recovery_ready()
+                    .map_err(provider_fault)?;
+                for pin in m.roots().all() {
+                    review.survey.exact(pin).map_err(provider_fault)?;
+                }
+                Some(Transition::begin(
+                    m.roots().store,
+                    successor.roots().store,
+                    &review.survey,
+                    open()?,
+                )?)
+            } else {
+                None
+            };
+            grant.check()?;
+            let fresh = match (&transition, retirement) {
+                (Some(t), Some(id)) => Some(t.replacement(provider.as_ref(), id)?),
+                (None, Some(_)) => return Err(Fault::Forbidden),
+                _ => None,
+            };
             let plan = Plan {
                 registry_bootstrap: Hash(m.registry.id),
                 inventory_version: live.graph.descriptor().record().inventory_version,
-                retirement: None,
+                retirement: rotate
+                    .zip(fresh.as_ref())
+                    .map(|((source, next), material)| Retirement {
+                        source,
+                        next,
+                        material,
+                    }),
             };
             grant.check()?;
-            let graph = worker.stage(&source, &next, plan, &mut checkpoints)?;
+            let graph =
+                worker.stage_with(&source, &next, plan, &mut checkpoints, transition.as_ref())?;
             grant.check()?;
-            worker.stage_trust(db, &graph, &source, &next, None).await?;
+            worker
+                .stage_trust(
+                    db,
+                    &graph,
+                    &source,
+                    &next,
+                    rotate.map(|(from, to)| (from.0, to.0)),
+                )
+                .await?;
             grant.check()?;
             let digest = graph.descriptor().digest();
             checkpoints.stage_manifest(digest, &successor)?;

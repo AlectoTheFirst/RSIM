@@ -1,5 +1,6 @@
 //! Import into a new, empty registry. There is deliberately no publication
 //! procedure here. The owner must approve a separately verified cutover.
+pub mod incident;
 mod tables;
 
 use crate::{
@@ -141,7 +142,8 @@ impl<A: Access> Target<'_, A> {
 
     fn raw(
         &self,
-        store: &SourceStore,
+        load: impl Fn(&Id) -> Result<Zeroizing<Vec<u8>>>,
+        verify_change: impl Fn(&legacy::Rule, &[u8]) -> Result<Id>,
         plan: &Evidence,
         history: &History,
     ) -> Result<BTreeMap<Id, Rekeyed>> {
@@ -161,14 +163,14 @@ impl<A: Access> Target<'_, A> {
                 )?;
                 done
             } else {
-                let plain = Zeroizing::new(store.read_blob(&old).map_err(|_| Integrity)?);
+                let plain = load(&old)?;
                 let name = Id(*blake3::keyed_hash(naming, &plain).as_bytes());
                 require(old != name, Destination)?;
                 let mut changes = BTreeMap::new();
                 for (&revision, expected) in rules {
                     let rule = plan.rules.get(&revision).ok_or(Rules)?;
                     let change = if let Some(previous) = expected {
-                        require(rule.changed(store.keys(), &plain)? == *previous, Rules)?;
+                        require(verify_change(rule, &plain)? == *previous, Rules)?;
                         Some(rule.new_change(naming, &plain)?)
                     } else {
                         None
@@ -433,8 +435,33 @@ pub fn convert<A: Access>(
         Destination,
     )?;
     let history = plan.inspect(source)?;
-    let captures = out.raw(source, plan, &history)?;
-    let tables = tables::build(out, source, &history, &captures)?;
+    let captures = out.raw(
+        |id| Ok(Zeroizing::new(source.read_blob(id).map_err(|_| Integrity)?)),
+        |rule, plain| rule.changed(source.keys(), plain),
+        plan,
+        &history,
+    )?;
+    finish(
+        plan,
+        history,
+        captures,
+        tables::Input::Legacy(source),
+        source.dir(),
+        out,
+        sign,
+    )
+}
+
+fn finish<A: Access>(
+    plan: &Evidence,
+    history: History,
+    captures: BTreeMap<Id, Rekeyed>,
+    input: tables::Input<'_, A>,
+    root: &std::path::Path,
+    out: &Target<'_, A>,
+    sign: impl FnOnce(&Descriptor) -> Result<Vec<u8>>,
+) -> Result<Report> {
+    let tables = tables::build(out, input, &history, &captures)?;
     let data = Converted {
         plan,
         history: &history,
@@ -442,7 +469,7 @@ pub fn convert<A: Access>(
         tables,
     };
     let descriptor = data.graph(out)?;
-    require(legacy::inventory(source.dir())? == plan.source, Provenance)?;
+    require(legacy::inventory(root)? == plan.source, Provenance)?;
     let signed = sign(&descriptor)?;
     let digest = out
         .store

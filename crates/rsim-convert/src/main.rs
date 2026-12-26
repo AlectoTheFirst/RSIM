@@ -48,46 +48,81 @@ async fn run() -> Result<(), rsim_convert::Failure> {
     let signature = pilot::credential(&credentials.join("evidence.sig")).map_err(|_| Admission)?;
     pilot::verified(&reviewer, b"rsim.convert.review.v1\0", &bytes, &signature)
         .ok_or(Provenance)?;
-    let plan: Evidence = serde_json::from_slice(&bytes).map_err(|_| Provenance)?;
-    plan.validate(trust.installation, job.initial.descriptor().digest())?;
-    let key = pilot::credential(&credentials.join("journal.key")).map_err(|_| Admission)?;
-    let old = pilot::credential(&credentials.join("legacy.keys")).map_err(|_| Admission)?;
-    let text = std::str::from_utf8(&old).map_err(|_| Admission)?;
-    let keys = Keys::from_hex(text).map_err(|_| Admission)?;
-    let secret = Zeroizing::new(<[u8; 32]>::try_from(key.as_slice()).map_err(|_| Admission)?);
-    if text
-        .lines()
-        .any(|line| line.trim() == Id(*secret).to_string())
-    {
-        return Err(Admission);
-    }
-    let binding = sha256(
-        &[
-            b"rsim.convert.binding.v1\0".as_slice(),
-            &trust.installation,
-            &approved.0,
-            &reviewer,
-            &job.initial.descriptor().digest(),
-            &job.generation,
-            &job.index,
-            &keys.hash(b"rsim.convert.legacy.v1").0,
-        ]
-        .concat(),
-    );
-    let journal = Journal::open(Path::new("/var/lib/rsim/migration"), secret, binding)?;
-    let source = Store::open_read("/var/lib/rsim/legacy", keys).map_err(|_| Source)?;
-    let target = Target {
-        access: &job.keys,
-        store: &job.store,
-        initial: &job.initial,
-        generation: job.generation,
-        index: job.index,
-        journal: &journal,
+
+    let report = match cfg.get("mode") {
+        Some(v) if v.as_str() == Some("incident") => {
+            let case: translation::incident::Incident =
+                serde_json::from_slice(&bytes).map_err(|_| Provenance)?;
+            case.validate()?;
+            case.plan
+                .validate(trust.installation, job.initial.descriptor().digest())?;
+            let key = pilot::credential(&credentials.join("journal.key")).map_err(|_| Admission)?;
+            let secret =
+                Zeroizing::new(<[u8; 32]>::try_from(key.as_slice()).map_err(|_| Admission)?);
+            if *secret == [0; 32] {
+                return Err(Admission);
+            }
+            let binding = sha256(
+                &[
+                    b"rsim.convert.incident.v1\0".as_slice(),
+                    &trust.installation,
+                    &approved.0,
+                    &reviewer,
+                    &job.initial.descriptor().digest(),
+                    &job.generation,
+                    &job.index,
+                ]
+                .concat(),
+            );
+            let journal = Journal::open(Path::new("/var/lib/rsim/migration"), secret, binding)?;
+            case.run(&job, &journal)?
+        }
+        None => {
+            let plan: Evidence = serde_json::from_slice(&bytes).map_err(|_| Provenance)?;
+            plan.validate(trust.installation, job.initial.descriptor().digest())?;
+            let key = pilot::credential(&credentials.join("journal.key")).map_err(|_| Admission)?;
+            let old = pilot::credential(&credentials.join("legacy.keys")).map_err(|_| Admission)?;
+            let text = std::str::from_utf8(&old).map_err(|_| Admission)?;
+            let keys = Keys::from_hex(text).map_err(|_| Admission)?;
+            let secret =
+                Zeroizing::new(<[u8; 32]>::try_from(key.as_slice()).map_err(|_| Admission)?);
+            if text
+                .lines()
+                .any(|line| line.trim() == Id(*secret).to_string())
+            {
+                return Err(Admission);
+            }
+            let binding = sha256(
+                &[
+                    b"rsim.convert.binding.v1\0".as_slice(),
+                    &trust.installation,
+                    &approved.0,
+                    &reviewer,
+                    &job.initial.descriptor().digest(),
+                    &job.generation,
+                    &job.index,
+                    &keys.hash(b"rsim.convert.legacy.v1").0,
+                ]
+                .concat(),
+            );
+            let journal = Journal::open(Path::new("/var/lib/rsim/migration"), secret, binding)?;
+            let source = Store::open_read("/var/lib/rsim/legacy", keys).map_err(|_| Source)?;
+            let target = Target {
+                access: &job.keys,
+                store: &job.store,
+                initial: &job.initial,
+                generation: job.generation,
+                index: job.index,
+                journal: &journal,
+            };
+            let report = translation::convert(&plan, &source, &target, |d| {
+                job.sign(d).map_err(|_| Destination)
+            })?;
+            rsim_convert::cutover::export(&job, &plan, &report, &journal)?;
+            report
+        }
+        _ => return Err(Admission),
     };
-    let report = translation::convert(&plan, &source, &target, |d| {
-        job.sign(d).map_err(|_| Destination)
-    })?;
-    rsim_convert::cutover::export(&job, &plan, &report, &journal)?;
     println!(
         "Verified {} snapshots, {} distinct captures and {} retained rows. {} cycles quarantined. Publication remains closed.",
         report.snapshots,

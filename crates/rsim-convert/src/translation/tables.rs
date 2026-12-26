@@ -94,10 +94,14 @@ struct Done {
     page: Vec<u8>,
     physical: Physical,
 }
+pub(super) enum Input<'a, A> {
+    Legacy(&'a SourceStore),
+    Protected(&'a super::incident::Source<'a, A>),
+}
 
 pub(super) fn build<A: Access>(
     out: &Target<'_, A>,
-    source: &SourceStore,
+    input: Input<'_, A>,
     history: &History,
     blobs: &BTreeMap<Id, Rekeyed>,
 ) -> Result<Tables> {
@@ -139,24 +143,71 @@ pub(super) fn build<A: Access>(
             continue;
         }
 
-        let path = source
-            .dir()
-            .join("tables")
-            .join(table.name)
-            .join(format!("{cycle:020}.parquet"));
-        let file = legacy::regular(&path, legacy::MAX_FILE)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|_| Integrity)?;
-        require(reader.schema() == &schema, Integrity)?;
-        let size =
-            u64::try_from(reader.metadata().file_metadata().num_rows()).map_err(|_| Integrity)?;
-        let mut rows = Rows {
-            source: reader
-                .with_batch_size(1024)
-                .build()
-                .map_err(|_| Integrity)?,
-            current: None,
-            row: 0,
-            offset: 0,
+        type Batches<'a> = Box<dyn FnMut(u64, u64) -> Result<Vec<RecordBatch>> + 'a>;
+        let (size, mut batches): (u64, Batches<'_>) = match &input {
+            Input::Legacy(source) => {
+                let path = source
+                    .dir()
+                    .join("tables")
+                    .join(table.name)
+                    .join(format!("{cycle:020}.parquet"));
+                let file = legacy::regular(&path, legacy::MAX_FILE)?;
+                let reader =
+                    ParquetRecordBatchReaderBuilder::try_new(file).map_err(|_| Integrity)?;
+                require(reader.schema() == &schema, Integrity)?;
+                let size = u64::try_from(reader.metadata().file_metadata().num_rows())
+                    .map_err(|_| Integrity)?;
+                let mut rows = Rows {
+                    source: reader
+                        .with_batch_size(1024)
+                        .build()
+                        .map_err(|_| Integrity)?,
+                    current: None,
+                    row: 0,
+                    offset: 0,
+                };
+                (
+                    size,
+                    Box::new(move |from, end| {
+                        let (batch, i) = rows.next(from)?;
+                        let n = (batch.num_rows() - i).min((end - from).min(1024) as usize);
+                        Ok(vec![batch.slice(i, n)])
+                    }),
+                )
+            }
+            Input::Protected(source) => {
+                let page = source
+                    .store
+                    .table_page(source.graph, source.access, *cycle, name)
+                    .map_err(|_| Integrity)?;
+                require(page.schema == version, Integrity)?;
+                let reader = source.store.table_source(source.graph, source.access);
+                let (budget, decoder) = source.access.table_reader().map_err(|_| Admission)?;
+                let original = ranges.values().next().ok_or(Integrity)?.original.clone();
+                // The normal decoder upgrades batches by name. Project exactly the
+                // historical columns back out before staging the original schema.
+                let current = table.arrow_schema();
+                let projection = schema
+                    .fields()
+                    .iter()
+                    .map(|f| current.index_of(f.name()).map_err(|_| Rules))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    page.rows,
+                    Box::new(move |from, end| {
+                        let mut range = original.clone();
+                        range.first_row = from;
+                        range.rows = (end - from).min(1024);
+                        let records = budget
+                            .read(decoder, &reader, &page, table, &range)
+                            .map_err(|_| Integrity)?;
+                        records
+                            .into_iter()
+                            .map(|b| b.project(&projection).map_err(|_| Integrity))
+                            .collect()
+                    }),
+                )
+            }
         };
         let (budget, decoder) = out.access.table_reader().map_err(|_| Admission)?;
         let mut stage = out.store.table_stage(out.access, out.generation);
@@ -165,34 +216,43 @@ pub(super) fn build<A: Access>(
         for ((start, n, device), range) in ranges {
             let end = start.checked_add(*n).ok_or(Budget)?;
             require(end <= size, Integrity)?;
-            for row in *start..end {
-                let (batch, i) = rows.next(row)?;
-                require(
-                    batch.schema() == schema
-                        && !(0..3).any(|p| batch.column(p).is_null(i))
-                        && column::<StringArray>(batch, 0)?.value(i) == device,
-                    Integrity,
-                )?;
-                let old = column::<StringArray>(batch, 1)?
-                    .value(i)
-                    .parse::<Id>()
-                    .map_err(|_| Integrity)?;
-                require(range.blobs.contains(&old), Integrity)?;
-                let blob = blobs.get(&old).ok_or(Integrity)?.new;
-                let index = column::<UInt64Array>(batch, 2)?.value(i);
-                let cells = columns
-                    .iter()
-                    .enumerate()
-                    .map(|(p, c)| cell(batch, p + 3, i, c))
-                    .collect::<Result<Vec<_>>>()?;
-                writer
-                    .push(InputRow {
-                        device,
-                        blob,
-                        index,
-                        cells: &cells,
-                    })
-                    .map_err(|_| Integrity)?;
+            let mut cursor = *start;
+            while cursor < end {
+                let records = batches(cursor, end)?;
+                let position = cursor;
+                for batch in &records {
+                    for i in 0..batch.num_rows() {
+                        cursor = cursor.checked_add(1).ok_or(Budget)?;
+                        require(cursor <= end, Integrity)?;
+                        require(
+                            batch.schema() == schema
+                                && !(0..3).any(|p| batch.column(p).is_null(i))
+                                && column::<StringArray>(batch, 0)?.value(i) == device,
+                            Integrity,
+                        )?;
+                        let old = column::<StringArray>(batch, 1)?
+                            .value(i)
+                            .parse::<Id>()
+                            .map_err(|_| Integrity)?;
+                        require(range.blobs.contains(&old), Integrity)?;
+                        let blob = blobs.get(&old).ok_or(Integrity)?.new;
+                        let index = column::<UInt64Array>(batch, 2)?.value(i);
+                        let cells = columns
+                            .iter()
+                            .enumerate()
+                            .map(|(p, c)| cell(batch, p + 3, i, c))
+                            .collect::<Result<Vec<_>>>()?;
+                        writer
+                            .push(InputRow {
+                                device,
+                                blob,
+                                index,
+                                cells: &cells,
+                            })
+                            .map_err(|_| Integrity)?;
+                    }
+                }
+                require(cursor > position, Integrity)?;
             }
         }
         let staged = writer.finish().map_err(|_| Integrity)?;
