@@ -54,12 +54,7 @@ fn code(op: &str, value: &Value) -> u8 {
     }
     if op == "getImpact" {
         return match value.get("regression") {
-            None if value
-                .get("suites")
-                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)) =>
-            {
-                0
-            }
+            None if value["suites"].as_array().is_some_and(Vec::is_empty) => 0,
             Some(v) if v == "pass" => 0,
             Some(v) if v == "unknown" => 3,
             _ => 1,
@@ -195,6 +190,7 @@ mod tests {
     fn impact_exits_with_the_regression_gate() {
         let op = parse("impact", json!({})).unwrap().operation;
         assert_eq!(code(&op, &json!({"suites":[]})), 0);
+        assert_eq!(code(&op, &json!({})), 1);
         for (regression, expected) in [("pass", 0), ("fail", 1), ("unknown", 3)] {
             assert_eq!(
                 code(&op, &json!({"candidate":"fail","regression":regression})),

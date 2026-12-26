@@ -345,7 +345,7 @@ impl Twins {
                 request.check().map_err(Error::Service)?;
                 Ok(value)
             });
-            let output = tokio::select! {
+            let output: Result<T> = tokio::select! {
                 _ = closed.changed() => return Err(Error::Service(Fault::Authority)),
                 _ = entry.lease.cancelled() => return Err(Error::Service(Fault::Authority)),
                 _ = permit.lease().cancelled() => return Err(Error::Service(Fault::Authority)),
