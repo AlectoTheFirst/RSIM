@@ -1,9 +1,5 @@
-// The read of the config text of a device. With the scope
-// `rsim.twin.config`, the config sections from
-// `/v1/twins/{twin}/config/sections` and each line of one section from
-// `/v1/twins/{twin}/config`, with the secrets in clear. Else the collected
-// text files from the provenance spans of the table `functions`, and the
-// masked lines of one file from `/v1/twins/{twin}/sources`.
+// Masked spans are the default. Explicit unmasking pins all pages to the
+// exact authorized section list, including when the view started at store.
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { ApiProblem, allRows, getConfigText, getSourceLines, listConfigSections } from "../api/client";
 import { hasScope, problemText } from "../auth/model";
@@ -52,6 +48,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   const [error, setError] = useState<string | null>(null);
   // The number of the newest read: the answer of an older read is dropped.
   const read = useRef(0);
+  const pinned = useRef("");
 
   /** The lines of the windows of the spans of `f`, at most `MAX_WINDOWS` windows. */
   const spanLines = async (f: ConfigFileSpans): Promise<{ lines: ConfigLine[]; truncated: boolean }> => {
@@ -77,7 +74,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
     const out: ConfigLine[] = [];
     let first: number | null = 1;
     while (first !== null && id === read.current) {
-      const page = await getConfigText(twin, device.trim(), f.section, first);
+      const page = await getConfigText(pinned.current, device.trim(), f.section, first);
       if (page.file !== f.file) throw new Error(`${f.section} changed during the read`);
       for (const l of page.lines) out.push({ number: l.number, text: l.text });
       const next: number | null = page.next_line ?? null;
@@ -106,13 +103,16 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   };
 
   /** The files of the device. A device with no source text has no file. */
-  const readFiles = async (): Promise<ConfigFileSpans[]> => {
+  const readFiles = async (id:number): Promise<ConfigFileSpans[]> => {
     if (!full) {
       const table = await allRows(twin, "functions", { device: device.trim(), columns: "provenance" });
       return extractConfigFiles(table.columns, table.rows);
     }
     try {
-      return sectionFiles(await listConfigSections(twin, device.trim()));
+      const list = await listConfigSections(twin, device.trim());
+      if (id !== read.current) return [];
+      pinned.current = list.snapshot;
+      return sectionFiles(list.sections);
     } catch (e: unknown) {
       if (e instanceof ApiProblem && e.code === "no_source_text") return [];
       throw e;
@@ -126,7 +126,8 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
     setLines([]);
     setWhole(false);
     try {
-      const found = await readFiles();
+      pinned.current = "";
+      const found = await readFiles(id);
       if (id !== read.current) return;
       setFiles(found);
       const first = found[0];
@@ -173,7 +174,12 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   };
 }
 
-/** The config text of `device` in `twin` for the user of the page. With the scope `CONFIG_SCOPE`, the lines are each line of a config section. */
-export function useDeviceConfig(twin: string, device: string): ConfigRead {
-  return useConfigRead(twin, device, hasScope(useContext(UserContext), CONFIG_SCOPE));
+export function useCanUnmask() {
+  const user = useContext(UserContext);
+  return !!user && hasScope(user, CONFIG_SCOPE) && hasScope(user,"rsim.twin.sources");
+}
+
+export function useDeviceConfig(twin: string, device: string, reveal = false): ConfigRead {
+  const allowed = useCanUnmask();
+  return useConfigRead(twin, device, allowed && reveal);
 }

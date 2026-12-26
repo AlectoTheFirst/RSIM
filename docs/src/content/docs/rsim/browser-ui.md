@@ -169,11 +169,9 @@ The token `tunnel` has these values.
 
 ## Device config
 
-The button "View config" of the device panel and the button "Browse config" of the layer editor open the config dialog of the device. The dialog shows the lines of one section with their line numbers in the file. The device panel has "View config" with the scope `rsim.twin.sources` or `rsim.twin.config`.
+Choose **View config** in a device panel or **Browse config** in the layer editor. With `rsim.twin.sources`, the dialog starts with masked lines from the device's known source spans. A gap marks lines outside the displayed spans. Table and function access still apply.
 
-With the scope `rsim.twin.config`, the dialog shows each line of a config section of the device, with the secrets in clear. The config sections are the section `config` of an NX-OS, IOS-XE, IOS-XR or VyOS device, and the sections that the twin reads of a UniFi site, a VeloCloud enterprise, an Equinix account and a Proxmox VE cluster. An administrator sets the scope for an access tier in the tab Access tiers of the view Settings.
-
-With no scope `rsim.twin.config`, the dialog shows the masked lines of the source spans of the functions of the device, at most 3,200 lines of a section. A rule above a line marks lines of the file that the dialog does not hold.
+An administrator can separately assign `rsim.twin.config`. With both scopes, choose **Verify to unmask** and authenticate for the selected snapshot, device, section and line range. Each additional page needs its own approval. The dialog checks the snapshot and file on every page. **Hide sensitive lines** clears the text and search state. Leaving the tab or reaching the five-minute limit also closes the unmasked view.
 
 The search field marks each match in the text and in the line numbers. Enter, "Previous match" and "Next match" step over the matching lines. The control Lines shows all lines or only the matching lines.
 

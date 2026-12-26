@@ -76,6 +76,15 @@ pub struct Identity {
 impl Identity {
     /// A target can have more than one SSH key along its approved path.
     pub fn for_pin(device: &str, transport: Transport, name: &str, endpoint: Digest) -> Self {
+        Self {
+            device: Self::pin_id(device, name),
+            transport,
+            endpoint,
+        }
+    }
+
+    /// The stable directory key shared by the collector and the inventory API.
+    pub fn pin_id(device: &str, name: &str) -> InstanceId {
         let hash = sha256(
             &[
                 b"rsim.trust-identity.v2\0".as_slice(),
@@ -88,11 +97,7 @@ impl Identity {
         );
         let mut id = [0; 16];
         id.copy_from_slice(&hash[..16]);
-        Self {
-            device: InstanceId(id),
-            transport,
-            endpoint,
-        }
+        InstanceId(id)
     }
 }
 

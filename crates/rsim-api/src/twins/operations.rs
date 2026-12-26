@@ -641,10 +641,23 @@ impl Twins {
             };
             let start = argument("offset", 0)?;
             let limit = argument("limit", 100)?;
-            let value = permit
+            let mut value = permit
                 .directory(start, limit)
                 .await
                 .map_err(Error::Service)?;
+            if call.operation == "listSshPins" {
+                let entry = self.output(permit)?.0;
+                let key = entry
+                    .ready
+                    .get()
+                    .and_then(|ready| ready.workspace.as_ref())
+                    .ok_or(Error::Service(Fault::Authority))?;
+                permit.revalidate().await.map_err(Error::Service)?;
+                crate::inventory::installed::label_pins(permit, key, &mut value)
+                    .await
+                    .map_err(Error::Service)?;
+                entry.check()?;
+            }
             let field = match call.operation.as_str() {
                 "listUsers" => Some("users"),
                 "listTokens" | "listAllTokens" => Some("tokens"),

@@ -2,6 +2,8 @@
 import { ApiProblem, keep, recall, unavailable } from "./session";
 import { send as installed } from "./request";
 import { access } from "./access";
+import { confirmation, currentPin, proposal } from "./pins";
+import type { CurrentPin } from "../inventory/model";
 export { ApiProblem, identify as getMe, onUnauthorized } from "./session";
 export { signOut, signIn, setUp } from "./access";
 import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, SshPin, Vendors } from "../inventory/model";
@@ -394,16 +396,25 @@ export async function getSourceLines(twin: string, span: Span): Promise<SourceTe
 export const CONFIG_PAGE = 2000;
 
 /** The config sections of a device of a twin. */
-export async function listConfigSections(twin: string, device: string): Promise<ConfigSection[]> {
+export async function listConfigSections(twin: string, device: string) {
   const q = new URLSearchParams({ device });
-  const body = await getJson<{ sections: ConfigSection[] }>(`/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`);
-  return body.sections;
+  const body = await getJson<{ twin: Twin; device: string; sections: ConfigSection[] }>(
+    `/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`);
+  const snapshot = body.twin?.id;
+  if (!snapshot || !SNAPSHOT_RE.test(snapshot) || (twin !== "store" && twin !== snapshot) ||
+      body.device !== device || !Array.isArray(body.sections)) return unavailable();
+  return { snapshot, sections:body.sections };
 }
 
 /** The lines of a config section of a device from the line `first`, at most `CONFIG_PAGE` lines, with the secrets in clear. */
 export async function getConfigText(twin: string, device: string, section: string, first: number): Promise<ConfigText> {
   const q = new URLSearchParams({ device, section, lines: `${first}-${first + CONFIG_PAGE - 1}` });
-  const body = await getJson<{ config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`);
+  if (!SNAPSHOT_RE.test(twin)) return unavailable();
+  const body = await getJson<{ twin: Twin; config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`);
+  if (body.twin?.id !== twin || body.config?.device !== device || body.config.section !== section ||
+      body.config.first_line !== first || !Array.isArray(body.config.lines) || body.config.lines.length > CONFIG_PAGE) {
+    return unavailable();
+  }
   return body.config;
 }
 
@@ -516,10 +527,24 @@ export async function getVendors(): Promise<Vendors> {
   return getJson("/v1/inventory/vendors");
 }
 
-/** The SSH pin of each inventory device in the newest snapshot of the store. */
+/** Current, independently approved host pins with resolved inventory names. */
 export async function getSshPins(): Promise<SshPin[]> {
-  const body = await getJson<{ pins: SshPin[] }>("/v1/inventory/ssh-pins");
-  return body.pins;
+  const found = new Map<string, CurrentPin>();
+  let offset = 0;
+  for (;;) {
+    const page = await getJson<{pins: Record<string,unknown>[]; next_offset: number | null}>(
+      `/v1/inventory/ssh-pins?limit=200&offset=${offset}`);
+    if (!Array.isArray(page.pins) || page.pins.length > 200) return unavailable();
+    for (const row of page.pins) {
+      const pin = currentPin(row);
+      if (!pin) continue;
+      if (found.has(pin.device)) return unavailable();
+      found.set(pin.device,pin);
+    }
+    if (page.next_offset === null) return [...found.values()];
+    if (page.pins.length !== 200 || page.next_offset !== offset + 200 || page.next_offset > 1_000_000) return unavailable();
+    offset = page.next_offset;
+  }
 }
 
 /** Makes or replaces a record of the inventory; the answer is the inventory version. */
@@ -541,11 +566,14 @@ async function collect(path: string): Promise<string[]> {
   if (result.queued !== true) return unavailable();
   return [decodeURIComponent(path.split("/").at(-2)!)];
 }
-/** Requests a new SSH host key pin of a device; the answer is the device. */
-export async function replacePin(name: string): Promise<string> {
-  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/replace-pin`, { method: "POST" });
-  if ((await r.json()).queued !== true) return unavailable();
-  return name;
+/** Queue one staged candidate and return the request for the second administrator. */
+export async function replacePin(name: string, pin?: SshPin, reviewed = "") {
+  if (!pin || !("identity" in pin) || name !== pin.device) return unavailable();
+  const body = proposal(pin,reviewed);
+  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/replace-pin`, {
+    method:"POST", body:JSON.stringify(body),
+  });
+  return confirmation(await r.json(),body.target);
 }
 
 /** Requests a site import of a device; the answer is the device. */

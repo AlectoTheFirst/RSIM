@@ -114,7 +114,9 @@ export function operation(path: string, init: RequestInit = {}): Call {
     const version = recall<number>("inventoryVersion");
     if (version === undefined) return unavailable();
     set(args,"version",version);
-    if (method === "PUT") {
+    if (operation === "replacePin") {
+      for (const [k,v] of Object.entries(body)) set(args,k,v);
+    } else if (method === "PUT") {
       if (operation === "putCredential") {
         const { secret, ...record } = body;
         set(args,"secret",secret);

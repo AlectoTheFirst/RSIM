@@ -14,11 +14,78 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Fault>;
 
+#[cfg(test)]
+#[path = "installed_pin_tests.rs"]
+mod pin_directory;
+
 fn value(v: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(v).map_err(|_| Fault::Integrity)
 }
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|_| Fault::Forbidden)
+}
+
+// Match the collector's Route::pin_name. A username, password or credential
+// reference never forms part of the name. An unmapped historical pin has no
+// current inventory label and cannot be submitted as a device replacement.
+fn ssh_id(inventory: &inv::Inventory, device: &inv::ResolvedDevice) -> Result<[u8; 16]> {
+    let mut parts = Vec::new();
+    if let Some(name) = device.settings.route.value.as_deref() {
+        let route = inventory.route(name).ok_or(Fault::Integrity)?;
+        if let Some(url) = route.proxy.as_deref() {
+            let proxy = inv::env::parse_proxy(url).map_err(|_| Fault::Integrity)?;
+            let host = proxy.host;
+            parts.push(if host.contains(':') {
+                format!("[{host}]:{}", proxy.port)
+            } else {
+                format!("{host}:{}", proxy.port)
+            });
+        }
+        for jump in &route.jumps {
+            parts.push(
+                inventory
+                    .jump_host(jump)
+                    .ok_or(Fault::Integrity)?
+                    .address
+                    .clone(),
+            );
+        }
+    }
+    parts.push(
+        device
+            .address
+            .strip_prefix("ssh://")
+            .unwrap_or(&device.address)
+            .to_owned(),
+    );
+    Ok(inv::device_trust::Identity::pin_id(&device.name, &parts.join(">")).0)
+}
+
+pub(crate) async fn label_pins(
+    permit: &QueryPermit,
+    key: &WorkspaceKey,
+    rows: &mut Value,
+) -> Result<()> {
+    let frame = permit.inventory(key).await?;
+    let inventory = &frame.contents.inventory;
+    let mut labels = BTreeMap::new();
+    for d in inventory.resolve().map_err(|_| Fault::Integrity)? {
+        let id = ssh_id(inventory, &d)?;
+        if labels.insert(id, d.name).is_some() {
+            return Err(Fault::Integrity);
+        }
+    }
+    for row in rows.as_array_mut().ok_or(Fault::Integrity)? {
+        let device = row
+            .get("device")
+            .and_then(Value::as_str)
+            .ok_or(Fault::Integrity)?;
+        let id = crate::github::installed::opaque::<16>(device)?;
+        if let Some(label) = labels.get(&id) {
+            row["name"] = json!(label);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn execute(
@@ -57,11 +124,27 @@ pub(crate) async fn execute(
             return Err(Fault::Forbidden);
         }
         if op == "replacePin" {
-            for p in ["device", "approver"] {
-                let Some(s) = call.arguments.get(p).and_then(Value::as_str) else {
-                    return Err(Fault::Forbidden);
-                };
-                crate::github::installed::opaque::<16>(s)?;
+            let resolved = inventory.resolve().map_err(|_| Fault::Integrity)?;
+            let device = resolved
+                .iter()
+                .find(|d| d.name == name)
+                .ok_or(Fault::Forbidden)?;
+            let expected = ssh_id(inventory, device)?;
+            let supplied = call
+                .arguments
+                .get("device")
+                .and_then(Value::as_str)
+                .ok_or(Fault::Forbidden)?;
+            if crate::github::installed::opaque::<16>(supplied)? != expected {
+                return Err(Fault::Forbidden);
+            }
+            let approver = call
+                .arguments
+                .get("approver")
+                .and_then(Value::as_str)
+                .ok_or(Fault::Forbidden)?;
+            if crate::github::installed::opaque::<16>(approver)? == permit.identity().subject {
+                return Err(Fault::Forbidden);
             }
             for key in [
                 "previous",

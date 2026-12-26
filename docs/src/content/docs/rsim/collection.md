@@ -9,6 +9,22 @@ VyOS, NX-OS, IOS-XR and IOS-XE use SSH. UniFi, VeloCloud, Equinix and Proxmox us
 
 When a device reports unreadable paths, the collector preserves a partial result. The twin uses readable rows and returns `Unknown` for lookups that depend on the missing data.
 
+## Replace an SSH host key
+
+Check the new fingerprint with the device owner over an independent channel. Have the collector stage the exact approved policy for the current inventory version. Keep the staging receipt. An unexpected host key alone cannot start a replacement.
+
+In the inventory, select the device with the current pin and choose **Replace the pin**. Enter the staged policy as a JSON object with the following fields. Supply only public identifiers and digests.
+
+| Fields | Values |
+|---|---|
+| `name`, `inventory_version` | Exact current device name and integer version |
+| `device`, `approver` | The pin identity from the SSH pin directory and the other administrator's subject ID, each 32 lowercase hexadecimal characters |
+| `endpoint`, `previous`, `fingerprint` | Approved endpoint digest, current fingerprint and different approved fingerprint |
+| `previous_policy`, `policy`, `history` | Current and staged policy digests and approval history digest |
+| `staged`, `target` | Staged object and target digests from the independent receipt |
+
+Use 64 lowercase hexadecimal characters for each digest and fingerprint. Review the exact request on the approval device. Pass the resulting `confirm_pin` request and staged record to the second authorized administrator. They compare the target, job and request digests with the approved record and submit the confirmation through access control. Only the collector can apply the change. Verify the new pin in the directory and check the completion record. After any version change, refusal or uncertain result, check the operation record before staging another policy.
+
 ## UniFi switch uplinks
 
 When a switch reports its parent switch and the parent port but omits its own uplink port, rsim checks LLDP for a unique local port. An LLDP port ID or the parent’s downlink table must confirm the connection. Conflicting records leave the link unresolved. VLAN membership, port state and spanning tree still determine which frames can cross the link.
