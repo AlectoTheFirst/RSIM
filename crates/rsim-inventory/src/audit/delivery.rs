@@ -171,6 +171,18 @@ impl<S: Receiver> Delivery<S> {
         stream: Stream,
         limit: u16,
     ) -> Result<usize> {
+        self.pass(client, stream, limit).await?.ok_or(Error::Stale)
+    }
+
+    // None means an idle lane gained work before its heartbeat was
+    // confirmed. No event has been submitted. A live worker must obtain a
+    // fresh head before it reads that work. A pinned caller sees Stale.
+    async fn pass(
+        &mut self,
+        client: &mut Client,
+        stream: Stream,
+        limit: u16,
+    ) -> Result<Option<usize>> {
         if !(1..=256).contains(&limit) {
             return Err(Error::Invalid);
         }
@@ -187,8 +199,14 @@ impl<S: Receiver> Delivery<S> {
             if cursor.acknowledged != cursor.tail {
                 return Err(Error::Integrity);
             }
-            self.heartbeat(client, stream).await?;
-            return Ok(0);
+            if self.heartbeat(client, stream).await? {
+                return Ok(Some(0));
+            }
+            let now = progress(client, self.site, stream).await?;
+            if now.acknowledged == cursor.acknowledged && now.tail > cursor.tail {
+                return Ok(None);
+            }
+            return Err(Error::Stale);
         }
         let events: Vec<Event> = rows
             .iter()
@@ -216,18 +234,20 @@ impl<S: Receiver> Delivery<S> {
             .await?;
         }
         tx.commit().await.map_err(|_| Error::Unconfirmed)?;
-        Ok(events.len())
+        Ok(Some(events.len()))
     }
 
-    async fn heartbeat(&mut self, client: &Client, stream: Stream) -> Result<()> {
+    async fn heartbeat(&mut self, client: &Client, stream: Stream) -> Result<bool> {
         let nonce = random::<32>()?;
-        let row = client
+        let Some(row) = client
             .query_opt(
                 "SELECT * FROM begin_audit_heartbeat($1,$2,$3)",
                 &[&&self.site.0[..], &stream.lane(), &&nonce[..]],
             )
             .await?
-            .ok_or(Error::Stale)?;
+        else {
+            return Ok(false);
+        };
         let sequence = number(&row, "sequence_no")?;
         let tail = number(&row, "tail_position")?;
         let mut bytes = vec![0x87, 0x18, 32, 2];
@@ -237,7 +257,7 @@ impl<S: Receiver> Delivery<S> {
         uint(&mut bytes, tail);
         hash(&mut bytes, &nonce);
         let receipt = self.send(&Record { bytes }).await?;
-        client
+        let result = client
             .query_one(
                 "SELECT acknowledge_audit_heartbeat($1,$2,$3,$4,$5,$6)",
                 &[
@@ -249,16 +269,27 @@ impl<S: Receiver> Delivery<S> {
                     &&receipt[..],
                 ],
             )
-            .await?;
-        Ok(())
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error.as_db_error().is_some_and(|db| {
+                    db.code() == &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                        && db.message() == "stale heartbeat"
+                }) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl<S: Receiver> Delivery<S> {
     /// A signed head can advance while a lane is connecting to the primary.
-    /// Retry only the read-only admission step. A batch that reached the
-    /// receiver or the acknowledgement transaction is never replayed here.
+    /// Also refresh admission if a new event superseded an idle heartbeat.
+    /// Never replay a submitted event or an uncertain acknowledgment.
     pub async fn deliver_live(
         &mut self,
         db: &crate::Db,
@@ -279,13 +310,19 @@ impl<S: Receiver> Delivery<S> {
                 Err(_) => return Err(Error::Integrity),
             };
             match checked {
-                Ok(mut client) => return self.deliver(&mut client, stream, limit).await,
-                Err(Error::Stale) if retries < 3 => {
-                    tokio::time::sleep(Duration::from_millis(100 << retries)).await;
-                    retries += 1;
+                Ok(mut client) => {
+                    if let Some(count) = self.pass(&mut client, stream, limit).await? {
+                        return Ok(count);
+                    }
                 }
+                Err(Error::Stale) => {}
                 Err(error) => return Err(error),
             }
+            if retries == 3 {
+                return Err(Error::Stale);
+            }
+            tokio::time::sleep(Duration::from_millis(100 << retries)).await;
+            retries += 1;
         }
     }
 

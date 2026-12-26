@@ -1,3 +1,4 @@
+mod audit_idle;
 mod auth;
 mod ignored;
 mod pg;
