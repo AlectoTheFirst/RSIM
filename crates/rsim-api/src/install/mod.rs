@@ -314,6 +314,7 @@ impl Pilot {
     fn target(&self, req: &Request) -> Result<(QueryTarget, Vec<u8>)> {
         self.validate(req)?;
         match req.path.as_str() {
+            "/v1/operations" | "/mcp" => Ok((crate::twins::operations::target(req)?, Vec::new())),
             "/v1/twins/status" if req.body.is_empty() => Ok((
                 QueryTarget::new(QueryAction::Status, None, &[])?,
                 Vec::new(),
@@ -373,32 +374,72 @@ impl Pilot {
         let permit = installation::authorize_query(db, lease, credential, target).await?;
         // Acquire the pin before reading. A concurrent reload retires
         // this handle even if the public snapshot name stays the same.
+        let mut members = Vec::new();
         let result = match twins.output(&permit) {
             Err(error) => Err(error),
             Ok(output) => match permit.target().action() {
+                QueryAction::Operation
+                    if permit
+                        .target()
+                        .requirements()
+                        .is_some_and(|r| r.operation == "runBatch") =>
+                {
+                    crate::twins::operations::batch(
+                        twins,
+                        &permit,
+                        db,
+                        credential,
+                        req,
+                        &mut members,
+                    )
+                    .await
+                    .map(|answer| (serde_json::to_vec(&answer.value), output, None))
+                }
+                QueryAction::Operation => twins
+                    .operation(&permit, req)
+                    .await
+                    .map(|answer| (serde_json::to_vec(&answer.value), output, answer.reference)),
                 QueryAction::Status => twins
                     .status(&permit)
                     .await
-                    .map(|status| (serde_json::to_vec(&status), output)),
+                    .map(|status| (serde_json::to_vec(&status), output, None)),
                 QueryAction::Point => twins
                     .point(&permit, &body)
                     .await
-                    .map(|answer| (serde_json::to_vec(&answer), output)),
+                    .map(|answer| (serde_json::to_vec(&answer), output, None)),
             },
         };
         let (reply, output) = match result {
-            Ok((Ok(bytes), output)) => (response(200, bytes), Some(output)),
-            Ok((Err(_), _)) => (refusal(Fault::Integrity), None),
+            Ok((Ok(bytes), output, reference)) => {
+                let mut reply = response(200, bytes);
+                if let Some(id) = reference {
+                    reply.headers.push(("X-Rsim-Query-Reference".into(), id));
+                }
+                (reply, Some(output))
+            }
+            Ok((Err(_), _, _)) => (refusal(Fault::Integrity), None),
             Err(crate::twins::Error::NoSnapshot) => {
                 (response(404, br#"{"error":"no_snapshot"}"#.to_vec()), None)
             }
+            Err(crate::twins::Error::Service(f)) => (refusal(f), None),
             Err(e) => (
                 response(e.http_status(), br#"{"error":"unavailable"}"#.to_vec()),
                 None,
             ),
         };
-        let release = permit.release(reply.status).await?;
+        let release = permit.release(reply.status).await;
+        if reply.status != 200 || release.is_err() {
+            let mut failed = false;
+            for member in members.drain(..) {
+                failed |= member.finish(false).await.is_err();
+            }
+            if failed {
+                return Err(Fault::Audit);
+            }
+        }
+        let release = release?;
         Ok(Reply {
+            members,
             release,
             output,
             response: Some(reply),
@@ -411,6 +452,7 @@ impl Pilot {
 #[must_use]
 pub struct Reply<'a> {
     release: Release,
+    members: Vec<Release>,
     output: Option<crate::twins::Output>,
     response: Option<Response>,
     _work: Permit<'a>,
@@ -420,6 +462,9 @@ pub struct Reply<'a> {
 impl Reply<'_> {
     pub fn check(&self) -> Result<()> {
         self.release.check()?;
+        for member in &self.members {
+            member.check()?;
+        }
         if let Some(output) = &self.output {
             output.check().map_err(|_| Fault::Authority)?;
         }
@@ -427,6 +472,9 @@ impl Reply<'_> {
     }
     pub async fn revalidate(&self) -> Result<()> {
         self.check()?;
+        for member in &self.members {
+            member.revalidate().await?;
+        }
         self.release.revalidate().await?;
         self.check()
     }
@@ -435,9 +483,16 @@ impl Reply<'_> {
         self.response.take().ok_or(Fault::Authority)
     }
     pub async fn finish(self, handed_off: bool) -> Result<()> {
-        self.release
-            .finish(handed_off && self.response.is_none())
-            .await
+        let done = handed_off && self.response.is_none();
+        let mut failed = false;
+        for member in self.members {
+            failed |= member.finish(done).await.is_err();
+        }
+        self.release.finish(done).await?;
+        if failed {
+            return Err(Fault::Audit);
+        }
+        Ok(())
     }
 }
 

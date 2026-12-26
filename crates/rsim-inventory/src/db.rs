@@ -226,6 +226,16 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "administration",
         include_str!("../migrations/0042_administration.sql"),
     ),
+    (
+        43,
+        "private_references",
+        include_str!("../migrations/0043_private_references.sql"),
+    ),
+    (
+        44,
+        "configuration_release",
+        include_str!("../migrations/0044_configuration_release.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

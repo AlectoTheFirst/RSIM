@@ -3443,6 +3443,7 @@ dependencies = [
  "hpke",
  "nix",
  "rcgen",
+ "rsim-contract",
  "rsim-store",
  "rustix",
  "rustls",

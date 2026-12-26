@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rsim-contract.workspace = true
 rsim-store.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 aws-lc-rs = "1.19.0"

@@ -1287,9 +1287,13 @@ fn search_groups(
     value: &str,
     contains: bool,
     devices: &[String],
+    allowed: &impl Fn(&str) -> bool,
 ) -> Result<Vec<SearchGroup>, QueryError> {
     let mut groups = Vec::new();
     for d in table::TABLES {
+        if !allowed(d.name) {
+            continue;
+        }
         let mut filters = search_filters(d, kind, value, contains);
         for device in devices {
             for f in search_filters(d, SearchKind::Device, device, false) {
@@ -1374,14 +1378,27 @@ fn other_name_devices(t: &Loaded, name: &str) -> Vec<String> {
 /// device of the store snapshot also compares the device columns with the
 /// name of that device.
 pub fn search(topology: &str, t: &Loaded, q: &str) -> Result<SearchOut, QueryError> {
+    search_allowed(topology, t, q, |_| true)
+}
+
+/// Exclude denied sources before resolving aliases, inspecting frames or
+/// choosing the fallback from exact to substring matches.
+pub fn search_allowed(
+    topology: &str,
+    t: &Loaded,
+    q: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<SearchOut, QueryError> {
     let (kind, value) = search_kind(q)?;
     let devices = match kind {
-        SearchKind::Device | SearchKind::Text => other_name_devices(t, &value),
+        SearchKind::Device | SearchKind::Text if allowed("devices") => {
+            other_name_devices(t, &value)
+        }
         _ => Vec::new(),
     };
-    let mut groups = search_groups(t, kind, &value, false, &devices)?;
+    let mut groups = search_groups(t, kind, &value, false, &devices, &allowed)?;
     if groups.is_empty() && matches!(kind, SearchKind::Device | SearchKind::Text) {
-        groups = search_groups(t, kind, &value, true, &devices)?;
+        groups = search_groups(t, kind, &value, true, &devices, &allowed)?;
     }
     Ok(SearchOut {
         rsim_json: VERSION,

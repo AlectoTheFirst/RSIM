@@ -271,7 +271,7 @@ impl Server {
         }
     }
 
-    fn visible_definitions(&self) -> Value {
+    pub fn visible_definitions(&self) -> Value {
         let all = definitions(
             &self.tools.names(),
             self.tools.has_scenarios(),
@@ -289,8 +289,7 @@ impl Server {
                 .filter(|item| {
                     item.get("name")
                         .and_then(Value::as_str)
-                        .and_then(Tools::required_scope)
-                        .is_none_or(|scope| self.tools.has_scope(scope))
+                        .is_some_and(|name| self.tools.visible(name))
                 })
                 .collect(),
         )
@@ -345,6 +344,11 @@ impl Server {
             is_error,
         }))
     }
+}
+
+/// Validate the same protocol information before policy or tool dispatch.
+pub fn valid_metadata(params: Option<&Value>) -> bool {
+    check_meta(params).is_ok()
 }
 
 fn not_found(method: &str) -> RpcError {

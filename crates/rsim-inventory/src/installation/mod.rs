@@ -28,7 +28,8 @@ use aws_lc_rs::{
 };
 pub use provision::{Installation, Packet, RegisteredKey, Reissue, Standalone};
 pub use query::{
-    Identity, QueryAction, QueryPermit, QueryTarget, Release, authorize_query, deny_request,
+    Identity, QueryAction, QueryPermit, QueryTarget, ReferenceKey, Release, authorize_query,
+    deny_request,
 };
 pub use recovery::{Recovery, RecoveryAccess, Verification};
 use tokio_postgres::{Client, Transaction};

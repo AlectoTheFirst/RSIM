@@ -1,0 +1,634 @@
+//! The installed API accepts selectors only inside authenticated bodies.
+//! All reads, including MCP, use the same pinned graph and policy.
+use super::*;
+use crate::{handler::Request, qid::installed::Link};
+use rsim_contract::{
+    json::AnswerJson,
+    registry::{
+        self,
+        policy::{self, Call, Proof, Resource},
+    },
+};
+use rsim_inventory::installation::Identity;
+use rsim_mcp::tools::{ToolAccess, Tools};
+use serde_json::{Map, Value, json};
+
+const STORE: &str = "store";
+const DENIED: Error = Error::Service(Fault::Forbidden);
+type Args = Map<String, Value>;
+pub(crate) struct Answer {
+    pub value: Value,
+    pub reference: Option<String>,
+}
+struct Invocation {
+    call: Call,
+    rpc: Option<Value>,
+}
+
+fn invalid<T>(_: T) -> Error {
+    Error::InvalidQuery
+}
+fn json_value(v: impl Serialize) -> Result<Value> {
+    serde_json::to_value(v).map_err(|_| Error::Service(Fault::Integrity))
+}
+fn field<'a>(args: &'a Args, name: &str) -> Result<&'a str> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidQuery)
+}
+fn query_error(e: rsim_cli::QueryError) -> Error {
+    match e.code {
+        rsim_cli::ErrorCode::Store => Error::Service(Fault::Integrity),
+        rsim_cli::ErrorCode::Forbidden => DENIED,
+        _ => Error::InvalidQuery,
+    }
+}
+
+impl Invocation {
+    fn parse(req: &Request) -> Result<Self> {
+        if req.path == "/v1/operations" {
+            let call: Call = serde_json::from_slice(&req.body).map_err(|_| DENIED)?;
+            if call.operation == "mcpMessage" {
+                return Err(DENIED);
+            }
+            return Ok(Self { call, rpc: None });
+        }
+        if req.path != "/mcp" {
+            return Err(DENIED);
+        }
+        let rpc: Value = serde_json::from_slice(&req.body).map_err(|_| DENIED)?;
+        if rpc["jsonrpc"] != "2.0"
+            || !(rpc["id"].is_string() || rpc["id"].is_i64())
+            || !rsim_mcp::server::valid_metadata(rpc.get("params"))
+        {
+            return Err(DENIED);
+        }
+        let (operation, arguments) = match rpc["method"].as_str() {
+            Some("tools/call") => {
+                let name = rpc["params"]["name"].as_str().ok_or(DENIED)?;
+                let entry = registry::by_tool(name).ok_or(DENIED)?;
+                let args = match &rpc["params"]["arguments"] {
+                    Value::Object(map) => map.clone(),
+                    Value::Null => Args::new(),
+                    _ => return Err(DENIED),
+                };
+                if policy::tool(name).is_none() {
+                    return Err(DENIED);
+                }
+                (entry.id, args)
+            }
+            Some("tools/list" | "server/discover") => ("mcpMessage", Args::new()),
+            _ => return Err(DENIED),
+        };
+        Ok(Self {
+            call: Call {
+                operation: operation.to_string(),
+                snapshot: None,
+                against: None,
+                arguments,
+            },
+            rpc: Some(rpc),
+        })
+    }
+
+    fn target(&self) -> Result<QueryTarget> {
+        let c = &self.call;
+        if c.arguments.get("topology").is_some_and(|s| s != STORE)
+            || c.against
+                .as_ref()
+                .is_some_and(|s| s.len() > 128 || !s.is_ascii() || s.is_empty())
+            || c.against.is_some()
+                != matches!(
+                    c.operation.as_str(),
+                    "diffClaim" | "diffQuery" | "diffTable"
+                )
+            || matches!(c.operation.as_str(), "prepareUnmask" | "getConfigText")
+                && c.snapshot.is_none()
+        {
+            return Err(DENIED);
+        }
+        QueryTarget::operation(c, self.rpc.is_some()).map_err(Error::Service)
+    }
+}
+
+pub(crate) fn target(req: &Request) -> std::result::Result<QueryTarget, Fault> {
+    Invocation::parse(req)
+        .and_then(|i| i.target())
+        .map_err(|e| match e {
+            Error::Service(f) => f,
+            _ => Fault::Forbidden,
+        })
+}
+
+fn access(identity: &Identity) -> ToolAccess {
+    ToolAccess {
+        author: identity
+            .subject
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        scopes: Some(identity.scopes.clone()),
+        allowed_tables: identity.tables.clone(),
+    }
+}
+fn checked<'a>(
+    ready: &'a Ready,
+    graph: &StagedGraph,
+    name: Option<&str>,
+) -> Result<&'a Arc<Loaded>> {
+    let slot = ready.slots.select(name)?;
+    if !graph.snapshots().any(|(_, r)| *r == slot.manifest) || slot.name != slot.value.identity.id {
+        return Err(Error::Service(Fault::Integrity));
+    }
+    Ok(&slot.value)
+}
+fn catalogue(user: &Identity, tools: Tools) -> Result<Value> {
+    let entries = registry::OPERATIONS
+        .iter()
+        .filter(|op| {
+            let Some(p) = policy::operation(op.id) else {
+                return false;
+            };
+            p.allows(user.delegation.is_none(), |s| user.has(s))
+                && op.tool.is_none_or(|t| tools.visible(t))
+                && (!registry::is_scenario(op) || tools.has_scenarios())
+                && (!registry::is_suite(op) || tools.has_suites())
+        })
+        .map(|op| op.id)
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"operations":entries,"tables":user.tables,"scopes":user.scopes,"session":user.delegation.is_none()}),
+    )
+}
+fn string_list(value: Option<Value>) -> Result<Vec<String>> {
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(invalid)
+        .map(Option::unwrap_or_default)
+}
+
+fn tool(tools: &Tools, name: &str, mut args: Args) -> Result<Value> {
+    if !matches!(name, "list_tables" | "list_claims" | "list_suites") {
+        args.insert("topology".into(), STORE.into());
+    }
+    let out = tools.call(name, &args).ok_or(DENIED)?;
+    if out.is_error {
+        let v: Value = serde_json::from_str(&out.json).map_err(invalid)?;
+        return Err(
+            match v
+                .pointer("/error/code")
+                .or_else(|| v.get("code"))
+                .and_then(Value::as_str)
+            {
+                Some("store" | "integrity") => Error::Service(Fault::Integrity),
+                Some("forbidden") => DENIED,
+                _ => Error::InvalidQuery,
+            },
+        );
+    }
+    serde_json::from_str(&out.json).map_err(|_| Error::Service(Fault::Integrity))
+}
+
+fn comparison(
+    c: &Call,
+    mut args: Args,
+    reference: &str,
+    twin: &Arc<Loaded>,
+    other: Option<&Arc<Loaded>>,
+    user: &Identity,
+) -> Result<Value> {
+    let down = string_list(args.remove("down"))?;
+    let apply = |t: &Arc<Loaded>| {
+        Tools::pinned(t.clone(), access(user))
+            .scenario(t.clone(), &down)
+            .map_err(query_error)
+    };
+    let current = apply(twin)?;
+    let against = other.map(apply).transpose()?;
+    args.insert("topology".into(), STORE.into());
+    match c.operation.as_str() {
+        "diffTable" => {
+            let table = field(&args, "table")?;
+            let s = serde_json::from_value(Value::Object(
+                args.get("selection")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut sel = args.clone();
+                        sel.remove("table");
+                        sel.remove("topology");
+                        sel
+                    }),
+            ))
+            .map_err(invalid)?;
+            let other = against.ok_or(DENIED)?;
+            json_value(
+                rsim_cli::tables::diff(STORE, &current, &other, table, &s).map_err(query_error)?,
+            )
+        }
+        "diffClaim" => {
+            let a = serde_json::from_value(Value::Object(args)).map_err(invalid)?;
+            let other = against.ok_or(DENIED)?;
+            let before = rsim_cli::claims::run(STORE, &other, &a).map_err(query_error)?;
+            let after = rsim_cli::claims::run(STORE, &current, &a).map_err(query_error)?;
+            json_value(rsim_cli::diff::claim(&before, after))
+        }
+        "diffQuery" | "getPathDrawing" => {
+            let set = rsim_cli::args::mode(&args).map_err(query_error)?;
+            args.remove("mode");
+            if c.operation == "getPathDrawing" {
+                let answer = if set {
+                    commands::run_set(
+                        &rsim_cli::args::set_query(&args, &[]).map_err(query_error)?,
+                        &current,
+                    )
+                } else {
+                    commands::run(
+                        &rsim_cli::args::query(&args, &[]).map_err(query_error)?,
+                        &current,
+                    )
+                }
+                .map_err(query_error)?;
+                return json_value(rsim_cli::topology::drawing(STORE, &current, &answer));
+            }
+            let answer = |t: &Loaded| -> Result<AnswerJson> {
+                Ok(if set {
+                    commands::set(
+                        &rsim_cli::args::set_query(&args, &[]).map_err(query_error)?,
+                        t,
+                    )
+                    .map_err(query_error)?
+                    .answer
+                } else {
+                    commands::path(&rsim_cli::args::query(&args, &[]).map_err(query_error)?, t)
+                        .map_err(query_error)?
+                        .answer
+                })
+            };
+            let other = against.ok_or(DENIED)?;
+            json_value(rsim_cli::diff::query(
+                STORE,
+                reference,
+                &current.identity,
+                &other.identity,
+                &answer(&other)?,
+                &answer(&current)?,
+            ))
+        }
+        _ => Err(DENIED),
+    }
+}
+
+fn execute(
+    ready: &Ready,
+    graph: &StagedGraph,
+    c: Call,
+    rpc: Option<Value>,
+    user: Identity,
+    reference: Option<String>,
+) -> Result<Value> {
+    let name = c.operation.as_str();
+    if name == "getMe" {
+        return Ok(
+            json!({"name":user.name,"subject":access(&user).author,"source":user.source,
+            "tiers":user.tiers,"scopes":user.scopes,"allowed_tables":user.tables,"session":user.delegation.is_none()}),
+        );
+    }
+    if name == "listTopologies" || name == "getEntry" {
+        return json_value(ready.slots.status());
+    }
+    if name == "capabilities" {
+        return catalogue(&user, Tools::default().with_access(access(&user)));
+    }
+    let twin = checked(ready, graph, c.snapshot.as_deref())?;
+    let other = c
+        .against
+        .as_deref()
+        .map(|s| checked(ready, graph, Some(s)))
+        .transpose()?;
+    let tools = Tools::pinned(twin.clone(), access(&user));
+    let mut args = c.arguments.clone();
+    if name == "mcpMessage" {
+        let request = rpc.ok_or(DENIED)?;
+        let mut server = rsim_mcp::server::Server::without_handshake(tools);
+        let wire = serde_json::to_vec(&request).map_err(invalid)?;
+        let text = server.handle_line(&wire).ok_or(DENIED)?;
+        let mut data: Value = serde_json::from_str(&text).map_err(invalid)?;
+        let result = data
+            .get_mut("result")
+            .and_then(Value::as_object_mut)
+            .ok_or(DENIED)?;
+        result.insert("cacheScope".into(), "private".into());
+        result.insert("ttlMs".into(), 0.into());
+        return Ok(data);
+    }
+    if args.contains_key("scenario") || args.contains_key("draft") || args.contains_key("revision")
+    {
+        return Err(DENIED);
+    }
+    match name {
+        "getTwin" => Ok(
+            json!({"rsim_json":rsim_contract::json::VERSION,"kind":"twin","topology":STORE,"twin":twin.identity}),
+        ),
+        "getSourceLines" => {
+            let file = field(&args, "file")?;
+            let (first, last) =
+                rsim_cli::sources::parse_range(field(&args, "lines")?).map_err(query_error)?;
+            json_value(
+                rsim_cli::sources::lines(STORE, twin, file, first, last).map_err(query_error)?,
+            )
+        }
+        "listConfigSections" => json_value(
+            rsim_cli::config::sections(STORE, twin, field(&args, "device")?)
+                .map_err(query_error)?,
+        ),
+        "getConfigText" => {
+            let (first, last) = if let Some(lines) = args.get("lines").and_then(Value::as_str) {
+                rsim_cli::sources::parse_range(lines).map_err(query_error)?
+            } else {
+                (1, u32::MAX)
+            };
+            json_value(
+                rsim_cli::config::text(
+                    STORE,
+                    twin,
+                    field(&args, "device")?,
+                    field(&args, "section")?,
+                    first,
+                    last,
+                )
+                .map_err(query_error)?,
+            )
+        }
+        "getCoverage" => {
+            let mut fields = Vec::new();
+            for (key, value) in &args {
+                if !matches!(key.as_str(), "cursor" | "limit") {
+                    return Err(Error::InvalidQuery);
+                }
+                fields.push((
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string()),
+                ));
+            }
+            let request = Request {
+                query: fields,
+                ..Request::default()
+            };
+            json_value(crate::handler::coverage_report(STORE, twin, &request).map_err(invalid)?)
+        }
+        "diffTable" | "diffClaim" | "diffQuery" | "getPathDrawing" => comparison(
+            &c,
+            args,
+            reference.as_deref().unwrap_or_default(),
+            twin,
+            other,
+            &user,
+        ),
+        "summarizeTable" | "lpmTable" | "topTable" | "uniqueTable" => {
+            let verb = match name {
+                "summarizeTable" => "summarize",
+                "lpmTable" => "lpm",
+                "topTable" => "top",
+                _ => "unique",
+            };
+            args.insert("verb".into(), verb.into());
+            tool(&tools, "table_query", args)
+        }
+        _ => {
+            let entry = registry::OPERATIONS
+                .iter()
+                .find(|op| op.id == name)
+                .ok_or(DENIED)?;
+            let method = entry.tool.ok_or(DENIED)?;
+            tool(&tools, method, args)
+        }
+    }
+}
+
+impl Twins {
+    pub(crate) async fn operation(&self, permit: &QueryPermit, req: &Request) -> Result<Answer> {
+        let mut input = Invocation::parse(req)?;
+        if &input.target()? != permit.target() {
+            return Err(DENIED);
+        }
+        let grant = permit.target().requirements().ok_or(DENIED)?;
+        let mut call = input.call;
+        if grant.policy.proof == Proof::Unmask {
+            permit
+                .consume_configuration()
+                .await
+                .map_err(Error::Service)?;
+        }
+        if call.operation == "prepareUnmask" {
+            call.operation = "getConfigText".into();
+            let target = QueryTarget::operation(&call, false).map_err(Error::Service)?;
+            let digest = target
+                .resource(permit.lease())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            return Ok(Answer {
+                value: json!({"target":digest}),
+                reference: None,
+            });
+        }
+        if grant.policy.proof != Proof::None && grant.policy.proof != Proof::Unmask {
+            return Err(DENIED);
+        }
+        if matches!(
+            grant.policy.resource,
+            Resource::Inventory
+                | Resource::Workspace
+                | Resource::Integration
+                | Resource::Admin
+                | Resource::Draft
+                | Resource::Batch
+        ) || grant.policy.change != policy::Change::Read
+        {
+            return Err(DENIED);
+        }
+        let entry = self.output(permit)?.0;
+        let key = entry
+            .ready
+            .get()
+            .and_then(|r| r.references.as_ref())
+            .ok_or(Error::Service(Fault::Authority))?;
+        let mut link = Link::prepare(&mut call, permit, key)
+            .await
+            .map_err(Error::Service)?;
+        let identity = permit.identity().clone();
+        let reference = link.reference.clone();
+        let rpc = input.rpc.take();
+        let id = rpc
+            .as_ref()
+            .filter(|v| v["method"] == "tools/call")
+            .map(|v| v["id"].clone());
+        let mut value = self
+            .read(permit, move |ready, graph| {
+                execute(ready, graph, call, rpc, identity, reference)
+            })
+            .await?;
+        link.finish(permit, key).await.map_err(Error::Service)?;
+        entry.check()?;
+        if let Some(id) = id {
+            let text = serde_json::to_string(&value).map_err(invalid)?;
+            value = json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete",
+                "content":[{"type":"text","text":text}],"structuredContent":value,"isError":false}});
+            if let Some(reference) = &link.reference {
+                value["result"]["_meta"] = json!({"rsim/reference":reference});
+            }
+        }
+        Ok(Answer {
+            value,
+            reference: link.reference,
+        })
+    }
+}
+
+// Every member gets its own attribution, session check and audit reservation.
+// Authorize the complete set before starting even the first engine call.
+fn members(call: Call) -> Result<Vec<Request>> {
+    let list = call
+        .arguments
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(DENIED)?;
+    if list.len() > crate::handler::MAX_BATCH {
+        return Err(Error::Service(Fault::Oversize));
+    }
+    if list.is_empty() || call.arguments.len() != 1 {
+        return Err(DENIED);
+    }
+    list.iter()
+        .map(|item| {
+            let mut args = item.as_object().cloned().ok_or(DENIED)?;
+            let operation = match args
+                .remove("op")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .as_deref()
+            {
+                Some("table") => "queryTable",
+                Some("claim") => "runClaim",
+                Some("query") => {
+                    let mut query = args
+                        .remove("query")
+                        .and_then(|v| v.as_object().cloned())
+                        .ok_or(DENIED)?;
+                    if let Some(form) = args.remove("form") {
+                        query.insert("form".into(), form);
+                    }
+                    if !args.is_empty() {
+                        return Err(DENIED);
+                    }
+                    args = query;
+                    "createQuery"
+                }
+                _ => return Err(DENIED),
+            };
+            let member = Call {
+                operation: operation.to_string(),
+                snapshot: call.snapshot.clone(),
+                against: None,
+                arguments: args,
+            };
+            let body = serde_json::to_vec(&member).map_err(invalid)?;
+            Ok(Request {
+                method: "POST".to_string(),
+                path: "/v1/operations".to_string(),
+                body,
+                ..Request::default()
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn batch(
+    twins: &Twins,
+    outer: &QueryPermit,
+    db: &rsim_inventory::Db,
+    credential: Option<&str>,
+    req: &Request,
+    held: &mut Vec<rsim_inventory::installation::Release>,
+) -> Result<Answer> {
+    let invocation = Invocation::parse(req)?;
+    if invocation.call.operation != "runBatch" || &invocation.target()? != outer.target() {
+        return Err(DENIED);
+    }
+    let requests = members(invocation.call)?;
+    let mut granted = std::collections::VecDeque::new();
+    let result = async {
+        for member in &requests {
+            outer.check().map_err(Error::Service)?;
+            let target = target(member).map_err(Error::Service)?;
+            let permit = rsim_inventory::installation::authorize_query(
+                db,
+                outer.lease(),
+                credential,
+                target,
+            )
+            .await
+            .map_err(Error::Service)?;
+            let same = permit.identity() == outer.identity();
+            granted.push_back(permit);
+            if !same {
+                return Err(DENIED);
+            }
+        }
+        let mut items = Vec::with_capacity(requests.len());
+        let mut size = 0usize;
+        for member in &requests {
+            let permit = granted.front().ok_or(DENIED)?;
+            let answer = twins.operation(permit, member).await?;
+            size = size.saturating_add(serde_json::to_vec(&answer.value).map_err(invalid)?.len());
+            if size > 16 * 1024 * 1024 {
+                return Err(Error::Service(Fault::Oversize));
+            }
+            items.push(answer.value);
+        }
+        while let Some(permit) = granted.pop_front() {
+            held.push(permit.release(200).await.map_err(Error::Service)?);
+        }
+        Ok(Answer {
+            value: Value::Array(items),
+            reference: None,
+        })
+    }
+    .await;
+    let mut failed = false;
+    for permit in granted {
+        failed |= permit.interrupt().await.is_err();
+    }
+    if failed {
+        return Err(Error::Service(Fault::Audit));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn batch_binds_each_item_and_rejects_unmapped_ops() {
+        let mut c: Call = serde_json::from_value(
+            json!({"operation":"runBatch","snapshot":"cycle-0","arguments":{"items":[
+            {"op":"query","query":{"source.ip":"192.0.2.12"}},
+            {"op":"table","table":"fib"},{"op":"claim","claim":"x"}]}}),
+        )
+        .unwrap();
+        let requests = members(c.clone()).unwrap();
+        let requirements = requests
+            .iter()
+            .map(|r| target(r).unwrap().requirements().unwrap().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(requirements[1].tables, ["fib"]);
+        assert!(requirements[0].allows(true, |s| s == "rsim.twin.query", |_| false));
+        assert!(!requirements[2].allows(true, |s| s == "rsim.twin.query", |_| true));
+        c.arguments["items"][1]["op"] = "deleteUser".into();
+        assert!(members(c).is_err());
+    }
+}

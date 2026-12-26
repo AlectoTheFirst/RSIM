@@ -43,6 +43,8 @@ pub const RATE_PER_SECOND: f64 = 20.0;
 /// What a route needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
+    /// A missing binding always refuses the request.
+    Deny,
     /// No sign-in: the UI files, the probes, the sign-in and the setup.
     Open,
     /// A signed-in user, whatever the scopes.
@@ -59,6 +61,30 @@ pub enum Gate {
 /// template such as `{name}` matches as any other segment.
 pub fn gate(method: &str, segs: &[&str]) -> Gate {
     let method = method.to_ascii_uppercase();
+    match (method.as_str(), segs) {
+        ("GET", [] | ["index.html"] | ["assets", _] | ["fonts", _] | ["healthz"] | ["readyz"]) => {
+            return Gate::Open;
+        }
+        (
+            "GET",
+            [
+                "v1",
+                "auth",
+                "sso",
+                provider,
+                "login" | "callback" | "metadata",
+            ],
+        )
+        | ("POST", ["v1", "auth", "sso", provider, "acs"])
+            if !provider.is_empty() =>
+        {
+            return Gate::Open;
+        }
+        _ => (),
+    }
+    if rsim_contract::registry::policy::route(&method, segs).is_none() {
+        return Gate::Deny;
+    }
     match segs {
         [] | ["index.html"] | ["assets", _] | ["fonts", _] => Gate::Open,
         ["healthz"] | ["readyz"] => Gate::Open,
@@ -112,7 +138,7 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
         | ["v1", "twins", _, "sweep"] => Gate::Scope(SCOPE_WHATIF_READ),
         ["v1", "twins", _, "batch"] => Gate::SignedIn,
         ["v1", "twins", _, "queries", ..] => Gate::Scope(SCOPE_TWIN_QUERY),
-        _ => Gate::Scope(SCOPE_TWIN_QUERY),
+        _ => Gate::Deny,
     }
 }
 
@@ -324,8 +350,25 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
     };
     let g = gate(&req.method, segs);
     let client = client_addr(state, req);
-    let refuse = |actor: Option<&str>, p: Problem| -> Response {
-        let _ = inv.run(inv.db().refused(actor, &req.path, &client, &p.detail));
+    let refuse = |actor: &Principal, p: Problem| -> Response {
+        let identity = match actor.via {
+            Via::Session => format!("user:{}", actor.user_id),
+            Via::Token(id) => format!("user:{}:token:{id}", actor.user_id),
+        };
+        let resource = rsim_contract::registry::policy::route(&req.method, segs)
+            .map(|r| format!("{} {} ({})", r.method, r.path, r.operation))
+            .unwrap_or_else(|| "unmapped".to_string());
+        // The details here are fixed policy messages and required scopes.
+        // Persist the template, never the substituted resource or query.
+        if inv
+            .run(
+                inv.db()
+                    .refused(Some(&identity), &resource, &client, &p.detail),
+            )
+            .is_err()
+        {
+            return problem(503, "unavailable", "audit unavailable".into()).response();
+        }
         p.response()
     };
     let user = match presented(state, req) {
@@ -372,12 +415,13 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
         && !req.headers.contains_key("origin")
     {
         return Err(refuse(
-            Some(&u.name),
+            u,
             problem(403, "forbidden_origin", "no Origin header".into()),
         ));
     }
     let ok = match (g, &user) {
         (Gate::Open, _) => true,
+        (Gate::Deny, Some(_)) => false,
         (_, None) => {
             return Err(unauthorized("sign in, or give an API token").response());
         }
@@ -386,8 +430,22 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
         (Gate::Scope(s), Some(u)) => u.has(s),
         (Gate::AnyScope(list), Some(u)) => list.iter().any(|s| u.has(s)),
     };
+    let ok = ok
+        && match (
+            &user,
+            rsim_contract::registry::policy::route(&req.method, segs),
+        ) {
+            (Some(u), Some(r)) if g != Gate::Open => {
+                rsim_contract::registry::policy::operation(r.operation).is_some_and(|policy| {
+                    policy.allows(u.via == Via::Session, |scope| u.has(scope))
+                })
+            }
+            _ => true,
+        };
     if !ok {
-        let actor = user.as_ref().map(|u| u.name.as_str());
+        let Some(actor) = user.as_ref() else {
+            return Err(unauthorized("authentication required").response());
+        };
         let detail = match (g, &user) {
             (Gate::SessionScope(_), Some(u)) if u.via != Via::Session => {
                 "this route needs a browser session, not an API token".to_string()

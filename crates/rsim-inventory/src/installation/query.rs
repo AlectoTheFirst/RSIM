@@ -1,9 +1,12 @@
+mod private;
 use super::*;
 use crate::{
     audit::{self, Kind},
     custody::Purpose,
     lease::Lease,
 };
+pub use private::ReferenceKey;
+use rsim_contract::registry::policy::{self, Call, Requirements};
 use rustix::time::{DynamicClockId, clock_gettime_dynamic};
 use std::time::Duration;
 
@@ -12,6 +15,7 @@ use std::time::Duration;
 pub enum QueryAction {
     Status = 120,
     Point = 121,
+    Operation = 123,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -19,10 +23,48 @@ pub struct QueryTarget {
     action: QueryAction,
     snapshot: Option<String>,
     digest: [u8; 32],
+    requirements: Option<Requirements>,
 }
 
 impl QueryTarget {
     pub fn new(action: QueryAction, snapshot: Option<&str>, body: &[u8]) -> Result<Self> {
+        if action == QueryAction::Operation {
+            return Err(Error::Forbidden);
+        }
+        Self::make(action, snapshot, body, None)
+    }
+    pub fn operation(call: &Call, mcp: bool) -> Result<Self> {
+        let rules =
+            policy::requirements(&call.operation, &call.arguments, mcp).ok_or(Error::Forbidden)?;
+        let body = serde_json::to_vec(&(mcp, call)).map_err(|_| Error::Forbidden)?;
+        Self::make(
+            QueryAction::Operation,
+            call.snapshot.as_deref(),
+            &body,
+            Some(rules),
+        )
+    }
+    pub fn requirements(&self) -> Option<&Requirements> {
+        self.requirements.as_ref()
+    }
+    fn references(&self) -> bool {
+        self.requirements
+            .as_ref()
+            .is_some_and(|r| r.policy.is_reference())
+    }
+    fn permits(&self, user: &Identity, legacy: bool) -> bool {
+        match (self.action, &self.requirements) {
+            (QueryAction::Operation, Some(r)) => user.permits(r),
+            (QueryAction::Status | QueryAction::Point, None) => legacy,
+            _ => false,
+        }
+    }
+    fn make(
+        action: QueryAction,
+        snapshot: Option<&str>,
+        body: &[u8],
+        requirements: Option<Requirements>,
+    ) -> Result<Self> {
         if body.len() > 1_048_576 {
             return Err(Error::Oversize);
         }
@@ -41,6 +83,7 @@ impl QueryTarget {
             action,
             snapshot: snapshot.map(str::to_owned),
             digest,
+            requirements,
         })
     }
     pub fn action(&self) -> QueryAction {
@@ -48,6 +91,10 @@ impl QueryTarget {
     }
     pub fn snapshot(&self) -> Option<&str> {
         self.snapshot.as_deref()
+    }
+
+    pub fn resource(&self, lease: &Lease) -> [u8; 32] {
+        hash(&[&self.digest, &lease.tuple().publication.digest.0])
     }
     pub fn digest(&self) -> [u8; 32] {
         self.digest
@@ -75,6 +122,13 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub fn permits(&self, requirements: &Requirements) -> bool {
+        requirements.allows(
+            self.delegation.is_none(),
+            |scope| self.has(scope),
+            |table| self.allows(table),
+        )
+    }
     pub fn has(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
     }
@@ -193,7 +247,11 @@ async fn decide(
         Err(e) => return Err(e),
     };
     let subject = identity.as_ref().map_or([0; 16], |u| u.subject);
-    let allowed = valid && target.is_some() && credential.is_some();
+    let allowed = credential.is_some()
+        && identity
+            .as_ref()
+            .zip(target.as_ref())
+            .is_some_and(|(user, t)| t.permits(user, valid));
     let denied = if subject == [0; 16] {
         Error::MissingIdentity
     } else {
@@ -290,7 +348,7 @@ impl QueryPermit {
         )
         .await?;
         self.check()?;
-        if actor != self.identity || !allowed {
+        if actor != self.identity || !self.target.permits(&actor, allowed) {
             return Err(Error::Forbidden);
         }
         Ok(())
@@ -307,6 +365,51 @@ impl QueryPermit {
         Ok(())
     }
 
+    /// Claim the signed interactive approval before opening the source.
+    pub async fn consume_configuration(&self) -> Result<()> {
+        self.check()?;
+        if self.identity.delegation.is_some()
+            || !self
+                .target
+                .requirements()
+                .is_some_and(|r| r.policy.proof == policy::Proof::Unmask && !r.mcp)
+        {
+            return Err(Error::Forbidden);
+        }
+        let lease = &self.lease;
+        let mut client = connect(&self.db).await?;
+        let (active, encoded) = read(&client, lease.tuple()).await?;
+        if active != lease.tuple() {
+            return Err(Error::Authority);
+        }
+        let tx = bounded(&mut client).await?;
+        let reservation = self.receipt.reservation().ok_or(Error::Audit)?.operation();
+        let claimed: bool = tx
+            .query_one(
+                "SELECT public.consume_configuration($1::text::public.installation,
+            $2,$3,$4,$5,$6,$7,$8)",
+                &[
+                    &encoded,
+                    &&lease.lease_id()[..],
+                    &&lease.instance().0[..],
+                    &&lease.boot().0[..],
+                    &&lease.key().id[..],
+                    &(lease.key().version as i64),
+                    &&self.verifier[..],
+                    &&reservation.0[..],
+                ],
+            )
+            .await
+            .map_err(lost)?
+            .try_get(0)
+            .map_err(lost)?;
+        self.check()?;
+        tx.commit().await.map_err(lost)?;
+        if !claimed {
+            return Err(Error::Forbidden);
+        }
+        self.check()
+    }
     pub async fn interrupt(self) -> Result<()> {
         self.record(Kind::Interrupted, 0).await?;
         self.record(Kind::Failed, 0).await

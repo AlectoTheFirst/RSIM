@@ -533,6 +533,7 @@ fn security(g: crate::auth::Gate) -> Value {
     use crate::auth::Gate;
     match g {
         Gate::Open => json!([]),
+        Gate::Deny => json!([{"unavailable":[]}]),
         Gate::SessionScope(s) => json!([{"session": [s]}]),
         Gate::SignedIn => json!([{"session": []}, {"token": []}]),
         Gate::Scope(s) => json!([{"session": [s]}, {"token": [s]}]),
@@ -669,4 +670,52 @@ pub fn document() -> Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use rsim_contract::registry::policy;
+    #[test]
+    fn exact_method_and_policy_for_every_route() {
+        for entry in all_routes() {
+            let mut exact = policy::ROUTES.iter().filter(|p| {
+                p.method.eq_ignore_ascii_case(entry.method)
+                    && p.path == entry.path
+                    && p.openapi == entry.id
+            });
+            assert!(
+                exact.any(|r| policy::operation(r.operation).is_some()),
+                "{}",
+                entry.id
+            );
+            assert_ne!(
+                crate::auth::gate_of(entry),
+                crate::auth::Gate::Deny,
+                "{}",
+                entry.id
+            );
+        }
+        for r in policy::ROUTES.iter().filter(|r| !r.openapi.is_empty()) {
+            assert!(
+                all_routes().any(|e| r.method.eq_ignore_ascii_case(e.method)
+                    && r.path == e.path
+                    && r.openapi == e.id),
+                "{}",
+                r.operation
+            );
+        }
+        for (m, path) in [
+            ("GET", "/v1/unknown"),
+            ("POST", "/v1/admin/users"),
+            ("PUT", "/v1/auth/setup"),
+            ("GET", "/v1/twins/a/queries/s/unknown"),
+            ("GET", "/mcp"),
+        ] {
+            assert_eq!(
+                crate::auth::gate(m, &path[1..].split('/').collect::<Vec<_>>()),
+                crate::auth::Gate::Deny
+            );
+        }
+    }
 }

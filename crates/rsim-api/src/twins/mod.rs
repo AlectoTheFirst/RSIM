@@ -20,6 +20,7 @@ use tokio::sync::watch;
 #[cfg(test)]
 pub(crate) mod estate;
 mod gate;
+pub(crate) mod operations;
 pub(crate) mod slots;
 #[cfg(test)]
 mod tests;
@@ -87,7 +88,8 @@ pub struct Point {
 }
 
 pub(crate) struct Ready {
-    pub(crate) slots: Slots<Loaded>,
+    pub(crate) slots: Slots<Arc<Loaded>>,
+    references: Option<rsim_inventory::installation::ReferenceKey>,
     descriptor: rsim_store::codec::Digest,
     reopen: Box<dyn Fn() -> Result<StagedGraph> + Send + Sync>,
 }
@@ -101,10 +103,11 @@ impl Ready {
     ) -> Result<Self> {
         let graph = Arc::new(reopen()?);
         let slots = Slots::build(graph.snapshots().copied(), |snapshot| {
-            load(graph.clone(), snapshot.cycle)
+            load(graph.clone(), snapshot.cycle).map(Arc::new)
         })?;
         let ready = Self {
             slots,
+            references: None,
             descriptor: graph.descriptor().digest(),
             reopen: Box::new(reopen),
         };
@@ -253,10 +256,13 @@ impl Twins {
         let task = tokio::task::spawn_blocking(move || {
             let source = store.clone();
             let access = gate.clone();
-            Ready::build(
+            let references = rsim_inventory::installation::ReferenceKey::derive(gate.naming_key()?);
+            let mut ready = Ready::build(
                 move || gate.verify(&store).map_err(Error::from),
                 |graph, cycle| protected::load(source.clone(), graph, access.clone(), cycle),
-            )
+            )?;
+            ready.references = Some(references);
+            Ok::<_, Error>(ready)
         });
         let ready = tokio::select! {
             _ = entry.lease.cancelled() => return Err(Error::Service(Fault::Authority)),
@@ -365,7 +371,7 @@ impl Twins {
     }
 }
 
-impl Slots<Loaded> {
+impl<T: std::borrow::Borrow<Loaded>> Slots<T> {
     pub(crate) fn point(
         &self,
         graph: &StagedGraph,
@@ -376,11 +382,11 @@ impl Slots<Loaded> {
         if !graph
             .snapshots()
             .any(|(_, reference)| *reference == slot.manifest)
-            || slot.name != slot.value.identity.id
+            || slot.name != slot.value.borrow().identity.id
         {
             return Err(Error::Service(Fault::Integrity));
         }
-        let answer = commands::path(input, &slot.value).map_err(|e| match e.code {
+        let answer = commands::path(input, slot.value.borrow()).map_err(|e| match e.code {
             rsim_cli::ErrorCode::UnknownIngress | rsim_cli::ErrorCode::InvalidQuery => {
                 Error::InvalidQuery
             }
