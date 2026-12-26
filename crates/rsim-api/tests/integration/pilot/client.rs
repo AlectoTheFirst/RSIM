@@ -1,5 +1,7 @@
 //! Each request traverses the actual TLS listener, HTTP service and lease
 //! gate. The setup, login and logout calls cross the Unix identity channel.
+#[path = "renewal.rs"]
+mod renewal;
 use super::*;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1};

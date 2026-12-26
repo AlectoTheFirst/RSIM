@@ -197,6 +197,18 @@ impl Twins {
         }
     }
 
+    pub(crate) fn ready_for(&self, lease: &Lease) -> bool {
+        self.active.lock().ok().is_some_and(|active| {
+            active.as_ref().is_some_and(|entry| {
+                entry.ready.get().is_some()
+                    && entry.lease.lease_id() == lease.lease_id()
+                    && entry.lease.tuple() == lease.tuple()
+                    && entry.lease.key() == lease.key()
+                    && entry.check().is_ok()
+            })
+        })
+    }
+
     pub fn invalidate(&self) {
         self.retire(None);
     }

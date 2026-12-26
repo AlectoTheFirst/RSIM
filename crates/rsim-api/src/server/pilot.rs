@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
+    sync::{Notify, OwnedRwLockReadGuard, RwLock, watch},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -30,7 +30,7 @@ pub struct PilotService {
     pilot: Pilot,
     authority: UnixExchange,
     db: Db,
-    twins: Arc<Twins>,
+    twins: Arc<RwLock<Arc<Twins>>>,
     lease: watch::Receiver<Option<Lease>>,
     max_connections: usize,
 }
@@ -51,10 +51,88 @@ impl PilotService {
             pilot,
             authority,
             db,
-            twins,
+            twins: Arc::new(RwLock::new(twins)),
             lease,
             max_connections,
         })
+    }
+    /// Stage a new pair off the admission path. During a scheduled refresh
+    /// drain old requests, including their final audit writes, before changing
+    /// either the selected pair or the lease. A control-plane invalidation
+    /// always cancels the old lease without waiting for this lock.
+    pub async fn install_reader(
+        &self,
+        tx: &watch::Sender<Option<Lease>>,
+        journal: &rsim_inventory::authority::Journal,
+        prior: Option<&Lease>,
+        lease: &Lease,
+        next: Arc<Twins>,
+    ) -> Result<(), Fault> {
+        if !self.lease.same_channel(&tx.subscribe())
+            || lease.service() != "rsim_api"
+            || lease.key().purpose != Purpose::Store
+        {
+            return Err(Fault::Forbidden);
+        }
+        let mut current = self.twins.write().await;
+        if let Some(old) = prior {
+            old.check()?;
+            if !old.renewal_due()?
+                || old.lease_id() == lease.lease_id()
+                || old.tuple() != lease.tuple()
+                || old.key() != lease.key()
+                || old.instance() != lease.instance()
+                || old.boot() != lease.boot()
+                || old.service() != lease.service()
+                || !current.ready_for(old)
+            {
+                return Err(Fault::Authority);
+            }
+        }
+        if Arc::ptr_eq(&current, &next) || !next.ready_for(lease) || lease.renewal_due()? {
+            return Err(Fault::Authority);
+        }
+        rsim_inventory::witness::verify_authority(
+            &self.db,
+            journal,
+            lease.instance(),
+            lease.boot(),
+        )
+        .await?;
+        // Serialize the last check against an identity commit cancelling
+        // the selected lease. No async wait follows this check.
+        let installed = tx.send_if_modified(|published| {
+            if published.as_ref().map(Lease::lease_id) != prior.map(Lease::lease_id)
+                || prior.is_some_and(|old| !current.ready_for(old))
+                || !next.ready_for(lease)
+                || lease.renewal_due() != Ok(false)
+            {
+                return false;
+            }
+            *published = Some(lease.clone());
+            true
+        });
+        if !installed {
+            return Err(Fault::Authority);
+        }
+        let old = std::mem::replace(&mut *current, next);
+        drop(current);
+        old.invalidate();
+        if let Some(lease) = prior {
+            lease.cancel();
+        }
+        Ok(())
+    }
+
+    pub fn retire_reader(&self, tx: &watch::Sender<Option<Lease>>) {
+        if self.lease.same_channel(&tx.subscribe()) {
+            if let Some(old) = tx.send_replace(None) {
+                old.cancel();
+            }
+            if let Ok(held) = self.twins.try_read() {
+                held.invalidate();
+            }
+        }
     }
 }
 
@@ -70,6 +148,7 @@ fn boottime() -> io::Result<Duration> {
 }
 
 struct Active {
+    twins: OwnedRwLockReadGuard<Arc<Twins>>,
     selection: watch::Receiver<Option<Lease>>,
     lease: Lease,
 }
@@ -95,7 +174,7 @@ impl<'pilot> Gate<'pilot> {
         })
     }
 
-    fn activate(&self) -> Result<&Lease, Fault> {
+    fn activate(&self, twins: OwnedRwLockReadGuard<Arc<Twins>>) -> Result<&Active, Fault> {
         let mut selection = self.selection.clone();
         let lease = selection
             .borrow_and_update()
@@ -106,10 +185,14 @@ impl<'pilot> Gate<'pilot> {
         }
         lease.check()?;
         self.active
-            .set(Active { selection, lease })
+            .set(Active {
+                selection,
+                lease,
+                twins,
+            })
             .map_err(|_| Fault::Authority)?;
         self.check().map_err(|_| Fault::Authority)?;
-        self.active.get().map(|a| &a.lease).ok_or(Fault::Authority)
+        self.active.get().ok_or(Fault::Authority)
     }
 
     async fn cancelled(&self) {
@@ -267,20 +350,21 @@ async fn dispatch<'pilot>(
             // Identity commits change the authority tuple. Retire the selected
             // reader before acknowledging the change, so the very next request
             // cannot start on the old lease while the reader is refreshing.
-            let previous = service.lease.borrow().clone();
-            if let Some(lease) = previous {
+            let previous = service.lease.borrow();
+            if let Some(lease) = previous.as_ref() {
                 lease.cancel();
             }
         }
         return Ok(result.unwrap_or_else(refusal));
     }
-    let lease = match gate.activate() {
-        Ok(lease) => lease,
+    let reader = service.twins.clone().read_owned().await;
+    let active = match gate.activate(reader) {
+        Ok(active) => active,
         Err(error) => return Ok(refusal(error)),
     };
     let mut pending = match service
         .pilot
-        .query(&service.db, lease, &service.twins, request)
+        .query(&service.db, &active.lease, &active.twins, request)
         .await
     {
         Ok(reply) => reply,

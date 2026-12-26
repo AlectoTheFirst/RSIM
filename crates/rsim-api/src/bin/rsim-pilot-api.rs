@@ -53,7 +53,7 @@ mod live {
         endpoint: Endpoint,
         runtime: Runtime,
         watchdog: Arc<HostWatchdog>,
-        twins: Arc<Twins>,
+        service: Arc<PilotService>,
         tx: watch::Sender<Option<Lease>>,
         inventory: Option<tokio::net::UnixListener>,
     }
@@ -68,30 +68,58 @@ mod live {
                 return Ok(());
             }
             let boot = InstanceId(self.endpoint.boot);
+            let mut active = self.prepare(&journal, boot, None, stop).await?;
+            loop {
+                let next = active
+                    .run_pinned(async |current| {
+                        let result = self.read(current, &journal, boot, stop).await;
+                        if !matches!(result, Ok(Some(_))) {
+                            self.service.retire_reader(&self.tx);
+                        }
+                        result
+                    })
+                    .await?;
+                let Some(next) = next else {
+                    return Ok(());
+                };
+                active = next;
+            }
+        }
+
+        // Every replacement obtains all its own grants, verified provider
+        // material and durable pin. No old handle acquires a later deadline.
+        async fn prepare(
+            &self,
+            journal: &Journal,
+            boot: InstanceId,
+            prior: Option<&Lease>,
+            stop: &watch::Receiver<bool>,
+        ) -> Result<Live, Fault> {
             let live = self
                 .runtime
                 .open(
                     &self.db,
                     &self.db,
-                    &journal,
+                    journal,
                     self.watchdog.clone(),
                     boot,
                     PinKind::Read,
                 )
                 .await?;
-            live.run_pinned(async |live| {
-                let result = if *stop.borrow() {
-                    Ok(())
-                } else {
-                    self.read(live, &journal, boot, stop).await
-                };
-                if let Some(old) = self.tx.send_replace(None) {
-                    old.cancel();
-                }
-                self.twins.invalidate();
-                result
-            })
-            .await
+            let lease = live.pin.lease();
+            let fresh = Arc::new(Twins::default());
+            rsim_inventory::installation::expire_drafts(&self.db, lease).await?;
+            fresh
+                .preload(live.pin.clone(), live.store.clone(), live.access.clone())
+                .await
+                .map_err(lost)?;
+            if *stop.borrow() {
+                return Err(Fault::Authority);
+            }
+            self.service
+                .install_reader(&self.tx, journal, prior, lease, fresh)
+                .await?;
+            Ok(live)
         }
 
         async fn read(
@@ -100,26 +128,12 @@ mod live {
             journal: &Journal,
             boot: InstanceId,
             stop: &mut watch::Receiver<bool>,
-        ) -> Result<(), Fault> {
+        ) -> Result<Option<Live>, Fault> {
             let lease = live.pin.lease().clone();
-            rsim_inventory::installation::expire_drafts(&self.db, &lease).await?;
-            self.twins
-                .preload(live.pin.clone(), live.store.clone(), live.access.clone())
-                .await
-                .map_err(lost)?;
-            // A login, logout or publication may have committed while the
-            // graph was loading, when there was no selected lease to cancel.
-            rsim_inventory::witness::verify_authority(&self.db, journal, lease.instance(), boot)
-                .await?;
-            lease.check()?;
-            if *stop.borrow() {
-                return Ok(());
-            }
-            self.tx.send(Some(lease.clone())).map_err(lost)?;
             let mut next = tokio::time::Instant::now() + Duration::from_secs(1);
             while !lease.renewal_due()? {
                 tokio::select! {
-                    _=stop.changed()=>return Ok(()),
+                    _=stop.changed()=>return Ok(None),
                     _=lease.cancelled()=>return Err(Fault::Authority),
                     _=tokio::time::sleep_until(next)=>{},
                     peer=async{
@@ -144,11 +158,39 @@ mod live {
                 .await?;
                 lease.check()?;
             }
-            Ok(())
+            // The old pair may finish admitted requests while the replacement
+            // builds. Continue checking the primary and independent authority.
+            let supervisor = stop.clone();
+            let future = self.prepare(journal, boot, Some(&lease), &supervisor);
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.changed()=>{
+                        self.service.retire_reader(&self.tx);
+                        let _=future.await;
+                        return Ok(None);
+                    }
+                    _=lease.cancelled()=>{
+                        self.service.retire_reader(&self.tx);
+                        let _=future.await;
+                        return Err(Fault::Authority);
+                    }
+                    result=&mut future=>return result.map(Some),
+                    _=sleep(Duration::from_secs(1))=>{
+                        if rsim_inventory::witness::verify_authority(&self.db,journal,lease.instance(),boot).await.is_err(){
+                            self.service.retire_reader(&self.tx);
+                            let _=future.await;
+                            return Err(Fault::Authority);
+                        }
+                    }
+                }
+            }
         }
         async fn run(self, mut stop: watch::Receiver<bool>) -> Result<(), Fault> {
             loop {
                 let result = self.cycle(&mut stop).await;
+                self.service.retire_reader(&self.tx);
                 if *stop.borrow() {
                     return result;
                 }
@@ -199,27 +241,29 @@ mod live {
         })
         .map_err(lost)?;
         let (tx, rx) = watch::channel(None);
+        let service = Arc::new(
+            PilotService::new(
+                Pilot::new(&cfg.host, limits)?.with_recipients(recipients),
+                auth,
+                db.reopen(),
+                Arc::new(Twins::default()),
+                rx,
+                cfg.connections as usize,
+            )
+            .map_err(lost)?,
+        );
         let reader = Reader {
             runtime: Runtime::new(cfg.graph)?,
-            db: db.reopen(),
+            db,
             endpoint: cfg.endpoint,
             watchdog,
-            twins: Arc::new(Twins::default()),
+            service: service.clone(),
             inventory: cfg
                 .copy_inventory
                 .then(rsim_inventory::backup::channel::listen)
                 .transpose()?,
             tx,
         };
-        let service = PilotService::new(
-            Pilot::new(&cfg.host, limits)?.with_recipients(recipients),
-            auth,
-            db,
-            reader.twins.clone(),
-            rx,
-            cfg.connections as usize,
-        )
-        .map_err(lost)?;
         let tls = tls()?;
         let listener = TcpListener::bind(cfg.listen).await.map_err(lost)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(lost)?;
@@ -228,7 +272,7 @@ mod live {
         tokio::pin!(run);
         tokio::select! {
             result=&mut run=>return result,
-            result=serve_pilot(listener,tls,Arc::new(service))=>return result.map_err(lost),
+            result=serve_pilot(listener,tls,service)=>return result.map_err(lost),
             _=terminate.recv()=>{},
         }
         // Close admission and drop the connection set before retiring the
