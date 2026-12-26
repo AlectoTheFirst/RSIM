@@ -1,6 +1,8 @@
 // The sign-in, access scopes and API tokens as data.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ApiProblem, getMe, getSourceLines, getTwin, listTwins, onNewestRun, onReplaced, onUnauthorized, retryAfterSeconds, revokeToken, signIn } from "../src/api/client";
+import { ApiProblem, getMe, getSourceLines, getTwin, listTokens, listTwins, onNewestRun, onReplaced, onUnauthorized, retryAfterSeconds, revokeToken, signIn } from "../src/api/client";
+import { clearSession, currentSubject, keep, recall } from "../src/api/session";
+import { attempt, browser, challenge, discovery, json, subject, unavailable } from "./installedBrowser";
 import type { Me, TokenInfo } from "../src/api/types";
 import { navFor } from "../src/page/frame";
 import { viewOf, viewSearch } from "../src/page/url";
@@ -142,75 +144,98 @@ describe("the views Tokens and Settings in the URL", () => {
     expect(viewSearch("Settings", "t1")).toBe("?view=settings&twin=t1");
   });
 });
-
 describe("the requests", () => {
-  const real = globalThis.fetch;
+  let api: ReturnType<typeof browser>;
   let calls = 0;
-  const answer = (status: number, body: unknown, headers: Record<string, string> = {}) => {
-    globalThis.fetch = (async () =>
-      new Response(body === null ? null : JSON.stringify(body), {
-        status,
-        headers: { "content-type": "application/json", ...headers },
-      })) as typeof fetch;
-  };
   beforeEach(() => {
+    api = browser();
     calls = 0;
-    onUnauthorized(() => {
-      calls += 1;
-    });
+    onUnauthorized(() => { calls += 1; });
   });
   afterEach(() => {
-    globalThis.fetch = real;
     onUnauthorized(null);
+    onReplaced(null);
   });
 
-  it("calls the handler on a 401 of a view request", async () => {
-    answer(401, { code: "unauthorized", detail: "sign in, or give an API token" });
+  it("reports a refused view once and clears the current session", async () => {
+    await api.authenticate(["listTopologies"], ["rsim.twin.query"]);
+    keep("draft", "private");
+    api.reply(json({ code: "unauthorized", detail: "sign in, or give an API token" }, 401));
+    await expect(listTwins()).rejects.toMatchObject({ status: 401, code: "unavailable", detail: "Access unavailable." });
+    expect(currentSubject()).toBeNull();
+    expect(recall("draft")).toBeUndefined();
     await expect(listTwins()).rejects.toBeInstanceOf(ApiProblem);
+    expect(api.calls()).toEqual([{ operation: "listTopologies", arguments: {} }]);
     expect(calls).toBe(1);
   });
 
-  it("takes a 401 of the sign-in and of the user as an answer", async () => {
-    answer(401, { code: "sign_in_failed", detail: "the user name or the password is wrong" });
-    await expect(signIn("ada", "x")).rejects.toMatchObject({ status: 401, code: "sign_in_failed" });
-    await expect(getMe()).rejects.toMatchObject({ status: 401 });
+  it("ignores an old refusal after another user signs in", async () => {
+    await api.authenticate(["listTopologies"], ["rsim.twin.query"]);
+    let finish!: (response: Response) => void;
+    api.request.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const old = listTwins();
+    expect(api.calls()).toEqual([{ operation: "listTopologies", arguments: {} }]);
+    clearSession();
+    const next = browser();
+    const replacement = "04".repeat(16);
+    await next.authenticate(["listTopologies"], ["rsim.twin.query"], replacement);
+    keep("draft", "new session");
+    finish(json({ detail: "private" }, 401));
+    await expect(old).rejects.toMatchObject({ name: "AbortError" });
+    expect(currentSubject()).toBe(replacement);
+    expect(recall("draft")).toBe("new session");
+    expect(calls).toBe(0);
+  });
+
+  it("keeps a failed sign-in and anonymous discovery separate from losing a session", async () => {
+    const refusal = { code: "sign_in_failed", detail: "the user name or the password is wrong" };
+    api.reply(json(refusal, 401), json(refusal, 401));
+    const safe = { status: 401, code: "unavailable", detail: "Access unavailable." };
+    await expect(signIn("ada", "x")).rejects.toMatchObject(safe);
+    await expect(getMe()).rejects.toMatchObject(safe);
+    expect(api.posts()).toEqual([
+      { url: "/v1/auth/access", body: { intent: { operation: "login", account: "ada" }, password: "x" } },
+      { url: "/v1/operations", body: { operation: "getMe" } },
+    ]);
+    expect(calls).toBe(0);
+  });
+
+  it("answers the login challenge and discovers rights before permitting a view", async () => {
+    const intent = { operation: "login", account: "ada" };
+    api.reply(challenge(), json({ handle: "1".repeat(32) }), ...discovery(["listTopologies"], ["rsim.twin.query"]), json({ twins: [] }));
+    await expect(signIn("ada", "fixture")).resolves.toMatchObject({ subject, session: true });
+    await expect(listTwins()).resolves.toEqual([]);
+    expect(api.posts()).toEqual([
+      { url: "/v1/auth/access", body: { intent, password: "fixture" } },
+      { url: "/v1/auth/access", body: { intent, password: "fixture", response: { attempt } } },
+      { url: "/v1/operations", body: { operation: "getMe" } },
+      { url: "/v1/operations", body: { operation: "capabilities" } },
+      { url: "/v1/operations", body: { operation: "listTopologies", arguments: {} } },
+    ]);
     expect(calls).toBe(0);
   });
 
   it("reads the wait of a 429", async () => {
-    answer(429, { code: "too_many_sign_ins", detail: "too many failed sign-ins, wait 30 s" }, { "retry-after": "30" });
+    api.reply(json({ code: "too_many_sign_ins", detail: "too many failed sign-ins, wait 30 s" }, 429, { "retry-after": "30" }));
     await expect(signIn("ada", "x")).rejects.toMatchObject({ status: 429, retryAfter: 30 });
+    expect(api.posts()).toHaveLength(1);
   });
 
-  it("sends a request of a replaced run again on the newest run", async () => {
-    let replaced = 0;
-    onReplaced(() => {
-      replaced += 1;
-    });
-    const paths: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const path = String(input);
-      paths.push(path);
-      return path.startsWith("/v1/twins/snapshot-2026-11-22-140503")
-        ? new Response(JSON.stringify({ code: "snapshot_replaced", detail: "snapshot-2026-11-22-140503 is replaced by snapshot-2026-11-22-140505" }), {
-            status: 410,
-            headers: { "content-type": "application/problem+json" },
-          })
-        : new Response(JSON.stringify({ twin: { id: "snapshot-2026-11-22-140505" } }), { status: 200, headers: { "content-type": "application/json" } });
-    }) as typeof fetch;
-    try {
-      await expect(getTwin("snapshot-2026-11-22-140503")).resolves.toMatchObject({ twin: { id: "snapshot-2026-11-22-140505" } });
-      await expect(getSourceLines("snapshot-2026-11-22-140503", { file: "r1/config@ab", first_line: 1, last_line: 2 })).rejects.toMatchObject({
-        status: 410,
-        code: "snapshot_replaced",
-      });
-    } finally {
-      onReplaced(null);
-    }
-    expect(paths[0]).toBe("/v1/twins/snapshot-2026-11-22-140503");
-    expect(paths[1]).toBe("/v1/twins/store");
-    expect(paths.slice(2).every((p) => p.startsWith("/v1/twins/snapshot-2026-11-22-140503/sources"))).toBe(true);
-    expect(replaced).toBe(2);
+  it("notifies the user without silently switching snapshots or replaying a source request", async () => {
+    const snapshot = "snapshot-2026-11-22-140503";
+    const expired = { code: "snapshot_replaced", detail: snapshot + " is replaced by snapshot-2026-11-22-140505" };
+    const notifications: string[] = [];
+    onReplaced(id => notifications.push(id));
+    await api.authenticate(["getTwin", "getSourceLines"], ["rsim.twin.query", "rsim.twin.sources"]);
+    api.reply(json(expired, 410), json(expired, 410));
+    const problem = { status: 410, code: "unavailable", detail: unavailable };
+    await expect(getTwin(snapshot)).rejects.toMatchObject(problem);
+    await expect(getSourceLines(snapshot, { file: "r1/config@ab", first_line: 1, last_line: 2 })).rejects.toMatchObject(problem);
+    expect(api.calls()).toEqual([
+      { operation: "getTwin", snapshot, arguments: {} },
+      { operation: "getSourceLines", snapshot, arguments: { file: "r1/config@ab", lines: "1-2" } },
+    ]);
+    expect(notifications).toEqual([snapshot, snapshot]);
     expect(calls).toBe(0);
   });
 
@@ -235,8 +260,24 @@ describe("the requests", () => {
     expect(onNewestRun("/v1/twins/builtin.ecmp/tables")).toBeNull();
   });
 
-  it("takes a 204 of a revoke", async () => {
-    answer(204, null);
-    await expect(revokeToken(3)).resolves.toBeUndefined();
+  it("revokes only the selected token handle after confirmation and refreshes the session", async () => {
+    const handle = "c".repeat(32);
+    const intent = { operation: "revoke", handle };
+    const scopes = ["rsim.tokens.own"];
+    await api.authenticate(["listTokens"], scopes);
+    await expect(revokeToken(3)).rejects.toMatchObject({ status: 403 });
+    expect(api.posts()).toHaveLength(0);
+    api.reply(json({ tokens: [{ handle, label: "ci", subject }], next_offset: null }),
+      challenge(), json({ handle }), ...discovery(["listTokens"], scopes));
+    const tokens = await listTokens();
+    expect(tokens).toHaveLength(1);
+    await expect(revokeToken(tokens[0]!.id)).resolves.toBeUndefined();
+    expect(api.posts()).toEqual([
+      { url: "/v1/operations", body: { operation: "listTokens", arguments: {} } },
+      { url: "/v1/auth/access", body: { intent } },
+      { url: "/v1/auth/access", body: { intent, response: { attempt } } },
+      { url: "/v1/operations", body: { operation: "getMe" } },
+      { url: "/v1/operations", body: { operation: "capabilities" } },
+    ]);
   });
 });

@@ -6,10 +6,10 @@
   "description": "The browser UI of rsim, served by rsim-api.",
   "license": "Apache-2.0",
   "scripts": {
-    "api": "openapi-typescript ../crates/rsim-api/openapi.json --output src/api/schema.ts && node scripts/fields.mjs",
-    "api:check": "openapi-typescript ../crates/rsim-api/openapi.json --check --output src/api/schema.ts && node scripts/fields.mjs --check",
+    "api": "node scripts/installed.mjs && openapi-typescript ../crates/rsim-api/openapi.json --output src/api/schema.ts && node scripts/fields.mjs",
+    "api:check": "node scripts/installed.mjs --check && openapi-typescript ../crates/rsim-api/openapi.json --check --output src/api/schema.ts && node scripts/fields.mjs --check",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/installed.mjs --check && tsc --noEmit && vite build",
     "dev": "vite",
     "test": "vitest run"
   },

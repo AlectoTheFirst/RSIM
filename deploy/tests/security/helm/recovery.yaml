@@ -1,0 +1,31 @@
+# Synthetic render fixture. The image references do not resolve.
+installation: drill-a
+profile: development
+zone: recovery
+operation: verify
+storage:
+  node: drill-a-node
+  writerEpoch: 40
+  fencing: host-and-rwop
+evidence:
+  deployment: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  database: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  storage: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  network: sha256:4444444444444444444444444444444444444444444444444444444444444444
+  admission: sha256:5555555555555555555555555555555555555555555555555555555555555555
+database:
+  host: db-drill-a.example.invalid
+  address: 192.0.2.40
+  name: drill_a
+  major: 17
+  encryption: guest-luks2
+authority:
+  host: authority-drill-a.example.invalid
+  address: 192.0.2.41
+  port: 9443
+verifyService: 192.0.2.90
+images:
+  key-release: registry.example.invalid/rsim/key-release@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  restore: registry.example.invalid/rsim/restore@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  verify-api: registry.example.invalid/rsim/verify-api@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  verifier: registry.example.invalid/rsim/verifier@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff

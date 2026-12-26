@@ -8,9 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-arrow-array = "60.1.0"
+arrow-array = { version = "60.1.0", features = ["pool"] }
+arrow-buffer = { version = "60.1.0", features = ["pool"] }
+bytes = "1.12.2"
+rustix = { version = "1.1.6", features = ["process", "fs"] }
 arrow-schema = "60.1.0"
 arrow-select = "60.1.0"
+aws-lc-rs = "1.19.0"
+zeroize = "1.9.1"
 blake3 = { version = "1.8.7", features = ["pure"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 parquet = { version = "60.1.0", default-features = false, features = ["arrow", "snap"] }
@@ -20,6 +25,10 @@ serde_json = "1"
 [dev-dependencies]
 getrandom = "0.4.3"
 tempfile = "3"
+
+[[bin]]
+name = "rsim-table-decoder"
+path = "src/parts/decoder.rs"
 
 [lints]
 workspace = true

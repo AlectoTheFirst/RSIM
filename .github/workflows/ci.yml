@@ -57,22 +57,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:17.12
-        env:
-          POSTGRES_USER: rsim
-          POSTGRES_PASSWORD: rsim-test
-          POSTGRES_DB: rsim_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U rsim -d rsim_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      RSIM_TEST_DATABASE_URL: postgres://rsim:rsim-test@localhost:5432/rsim_test
+      RSIM_TEST_DATABASE_URL: postgres://rsim@127.0.0.1:55432/rsim_test
       # rsim-api embeds the built UI; a missing UI is a build error.
       RSIM_UI_REQUIRED: "1"
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
@@ -109,8 +95,83 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Lint the routing calibration workloads
         run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
+      - name: Start the isolated TLS database
+        run: |
+          if ! test -x /usr/lib/postgresql/17/bin/initdb; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-17
+          fi
+          PATH="/usr/lib/postgresql/17/bin:$PATH" bash deploy/tests/security/postgres.sh
+      - name: Verify the database permissions
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration security_b02_e05:: -- --ignored --nocapture | tee "$RUNNER_TEMP/role-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/role-test.log"
+      - name: Check the installed roles under the PostgreSQL fixture
+        run: |
+          set -euo pipefail
+          test -n "$RSIM_TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/installed-db.log"
+          cargo test --locked -p rsim-inventory --test integration -- \
+            security_b13_retention:: security_b19_ security_b20_ security_b21_ security_b23_ security_b26_ \
+            --include-ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q 'test result: ok. 10 passed; 0 failed; 0 ignored' "$log"
+          if grep -q 'skipped .*RSIM_TEST' "$log"; then exit 1; fi
+      - name: Verify audit delivery during a concurrent append
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration audit_idle::event_supersedes_idle_heartbeat -- --ignored --exact | tee "$RUNNER_TEMP/audit-idle-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/audit-idle-test.log"
+      - name: Recover a sign-out before and after commit
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration identity_repair:: -- --ignored --test-threads=1 --nocapture | tee "$RUNNER_TEMP/identity-repair.log"
+          grep -q 'test result: ok. 3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/identity-repair.log"
+      - name: Verify pilot approvals and replacement on an isolated database
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rsim-inventory --test integration pilot_controls::owner_approvals_and_replacement -- --ignored --exact | tee "$RUNNER_TEMP/pilot-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/pilot-test.log"
+      - name: Exercise protected collection with the installed decoder
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rsim-store --bin rsim-table-decoder
+          export RSIM_TEST_TABLE_DECODER="$PWD/target/debug/rsim-table-decoder"
+          test -x "$RSIM_TEST_TABLE_DECODER"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/deploy/tests/security/history.sh" \
+            cargo test --locked -p rsim-convert --lib -- --include-ignored
+          cargo test --locked -p rsim-collect --lib protected::tests::two_encrypted_cycles_with_real_tables -- --ignored | tee "$RUNNER_TEMP/collection-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/collection-test.log"
+          cargo test --locked -p rsim-api --lib twins::estate::cold_restart_ -- --ignored | tee "$RUNNER_TEMP/twin-test.log"
+          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/twin-test.log"
+          cargo test --locked -p rsim-api --lib recovery::copies:: -- --ignored --nocapture | tee "$RUNNER_TEMP/copies-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/copies-test.log"
+          cargo test --locked -p rsim-api --lib recovery::tests::restored_history_controls -- --ignored | tee "$RUNNER_TEMP/recovery-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/recovery-test.log"
+          cargo build --locked -p rsim-collect --example pilot_estate
+          export RSIM_TEST_PILOT_ESTATE="$PWD/target/debug/examples/pilot_estate"
+          cargo test --locked -p rsim-api --test integration pilot::client::renewal::uninterrupted_authenticated_reads_during_renewal -- --ignored --exact | tee "$RUNNER_TEMP/renewal-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/renewal-test.log"
+          cargo test --locked -p rsim-api --test integration pilot::client::relogin::stale_cookie_cannot_erase_the_new_login -- --ignored --exact | tee "$RUNNER_TEMP/relogin-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/relogin-test.log"
+          cargo test --locked -p rsim-api --test integration pilot::authenticated_cycles -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/cycles-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cycles-test.log"
+          cargo test --locked -p rsim-api --lib recovery::tests::authenticated_restore -- --ignored | tee "$RUNNER_TEMP/verification-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/verification-test.log"
+      - name: Rehearse sign-out, audit recovery and cold restore in isolated Compose
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export RSIM_TEST_BUNDLE="$RUNNER_TEMP/rsim-rehearsal"
+          export RSIM_TEST_BIN_DIR="${CARGO_TARGET_DIR:-"$PWD/target"}/debug"
+          bash deploy/tests/security/rehearsal/pack.sh "$RSIM_TEST_BUNDLE"
+          docker compose --env-file /dev/null -f deploy/tests/security/rehearsal/compose.yaml \
+            -p "rehearsal-${GITHUB_RUN_ID}" run --rm --no-deps -T exercise
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
+      - name: Stop the test database
+        if: always() && env.RSIM_TEST_PGDATA != ''
+        run: /usr/lib/postgresql/17/bin/pg_ctl -D "$RSIM_TEST_PGDATA" stop
       - name: Verify the EVPN packet path with one host per leaf
         env:
           RSIM_ROUTING_CASE: evpn
@@ -120,6 +181,10 @@ jobs:
           RSIM_ROUTING_VRFS: "1"
           RSIM_ROUTING_ROWS: "8"
         run: cargo bench --profile dev -p rsim-routing --locked --bench routing --features bgp-metrics
+      - name: Record Linux release dependency features
+        run: |
+          bash deploy/release/dependencies.sh > "$RUNNER_TEMP/rsim-installed-dependencies.txt"
+          sha256sum Cargo.lock ui/package-lock.json "$RUNNER_TEMP/rsim-installed-dependencies.txt"
       - name: No test helper crates in the product
         run: |
           if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then
@@ -193,17 +258,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --name rsim-builder --driver docker-container --use
-          cache_from=()
-          if [ -f /tmp/.buildx-cache/index.json ]; then
-            cache_from=(--cache-from "type=local,src=/tmp/.buildx-cache")
-          fi
-          docker buildx build -f Containerfile --target rsim --platform linux/amd64 \
-            --output type=cacheonly \
-            "${cache_from[@]}" \
-            --cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max" .
-          docker buildx build -f Containerfile --target rsim-collect --platform linux/amd64 \
-            --output type=cacheonly \
-            --cache-from "type=local,src=/tmp/.buildx-cache-new" .
+          python3 -B deploy/release/build.py check
           rm -rf /tmp/.buildx-cache
           mv /tmp/.buildx-cache-new /tmp/.buildx-cache
 
@@ -218,11 +273,29 @@ jobs:
       - name: Lint and render the chart with the Helm of the runner
         run: |
           helm version
+          helm lint --strict deploy/tests/security/rehearsal/helm
           chart=deploy/helm/rsim
           for instance in rsim rsim-dev rsim-demo; do
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
             helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
           done
+      - name: Check role isolation and refusal cases
+        run: |
+          ruby deploy/tests/security/helm/check.rb
+          ruby deploy/tests/security/pilot/check.rb
+          helm lint --strict deploy/helm/rsim-database -f deploy/helm/rsim-database/ci/live.yaml
+          ruby deploy/tests/security/pilot/primary.rb
+          ruby deploy/tests/security/pilot/admission.rb
+          ruby deploy/tests/security/pilot/services.rb
+          ruby deploy/tests/security/pilot/claims.rb
+          ruby deploy/tests/security/pilot/platform.rb
+          python3 -B deploy/tests/security/compose/check.py
+          python3 -B deploy/tests/security/compose/dependencies.py
+          python3 -B deploy/tests/security/pilot/copies_check.py
+          python3 -B deploy/tests/security/installed.py
+          python3 -B deploy/recovery/check.py
+          python3 -B deploy/tests/security/browser/check.py
+          bash deploy/tests/security/compose/tls.sh
 
   audit:
     needs: changes

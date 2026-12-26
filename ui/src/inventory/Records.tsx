@@ -86,12 +86,28 @@ function CollectButton(props: { run: () => Promise<string[]>; refuse: Refuse; on
 }
 
 /** The button that requests a new SSH host key pin of a device. */
-function ReplacePinButton(props: { device: string; refuse: Refuse }) {
-  const { busy, press } = useReplacePin(props.device, props.refuse);
+function ReplacePinButton(props: { device: string; pin: SshPin; refuse: Refuse }) {
+  const { busy, press, receipt } = useReplacePin(props.device, props.refuse, props.pin);
+  const [open, setOpen] = useState(false);
+  const [reviewed, setReviewed] = useState("");
+  if (!open) return <button type="button" onClick={() => setOpen(true)}>Replace the pin</button>;
   return (
-    <button type="button" onClick={() => void press()} disabled={busy}>
-      Replace the pin
-    </button>
+    <div class="auth-form">
+      <p class="t-label">Current fingerprint for {props.device}</p>
+      <code class="token-text">{props.pin.fingerprint}</code>
+      {receipt ? <>
+        <p>Awaiting an independent administrator. Give them this confirmation request and the approved stage record. The current pin remains in force.</p>
+        <textarea readOnly aria-label="Confirmation request" rows={6} value={receipt} />
+      </> : <>
+        <label class="t-label" for="staged-policy">Staged SSH policy for this device</label>
+        <textarea id="staged-policy" rows={6} autoComplete="off" spellcheck={false} maxLength={4096}
+          value={reviewed} disabled={busy} onInput={e=>setReviewed(e.currentTarget.value)} />
+        <button type="button" disabled={busy || !reviewed.trim()} onClick={()=>void press(reviewed)}>Request review</button>
+      </>}
+      <button type="button" disabled={busy} onClick={()=>{setReviewed(""); setOpen(false);}}>
+        {receipt ? "Close" : "Cancel"}
+      </button>
+    </div>
   );
 }
 
@@ -173,8 +189,8 @@ export function DevicePanel(props: {
             {canWrite ? "Cancel" : "Close"}
           </button>
           {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
-          {showsReplacePin(props.canReplacePin ?? true, props.pin) ? <ReplacePinButton device={stored.name} refuse={props.refuse} /> : null}
-          {showsImportSites(canWrite, props.resolved) ? <ImportSitesButton device={stored.name} refuse={props.refuse} /> : null}
+          {showsReplacePin(props.canReplacePin ?? true, props.pin) ? <ReplacePinButton key={stored.name} device={stored.name} pin={props.pin!} refuse={props.refuse} /> : null}
+          {showsImportSites(canWrite, canCollect, props.resolved) ? <ImportSitesButton device={stored.name} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton

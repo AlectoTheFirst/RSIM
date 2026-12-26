@@ -227,3 +227,26 @@ pub async fn seed(store: Store, folder: &Path) -> Result<Vec<CycleReport>, Strin
     }
     Ok(reports)
 }
+
+/// Prepare only the recorded transport. The protected scheduler retains
+/// ownership of claims, source selection, capture and publication.
+pub fn recorded(
+    folder: &Path,
+    cycle: usize,
+    inventory: &[Device],
+) -> Result<Arc<FakeTransport>, String> {
+    let available = cycles(folder)?;
+    if cycle == 0 || cycle > available.len() {
+        return Err("unknown recorded cycle".into());
+    }
+    let mut files = BTreeMap::new();
+    for dir in &available[..cycle] {
+        overlay(dir, &mut files)?;
+    }
+    let fake = Arc::new(FakeTransport::new(Duration::ZERO));
+    fake.reply_else(TransportError::NotFound("no reply is recorded".into()));
+    for d in inventory {
+        load(&fake, &d.id, &files)?;
+    }
+    Ok(fake)
+}

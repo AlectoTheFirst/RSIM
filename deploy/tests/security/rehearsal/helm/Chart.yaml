@@ -1,0 +1,5 @@
+apiVersion: v2
+name: rsim-rehearsal
+description: Disposable PostgreSQL and signed recovery fixture
+type: application
+version: 0.1.0

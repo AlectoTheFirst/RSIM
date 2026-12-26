@@ -1000,10 +1000,46 @@ pub enum Input {
     },
 }
 
+/// The snapshot reader resolves only the sections and table ranges of
+/// the selected snapshot. A device can span multiple batches in row order.
+pub trait SnapshotReader: Send + Sync {
+    /// Check the snapshot before reusing data already held in memory.
+    fn check(&self) -> Result<(), StoreError>;
+    fn read_blob(&self, name: &Hash) -> Result<Vec<u8>, StoreError>;
+    fn read_table_of(
+        &self,
+        snapshot: &Snapshot,
+        table: &rsim_store::TableSchema,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<(String, arrow_array::RecordBatch)>, StoreError>;
+}
+
+impl SnapshotReader for Store {
+    fn check(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn read_blob(&self, name: &Hash) -> Result<Vec<u8>, StoreError> {
+        Store::read_blob(self, name)
+    }
+
+    fn read_table_of(
+        &self,
+        snapshot: &Snapshot,
+        table: &rsim_store::TableSchema,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<(String, arrow_array::RecordBatch)>, StoreError> {
+        Store::read_table_of(self, snapshot, table, keep)
+    }
+}
+
 /// Reads the inputs of the devices of a snapshot. A device with other
 /// names also gives an [`Input::Names`], and a device with an HA setting
 /// other than `none` an [`Input::Ha`].
-pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
+pub fn inputs(
+    store: &dyn SnapshotReader,
+    snap: &Snapshot,
+) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
@@ -1280,7 +1316,7 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
 /// Reads the BGP session sections of each router and switch of a
 /// snapshot, with the status of each section.
 pub fn session_inputs(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, SessionSections>, StoreError> {
     let mut out = BTreeMap::new();
@@ -1338,7 +1374,7 @@ pub fn session_inputs(
 }
 
 /// Builds the twin of the devices of a snapshot.
-pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
+pub fn build(store: &dyn SnapshotReader, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
         let (inputs, skipped, sessions) = read(store, snap)?;
         let mut e = assemble_with(inputs, &sessions);
@@ -1353,7 +1389,7 @@ pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
 /// Builds the twin of a scenario on a snapshot: the snapshot with the
 /// layers in order. With no layer, it is the twin of [`build`].
 pub fn build_scenario(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
     layers: &[Layer],
 ) -> Result<Estate, ScenarioError> {
@@ -1369,7 +1405,7 @@ fn positions(layers: &[Layer]) -> Vec<String> {
 /// [`build_scenario`] with the label of each layer for the files of its
 /// spans. The labels are unique.
 pub fn build_scenario_as(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
     layers: &[Layer],
     labels: &[String],
@@ -1390,7 +1426,7 @@ pub fn build_scenario_as(
 /// The inputs of the devices of a snapshot with their OSPF databases, the
 /// devices that are not lowered, and the BGP session sections.
 #[allow(clippy::type_complexity)]
-fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
+fn read(store: &dyn SnapshotReader, snap: &Snapshot) -> Result<Read, StoreError> {
     let (mut inputs, skipped) = inputs(store, snap)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
     for i in &mut inputs {
@@ -1652,7 +1688,7 @@ impl BaseParts {
 
 /// Builds the base of the scenarios of a snapshot. `twin` is the twin of
 /// [`build`] on the snapshot.
-pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
+pub fn base(store: &dyn SnapshotReader, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
         let (inputs, skipped, sessions) = read(store, snap)?;
         let mut base = assemble_base(inputs.clone(), &sessions, twin);
@@ -1713,7 +1749,7 @@ pub fn assemble_base(
 pub fn build_scenario_on(
     base: &Base,
     twin: &Twin,
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
     layers: &[Layer],
     labels: Option<&[String]>,

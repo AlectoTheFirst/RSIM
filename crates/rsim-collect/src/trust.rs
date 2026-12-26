@@ -142,6 +142,7 @@ pub enum PinPolicy {
 /// are ignored.
 #[derive(Debug)]
 pub struct TrustStore {
+    sealed: bool,
     policy: PinPolicy,
     path: Option<PathBuf>,
     pins: Mutex<BTreeMap<(PinKind, String), String>>,
@@ -151,9 +152,23 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
+    /// The approved set is immutable for a collection. The next revision
+    /// starts with an independently authorized, complete set.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn approved(pins: BTreeMap<(PinKind, String), String>) -> Self {
+        Self {
+            sealed: true,
+            policy: PinPolicy::Strict,
+            path: None,
+            pins: Mutex::new(pins),
+            replaced: Mutex::new(BTreeSet::new()),
+        }
+    }
+
     /// A trust store in memory.
     pub fn memory(policy: PinPolicy) -> TrustStore {
         TrustStore {
+            sealed: false,
             policy,
             path: None,
             pins: Mutex::new(BTreeMap::new()),
@@ -170,6 +185,7 @@ impl TrustStore {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let store = TrustStore {
+            sealed: false,
             policy,
             path: Some(path.to_path_buf()),
             pins: Mutex::new(parse(&text).map_err(|e| format!("{}: {e}", path.display()))?),
@@ -180,6 +196,9 @@ impl TrustStore {
 
     /// Pins a key. An earlier pin of the same kind and address is replaced.
     pub fn pin(&self, kind: PinKind, address: &str, key: &str) {
+        if self.sealed {
+            return;
+        }
         self.lock()
             .insert((kind, address.to_string()), key.to_string());
     }
@@ -199,6 +218,9 @@ impl TrustStore {
     /// the address had a pin. After an error of the file write, the pin
     /// stays.
     pub fn replace(&self, kind: PinKind, address: &str) -> Result<bool, String> {
+        if self.sealed {
+            return Err("a signed trust revision is required".into());
+        }
         let mut pins = self.lock();
         let id = (kind, address.to_string());
         let old = pins.remove(&id);
@@ -241,6 +263,7 @@ impl TrustStore {
         let mut replaced = self.replaced.lock().expect("the lock is not poisoned");
         match pins.get(&id) {
             Some(pin) if pin == key => Ok(()),
+            _ if self.sealed => Err("device identity is not approved".into()),
             Some(pin) => Err(format!(
                 "the {} key of {address} is {key}, and the pin is {pin}",
                 kind.name()

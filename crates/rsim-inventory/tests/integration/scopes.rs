@@ -107,7 +107,7 @@ async fn a_tier_gives_the_scope_config_only_when_its_scopes_hold_it() {
 }
 
 #[tokio::test]
-async fn a_token_gives_the_scope_config_only_when_its_scopes_hold_it() {
+async fn configuration_access_requires_a_session_even_for_admins() {
     let Some((db, admin)) = with_admin("scope_config_token").await else {
         return;
     };
@@ -117,16 +117,14 @@ async fn a_token_gives_the_scope_config_only_when_its_scopes_hold_it() {
     let p = db.api_token(&hash).await.unwrap().unwrap();
     assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES]);
 
-    let hash = token(
+    let refused = token(
         &db,
         &admin,
         "config",
         &[SCOPE_TWIN_SOURCES, SCOPE_TWIN_CONFIG],
     )
-    .await
-    .unwrap();
-    let p = db.api_token(&hash).await.unwrap().unwrap();
-    assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES, SCOPE_TWIN_CONFIG]);
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 
     let assessor = user(&db, "assessor", TIER_CHANGE_ASSESSOR).await;
     assert!(!assessor.has(SCOPE_TWIN_CONFIG));
@@ -144,9 +142,9 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
         return;
     };
     let schema = format!("t_scope_config_migration_{}", std::process::id());
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
     let mut config: tokio_postgres::Config = url.parse().unwrap();
-    let (admin, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let admin = super::tls_client(config.clone(), &ca).await;
     admin
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
@@ -154,8 +152,7 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
         .await
         .unwrap();
     config.options(format!("-c search_path={schema}"));
-    let (old, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
+    let old = super::tls_client(config.clone(), &ca).await;
     old.batch_execute(
         "CREATE TABLE schema_migrations (
              version integer PRIMARY KEY,
@@ -186,7 +183,7 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
     .await
     .unwrap();
 
-    let db = Db::with_config(config, None).unwrap();
+    let db = Db::with_config(config, Some(&ca)).unwrap();
     assert!(db.migrate().await.unwrap().contains(&15));
     let tiers = db.tiers().await.unwrap();
     let holders: Vec<&str> = tiers
@@ -205,6 +202,17 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
     }
     let ops = tiers.iter().find(|t| t.name == "ops").unwrap();
     assert_eq!(ops.scopes, [SCOPE_TWIN_QUERY, SCOPE_TWIN_SOURCES]);
-    let p = db.api_token(&[0xab; 32]).await.unwrap().unwrap();
-    assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES, SCOPE_ADMIN]);
+    assert!(db.api_token(&[0xab; 32]).await.unwrap().is_none());
+    let retired = old
+        .query_one(
+            "SELECT scopes, revoked FROM api_tokens WHERE name = 'old'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retired.get::<_, Vec<String>>(0),
+        [SCOPE_TWIN_SOURCES, SCOPE_ADMIN]
+    );
+    assert!(retired.get::<_, bool>(1));
 }

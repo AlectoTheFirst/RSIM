@@ -2,14 +2,15 @@
 // the list of the paths or of the parts, the ladder of the selected path
 // and the step panel.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getQueryDiff, stepUrl, tableRows } from "../api/client";
+import { ApiProblem, getInventory, getQueryDiff, tableRows } from "../api/client";
 import type { Answer, PathAnswer, SetAnswer, SourceText, Span } from "../api/types";
 import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
 import { Panel } from "../page/Panel";
 import { LEVELS, QueryBar } from "../page/Parts";
 import { Pill, type PillTone } from "../page/Pill";
-import { type Fields, explainReplay, fieldsOf, queryMode, rsimCommand, traceFields } from "../page/query";
+import type { Fields } from "../page/query";
+import { keep, recall } from "../api/session";
 import { Segmented } from "../page/Segmented";
 import { keyForElement, keyPlace } from "../tables/model";
 import { SIZE } from "../theme";
@@ -77,24 +78,8 @@ function cleanFields(f: Fields): Fields {
   return out;
 }
 
-function loadRecent(): RecentQuery[] {
-  try {
-    const raw = sessionStorage.getItem(RECENT_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as RecentQuery[];
-    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.key === "string" && x.fields && typeof x.fields === "object") : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecent(list: RecentQuery[]): void {
-  try {
-    sessionStorage.setItem(RECENT_KEY, JSON.stringify(list));
-  } catch {
-    // Session storage is unavailable.
-  }
-}
+function loadRecent(): RecentQuery[] { return recall<RecentQuery[]>(RECENT_KEY) ?? []; }
+function saveRecent(list: RecentQuery[]) { keep(RECENT_KEY,list); }
 
 function formatRecent(f: Fields): { src: string; dst: string; proto: string } {
   const src = f["source.ip"] ? (f["source.port"] ? `${f["source.ip"]}:${f["source.port"]}` : f["source.ip"]) : "";
@@ -620,18 +605,17 @@ export function TraceView(props: {
   }
 
   const copyExplain = (row: StepRow) => {
-    const st = row.steps[row.steps.length - 1]!;
     if (!result) return;
-    // The step of an answer opens through the query type of its query.
-    const sent = fieldsOf(result.out.query as unknown as Record<string, unknown>);
-    copy(explainReplay(setMode ? "set" : "path", result.twin, sent, row.path.branch, st.index, row.path.replyOf, resultDown), "rsim explain command");
+    const step = row.steps[row.steps.length-1]!;
+    copy(JSON.stringify({ operation:"getStep", arguments:{ reference:result.qid, branch:row.path.branch,
+      step:step.index, reply_of:row.path.replyOf ?? undefined } }), "rsim invoke input");
   };
-  const copyUrl = (row: StepRow) => {
-    if (!result) return;
-    const st = row.steps[row.steps.length - 1]!;
-    copy(new URL(stepUrl(result.twin, result.qid, row.path.branch, st.index, row.path.replyOf, resultDown), window.location.href).href, "step URL");
+  const copyUrl = () => {
+    if (result && /^[A-Za-z0-9_-]{32}$/.test(result.qid)) copy(location.origin + "/#q=" + result.qid,"private query link");
   };
-  const copyCommand = () => copy(rsimCommand(queryMode(fields), twin, traceFields(fields), props.down ?? []), "rsim command");
+  const copyCommand = () => {
+    if (result) copy(JSON.stringify({operation:"getQuery",arguments:{reference:result.qid}}),"rsim invoke input");
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

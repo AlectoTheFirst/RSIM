@@ -1,0 +1,43 @@
+# Synthetic render fixture. The image references do not resolve.
+installation: install-c
+profile: demo
+pilot: true
+zone: live
+operation: serve
+storage:
+  node: install-c-node
+  writerEpoch: 30
+  fencing: host-and-rwop
+evidence:
+  deployment: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  database: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  storage: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  network: sha256:4444444444444444444444444444444444444444444444444444444444444444
+  admission: sha256:5555555555555555555555555555555555555555555555555555555555555555
+database:
+  host: primary.pilot-db.svc.cluster.local
+  address: 192.0.2.30
+  name: install_c
+  major: 17
+  namespace: pilot-db
+  release: primary
+authority:
+  host: authority-install-c.example.invalid
+  address: 192.0.2.31
+  port: 9443
+audit:
+  host: audit-install-c.example.invalid
+  address: 192.0.2.32
+  port: 443
+apiProxy: 192.0.2.33
+images:
+  api: registry.example.invalid/rsim/api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  audit: registry.example.invalid/rsim/audit@sha256:3333333333333333333333333333333333333333333333333333333333333333
+  webhook: registry.example.invalid/rsim/webhook@sha256:4444444444444444444444444444444444444444444444444444444444444444
+  migrator: registry.example.invalid/rsim/migrator@sha256:5555555555555555555555555555555555555555555555555555555555555555
+  grant-admin: registry.example.invalid/rsim/grant-admin@sha256:6666666666666666666666666666666666666666666666666666666666666666
+  backup: registry.example.invalid/rsim/backup@sha256:7777777777777777777777777777777777777777777777777777777777777777
+  git: registry.example.invalid/rsim/git@sha256:8888888888888888888888888888888888888888888888888888888888888888
+  prune: registry.example.invalid/rsim/prune@sha256:9999999999999999999999999999999999999999999999999999999999999999
+  rotation: registry.example.invalid/rsim/rotation@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  demo-seed: registry.example.invalid/rsim/demo-seed@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

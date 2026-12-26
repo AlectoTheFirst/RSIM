@@ -1,92 +1,32 @@
 ---
 title: REST API
-description: HTTP resources, Streamable HTTP MCP transport, snapshot reloads and authentication in rsim-api.
+description: Authenticate to the installed rsim API and submit requests over HTTPS.
 ---
 
-`rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, drafts, GitHub sources, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`, rendered in the [REST API reference](/RSIM/rsim/api-reference/).
+Use the [installed API reference](/RSIM/rsim/api-reference/). The schema comes from `crates/rsim-api/installed.openapi.json`. Send an exact approved origin and a JSON body. Every installation requires enrollment and authenticated access, including connections from the local machine.
 
-```sh
-cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
-```
+## Sign in
 
-## Resources
+Use the trusted site origin. An empty site accepts an enrollment proof at `POST /v1/auth/setup`. The first administrator completes enrollment once. Use `POST /v1/auth/login` for local sign-in and `POST /v1/auth/access` for challenges and account operations. Enterprise administrators register two independent authenticators with user verification. Some actions also require an offline owner signature. An expired or previously consumed challenge requires a new request.
 
-For a topology view, use singular query keys and comma-separated lists, as in `GET /v1/twins/store/topology?device=leaf1,leaf2&layer=physical`. If any device name is unknown, the request returns HTTP 422 with `invalid_filter`. An unsupported query key such as `devices` returns HTTP 422 with `invalid_query`. The [MCP tool](/RSIM/rsim/mcp/#tools) uses plural array arguments.
+The federation start and callback endpoints use the configured issuer and signed assertions. A verified identity removal invalidates current rights. If upstream evidence expires, protected operations stop until fresh evidence is available. Keep a local recovery identity independent of federation.
 
-Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
+The browser uses the secure, HTTP-only `__Host-rsim_session` cookie. API clients use a short-lived bearer token. After the first successful operation, send the returned `X-Rsim-Context` value on subsequent calls in that session. Discard old responses on a context change. End the session with `POST /v1/auth/logout`. Do not retry a mutation automatically after losing its response.
 
-Query URLs include the canonical query up to 1,024 bytes. For longer queries the URL contains a hash. With `--inventory`, the server stores the query arguments in PostgreSQL before returning the URL. The URL survives a restart with the same database while the twin remains available. A standalone server keeps long queries in memory until restart.
+## Operations
 
-The server keeps up to 64 MiB of long query text. It removes the oldest entries first. Submitting the same query again does not refresh its position. An expired identifier returns HTTP 404 (`no_such_query`). Resubmit the request body to restore the URL.
-
-The `devices` table lists affected section names in `failed_sections`. A fresh section can still be unreadable. The device has partial coverage and its collection record in `list_devices` identifies such sections as `unread`. These records omit collector and parser messages. For a rule with missing members, inspect the trace step's `reason.code`, `reason.detail` and `provenance`. A missing group can leave `match_unknown` on only the packets that reach it. An unsupported match option gives `unhandled_stanza` and the detail identifies both causes if they coincide.
-
-| Resource | Request |
-|---|---|
-| The twin list and reload status | `GET /v1/twins` |
-| The table catalog | `GET /v1/tables` |
-| The rows of a table | `GET /v1/twins/store/tables/fib/rows?device=<device>&vrf=<vrf>` |
-| A route lookup | `GET /v1/twins/store/tables/fib/lpm?device=<device>&address=<address>` |
-| A table export | `GET /v1/twins/store/tables/<table>/export?format=csv\|parquet` |
-| A table difference | `GET /v1/twins/store/tables/<table>/diff?against=<twin>` |
-| A search across all tables | `GET /v1/twins/store/search?q=<text>` |
-| The topology graph | `GET /v1/twins/store/topology` |
-| A query | `POST /v1/twins/store/queries` with a JSON object. The 303 response gives the query URL in `Location`. |
-| The answer | `GET` the query resource, with `?form=summary`, `steps` or `full` |
-| A query difference | `GET <query resource>/diff?against=<twin>` |
-| The claim catalog | `GET /v1/claims` |
-| A claim on the twin or on a query | `GET /v1/twins/store/claims/<claim>` or `GET <query resource>/claims/no-unknown` |
-| A claim difference | `GET /v1/twins/store/claims/<claim>/diff?against=<twin>` |
-| Named scenarios and layers | `GET /v1/scenarios`, `POST /v1/scenarios`, `GET /v1/scenarios/<name>`, `POST /v1/scenarios/<name>/layers`, plus `PATCH` (the base, the description, the suites and the name), `DELETE`, `clone` and `revert` |
-| The export and the import of a scenario | `GET /v1/scenarios/<name>/export?format=spec\|file` and `POST /v1/scenarios/import` |
-| Drafts | `GET /v1/drafts`, `POST /v1/drafts`, `GET /v1/drafts/<draft>`, `POST /v1/drafts/<draft>/layers`, plus `PATCH`, `DELETE`, `revert`, `export` and `POST /v1/drafts/<draft>/promote` |
-| GitHub sources | `GET /v1/github-sources`, `PUT` and `DELETE /v1/github-sources/<slug>`, and `POST /v1/github-sources/<slug>/sync` (with `--inventory`) |
-| The GitHub webhook of a source | `POST /v1/webhooks/github/<slug>` with the header `X-Hub-Signature-256` |
-| Guardrail suites | `GET /v1/suites`, `PUT` and `DELETE /v1/suites/<suite>` (with `--inventory` and no `--suites`), and `GET /v1/twins/store/suites/<suite>` |
-| An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
-| A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
-| Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
-
-The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. The twin of a named scenario or of a draft uses `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
-
-## Submit a query
-
-The URL selects the twin. Omit `mode` or use `"mode": "path"` for one packet. For a set, send `"mode": "set"`. For example, post this body to `/v1/twins/store/queries` to trace TCP traffic from a prefix to one address.
+Send `POST /v1/operations` with the operation ID and its arguments. The installed schema lists the accepted IDs. A request can also select a `snapshot` or a second snapshot in `against`.
 
 ```json
-{
-  "mode": "set",
-  "source.ip": "198.51.100.0/24",
-  "destination.ip": "203.0.113.10",
-  "network.transport": "tcp",
-  "destination.port": 443
-}
+{"operation":"listTopologies","arguments":{}}
 ```
 
-Follow `Location` with `GET`. The default answer is a summary. Add `?form=full` for packet and step details. The server ignores `topology` and `form` in the POST body.
+Request `capabilities` to discover available actions. A batch uses `runBatch` with at most 64 items. Each item requires authorization. The server checks read filters, resource ownership, overlay selections, allowed tables and the destination of each transfer. Keep all selectors, packet addresses, claim text, account details and private references out of URLs.
 
-For set queries, `answer.summary` groups original requests by outcome. Direct traffic and WireGuard traffic can share one physical exit. When multiple exit branches share forwarding decisions, `answer.forwarding_groups` can combine equivalent paths and keep direct and tunneled traffic separate.
+Use the twins status and point operations to check the served observation against the newest one. A pinned answer belongs to its selected snapshot. A retired snapshot can return 410. If the authority, key access or audit queue is unavailable, stop and check service readiness before trying a new read.
 
-Each group lists the original `packets`, zero-based indexes into `answer.branches` in `branches`, and the encapsulation functions in traversal order in `tunnels`. Each branch belongs to one group. Alternative paths and flood copies can cover the same packets in separate groups.
+## Saved work
 
-All three forms support this optional field. The server omits it when no branches combine or the branch list is incomplete. Use the summary for the overall result and the listed branches for individual traces.
+Named scenarios and suites belong to a stable account. A share grants access to the selected object. Drafts are private, expire after 24 hours and have a limit of eight per owner. The service stores historical layers and reference records in encrypted form. A saved link cannot grant permissions.
 
-## Scenarios, drafts and suites
-
-| Start options | Named scenarios | Guardrail suites |
-|---|---|---|
-| `--scenarios <folder>`, `--suites <folder>` | The scenario files of the folder | The suite files of the folder, read only |
-| `--inventory` with no folder | The inventory database | The inventory database |
-| No folder and no `--inventory` | Memory | None |
-
-A draft is a private scenario of one user with the name `d-<16 hex digits>`. A user has a maximum of 8 drafts, and a draft stays for 24 hours after its last use. `POST /v1/drafts/<draft>/promote` changes the draft into a named scenario.
-
-A GitHub source is a repository branch with a scenario folder and a suite folder. A sync writes the scenarios and the suites of the branch and the scenarios of its open pull requests as `<name>--pr-<number>`. A sync runs on a webhook `push` or `pull_request` event, at the poll interval of the source, and on request. The token and the webhook secret are sealed with `RSIM_SECRET_KEY`, and no response returns them.
-
-## Streamable HTTP MCP and snapshot reload
-
-The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced`. A page of another origin needs `--allow-origin <origin>`.
-
-## Authentication
-
-With no inventory database, the server has no sign-in and accepts only a loopback listen address. With `--inventory <postgres URL>`, the server enables sign-in and accepts any listen address. While no user exists, the UI shows the one-time setup page for the first admin. A request authenticates by the session cookie or by `Authorization: Bearer <API token>`. `--public-origin https://<host>` sets the host behind a proxy, and `--trusted-proxy <address/length>` sets the proxy.
+Send MCP messages to `POST /mcp` over the same authenticated channel. The [stdio client](/RSIM/rsim/mcp/) supplies the connection profile for local tools.

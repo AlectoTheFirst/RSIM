@@ -1,0 +1,5 @@
+# Replacement only. Retire the importer before admitting the reconciliation worker.
+local all all reject
+hostnossl all all all reject
+hostssl rsim rsim_authority,rsim_api,rsim_audit all scram-sha-256
+host all all all reject

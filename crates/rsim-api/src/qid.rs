@@ -1,7 +1,8 @@
-//! The query identifier: the canonical JSON text of the query arguments,
-//! without the twin, in URL-safe base64 with no padding. Above a length
-//! limit, the identifier is a hash of the text, and the server keeps the
-//! text under it.
+//! Installed query requests are resolved through the current identity and lease.
+#[cfg(target_os = "linux")]
+pub(crate) mod installed;
+
+// Compatibility codec for the pre-installation reader only.
 
 /// The longest canonical text that the identifier holds itself.
 pub const MAX_INLINE: usize = 1024;

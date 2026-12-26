@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use rsim_cli::commands::Loaded;
+use rsim_cli::commands::{Loaded, load_at_time};
 use rsim_cli::json::{self, ErrorOut};
 use rsim_cli::scenarios::{Bases, Resolved, Scenarios, Written};
 use rsim_cli::{QueryError, args, commands, tables};
@@ -196,6 +196,8 @@ impl<T> Recent<T> {
 /// clones of one `Tools` share its cache of twins.
 #[derive(Clone)]
 pub struct Tools {
+    pinned: Option<Arc<Loaded>>,
+    base: Option<Arc<Loaded>>,
     twins: Arc<Cache<Loaded>>,
     scenarios: Arc<Recent<Loaded>>,
     store: Option<String>,
@@ -232,6 +234,8 @@ pub const AUTHOR: &str = "rsim-mcp";
 impl Default for Tools {
     fn default() -> Self {
         Tools {
+            pinned: None,
+            base: None,
             twins: Arc::default(),
             scenarios: Arc::new(Recent::new(SCENARIOS)),
             store: None,
@@ -264,7 +268,7 @@ impl Bases for Tools {
         plan: &rsim_cli::scenarios::Plan,
     ) -> Result<Loaded, QueryError> {
         let twin = self.held(base)?;
-        match (&self.store, &twin.source) {
+        match (self.source_name(), &twin.source) {
             (Some(folder), Some(_)) => {
                 commands::load_on(&twin, folder, &plan.layers, Some((name, plan)))
             }
@@ -513,28 +517,41 @@ fn time_of(t: &Loaded) -> Option<u64> {
     t.source.as_ref().map(|s| s.snapshot.manifest.time)
 }
 
-/// A background reload follows HEAD if retention expired its target
-/// between the head read and the acquisition of the snapshot lock.
-fn load_at_time(folder: &str, time: u64) -> Result<Loaded, String> {
-    let store = commands::open_store(folder).map_err(|e| e.detail)?;
-    let cycle = || store.cycle_at(time / 1000).map_err(|e| e.to_string());
-    let result = match cycle() {
-        Ok(Some(c)) => commands::load_store_at(folder, Some(c), &[]).map_err(|e| e.detail),
-        Ok(None) => Err(format!("{} not in the store", snapshot_name(time))),
-        Err(e) => Err(e),
-    };
-    if result.is_err()
-        && store
-            .head_manifest()
-            .is_ok_and(|head| head.is_some_and(|m| m.time > time))
-        && matches!(cycle(), Ok(None))
-    {
-        return commands::load_store(folder).map_err(|e| e.detail);
-    }
-    result
-}
-
 impl Tools {
+    /// An already authorized publication. A tool cannot cause a folder
+    /// lookup or select a different twin through its topology argument.
+    pub fn pinned(snapshot: Arc<Loaded>, access: ToolAccess) -> Self {
+        Self {
+            pinned: Some(snapshot),
+            ..Self::default()
+        }
+        .with_access(access)
+        .with_server_sweep_cap()
+    }
+
+    pub fn pinned_layer(layer: Arc<Loaded>, base: Arc<Loaded>, access: ToolAccess) -> Self {
+        let mut tools = Self::pinned(layer, access);
+        tools.base = Some(base);
+        tools
+    }
+
+    fn source_name(&self) -> Option<&str> {
+        if self.pinned.is_some() {
+            Some(STORE)
+        } else {
+            self.store.as_deref()
+        }
+    }
+
+    pub fn visible(&self, name: &str) -> bool {
+        let Some(policy) = registry::policy::tool(name) else {
+            return false;
+        };
+        policy.allows(false, |scope| self.has_scope(scope))
+            && (name != "list_devices" || self.allows_table("devices"))
+            && (!matches!(name, "table_query" | "search")
+                || self.allowed_tables.as_ref().is_none_or(|t| !t.is_empty()))
+    }
     /// Tools with the topology `store` for the store in a data folder.
     pub fn with_store(folder: String) -> Tools {
         Tools {
@@ -586,7 +603,10 @@ impl Tools {
     fn store_head(&self, held: Option<&Loaded>) -> Result<Option<u64>, String> {
         let opened;
         let store = match held.and_then(|t| t.source.as_ref()) {
-            Some(s) => &s.store,
+            Some(s) => s
+                .store
+                .folder()
+                .ok_or("the snapshot has no folder reader")?,
             None => {
                 let Some(folder) = &self.store else {
                     return Ok(None);
@@ -618,6 +638,9 @@ impl Tools {
     /// The topology names: the hand-built topologies of the tests, then `store` if the
     /// server has a store.
     pub fn names(&self) -> Vec<&'static str> {
+        if self.pinned.is_some() {
+            return vec![STORE];
+        }
         let mut v = commands::topology_names();
         if self.store.is_some() {
             v.push(STORE);
@@ -629,6 +652,16 @@ impl Tools {
     /// a hand-built topology of the tests. Only the names of `names` go into
     /// the cache.
     pub fn twin(&self, topology: &str) -> Result<Arc<Loaded>, QueryError> {
+        if let Some(twin) = &self.pinned {
+            return if topology == STORE {
+                Ok(twin.clone())
+            } else {
+                Err(QueryError::new(
+                    rsim_cli::ErrorCode::UnknownTopology,
+                    "unknown topology".to_string(),
+                ))
+            };
+        }
         let source = match (&self.store, topology) {
             (Some(folder), STORE) => format!("{}{folder}", commands::STORE_PREFIX),
             (_, t) if t.starts_with(commands::STORE_PREFIX) => {
@@ -665,7 +698,7 @@ impl Tools {
             ));
         }
         let layers = commands::layers(down)?;
-        let (Some(folder), Some(source)) = (&self.store, &base.source) else {
+        let (Some(folder), Some(source)) = (self.source_name(), &base.source) else {
             return Err(QueryError::new(
                 rsim_cli::ErrorCode::InvalidQuery,
                 format!(
@@ -840,18 +873,7 @@ impl Tools {
 
     /// Domain scope required for an MCP tool name.
     pub fn required_scope(tool: &str) -> Option<&'static str> {
-        match tool {
-            "list_devices" | "path_query" | "set_query" | "explain_step" => Some("rsim.twin.query"),
-            "get_topology" => Some("rsim.twin.topology"),
-            "list_tables" | "table_query" | "search" => Some("rsim.twin.tables"),
-            "list_claims" | "run_claim" | "list_suites" | "run_suite" => Some("rsim.twin.claims"),
-            "list_scenarios" | "get_scenario" | "impact_report" | "blast_radius" | "sweep" => {
-                Some("rsim.whatif.read")
-            }
-            "create_scenario" | "clone_scenario" | "rebase_scenario" | "revert_scenario"
-            | "add_layer" | "change_layer" | "delete_layer" => Some("rsim.whatif.write"),
-            _ => None,
-        }
+        registry::policy::tool(tool)?.scopes.first().copied()
     }
 
     fn require_scope(&self, scope: &str, subject: &str) -> Result<(), QueryError> {
@@ -883,6 +905,9 @@ impl Tools {
     /// The twin of the snapshot `base` that the tools hold as the current
     /// or the previous twin of the store.
     fn held(&self, base: &str) -> Result<Arc<Loaded>, QueryError> {
+        if let Some(selected) = self.base.as_ref().filter(|t| t.identity.id == base) {
+            return Ok(selected.clone());
+        }
         let second = rsim_cli::scenarios::base_second(base)?;
         let (found, current) = self.store_snapshot(second)?;
         if let Some(twin) = found {
@@ -1104,10 +1129,26 @@ impl Tools {
 
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
-        if let Some(scope) = Self::required_scope(name)
-            && let Err(e) = self.require_scope(scope, &format!("the tool {name}"))
+        let op = registry::by_tool(name)?;
+        if registry::policy::uses_overlay(arguments)
+            && op.layers
+            && let Err(e) = self.require_scope("rsim.whatif.read", "what-if layers")
         {
             return Some(error(e));
+        }
+        if !self.visible(name)
+            || !registry::policy::requirements(op.id, arguments, false).is_some_and(|r| {
+                r.allows(
+                    false,
+                    |scope| self.has_scope(scope),
+                    |table| self.allows_table(table),
+                )
+            })
+        {
+            return Some(error(QueryError::new(
+                rsim_cli::ErrorCode::Forbidden,
+                "operation denied".to_string(),
+            )));
         }
         if let Some(r) = self.scenario_call(name, arguments) {
             return Some(match r {
@@ -1223,12 +1264,8 @@ impl Tools {
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let twin = with_layers(&a.topology)?;
-                tables::search(&a.topology, &twin, &a.q).map(|mut o| {
-                    if self.allowed_tables.is_some() {
-                        o.groups.retain(|g| self.allows_table(&g.table));
-                    }
-                    answer(&o, freshness.get())
-                })
+                tables::search_allowed(&a.topology, &twin, &a.q, |t| self.allows_table(t))
+                    .map(|o| answer(&o, freshness.get()))
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
             "list_suites" => self
@@ -1267,7 +1304,7 @@ impl Tools {
                 let select = args::selector(arguments)?;
                 let members = args::count(arguments, "members")?;
                 let limit = args::count(arguments, "limit")?;
-                let Some(data) = self.store.as_deref().filter(|_| q.topology == STORE) else {
+                let Some(data) = self.source_name().filter(|_| q.topology == STORE) else {
                     return Err(QueryError::new(
                         rsim_cli::ErrorCode::InvalidQuery,
                         "a sweep needs the topology store".to_string(),

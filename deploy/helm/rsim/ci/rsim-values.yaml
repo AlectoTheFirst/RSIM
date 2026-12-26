@@ -1,23 +1,45 @@
-# The shape of the instance rsim: the collector of the home network, with
-# TLS at the ingress. The real values are in argo-setup.
-image:
-  repository: ghcr.io/example/rsim
-  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-collector:
-  enabled: true
-  image:
-    repository: ghcr.io/example/rsim-collect
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  envSecret: rsim-collect-env
-api:
-  trustedProxies: ["10.244.0.0/16"]
-ingress:
-  enabled: true
-  className: traefik
-  host: rsim.example.invalid
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-cloudflare
-  tls:
-    secretName: rsim-tls
-secrets:
-  existingSecret: rsim-db
+# Synthetic render fixture. The image references do not resolve.
+installation: install-a
+profile: standard
+zone: live
+operation: serve
+storage:
+  node: install-a-node
+  writerEpoch: 10
+  fencing: host-and-rwop
+evidence:
+  deployment: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  database: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  storage: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  network: sha256:4444444444444444444444444444444444444444444444444444444444444444
+  admission: sha256:5555555555555555555555555555555555555555555555555555555555555555
+database:
+  host: db-install-a.example.invalid
+  address: 192.0.2.10
+  name: install_a
+  major: 17
+  encryption: guest-luks2
+authority:
+  host: authority-install-a.example.invalid
+  address: 192.0.2.11
+  port: 9443
+audit:
+  host: audit-install-a.example.invalid
+  address: 192.0.2.12
+  port: 443
+apiProxy: 192.0.2.13
+collector: true
+devices:
+  - { address: 198.51.100.10, port: 22 }
+  - { address: 198.51.100.11, port: 443 }
+images:
+  api: registry.example.invalid/rsim/api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  collector: registry.example.invalid/rsim/collector@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  audit: registry.example.invalid/rsim/audit@sha256:3333333333333333333333333333333333333333333333333333333333333333
+  webhook: registry.example.invalid/rsim/webhook@sha256:4444444444444444444444444444444444444444444444444444444444444444
+  migrator: registry.example.invalid/rsim/migrator@sha256:5555555555555555555555555555555555555555555555555555555555555555
+  grant-admin: registry.example.invalid/rsim/grant-admin@sha256:6666666666666666666666666666666666666666666666666666666666666666
+  backup: registry.example.invalid/rsim/backup@sha256:7777777777777777777777777777777777777777777777777777777777777777
+  git: registry.example.invalid/rsim/git@sha256:8888888888888888888888888888888888888888888888888888888888888888
+  prune: registry.example.invalid/rsim/prune@sha256:9999999999999999999999999999999999999999999999999999999999999999
+  rotation: registry.example.invalid/rsim/rotation@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

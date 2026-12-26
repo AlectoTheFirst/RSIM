@@ -74,14 +74,13 @@ pub const SCOPES: [&str; 17] = [
     SCOPE_ADMIN,
 ];
 
-/// Scopes that an API token may carry. `rsim.tokens.own` is session-only.
-pub const TOKEN_SCOPES: [&str; 16] = [
+/// Scopes eligible for delegation. Token management and unmasking need a session.
+pub const TOKEN_SCOPES: [&str; 15] = [
     SCOPE_TWIN_QUERY,
     SCOPE_TWIN_TOPOLOGY,
     SCOPE_TWIN_TABLES,
     SCOPE_TWIN_EXPORT,
     SCOPE_TWIN_SOURCES,
-    SCOPE_TWIN_CONFIG,
     SCOPE_TWIN_COVERAGE,
     SCOPE_TWIN_CLAIMS,
     SCOPE_WHATIF_READ,
@@ -123,7 +122,7 @@ pub const SESSION_MAX_SECONDS: u64 = 7 * 24 * 3600;
 /// Failed sign-ins of one client address that the window accepts.
 pub const SIGN_IN_FAILURES: i64 = 5;
 /// Failed sign-ins of one user name from all client addresses that the window accepts.
-pub const SIGN_IN_NAME_FAILURES: i64 = 50;
+pub const SIGN_IN_NAME_FAILURES: i64 = SIGN_IN_FAILURES;
 /// The window of failed sign-ins.
 pub const SIGN_IN_WINDOW: &str = "15 minutes";
 /// Shortest password length.
@@ -737,7 +736,7 @@ fn intersect_token(
     let scopes: Vec<String> = access
         .scopes
         .iter()
-        .filter(|s| *s != SCOPE_TOKENS_OWN && token_scopes.iter().any(|x| x == *s))
+        .filter(|s| TOKEN_SCOPES.contains(&s.as_str()) && token_scopes.iter().any(|x| x == *s))
         .cloned()
         .collect();
     let allowed_tables = match (&access.allowed_tables, token_tables) {
@@ -1045,19 +1044,22 @@ async fn sign_in_wait(
 }
 
 impl Db {
-    /// True while the database has no user: the one-time setup is open.
+    /// Legacy setup is available only in an empty, unprovisioned schema.
     pub async fn setup_open(&self) -> Result<bool> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         check_schema(&*client).await?;
-        let n: i64 = client
-            .query_one("SELECT count(*) FROM users", &[])
+        let occupied: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM installation)",
+                &[],
+            )
             .await?
             .get(0);
-        Ok(n == 0)
+        Ok(!occupied)
     }
 
-    /// Makes the first local admin user with a session while the database has no user.
+    /// A provisioned installation closes this path even when every user is absent.
     pub async fn setup(
         &self,
         name: &str,
@@ -1070,13 +1072,16 @@ impl Db {
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
-        tx.batch_execute("LOCK TABLE users IN EXCLUSIVE MODE")
+        tx.batch_execute("LOCK TABLE installation, users IN EXCLUSIVE MODE")
             .await?;
-        let n: i64 = tx
-            .query_one("SELECT count(*) FROM users", &[])
+        let occupied: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM installation)",
+                &[],
+            )
             .await?
             .get(0);
-        if n > 0 {
+        if occupied {
             return Err(Error::Conflict("a user exists".into()));
         }
         let admin_tier = tier_id_by_name(&tx, TIER_ADMIN).await?;
@@ -1145,7 +1150,8 @@ impl Db {
         let row = client
             .query_opt(
                 "SELECT id, name, auth_source, tier_id, provider_id, sso_groups, manage_own_api_keys
-                 FROM users WHERE id = $1 AND NOT disabled",
+                 FROM users WHERE id = $1 AND NOT disabled
+                   AND (auth_source = 'local' OR (checked_at <= clock_timestamp() AND evidence_until > clock_timestamp()))",
                 &[&user_id],
             )
             .await?;
@@ -1247,10 +1253,66 @@ impl Db {
         session_hash: &[u8],
         client_addr: &str,
     ) -> Result<()> {
+        self.checked_login(user_id, name, session_hash, client_addr, None)
+            .await
+    }
+
+    /// Issue only against the exact verifier checked before the password work.
+    pub async fn finish_login(
+        &self,
+        account: &Account,
+        name: &str,
+        session_hash: &[u8],
+        client_addr: &str,
+        attempt: i64,
+    ) -> Result<()> {
+        self.checked_login(
+            account.user_id,
+            name,
+            session_hash,
+            client_addr,
+            Some((attempt, account.password_hash.as_str())),
+        )
+        .await
+    }
+
+    async fn checked_login(
+        &self,
+        user_id: i64,
+        name: &str,
+        session_hash: &[u8],
+        client_addr: &str,
+        proof: Option<(i64, &str)>,
+    ) -> Result<()> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
+        if tx
+            .query_opt(
+                "SELECT u.id FROM users u, auth_settings a WHERE u.id = $1 AND u.name = $2
+             AND a.local_enabled AND u.auth_source = 'local' AND NOT u.disabled
+             AND ($3::text IS NULL OR u.password_hash = $3)
+             AND NOT EXISTS (SELECT FROM installation) FOR UPDATE OF u FOR SHARE OF a",
+                &[&user_id, &name, &proof.map(|(_, v)| v)],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(Error::Invalid("sign-in failed".into()));
+        }
+        if let Some((id, _)) = proof
+            && tx
+                .execute(
+                    "DELETE FROM login_failures WHERE id = $1 AND name = $2 AND client = $3
+               AND at > clock_timestamp() - interval '15 minutes'",
+                    &[&id, &name, &client_addr],
+                )
+                .await?
+                != 1
+        {
+            return Err(Error::Invalid("sign-in failed".into()));
+        }
         tx.execute(
             &format!(
                 "DELETE FROM sessions WHERE last_used_at < now() - interval '{SESSION_IDLE}'
@@ -1284,32 +1346,98 @@ impl Db {
         &self,
         input: &FederatedSignInInput<'_>,
     ) -> Result<FederatedSignIn> {
-        let subject = input.external_subject.trim();
-        if subject.is_empty() {
-            return Err(Error::Invalid("external subject is empty".into()));
+        self.apply_assertion(input, None).await
+    }
+
+    /// Commit a validated response only while its provider and trust configuration
+    /// are unchanged. Recheck age on the primary after acquiring the write locks.
+    pub async fn verified_sign_in(
+        &self,
+        input: &FederatedSignInInput<'_>,
+        provider: &SsoProviderRecord,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<FederatedSignIn> {
+        self.apply_assertion(input, Some((provider, issued_at, expires_at)))
+            .await
+    }
+
+    async fn apply_assertion(
+        &self,
+        input: &FederatedSignInInput<'_>,
+        proof: Option<(&SsoProviderRecord, i64, i64)>,
+    ) -> Result<FederatedSignIn> {
+        let subject = input.external_subject;
+        if subject.trim().is_empty()
+            || subject.len() > 1024
+            || subject.chars().any(char::is_control)
+            || input.groups.len() > 1024
+            || input
+                .groups
+                .iter()
+                .any(|g| g.is_empty() || g.chars().count() > 256)
+        {
+            return Err(Error::Invalid("invalid federation response".into()));
         }
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
-        let prov = tx
+        let Some(pr) = tx
             .query_opt(
-                "SELECT id, protocol, enabled FROM sso_providers WHERE slug = $1",
+                &format!(
+                    "SELECT {} FROM sso_providers WHERE slug = $1 AND enabled
+             AND NOT EXISTS (SELECT FROM installation) FOR SHARE",
+                    provider_select_cols()
+                ),
                 &[&input.provider_slug],
             )
-            .await?;
-        let Some(pr) = prov else {
-            tx.commit().await?;
+            .await?
+        else {
             return Ok(FederatedSignIn::ProviderDisabled);
         };
-        let provider_id: i64 = pr.get(0);
-        let protocol = protocol_of(pr.get(1))?;
-        let enabled: bool = pr.get(2);
-        if !enabled {
-            tx.commit().await?;
-            return Ok(FederatedSignIn::ProviderDisabled);
+        let (provider_id, provider, sealed) = provider_from_row(&pr)?;
+        let protocol = provider.protocol;
+        tx.batch_execute(
+            "LOCK TABLE group_mappings, access_tiers IN SHARE MODE;
+                          LOCK TABLE users IN EXCLUSIVE MODE",
+        )
+        .await?;
+        let now: i64 = tx
+            .query_one(
+                "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+                &[],
+            )
+            .await?
+            .get(0);
+        let (issued, until) = match proof {
+            Some((expected, issued, expires))
+                if expected.id == provider_id
+                    && expected.provider == provider
+                    && expected.sealed == sealed
+                    && issued <= now
+                    && issued > now - 300
+                    && expires > now =>
+            {
+                (issued, expires.min(issued + 300))
+            }
+            Some(_) => return Ok(FederatedSignIn::ProviderDisabled),
+            None => (now, now + 300),
+        };
+        let existing = tx
+            .query_opt(
+                "SELECT id, name, disabled, assertion_at > to_timestamp($3::bigint),
+                (assertion_at = to_timestamp($3::bigint) AND evidence_until = checked_at)
+             FROM users WHERE provider_id = $1 AND external_subject = $2 FOR UPDATE",
+                &[&provider_id, &subject, &issued],
+            )
+            .await?;
+        if existing
+            .as_ref()
+            .is_some_and(|r| r.get::<_, Option<bool>>(3) == Some(true))
+        {
+            return Ok(FederatedSignIn::GroupNotAllowed);
         }
-
         let auth_source = protocol.auth_source();
         let Some(access) = resolve_user_access(
             &tx,
@@ -1321,6 +1449,16 @@ impl Db {
         )
         .await?
         else {
+            if let Some(row) = &existing {
+                let id: i64 = row.get(0);
+                tx.execute(
+                    "UPDATE users SET sso_groups = '{}', assertion_at = to_timestamp($2::bigint),
+                     checked_at = statement_timestamp(), evidence_until = statement_timestamp()
+                     WHERE id = $1",
+                    &[&id, &issued],
+                )
+                .await?;
+            }
             let log_sub = sanitize_federated_name(if input.preferred_name.trim().is_empty() {
                 subject
             } else {
@@ -1339,15 +1477,12 @@ impl Db {
             return Ok(FederatedSignIn::GroupNotAllowed);
         };
 
-        tx.batch_execute("LOCK TABLE users IN EXCLUSIVE MODE")
-            .await?;
-        let existing = tx
-            .query_opt(
-                "SELECT id, name, disabled FROM users
-                 WHERE provider_id = $1 AND external_subject = $2",
-                &[&provider_id, &subject],
-            )
-            .await?;
+        if existing
+            .as_ref()
+            .is_some_and(|r| r.get::<_, Option<bool>>(4) == Some(true))
+        {
+            return Ok(FederatedSignIn::GroupNotAllowed);
+        }
         let (user_id, name) = match existing {
             Some(r) => {
                 let id: i64 = r.get(0);
@@ -1366,11 +1501,6 @@ impl Db {
                     tx.commit().await?;
                     return Ok(FederatedSignIn::UserDisabled);
                 }
-                tx.execute(
-                    "UPDATE users SET sso_groups = $2 WHERE id = $1",
-                    &[&id, &input.groups],
-                )
-                .await?;
                 (id, name)
             }
             None => {
@@ -1425,6 +1555,19 @@ impl Db {
             }
         };
 
+        if tx
+            .execute(
+                "UPDATE users SET sso_groups = $2, assertion_at = to_timestamp($3::bigint),
+             checked_at = statement_timestamp(), evidence_until = to_timestamp($4::bigint)
+             WHERE id = $1 AND to_timestamp($4::bigint) > clock_timestamp()",
+                &[&user_id, &input.groups, &issued, &until],
+            )
+            .await?
+            != 1
+        {
+            return Ok(FederatedSignIn::GroupNotAllowed);
+        }
+
         tx.execute(
             &format!(
                 "DELETE FROM sessions WHERE last_used_at < now() - interval '{SESSION_IDLE}'
@@ -1478,7 +1621,8 @@ impl Db {
                      SELECT u.id, u.name, u.auth_source, u.tier_id, u.provider_id,
                             u.sso_groups, u.manage_own_api_keys
                      FROM s JOIN users u ON u.id = s.user_id
-                     WHERE NOT u.disabled"
+                     WHERE NOT u.disabled AND (u.auth_source = 'local' OR
+                    (u.checked_at <= clock_timestamp() AND u.evidence_until > clock_timestamp()))"
                 ),
                 &[&session_hash],
             )
@@ -1549,12 +1693,13 @@ impl Db {
                 "WITH t AS (
                      UPDATE api_tokens SET last_used_at = now()
                      WHERE token_hash = $1 AND NOT revoked
-                       AND (expires_at IS NULL OR expires_at > now())
+                       AND expires_at > clock_timestamp() AND expires_at <= created_at + interval '2160 hours'
                      RETURNING id, user_id, scopes, allowed_tables)
                  SELECT t.id, u.id, u.name, u.auth_source, u.tier_id, u.provider_id,
                         u.sso_groups, u.manage_own_api_keys, t.scopes, t.allowed_tables
                  FROM t JOIN users u ON u.id = t.user_id
-                 WHERE NOT u.disabled",
+                 WHERE NOT u.disabled AND (u.auth_source = 'local' OR
+                    (u.checked_at <= clock_timestamp() AND u.evidence_until > clock_timestamp()))",
                 &[&token_hash],
             )
             .await?;
@@ -1579,6 +1724,9 @@ impl Db {
         let token_tables: Option<Vec<String>> = r.get(9);
         let (scopes, allowed_tables) =
             intersect_token(&access, &token_scopes, token_tables.as_deref());
+        if scopes.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(Principal {
             user_id: r.get(1),
             name: r.get(2),
@@ -1592,13 +1740,32 @@ impl Db {
 
     /// Creates an API token for `user`. Requires `rsim.tokens.own` on `user`,
     /// scopes within `TOKEN_SCOPES` and `user.scopes`, tables within
-    /// `user.allowed_tables`, and a bounded expiry for federated users.
+    /// `user.allowed_tables`, and an expiry of at most 90 days.
     pub async fn create_token(
         &self,
         user: &Principal,
         input: &CreateTokenInput<'_>,
     ) -> Result<TokenInfo> {
-        if !user.has(SCOPE_TOKENS_OWN) {
+        self.issue_token(user, input, None).await
+    }
+
+    /// Bind token issuance to the requesting browser at commit.
+    pub async fn create_session_token(
+        &self,
+        user: &Principal,
+        input: &CreateTokenInput<'_>,
+        session_hash: &[u8],
+    ) -> Result<TokenInfo> {
+        self.issue_token(user, input, Some(session_hash)).await
+    }
+
+    async fn issue_token(
+        &self,
+        user: &Principal,
+        input: &CreateTokenInput<'_>,
+        session: Option<&[u8]>,
+    ) -> Result<TokenInfo> {
+        if user.via != Via::Session || !user.has(SCOPE_TOKENS_OWN) {
             return Err(Error::Invalid(
                 "the user is not permitted to create API tokens".into(),
             ));
@@ -1637,33 +1804,75 @@ impl Db {
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
         let settings = read_auth_settings(&tx).await?;
-        let days: Option<i32> = if user.auth_source == AuthSource::Local {
-            input
-                .expires_days
-                .map(|d| i32::try_from(d.clamp(1, 3650)).unwrap_or(3650))
+        if tx
+            .query_opt(
+                "SELECT id FROM users WHERE id = $1 AND name = $2 AND auth_source = $3
+             AND NOT disabled AND NOT EXISTS (SELECT FROM installation) FOR UPDATE",
+                &[&user.user_id, &user.name, &user.auth_source.word()],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(Error::Invalid("access changed".into()));
+        }
+        if let Some(hash) = session
+            && tx
+                .query_opt(
+                    "SELECT user_id FROM sessions WHERE user_id = $1 AND token_hash = $2
+                 AND last_used_at > clock_timestamp() - interval '12 hours'
+                 AND created_at > clock_timestamp() - interval '168 hours' FOR UPDATE",
+                    &[&user.user_id, &hash],
+                )
+                .await?
+                .is_none()
+        {
+            return Err(Error::Invalid("session is no longer active".into()));
+        }
+        let current = tx
+            .query_opt(
+                "SELECT scopes,allowed_tables FROM effective_rights($1)",
+                &[&user.user_id],
+            )
+            .await?
+            .ok_or_else(|| Error::Invalid("access changed".into()))?;
+        let current_scopes: Vec<String> = current.get(0);
+        let current_tables: Option<Vec<String>> = current.get(1);
+        let allowed_tables = allowed_tables
+            .or_else(|| user.allowed_tables.clone())
+            .or_else(|| current_tables.clone());
+        if !current_scopes.iter().any(|s| s == SCOPE_TOKENS_OWN)
+            || scopes.iter().any(|s| !current_scopes.contains(s))
+            || (scopes
+                .iter()
+                .any(|s| s == SCOPE_TWIN_TABLES || s == SCOPE_TWIN_EXPORT)
+                && current_tables.as_ref().is_some_and(|ts| {
+                    allowed_tables
+                        .as_ref()
+                        .is_none_or(|a| a.iter().any(|t| !ts.contains(t)))
+                }))
+        {
+            return Err(Error::Invalid("access changed".into()));
+        }
+        let (max_days, days) = if user.auth_source == AuthSource::Local {
+            (90, input.expires_days.unwrap_or(90))
         } else {
-            let Some(d) = input.expires_days else {
-                return Err(Error::Invalid(format!(
-                    "federated API tokens require an expiry up to {} days",
-                    settings.sso_token_max_days
-                )));
-            };
-            if d < 1 || d > settings.sso_token_max_days {
-                return Err(Error::Invalid(format!(
-                    "federated API token expiry must be between 1 and {} days",
-                    settings.sso_token_max_days
-                )));
-            }
-            Some(i32::try_from(d).unwrap_or(90))
+            (
+                settings.sso_token_max_days.min(90),
+                input.expires_days.unwrap_or(0),
+            )
         };
-
+        if !(1..=max_days).contains(&days) {
+            return Err(Error::Invalid(format!(
+                "token expiry must be between 1 and {max_days} days"
+            )));
+        }
+        let days = days as i32;
         let row = tx
             .query_one(
                 &format!(
                     "INSERT INTO api_tokens (token_hash, user_id, name, scopes, allowed_tables, expires_at)
                      VALUES ($1, $2, $3, $4, $5,
-                             CASE WHEN $6::int IS NULL THEN NULL
-                                  ELSE now() + make_interval(days => $6::int) END)
+                             now() + make_interval(hours => $6::int * 24))
                      RETURNING id, {}, {}",
                     time("created_at"),
                     time("expires_at")
@@ -2703,9 +2912,9 @@ impl Db {
         actor: &str,
         settings: &AuthSettings,
     ) -> Result<AuthSettings> {
-        if !(1..=3650).contains(&settings.sso_token_max_days) {
+        if !(1..=90).contains(&settings.sso_token_max_days) {
             return Err(Error::Invalid(
-                "sso_token_max_days must be between 1 and 3650".into(),
+                "sso_token_max_days must be between 1 and 90".into(),
             ));
         }
         let mut slot = self.client.lock().await;

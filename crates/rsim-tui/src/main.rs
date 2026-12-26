@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
-use rsim_tui::app::{self, App, Done, Job, Options};
-use rsim_tui::client::{Api, Http};
+mod remote;
+use remote::Remote;
+use rsim_tui::app::{App, Done, Job, Options};
 use rsim_tui::theme::{Depth, Scheme, Theme};
 
 /// The wait of the event loop while an animation runs or a request runs.
@@ -28,13 +29,9 @@ const WORKERS: usize = 4;
     about = "The terminal client of the rsim REST API"
 )]
 struct Args {
-    /// The env file with RSIM_URL, RSIM_TOKEN and RSIM_CA_FILE. The default
-    /// is .env in the current folder.
+    /// An absolute path to the owner-only connection profile.
     #[arg(long)]
-    env_file: Option<PathBuf>,
-    /// The twin of the start: store or an id of GET /v1/twins
-    #[arg(long)]
-    twin: Option<String>,
+    profile: PathBuf,
     /// The animations
     #[arg(long, value_parser = ["on", "off"], default_value = "on")]
     motion: String,
@@ -44,24 +41,32 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    let process = |k: &str| std::env::var(k).ok();
-    let (path, required) = match &args.env_file {
-        Some(p) => (p.clone(), true),
-        None => (PathBuf::from(".env"), false),
-    };
-    let env = match rsim_tui::env::load(&path, required, &process) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("rsim-tui: {e}");
+    std::panic::set_hook(Box::new(|_| eprintln!("rsim-tui: request aborted")));
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = e.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(_) => {
+            eprintln!("{}", rsim_client::MIGRATION);
             return ExitCode::from(2);
         }
     };
-    let http = match Http::new(&env) {
-        Ok(h) => h,
+    let http = match Remote::connect(&args.profile) {
+        Ok(client) => Arc::new(client),
         Err(e) => {
-            eprintln!("rsim-tui: {e}");
-            return ExitCode::from(2);
+            eprintln!("rsim-tui: {}", e.detail());
+            return ExitCode::from(if e == rsim_client::Failure::Profile {
+                2
+            } else {
+                1
+            });
         }
     };
     let scheme = match args.scheme.as_deref().and_then(Scheme::parse) {
@@ -73,17 +78,17 @@ fn main() -> ExitCode {
     let mut app = App::new(Options {
         theme: Theme::new(scheme, depth),
         motion: args.motion == "on",
-        instance: env.url.clone(),
-        twin: args.twin,
+        instance: "RSIM".into(),
+        twin: Some("store".into()),
     });
-    let result = run(&mut app, Api::new(Arc::new(http)));
+    let result = run(&mut app, http);
     match (result, &app.fatal) {
-        (Err(e), _) => {
-            eprintln!("rsim-tui: {e}");
+        (Err(_), _) => {
+            eprintln!("rsim-tui: terminal unavailable");
             ExitCode::from(1)
         }
-        (Ok(()), Some(title)) => {
-            eprintln!("rsim-tui: {title}");
+        (Ok(()), Some(_)) => {
+            eprintln!("rsim-tui: access unavailable");
             ExitCode::from(1)
         }
         (Ok(()), None) => ExitCode::SUCCESS,
@@ -92,7 +97,7 @@ fn main() -> ExitCode {
 
 /// Starts the threads of the requests and runs the event loop on the
 /// terminal.
-fn run(app: &mut App, api: Api) -> std::io::Result<()> {
+fn run(app: &mut App, api: Arc<Remote>) -> std::io::Result<()> {
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let (done_tx, done_rx) = mpsc::channel::<Done>();
     let job_rx = Arc::new(Mutex::new(job_rx));
@@ -107,7 +112,7 @@ fn run(app: &mut App, api: Api) -> std::io::Result<()> {
                 let Ok(job) = job else {
                     return;
                 };
-                if tx.send(app::run(&api, job)).is_err() {
+                if tx.send(api.execute(job)).is_err() {
                     return;
                 }
             }
@@ -149,7 +154,34 @@ fn event_loop(
             }
         }
         while let Ok(d) = done.try_recv() {
-            send(app.done(d));
+            match d {
+                Done::Json {
+                    result: Err(rsim_tui::client::ApiError::Unauthorized { .. }),
+                    ..
+                }
+                | Done::Download {
+                    result: Err(rsim_tui::client::ApiError::Unauthorized { .. }),
+                    ..
+                } => {
+                    app.fatal = Some("Access unavailable".into());
+                    terminal.clear()?;
+                    return Ok(());
+                }
+                Done::Json {
+                    id,
+                    result: Ok(ref value),
+                } if value["rsim_private_handle"].is_string() => {
+                    let _ = app.done(Done::Download {
+                        id,
+                        result: Ok(value["length"].as_u64().unwrap_or(0)),
+                    });
+                    app.note = Some(format!(
+                        "{} available for 60 seconds",
+                        value["rsim_private_handle"].as_str().unwrap_or_default()
+                    ));
+                }
+                _ => send(app.done(d)),
+            }
         }
         let now = Instant::now();
         send(app.tick(now - last));

@@ -1,36 +1,30 @@
 ---
 title: Deployment
-description: Container images, Compose stack and Kubernetes Helm chart deployment for rsim.
+description: Qualify an installation of rsim with separate role images, a trusted authority and PostgreSQL.
 ---
 
-## Containers
+Keep this candidate out of production until the installed clients, migration, recovery and capacity checks have passed independently on both supported deployments. A build or successful startup does not approve a cutover.
 
-`Containerfile` builds 2 images: `rsim` with `rsim-api`, `rsim-inventory` and `rsim`, and `rsim-collect` with the collector, the demo estate in `/usr/share/rsim/demo` and the global demo estate in `/usr/share/rsim/demo-global`. `compose.yaml` starts a local instance with sign-in: PostgreSQL 17.12, `rsim-api` on `http://localhost:8787` and, with the profile `collect`, the collector. It works with `podman compose` and with Docker Compose.
+## Prepare a site
 
-1. Write the database password in the file `.env`, which Git ignores: `echo "RSIM_DB_PASSWORD=$(openssl rand -hex 16)" > .env`.
-2. Write the key of the managed credentials in an env file outside the repository, and write the path of that file in `.env`: `echo "RSIM_SECRET_KEY=$(openssl rand -hex 32)" >> <env file>` and `echo "RSIM_ENV_FILE=<env file>" >> .env`. Keep the key, because another key cannot open the stored secrets. The same env file holds the secrets of the credentials of the source `env` or `env-url`. `rsim-api` reads only `RSIM_SECRET_KEY`.
-3. Start the instance with `podman compose up --build`.
-4. Open `http://localhost:8787/` and create the first admin on the setup page.
-5. Start the collector with `podman compose --profile collect up --build`. The collector reads the devices and the managed credentials from the inventory of the instance.
+1. Verify the release manifest, exact image digests, operating system and CPU architecture. Match each role to `deploy/release/targets.json`. Retain the manifest and verification roots with the offline kit.
+2. Provision PostgreSQL 17 with a separate login and credential file for each service. Pin the primary, database name, trusted CA and expected login. Disable automatic promotion. Apply the role definitions under independent database administration. Only the migration job may apply the schema. Check the effective grants and the schema version before admitting workloads.
+3. Provision a separate authority with its own continuity journal and trusted time. Create the installation identity, primary identity and sole writer identity. Pin the verification keys independently of the profiles. Give each service the signed profile for its workload, executable, deployment and validity window.
+4. Provision the versioned file provider and independent recovery recipients. Obtain the archive receipt for each version before first use. Separate the publication, registry, recovery, audit, backup and managed credential keys. Keep the release device outside the live installation.
+5. Establish the audit receiver, test its signed receipt and reserve completion capacity. Create the empty store and bind it to the same installation, registry and primary. Record the initial signed positions before enrollment.
 
-The volume `rsim-data` holds the store, the store keys and the pins, and `rsim-api` mounts it read only. The volume `rsim-db` holds the database. A new instance has no snapshot. The views Trace, Topology, Tables and Coverage show "no snapshot" until the collector writes the first snapshot, and the view Inventory works at once.
+## Compose
+
+Render `compose.yaml` through `deploy/compose/pilot.py` with the verified `--images` lock. Check the expanded role settings, mount identity, file ownership and private credentials on the selected Docker Compose or Podman Compose installation. Select only the required environment. The recovery and conversion jobs use separate copies. Keep every alternate writer stopped. The database may run in a separate container. Use the host’s enforced writer lock and verify a competing writer cannot publish.
 
 ## Kubernetes
 
-The Helm chart `deploy/helm/rsim` installs one instance. It creates one pod with `rsim-api` and, when `collector.enabled` is true, the collector on one volume with the data folder `/data/rsim`, plus a PostgreSQL StatefulSet for the inventory and sign-in. `rsim-api` applies the database migrations at startup, so the chart has no migration job.
+Use `deploy/helm/rsim-database` for a separately administered PostgreSQL primary in the cluster or select the approved existing primary. Render `deploy/helm/rsim` with the site values. Enable the installed role images and verify every digest and admission profile before starting the jobs. The three values files in `ci` are synthetic. Check each service account, mounted key purpose, access mode, schema identity and restart policy. Transfer the writer only after the previous instance has lost its lease, login and write access.
 
-```sh
-helm install rsim deploy/helm/rsim -n rsim --create-namespace -f <values file>
-```
+## Enrollment and start
 
-| Value | Content |
-|---|---|
-| `image`, `collector.image` | The images `rsim` and `rsim-collect`, by `digest` or `tag` |
-| `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets and the secrets of a GitHub source. Keep the key across upgrades. |
-| `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |
-| `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/<demo.estate>` when the store is empty |
-| `demo.estate` | The folder of the demo estate in the collector image, `demo` or `demo-global`. The default is `demo` |
-| `ingress.host`, `ingress.tls.secretName`, `api.trustedProxies` | The host behind the ingress. An HTTPS host needs the address of the proxy in `api.trustedProxies`. |
-| `networkPolicy.apiFrom` | The peers that can reach the API port, by default the namespace `traefik` |
+Start the authority, receiver and authenticated API against the verified empty state. Submit the one-use enrollment proof over the approved HTTPS origin. Confirm that enrollment closes and that a second setup request fails. Verify local recovery access. Complete both authenticator registrations before enabling enterprise administration. Confirm that an unauthenticated read fails.
 
-`deploy/helm/rsim/ci/` has the value sets of the 3 instances `rsim`, `rsim-dev` and `rsim-demo` with example names. The volume of the data folder stays after an uninstall.
+Check a permitted query and a denied operation with separate users. Confirm the audit receipts for both. Start the collector last. Verify a first publication, the observed inventory version and a second collection. Make a recovery set and verify it independently. Enable each schedule and integration only with a reviewed endpoint, fresh credential and scoped grant.
+
+Follow [Operations and recovery](/RSIM/rsim/recovery/) for renewal, incidents, conversion, restoration and return to service.

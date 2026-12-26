@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { browser, json, unavailable } from "./installedBrowser";
 import { getImpact, getTopology, onReplaced } from "../src/api/client";
 import { activeTwinId, scenarioSelection, sessionForStore, sessionOf } from "../src/whatif/model";
 
@@ -47,20 +48,24 @@ describe("a draft outliving its base snapshot", () => {
   });
 
   it("does not retry a scenario against a different snapshot after a 410", async () => {
+    const api = browser();
+    await api.authenticate(["getTopology", "getImpact"], ["rsim.twin.topology", "rsim.whatif.read", "rsim.twin.query"]);
+    const expired = { code: "snapshot_replaced", detail: base + " is replaced by " + held };
+    api.reply(json(expired, 410), json(expired, 410));
     const notify = vi.fn();
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
-      code: "snapshot_replaced", detail: base + " is replaced by " + held,
-    }), { status: 410, headers: { "content-type": "application/problem+json" } }));
-    vi.stubGlobal("fetch", fetch);
     onReplaced(notify);
     try {
-      await expect(getTopology(id, {})).rejects.toMatchObject({ status: 410 });
-      await expect(getImpact(id, { against: base })).rejects.toMatchObject({ status: 410 });
-      expect(fetch).toHaveBeenCalledTimes(2);
-      expect(notify).toHaveBeenCalledWith(id);
+      const problem = { status: 410, code: "unavailable", detail: unavailable };
+      await expect(getTopology(id, {})).rejects.toMatchObject(problem);
+      await expect(getImpact(id, { against: base })).rejects.toMatchObject(problem);
+      const selection = { scenario: "d-1234567890abcdef", revision: "abc123" };
+      expect(api.calls()).toEqual([
+        { operation: "getTopology", snapshot: base, arguments: selection },
+        { operation: "getImpact", snapshot: base, arguments: { ...selection, against: base } },
+      ]);
+      expect(notify.mock.calls).toEqual([[id], [id]]);
     } finally {
       onReplaced(null);
-      vi.unstubAllGlobals();
     }
   });
 });

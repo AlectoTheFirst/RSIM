@@ -27,6 +27,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
+tempfile = "3"
 rsim-test-support.workspace = true
 rsim-cli = { path = ".", features = ["test-fixtures"] }
 rsim-topologies.workspace = true

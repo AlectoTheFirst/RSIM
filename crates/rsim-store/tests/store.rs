@@ -2,6 +2,10 @@
 //! the load of a table across parents and a checkpoint, the removal of a
 //! device, a stopped cycle, the keys and the determinism of the files.
 
+#[cfg(target_os = "linux")]
+#[path = "../src/parts/integration.rs"]
+mod protected_parts;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

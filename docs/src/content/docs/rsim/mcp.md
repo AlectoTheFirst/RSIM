@@ -3,22 +3,13 @@ title: MCP server
 description: Model Context Protocol stdio server and available tools in rsim-mcp.
 ---
 
-`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
+Run `rsim-mcp --profile /run/rsim/client/profile.json` as a stdio process. Use a separate [connection profile](/RSIM/rsim/cli/#connection-profile) for each integration identity. The process forwards bounded JSON-RPC requests to the authenticated HTTPS service at `/mcp`. Keep tool arguments and replies out of the host’s logs.
 
-## Setup
-
-1. Build the server with `cargo build --release -p rsim-mcp`.
-2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
+The adapter accepts protocol revisions `2026-07-28` and `2025-11-25`. Start with initialization and list the available tools. The server checks access on each call. If the account, policy or installation changes, close the adapter and reconnect. Do not retry a write after losing its reply.
 
 ## Snapshot freshness
 
-A store query keeps using the last successful twin while a newer snapshot builds or after a reload fails. The first request waits for the initial build. If that build fails, there is no twin to answer from and the request returns an error.
-
-Read `_meta["rsim/freshness"]` on a successful store query. The `served` field identifies the snapshot behind the answer, including a scenario's pinned base. Compare it with `newest`, the latest snapshot the server observed. The `loading` field names a snapshot being built. A `reload_error` reports `build_failed` with the failed snapshot or `head_unavailable` with a null snapshot. The `failed_devices` count covers devices with a failed, partial or unread section in the served snapshot.
-
-When the snapshots differ, a build is in progress, a reload failed or the count is nonzero, the same object appears in `structuredContent.freshness` and the JSON text. Use `list_devices` to identify [failed reads](/RSIM/rsim/collection/#failed-reads). An unrelated failure leaves the path verdict unchanged.
-
-Errors and scenario management operations carry no snapshot freshness. A successful query on a named scenario reports the snapshot behind that answer.
+Check the served snapshot and the latest observation before relying on an answer. A named scenario uses its approved base. An unavailable authority, primary or key grant prevents protected output. A failed or partial collection can affect a particular answer. Inspect [failed reads](/RSIM/rsim/collection/#failed-reads) before interpreting an unknown outcome.
 
 ## Tools
 
@@ -38,10 +29,10 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `list_claims` | None | The catalog of the 9 claims and their scopes |
 | `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
 | `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the scope |
-| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
+| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` | The guardrail suite catalog or suite verdict and assertion results |
 | `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links`, `unit`, `depth`, `preview` and `members`) | Changed packet sets and paths for a scenario or across selected failures |
-| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
+| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits | Read and manage named scenarios in the authenticated workspace |
 
 For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
 

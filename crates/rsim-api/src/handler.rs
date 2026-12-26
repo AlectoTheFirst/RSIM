@@ -1029,7 +1029,7 @@ pub const COVERAGE_COLUMNS: [&str; 6] = [
 
 /// The coverage report of a twin: one row for each device in name order, a
 /// page of `limit` rows after `cursor`.
-fn coverage_report(top: &str, l: &Loaded, req: &Request) -> Result<TableOut, Problem> {
+pub(crate) fn coverage_report(top: &str, l: &Loaded, req: &Request) -> Result<TableOut, Problem> {
     let p = params(req);
     let invalid = |m: String| problem(422, "invalid_filter", m);
     let limit = match p.get("limit") {
@@ -1113,12 +1113,10 @@ fn twin_route(
         ["search"] => {
             method(req, "GET")?;
             let q = p.get("q").copied().unwrap_or_default();
-            let mut out = tables::search(top, l, q).map_err(err)?;
-            if let Some(u) = user
-                && u.allowed_tables.is_some()
-            {
-                out.groups.retain(|g| u.allows_table(&g.table));
-            }
+            let out = tables::search_allowed(top, l, q, |table| {
+                user.is_none_or(|u| u.allows_table(table))
+            })
+            .map_err(err)?;
             Ok(json_response(&out))
         }
         ["coverage"] => {

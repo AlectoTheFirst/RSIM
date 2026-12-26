@@ -1,0 +1,5 @@
+# No local socket or plaintext connections. Only the scoped logins use TLS.
+local all all reject
+hostnossl all all all reject
+hostssl rsim rsim_converter all scram-sha-256
+host all all all reject

@@ -1,5 +1,5 @@
-//! The REST query arguments too long to fit in a URL. These rows hold
-//! no answers and do not change the inventory version.
+//! Compatibility for pre-installation databases only. Installed services use
+//! the scoped encrypted references on installation::QueryPermit.
 
 use super::{Db, Error, Result, check_schema};
 
@@ -17,6 +17,13 @@ impl Db {
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
         check_schema(&tx).await?;
+        if tx
+            .query_one("SELECT EXISTS(SELECT FROM installation)", &[])
+            .await?
+            .get::<_, bool>(0)
+        {
+            return Err(Error::Invalid("legacy query storage unavailable".into()));
+        }
         tx.batch_execute("LOCK TABLE long_queries IN SHARE ROW EXCLUSIVE MODE")
             .await?;
         if let Some(row) = tx
@@ -53,7 +60,7 @@ impl Db {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let row = client
-            .query_opt("SELECT body FROM long_queries WHERE qid = $1", &[&id])
+            .query_opt("SELECT body FROM long_queries WHERE qid = $1 AND NOT EXISTS(SELECT FROM installation)", &[&id])
             .await?;
         Ok(row.map(|r| r.get(0)))
     }

@@ -16,6 +16,10 @@ use crate::json::{QueryJson, SetAnswerOut};
 use crate::query::QueryInput;
 use crate::set_query::SetInput;
 
+#[cfg(target_os = "linux")]
+#[path = "protected/mod.rs"]
+pub mod protected;
+
 /// The prefix of a topology name that names the data folder of a store.
 pub const STORE_PREFIX: &str = "store:";
 
@@ -73,6 +77,19 @@ pub struct Loaded {
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
     pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
+}
+
+impl Loaded {
+    pub(crate) fn check_source(&self) -> Result<(), QueryError> {
+        if let Some(source) = &self.source {
+            source
+                .store
+                .reader()
+                .check()
+                .map_err(|_| QueryError::new(ErrorCode::Store, "snapshot unavailable"))?;
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for Loaded {
@@ -311,6 +328,30 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
     })
 }
 
+/// A background reload follows HEAD if retention expired its target
+/// between the head read and the acquisition of the snapshot lock.
+pub fn load_at_time(folder: &str, time: u64) -> Result<Loaded, String> {
+    let store = open_store(folder).map_err(|e| e.detail)?;
+    let cycle = || store.cycle_at(time / 1000).map_err(|e| e.to_string());
+    let result = match cycle() {
+        Ok(Some(c)) => load_store_at(folder, Some(c), &[]).map_err(|e| e.detail),
+        Ok(None) => Err(format!(
+            "{} not in the store",
+            rsim_contract::twin::snapshot_name(time)
+        )),
+        Err(e) => Err(e),
+    };
+    if result.is_err()
+        && store
+            .head_manifest()
+            .is_ok_and(|head| head.is_some_and(|m| m.time > time))
+        && matches!(cycle(), Ok(None))
+    {
+        return load_store(folder).map_err(|e| e.detail);
+    }
+    result
+}
+
 /// The twin of the newest snapshot of a store. It reads the store and
 /// writes nothing.
 pub fn load_store(folder: &str) -> Result<Loaded, QueryError> {
@@ -494,6 +535,7 @@ pub fn load_on(
             format!("{} is not a snapshot of a store", base.identity.id),
         ));
     };
+    base.check_source()?;
     let held = {
         // A second caller waits here for the build of the base. A failed
         // build leaves the slot empty.
@@ -501,11 +543,14 @@ pub fn load_on(
             .scenario_base
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        base.check_source()?;
         match slot.as_ref() {
             Some(held) => held.clone(),
             None => {
-                let built = rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
-                    .map_err(|e| err(e.to_string()))?;
+                let built =
+                    rsim_ingest::estate::base(source.store.reader(), &source.snapshot, &base.twin)
+                        .map_err(|e| err(e.to_string()))?;
+                base.check_source()?;
                 slot.insert(std::sync::Arc::new(built)).clone()
             }
         }
@@ -514,25 +559,28 @@ pub fn load_on(
     let built = rsim_ingest::estate::build_scenario_on(
         &held,
         &base.twin,
-        &source.store,
+        source.store.reader(),
         &source.snapshot,
         layers,
         labels,
     );
-    loaded(
+    base.check_source()?;
+    let result = loaded(
         built,
         source.store.read_handle(),
         source.snapshot.clone(),
         layers,
         named,
-    )
+    );
+    base.check_source()?;
+    result
 }
 
 /// The twin of the estate of a build on a snapshot. A layer of a named
 /// scenario that the build refuses is a layer conflict.
 fn loaded(
     built: Result<rsim_ingest::estate::Estate, rsim_ingest::estate::ScenarioError>,
-    store: rsim_store::Store,
+    store: impl Into<crate::sources::Reader>,
     snap: rsim_store::Snapshot,
     layers: &[rsim_ingest::scenario::Layer],
     named: Option<(&str, &rsim_scenario::Plan)>,
@@ -593,7 +641,8 @@ fn loaded(
         guests,
         tables: Default::default(),
         source: Some(
-            crate::sources::SourceStore::new(store, snap).with_unread(estate.unread_sections),
+            crate::sources::SourceStore::from_reader(store.into(), snap)
+                .with_unread(estate.unread_sections),
         ),
         previews,
         control,
@@ -701,7 +750,9 @@ pub fn run(input: &QueryInput, twin: &Twin) -> Result<Answer, QueryError> {
 }
 
 pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryError> {
+    twin.check_source()?;
     let answer = run(input, twin)?;
+    twin.check_source()?;
     Ok(PathAnswerOut {
         rsim_json: VERSION,
         kind: "path_answer".into(),

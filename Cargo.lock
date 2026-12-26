@@ -652,6 +652,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -1697,6 +1698,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpke"
+version = "0.15.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
+dependencies = [
+ "aead",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
+ "hybrid-array",
+ "rand_core",
+ "sha2",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2166,6 +2186,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "micromath"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2231,6 +2260,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -3245,15 +3275,18 @@ dependencies = [
  "rsim-mcp",
  "rsim-store",
  "rsim-test-support",
+ "rustix",
  "rustls",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -3282,6 +3315,21 @@ dependencies = [
  "rsim-topologies",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rsim-client"
+version = "0.1.23"
+dependencies = [
+ "base64 0.22.1",
+ "rsim-contract",
+ "rustix",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -3313,11 +3361,13 @@ dependencies = [
  "rsim-test-support",
  "russh",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -3327,6 +3377,27 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rsim-convert"
+version = "0.1.23"
+dependencies = [
+ "arrow-array",
+ "aws-lc-rs",
+ "blake3",
+ "chacha20poly1305",
+ "parquet",
+ "rsim-contract",
+ "rsim-inventory",
+ "rsim-scenario",
+ "rsim-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3399,14 +3470,27 @@ version = "0.1.23"
 dependencies = [
  "argon2",
  "aws-lc-rs",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "ciborium",
  "clap",
+ "futures-util",
+ "hpke",
+ "nix",
+ "rcgen",
+ "rsim-contract",
+ "rsim-store",
+ "rustix",
  "rustls",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -3447,15 +3531,20 @@ name = "rsim-store"
 version = "0.1.23"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "arrow-select",
+ "aws-lc-rs",
  "blake3",
+ "bytes",
  "chacha20poly1305",
  "getrandom 0.4.4",
  "parquet",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -3496,6 +3585,7 @@ dependencies = [
  "ratatui",
  "rsim-api",
  "rsim-cli",
+ "rsim-client",
  "rsim-contract",
  "rsim-store",
  "rsim-test-support",
@@ -5006,6 +5096,17 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core",
+ "zeroize",
+]
 
 [[package]]
 name = "x509-cert"

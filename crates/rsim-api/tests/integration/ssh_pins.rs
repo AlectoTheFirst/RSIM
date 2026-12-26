@@ -153,9 +153,8 @@ fn with_db(
     Some((s, db, all, tables, rt))
 }
 
-/// The API token of a new user of the tier, with each token scope of the
-/// tier.
-fn tier_token(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> String {
+/// A session and a token with all delegable scopes of the same user.
+fn tier_credentials(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> (String, String) {
     rt.block_on(async {
         let (password, _) = new_secret("").unwrap();
         let hash = hash_password(&password).unwrap();
@@ -185,6 +184,10 @@ fn tier_token(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> String {
             .cloned()
             .collect();
         let (text, th) = new_secret(TOKEN_PREFIX).unwrap();
+        let (session, hash) = new_secret("").unwrap();
+        db.start_session(account.user_id, &user, &hash, "127.0.0.1")
+            .await
+            .unwrap();
         db.create_token(
             &p,
             &CreateTokenInput {
@@ -197,7 +200,7 @@ fn tier_token(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> String {
         )
         .await
         .unwrap();
-        text
+        (session, text)
     })
 }
 
@@ -257,8 +260,32 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
         )
     };
 
+    let session_replace = |session: &str, device: &str| {
+        handle(
+            &s,
+            &Request {
+                method: "POST".into(),
+                path: format!("/v1/inventory/devices/{device}/replace-pin"),
+                headers: BTreeMap::from([
+                    ("host".into(), format!("127.0.0.1:{PORT}")),
+                    ("origin".into(), format!("http://127.0.0.1:{PORT}")),
+                    (
+                        "cookie".into(),
+                        format!("{}={session}", rsim_api::auth::COOKIE_HTTP),
+                    ),
+                ]),
+                ..Request::default()
+            },
+        )
+    };
     for tier in [TIER_ADMIN, TIER_SUPERUSER, TIER_CHANGE_ASSESSOR, TIER_SRE] {
-        let r = replace(&tier_token(&db, &rt, tier), "r1");
+        let (session, token) = tier_credentials(&db, &rt, tier);
+        assert_eq!(replace(&token, "r1").status, 403, "{tier}");
+        let r = session_replace(&session, "r1");
+        if matches!(tier, TIER_CHANGE_ASSESSOR | TIER_SRE) {
+            assert_eq!(r.status, 403, "{tier}");
+            continue;
+        }
         assert_eq!(
             r.status,
             200,
@@ -266,6 +293,12 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
             String::from_utf8_lossy(&r.body)
         );
         assert_eq!(json(&r), json!({"device": "r1"}), "{tier}");
+        let invalid = session_replace(&session, "u1");
+        assert_eq!(invalid.status, 422);
+        assert_eq!(json(&invalid)["code"], "invalid_record");
+        let absent = session_replace(&session, "r9");
+        assert_eq!(absent.status, 404);
+        assert_eq!(json(&absent)["code"], "not_found");
     }
     assert_eq!(
         rt.block_on(db.take_pin_replacement_requests()).unwrap(),
@@ -273,8 +306,8 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
     );
 
     for token in [
-        tier_token(&db, &rt, TIER_READ_ALL),
-        tier_token(&db, &rt, TIER_MCP_ACCESS),
+        tier_credentials(&db, &rt, TIER_READ_ALL).1,
+        tier_credentials(&db, &rt, TIER_MCP_ACCESS).1,
         tables,
     ] {
         let r = replace(&token, "r1");
@@ -295,12 +328,9 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
             .is_empty()
     );
 
-    let r = replace(&all, "u1");
-    assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!(json(&r)["code"], "invalid_record");
-    let r = replace(&all, "r9");
-    assert_eq!(r.status, 404, "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!(json(&r)["code"], "not_found");
+    for device in ["r1", "u1", "r9"] {
+        assert_eq!(replace(&all, device).status, 403);
+    }
 
     // A token with only rsim.inventory.write must not bypass the pins or
     // collect gates using percent-encoded path keywords.

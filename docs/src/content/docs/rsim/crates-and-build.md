@@ -18,14 +18,16 @@ The Cargo workspace holds 19 crates.
 | `rsim-ingest` | The stanza reader, the coverage report, the link join, the lowering of each vendor and what-if scenario builds |
 | `rsim-routing` | The OSPF and BGP calculations, route installation with recursive next-hop resolution, redistribution, VRF leaking, EVPN import and convergence detection |
 | `rsim-guard` | The comparison of computed route tables and OSPF databases against collected state |
-| `rsim-scenario` | Named scenario files, revisions, layer edits and the scenario folder |
+| `rsim-scenario` | Scenario revisions, layer edits and workspace operations |
 | `rsim-textfsm` | A TextFSM engine, the ntc-templates index and the NX-OS, IOS-XR and IOS-XE templates |
 | `rsim-topologies` | The hand-built topologies for tests and benchmarks |
 | `rsim-test-support` | The shared helpers of the integration tests |
 | `rsim-contract` | The contract types, the table and claim catalogs, and the operation registry with JSON Schemas |
-| `rsim-cli` | The command `rsim` |
+| `rsim-cli` | Query and formatting logic for the server and synthetic fixtures |
+| `rsim-client` | The installed HTTPS client and MCP stdio adapter |
+| `rsim-convert` | History, table and workspace conversion under isolated admission |
 | `rsim-api` | The REST API with its OpenAPI 3.1 contract, the Streamable HTTP MCP endpoint, the browser UI and sign-in |
-| `rsim-mcp` | A Model Context Protocol server on stdio |
+| `rsim-mcp` | The tool catalog and execution against an authorized twin |
 | `rsim-tui` | The terminal client of `rsim-api` |
 | `rsim-inventory` | The inventory and sign-in database in PostgreSQL for device groups, devices, credentials with sealed secrets, routes, Equinix bindings, users, API tokens, scenarios, drafts, guardrail suites, GitHub sources and the audit log |
 

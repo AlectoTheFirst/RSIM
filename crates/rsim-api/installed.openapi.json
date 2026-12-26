@@ -1,0 +1,470 @@
+{
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "in": "cookie",
+        "name": "__Host-rsim_session",
+        "type": "apiKey"
+      },
+      "token": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "rsim installed API",
+    "version": "2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/mcp": {
+      "post": {
+        "operationId": "mcpMessage",
+        "responses": {
+          "200": {
+            "description": "Authorized JSON-RPC response"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/v1/auth/access": {
+      "post": {
+        "operationId": "access",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "intent": {
+                    "properties": {
+                      "operation": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ],
+                    "type": "object"
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "response": {
+                    "type": "object",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "intent"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Challenge or committed decision"
+          },
+          "202": {
+            "description": "Bound challenge"
+          }
+        }
+      }
+    },
+    "/v1/auth/federation/callback": {
+      "post": {
+        "operationId": "acceptFederation",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/auth/federation/removal": {
+      "post": {
+        "operationId": "removeIdentity",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/auth/federation/start": {
+      "post": {
+        "operationId": "startFederation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "operationId": "localLogin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "operationId": "signOut",
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/v1/auth/setup": {
+      "post": {
+        "operationId": "enroll",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/operations": {
+      "post": {
+        "operationId": "invoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Rsim-Context",
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "against": {
+                    "type": "string"
+                  },
+                  "arguments": {
+                    "type": "object"
+                  },
+                  "operation": {
+                    "enum": [
+                      "addDraftLayer",
+                      "addLayer",
+                      "blastRadius",
+                      "capabilities",
+                      "changeDraftLayer",
+                      "changeLayer",
+                      "cloneScenario",
+                      "collectDevice",
+                      "collectGroup",
+                      "createDraft",
+                      "createQuery",
+                      "createScenario",
+                      "deleteCredential",
+                      "deleteDevice",
+                      "deleteDraft",
+                      "deleteDraftLayer",
+                      "deleteEdgeDeviceBinding",
+                      "deleteFabricPortBinding",
+                      "deleteGithubSource",
+                      "deleteGroup",
+                      "deleteJumpHost",
+                      "deleteLayer",
+                      "deleteRoute",
+                      "deleteScenario",
+                      "deleteSite",
+                      "deleteSuite",
+                      "diffClaim",
+                      "diffQuery",
+                      "diffTable",
+                      "exportDraft",
+                      "exportScenario",
+                      "exportTable",
+                      "getAuthSettings",
+                      "getCollection",
+                      "getConfigText",
+                      "getCoverage",
+                      "getDevice",
+                      "getDraft",
+                      "getEntry",
+                      "getGroup",
+                      "getImpact",
+                      "getInventory",
+                      "getMe",
+                      "getOpenApi",
+                      "getPathDrawing",
+                      "getQuery",
+                      "getScenario",
+                      "getSecretKey",
+                      "getSourceLines",
+                      "getStep",
+                      "getTopology",
+                      "getTwin",
+                      "ignoreDevice",
+                      "importScenario",
+                      "importSites",
+                      "inventoryDevices",
+                      "listAllTokens",
+                      "listAudit",
+                      "listAuthEvents",
+                      "listBindings",
+                      "listClaims",
+                      "listConfigSections",
+                      "listCredentials",
+                      "listDevices",
+                      "listDrafts",
+                      "listGithubSources",
+                      "listGroupMappings",
+                      "listGroups",
+                      "listIgnoredDevices",
+                      "listJumpHosts",
+                      "listRoutes",
+                      "listScenarios",
+                      "listSites",
+                      "listSshPins",
+                      "listSsoProviders",
+                      "listSuites",
+                      "listTables",
+                      "listTiers",
+                      "listTokens",
+                      "listTopologies",
+                      "listUsers",
+                      "listVendors",
+                      "lpmTable",
+                      "patchDraft",
+                      "patchScenario",
+                      "prepareApproval",
+                      "prepareUnmask",
+                      "promoteDraft",
+                      "putCollection",
+                      "putCredential",
+                      "putDevice",
+                      "putEdgeDeviceBinding",
+                      "putFabricPortBinding",
+                      "putGithubSource",
+                      "putGroup",
+                      "putJumpHost",
+                      "putRoute",
+                      "putSite",
+                      "putSuite",
+                      "queryTable",
+                      "rebaseScenario",
+                      "replacePin",
+                      "revertDraft",
+                      "revertScenario",
+                      "runBatch",
+                      "runClaim",
+                      "runPathQuery",
+                      "runQueryClaim",
+                      "runSetQuery",
+                      "runSuite",
+                      "searchTwin",
+                      "stopIgnoringDevice",
+                      "summarizeTable",
+                      "sweepLinks",
+                      "syncGithubSource",
+                      "topTable",
+                      "uniqueTable"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized JSON v2 response",
+            "headers": {
+              "X-Rsim-Context": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              },
+              "X-Rsim-Query-Reference": {
+                "schema": {
+                  "pattern": "^[A-Za-z0-9_-]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/v1/twins/query": {
+      "post": {
+        "operationId": "point",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/v1/twins/status": {
+      "post": {
+        "operationId": "status",
+        "responses": {
+          "2XX": {
+            "description": "Accepted"
+          },
+          "default": {
+            "description": "Request unavailable"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ]
+      }
+    }
+  }
+}

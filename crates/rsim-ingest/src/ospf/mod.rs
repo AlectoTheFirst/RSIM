@@ -18,11 +18,12 @@ mod text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::estate::SnapshotReader;
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::ospf::{
     Body, Database, LinkKind, Lsa, LsaType, Reference, RouterLink, Version, mask_len,
 };
-use rsim_store::{Hash, Snapshot, Store, StoreError};
+use rsim_store::{Hash, Snapshot, StoreError};
 
 use crate::bgp::{Answer, Collected, Outcome, Scope, SectionOutcome};
 
@@ -184,7 +185,7 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
 
 /// The OSPF sections of each device of a snapshot.
 pub fn inputs(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, OspfSections>, StoreError> {
     let mut out = BTreeMap::new();
@@ -211,7 +212,7 @@ pub fn inputs(
 /// The OSPF databases of each device of a snapshot whose vendor reads
 /// OSPF.
 pub fn of_snapshot(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceOspf>, StoreError> {
     let sections = inputs(store, snap)?;

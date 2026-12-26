@@ -1,85 +1,95 @@
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ include "rsim.fullname" . }}
-  labels: {{- include "rsim.labels" . | nindent 4 }}
-    app.kubernetes.io/component: api
-spec:
-  selector: {{- include "rsim.selectorLabels" . | nindent 4 }}
-    app.kubernetes.io/component: api
-  ports:
-    - name: http
-      port: {{ .Values.service.port }}
-      targetPort: http
-{{- if .Values.ingress.enabled }}
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: {{ include "rsim.fullname" . }}
-  labels: {{- include "rsim.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
-  annotations: {{- toYaml . | nindent 4 }}
-  {{- end }}
-spec:
-  {{- with .Values.ingress.className }}
-  ingressClassName: {{ . }}
-  {{- end }}
-  {{- if .Values.ingress.tls.enabled }}
-  tls:
-    - hosts: [{{ .Values.ingress.host | quote }}]
-      secretName: {{ .Values.ingress.tls.secretName }}
-  {{- end }}
-  rules:
-    - host: {{ .Values.ingress.host | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ include "rsim.fullname" . }}
-                port:
-                  name: http
-{{- end }}
-{{- if .Values.networkPolicy.enabled }}
----
-# The API port: only the peers of networkPolicy.apiFrom. The pod can reach
-# each address, because the collector connects to the devices.
+{{- define "rsim.egress" -}}
+- to:
+    - ipBlock: { cidr: {{ printf "%s/32" .address | quote }} }
+  ports: [{ port: {{ .port | default 5432 }}, protocol: TCP }]
+{{- end -}}
+
+{{ if eq .Values.networkPolicy "chart" -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "rsim.fullname" . }}-api
+  name: {{ include "rsim.fullname" . }}-default-deny
   labels: {{- include "rsim.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels: {{- include "rsim.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: api
-  policyTypes: [Ingress]
-  ingress:
-    - from: {{- toYaml .Values.networkPolicy.apiFrom | nindent 8 }}
-      ports:
-        - port: 8787
-          protocol: TCP
----
-# PostgreSQL: only the pod of the instance, and no egress.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ include "rsim.fullname" . }}-postgres
-  labels: {{- include "rsim.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels: {{- include "rsim.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: postgres
   policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+{{ end -}}
+{{ range $role := include "rsim.roles" . | fromJsonArray -}}
+{{- $ctx := include "rsim.context" (dict "root" $ "role" $role) | fromJson -}}
+{{- $_ := set $ctx "root" $ -}}
+{{- $server := has $role (list "api" "webhook" "verify-api") -}}
+{{ if eq $.Values.networkPolicy "chart" -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {{- include "rsim.metadata" $ctx | nindent 2 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "rsim.roleLabels" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  {{- if $server }}
   ingress:
     - from:
+        {{- if eq $role "verify-api" }}
         - podSelector:
-            matchLabels: {{- include "rsim.selectorLabels" . | nindent 14 }}
-              app.kubernetes.io/component: api
-      ports:
-        - port: 5432
-          protocol: TCP
+            matchLabels: {{- include "rsim.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: verifier
+        {{- else }}
+        - ipBlock: { cidr: {{ printf "%s/32" (ternary $.Values.apiProxy $.Values.callbackProxy (eq $role "api")) | quote }} }
+        {{- end }}
+      ports: [{ port: 8787, protocol: TCP }]
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if $ctx.grant.targets }}
+  egress:
+    {{- range $target := $ctx.grant.targets }}
+    {{- if eq $target "verify-api" }}
+    - to:
+        - podSelector:
+            matchLabels: {{- include "rsim.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: verify-api
+      ports: [{ port: 8787, protocol: TCP }]
+    {{- else if and (eq $target "database") $.Values.database.release }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.database.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsim-database
+              app.kubernetes.io/instance: {{ $.Values.database.release | quote }}
+              app.kubernetes.io/component: postgres
+              rsim.io/installation: {{ $.Values.installation | quote }}
+              rsim.io/zone: {{ $.Values.zone | quote }}
+      ports: [{ port: 5432, protocol: TCP }]
+    {{- else if eq $target "devices" }}
+    {{- range $.Values.devices }}
+    {{- include "rsim.egress" . | nindent 4 }}
+    {{- end }}
+    {{- else }}
+    {{- include "rsim.egress" (index $.Values $target) | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- else }}
   egress: []
-{{- end }}
+  {{- end }}
+{{ end -}}
+{{ if $server -}}
+---
+apiVersion: v1
+kind: Service
+metadata: {{- include "rsim.metadata" $ctx | nindent 2 }}
+spec:
+  type: ClusterIP
+  {{- if eq $role "verify-api" }}
+  clusterIP: {{ $.Values.verifyService | quote }}
+  {{- end }}
+  selector: {{- include "rsim.roleLabels" $ctx | nindent 4 }}
+  ports:
+    - { name: https, port: 8787, targetPort: https, appProtocol: https }
+{{ end -}}
+{{ end -}}

@@ -1,6 +1,6 @@
 # Status
 
-`../rsim-project/BUILD_BRIEF.md` section 13 gives the steps. `../rsim-project/roadmap.md` gives the order.
+The [installed security and recovery candidate](deploy/release/README.md) is under qualification. Keep deployment on hold until the candidate has passed both independent recovery exercises and the capacity checks. Earlier development milestones below describe engine and client capabilities. The [installed API](docs/src/content/docs/rsim/rest-api.md) and [client guides](docs/src/content/docs/rsim/cli.md) define the current access path.
 
 | Step | State |
 |---|---|
@@ -86,13 +86,13 @@ Complete:
 - the inventory in PostgreSQL, `rsim-inventory`
 - the sign-in of `rsim-api` and the load of a newer snapshot with no restart
 - the browser UI in `ui/`
-- the named scenarios and the guardrail suites of `rsim-api` in the inventory database or in memory, the change of the description, the suites and the name of a scenario, its removal, and the export and the import of the portable scenario `rsim_scenario_spec: 1`
-- the drafts of `rsim-api` at `/v1/drafts`: the private scenarios of each user with each edit kind, their twins, the limit of 8 drafts, the time of 24 hours after the last use, and the promotion to a shared scenario
+- encrypted named scenarios and guardrail suites with explicit ownership, sharing and portable scenario import and export
+- the private draft operations of `rsim-api`: the private scenarios of each user with each edit kind, their twins, the limit of 8 drafts, the time of 24 hours after the last use, and the promotion to a shared scenario
 - the GitHub sources of `rsim-api`: the sync of the scenarios and the suites of a branch and of the scenarios of its open pull requests by webhook, by poll and on request, the rebase of these scenarios onto the held snapshot, and the tab GitHub in Settings
 - the second VLAN tag with the TPIDs
 - the container images, the compose file, the Helm chart and the CI image build
-- part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
-- part T2a of `rsim-tui`: the route `GET /v1/twins/{twin}/search`, `tables::search`, the MCP tool `search` and the command `rsim <twin> search <text>`
+- part T1 of the terminal client `rsim-tui`: the protected connection profile, the HTTPS client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
+- part T2a of `rsim-tui` covers authenticated table search with the current table permissions
 - part T3 of `rsim-tui`: the history and the completion of the command line, the commands `path` and `set`, the path list, the hop list with the ladder and the reply, the step panel with the source lines, the packet replay on the hop list, and the part table of a set query
 - part T4 of `rsim-tui`: the claim catalog and the claim view on the twin, the devices and a query, the difference of a table, a query and a claim against the previous snapshot with the fade of the changed rows, and the link-down layers `down` and `up`
 - part T5 of `rsim-tui`: the topology view of a scope and of the paths of a query with their source, their ends and the neighbours of their devices, with the Braille lines on the canvas, the device cards, the links that are down in the link-down layers, the limit of 300 devices with the device field, the packet replay on the map and the move of the view with the mouse
@@ -102,4 +102,4 @@ Complete:
 - part U3 of `rsim-tui`: the device panel, the minimap and the keys of the neighbours and the hops of the topology view
 - part U4 of `rsim-tui`: the sidebar of the table groups, the row panel below the table, the bars of `summarize` and `unique`, the claim results with the evidence, and the signs of the changes
 
-The workspace manifest lists 19 crates. The build brief gives the implementation steps.
+The workspace manifest lists the libraries, installed commands and separate test helpers.

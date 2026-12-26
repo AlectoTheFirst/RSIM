@@ -10,7 +10,7 @@ import { Segmented } from "../page/Segmented";
 import { useVirtualRows } from "../page/VirtualRows";
 import { moveCurrent } from "../page/virtual";
 import { TYPE } from "../theme";
-import { MAX_WINDOWS, useDeviceConfig } from "./configRead";
+import { MAX_WINDOWS, useCanUnmask, useDeviceConfig } from "./configRead";
 import {
   type ConfigLine,
   SOURCE_WINDOW_MAX,
@@ -151,8 +151,32 @@ function ConfigLines(props: {
 }
 
 export function ConfigDialog(props: ConfigDialogProps) {
+  const allowed = useCanUnmask();
+  const key = JSON.stringify([props.twin,props.device]);
+  const [unmasked,setUnmasked] = useState<string | null>(null);
+  const reveal = allowed && unmasked === key;
+  useEffect(()=>{
+    if (!reveal) {
+      setUnmasked(null);
+      return;
+    }
+    const hide = () => setUnmasked(null);
+    const changed = () => { if (document.hidden) hide(); };
+    document.addEventListener("visibilitychange",changed);
+    const timer = setTimeout(hide,5*60*1000);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange",changed);
+    };
+  },[key,reveal]);
+  // Remount the viewer so text, selections and searches disappear together.
+  return <ConfigViewer {...props} key={key+reveal} reveal={reveal}
+    toggle={allowed ? ()=>setUnmasked(reveal ? null : key) : undefined} />;
+}
+
+function ConfigViewer(props: ConfigDialogProps & {reveal:boolean; toggle:(()=>void) | undefined}) {
   const { twin, device } = props;
-  const { files, selectedFile, lines, whole, truncated, busy, error, reload, select } = useDeviceConfig(twin, device);
+  const { files, selectedFile, lines, whole, truncated, busy, error, reload, select } = useDeviceConfig(twin, device, props.reveal);
   const [query, setQuery] = useState("");
   const [show, setShow] = useState<Show>("all");
   const [picked, setPicked] = useState<ReadonlySet<number>>(() => new Set());
@@ -247,6 +271,9 @@ export function ConfigDialog(props: ConfigDialogProps) {
   return (
     <Dialog title="Config" label={`Config of ${device}`} head={<span class="t-value muted">{device}</span>} foot={foot} onClose={props.onClose}>
       <div class="whatif-config-bar">
+        {props.toggle ? <button type="button" onClick={props.toggle}>
+          {props.reveal ? "Hide sensitive lines" : "Verify to unmask"}
+        </button> : null}
         {files && files.length > 1 ? (
           <select
             aria-label="Config source file"

@@ -1,6 +1,8 @@
 //! The registry of the operations. The MCP tools, the CLI commands and the
 //! HTTP routes come from it.
 
+pub mod policy;
+
 use serde_json::{Value, json};
 
 use crate::args::{

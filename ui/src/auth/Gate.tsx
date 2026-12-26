@@ -1,54 +1,17 @@
-// The sign-in of the page: the one-time setup of the first admin, the
-// sign-in form with optional SSO providers, and the views of the signed-in
-// user. On a server with no sign-in, the page shows the views with no user.
+// Every protected view is mounted under a verified, disposable session.
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { App } from "../App";
-import { ApiProblem, getMe, getSetup, onUnauthorized, setUp, signIn, signOut } from "../api/client";
-import type { Me, SetupState, SsoProviderPublic } from "../api/types";
+import { clearSession, current, identify, onUnauthorized, rememberSearch, stamp } from "../api/session";
+import { federation, setUp, signIn } from "../api/access";
+import { endBrowserSession } from "./endBrowserSession";
+import type { Me } from "../api/types";
 import { Card } from "../page/Card";
-import { Pill } from "../page/Pill";
-import { problemText, secondsLeft, ssoErrorText, waitDetail, waitUntil } from "./model";
+import { problemText, secondsLeft, waitDetail, waitUntil } from "./model";
 import { UserContext } from "./user";
 import "./auth.css";
 
-type Phase =
-  | { kind: "loading" }
-  | { kind: "off" }
-  | { kind: "setup" }
-  | { kind: "signin"; setup: SetupState }
-  | { kind: "in"; user: Me }
-  | { kind: "failed"; text: string };
-
-/** Reads and removes `?sso_error=` from the page URL on initial load. */
-function takeSsoError(): string | null {
-  const u = new URLSearchParams(window.location.search);
-  const code = u.get("sso_error");
-  if (!code) return null;
-  u.delete("sso_error");
-  const next = u.toString();
-  window.history.replaceState(null, "", next ? `?${next}` : window.location.pathname || "/");
-  return ssoErrorText(code);
-}
-
-/** The state of the page from the answers of `/v1/auth/setup` and `/v1/auth/me`. */
-async function readPhase(): Promise<Phase> {
-  let setup: SetupState;
-  try {
-    setup = await getSetup();
-  } catch (e) {
-    if (e instanceof ApiProblem && e.status === 404) return { kind: "off" };
-    return { kind: "failed", text: problemText(e) };
-  }
-  if (!setup.sign_in) return { kind: "off" };
-  if (setup.open) return { kind: "setup" };
-  try {
-    return { kind: "in", user: await getMe() };
-  } catch (e) {
-    if (e instanceof ApiProblem && e.status === 401) return { kind: "signin", setup };
-    return { kind: "failed", text: problemText(e) };
-  }
-}
+type Phase = { kind:"loading" } | { kind:"signin"; problem?:string; retrySignOut?:boolean } | { kind:"in"; user:Me; generation:number };
 
 /** A problem with the wait of a 429 counted down to 0. */
 function useProblem(): [string | null, boolean, (e: unknown) => void, () => void] {
@@ -82,17 +45,6 @@ function BrandMark() {
     </span>
   );
 }
-
-/** Key icon for SSO provider buttons. */
-function SsoIcon() {
-  return (
-    <svg class="icon" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <circle cx="7.5" cy="10" r="3.5" />
-      <path d="M11 10h6M14.5 10v2.5M17 10v2" />
-    </svg>
-  );
-}
-
 /** A field of a sign-in form: its name above the input, and the message of a refusal below it. */
 function Field(props: {
   id: string;
@@ -151,172 +103,158 @@ function AuthCard(props: { title: string; children?: ComponentChildren }) {
   );
 }
 
-const NAME_RULE = "lower-case letters, digits, . _ @ -, at most 64";
-const PASSWORD_RULE = "12 to 1024 characters";
-
-function SsoButton(props: { provider: SsoProviderPublic }) {
-  const p = props.provider;
-  return (
-    <a class="auth-sso-btn" href={`/v1/auth/sso/${encodeURIComponent(p.slug)}/login`}>
-      <span class="auth-sso-label">
-        <SsoIcon />
-        <span>Sign in with {p.display_name}</span>
-      </span>
-      <Pill tone="action">{p.protocol.toUpperCase()}</Pill>
-    </a>
-  );
-}
-
-function SignInPage(props: { setup: SetupState; ssoError: string | null; onIn: (u: Me) => void }) {
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [problem, waiting, setProblem, clear] = useProblem();
-  const providers = props.setup.sso_providers ?? [];
-  const hasSso = providers.length > 0;
-  const localEnabled = props.setup.local_enabled !== false;
-
-  const submit = (e: Event) => {
+function SignInPage(props:{
+  message?:string;
+  onIn:(user:Me)=>void;
+  onSignOut:()=>void;
+  retrySignOut?:boolean;
+}) {
+  const [mode,setMode] = useState<"local"|"sso"|"setup">("local");
+  const [name,setName] = useState("");
+  const [password,setPassword] = useState("");
+  const [credential,setCredential] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [problem,waiting,setProblem,clear] = useProblem();
+  const [message,setMessage] = useState(props.message);
+  const select = (kind:typeof mode) => {
+    setMode(kind);
+    clear();
+    setName(""); setPassword(""); setCredential(""); setMessage(undefined);
+  };
+  const submit = async (e:Event) => {
     e.preventDefault();
+    if (busy || waiting) return;
+    const id = stamp();
     setBusy(true);
     clear();
-    signIn(name.trim(), password)
-      .then(props.onIn)
-      .catch((x: unknown) => {
-        setProblem(x);
-        setPassword("");
-      })
-      .finally(() => setBusy(false));
+    setMessage(undefined);
+    try {
+      if (mode === "sso") { await federation(name.trim()); return; }
+      if (mode === "setup") {
+        await setUp(name.trim(),password,credential.trim());
+        current(id);
+        select("local");
+        setMessage("Enrollment complete. Sign in with the new account.");
+      } else {
+        const user = await signIn(name.trim(),password);
+        current(id);
+        props.onIn(user);
+      }
+    } catch (e) {
+      if (stamp() === id) setProblem(e);
+    } finally { setPassword(""); setCredential(""); setBusy(false); }
   };
-
-  return (
-    <AuthCard title="Sign in">
-      {props.ssoError ? (
-        <div class="auth-alert" role="alert">
-          {props.ssoError}
-        </div>
-      ) : null}
-      {hasSso ? (
-        <div class="auth-sso-list" role="group" aria-label="Single sign-on">
-          {providers.map((p) => (
-            <SsoButton key={p.slug} provider={p} />
-          ))}
-        </div>
-      ) : null}
-      {hasSso && localEnabled ? (
-        <div class="auth-divider" aria-hidden="true">
-          <span class="t-label">Local account</span>
-        </div>
-      ) : null}
-      {localEnabled ? (
-        <form class="auth-form" aria-label="Sign in" onSubmit={submit}>
-          <Field id="signin-name" name="User name" type="text" autoComplete="username" autoFocus={!hasSso} value={name} onInput={setName} />
-          <Field id="signin-password" name="Password" type="password" autoComplete="current-password" value={password} onInput={setPassword} message={problem} />
-          <button type="submit" class="auth-submit" disabled={busy || waiting}>
-            Sign in
-          </button>
-        </form>
-      ) : !hasSso ? (
-        <div class="auth-alert" role="alert">
-          No sign-in method is enabled.
-        </div>
-      ) : null}
-    </AuthCard>
-  );
-}
-
-function SetupPage(props: { onIn: (u: Me) => void; onDone: () => void }) {
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
-  const [again, setAgain] = useState("");
-  const [differ, setDiffer] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [problem, waiting, setProblem, clear] = useProblem();
-  const submit = (e: Event) => {
-    e.preventDefault();
-    clear();
-    if (password !== again) {
-      setDiffer(true);
-      return;
-    }
-    setDiffer(false);
-    setBusy(true);
-    setUp(name.trim(), password)
-      .then(props.onIn)
-      .catch((x: unknown) => {
-        if (x instanceof ApiProblem && x.status === 409) props.onDone();
-        else setProblem(x);
-      })
-      .finally(() => setBusy(false));
-  };
-  return (
-    <AuthCard title="First admin">
-      <form class="auth-form" aria-label="First admin" onSubmit={submit}>
-        <Field id="setup-name" name="User name" type="text" autoComplete="username" autoFocus title={NAME_RULE} value={name} onInput={setName} />
-        <Field id="setup-password" name="Password" type="password" autoComplete="new-password" title={PASSWORD_RULE} value={password} onInput={setPassword} />
-        <Field
-          id="setup-again"
-          name="Password again"
-          type="password"
-          autoComplete="new-password"
-          value={again}
-          onInput={(v) => {
-            setAgain(v);
-            setDiffer(false);
-          }}
-          message={differ ? "passwords differ" : problem}
-        />
-        <button type="submit" class="auth-submit" disabled={busy || waiting}>
-          Make admin
+  return <AuthCard title={mode === "setup" ? "Enroll first administrator" : "Sign in"}>
+    {message && <div role="status" class="auth-message">{message}</div>}
+    <form class="auth-form" onSubmit={submit} autoComplete="off">
+      <Field id="signin-name" name={mode === "sso" ? "Provider ID" : "User name"} type="text"
+             autoComplete="off" autoFocus value={name} onInput={setName}/>
+      {mode === "setup" && <Field id="enroll-proof" name="One-time enrollment credential" type="password"
+             autoComplete="off" value={credential} onInput={setCredential}/>}
+      {mode !== "sso" && <Field id="signin-password" name={mode === "setup" ? "New password" : "Password"} type="password"
+             autoComplete={mode === "setup" ? "new-password" : "current-password"} value={password} onInput={setPassword}/>}
+      {problem && <div class="auth-alert" role="alert">{problem}</div>}
+      <button class="auth-submit" type="submit" disabled={busy || waiting}>
+        {mode === "sso" ? "Continue with provider" : mode === "setup" ? "Enroll" : "Sign in"}
+      </button>
+      {mode !== "local" && <button type="button" class="auth-sso-btn" disabled={busy} onClick={()=>select("local")}>Use a local account</button>}
+      {mode === "local" && <>
+        <button type="button" class="auth-sso-btn" disabled={busy} onClick={()=>select("sso")}>Single sign-on</button>
+        <button type="button" class="auth-sso-btn" disabled={busy} onClick={()=>select("setup")}>First enrollment</button>
+      </>}
+      {(props.retrySignOut || problem) && (
+        <button type="button" class="auth-sso-btn" disabled={busy} onClick={props.onSignOut}>
+          {props.retrySignOut ? "Retry sign-out" : "Sign out of this browser"}
         </button>
-      </form>
-    </AuthCard>
-  );
+      )}
+    </form>
+  </AuthCard>;
 }
 
-/** The page: the setup, the sign-in or the views, by the state of the server. */
-export function Root() {
-  const [phase, setPhase] = useState<Phase>({ kind: "loading" });
-  const [ssoError] = useState<string | null>(() => takeSsoError());
-  const reread = () => void readPhase().then(setPhase);
-
-  useEffect(reread, []);
-
-  useEffect(() => {
-    if (phase.kind !== "in") return;
-    onUnauthorized(() => reread());
-    return () => onUnauthorized(null);
-  }, [phase.kind]);
-
-  switch (phase.kind) {
-    case "loading":
-      return <main class="auth-ground" />;
-    case "off":
-      return <App />;
-    case "failed":
-      return (
-        <AuthCard title="Sign in">
-          <div class="auth-alert" role="alert">
-            {phase.text}
-          </div>
-        </AuthCard>
-      );
-    case "setup":
-      return <SetupPage onIn={(user) => setPhase({ kind: "in", user })} onDone={reread} />;
-    case "signin":
-      return <SignInPage setup={phase.setup} ssoError={ssoError} onIn={(user) => setPhase({ kind: "in", user })} />;
-    case "in":
-      return (
-        <UserContext.Provider value={phase.user}>
-          <App
-            user={phase.user}
-            onSignOut={() =>
-              void signOut()
-                .catch(() => undefined)
-                .finally(reread)
-            }
-          />
-        </UserContext.Provider>
-      );
-  }
+export function Root({ initial }: { initial:string }) {
+  const [phase,setPhase] = useState<Phase>({kind:"loading"});
+  const link = useRef(initial);
+  const peers = useRef<BroadcastChannel | null>(null);
+  const lock = (problem?:string, retrySignOut = false) => {
+    clearSession();
+    link.current = "";
+    setPhase({kind:"signin",problem,retrySignOut});
+  };
+  const enter = (user:Me) => {
+    if (link.current) { rememberSearch(link.current); link.current = ""; }
+    setPhase({kind:"in",user,generation:stamp()});
+  };
+  useEffect(()=>{
+    const check = () => {
+      clearSession();
+      setPhase({kind:"loading"});
+      const id = stamp();
+      void identify().then(user=>{
+        if (stamp()===id) enter(user);
+      }).catch(()=>{
+        if (stamp()===id) { clearSession(); setPhase({kind:"signin"}); }
+      });
+    };
+    const hide = () => {
+      document.documentElement.hidden = true;
+      clearSession();
+      setPhase({kind:"loading"});
+    };
+    const resume = () => {
+      check();
+      // A stale bfcache frame must not be visible before the old tree is unmounted.
+      requestAnimationFrame(()=>{ document.documentElement.hidden = false; });
+    };
+    const show = (event:PageTransitionEvent) => { if (event.persisted) resume(); };
+    const move = () => { history.replaceState(null,"","/"); hide(); resume(); };
+    onUnauthorized(()=>lock("Access changed. Sign in again."));
+    if (typeof BroadcastChannel !== "undefined") {
+      peers.current = new BroadcastChannel("rsim.session.v2");
+      peers.current.onmessage = ()=>lock("Session changed in another tab.");
+    }
+    window.addEventListener("pagehide",hide);
+    window.addEventListener("pageshow",show);
+    window.addEventListener("popstate",move);
+    check();
+    return ()=>{
+      onUnauthorized(null);
+      peers.current?.close();
+      window.removeEventListener("pagehide",hide);
+      window.removeEventListener("pageshow",show);
+      window.removeEventListener("popstate",move);
+      clearSession();
+    };
+  },[]);
+  useEffect(()=>{
+    if (phase.kind!=="in") return;
+    const id = phase.generation;
+    let active = true;
+    const check = () => {
+      if (!active || stamp()!==id || document.hidden) return;
+      void identify().catch(()=>{ if (active && stamp()===id) lock("Session unavailable. Sign in again."); });
+    };
+    const timer = window.setInterval(check,30000);
+    document.addEventListener("visibilitychange",check);
+    return ()=>{ active=false; clearInterval(timer); document.removeEventListener("visibilitychange",check); };
+  },[phase]);
+  const renderedAt = stamp();
+  const leave = async () => {
+    // Ignore a second click or a control from a tab that has just locked.
+    if (renderedAt !== stamp()) return;
+    setPhase({kind:"loading"});
+    const ending = endBrowserSession();
+    peers.current?.postMessage("lock");
+    const result = await ending;
+    if (result === "confirmed") lock();
+    if (result === "unconfirmed") lock("Local data cleared. Server sign-out was not confirmed.", true);
+  };
+  if (phase.kind==="loading") return <main class="auth-ground" aria-busy="true"/>;
+  if (phase.kind==="signin") return <SignInPage
+    key={renderedAt} message={phase.problem} retrySignOut={phase.retrySignOut}
+    onSignOut={()=>void leave()}
+    onIn={user=>{peers.current?.postMessage("lock"); enter(user);}}
+  />;
+  return <UserContext.Provider value={phase.user}>
+    <App key={phase.generation} user={phase.user} onSignOut={()=>void leave()}/>
+  </UserContext.Provider>;
 }

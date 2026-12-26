@@ -1,0 +1,44 @@
+{{- $roles := list -}}
+{{- if ne .Values.zone "conversion" -}}
+  {{- $roles = append $roles "rsim_authority" -}}
+{{- end -}}
+{{- if .Values.replacementAudit -}}
+  {{- $roles = append $roles "rsim_audit" -}}
+{{- end -}}
+{{- range $client := .Values.clients -}}
+  {{- $name := replace "-" "_" $client.role -}}
+  {{- if eq $name "demo_seed" }}{{ $name = "collector" }}{{ end -}}
+  {{- if eq $name "verify_api" }}{{ $name = "api" }}{{ end -}}
+  {{- if eq $name "backup" }}{{ $roles = append $roles "rsim_dump" }}{{ end -}}
+  {{- $roles = append $roles (printf "rsim_%s" $name) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata: {{- include "rsimdb.metadata" . | nindent 2 }}
+immutable: true
+data:
+  pg_hba.conf: |
+    local all all reject
+    hostnossl all all all reject
+    hostssl {{ .Values.database }} {{ $roles | uniq | sortAlpha | join "," }} all scram-sha-256 clientcert=verify-full
+    host all all all reject
+  postgresql.conf: |
+    data_directory = '/var/lib/postgresql/data'
+    hba_file = '/etc/rsim-postgres/pg_hba.conf'
+    listen_addresses = '*'
+    port = 5432
+    unix_socket_directories = ''
+    ssl = on
+    ssl_min_protocol_version = 'TLSv1.3'
+    ssl_cert_file = '/run/rsim/tls/server.pem'
+    ssl_key_file = '/run/rsim/tls/server.key'
+    ssl_ca_file = '/run/rsim/tls/client-ca.pem'
+    password_encryption = 'scram-sha-256'
+    fsync = on
+    full_page_writes = on
+    synchronous_commit = on
+    log_statement = 'none'
+    log_min_error_statement = 'panic'
+    log_parameter_max_length = 0
+    log_parameter_max_length_on_error = 0
+    logging_collector = off

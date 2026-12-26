@@ -1,17 +1,3 @@
-rsim {{ .Chart.AppVersion }} is installed as {{ include "rsim.fullname" . }}.
-{{- if .Values.ingress.enabled }}
-
-Open {{ ternary "https" "http" .Values.ingress.tls.enabled }}://{{ .Values.ingress.host }}/ and make the first admin on the setup page.
-{{- else }}
-
-With no ingress, forward the port and open http://localhost:8787/:
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rsim.fullname" . }} 8787:{{ .Values.service.port }}
-{{- end }}
-While no user exists, the first visitor makes the admin.
-{{- if .Values.demo.seed }}
-
-The init container seed writes the demo estate into an empty store.
-{{- else if not .Values.collector.enabled }}
-
-The collector is off, so the twin `store` has no snapshot.
-{{- end }}
+The {{ .Values.operation }} release uses {{ .Values.installation }} in the {{ .Values.zone }} zone.
+Check the signed deployment evidence and the health of each role before admitting traffic.
+The database, authority and volume claims are managed outside this release.

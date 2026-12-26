@@ -4,7 +4,9 @@
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CONFIG_PAGE } from "../src/api/client";
+import { access } from "../src/api/access";
+import { browser, json, unavailable } from "./installedBrowser";
+import { ApiProblem, CONFIG_PAGE } from "../src/api/client";
 import type { ConfigSection, Me } from "../src/api/types";
 import { TOKEN_SCOPES, TOKEN_SCOPE_GROUPS, selectableTokenScopes } from "../src/auth/model";
 import { UserContext } from "../src/auth/user";
@@ -72,89 +74,103 @@ describe("the scope of the full config in the forms of a tier and of a token", (
   });
 });
 
-const real = globalThis.fetch;
-/** The path of each request, in the order of the requests. */
-let sent: string[] = [];
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": status === 200 ? "application/json" : "application/problem+json" } });
-
-/** Answers each request with the answer of `answer` for its path. */
-function serve(answer: (path: string) => Response) {
-  sent = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const path = String(input);
-    sent.push(path);
-    return answer(path);
-  }) as typeof fetch;
-}
+// Replace the proof exchange, keeping the real target preparation and the
+// request that binds each page to the snapshot.
+vi.mock("../src/api/access", () => ({ access: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), setUp: vi.fn() }));
 
 /** The line `n` of the config of r1. The BGP stanza is in the lines 2,001 to 2,003. */
 const text = (n: number) => (n === 1 ? "hostname r1" : n === 2001 ? "router bgp 64512" : n === 2002 ? "  neighbor 192.0.2.2" : n === 2003 ? "    password 3 fake-secret-1" : `vlan ${n}`);
 
-/** The answer of the config text of a section of `total` lines for the parameter `lines` of `path`. */
-function page(path: string, file: string, total: number): Response {
-  const q = new URLSearchParams(path.slice(path.indexOf("?") + 1));
-  const [first, last] = q.get("lines")!.split("-").map(Number) as [number, number];
-  const end = Math.min(last, first + CONFIG_PAGE - 1, total);
-  const lines: ConfigLine[] = [];
-  for (let n = first; n <= end; n++) lines.push({ number: n, text: text(n) });
-  const config = { device: q.get("device"), section: q.get("section"), file, format: "text", total_lines: total, first_line: first, last_line: last, lines, next_line: first <= end && end < total ? end + 1 : null };
-  return json({ config });
-}
-
 const R1 = "r1/config@0123456789ab";
 const TOTAL = 2003;
-
-/** A server with the config of r1 of `TOTAL` lines, and the table `functions` with the spans of 2 lines. */
-function r1(path: string): Response {
-  if (path.includes("/config/sections")) return json({ sections: [section({ file: R1, lines: TOTAL })] });
-  if (path.includes("/config?")) return page(path, R1, TOTAL);
-  if (path.includes("/tables/functions/rows")) return json({ columns: ["provenance"], rows: [[[`${R1}:1-1`]], [[`${R1}:40-40`]]] });
-  if (path.includes("/sources")) {
-    return json({
-      source: {
-        lines: [
-          { number: 1, text: "hostname r1" },
-          { number: 40, text: "vlan 40" },
-        ],
-      },
-    });
-  }
-  throw new Error(`no answer for ${path}`);
-}
-
-// A container that holds a component that renders no element.
+const snapshot = "snapshot-2026-12-10-080000";
+const twin = { id: snapshot };
+const full = me(["rsim.twin.sources", CONFIG_SCOPE, "rsim.twin.tables"]);
+const firstTarget = "a".repeat(64);
+const nextTarget = "b".repeat(64);
 const container = { childNodes: [] } as unknown as HTMLElement;
 
-afterEach(async () => {
-  await act(() => render(null, container));
-  globalThis.fetch = real;
-});
+function sections(total = TOTAL) {
+  return json({ twin, device: "r1", sections: [section({ file: R1, lines: total })] });
+}
+
+function page(first: number, total = TOTAL, file = R1) {
+  const [device, name] = file.split("@")[0]!.split("/");
+  const last = first + CONFIG_PAGE - 1;
+  const end = Math.min(last, total);
+  const lines: ConfigLine[] = [];
+  for (let n = first; n <= end; n++) lines.push({ number: n, text: text(n) });
+  return {
+    twin, config: {
+      device, section: name, file, format: "text", total_lines: total, first_line: first, last_line: last,
+      lines, next_line: end < total ? end + 1 : null,
+    },
+  };
+}
+
+function pages(first: number, target: string, total = TOTAL, file = R1) {
+  return [json({ target }), json(page(first, total, file))];
+}
+
+function list(device = "r1") {
+  return { operation: "listConfigSections", arguments: { device } };
+}
+
+function pageCalls(first: number, section = "config", device = "r1") {
+  const args = { device, section, lines: String(first) + "-" + (first + CONFIG_PAGE - 1) };
+  return [
+    { operation: "prepareUnmask", snapshot, arguments: args },
+    { operation: "getConfigText", snapshot, arguments: args },
+  ];
+}
+
+const spans = () => json({ columns: ["provenance"], rows: [[[R1 + ":1-1"]], [[R1 + ":40-40"]]] });
+const masked = [{ number: 1, text: "hostname r1" }, { number: 40, text: "vlan 40" }];
+const source = () => json({ source: { lines: masked } });
+const maskedCalls = [
+  { operation: "queryTable", arguments: { table: "functions", filters: { device: ["r1"] }, columns: ["provenance"], limit: 1000 } },
+  { operation: "getSourceLines", arguments: { file: R1, lines: "1-40" } },
+];
 
 describe("the read of the config dialog by the scope of the user", () => {
   let read: ConfigRead;
-  function Probe(props: { twin: string; device: string }) {
-    read = useDeviceConfig(props.twin, props.device);
+  let api: ReturnType<typeof browser>;
+  function Probe(props: { device: string; reveal: boolean }) {
+    read = useDeviceConfig("store", props.device, props.reveal);
     return null;
   }
-
   const body = () => configBody(read.error, read.busy, read.lines.length, read.lines.length);
+  const settled = () => vi.waitFor(() => expect(read.busy).toBe(false));
 
-  /** Renders the read of `device` for `user`, or with no sign-in for `undefined`, and waits for its end. */
-  async function settle(user: Me | null | undefined, device = "r1") {
-    const probe = h(Probe, { twin: "store", device });
+  async function mount(user: Me | null | undefined, reveal: boolean, device = "r1") {
+    const probe = h(Probe, { device, reveal });
     await act(() => render(user === undefined ? probe : h(UserContext.Provider, { value: user }, probe), container));
-    await vi.waitFor(() => expect(read.busy).toBe(false));
+    await settled();
   }
 
-  const SECTIONS = "/v1/twins/store/config/sections?device=r1";
-  const pageUrl = (first: number, sec = "config", device = "r1") => `/v1/twins/store/config?device=${device}&section=${sec}&lines=${first}-${first + 1999}`;
+  async function signedIn(user = full) {
+    api = browser();
+    await api.authenticate(["queryTable", "getSourceLines", "listConfigSections", "prepareUnmask", "getConfigText"], user.scopes);
+  }
 
-  it("reads the sections and each page of the first section for a user with the scope rsim.twin.config", async () => {
-    serve(r1);
-    await settle(me(["rsim.twin.topology", "rsim.twin.config"]));
-    expect(sent).toEqual([SECTIONS, pageUrl(1), pageUrl(2001)]);
+  afterEach(async () => {
+    await act(() => render(null, container));
+    vi.clearAllMocks();
+  });
+
+  it("masks by default, then verifies each unmasked page against its original snapshot", async () => {
+    await signedIn();
+    api.reply(spans(), source(), sections(), ...pages(1, firstTarget), ...pages(2001, nextTarget));
+    await mount(full, false);
+    expect(api.calls()).toEqual(maskedCalls);
+    expect(read.lines).toEqual(masked);
+    expect(read.whole).toBe(false);
+    expect(access).not.toHaveBeenCalled();
+    await mount(full, true);
+    expect(api.calls()).toEqual([...maskedCalls, list(), ...pageCalls(1), ...pageCalls(2001)]);
+    expect(vi.mocked(access).mock.calls).toEqual([
+      [{ operation: "unmask", target: firstTarget }], [{ operation: "unmask", target: nextTarget }],
+    ]);
     expect(read.error).toBeNull();
     expect(read.files).toEqual([{ file: R1, section: "config", hash: "0123456789ab", ranges: [[1, TOTAL]] }]);
     expect(read.selectedFile).toBe(R1);
@@ -166,8 +182,9 @@ describe("the read of the config dialog by the scope of the user", () => {
   });
 
   it("has each line of each page in the search, and the whole section as the text of a replace-section edit", async () => {
-    serve(r1);
-    await settle(me(["rsim.twin.config"]));
+    await signedIn();
+    api.reply(sections(), ...pages(1, firstTarget), ...pages(2001, nextTarget));
+    await mount(full, true);
     expect(matchRows(read.lines, "bgp")).toEqual([2000]);
     expect(matchRows(read.lines, "fake-secret-1")).toEqual([2002]);
     expect(matchRows(read.lines, "hostname")).toEqual([0]);
@@ -176,114 +193,168 @@ describe("the read of the config dialog by the scope of the user", () => {
     expect(edit.slice(-3)).toEqual(["router bgp 64512", "  neighbor 192.0.2.2", "    password 3 fake-secret-1"]);
   });
 
-  it("reads the sections on a server with no sign-in", async () => {
-    serve(r1);
-    await settle(null);
-    expect(sent).toEqual([SECTIONS, pageUrl(1), pageUrl(2001)]);
-    expect(read.whole).toBe(true);
-    serve(r1);
-    await act(() => render(null, container));
-    await settle(undefined);
-    expect(sent).toEqual([SECTIONS, pageUrl(1), pageUrl(2001)]);
+  it("makes no requests without an authenticated session, even if asked to reveal", async () => {
+    api = browser();
+    for (const user of [null, undefined]) {
+      await mount(user, true);
+      expect(read.error).toBe("Access unavailable.");
+      expect(read.lines).toEqual([]);
+      expect(read.whole).toBe(false);
+      await act(() => render(null, container));
+    }
+    expect(api.calls()).toEqual([]);
+    expect(access).not.toHaveBeenCalled();
   });
 
-  it("reads the lines of the function spans for a user with no scope rsim.twin.config, and does not hold the whole section", async () => {
-    serve(r1);
-    await settle(me(["rsim.twin.topology", "rsim.twin.tables", "rsim.twin.sources"]));
-    expect(sent).toEqual([
-      "/v1/twins/store/tables/functions/rows?device=r1&columns=provenance&limit=1000",
-      `/v1/twins/store/sources?file=${encodeURIComponent(R1)}&lines=1-40`,
-    ]);
-    expect(read.lines).toEqual([
-      { number: 1, text: "hostname r1" },
-      { number: 40, text: "vlan 40" },
-    ]);
+  it("reads only masked spans without config permission", async () => {
+    const user = me(["rsim.twin.topology", "rsim.twin.tables", "rsim.twin.sources"]);
+    await signedIn(user);
+    api.reply(spans(), source());
+    await mount(user, true);
+    expect(api.calls()).toEqual(maskedCalls);
+    expect(read.lines).toEqual(masked);
+    expect(read.whole).toBe(false);
+    expect(access).not.toHaveBeenCalled();
+  });
+
+  it("cannot unmask with config permission alone", async () => {
+    const user = me([CONFIG_SCOPE, "rsim.twin.tables"]);
+    await signedIn(user);
+    api.reply(spans(), json({ detail: "private source" }, 403));
+    await mount(user, true);
+    expect(api.calls()).toEqual(maskedCalls);
+    expect(access).not.toHaveBeenCalled();
+    expect(read.error).toBe("Access unavailable.");
+    expect(read.lines).toEqual([]);
     expect(read.whole).toBe(false);
   });
 
-  it("reads one page for a section of 2,000 lines", async () => {
-    serve((path) => (path.includes("/config/sections") ? json({ sections: [section({ file: R1, lines: 2000 })] }) : page(path, R1, 2000)));
-    await settle(me(["rsim.twin.config"]));
-    expect(sent).toEqual([SECTIONS, pageUrl(1)]);
+  it("reads one page for exactly 2,000 lines", async () => {
+    await signedIn();
+    api.reply(sections(2000), ...pages(1, firstTarget, 2000));
+    await mount(full, true);
+    expect(api.calls()).toEqual([list(), ...pageCalls(1)]);
     expect(read.lines).toHaveLength(2000);
     expect(read.whole).toBe(true);
   });
 
-  it("reads the pages of the selected section of a device with 2 sections", async () => {
-    const files: Record<string, [string, number]> = { devices: ["site-1/devices@aaaaaaaaaaaa", 2], networks: ["site-1/networks@bbbbbbbbbbbb", 2001] };
-    serve((path) => {
-      if (path.includes("/config/sections")) {
-        return json({ sections: Object.entries(files).map(([name, [file, lines]]) => section({ section: name, file, format: "json", lines })) });
-      }
-      const [file, total] = files[new URLSearchParams(path.slice(path.indexOf("?") + 1)).get("section")!]!;
-      return page(path, file, total);
-    });
-    await settle(me(["rsim.twin.config"]), "site-1");
-    expect(read.files?.map((f) => f.section)).toEqual(["devices", "networks"]);
-    expect(read.selectedFile).toBe("site-1/devices@aaaaaaaaaaaa");
+  it("selects the second section and reads both of its pages", async () => {
+    const device = "site-1";
+    const devices = "site-1/devices@aaaaaaaaaaaa";
+    const networks = "site-1/networks@bbbbbbbbbbbb";
+    await signedIn();
+    api.reply(json({ twin, device, sections: [
+      section({ section: "devices", file: devices, lines: 2 }),
+      section({ section: "networks", file: networks, lines: 2001 }),
+    ] }), ...pages(1, firstTarget, 2, devices), ...pages(1, nextTarget, 2001, networks), ...pages(2001, "c".repeat(64), 2001, networks));
+    await mount(full, true, device);
+    expect(read.files?.map(f => f.section)).toEqual(["devices", "networks"]);
+    expect(read.selectedFile).toBe(devices);
     expect(read.lines).toHaveLength(2);
-    await act(() => read.select("site-1/networks@bbbbbbbbbbbb"));
-    await vi.waitFor(() => expect(read.busy).toBe(false));
-    expect(sent.slice(2)).toEqual([pageUrl(1, "networks", "site-1"), pageUrl(2001, "networks", "site-1")]);
-    expect(read.selectedFile).toBe("site-1/networks@bbbbbbbbbbbb");
+    await act(() => read.select(networks));
+    await settled();
+    expect(api.calls()).toEqual([
+      list(device), ...pageCalls(1, "devices", device), ...pageCalls(1, "networks", device), ...pageCalls(2001, "networks", device),
+    ]);
+    expect(read.selectedFile).toBe(networks);
     expect(read.lines).toHaveLength(2001);
     expect(read.whole).toBe(true);
   });
 
-  it("shows the mark of a device with no config text for a device with no source text, with no section and with a section of no line", async () => {
-    serve(() => json({ code: "no_source_text", title: "No source text", detail: "fw9 is not a device of the snapshot of the twin store" }, 404));
-    await settle(me(["rsim.twin.config"]));
-    expect(read.error).toBeNull();
+  it("distinguishes a concealed miss from an empty list and an empty section", async () => {
+    await signedIn();
+    api.reply(json({ code: "no_source_text", detail: "private device" }, 404),
+      json({ twin, device: "r1", sections: [] }), sections(0), ...pages(1, firstTarget, 0));
+    await mount(full, true);
+    expect(read.error).toBe(unavailable);
     expect(read.files).toEqual([]);
-    expect(body()).toBe("no-text");
-
-    serve(() => json({ sections: [] }));
+    expect(body()).toBe("problem");
     await act(() => read.reload());
-    await vi.waitFor(() => expect(read.busy).toBe(false));
+    await settled();
+    expect(read.error).toBeNull();
     expect(body()).toBe("no-text");
-
-    serve((path) => (path.includes("/config/sections") ? json({ sections: [section({ file: R1, lines: 0 })] }) : page(path, R1, 0)));
+    expect(access).not.toHaveBeenCalled();
     await act(() => read.reload());
-    await vi.waitFor(() => expect(read.busy).toBe(false));
+    await settled();
     expect(read.error).toBeNull();
     expect(body()).toBe("no-text");
     expect(read.whole).toBe(true);
+    expect(api.calls()).toEqual([list(), list(), list(), ...pageCalls(1)]);
   });
 
-  it("shows the problem of a refused read of the sections", async () => {
-    serve(() => json({ code: "forbidden", title: "Forbidden", detail: "this route needs the scope rsim.twin.config" }, 403));
-    await settle(me(["rsim.twin.config"]));
-    expect(read.error).toBe("this route needs the scope rsim.twin.config");
+  it("shows a safe refusal without requesting an unmask", async () => {
+    await signedIn();
+    api.reply(json({ code: "forbidden", detail: "this route needs the scope rsim.twin.config" }, 403));
+    await mount(full, true);
+    expect(read.error).toBe("Access unavailable.");
     expect(body()).toBe("problem");
-    expect(sent).toEqual([SECTIONS]);
+    expect(api.calls()).toEqual([list()]);
+    expect(access).not.toHaveBeenCalled();
   });
 
-  it("shows the problem of a failed read of the second page, and holds no line", async () => {
-    serve((path) => (path.includes("lines=2001-") ? new Response("<html></html>", { status: 504 }) : r1(path)));
-    await settle(me(["rsim.twin.config"]));
-    expect(read.error).toBe("HTTP 504");
+  it("never fetches a page when its unmask proof is refused", async () => {
+    await signedIn();
+    api.reply(sections(), json({ target: firstTarget }));
+    vi.mocked(access).mockRejectedValueOnce(new ApiProblem(403, "unavailable", "Access unavailable."));
+    await mount(full, true);
+    expect(access).toHaveBeenCalledExactlyOnceWith({ operation: "unmask", target: firstTarget });
+    expect(api.calls()).toEqual([list(), pageCalls(1)[0]]);
+    expect(read.error).toBe("Access unavailable.");
+    expect(read.lines).toEqual([]);
+    expect(read.whole).toBe(false);
+  });
+
+  it("discards the first page when the second request fails", async () => {
+    await signedIn();
+    api.reply(sections(), ...pages(1, firstTarget), json({ target: nextTarget }), new Response("<html></html>", { status: 504 }));
+    await mount(full, true);
+    expect(read.error).toBe(unavailable);
     expect(body()).toBe("problem");
     expect(read.lines).toEqual([]);
     expect(read.whole).toBe(false);
   });
 
-  it("shows a problem for a page of another file than the file of the section, and holds no line", async () => {
-    serve((path) => (path.includes("lines=2001-") ? page(path, "r1/config@ffffffffffff", TOTAL) : r1(path)));
-    await settle(me(["rsim.twin.config"]));
+  it("discards every line if the file changes between pages", async () => {
+    await signedIn();
+    api.reply(sections(), ...pages(1, firstTarget), ...pages(2001, nextTarget, TOTAL, "r1/config@ffffffffffff"));
+    await mount(full, true);
     expect(read.error).toBe("config changed during the read");
     expect(read.lines).toEqual([]);
     expect(read.whole).toBe(false);
   });
 
-  it("reads the sections again after a failed read, and then holds the whole section", async () => {
-    serve(() => new Response("<html></html>", { status: 502 }));
-    await settle(me(["rsim.twin.config"]));
+  it("does not mark a truncated page as a whole section for replacement", async () => {
+    await signedIn();
+    const partial = page(1);
+    partial.config.next_line = null;
+    api.reply(sections(), json({ target: firstTarget }), json(partial));
+    await mount(full, true);
+    expect(read.error).toBe("config changed during the read");
+    expect(read.lines).toEqual([]);
+    expect(read.whole).toBe(false);
+  });
+
+  it("refuses a repeated line across the page boundary", async () => {
+    await signedIn();
+    const repeated = page(2001);
+    repeated.config.lines[0]!.number = 2000;
+    api.reply(sections(), ...pages(1, firstTarget), json({ target: nextTarget }), json(repeated));
+    await mount(full, true);
+    expect(read.error).toBe("config changed during the read");
+    expect(read.lines).toEqual([]);
+    expect(read.whole).toBe(false);
+  });
+
+  it("rediscovers the sections after an explicit retry and then holds the full section", async () => {
+    await signedIn();
+    api.reply(new Response("<html></html>", { status: 502 }), sections(), ...pages(1, firstTarget), ...pages(2001, nextTarget));
+    await mount(full, true);
     expect(body()).toBe("problem");
-    serve(r1);
     await act(() => read.reload());
-    await vi.waitFor(() => expect(read.busy).toBe(false));
+    await settled();
     expect(read.error).toBeNull();
     expect(read.lines).toHaveLength(TOTAL);
     expect(read.whole).toBe(true);
+    expect(api.calls()).toEqual([list(), list(), ...pageCalls(1), ...pageCalls(2001)]);
   });
 });

@@ -19,7 +19,7 @@ const USER_ACTOR: &str = "rsim-inventory";
 #[derive(Parser)]
 #[command(name = "rsim-inventory", about = "The inventory database of rsim")]
 struct Cli {
-    /// The URL of the database: postgres://user:password@host:port/db.
+    /// The URL of the database: postgres://user@host:port/db.
     #[arg(long, env = URL_VAR, hide_env_values = true)]
     database: String,
     /// The PEM file of the CA bundle of the database server, for TLS.
@@ -31,8 +31,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Applies the migrations that the database does not have.
-    Migrate,
     /// Writes the groups, the devices, the routes, the jump hosts and the
     /// credential references of an env file of the collector. A record
     /// with the same name is replaced. No secret is written.
@@ -77,24 +75,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     };
     let db = Db::new(&cli.database, ca.as_deref()).map_err(|e| e.to_string())?;
     match cli.command {
-        Command::Migrate => {
-            let applied = db.migrate().await.map_err(|e| e.to_string())?;
-            if applied.is_empty() {
-                println!(
-                    "the schema is at version {}",
-                    rsim_inventory::schema_version()
-                );
-            }
-            for v in applied {
-                println!("applied migration {v}");
-            }
-        }
         Command::ImportEnv { file } => {
             let text =
                 std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let records = env::import(&env::parse_env(&text))?;
             let (groups, devices) = (records.groups.len(), records.devices.len());
-            db.migrate().await.map_err(|e| e.to_string())?;
+            db.verify_schema().await.map_err(|e| e.to_string())?;
             let version = db
                 .apply(IMPORT_ACTOR, &import_changes(records))
                 .await
@@ -117,7 +103,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("{}", text.map_err(|e| e.to_string())?);
         }
         Command::User(cmd) => {
-            db.migrate().await.map_err(|e| e.to_string())?;
+            db.verify_schema().await.map_err(|e| e.to_string())?;
             let e = |e: rsim_inventory::Error| e.to_string();
             match cmd {
                 UserCommand::Add {

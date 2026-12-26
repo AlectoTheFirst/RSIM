@@ -561,9 +561,19 @@ fn a_user_with_no_scope_of_the_config_text_gets_no_config() {
         "other",
         &["rsim.twin.sources", "rsim.twin.tables", "rsim.twin.query"],
     );
-    let own = new_token(&s, &cookie, "config", &["rsim.twin.config"]);
+    let mut grant = with_body(
+        req("POST", "/v1/auth/tokens"),
+        json!({"name":"config", "scopes":["rsim.twin.config"]}),
+    );
+    grant.headers.insert("cookie".into(), cookie.clone());
+    assert_eq!(handle(&s, &grant).status, 422);
     let with = |token: &str, path: &str| handle(&s, &bearer(req("GET", path), token));
-    let id = twin(&with(own.as_str(), "/v1/twins/store"));
+    let ask = |path: &str| {
+        let mut r = req("GET", path);
+        r.headers.insert("cookie".into(), cookie.clone());
+        handle(&s, &r)
+    };
+    let id = twin(&with(&other, "/v1/twins/store"));
     for path in [
         format!("/v1/twins/{id}/config?device=r1"),
         format!("/v1/twins/{id}/config/sections?device=r1"),
@@ -576,16 +586,16 @@ fn a_user_with_no_scope_of_the_config_text_gets_no_config() {
             v["detail"].as_str().unwrap().contains("rsim.twin.config"),
             "{v}"
         );
-        assert_eq!(with(own.as_str(), &path).status, 200, "{path}");
+        assert_eq!(ask(&path).status, 200, "{path}");
     }
-    let ask = |path: &str| with(own.as_str(), path);
     let clear = pages(&ask, &id, "r1", "config", 2000);
     assert!(clear.iter().any(|l| l.contains("FAKEVYOSPASSWORD")));
 
-    // The scope of the config text gives no source lines.
+    // Query access alone gives no source lines.
+    let query = new_token(&s, &cookie, "query", &["rsim.twin.query"]);
     let file = file_of(&dir, "r1", "config");
     let r = with(
-        own.as_str(),
+        &query,
         &format!("/v1/twins/{id}/sources?file={file}&lines=1-2"),
     );
     assert_eq!(r.status, 403);

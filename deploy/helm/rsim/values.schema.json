@@ -1,0 +1,124 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation", "zone", "installation", "profile", "collector", "webhook", "devices",
+    "images", "storage", "evidence", "database", "resources", "jobDeadlineSeconds"
+  ],
+  "properties": {
+    "networkPolicy": { "enum": ["chart", "platform"] },
+    "admissionWaitSeconds": { "type": "integer", "minimum": 1, "maximum": 120 },
+    "pilot": { "type": "boolean" },
+    "installed": { "type": "boolean" },
+    "operation": { "enum": ["serve", "stage", "api", "audit", "collect", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
+    "zone": { "enum": ["live", "recovery", "conversion"] },
+    "installation": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$" },
+    "profile": { "enum": ["standard", "development", "demo"] },
+    "collector": { "type": "boolean" },
+    "webhook": { "type": "boolean" },
+    "devices": {
+      "type": "array", "uniqueItems": true, "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["address", "port"],
+        "properties": {
+          "address": { "$ref": "#/definitions/address" },
+          "port": { "$ref": "#/definitions/port" }
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(stage|api|collector|audit|webhook|migrator|grant-admin|backup|git|prune|rotation|demo-seed|key-release|restore|verify-api|verifier|converter)$": {
+          "type": "string",
+          "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "writerEpoch", "fencing"],
+      "properties": {
+        "node": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" },
+        "writerEpoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "fencing": { "enum": ["host-and-rwop"] }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deployment", "database", "storage", "admission"],
+      "properties": {
+        "deployment": { "$ref": "#/definitions/digest" },
+        "database": { "$ref": "#/definitions/digest" },
+        "storage": { "$ref": "#/definitions/digest" },
+        "network": { "$ref": "#/definitions/digest" },
+        "admission": { "$ref": "#/definitions/digest" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "address", "name", "major"],
+      "properties": {
+        "host": { "$ref": "#/definitions/host" },
+        "address": { "$ref": "#/definitions/address" },
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$" },
+        "major": { "enum": [17] },
+        "encryption": { "enum": ["guest-luks2"] },
+        "namespace": { "$ref": "#/definitions/label" },
+        "release": { "$ref": "#/definitions/label" }
+      },
+      "dependencies": { "namespace": ["release"], "release": ["namespace"] }
+    },
+    "authority": { "$ref": "#/definitions/endpoint" },
+    "audit": { "$ref": "#/definitions/endpoint" },
+    "apiProxy": { "$ref": "#/definitions/address" },
+    "callbackProxy": { "$ref": "#/definitions/address" },
+    "git": { "$ref": "#/definitions/endpoint" },
+    "verifyService": { "$ref": "#/definitions/address" },
+    "legacy": { "$ref": "#/definitions/endpoint" },
+    "resources": {
+      "type": "object", "additionalProperties": false, "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "$ref": "#/definitions/quantities" },
+        "limits": { "$ref": "#/definitions/quantities" }
+      }
+    },
+    "jobDeadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 28800 }
+  },
+  "definitions": {
+    "label": { "type": "string", "maxLength": 63, "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$" },
+    "host": {
+      "type": "string", "maxLength": 253,
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "address": {
+      "type": "string", "format": "ipv4",
+      "pattern": "^([1-9][0-9]?|1[0-9][0-9]|2[01][0-9]|22[0-3])([.](0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])){3}$",
+      "not": { "pattern": "^(127[.]|169[.]254[.])" }
+    },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "endpoint": {
+      "type": "object", "additionalProperties": false, "required": ["host", "address", "port"],
+      "properties": {
+        "host": { "$ref": "#/definitions/host" },
+        "address": { "$ref": "#/definitions/address" },
+        "port": { "$ref": "#/definitions/port" }
+      }
+    },
+    "digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "quantities": {
+      "type": "object", "additionalProperties": false, "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": { "type": "string", "pattern": "^[1-9][0-9]*m?$" },
+        "memory": { "type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi)$" }
+      }
+    }
+  }
+}

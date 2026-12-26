@@ -6,6 +6,9 @@
 //! the origins `github_branch` and `github_pr` and the suites of the origin
 //! `github_branch`. One sync runs at a time.
 
+pub mod installed;
+#[cfg(target_os = "linux")]
+pub mod service;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -705,6 +708,14 @@ struct Github<'a> {
     token: Option<String>,
     ca_pem: Option<&'a str>,
     test: bool,
+    job: Option<&'a rsim_inventory::installation::SyncJob<'a>>,
+}
+
+impl Drop for Github<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+    }
 }
 
 impl Github<'_> {
@@ -715,11 +726,16 @@ impl Github<'_> {
         etag: Option<&str>,
         max: usize,
     ) -> Result<http_client::Reply, String> {
+        if let Some(job) = self.job {
+            job.check()
+                .await
+                .map_err(|_| "source approval expired".to_owned())?
+        }
         let url = format!("{}/repos/{}/{path_and_query}", self.base, self.repo);
-        let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
+        let auth = zeroize::Zeroizing::new(self.token.as_ref().map(|t| format!("Bearer {t}")));
         let mut headers: Vec<(&str, &str)> =
             vec![("accept", accept), ("x-github-api-version", "2022-11-28")];
-        if let Some(a) = &auth {
+        if let Some(a) = auth.as_ref() {
             headers.push(("authorization", a));
         }
         if let Some(e) = etag {
@@ -935,6 +951,7 @@ pub async fn read_source(
         token,
         ca_pem: source.ca_pem.as_deref(),
         test,
+        job: None,
     };
     read(&gh, source, known).await
 }

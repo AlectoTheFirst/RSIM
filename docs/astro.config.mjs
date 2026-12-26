@@ -85,6 +85,7 @@ export default defineConfig({
             { label: 'Browser UI', slug: 'rsim/browser-ui' },
             { label: 'Terminal client', slug: 'rsim/tui' },
             { label: 'Deployment', slug: 'rsim/deployment' },
+            { label: 'Operations and recovery', slug: 'rsim/recovery' },
             rsimApiSidebarGroup,
           ],
         },

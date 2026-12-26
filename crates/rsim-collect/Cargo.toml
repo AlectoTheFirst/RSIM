@@ -14,7 +14,7 @@ nxos = ["ssh"]
 iosxr = ["ssh"]
 iosxe = ["ssh"]
 unifi = ["https"]
-velocloud = ["https", "dep:blake3"]
+velocloud = ["https"]
 equinix = ["https"]
 pve = ["https"]
 infrahub = ["https"]
@@ -24,7 +24,8 @@ https = ["ssh", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:hyper", 
 [dependencies]
 aws-lc-rs = { version = "1.19.0", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
-blake3 = { version = "1.8.7", features = ["pure"], optional = true }
+blake3 = { version = "1.8.7", features = ["pure"] }
+zeroize = "1.9.1"
 bytes = { version = "1.12.1", optional = true }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 getrandom = "0.4.3"
@@ -36,12 +37,14 @@ rsim-inventory.workspace = true
 rsim-store.workspace = true
 russh = { version = "=0.65.2", default-features = false, features = ["aws-lc-rs", "rsa"], optional = true }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 webpki-roots = { version = "=1.0.12", optional = true }
 
 [dev-dependencies]
+aws-lc-rs = "1.19.0"
 rsim-test-support.workspace = true
 arrow-array = "60.1.0"
 criterion = "0.8"
@@ -56,6 +59,10 @@ rsim-ingest.workspace = true
 rsim-routing.workspace = true
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "test-util"] }
+
+[[bin]]
+name = "rsim-installed-collector"
+required-features = ["vyos", "unifi", "nxos", "iosxr", "iosxe", "velocloud", "equinix", "pve", "infrahub"]
 
 [[bin]]
 name = "rsim-collect"
@@ -90,4 +97,8 @@ workspace = true
 
 [[example]]
 name = "demo_enterprise"
+required-features = ["nxos", "iosxe", "iosxr"]
+
+[[example]]
+name = "pilot_estate"
 required-features = ["nxos", "iosxe", "iosxr"]

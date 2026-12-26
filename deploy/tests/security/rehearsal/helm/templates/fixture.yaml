@@ -1,0 +1,57 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 1800
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: exercise
+      image: docker.io/library/postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+      imagePullPolicy: IfNotPresent
+      workingDir: /work
+      command:
+        - bash
+        - -ec
+        - |
+          until test -f /work/ready; do sleep 1; done
+          cd /work/target/debug
+          sha256sum --strict -c SHA256SUMS
+          exec bash run.sh
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests: {cpu: 500m, memory: 768Mi, ephemeral-storage: 2Gi}
+        limits: {cpu: "2", memory: 3Gi, ephemeral-storage: 5Gi}
+      volumeMounts:
+        - {name: binaries, mountPath: /work}
+        - {name: scratch, mountPath: /tmp}
+  volumes:
+    - name: binaries
+      emptyDir: {sizeLimit: 2Gi}
+    - name: scratch
+      emptyDir: {sizeLimit: 3Gi}

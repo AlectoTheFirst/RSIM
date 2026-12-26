@@ -290,7 +290,7 @@ fn five_failed_sign_ins_give_429() {
         json!({"name": "admin", "password": PASSWORD}),
     );
     other.peer = Some("192.0.2.7".parse::<IpAddr>().unwrap());
-    assert_eq!(handle(&s, &other).status, 200);
+    assert_eq!(handle(&s, &other).status, 429);
 }
 
 #[test]
@@ -390,6 +390,7 @@ fn a_scenario_write_needs_its_scope_and_a_session_write_needs_its_origin() {
     let c = setup(&s);
     let no_mcp = new_token(&s, &c, &["rsim.whatif.read"]);
     let read = new_token(&s, &c, &["rsim.whatif.read", "rsim.mcp"]);
+    let export = new_token(&s, &c, &["rsim.whatif.read", "rsim.twin.export"]);
     let write = new_token(
         &s,
         &c,
@@ -413,6 +414,11 @@ fn a_scenario_write_needs_its_scope_and_a_session_write_needs_its_origin() {
             handle(&s, &q)
         };
         let res = call(&read);
+        if r.path.ends_with("/export") {
+            assert_eq!(res.status, 403);
+            assert_eq!(call(&export).status, 404);
+            continue;
+        }
         if m == "GET" {
             assert!(matches!(res.status, 200 | 404), "{m} {path} {}", res.status);
             continue;
@@ -801,6 +807,7 @@ fn the_site_routes_need_the_inventory_scopes() {
     let read = new_token(&s, &c, &["rsim.inventory.read"]);
     let collect = new_token(&s, &c, &["rsim.inventory.collect"]);
     let write = new_token(&s, &c, &["rsim.inventory.write"]);
+    let importer = new_token(&s, &c, &["rsim.inventory.write", "rsim.inventory.collect"]);
     let status = |r: Request, token: &str| handle(&s, &bearer(r, token)).status;
     let list = || req("GET", "/v1/inventory/sites");
     let put = || with_body(req("PUT", "/v1/inventory/sites/ams"), json!({}));
@@ -815,6 +822,7 @@ fn the_site_routes_need_the_inventory_scopes() {
         assert_eq!(status(import(), token), 403);
     }
     assert_eq!(status(put(), &write), 200);
-    assert_eq!(status(import(), &write), 404);
+    assert_eq!(status(import(), &write), 403);
+    assert_eq!(status(import(), &importer), 404);
     assert_eq!(status(delete(), &write), 200);
 }

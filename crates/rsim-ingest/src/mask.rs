@@ -580,6 +580,41 @@ fn open_after(
     }
 }
 
+/// Keep uncertain continuations out of source spans even when the caller
+/// requests just a middle line. Known vendor blocks are handled separately.
+fn uncertain_multiline(line: &str) -> bool {
+    let l = line.trim_end();
+    let lower = l.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("key-----") {
+        return true;
+    }
+    let sensitive = lower.split_whitespace().any(|s| {
+        let key = s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'));
+        secret_key(key, false)
+            || key_like(key)
+            || matches!(key, "community" | "password" | "private-key")
+    });
+    if !sensitive {
+        return false;
+    }
+    let quoted = b"\"'".iter().copied().any(|quote| {
+        let mut count = 0;
+        let mut escape = false;
+        for byte in l.bytes() {
+            if !escape && byte == quote {
+                count += 1;
+            }
+            escape = !escape && byte == b'\\';
+        }
+        count % 2 != 0
+    });
+    quoted
+        || l.contains("<<")
+        || l.ends_with(['\\', '|', '>', '{', ':', '='])
+        || l.ends_with("|-")
+        || l.ends_with(">-")
+}
+
 /// The masked lines of `lines`. A line in a block, from its start line to
 /// its end line, is `<secret>` with the indentation of the line. On the
 /// start line, the text before the start goes through the line mask, and
@@ -587,10 +622,18 @@ fn open_after(
 /// lines. Each other line goes through the line mask.
 fn masked_lines<'a>(lines: impl Iterator<Item = &'a str>, mask: &TextMask) -> Vec<String> {
     let mut open = None;
+    let mut uncertain = false;
     lines
         .map(|l| {
             let lead = &l[..l.len() - l.trim_start().len()];
-            let out = match (open, first_start(l, mask.blocks)) {
+            let start = first_start(l, mask.blocks);
+            if uncertain || (open.is_none() && start.is_none() && uncertain_multiline(l)) {
+                // There is no reliable terminator for an unknown format.
+                // Keep line numbering but suppress the rest of the section.
+                uncertain = true;
+                return MASKED.to_string();
+            }
+            let out = match (open, start) {
                 (Some(_), _) => format!("{lead}{MASKED}"),
                 (None, Some((_, i))) => {
                     let head = (mask.line)(&l[..i]);
@@ -686,6 +729,32 @@ fn masked_line(line: &str, mask: fn(&str) -> String) -> String {
     } else {
         let lead = &line[..line.len() - line.trim_start().len()];
         format!("{lead}{m}")
+    }
+}
+
+#[cfg(test)]
+mod uncertain_tests {
+    use super::*;
+    #[test]
+    fn unknown_secret_continuations_never_expose_middle_lines() {
+        let mask = TextMask {
+            line: str::to_string,
+            blocks: &[],
+        };
+        for start in [
+            "password: |",
+            "auth-key = <<END",
+            "secret \"first",
+            "-----BEGIN CUSTOM PRIVATE KEY-----",
+            "token value\\",
+        ] {
+            let lines = masked_lines(
+                ["interface test", start, "SENSITIVE_FIXTURE", "end"].into_iter(),
+                &mask,
+            );
+            assert_eq!(lines[0], "interface test");
+            assert!(lines[1..].iter().all(|l| l == MASKED));
+        }
     }
 }
 

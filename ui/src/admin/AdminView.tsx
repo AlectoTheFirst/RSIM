@@ -2,6 +2,7 @@
 // group mappings, API tokens, authentication settings, Git sources and audit
 // events.
 import { NO_FILL } from "../page/nofill";
+import { AccessControl } from "../auth/AccessControl";
 import { useEffect, useState } from "preact/hooks";
 import {
   createGroupMapping,
@@ -36,7 +37,7 @@ import type {
   GithubSource,
   GroupMapping,
   Me,
-  SsoProtocol,
+
   SsoProvider,
   User,
 } from "../api/types";
@@ -94,13 +95,7 @@ function ArmedButton(props: { label: string; name: string; onConfirm: () => void
   );
 }
 
-/** Splits PEM certificates from a single textarea value. */
-function parsePemCertificates(raw: string): string[] {
-  const matches = raw.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
-  if (matches && matches.length > 0) return matches.map((s) => s.trim());
-  const trimmed = raw.trim();
-  return trimmed ? [trimmed] : [];
-}
+
 
 function UsersTab(props: { currentUser: Me; tiers: AccessTier[]; onChanged: () => void }) {
   const [users, setUsers] = useState<User[] | null>(null);
@@ -794,385 +789,46 @@ function GroupMappingsTab(props: { providers: SsoProvider[]; tiers: AccessTier[]
 }
 
 function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string | null; reload: () => Promise<void> }) {
-  const [editing, setEditing] = useState<SsoProvider | "new" | null>(null);
-  const [slug, setSlug] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [protocol, setProtocol] = useState<SsoProtocol>("oidc");
-  const [enabled, setEnabled] = useState(true);
-  const [issuerUrl, setIssuerUrl] = useState("");
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
-  const [clearSecret, setClearSecret] = useState(false);
-  const [oidcScopes, setOidcScopes] = useState("openid profile email groups");
-  const [groupClaim, setGroupClaim] = useState("groups");
-  const [usernameClaim, setUsernameClaim] = useState("preferred_username");
-  const [caFile, setCaFile] = useState("");
-  const [idpEntityId, setIdpEntityId] = useState("");
-  const [idpSsoUrl, setIdpSsoUrl] = useState("");
-  const [spEntityId, setSpEntityId] = useState("");
-  const [groupAttribute, setGroupAttribute] = useState("groups");
-  const [usernameAttribute, setUsernameAttribute] = useState("NameID");
-  const [wantAssertionsSigned, setWantAssertionsSigned] = useState(true);
-  const [certsPem, setCertsPem] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [formErr, setFormErr] = useState<string | null>(null);
-
-  const openNew = () => {
-    setEditing("new");
-    setSlug("");
-    setDisplayName("");
-    setProtocol("oidc");
-    setEnabled(true);
-    setIssuerUrl("");
-    setClientId("");
-    setClientSecret("");
-    setClearSecret(false);
-    setOidcScopes("openid profile email groups");
-    setGroupClaim("groups");
-    setUsernameClaim("preferred_username");
-    setCaFile("");
-    setIdpEntityId("");
-    setIdpSsoUrl("");
-    setSpEntityId("");
-    setGroupAttribute("groups");
-    setUsernameAttribute("NameID");
-    setWantAssertionsSigned(true);
-    setCertsPem("");
-    setFormErr(null);
-  };
-
-  const openEdit = (p: SsoProvider) => {
-    setEditing(p);
-    setSlug(p.slug);
-    setDisplayName(p.display_name);
-    setProtocol(p.protocol);
-    setEnabled(p.enabled);
-    setIssuerUrl(p.issuer_url ?? "");
-    setClientId(p.client_id ?? "");
-    setClientSecret("");
-    setClearSecret(false);
-    setOidcScopes(p.oidc_scopes);
-    setGroupClaim(p.group_claim);
-    setUsernameClaim(p.username_claim);
-    setCaFile(p.ca_file ?? "");
-    setIdpEntityId(p.idp_entity_id ?? "");
-    setIdpSsoUrl(p.idp_sso_url ?? "");
-    setSpEntityId(p.sp_entity_id ?? "");
-    setGroupAttribute(p.group_attribute);
-    setUsernameAttribute(p.username_attribute);
-    setWantAssertionsSigned(p.want_assertions_signed);
-    setCertsPem(p.idp_certificates.join("\n\n"));
-    setFormErr(null);
-  };
-
-  const save = (e: Event) => {
-    e.preventDefault();
-    const targetSlug = editing === "new" ? slug.trim() : editing!.slug;
-    if (!targetSlug) {
-      setFormErr("slug is required");
-      return;
-    }
-    setBusy(true);
-    setFormErr(null);
-    putSsoProvider(targetSlug, {
-      display_name: displayName.trim(),
-      protocol,
-      enabled,
-      issuer_url: protocol === "oidc" ? issuerUrl.trim() || null : null,
-      client_id: protocol === "oidc" ? clientId.trim() || null : null,
-      client_secret: protocol === "oidc" && clientSecret ? clientSecret : null,
-      clear_secret: protocol === "oidc" ? clearSecret : false,
-      oidc_scopes: protocol === "oidc" ? oidcScopes.trim() || null : null,
-      group_claim: protocol === "oidc" ? groupClaim.trim() || null : null,
-      username_claim: protocol === "oidc" ? usernameClaim.trim() || null : null,
-      ca_file: protocol === "oidc" ? caFile.trim() || null : null,
-      idp_entity_id: protocol === "saml" ? idpEntityId.trim() || null : null,
-      idp_sso_url: protocol === "saml" ? idpSsoUrl.trim() || null : null,
-      sp_entity_id: protocol === "saml" ? spEntityId.trim() || null : null,
-      group_attribute: protocol === "saml" ? groupAttribute.trim() || null : null,
-      username_attribute: protocol === "saml" ? usernameAttribute.trim() || null : null,
-      want_assertions_signed: protocol === "saml" ? wantAssertionsSigned : null,
-      idp_certificates: protocol === "saml" ? parsePemCertificates(certsPem) : [],
-    })
-      .then(() => {
-        toast(`${targetSlug} saved`);
-        setEditing(null);
-        return props.reload();
-      })
-      .catch((x: unknown) => setFormErr(problemText(x)))
-      .finally(() => setBusy(false));
-  };
-
-  const remove = (p: SsoProvider) => {
-    deleteSsoProvider(p.slug)
-      .then(() => {
-        toast(`${p.slug} deleted`);
-        if (editing !== "new" && editing?.slug === p.slug) setEditing(null);
-        return props.reload();
-      })
-      .catch((x: unknown) => toastProblem(problemText(x)));
-  };
-
-  const copyText = (text: string, label: string) =>
-    navigator.clipboard
-      .writeText(text)
-      .then(() => toast(`${label} copied`))
-      .catch(() => toastProblem(`${label} not copied`));
-
-  return (
-    <>
-      {editing !== null ? (
-        <Card title={editing === "new" ? "New SSO provider" : `Edit ${editing.slug}`}>
-          <form class="admin-form" onSubmit={save}>
-            <div class="admin-form-grid">
-              {editing === "new" ? (
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-slug">
-                    Slug
-                  </label>
-                  <input {...NO_FILL}
-                    id="admin-sso-slug"
-                    type="text"
-                    class="t-query"
-                    value={slug}
-                    required
-                    spellcheck={false}
-                    autoFocus
-                    onInput={(e) => setSlug(e.currentTarget.value)}
-                  />
-                </div>
-              ) : null}
-              <div class="admin-field">
-                <label class="t-label" for="admin-sso-display">
-                  Display name
-                </label>
-                <input {...NO_FILL}
-                  id="admin-sso-display"
-                  type="text"
-                  value={displayName}
-                  required
-                  onInput={(e) => setDisplayName(e.currentTarget.value)}
-                />
-              </div>
-              <div class="admin-field">
-                <label class="t-label" for="admin-sso-protocol">
-                  Protocol
-                </label>
-                <select
-                  id="admin-sso-protocol"
-                  class="t-value"
-                  value={protocol}
-                  onChange={(e) => setProtocol(e.currentTarget.value as SsoProtocol)}
-                >
-                  <option value="oidc">OIDC</option>
-                  <option value="saml">SAML 2.0</option>
-                </select>
-              </div>
-              <label class="admin-check">
-                <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.currentTarget.checked)} />
-                <span>Enabled</span>
-              </label>
-            </div>
-
-            {protocol === "oidc" ? (
-              <div class="admin-form-grid">
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-issuer">
-                    Issuer URL
-                  </label>
-                  <input {...NO_FILL} id="admin-sso-issuer" type="url" class="t-query" value={issuerUrl} required onInput={(e) => setIssuerUrl(e.currentTarget.value)} />
-                </div>
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-client-id">
-                    Client ID
-                  </label>
-                  <input id="admin-sso-client-id" type="text" class="t-query" value={clientId} required spellcheck={false} onInput={(e) => setClientId(e.currentTarget.value)} />
-                </div>
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-secret">
-                    Client secret
-                  </label>
-                  <input
-                    id="admin-sso-secret"
-                    type="password"
-                    value={clientSecret}
-                    placeholder={editing !== "new" && editing.has_secret ? "unchanged" : ""}
-                    autoComplete="new-password"
-                    onInput={(e) => setClientSecret(e.currentTarget.value)}
-                  />
-                </div>
-                {editing !== "new" && editing.has_secret ? (
-                  <label class="admin-check">
-                    <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.currentTarget.checked)} />
-                    <span>Clear stored secret</span>
-                  </label>
-                ) : null}
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-scopes">
-                    OIDC scopes
-                  </label>
-                  <input {...NO_FILL} id="admin-sso-scopes" type="text" class="t-query" value={oidcScopes} spellcheck={false} onInput={(e) => setOidcScopes(e.currentTarget.value)} />
-                </div>
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-gclaim">
-                    Group claim
-                  </label>
-                  <input {...NO_FILL} id="admin-sso-gclaim" type="text" class="t-query" value={groupClaim} spellcheck={false} onInput={(e) => setGroupClaim(e.currentTarget.value)} />
-                </div>
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-uclaim">
-                    Username claim
-                  </label>
-                  <input {...NO_FILL} id="admin-sso-uclaim" type="text" class="t-query" value={usernameClaim} spellcheck={false} onInput={(e) => setUsernameClaim(e.currentTarget.value)} />
-                </div>
-                <div class="admin-field">
-                  <label class="t-label" for="admin-sso-ca">
-                    CA file
-                  </label>
-                  <input {...NO_FILL} id="admin-sso-ca" type="text" class="t-query" value={caFile} spellcheck={false} onInput={(e) => setCaFile(e.currentTarget.value)} />
-                </div>
-              </div>
-            ) : (
-              <>
-                <div class="admin-form-grid">
-                  <div class="admin-field">
-                    <label class="t-label" for="admin-sso-idp-entity">
-                      IdP entity ID
-                    </label>
-                    <input {...NO_FILL} id="admin-sso-idp-entity" type="text" class="t-query" value={idpEntityId} required spellcheck={false} onInput={(e) => setIdpEntityId(e.currentTarget.value)} />
-                  </div>
-                  <div class="admin-field">
-                    <label class="t-label" for="admin-sso-idp-sso">
-                      IdP SSO URL
-                    </label>
-                    <input {...NO_FILL} id="admin-sso-idp-sso" type="url" class="t-query" value={idpSsoUrl} required onInput={(e) => setIdpSsoUrl(e.currentTarget.value)} />
-                  </div>
-                  <div class="admin-field">
-                    <label class="t-label" for="admin-sso-sp-entity">
-                      SP entity ID
-                    </label>
-                    <input {...NO_FILL} id="admin-sso-sp-entity" type="text" class="t-query" value={spEntityId} spellcheck={false} onInput={(e) => setSpEntityId(e.currentTarget.value)} />
-                  </div>
-                  <div class="admin-field">
-                    <label class="t-label" for="admin-sso-gattr">
-                      Group attribute
-                    </label>
-                    <input {...NO_FILL} id="admin-sso-gattr" type="text" class="t-query" value={groupAttribute} spellcheck={false} onInput={(e) => setGroupAttribute(e.currentTarget.value)} />
-                  </div>
-                  <div class="admin-field">
-                    <label class="t-label" for="admin-sso-uattr">
-                      Username attribute
-                    </label>
-                    <input {...NO_FILL} id="admin-sso-uattr" type="text" class="t-query" value={usernameAttribute} spellcheck={false} onInput={(e) => setUsernameAttribute(e.currentTarget.value)} />
-                  </div>
-                  <label class="admin-check">
-                    <input type="checkbox" checked={wantAssertionsSigned} onChange={(e) => setWantAssertionsSigned(e.currentTarget.checked)} />
-                    <span>Require signed assertions</span>
-                  </label>
-                </div>
-                <div class="admin-field admin-field-wide">
-                  <label class="t-label" for="admin-sso-certs">
-                    IdP signing certificates (PEM)
-                  </label>
-                  <textarea
-                    id="admin-sso-certs"
-                    value={certsPem}
-                    spellcheck={false}
-                    placeholder="-----BEGIN CERTIFICATE-----"
-                    onInput={(e) => setCertsPem(e.currentTarget.value)}
-                  />
-                </div>
-              </>
-            )}
-
-            {formErr ? (
-              <span class="auth-message" role="alert">
-                {formErr}
-              </span>
-            ) : null}
-            <span class="group">
-              <button type="submit" disabled={busy}>
-                Save
-              </button>
-              <button type="button" onClick={() => setEditing(null)}>
-                Cancel
-              </button>
-            </span>
-          </form>
-        </Card>
-      ) : null}
-      <Card
-        title="SSO providers"
-        head={
-          <span class="page-actions">
-            <button type="button" onClick={openNew}>
-              <span class="with-icon">
-                <Icon name="add" />
-                Add provider
-              </span>
-            </button>
-          </span>
+  const [policy,setPolicy] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [problem,setProblem] = useState<string|null>(null);
+  const save = async (slug?:string) => {
+    setBusy(true); setProblem(null);
+    try {
+      if (slug) await deleteSsoProvider(slug);
+      else {
+        const input = JSON.parse(policy);
+        if (!input || !Array.isArray(input.verification_keys) || !input.verification_keys.length ||
+            !input.slug || !input.issuer || !input.login_url || !input.audience || !input.group_attribute ||
+            !["oidc","saml"].includes(input.protocol) ||
+            !Number.isInteger(input.propagation_seconds) || input.propagation_seconds > 60 || input.propagation_seconds < 1 ||
+            Object.keys(input).some(k=>!["slug","protocol","enabled","issuer","audience","login_url","token_url",
+              "group_attribute","verification_keys","removal_key","propagation_seconds"].includes(k))) {
+          setProblem("Use the complete public provider policy with pinned verification keys and a propagation interval of 1 to 60 seconds.");
+          return;
         }
-        flush
-        fill
-      >
-        {props.problem ? (
-          <Empty problem>{props.problem}</Empty>
-        ) : !props.providers ? (
-          <Empty>loading</Empty>
-        ) : !props.providers.length ? (
-          <Empty>no SSO provider</Empty>
-        ) : (
-          <div class="admin-table-wrap" role="table" aria-label="SSO providers">
-            <div class="admin-row providers admin-head t-label" role="row">
-              <span role="columnheader">slug</span>
-              <span role="columnheader">display name</span>
-              <span role="columnheader">protocol</span>
-              <span role="columnheader">state</span>
-              <span role="columnheader">endpoint</span>
-              <span role="columnheader" />
-            </div>
-            {props.providers.map((p) => {
-              const endpoint = p.protocol === "oidc" ? (p.issuer_url ?? "") : (p.idp_sso_url ?? "");
-              const callbackUrl =
-                p.protocol === "oidc"
-                  ? new URL(`/v1/auth/sso/${encodeURIComponent(p.slug)}/callback`, window.location.origin).href
-                  : new URL(`/v1/auth/sso/${encodeURIComponent(p.slug)}/metadata`, window.location.origin).href;
-              return (
-                <div key={p.slug} class="admin-row providers" role="row">
-                  <span class="t-value" role="cell">
-                    {p.slug}
-                  </span>
-                  <span role="cell">{p.display_name}</span>
-                  <span role="cell">
-                    <Pill tone="action">{p.protocol.toUpperCase()}</Pill>
-                  </span>
-                  <span role="cell">
-                    {p.enabled ? <Pill tone="deliver">enabled</Pill> : <span class="muted">disabled</span>}
-                  </span>
-                  <span class="t-value" role="cell">
-                    {endpoint}
-                  </span>
-                  <span class="admin-actions" role="cell">
-                    <button
-                      type="button"
-                      onClick={() => copyText(callbackUrl, p.protocol === "oidc" ? "callback URL" : "metadata URL")}
-                    >
-                      {p.protocol === "oidc" ? "Copy callback URL" : "Copy metadata URL"}
-                    </button>
-                    <button type="button" onClick={() => openEdit(p)}>
-                      Edit
-                    </button>
-                    <ArmedButton label="Delete" name={p.slug} onConfirm={() => remove(p)} />
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Card>
-    </>
-  );
+        await putSsoProvider(input.slug,input);
+      }
+      setPolicy("");
+      await props.reload();
+    } catch { setProblem("Provider update unavailable. Check the public policy and the one-time approval."); }
+    finally { setBusy(false); }
+  };
+  return <Card title="SSO providers">
+    <p>Register the callback <code>{location.origin}/v1/auth/federation/callback</code> with the provider.</p>
+    <p>Use a complete OIDC or SAML policy. Include only public verification keys. Changing a provider requires offline approval.</p>
+    <label class="t-label" for="provider-policy">Public policy JSON</label>
+    <textarea id="provider-policy" class="t-query" rows={10} value={policy} autoComplete="off" spellcheck={false}
+      onInput={e=>setPolicy(e.currentTarget.value)}/>
+    <button class="primary" type="button" disabled={busy || !policy.trim()} onClick={()=>void save()}>Review provider policy</button>
+    {(problem || props.problem) && <div role="alert">{problem ?? props.problem}</div>}
+    {props.providers?.map(p=><div key={p.slug} class="admin-row">
+      <span class="t-value">{p.slug}</span>
+      <span>{p.protocol}</span>
+      <span>{p.enabled ? "Enabled" : "Disabled"}</span>
+      <ArmedButton name={p.slug} label="Retire" onConfirm={()=>void save(p.slug)}/>
+    </div>)}
+  </Card>;
 }
 
 function GithubTab() {
@@ -1566,6 +1222,8 @@ function SettingsTab() {
   };
 
   return (
+    <>
+    <AccessControl admin />
     <Card title="Authentication settings">
       {problem ? (
         <Empty problem>{problem}</Empty>
@@ -1606,7 +1264,7 @@ function SettingsTab() {
           </span>
         </form>
       )}
-    </Card>
+    </Card></>
   );
 }
 

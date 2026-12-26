@@ -1833,7 +1833,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('e') => {
-                let mut text = format!("export --as csv --to {}.csv", v.table);
+                let mut text = String::from("export --as csv --to private");
                 let flags = v.sel.flags();
                 if !flags.is_empty() {
                     text = format!("{text} {flags}");

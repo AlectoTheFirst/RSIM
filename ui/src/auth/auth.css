@@ -273,3 +273,34 @@
   background: var(--raise);
   font-weight: var(--weight-control);
 }
+
+.auth-review {
+  width: min(calc(var(--auth-card) + var(--auth-card) / 2), calc(100vw - 2 * var(--margin)));
+  max-height: calc(100dvh - 2 * var(--margin));
+  overflow: auto;
+  border: var(--hairline) solid var(--rule);
+  background: var(--surface);
+  color: var(--ink);
+  padding: var(--auth-pad);
+  border-radius: var(--card-radius);
+  box-shadow: var(--shadow-menu);
+}
+
+.auth-review::backdrop {
+  background: var(--scrim);
+}
+
+.auth-review input,
+.auth-review textarea {
+  display: block;
+  width: 100%;
+  margin: var(--button-gap) 0;
+  padding: var(--group-gap);
+}
+
+.auth-review pre {
+  max-height: calc(100dvh / 2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}

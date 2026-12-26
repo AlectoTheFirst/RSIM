@@ -9,12 +9,13 @@ use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::estate::SnapshotReader;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BooleanArray, PrimitiveArray, RecordBatch, StringArray};
 use rsim_core::{Mac, Prefix, SourceSpan};
 use rsim_store::{
-    ADDRESSES, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS, ROUTES, SectionStatus, Snapshot, Store,
+    ADDRESSES, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS, ROUTES, SectionStatus, Snapshot,
     StoreError, TableSchema,
 };
 
@@ -860,7 +861,7 @@ pub fn stale_blobs(snapshot: &Snapshot, device: &str) -> BTreeSet<String> {
 /// The rows of a table, grouped by device: of all devices, or of the
 /// device `only`. `f` gives the rows of one batch.
 fn rows<T>(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snapshot: &Snapshot,
     table: &TableSchema,
     only: Option<&str>,
@@ -869,7 +870,7 @@ fn rows<T>(
 ) -> Result<BTreeMap<String, Vec<T>>, StoreError> {
     let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
     let keep = |d: &str| only.is_none_or(|x| x == d);
-    for (d, batch) in store.read_table_of(snapshot, table, keep)? {
+    for (d, batch) in store.read_table_of(snapshot, table, &keep)? {
         let mut cols = Cols::new(&batch, &d, table.name)?;
         cols.stale = stale_blobs(snapshot, &d);
         let found = f(&mut cols, words)?;
@@ -1097,7 +1098,11 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError
 }
 
 /// Reads the collected state of a device at a snapshot.
-pub fn read(store: &Store, snapshot: &Snapshot, device: &str) -> Result<Collected, StoreError> {
+pub fn read(
+    store: &dyn SnapshotReader,
+    snapshot: &Snapshot,
+    device: &str,
+) -> Result<Collected, StoreError> {
     let mut all = collect(store, snapshot, Some(device), &mut BTreeMap::new())?;
     Ok(all.remove(device).unwrap_or_default())
 }
@@ -1105,7 +1110,7 @@ pub fn read(store: &Store, snapshot: &Snapshot, device: &str) -> Result<Collecte
 /// Reads the collected state of each device at a snapshot. Each table is
 /// read once. A router with no rows retains its section health.
 pub fn read_all(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snapshot: &Snapshot,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
     collect(store, snapshot, None, &mut BTreeMap::new())
@@ -1114,7 +1119,7 @@ pub fn read_all(
 /// Share the estate's table scan with the historical identity reader.
 /// Only port names and potential addresses survive a failed configuration.
 pub(crate) fn read_for_estate(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snapshot: &Snapshot,
     unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,
 ) -> Result<BTreeMap<String, Collected>, StoreError> {
@@ -1122,7 +1127,7 @@ pub(crate) fn read_for_estate(
 }
 
 fn collect(
-    store: &Store,
+    store: &dyn SnapshotReader,
     snapshot: &Snapshot,
     only: Option<&str>,
     unavailable: &mut BTreeMap<String, crate::estate::Unavailable>,

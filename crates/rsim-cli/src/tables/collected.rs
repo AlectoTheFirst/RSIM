@@ -69,6 +69,24 @@ pub(super) fn build(
         .iter()
         .map(|n| rsim_store::table(n).ok_or_else(|| format!("{n} is not a store table")))
         .collect::<Result<Vec<_>, _>>()?;
+    // A protected frame belongs to one pinned twin. It never enters the
+    // process-wide cache of device frames.
+    let Some(folder) = src.store.folder() else {
+        let tables = schemas
+            .iter()
+            .map(|schema| {
+                src.store
+                    .read_table(&src.snapshot, schema)
+                    .map(|batches| (schema.name, batches))
+                    .map_err(|error| error.to_string())
+            })
+            .collect::<Result<StoreRows, _>>()?;
+        let mut builder = FrameBuilder::new(def);
+        rows_of(&src.snapshot, def, &tables, &mut builder);
+        let mut frame = builder.finish(&key_text);
+        fill_joins(t, def, &mut frame)?;
+        return Ok((frame, Vec::new()));
+    };
     // The devices with rows, in the key order of the device.
     let mut devices: Vec<(String, PartKey)> = Vec::new();
     for (device, m) in &src.snapshot.devices {
@@ -84,7 +102,7 @@ pub(super) fn build(
             continue;
         }
         let key = PartKey {
-            store: src.store.dir().to_path_buf(),
+            store: folder.dir().to_path_buf(),
             table: def.name,
             device: device.clone(),
             // The store can retain the same rows when a section fails.
@@ -99,7 +117,7 @@ pub(super) fn build(
         schemas
             .iter()
             .map(|s| {
-                src.store
+                folder
                     .read_table_of(&src.snapshot, s, keep)
                     .map(|b| (s.name, b))
                     .map_err(|e| e.to_string())

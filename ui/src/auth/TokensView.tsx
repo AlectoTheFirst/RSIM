@@ -7,6 +7,7 @@ import { createToken, listTokens, revokeToken } from "../api/client";
 import type { Me, NewToken, TokenInfo } from "../api/types";
 import { Card, Empty } from "../page/Card";
 import { Icon } from "../page/Icon";
+import { AccessControl } from "./AccessControl";
 import { Pill } from "../page/Pill";
 import { useVirtualRows } from "../page/VirtualRows";
 import { toast, toastProblem } from "../page/notes";
@@ -318,26 +319,22 @@ export function TokensView(props: { user: Me }) {
       .catch((e: unknown) => toastProblem(problemText(e)));
   };
 
-  const copy = (text: string) =>
-    navigator.clipboard
-      .writeText(text)
-      .then(() => toast("token copied"))
-      .catch(() => toastProblem("token not copied"));
+  useEffect(()=>{
+    if (!made) return;
+    const timeout = window.setTimeout(()=>setMade(null),60000);
+    return ()=>window.clearTimeout(timeout);
+  },[made]);
 
   const now = isoSeconds(Date.now());
   return (
     <>
+      <AccessControl />
       {made ? (
         <Card
           title={made.info.name}
           foot={
             <>
-              <button type="button" onClick={() => copy(made.token)}>
-                <span class="with-icon">
-                  <Icon name="copy" />
-                  Copy token
-                </span>
-              </button>
+              <span class="t-label">Available once for 60 seconds</span>
               <button type="button" onClick={() => setMade(null)}>
                 Hide token
               </button>

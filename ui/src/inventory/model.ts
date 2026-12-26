@@ -23,7 +23,15 @@ export type Collection = S["Collection"];
 export type Vendors = S["VendorsOut"];
 export type Transport = S["CollectorTransport"];
 export type Site = S["Site"];
-export type SshPin = S["SshPin"];
+export interface CurrentPin {
+  device: string;
+  identity: string;
+  fingerprint: string;
+  endpoint: string;
+  revision: number;
+  key_type: "SHA-256";
+}
+export type SshPin = S["SshPin"] | CurrentPin;
 export type IgnoredDevice = S["IgnoredDevice"];
 
 export const ARRANGEMENTS = ["device group", "site", "credential"] as const;
