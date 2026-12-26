@@ -182,6 +182,179 @@ pub fn tool(name: &str) -> Option<Policy> {
     (rule.authentication == Authentication::Principal).then_some(rule)
 }
 
+/// Stable operation numbers for the allow reason in authenticated audit events.
+/// Append new names. Existing numbers are part of the receipt format.
+#[rustfmt::skip]
+pub fn audit_code(name:&str)->Option<u16>{
+    Some(match name {
+        "addDraftLayer" => 1000,
+        "addLayer" => 1001,
+        "blastRadius" => 1002,
+        "capabilities" => 1003,
+        "changeDraftLayer" => 1004,
+        "changeLayer" => 1005,
+        "cloneScenario" => 1006,
+        "collectDevice" => 1007,
+        "collectGroup" => 1008,
+        "createDraft" => 1009,
+        "createGroupMapping" => 1010,
+        "createQuery" => 1011,
+        "createScenario" => 1012,
+        "createToken" => 1013,
+        "deleteCredential" => 1014,
+        "deleteDevice" => 1015,
+        "deleteDraft" => 1016,
+        "deleteDraftLayer" => 1017,
+        "deleteEdgeDeviceBinding" => 1018,
+        "deleteFabricPortBinding" => 1019,
+        "deleteGithubSource" => 1020,
+        "deleteGroup" => 1021,
+        "deleteGroupMapping" => 1022,
+        "deleteJumpHost" => 1023,
+        "deleteLayer" => 1024,
+        "deleteRoute" => 1025,
+        "deleteSavedQuery" => 1026,
+        "deleteScenario" => 1027,
+        "deleteSite" => 1028,
+        "deleteSsoProvider" => 1029,
+        "deleteSuite" => 1030,
+        "deleteTier" => 1031,
+        "deleteUser" => 1032,
+        "diffClaim" => 1033,
+        "diffQuery" => 1034,
+        "diffTable" => 1035,
+        "exportDraft" => 1036,
+        "exportScenario" => 1037,
+        "exportTable" => 1038,
+        "getAuthSettings" => 1039,
+        "getCollection" => 1040,
+        "getConfigText" => 1041,
+        "getCoverage" => 1042,
+        "getDevice" => 1043,
+        "getDraft" => 1044,
+        "getEntry" => 1045,
+        "getGroup" => 1046,
+        "getImpact" => 1047,
+        "getInventory" => 1048,
+        "getMe" => 1049,
+        "getOpenApi" => 1050,
+        "getPathDrawing" => 1051,
+        "getQuery" => 1052,
+        "getSavedQuery" => 1053,
+        "getScenario" => 1054,
+        "getSecretKey" => 1055,
+        "getSetup" => 1056,
+        "getSourceLines" => 1057,
+        "getStep" => 1058,
+        "getTopology" => 1059,
+        "getTwin" => 1060,
+        "githubWebhook" => 1061,
+        "ignoreDevice" => 1062,
+        "importScenario" => 1063,
+        "importSites" => 1064,
+        "inventoryDevices" => 1065,
+        "listAllTokens" => 1066,
+        "listAudit" => 1067,
+        "listAuthEvents" => 1068,
+        "listBindings" => 1069,
+        "listClaims" => 1070,
+        "listConfigSections" => 1071,
+        "listCredentials" => 1072,
+        "listDevices" => 1073,
+        "listDrafts" => 1074,
+        "listGithubSources" => 1075,
+        "listGroupMappings" => 1076,
+        "listGroups" => 1077,
+        "listIgnoredDevices" => 1078,
+        "listJumpHosts" => 1079,
+        "listRoutes" => 1080,
+        "listSavedQueries" => 1081,
+        "listScenarios" => 1082,
+        "listSites" => 1083,
+        "listSshPins" => 1084,
+        "listSsoProviders" => 1085,
+        "listSuites" => 1086,
+        "listTables" => 1087,
+        "listTiers" => 1088,
+        "listTokens" => 1089,
+        "listTopologies" => 1090,
+        "listUsers" => 1091,
+        "listVendors" => 1092,
+        "lpmTable" => 1093,
+        "mcpMessage" => 1094,
+        "patchDraft" => 1095,
+        "patchScenario" => 1096,
+        "prepareUnmask" => 1097,
+        "promoteDraft" => 1098,
+        "putAuthSettings" => 1099,
+        "putCollection" => 1100,
+        "putCredential" => 1101,
+        "putDevice" => 1102,
+        "putEdgeDeviceBinding" => 1103,
+        "putFabricPortBinding" => 1104,
+        "putGithubSource" => 1105,
+        "putGroup" => 1106,
+        "putGroupMapping" => 1107,
+        "putJumpHost" => 1108,
+        "putRoute" => 1109,
+        "putSavedQuery" => 1110,
+        "putSite" => 1111,
+        "putSsoProvider" => 1112,
+        "putSuite" => 1113,
+        "putTier" => 1114,
+        "putUser" => 1115,
+        "queryTable" => 1116,
+        "rebaseScenario" => 1117,
+        "replacePin" => 1118,
+        "revertDraft" => 1119,
+        "revertScenario" => 1120,
+        "revokeAnyToken" => 1121,
+        "revokeToken" => 1122,
+        "runBatch" => 1123,
+        "runClaim" => 1124,
+        "runPathQuery" => 1125,
+        "runQueryClaim" => 1126,
+        "runSetQuery" => 1127,
+        "runSuite" => 1128,
+        "searchTwin" => 1129,
+        "setUp" => 1130,
+        "signIn" => 1131,
+        "signOut" => 1132,
+        "stopIgnoringDevice" => 1133,
+        "summarizeTable" => 1134,
+        "sweepLinks" => 1135,
+        "syncGithubSource" => 1136,
+        "topTable" => 1137,
+        "uniqueTable" => 1138,
+        _=>return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    Terminal,
+    PrivateFile,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub destination: Destination,
+    pub retention_seconds: u32,
+    pub purpose: String,
+}
+impl Transfer {
+    pub fn valid(&self) -> bool {
+        !self.purpose.trim().is_empty()
+            && self.purpose.len() <= 255
+            && !self.purpose.chars().any(char::is_control)
+            && match self.destination {
+                Destination::Terminal => self.retention_seconds == 0,
+                Destination::PrivateFile => (1..=3600).contains(&self.retention_seconds),
+            }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
@@ -246,6 +419,15 @@ pub fn uses_overlay(args: &Map<String, Value>) -> bool {
 
 pub fn requirements(name: &str, args: &Map<String, Value>, mcp: bool) -> Option<Requirements> {
     let policy = operation(name)?;
+    audit_code(name)?;
+    if policy.proof == Proof::Transfer {
+        let transfer: Transfer = serde_json::from_value(args.get("transfer")?.clone()).ok()?;
+        if mcp || !transfer.valid() {
+            return None;
+        }
+    } else if args.contains_key("transfer") {
+        return None;
+    }
     if mcp
         && name != "mcpMessage"
         && !super::OPERATIONS
@@ -317,6 +499,7 @@ mod tests {
         }
         for r in ROUTES {
             assert!(operation(r.operation).is_some());
+            assert!(audit_code(r.operation).is_some());
             if !r.registry.is_empty() {
                 assert!(
                     super::super::OPERATIONS

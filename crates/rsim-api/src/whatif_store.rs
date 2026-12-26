@@ -2,6 +2,8 @@
 //! Each store has a connection of its own. A scenario write holds that
 //! connection for the time of the build of its twin.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod installed;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;

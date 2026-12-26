@@ -33,6 +33,8 @@ mod security_b19_access;
 #[cfg(target_os = "linux")]
 mod security_b19_ceremony;
 #[cfg(target_os = "linux")]
+mod security_b20_workspace;
+#[cfg(target_os = "linux")]
 mod security_b21_references;
 
 async fn tls_client(config: tokio_postgres::Config, ca: &str) -> tokio_postgres::Client {

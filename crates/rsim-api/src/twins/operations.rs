@@ -1,6 +1,7 @@
 //! The installed API accepts selectors only inside authenticated bodies.
 //! All reads, including MCP, use the same pinned graph and policy.
 use super::*;
+use crate::whatif_store::installed::View;
 use crate::{handler::Request, qid::installed::Link};
 use rsim_contract::{
     json::AnswerJson,
@@ -39,7 +40,12 @@ fn field<'a>(args: &'a Args, name: &str) -> Result<&'a str> {
 fn query_error(e: rsim_cli::QueryError) -> Error {
     match e.code {
         rsim_cli::ErrorCode::Store => Error::Service(Fault::Integrity),
-        rsim_cli::ErrorCode::Forbidden => DENIED,
+        rsim_cli::ErrorCode::Forbidden | rsim_cli::ErrorCode::ReadOnlyScenario => DENIED,
+        rsim_cli::ErrorCode::UnknownSuite | rsim_cli::ErrorCode::UnknownScenario => {
+            Error::Service(Fault::PrivateMiss)
+        }
+        rsim_cli::ErrorCode::ScenarioStore => Error::Service(Fault::Integrity),
+        rsim_cli::ErrorCode::SnapshotReplaced => Error::Service(Fault::ReplacedSnapshot),
         _ => Error::InvalidQuery,
     }
 }
@@ -169,7 +175,9 @@ fn string_list(value: Option<Value>) -> Result<Vec<String>> {
 }
 
 fn tool(tools: &Tools, name: &str, mut args: Args) -> Result<Value> {
-    if !matches!(name, "list_tables" | "list_claims" | "list_suites") {
+    if !matches!(name, "list_tables" | "list_claims" | "list_suites")
+        && !registry::by_tool(name).is_some_and(registry::is_scenario)
+    {
         args.insert("topology".into(), STORE.into());
     }
     let out = tools.call(name, &args).ok_or(DENIED)?;
@@ -182,7 +190,10 @@ fn tool(tools: &Tools, name: &str, mut args: Args) -> Result<Value> {
                 .and_then(Value::as_str)
             {
                 Some("store" | "integrity") => Error::Service(Fault::Integrity),
-                Some("forbidden") => DENIED,
+                Some("forbidden" | "read_only_scenario") => DENIED,
+                Some("unknown_suite" | "unknown_scenario") => Error::Service(Fault::PrivateMiss),
+                Some("snapshot_replaced") => Error::Service(Fault::ReplacedSnapshot),
+                Some("scenario_store") => Error::Service(Fault::Integrity),
                 _ => Error::InvalidQuery,
             },
         );
@@ -197,12 +208,33 @@ fn comparison(
     twin: &Arc<Loaded>,
     other: Option<&Arc<Loaded>>,
     user: &Identity,
+    view: &View,
 ) -> Result<Value> {
     let down = string_list(args.remove("down"))?;
+    let scenario = args.remove("scenario");
+    let revision = args.remove("revision");
     let apply = |t: &Arc<Loaded>| {
-        Tools::pinned(t.clone(), access(user))
-            .scenario(t.clone(), &down)
-            .map_err(query_error)
+        let tools = view.tools(Tools::pinned(t.clone(), access(user)), false);
+        if let Some(ref scenario) = scenario {
+            if !down.is_empty() {
+                return Err(DENIED);
+            }
+            let revision = revision
+                .as_ref()
+                .map(|r| r.as_str().ok_or(DENIED))
+                .transpose()?;
+            let plan = tools
+                .scenarios()
+                .map_err(query_error)?
+                .at(scenario.as_str().ok_or(DENIED)?, revision)
+                .map_err(query_error)?;
+            tools.named(&plan).map_err(query_error)
+        } else {
+            if revision.is_some() {
+                return Err(DENIED);
+            }
+            tools.scenario(t.clone(), &down).map_err(query_error)
+        }
     };
     let current = apply(twin)?;
     let against = other.map(apply).transpose()?;
@@ -287,6 +319,7 @@ fn execute(
     rpc: Option<Value>,
     user: Identity,
     reference: Option<String>,
+    view: Arc<View>,
 ) -> Result<Value> {
     let name = c.operation.as_str();
     if name == "getMe" {
@@ -299,7 +332,10 @@ fn execute(
         return json_value(ready.slots.status());
     }
     if name == "capabilities" {
-        return catalogue(&user, Tools::default().with_access(access(&user)));
+        return catalogue(
+            &user,
+            view.tools(Tools::default().with_access(access(&user)), false),
+        );
     }
     let twin = checked(ready, graph, c.snapshot.as_deref())?;
     let other = c
@@ -307,7 +343,9 @@ fn execute(
         .as_deref()
         .map(|s| checked(ready, graph, Some(s)))
         .transpose()?;
-    let tools = Tools::pinned(twin.clone(), access(&user));
+    let policy = policy::operation(name).ok_or(DENIED)?;
+    let draft = policy.resource == Resource::Draft;
+    let mut tools = view.tools(Tools::pinned(twin.clone(), access(&user)), draft);
     let mut args = c.arguments.clone();
     if name == "mcpMessage" {
         let request = rpc.ok_or(DENIED)?;
@@ -323,11 +361,91 @@ fn execute(
         result.insert("ttlMs".into(), 0.into());
         return Ok(data);
     }
-    if args.contains_key("scenario") || args.contains_key("draft") || args.contains_key("revision")
+    if let Some(answer) = view
+        .operation(&c, &tools, &access(&user).author)
+        .map_err(query_error)?
     {
-        return Err(DENIED);
+        return Ok(answer);
+    }
+    if draft {
+        if let Some(id) = args.remove("draft") {
+            args.insert("scenario".into(), id);
+        }
+        let method = match name {
+            "listDrafts" => "list_scenarios",
+            "getDraft" => "get_scenario",
+            "addDraftLayer" => "add_layer",
+            "changeDraftLayer" => "change_layer",
+            "deleteDraftLayer" => "delete_layer",
+            "revertDraft" => "revert_scenario",
+            _ => return Err(DENIED),
+        };
+        return tool(&tools, method, args);
+    }
+    if policy.resource != Resource::Workspace
+        && !matches!(
+            name,
+            "diffQuery" | "diffTable" | "diffClaim" | "getPathDrawing"
+        )
+    {
+        if let Some(scenario) = args.remove("scenario") {
+            if args.contains_key("down")
+                || !registry::OPERATIONS
+                    .iter()
+                    .any(|op| op.id == name && op.layers)
+            {
+                return Err(DENIED);
+            }
+            let revision = args.remove("revision");
+            let revision = revision
+                .as_ref()
+                .map(|r| r.as_str().ok_or(DENIED))
+                .transpose()?;
+            let plan = tools
+                .scenarios()
+                .map_err(query_error)?
+                .at(scenario.as_str().ok_or(DENIED)?, revision)
+                .map_err(query_error)?;
+            let named = tools.named(&plan).map_err(query_error)?;
+            tools = view.tools(
+                Tools::pinned_layer(named, twin.clone(), access(&user)),
+                false,
+            );
+        } else if args.contains_key("revision") || args.contains_key("draft") {
+            return Err(DENIED);
+        }
     }
     match name {
+        "exportTable" => {
+            use base64::Engine;
+            let table = field(&args, "table")?;
+            if !user.allows(table)
+                || args.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "table" | "format" | "transfer" | "selection" | "topology"
+                    )
+                })
+            {
+                return Err(DENIED);
+            }
+            let selection = args
+                .get("selection")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(invalid)?
+                .unwrap_or_default();
+            let (bytes, media_type) =
+                rsim_cli::tables::export(twin, table, field(&args, "format")?, &selection)
+                    .map_err(query_error)?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(Error::Service(Fault::Oversize));
+            }
+            Ok(
+                json!({"media_type":media_type,"bytes":base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            )
+        }
         "getTwin" => Ok(
             json!({"rsim_json":rsim_contract::json::VERSION,"kind":"twin","topology":STORE,"twin":twin.identity}),
         ),
@@ -388,6 +506,7 @@ fn execute(
             twin,
             other,
             &user,
+            &view,
         ),
         "summarizeTable" | "lpmTable" | "topTable" | "uniqueTable" => {
             let verb = match name {
@@ -437,19 +556,19 @@ impl Twins {
                 reference: None,
             });
         }
-        if grant.policy.proof != Proof::None && grant.policy.proof != Proof::Unmask {
+        if !matches!(
+            grant.policy.proof,
+            Proof::None | Proof::Unmask | Proof::Transfer
+        ) {
             return Err(DENIED);
         }
         if matches!(
             grant.policy.resource,
-            Resource::Inventory
-                | Resource::Workspace
-                | Resource::Integration
-                | Resource::Admin
-                | Resource::Draft
-                | Resource::Batch
-        ) || grant.policy.change != policy::Change::Read
-        {
+            Resource::Inventory | Resource::Integration | Resource::Admin | Resource::Batch
+        ) || !matches!(
+            grant.policy.change,
+            policy::Change::Read | policy::Change::Write | policy::Change::Export
+        ) {
             return Err(DENIED);
         }
         let entry = self.output(permit)?.0;
@@ -461,6 +580,17 @@ impl Twins {
         let mut link = Link::prepare(&mut call, permit, key)
             .await
             .map_err(Error::Service)?;
+        let workspace = entry
+            .ready
+            .get()
+            .and_then(|r| r.workspace.as_ref())
+            .ok_or(Error::Service(Fault::Authority))?;
+        let view = Arc::new(
+            View::load(permit, workspace, &call)
+                .await
+                .map_err(Error::Service)?,
+        );
+        let write = view.clone();
         let identity = permit.identity().clone();
         let reference = link.reference.clone();
         let rpc = input.rpc.take();
@@ -470,9 +600,14 @@ impl Twins {
             .map(|v| v["id"].clone());
         let mut value = self
             .read(permit, move |ready, graph| {
-                execute(ready, graph, call, rpc, identity, reference)
+                execute(ready, graph, call, rpc, identity, reference, view)
             })
             .await?;
+        entry.check()?;
+        write
+            .commit(permit, workspace)
+            .await
+            .map_err(Error::Service)?;
         link.finish(permit, key).await.map_err(Error::Service)?;
         entry.check()?;
         if let Some(id) = id {
@@ -498,7 +633,7 @@ fn members(call: Call) -> Result<Vec<Request>> {
         .get("items")
         .and_then(Value::as_array)
         .ok_or(DENIED)?;
-    if list.len() > crate::handler::MAX_BATCH {
+    if list.len() > 64 {
         return Err(Error::Service(Fault::Oversize));
     }
     if list.is_empty() || call.arguments.len() != 1 {

@@ -197,6 +197,7 @@ impl<T> Recent<T> {
 #[derive(Clone)]
 pub struct Tools {
     pinned: Option<Arc<Loaded>>,
+    base: Option<Arc<Loaded>>,
     twins: Arc<Cache<Loaded>>,
     scenarios: Arc<Recent<Loaded>>,
     store: Option<String>,
@@ -234,6 +235,7 @@ impl Default for Tools {
     fn default() -> Self {
         Tools {
             pinned: None,
+            base: None,
             twins: Arc::default(),
             scenarios: Arc::new(Recent::new(SCENARIOS)),
             store: None,
@@ -525,6 +527,12 @@ impl Tools {
         }
         .with_access(access)
         .with_server_sweep_cap()
+    }
+
+    pub fn pinned_layer(layer: Arc<Loaded>, base: Arc<Loaded>, access: ToolAccess) -> Self {
+        let mut tools = Self::pinned(layer, access);
+        tools.base = Some(base);
+        tools
     }
 
     fn source_name(&self) -> Option<&str> {
@@ -897,6 +905,9 @@ impl Tools {
     /// The twin of the snapshot `base` that the tools hold as the current
     /// or the previous twin of the store.
     fn held(&self, base: &str) -> Result<Arc<Loaded>, QueryError> {
+        if let Some(selected) = self.base.as_ref().filter(|t| t.identity.id == base) {
+            return Ok(selected.clone());
+        }
         let second = rsim_cli::scenarios::base_second(base)?;
         let (found, current) = self.store_snapshot(second)?;
         if let Some(twin) = found {

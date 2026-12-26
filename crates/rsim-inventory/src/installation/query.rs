@@ -1,4 +1,5 @@
 mod private;
+mod workspace;
 use super::*;
 use crate::{
     audit::{self, Kind},
@@ -9,6 +10,7 @@ pub use private::ReferenceKey;
 use rsim_contract::registry::policy::{self, Call, Requirements};
 use rustix::time::{DynamicClockId, clock_gettime_dynamic};
 use std::time::Duration;
+pub use workspace::{Collection, Document, Record, WorkspaceKey};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -268,7 +270,15 @@ async fn decide(
         resource: Digest(hash(&[&digest, &lease.tuple().publication.digest.0])),
         action: code,
         permission: u16::from(allowed),
-        reason: if allowed { 0 } else { denied.http_status() },
+        reason: if allowed {
+            target
+                .as_ref()
+                .and_then(QueryTarget::requirements)
+                .and_then(|r| policy::audit_code(&r.operation))
+                .unwrap_or_default()
+        } else {
+            denied.http_status()
+        },
         outcomes: if allowed { 2 } else { 0 },
         key: None,
     })

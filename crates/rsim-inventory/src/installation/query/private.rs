@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct ReferenceKey(Zeroizing<[u8; 32]>);
 
-fn mac(key: &[u8], data: &[&[u8]]) -> [u8; 32] {
+pub(super) fn mac(key: &[u8], data: &[&[u8]]) -> [u8; 32] {
     let mut ctx = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, key));
     for part in data {
         ctx.update(part);
@@ -172,7 +172,7 @@ impl<'a> Link<'a> {
 }
 
 impl QueryPermit {
-    async fn link_connection(&self) -> Result<(Client, String)> {
+    pub(super) async fn link_connection(&self) -> Result<(Client, String)> {
         self.check()?;
         let client = connect(&self.db).await?;
         let expected = self.lease.tuple();

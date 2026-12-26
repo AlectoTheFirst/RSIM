@@ -90,6 +90,7 @@ pub struct Point {
 pub(crate) struct Ready {
     pub(crate) slots: Slots<Arc<Loaded>>,
     references: Option<rsim_inventory::installation::ReferenceKey>,
+    workspace: Option<rsim_inventory::installation::WorkspaceKey>,
     descriptor: rsim_store::codec::Digest,
     reopen: Box<dyn Fn() -> Result<StagedGraph> + Send + Sync>,
 }
@@ -108,6 +109,7 @@ impl Ready {
         let ready = Self {
             slots,
             references: None,
+            workspace: None,
             descriptor: graph.descriptor().digest(),
             reopen: Box::new(reopen),
         };
@@ -257,11 +259,13 @@ impl Twins {
             let source = store.clone();
             let access = gate.clone();
             let references = rsim_inventory::installation::ReferenceKey::derive(gate.naming_key()?);
+            let workspace = rsim_inventory::installation::WorkspaceKey::derive(gate.naming_key()?);
             let mut ready = Ready::build(
                 move || gate.verify(&store).map_err(Error::from),
                 |graph, cycle| protected::load(source.clone(), graph, access.clone(), cycle),
             )?;
             ready.references = Some(references);
+            ready.workspace = Some(workspace);
             Ok::<_, Error>(ready)
         });
         let ready = tokio::select! {

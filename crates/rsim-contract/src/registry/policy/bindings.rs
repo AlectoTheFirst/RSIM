@@ -212,6 +212,10 @@ pub fn operation(name:&str)->Option<Policy> {
             rule!([EDIT], Inventory, Write, Session, Witness, Activity, Live),
         "getSecretKey" =>
             rule!([ADMIN], Inventory, Read, Session, Fresh, Activity, Live),
+        "listSavedQueries" | "getSavedQuery" =>
+            rule!([WHATIF, Q], Workspace, Read, Principal, None, Activity, Live),
+        "putSavedQuery" | "deleteSavedQuery" =>
+            rule!([WRITE, WHATIF, Q], Workspace, Write, Principal, None, Activity, Live),
         "prepareUnmask" =>
             rule!([CONFIG, SOURCES], Span, Read, Session, None, Activity, Live),
         "deleteGroupMapping" | "deleteSsoProvider" | "deleteTier" | "revokeAnyToken" | "deleteUser" | "createGroupMapping" | "putGroupMapping" | "putAuthSettings" | "putSsoProvider" | "putTier" | "putUser" =>

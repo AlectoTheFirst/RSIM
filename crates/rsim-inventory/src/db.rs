@@ -236,6 +236,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "configuration_release",
         include_str!("../migrations/0044_configuration_release.sql"),
     ),
+    (
+        45,
+        "workspace_access",
+        include_str!("../migrations/0045_workspace_access.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

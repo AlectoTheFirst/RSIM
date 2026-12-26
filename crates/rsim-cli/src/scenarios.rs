@@ -216,8 +216,17 @@ impl Scenarios {
 
     /// The newest revision of the scenario `name`.
     pub fn head(&self, name: &str) -> Result<Resolved, QueryError> {
+        self.at(name, None)
+    }
+
+    /// Resolve a revision within the authorized store supplied by the caller.
+    pub fn at(&self, name: &str, revision: Option<&str>) -> Result<Resolved, QueryError> {
         let file = self.read(name)?;
-        resolved(&file, file.head())
+        let index = match revision {
+            Some(r) => file.index(r)?,
+            None => file.head(),
+        };
+        resolved(&file, index)
     }
 
     /// Removes the scenario `name` as `author`.
