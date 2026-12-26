@@ -3,14 +3,15 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { App } from "../App";
 import { clearSession, current, identify, onUnauthorized, rememberSearch, stamp } from "../api/session";
-import { federation, setUp, signIn, signOut } from "../api/access";
+import { federation, setUp, signIn } from "../api/access";
+import { endBrowserSession } from "./endBrowserSession";
 import type { Me } from "../api/types";
 import { Card } from "../page/Card";
 import { problemText, secondsLeft, waitDetail, waitUntil } from "./model";
 import { UserContext } from "./user";
 import "./auth.css";
 
-type Phase = { kind:"loading" } | { kind:"signin"; problem?:string } | { kind:"in"; user:Me; generation:number };
+type Phase = { kind:"loading" } | { kind:"signin"; problem?:string; retrySignOut?:boolean } | { kind:"in"; user:Me; generation:number };
 
 /** A problem with the wait of a 429 counted down to 0. */
 function useProblem(): [string | null, boolean, (e: unknown) => void, () => void] {
@@ -102,7 +103,12 @@ function AuthCard(props: { title: string; children?: ComponentChildren }) {
   );
 }
 
-function SignInPage(props:{ message?:string; onIn:(user:Me)=>void }) {
+function SignInPage(props:{
+  message?:string;
+  onIn:(user:Me)=>void;
+  onSignOut:()=>void;
+  retrySignOut?:boolean;
+}) {
   const [mode,setMode] = useState<"local"|"sso"|"setup">("local");
   const [name,setName] = useState("");
   const [password,setPassword] = useState("");
@@ -156,6 +162,11 @@ function SignInPage(props:{ message?:string; onIn:(user:Me)=>void }) {
         <button type="button" class="auth-sso-btn" disabled={busy} onClick={()=>select("sso")}>Single sign-on</button>
         <button type="button" class="auth-sso-btn" disabled={busy} onClick={()=>select("setup")}>First enrollment</button>
       </>}
+      {(props.retrySignOut || problem) && (
+        <button type="button" class="auth-sso-btn" disabled={busy} onClick={props.onSignOut}>
+          {props.retrySignOut ? "Retry sign-out" : "Sign out of this browser"}
+        </button>
+      )}
     </form>
   </AuthCard>;
 }
@@ -164,10 +175,10 @@ export function Root({ initial }: { initial:string }) {
   const [phase,setPhase] = useState<Phase>({kind:"loading"});
   const link = useRef(initial);
   const peers = useRef<BroadcastChannel | null>(null);
-  const lock = (problem?:string) => {
+  const lock = (problem?:string, retrySignOut = false) => {
     clearSession();
     link.current = "";
-    setPhase({kind:"signin",problem});
+    setPhase({kind:"signin",problem,retrySignOut});
   };
   const enter = (user:Me) => {
     if (link.current) { rememberSearch(link.current); link.current = ""; }
@@ -226,15 +237,23 @@ export function Root({ initial }: { initial:string }) {
     document.addEventListener("visibilitychange",check);
     return ()=>{ active=false; clearInterval(timer); document.removeEventListener("visibilitychange",check); };
   },[phase]);
+  const renderedAt = stamp();
   const leave = async () => {
-    clearSession();
+    // Ignore a second click or a control from a tab that has just locked.
+    if (renderedAt !== stamp()) return;
     setPhase({kind:"loading"});
+    const ending = endBrowserSession();
     peers.current?.postMessage("lock");
-    try { await signOut(); lock(); }
-    catch { lock("Local data cleared. Server sign-out was not confirmed."); }
+    const result = await ending;
+    if (result === "confirmed") lock();
+    if (result === "unconfirmed") lock("Local data cleared. Server sign-out was not confirmed.", true);
   };
   if (phase.kind==="loading") return <main class="auth-ground" aria-busy="true"/>;
-  if (phase.kind==="signin") return <SignInPage message={phase.problem} onIn={user=>{peers.current?.postMessage("lock"); enter(user);}}/>;
+  if (phase.kind==="signin") return <SignInPage
+    key={renderedAt} message={phase.problem} retrySignOut={phase.retrySignOut}
+    onSignOut={()=>void leave()}
+    onIn={user=>{peers.current?.postMessage("lock"); enter(user);}}
+  />;
   return <UserContext.Provider value={phase.user}>
     <App key={phase.generation} user={phase.user} onSignOut={()=>void leave()}/>
   </UserContext.Provider>;
