@@ -1,5 +1,0 @@
-name: RSIM PR CodeQL configuration
-paths-ignore:
-  - 'crates/*/tests/**'
-  - 'crates/*/benches/**'
-  - 'demo/**'

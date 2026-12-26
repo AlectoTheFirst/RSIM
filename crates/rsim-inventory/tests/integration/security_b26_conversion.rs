@@ -7,7 +7,7 @@ use super::{
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rsim_inventory::{
     authority::{Journal, Namespace},
-    custody::Purpose as KeyPurpose,
+    custody::{KeyMaterial, Purpose as KeyPurpose},
     installation::{self, Source, cutover::*},
     security::{InstallationId, InstanceId, primary::decode_primary},
 };
@@ -22,6 +22,17 @@ const PRIMARY: InstanceId = InstanceId([2; 16]);
 fn signature(key: &Ed25519KeyPair) -> impl FnOnce(&[u8]) -> codec::Result<[u8; 64]> + '_ {
     |message| Ok(key.sign(message).as_ref().try_into().unwrap())
 }
+
+fn seal_page(id: [u8; 32], scope: Scope, purpose: Purpose, page: &[u8]) -> codec::Reference {
+    KeyMaterial::generate().unwrap().with_bytes(|key| {
+        Generation::new(SITE.0, id, scope, key)
+            .unwrap()
+            .seal(purpose, page)
+            .unwrap()
+            .reference
+    })
+}
+
 fn approval(
     journal: &Journal,
     owner: &Ed25519KeyPair,
@@ -128,15 +139,15 @@ async fn conversion_is_owner_bound_and_orders_writer_after_readers() {
     );
     let publisher = Ed25519KeyPair::generate().unwrap();
     let registrar = Ed25519KeyPair::generate().unwrap();
-    let registry_key =
-        Generation::new(SITE.0, [14; 32], Scope::RegistryBootstrap, &[15; 32]).unwrap();
     let registry = Registry {
         installation: SITE.0,
         revision: 1,
-        root: registry_key
-            .seal(Purpose::RegistryPage, b"synthetic registry")
-            .unwrap()
-            .reference,
+        root: seal_page(
+            [14; 32],
+            Scope::RegistryBootstrap,
+            Purpose::RegistryPage,
+            b"synthetic registry",
+        ),
     };
     let registration = registry.sign(signature(&registrar)).unwrap();
     admin.batch_execute("BEGIN;
@@ -182,11 +193,12 @@ async fn conversion_is_owner_bound_and_orders_writer_after_readers() {
     installation::enroll(&db, &mut journal, source, &secret, "admin", &password)
         .await
         .unwrap();
-    let index = Generation::new(SITE.0, [31; 32], Scope::IndexBootstrap, &[32; 32])
-        .unwrap()
-        .seal(Purpose::IndexPage, b"synthetic history")
-        .unwrap()
-        .reference;
+    let index = seal_page(
+        [31; 32],
+        Scope::IndexBootstrap,
+        Purpose::IndexPage,
+        b"synthetic history",
+    );
     let signed = Descriptor {
         installation: SITE.0,
         recovery_epoch: 1,

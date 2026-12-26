@@ -60,12 +60,7 @@ impl Database {
         let mut files = vec![];
         let mut services = vec![];
         for role in ["rsim_restore", "rsim_authority"] {
-            let secret = rsim_inventory::new_secret("").unwrap().0;
-            assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
-            admin
-                .batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{secret}'"))
-                .await
-                .unwrap();
+            let secret = site::issue_login(&admin, role).await;
             let mut file = NamedTempFile::new().unwrap();
             file.write_all(secret.as_bytes()).unwrap();
             config.user(role);
@@ -129,12 +124,7 @@ impl Database {
         let ca = fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
         let mut config: tokio_postgres::Config = url.parse().unwrap();
         config.dbname(&self.name).user(role);
-        let secret = rsim_inventory::new_secret("").unwrap().0;
-        assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
-        self.admin
-            .batch_execute(&format!("ALTER ROLE {role} LOGIN PASSWORD '{secret}'"))
-            .await
-            .unwrap();
+        let secret = site::issue_login(&self.admin, role).await;
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(secret.as_bytes()).unwrap();
         let db =

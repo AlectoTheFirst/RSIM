@@ -3480,6 +3480,7 @@ dependencies = [
  "rcgen",
  "rsim-contract",
  "rsim-store",
+ "rsim-test-support",
  "rustix",
  "rustls",
  "schemars",
@@ -3552,6 +3553,7 @@ name = "rsim-test-support"
 version = "0.1.23"
 dependencies = [
  "getrandom 0.4.4",
+ "postgres-protocol",
  "rsim-core",
  "rsim-engine",
  "rsim-ingest",
