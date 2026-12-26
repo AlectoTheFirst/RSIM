@@ -54,6 +54,8 @@ A verification run binds the query receipt to the approved plan, release operati
 
 ## Storage and recovery
 
+For Helm pilots, mount the audit delivery socket under the audit control claim. Backup gets its signing material through its private keys claim. The pilot has no separate `delivery`, `seal` or `signing` claim.
+
 Co-locate each Unix socket pair. Project the same socket directory through the role-specific copy claims for API and backup and through the handoff claims for key-release and restore. Only the socket producer gets a writable directory. Project the frozen replacement graph through the read-only archive claim and the separate restore store claim with matching device and inode. Retain exclusive writer fencing. Never mount one exclusive pod claim into two pods.
 
 Capture the [synthetic copy inventory](copies.md) before the loss exercise. Follow the [offline handoff](offline.md) for key release and import. The pilot image includes the single-use `verify-api` and `verifier` roles. Run `rsim-authority recover`, [`rsim-recovery-operator`](operator.md), `rsim-recovery-station` and `rsim-recovery-witness` as separate host identities. Use the [application monitor](monitor.md) to record admissions and mock service attempts. The site supplies the independent host controller, designated reviewers and independent retention locations. Keep the replacement fenced until authenticated verification and independent publication approval are complete.

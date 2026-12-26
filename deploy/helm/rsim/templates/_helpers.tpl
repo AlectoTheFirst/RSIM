@@ -52,7 +52,8 @@ labels:
   {{- if has .role (list "collector" "verify-api") -}}
     {{- $_ := set $grant "server" false -}}
   {{- end -}}
-  {{/* The pilot uses host sockets for authority and delivery. */}}
+  {{/* Pilot roles use their scoped control sockets and file keys. */}}
+  {{- $_ := set $grant "files" (without $grant.files "seal" "signing" "delivery") -}}
   {{- if $grant.db -}}
     {{- $_ := set $grant "targets" (list "database") -}}
   {{- end -}}

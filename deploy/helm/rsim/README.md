@@ -8,6 +8,8 @@ Run the static checks from the repository root with Helm and Ruby.
 ruby deploy/tests/security/helm/check.rb
 ruby deploy/tests/security/pilot/check.rb
 ruby deploy/tests/security/pilot/services.rb
+ruby deploy/tests/security/pilot/claims.rb
+ruby deploy/tests/security/pilot/admission.rb
 ```
 
 The check lints and renders the three profiles and isolated jobs. It checks each pod, network policy and mount against an independent role list. The check cannot measure live storage fencing or certificate validity.
