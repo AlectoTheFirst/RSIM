@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
 [![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
-[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.21-0F1689?logo=helm)](deploy/helm/rsim)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.23-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
 rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
@@ -242,6 +242,8 @@ rsim-mcp --profile /run/rsim/client/profile.json
 See the [CLI](docs/src/content/docs/rsim/cli.md), [terminal](docs/src/content/docs/rsim/tui.md), [stdio](docs/src/content/docs/rsim/mcp.md) and [browser](docs/src/content/docs/rsim/browser-ui.md) guides. The installed commands use the [authenticated operation API](crates/rsim-api/installed.openapi.json). Use `POST /v1/operations` for operations and `POST /mcp` for tools. Submit selectors in the body. A shared reference identifies saved work. Each request still requires authorization.
 
 ## Installation and recovery
+
+Read the [breaking changes and cutover sequence](deploy/release/README.md) before upgrading.
 
 This candidate is for isolated qualification. Follow the [deployment guide](docs/src/content/docs/rsim/deployment.md) for role images, enrollment, PostgreSQL, Compose and Helm. Use the [operator procedures](docs/src/content/docs/rsim/recovery.md) for a failed renewal, key rotation, a conversion, rollback or a lost site.
 

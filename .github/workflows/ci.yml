@@ -107,6 +107,16 @@ jobs:
           set -euo pipefail
           cargo test --locked -p rsim-inventory --test integration security_b02_e05:: -- --ignored --nocapture | tee "$RUNNER_TEMP/role-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/role-test.log"
+      - name: Check the installed roles under the PostgreSQL fixture
+        run: |
+          set -euo pipefail
+          test -n "$RSIM_TEST_DATABASE_URL"
+          log="$RUNNER_TEMP/installed-db.log"
+          cargo test --locked -p rsim-inventory --test integration -- \
+            security_b19_ security_b20_ security_b21_ security_b23_ security_b26_ \
+            --include-ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log"
+          if grep -q 'skipped .*RSIM_TEST' "$log"; then exit 1; fi
       - name: Verify audit delivery during a concurrent append
         run: |
           set -euo pipefail
@@ -158,6 +168,10 @@ jobs:
           RSIM_ROUTING_VRFS: "1"
           RSIM_ROUTING_ROWS: "8"
         run: cargo bench --profile dev -p rsim-routing --locked --bench routing --features bgp-metrics
+      - name: Record Linux release dependency features
+        run: |
+          bash deploy/release/dependencies.sh > "$RUNNER_TEMP/rsim-installed-dependencies.txt"
+          sha256sum Cargo.lock ui/package-lock.json "$RUNNER_TEMP/rsim-installed-dependencies.txt"
       - name: No test helper crates in the product
         run: |
           if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then
@@ -265,6 +279,7 @@ jobs:
           python3 -B deploy/tests/security/compose/dependencies.py
           python3 -B deploy/tests/security/pilot/copies_check.py
           python3 -B deploy/tests/security/installed.py
+          python3 -B deploy/recovery/check.py
           bash deploy/tests/security/compose/tls.sh
 
   audit:

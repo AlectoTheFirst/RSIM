@@ -139,6 +139,11 @@ jobs:
             deploy/compose/*.py deploy/compose/*.hba deploy/compose/README.md \
             deploy/release/targets.json deploy/tests/security/compose/*.hba \
             deploy/tests/security/compose/postgresql.conf
+          tar -czf "$dist/rsim-recovery-$VERSION.tar.gz" \
+            deploy/recovery/README.md deploy/recovery/alarms.py deploy/recovery/kit.py \
+            deploy/release/targets.json deploy/release/README.md \
+            docs/src/content/docs/rsim/deployment.md docs/src/content/docs/rsim/recovery.md \
+            deploy/tests/security/pilot/*.md
           cd "$dist"
           test -s images.lock.json
           sha256sum -- *.tar.gz *.tgz images.lock.json > SHA256SUMS
@@ -151,7 +156,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/dist"
           args=("$TAG" *.tar.gz *.tgz images.lock.json SHA256SUMS --verify-tag --title "$TAG"
-                --notes "Use the per-role pins in images.lock.json with the matching charts or Compose bundle. Keep the offline owner tools separate. Verify all archives against SHA256SUMS." --generate-notes)
+                --notes "Use the per-role pins in images.lock.json with the matching charts or Compose bundle. Use the matching recovery guide archive. Keep the offline owner tools separate. Verify all archives against SHA256SUMS." --generate-notes)
           if [ "$PRERELEASE" = true ]; then
             args+=(--prerelease)
           fi

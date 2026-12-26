@@ -8,6 +8,10 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "recovery"))
+import kit
 
 
 def run(*args):
@@ -29,6 +33,8 @@ def main():
     outputs = Path(os.environ["RUNNER_TEMP"]) / "dist"
     outputs.mkdir(exist_ok=True)
     spec = json.loads(Path("deploy/release/targets.json").read_bytes())
+    if set(spec["roles"]) != kit.ROLES or set(spec["packages"]) != set(kit.TOOLS):
+        raise ValueError("the inventories for release and offline use disagree")
     common = ["docker", "buildx", "build", "-f", "Containerfile", "--platform", "linux/amd64",
               "--label", f"org.opencontainers.image.revision={commit}",
               "--label", "org.opencontainers.image.source=https://github.com/" + os.environ["GITHUB_REPOSITORY"]]
@@ -65,6 +71,7 @@ def main():
                     if file.is_symlink() or not file.is_file() or file.stat().st_mode & 0o777 != 0o555:
                         raise ValueError("unexpected tool artifact")
                     archive.add(file, arcname=file.name)
+            kit.inspect_package(outputs / f"{name}-linux-amd64.tar.gz", kit.TOOLS[name])
     if images:
         if len(set(image.split("@")[1] for image in images.values())) != len(images):
             raise ValueError("coincident role digests")
