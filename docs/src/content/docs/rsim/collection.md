@@ -3,25 +3,11 @@ title: Collection
 description: Device collection with rsim-collect, vendor credentials, PostgreSQL inventory and the synthetic demo estate.
 ---
 
-`rsim-collect` reads devices into a snapshot store:
+Configure the approved device inventory through the API. Give the collector the signed site profile, read access to required observations and only the credential openers for device collection. Install the approved host keys and certificate trust before connecting. The application stores historical sections and table parts under separate object keys.
 
-```sh
-rsim-collect --env <env file> --data <data folder> run --repeat
-```
+VyOS, NX-OS, IOS-XR and IOS-XE use SSH. UniFi, VeloCloud, Equinix and Proxmox use HTTPS. Review the endpoint, route, proxy, tenant and device scope before approving credentials. A failed trust check keeps the target disabled. Pin replacement requires independent evidence for the new endpoint.
 
-The env file has one `KEY=VALUE` on each line. The doc comment of `crates/rsim-collect/src/bin/rsim-collect.rs` lists each key. Keep the env file and the data folder outside the repository.
-
-If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `partial` even after a complete read. The twin uses the readable rows and returns `Unknown` for lookups that depend on the unreadable paths.
-
-## Vendor environment keys
-
-| Vendor | Transport | Env keys |
-|---|---|---|
-| VyOS, NX-OS, IOS-XR, IOS-XE | SSH | `<P>_<NAME>_IP`, `<P>_USER` with `<P>_PASS`, `<P>_KEY_FILE` or `<P>_AGENT`, optional `<P>_VIA`, `<P>_PROXY` and `<P>_CAPTURE_BGP` (`sessions`, `all` or `off`), where `<P>` is `VYOS`, `NXOS`, `IOSXR` or `IOSXE` |
-| UniFi | HTTPS | `UNIFI_CONTROLLER`, `UNIFI_SITES`, `UNIFI_API_KEY` or `UNIFI_USER` and `UNIFI_PASS` |
-| VeloCloud SD-WAN | HTTPS | `VELOCLOUD_<NAME>_URL`, `VELOCLOUD_<NAME>_TOKEN`, `VELOCLOUD_<NAME>_ENTERPRISES` and `VELOCLOUD_<NAME>_RELEASE` (`discover <name>` lists enterprises and `probe <name>` tests access) |
-| Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
-| Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
+When a device reports unreadable paths, the collector preserves a partial result. The twin uses readable rows and returns `Unknown` for lookups that depend on the missing data.
 
 ## UniFi switch uplinks
 
@@ -43,7 +29,7 @@ A masquerade can leave the source port unknown. The trace continues until a deci
 
 ## BGP collection
 
-`<P>_<NAME>_CAPTURE_BGP` overrides `<P>_CAPTURE_BGP` for one router. For example, `IOSXE_EDGE_CAPTURE_BGP=all` requests the neighbour tables on the IOS-XE router `edge`.
+Set BGP collection for the selected router in the approved inventory. The per-device setting overrides its group.
 
 | Setting | Sections requested |
 |---|---|
@@ -69,30 +55,13 @@ A failed operational section with a current configuration leaves the other curre
 
 ## PostgreSQL inventory
 
-The inventory can also stay in PostgreSQL. Device groups hold the credential, route, SSH settings, TLS trust, collection interval (`interval_seconds`), collection mode (`auto` or `manual`) and collector settings, and a device inherits each setting from its group unless it overrides it. A credential has one of 3 sources: `env` references a prefix in the env file, `env-url` references a key whose URL holds a login, and `managed` holds the kind (`password`, `ssh-key` or `api-key`), the user and the secret in the database sealed with `RSIM_SECRET_KEY`. The Inventory page and `PUT /v1/inventory/credentials/<name>` write a managed secret, and no response returns it. Each change increments the inventory version and writes an audit record, and each snapshot records the inventory version that its cycle read.
+The installed collector reads the protected inventory from a PostgreSQL 17 primary with verified TLS and its own database role. Device groups supply route, transport trust, collection interval and collection mode. Each snapshot records the inventory version used for its cycle.
 
-Database connections require a PostgreSQL 17 primary with TLS. The endpoint includes the login and database. Set `RSIM_INVENTORY_CA_FILE` to the trusted CA bundle. Set `RSIM_INVENTORY_PASSWORD_FILE` to an absolute path without symlinks. The service account must own the password file with mode 0400 or 0600. The driver reads it again on reconnect.
-
-The isolated installation tests use `crates/rsim-inventory/security/roles.sql` once on a dedicated cluster. The database administrator issues a temporary login for `rsim_migrator`. The migration command checks role permissions and the ordered schema history.
-
-```sh
-export RSIM_INVENTORY_CA_FILE=/run/rsim/db/ca.pem
-export RSIM_INVENTORY_PASSWORD_FILE=/run/rsim/db/migrator
-rsim-migrate --database postgres://rsim_migrator@db.example.test/rsim
-```
-
-The API and collector check the schema at startup. The restricted roles do not support the full application yet. Keep this build out of production.
-
-With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
+The API seals an approved credential to its designated recipient. The collector can open only material for its own purpose and revision. Rotate credentials at the issuer and confirm the new pin before resuming collection. An inventory update increments the version. A manual collection request requires an active subject and service identity. Check the recorded outcome before submitting another request.
 
 ## Demo estate
 
-The demo estate is a synthetic Cisco enterprise of 40 devices in 2 sites, Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. `demo/` holds the command replies of each device across 3 cycles. The seed writes them into a new store through the fake transport of the collector with no network and refuses a store that already has a snapshot. With `--if-empty`, it writes nothing and succeeds:
+The synthetic fixtures under `demo/` model a 40-device Cisco installation in two sites over three cycles. Use the isolated demo seed job only with an approved empty synthetic destination. Keep recorded replies separate from site data. The source fixture generator and its regression checks are for development.
 
-```sh
-rsim-collect --data <data folder> seed --demo demo
-```
-
-`cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test integration demo::` fails when `demo/` or `demo-global/` does not match its output.
 
 The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.

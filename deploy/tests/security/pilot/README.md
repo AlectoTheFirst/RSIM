@@ -4,7 +4,7 @@ Both deployment profiles use the Linux `rsim-pilot` executable. Keep this build 
 
 ## Profile
 
-The pinned image contains the raw 32-byte Ed25519 verification key at `/usr/local/share/rsim/pilot.pub`. The control plane mounts `/etc/rsim/profile.json` and the detached 64-byte signature at `/run/rsim/proof/profile.sig`. Sign the bytes of `rsim.pilot.profile.v1` followed by a zero byte and the exact profile bytes. The JSON object contains these fields.
+The installed profile mounts an independently pinned 32-byte Ed25519 verification key at `/usr/local/share/rsim/pilot.pub` from an immutable, root-owned source. The isolated pilot image carries its own pinned key at the same path. The control plane mounts `/etc/rsim/profile.json` and the detached 64-byte signature at `/run/rsim/proof/profile.sig`. Sign the bytes of `rsim.pilot.profile.v1` followed by a zero byte and the exact profile bytes. The JSON object contains these fields.
 
 | Field | Value |
 |---|---|

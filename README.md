@@ -37,8 +37,9 @@ flowchart TD
 
   TWIN --> EX
   TWIN --> ANL
-  ANS --> OUT["CLI, MCP, REST API, browser UI, TUI"]
-  ANL --> OUT
+  ANS --> API["Authenticated API"]
+    ANL --> API
+    API --> OUT["CLI, MCP, browser UI, TUI"]
 ```
 
 1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot. A loaded twin keeps its source files and tables until the last reader releases it.
@@ -196,13 +197,15 @@ The Cargo workspace holds 18 crates.
 | `rsim-ingest` | The stanza reader, the coverage report, the link join, the lowering of each vendor and what-if scenario builds |
 | `rsim-routing` | The OSPF and BGP calculations, route installation with recursive next-hop resolution, redistribution, VRF leaking, EVPN import and convergence detection |
 | `rsim-guard` | The comparison of computed route tables and OSPF databases against collected state |
-| `rsim-scenario` | Named scenario files, revisions, layer edits and the scenario folder |
+| `rsim-scenario` | Scenario revisions, layer edits and workspace operations |
 | `rsim-textfsm` | A TextFSM engine, the ntc-templates index and the IOS-XR and IOS-XE templates |
 | `rsim-topologies` | The hand-built topologies for tests and benchmarks |
 | `rsim-contract` | The contract types, the table and claim catalogs, and the operation registry with JSON Schemas |
-| `rsim-cli` | The command `rsim` |
+| `rsim-cli` | Query and formatting logic for the server and synthetic fixtures |
+| `rsim-client` | The installed HTTPS client and MCP stdio adapter |
+| `rsim-convert` | History, table and workspace conversion under isolated admission |
 | `rsim-api` | The REST API with its OpenAPI 3.1 contract, the Streamable HTTP MCP endpoint, the browser UI and sign-in |
-| `rsim-mcp` | A Model Context Protocol server on stdio |
+| `rsim-mcp` | The tool catalog and execution against an authorized twin |
 | `rsim-tui` | The terminal client of `rsim-api` |
 | `rsim-inventory` | The inventory and sign-in database in PostgreSQL for device groups, devices, credentials with sealed secrets, routes, Equinix bindings, users, API tokens and the audit log |
 
@@ -225,228 +228,28 @@ Rust 1.99 or later is required.
 | Routing benchmark | `RSIM_ROUTING_SITES=1 cargo bench -p rsim-routing --bench routing` |
 | Scenario build benchmark | `cargo bench -p rsim-collect --bench delta` |
 
-## CLI
+## Installed clients
 
-The twin argument is `store:<data folder>`, which opens the newest snapshot of the store in the data folder of `rsim-collect`. rsim has no built-in topology. A twin comes only from collected data.
-
-| Task | Command |
-|---|---|
-| List devices, functions, endpoints and attachment records | `cargo run -p rsim-cli -- devices store:<data folder>` |
-| Run a path query with its reply | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --source.port 40000 --destination.port 53` |
-| Mark an exit for one path or set query | Add `--edge <device>:<interface>` for each unlinked routed interface. Packets that reach it give `Exit`. The store stays unchanged. |
-| Run a path query with a link down | Add `--down <device>:<interface>` (repeatable) |
-| Run a query on a named scenario | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
-| Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |
-| Show one trace step of the reply of branch 0 | Add `--reply-of 0` to `explain` |
-| Show masked source lines of a trace step | Add `--source-lines` to `explain` or `explain-set` |
-| Get JSON | Add `--format json`, with optional `--pretty` and `--form summary`, `steps` or `full` |
-| Run a set query | `cargo run -p rsim-cli -- set store:<data folder> --source.ip <source prefix> --destination.ip <destination> --network.transport udp,tcp` |
-| Show one trace step of a set query | Use `explain-set` with the flags of `set`, `--branch` and `--step` |
-| List the table catalog | `cargo run -p rsim-cli -- tables` |
-| Query or export a table | `cargo run -p rsim-cli -- store:<data folder> fib show --device <device>` (verbs: `show`, `summarize`, `unique`, `top`, `lpm`, `export --as csv\|parquet`, `describe`) |
-| Search all tables | `cargo run -p rsim-cli -- store:<data folder> search <text>` |
-| Print or export the topology | `cargo run -p rsim-cli -- store:<data folder> topology` (optional `--as mermaid`, `d2` or `graphml`, `--device`, `--around`, `--hops`, `--level`, `--layer`) |
-| List or run claims | `cargo run -p rsim-cli -- store:<data folder> claim list` and `claim run <claim>` |
-| Manage named scenarios | `cargo run -p rsim-cli -- scenario <list\|show\|create\|clone\|add-layer\|change-layer\|delete-layer\|rebase\|revert> --scenarios <folder>` (writes also take `--store <data folder>`) |
-| Run a guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>` |
-| Run an impact report | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>` (or `--down <device>:<interface>`) |
-| Compute blast radius of a scenario | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --scenario <name> --scenarios <folder>` (or `--down <device>:<interface>`) |
-| Sweep single-link failures | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>` |
-| Show all flags | `cargo run -p rsim-cli -- path --help` |
-
-The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, `--network.transport`, `--source.port`, `--destination.port`, `--source.mac`, `--destination.mac`, `--network.vlan.id`, `--l2_priority`, `--network.vlan.tpid`, `--network.inner.vlan.id`, `--inner_l2_priority`, `--network.inner.vlan.tpid`, `--tcp_flags`, `--icmp_type`, `--icmp_code`, `--dscp`, `--ecn`, `--fragment`, `--ingress`, `--no-reply`, `--unstated` (`defaults` or `all`) and `--down`. `--tcp_flags` takes a comma-separated list on `path`, for example `syn,ack`, and flag names joined with `+` on `set`, for example `syn+ack`.
-
-- A path query needs `--source.ip`, `--destination.ip`, and `--network.iana_number` or `--network.transport`.
-- Automatic ingress uses an exact source attachment first. If the attachment is on a disabled UniFi access port, the port drops the packets. Without an attachment, a covering edge network can supply the ingress without confirming the host. A missing or ambiguous ingress gives `Unknown` for the affected packets.
-- `--ingress <device>/<interface>` starts the query at that interface. A router start tests only the path from the router onward. For a Proxmox node or a VeloCloud edge, include the full device name, as in `pve-lab/node/pve1/tap101i0` or `lab/edge/edge1/GE1`.
-- Path and set queries use connection defaults. A packet is unfragmented and untagged with DSCP and ECN 0. TCP starts with SYN. TCP and UDP source ports range from 49152 to 65535. ICMP and ICMPv6 use echo requests with code 0. An inner VLAN tag sets the outer TPID to 0x88a8. Explicit values take precedence. MAC addresses and destination ports have no default.
-- Use `--unstated all` to vary unspecified fields. A path query still assumes an unfragmented packet. A path summary is `unknown` when the result depends on an unstated field. A set query lists the different results. To vary only TCP flags, use `--tcp_flags 0-255` on a set query.
-- In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. Defaults apply separately to each protocol in the set.
-- With `--ingress`, a set query without `--source.ip` uses the attached hosts. If there are none, it uses the edge networks of that interface. If both are missing, specify a source. Use `0.0.0.0/0` for all IPv4 sources or `::/0` for all IPv6 sources.
-- `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.
-
-The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.
-
-The JSON output has the field `rsim_json` with the version number 2. A packet set is a list of members, and each member is a product of field values.
-
-## MCP server
-
-`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
-
-1. Build the server with `cargo build --release -p rsim-mcp`.
-2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
-
-| Tool | Arguments | Result |
-|---|---|---|
-| `list_devices` | `topology` | The devices, functions, endpoints, attachment records and edge interfaces |
-| `path_query` | `topology`, the query fields of `rsim path`, optional `form` and optional `down` or `scenario` | The path result in the requested form |
-| `set_query` | `topology`, the set query fields, optional `form` and optional `down` or `scenario` | The results for each part of the set in the requested form |
-| `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` or `scenario` | One trace step with optional masked source lines |
-| `list_tables` | None | The catalog of the 19 tables, their columns and their verbs |
-| `table_query` | `topology`, `table`, `verb`, optional filters, selection parameters and `down` or `scenario` | The table rows, summary, unique values, top values, LPM match or description |
-| `search` | `topology`, `q` and optional `down` or `scenario` | The matching groups and rows across all tables of the twin |
-| `list_claims` | None | The catalog of the 9 claims and their scopes |
-| `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
-| `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the scope |
-| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
-| `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
-| `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links`, `unit`, `depth`, `preview` and `members`) | Changed packet sets and paths for a scenario or across selected failures |
-| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
-
-For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
-
-## REST API
-
-`rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`.
+Use the release client package with an authenticated HTTPS origin. Give each user or integration its own private profile. The profile points to a separate token file and an optional trusted CA. Use absolute paths to owner-only files with mode 0400 or 0600. Keep credentials and query text off the command line.
 
 ```sh
-cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
+rsim --profile /run/rsim/client/profile.json capabilities
+rsim --profile /run/rsim/client/profile.json path < /run/rsim/client/request.json
+rsim-tui --profile /run/rsim/client/profile.json
+rsim-mcp --profile /run/rsim/client/profile.json
 ```
 
-Query URLs include the canonical query up to 1,024 bytes. For longer queries the URL contains a hash. With `--inventory`, the server stores the query arguments in PostgreSQL before returning the URL. The URL survives a restart with the same database while the twin remains available. A standalone server keeps long queries in memory until restart.
+See the [CLI](docs/src/content/docs/rsim/cli.md), [terminal](docs/src/content/docs/rsim/tui.md), [stdio](docs/src/content/docs/rsim/mcp.md) and [browser](docs/src/content/docs/rsim/browser-ui.md) guides. The installed commands use the [authenticated operation API](crates/rsim-api/installed.openapi.json). Use `POST /v1/operations` for operations and `POST /mcp` for tools. Submit selectors in the body. A shared reference identifies saved work. Each request still requires authorization.
 
-The server keeps up to 64 MiB of long query text. It removes the oldest entries first. Submitting the same query again does not refresh its position. An expired identifier returns HTTP 404 (`no_such_query`). Resubmit the request body to restore the URL.
+## Installation and recovery
 
-| Resource | Request |
-|---|---|
-| The twin list and reload status | `GET /v1/twins` |
-| The table catalog | `GET /v1/tables` |
-| The rows of a table | `GET /v1/twins/store/tables/fib/rows?device=<device>&vrf=<vrf>` |
-| A route lookup | `GET /v1/twins/store/tables/fib/lpm?device=<device>&address=<address>` |
-| A table export | `GET /v1/twins/store/tables/<table>/export?format=csv\|parquet` |
-| A table difference | `GET /v1/twins/store/tables/<table>/diff?against=<twin>` |
-| A search across all tables | `GET /v1/twins/store/search?q=<text>` |
-| The topology graph | `GET /v1/twins/store/topology` |
-| A query | `POST /v1/twins/store/queries` with the fields of `rsim path` or `rsim set` as a JSON object. The answer is 303 to the query resource. |
-| The answer | `GET` the query resource, with `?form=summary`, `steps` or `full` |
-| A query difference | `GET <query resource>/diff?against=<twin>` |
-| The claim catalog | `GET /v1/claims` |
-| A claim on the twin or on a query | `GET /v1/twins/store/claims/<claim>` or `GET <query resource>/claims/no-unknown` |
-| A claim difference | `GET /v1/twins/store/claims/<claim>/diff?against=<twin>` |
-| Named scenarios and layers | `GET /v1/scenarios`, `POST /v1/scenarios`, `GET /v1/scenarios/<name>`, `POST /v1/scenarios/<name>/layers` (plus `PATCH`, `DELETE`, `clone`, `rebase` and `revert`, with `--scenarios <folder>`) |
-| Guardrail suites | `GET /v1/suites` and `GET /v1/twins/store/suites/<suite>` (with `--suites <folder>`) |
-| An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
-| A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
-| Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
+This candidate is for isolated qualification. Follow the [deployment guide](docs/src/content/docs/rsim/deployment.md) for role images, enrollment, PostgreSQL, Compose and Helm. Use the [operator procedures](docs/src/content/docs/rsim/recovery.md) for a failed renewal, key rotation, a conversion, rollback or a lost site.
 
-The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. Named scenario twins use `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
-
-The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced`. A page of another origin needs `--allow-origin <origin>`.
-
-With no inventory database, the server has no sign-in and accepts only a loopback listen address. With `--inventory <postgres URL>`, the server enables sign-in and accepts any listen address. While no user exists, the UI shows the one-time setup page for the first admin. A request authenticates by the session cookie or by `Authorization: Bearer <API token>`. `--public-origin https://<host>` sets the host behind a proxy, and `--trusted-proxy <address/length>` sets the proxy.
-
-## Browser UI
-
-`rsim-api` serves the browser UI at `/` from its binary. The UI is in `ui/` using TypeScript, Preact and Vite. Node 24 is required.
-
-1. Build the UI with `npm --prefix ui ci` and `npm --prefix ui run build`.
-2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
-3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
-
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot selector, "Load newest snapshot", the 5 views, the Preferences menu (theme, colours and row height) and the account menu ("My API tokens" and "Sign out").
-
-| View | Content |
-|---|---|
-| Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", paths, parts or forwarding groups, trace ladder and step panel with masked source lines and RIB guard status. |
-| Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, physical and overlay (VXLAN, WireGuard, VCMP) layers, Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
-| Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
-| Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
-| Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection settings, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
-
-In Trace, TCP queries default to `syn` for both hosts and subnets. Select `any` in `tcp_flags` to include all flag combinations.
-
-| Task | Command |
-|---|---|
-| UI tests | `npm --prefix ui test` |
-| UI types from the OpenAPI document | `npm --prefix ui run api` |
-| Check that UI types match `openapi.json` | `npm --prefix ui run api:check` |
-| UI with reload on change | `npm --prefix ui run dev` on port 5173, with `cargo run -p rsim-api -- --allow-origin http://localhost:5173` |
-
-## Terminal client
-
-`rsim-tui` is the terminal client of `rsim-api`. It reads `RSIM_URL`, `RSIM_TOKEN` and the optional `RSIM_CA_FILE` from an env file or from the environment.
-
-```sh
-cargo run -p rsim-tui -- --env-file <env file>
-```
-
-For a local server with no sign-in, set `RSIM_URL` directly:
-
-```sh
-RSIM_URL=http://127.0.0.1:8787 cargo run -p rsim-tui
-```
-
-`--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
-
-| Tab | Content |
-|---|---|
-| Trace | Query form with address completion and recent queries, outcome bars, paths, parts or forwarding groups, hop ladder with packet panel and step panel, and step-by-step packet replay. |
-| Topology | Braille map of a scope or a query with neighbours, link-down overlays, device panel, minimap and packet replay. |
-| Tables | Table sidebar, table forms, row panel, CSV or Parquet export and full-twin search with `/`. |
-| Claims | Claim catalog, claim results with evidence rows and row panel with source lines. |
-| Changes | Row, query and claim differences against the previous snapshot. |
-
-The command palette accepts the `rsim` CLI commands without the twin argument, including `down <device>:<interface>` and `up <device>:<interface>` to test link-down scenarios.
-
-## Containers
-
-The deployment manifests on this branch are for isolated qualification. They require a signed site profile, digest-pinned images containing the pilot launcher and a separately administered authority. The current application images cannot start this profile. Keep existing installations isolated until the recovery and migration checks pass.
-
-`compose.yaml` separates the live, recovery and conversion environments. No service starts without an explicit profile. Provision PostgreSQL and the role-specific mounts before starting the services. rsim encrypts its protected data independently of disk or volume settings. Run migrations with the migrator identity. Give each service a private credential directory and a trusted database CA. Only the backup worker receives the separate read-only dump login.
-
-See `deploy/tests/security/compose/README.md` for the host, mount and fencing requirements. Run the static checks from the repository root with `python3 -B deploy/tests/security/compose/check.py`.
-
-## Kubernetes
-
-The chart in `deploy/helm/rsim` connects to a separately managed PostgreSQL 17 service. Use `deploy/helm/rsim-database` for an isolated in-cluster primary on pre-provisioned storage. It separates readers, writers and maintenance jobs. The site must enforce workload admission, network isolation and exclusive writer access. The three profiles under `ci/` contain synthetic values for rendering only.
-
-See `deploy/helm/rsim/README.md` for the prerequisites. Run `ruby deploy/tests/security/helm/check.rb` with Helm installed to lint and render the profiles and check the permitted mounts and network policies.
+Use signed profiles with independently pinned installation and role identities. Keep recovery approvals and the independent journal separate from ordinary backups. Start authenticated readers before the sole writer. The converter has no serving interface.
 
 ## Collection
 
-`rsim-collect` reads devices into a snapshot store:
-
-```sh
-rsim-collect --env <env file> --data <data folder> run --repeat
-```
-
-The env file has one `KEY=VALUE` on each line. The doc comment of `crates/rsim-collect/src/bin/rsim-collect.rs` lists each key. Keep the env file and the data folder outside the repository.
-
-| Vendor | Transport | Env keys |
-|---|---|---|
-| VyOS, NX-OS, IOS-XR, IOS-XE | SSH | `<P>_<NAME>_IP`, `<P>_USER` with `<P>_PASS`, `<P>_KEY_FILE` or `<P>_AGENT`, optional `<P>_VIA`, `<P>_PROXY` and `<P>_CAPTURE_BGP` (`sessions`, `all` or `off`), where `<P>` is `VYOS`, `NXOS`, `IOSXR` or `IOSXE` |
-| UniFi | HTTPS | `UNIFI_CONTROLLER`, `UNIFI_SITES`, `UNIFI_API_KEY` or `UNIFI_USER` and `UNIFI_PASS` |
-| VeloCloud SD-WAN | HTTPS | `VELOCLOUD_<NAME>_URL`, `VELOCLOUD_<NAME>_TOKEN`, `VELOCLOUD_<NAME>_ENTERPRISES` and `VELOCLOUD_<NAME>_RELEASE` (`discover <name>` lists enterprises and `probe <name>` tests access) |
-| Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
-| Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
-
-The inventory can also stay in PostgreSQL. Device groups hold the credential, route, SSH settings, TLS trust, collection interval (`interval_seconds`), collection mode (`auto` or `manual`) and collector settings, and a device inherits each setting from its group unless it overrides it. A credential has one of 3 sources: `env` references a prefix in the env file, `env-url` references a key whose URL holds a login, and `managed` holds the kind (`password`, `ssh-key` or `api-key`), the user and the secret in the database sealed with `RSIM_SECRET_KEY`. The Inventory page and `PUT /v1/inventory/credentials/<name>` write a managed secret, and no response returns it. Each change increments the inventory version and writes an audit record, and each snapshot records the inventory version that its cycle read.
-
-Database connections require a PostgreSQL 17 primary with TLS. The endpoint includes the login and database. Set `RSIM_INVENTORY_CA_FILE` to the trusted CA bundle. Set `RSIM_INVENTORY_PASSWORD_FILE` to an absolute path without symlinks. The service account must own the password file with mode 0400 or 0600. The driver reads it again on reconnect.
-
-The isolated installation tests use `crates/rsim-inventory/security/roles.sql` once on a dedicated cluster. The database administrator issues a temporary login for `rsim_migrator`. The migration command checks role permissions and the ordered schema history.
-
-```sh
-export RSIM_INVENTORY_CA_FILE=/run/rsim/db/ca.pem
-export RSIM_INVENTORY_PASSWORD_FILE=/run/rsim/db/migrator
-rsim-migrate --database postgres://rsim_migrator@db.example.test/rsim
-```
-
-The API and collector check the schema at startup. The restricted roles do not support the full application yet. Keep this build out of production.
-
-With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
-
-### Demo estate
-
-The demo estate is a synthetic Cisco enterprise of 40 devices in 2 sites, Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. `demo/` holds the command replies of each device across 3 cycles. The seed writes them into a new store through the fake transport of the collector with no network and refuses a store that already has a snapshot. With `--if-empty`, it writes nothing and succeeds:
-
-```sh
-rsim-collect --data <data folder> seed --demo demo
-```
-
-`cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test integration demo::` fails when `demo/` or `demo-global/` does not match its output.
-
-The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
+Configure collection through the authenticated inventory. Review SSH pins, TLS trust, approved endpoints and scoped credentials before admitting a worker. The collector seals the observations and publishes a signed graph. Check the [collection guide](docs/src/content/docs/rsim/collection.md) for protocol coverage, partial reads and the synthetic demo estate.
 
 ## Decisions and assumptions
 

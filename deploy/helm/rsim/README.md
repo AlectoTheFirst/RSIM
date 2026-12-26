@@ -1,4 +1,6 @@
-# Helm pilot
+# Helm installation
+
+For installed roles merge `installed.yaml` with the approved site values and release digests. Use the matching database release, control grants and independent verification root. The [operator kit](../../recovery/README.md) lists the required offline material. Keep the qualification installation separate from ordinary service.
 
 This chart renders one service release or one explicitly requested operation. The files in `ci/` use reserved addresses and synthetic image digests. They are for offline rendering only. The chart requires Kubernetes 1.29 or later. An absent pilot launcher, a failed check or an unavailable claim blocks startup.
 

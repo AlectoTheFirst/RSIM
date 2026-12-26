@@ -275,18 +275,32 @@
 }
 
 .auth-review {
-  max-width: min(94vw, 40rem);
-  border: 1px solid var(--border, #636a75);
-  background: var(--surface, Canvas);
-  color: var(--fg, CanvasText);
-  padding: 1.5rem;
-  border-radius: 0.6rem;
+  width: min(calc(var(--auth-card) + var(--auth-card) / 2), calc(100vw - 2 * var(--margin)));
+  max-height: calc(100dvh - 2 * var(--margin));
+  overflow: auto;
+  border: var(--hairline) solid var(--rule);
+  background: var(--surface);
+  color: var(--ink);
+  padding: var(--auth-pad);
+  border-radius: var(--card-radius);
+  box-shadow: var(--shadow-menu);
 }
-.auth-review::backdrop { background: rgb(0 0 0 / 45%); }
-.auth-review input, .auth-review textarea {
+
+.auth-review::backdrop {
+  background: var(--scrim);
+}
+
+.auth-review input,
+.auth-review textarea {
   display: block;
   width: 100%;
-  margin: 0.4rem 0;
-  padding: 0.5rem;
+  margin: var(--button-gap) 0;
+  padding: var(--group-gap);
 }
-.auth-review pre { max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+
+.auth-review pre {
+  max-height: calc(100dvh / 2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}

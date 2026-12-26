@@ -5,17 +5,15 @@ description: The TypeScript, Preact and Vite browser interface embedded in rsim-
 
 `rsim-api` serves the browser UI at `/` from its binary. The UI is in `ui/` using TypeScript, Preact and Vite. Node 24 is required.
 
-## Build and start
+## Sign in
 
-1. Build the UI with `npm --prefix ui ci` and `npm --prefix ui run build`.
-2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
-3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
+Open the approved HTTPS origin. Sign in with the local account or the configured identity provider. Confirm the current user and allowed actions before opening a query. An enterprise administrator needs two enrolled authenticators. Complete a fresh challenge when the operation requires it.
 
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot control, the 6 views, the Preferences menu (theme, colours, row height and "Map colours") and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
+The UI clears identity-bound results and cancels outstanding requests when the session changes. A shared reference requires a new access check. Keep request arguments and addresses out of browser URLs. Close the session after use.
 
 ## Snapshot control
 
-In Live mode the URL has no parameter `twin`. The page shows the newest built snapshot of the store and follows each new snapshot. In Pinned mode the URL has `twin=snapshot-YYYY-MM-DD-HHMMSS`, and the page stays on that snapshot.
+Select the latest observation or a pinned snapshot. Use the reported observation time to check what the answer describes. If the selected snapshot is unavailable, choose a retained base explicitly.
 
 A live refresh keeps the open trace on its original snapshot. Select "Run on latest" to repeat the submitted query on the newer snapshot. "Show in topology" opens the snapshot of the answer.
 
@@ -28,9 +26,10 @@ The control shows the UTC time of the snapshot and one state.
 | `pinned` | Pinned mode on the newest built snapshot |
 | `older` | Pinned mode on a snapshot before the newest built snapshot |
 | `build failed` | Live mode, and the newest snapshot of the store does not build |
-| `HEAD not read` | Live mode, and the server cannot read the `HEAD` of the store |
+| Service unavailable | The server cannot validate the installation, authority or selected graph |
 
-The menu of the control sets the mode, selects the newest built snapshot or the snapshot before it, and shows the number of changed and removed devices of the newest built snapshot, the snapshot that builds and the detail of a reload error. When the server drops a pinned snapshot, the page goes to Live mode.
+Use the snapshot menu to compare the current and previous observation. A failed authorization or integrity check stops protected output.
+
 
 The page reads the state of the store each 30 s, and each 2 s while a snapshot builds and for 60 s after "Collect now". A hidden browser tab reads no state, and reads it at once when it becomes visible.
 
@@ -195,4 +194,4 @@ With no picked line, the first 2 buttons take the shown lines when the dialog sh
 | UI tests | `npm --prefix ui test` |
 | UI types from the OpenAPI document | `npm --prefix ui run api` |
 | Check that UI types match `openapi.json` | `npm --prefix ui run api:check` |
-| UI with reload on change | `npm --prefix ui run dev` on port 5173, with `cargo run -p rsim-api -- --allow-origin http://localhost:5173` |
+| Embedded UI build | `npm --prefix ui run build` before building the installed API |

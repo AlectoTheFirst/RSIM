@@ -1,6 +1,6 @@
 # Compose qualification
 
-Use a disposable Linux host with independent test custody. The manifest has no default service, image build, database initialization or automatic restart. A missing launcher, credential, backing mount, signed profile, current fence or watchdog must stop startup.
+Use an isolated Linux runtime with independent test custody. For installed services pass the absolute, approved `--images` lock to `deploy/compose/pilot.py` and supply the independently pinned control files. Retain the [offline kit](../../recovery/README.md). The manifest has no default service, image build, database initialization or automatic restart. A missing launcher, credential, backing mount, signed profile, current fence or watchdog must stop startup.
 
 ## Inputs
 

@@ -11,11 +11,11 @@ A link failure can split a VLAN while both switched virtual interfaces (SVIs) or
 
 | Kind | Layers | Interfaces |
 |---|---|---|
-| Unnamed scenario | `link-down` only | `--down <device>:<interface>` of `rsim`, the argument `down` of the MCP tools and the query parameter `down` of the REST API |
-| Named scenario | Each edit kind | `rsim scenario`, the scenario tools of `rsim-mcp`, `/v1/scenarios` and the view What-If |
-| Draft | Each edit kind | `/v1/drafts` and the view What-If |
+| Unnamed scenario | Link failures | The query body includes `down` |
+| Named scenario | Each edit kind | The authenticated workspace operations, MCP tools and What-If view |
+| Draft | Each edit kind | The owner’s private workspace and What-If view |
 
-The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
+Each table, query, claim and difference uses the selected snapshot and authorized revision. The user must have permission to read the base and the overlay.
 
 ## Edit kinds
 
@@ -86,7 +86,7 @@ A write builds the twin of the new revision before it stores the scenario. A lay
 
 ## Scenario files
 
-A scenario folder holds one file `<name>.json` for each scenario, with `rsim_scenario` set to 1, the layers, the revisions, an optional description and the suite names. A name has 1 to 63 lower-case letters, digits and `-`. The file holds the config text of its edits and has the mode 0600. rsim refuses a scenario folder that is in the data folder of a store.
+The service stores the encrypted scenario under its owner’s stable identity. A name has 1 to 63 lower-case letters, digits and hyphens. The workspace holds layers, revision history, optional description and suite names. Account changes invalidate previous access.
 
 The portable scenario holds the layers of one revision with no base and no revision list. The export and the import of the REST API and of the view What-If use it, and a GitHub source reads it.
 
