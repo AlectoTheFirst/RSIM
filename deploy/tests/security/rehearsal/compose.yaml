@@ -1,0 +1,21 @@
+services:
+  exercise:
+    image: docker.io/library/postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    user: "999:999"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    working_dir: ${RSIM_TEST_BIN_DIR:?}
+    entrypoint: [bash, -ec, "sha256sum --strict -c SHA256SUMS && exec bash run.sh"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=2g,mode=1777
+      - /var/lib/postgresql/data:rw,nosuid,nodev,noexec,size=1m
+    volumes:
+      - type: bind
+        source: ${RSIM_TEST_BUNDLE:?}
+        target: ${RSIM_TEST_BIN_DIR:?}
+        read_only: true
+        bind:
+          create_host_path: false

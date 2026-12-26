@@ -50,9 +50,16 @@ async fn one_prepared_logout() {
     check_repair(Cut::BeforeCommit).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a fresh clone of the migrated role fixture"]
+async fn sign_out_timings_distinguish_a_blocked_withdrawal() {
+    check_repair(Cut::Timed).await;
+}
+
 enum Cut {
     BeforeCommit,
     AfterCommit,
+    Timed,
 }
 
 async fn check_repair(cut: Cut) {
@@ -68,6 +75,7 @@ async fn check_repair(cut: Cut) {
     let suffix = match cut {
         Cut::BeforeCommit => "prepared",
         Cut::AfterCommit => "committed",
+        Cut::Timed => "timed",
     };
     let database = format!("rsim_identity_{suffix}_{}", std::process::id());
     setup
@@ -148,7 +156,7 @@ async fn check_repair(cut: Cut) {
         output.status.success()
     };
     let reopen = || Journal::open(device(&log), provider(), root, Namespace::Live).unwrap();
-    if matches!(cut, Cut::BeforeCommit) {
+    if matches!(cut, Cut::BeforeCommit | Cut::Timed) {
         let target = rsim_inventory::new_secret("").unwrap();
         let other = rsim_inventory::new_secret("").unwrap();
         admin.batch_execute(
@@ -162,15 +170,61 @@ async fn check_repair(cut: Cut) {
              INSERT INTO identity_versions(installation_id,subject_id,user_id,revision,enabled)
                 SELECT installation_id,writer_id,id,1,true FROM installation,users WHERE name='reader';",
         ).await.unwrap();
-        for verifier in [&target.1, &other.1] {
+        let insert = async |verifier: &[u8]| {
             admin.execute(
                 "INSERT INTO access_verifiers(installation_id,subject_id,revision,verifier,kind,
                     issued_at,expires_at,last_used_at,issued_scopes)
                  SELECT installation_id,subject_id,revision,$1,'session',now(),now()+interval '1 day',
                     now(),'{}' FROM identity_versions",
-                &[verifier],
+                &[&verifier],
             ).await.unwrap();
-        }
+        };
+        insert(&target.1).await;
+        insert(&other.1).await;
+        let source = Source::peer("192.0.2.1".parse().unwrap());
+        let mut timing = installation::LogoutTiming::default();
+        let predecessor = if matches!(cut, Cut::Timed) {
+            for _ in 0..16 {
+                let (credential, verifier) = rsim_inventory::new_secret("").unwrap();
+                insert(&verifier).await;
+                let start = std::time::Instant::now();
+                let result = installation::logout_measured(
+                    &db,
+                    &mut journal,
+                    source,
+                    &credential,
+                    &mut timing,
+                )
+                .await;
+                let elapsed = start.elapsed();
+                result.unwrap();
+                println!(
+                    "sign-out total_us={} authorize_us={} audit_us={} prepare_us={} apply_us={} commit_us={} reconcile_us={}",
+                    elapsed.as_micros(),
+                    timing.authorize.unwrap().as_micros(),
+                    timing.audit.unwrap().as_micros(),
+                    timing.prepare.unwrap().as_micros(),
+                    timing.apply.unwrap().as_micros(),
+                    timing.commit.unwrap().as_micros(),
+                    timing.reconcile.unwrap().as_micros()
+                );
+                assert!(elapsed < std::time::Duration::from_secs(10));
+                assert!(journal.pending().is_none());
+                assert!(
+                    admin
+                        .query_opt(
+                            "SELECT 1 FROM access_verifiers WHERE verifier=$1",
+                            &[&verifier]
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            journal.head()
+        } else {
+            predecessor
+        };
         // Keep the selected session locked until both the original request
         // and the offline command have hit the transaction's lock deadline.
         let lock = admin.transaction().await.unwrap();
@@ -180,12 +234,24 @@ async fn check_repair(cut: Cut) {
         )
         .await
         .unwrap();
-        let source = Source::peer("192.0.2.1".parse().unwrap());
-        assert!(
-            installation::logout(&db, &mut journal, source, &target.0)
-                .await
-                .is_err()
-        );
+        if matches!(cut, Cut::Timed) {
+            let result =
+                installation::logout_measured(&db, &mut journal, source, &target.0, &mut timing)
+                    .await;
+            assert!(result.is_err());
+            assert!(timing.audit.is_some() && timing.prepare.is_some());
+            println!(
+                "blocked sign-out apply_us={}",
+                timing.apply.unwrap().as_micros()
+            );
+            assert!(timing.commit.is_none() && timing.reconcile.is_none());
+        } else {
+            assert!(
+                installation::logout(&db, &mut journal, source, &target.0)
+                    .await
+                    .is_err()
+            );
+        }
         let pending = journal.pending().unwrap();
         assert!(pending.kind == ChangeKind::Denial && pending.predecessor == predecessor);
         let prepared = journal.checkpoint();

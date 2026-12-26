@@ -125,8 +125,8 @@ jobs:
       - name: Recover a sign-out before and after commit
         run: |
           set -euo pipefail
-          cargo test --locked -p rsim-inventory --test integration identity_repair:: -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/identity-repair.log"
-          grep -q 'test result: ok. 2 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/identity-repair.log"
+          cargo test --locked -p rsim-inventory --test integration identity_repair:: -- --ignored --test-threads=1 --nocapture | tee "$RUNNER_TEMP/identity-repair.log"
+          grep -q 'test result: ok. 3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/identity-repair.log"
       - name: Verify pilot approvals and replacement on an isolated database
         run: |
           set -euo pipefail
@@ -158,6 +158,15 @@ jobs:
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cycles-test.log"
           cargo test --locked -p rsim-api --lib recovery::tests::authenticated_restore -- --ignored | tee "$RUNNER_TEMP/verification-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/verification-test.log"
+      - name: Rehearse sign-out, audit recovery and cold restore in isolated Compose
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export RSIM_TEST_BUNDLE="$RUNNER_TEMP/rsim-rehearsal"
+          export RSIM_TEST_BIN_DIR="${CARGO_TARGET_DIR:-"$PWD/target"}/debug"
+          bash deploy/tests/security/rehearsal/pack.sh "$RSIM_TEST_BUNDLE"
+          docker compose --env-file /dev/null -f deploy/tests/security/rehearsal/compose.yaml \
+            -p "rehearsal-${GITHUB_RUN_ID}" run --rm --no-deps -T exercise
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
       - name: Stop the test database
@@ -264,6 +273,7 @@ jobs:
       - name: Lint and render the chart with the Helm of the runner
         run: |
           helm version
+          helm lint --strict deploy/tests/security/rehearsal/helm
           chart=deploy/helm/rsim
           for instance in rsim rsim-dev rsim-demo; do
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"

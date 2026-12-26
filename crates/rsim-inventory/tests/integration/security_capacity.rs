@@ -187,3 +187,179 @@ async fn audit_high_water() {
  "commit_us":timings,"full_refused":true,"unconfirmed":state.tail-state.acknowledged})
     );
 }
+
+/// A missing receipt must leave the entire batch available after reconnect.
+struct Disconnected;
+impl Receiver for Disconnected {
+    async fn submit(&mut self, _: &Record) -> audit::Result<[u8; 64]> {
+        Err(audit::Error::Unavailable)
+    }
+}
+
+async fn server_start(client: &Client) -> std::time::SystemTime {
+    client
+        .query_one("SELECT pg_postmaster_start_time()", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh clone of the migrated role fixture"]
+async fn overdue_delivery_preserves_completions_and_requires_signed_replay() {
+    let url = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
+    let mut cfg: Config = url.parse().unwrap();
+    assert_eq!(cfg.get_user(), Some("rsim"));
+    assert_eq!(cfg.get_dbname(), Some("rsim_test"));
+    let ca = std::fs::read_to_string(std::env::var(rsim_inventory::CA_FILE_VAR).unwrap()).unwrap();
+    cfg.dbname("postgres");
+    let setup = tls_client(cfg.clone(), &ca).await;
+    let database = format!("rsim_deadline_{}", std::process::id());
+    setup
+        .batch_execute(&format!(
+            "CREATE DATABASE {database} TEMPLATE rsim_verification"
+        ))
+        .await
+        .unwrap();
+    setup
+        .batch_execute(&format!(
+            "REVOKE ALL ON DATABASE {database} FROM PUBLIC;
+        GRANT CONNECT ON DATABASE {database} TO rsim_api,rsim_audit"
+        ))
+        .await
+        .unwrap();
+    cfg.dbname(&database);
+    let admin = tls_client(cfg.clone(), &ca).await;
+    admin.batch_execute(INSTALL).await.unwrap();
+    let mut api = connect_as(&admin, &cfg, &ca, "rsim_api").await;
+    let mut auditor = connect_as(&admin, &cfg, &ca, "rsim_audit").await;
+    let site = InstallationId([1; 16]);
+    let lane = Stream::Activity;
+    // Age only the synthetic receiver watermark. Keep database and service
+    // clocks, transaction limits and event order unchanged.
+    let age = async |minutes: i32| {
+        admin
+            .execute(
+                "UPDATE audit_cursors SET last_confirmed=clock_timestamp()-make_interval(mins=>$1)
+            WHERE stream='activity'",
+                &[&minutes],
+            )
+            .await
+            .unwrap()
+    };
+    assert_eq!(age(59).await, 1);
+    let first = audit::reserve_audit(&mut api, site, &event(1))
+        .await
+        .unwrap();
+    let reservation = first.reservation().unwrap();
+    let signer = Ed25519KeyPair::generate().unwrap();
+    let key = signer.public_key().as_ref().try_into().unwrap();
+    let mut offline = Delivery::new(site, key, Disconnected);
+    assert_eq!(
+        offline.deliver(&mut auditor, lane, 32).await,
+        Err(audit::Error::Unavailable)
+    );
+    drop(auditor);
+    for minutes in [60, 99] {
+        assert_eq!(age(minutes).await, 1);
+        let cursor = audit::progress(&api, site, lane).await.unwrap();
+        assert_eq!(cursor.check(false), Err(audit::Error::Stale));
+        assert_eq!(
+            (cursor.tail, cursor.acknowledged, cursor.reserved),
+            (1, 0, 1)
+        );
+        assert!(matches!(
+            audit::reserve_audit(&mut api, site, &event(2)).await,
+            Err(audit::Error::Stale)
+        ));
+        let released = audit::finish_action(
+            api.transaction().await.unwrap(),
+            reservation,
+            &Outcome::new(Kind::Release, 0).unwrap(),
+        )
+        .await;
+        assert!(matches!(released, Err(audit::Error::Stale)));
+    }
+    let before = audit::progress(&api, site, lane).await.unwrap();
+    let started = server_start(&api).await;
+    drop(api);
+    drop(admin);
+    drop(setup);
+    // Only the isolated fixture owns the server. An ordinary test invocation
+    // reconnects without asking the database to stop.
+    let restart = std::env::var_os("RSIM_TEST_RESTART_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &restart {
+        std::fs::File::create_new(dir.join("pending")).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        while !dir.join("restarted").try_exists().unwrap() {
+            assert!(Instant::now() < deadline, "fixture did not restart");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    let admin = tls_client(cfg.clone(), &ca).await;
+    let mut api = connect_as(&admin, &cfg, &ca, "rsim_api").await;
+    if restart.is_some() {
+        assert_ne!(started, server_start(&api).await);
+    }
+    let after = audit::progress(&api, site, lane).await.unwrap();
+    assert_eq!(before.last_confirmed_us, after.last_confirmed_us);
+    assert_eq!((after.tail, after.acknowledged, after.reserved), (1, 0, 1));
+    assert_eq!(after.check(false), Err(audit::Error::Stale));
+    audit::finish_action(
+        api.transaction().await.unwrap(),
+        reservation,
+        &Outcome::new(Kind::Interrupted, 0).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut auditor = connect_as(&admin, &cfg, &ca, "rsim_audit").await;
+    let mut worker = Delivery::new(site, key, Sink(signer, Arc::new(AtomicU64::new(0))));
+    let start = Instant::now();
+    assert_eq!(worker.deliver(&mut auditor, lane, 1).await.unwrap(), 1);
+    let partial = audit::progress(&api, site, lane).await.unwrap();
+    assert_eq!(
+        (partial.tail, partial.acknowledged, partial.reserved),
+        (2, 1, 0)
+    );
+    assert!(partial.check(true).is_err());
+    assert_eq!(worker.deliver(&mut auditor, lane, 1).await.unwrap(), 1);
+    let replay = start.elapsed();
+    let check = audit::reserve_audit(&mut api, site, &event(3))
+        .await
+        .unwrap();
+    let proof = audit::finish_action(
+        api.transaction().await.unwrap(),
+        check.reservation().unwrap(),
+        &Outcome::new(Kind::Completed, 0).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        audit::progress(&api, site, lane)
+            .await
+            .unwrap()
+            .ready_after_replay(&proof)
+            .is_err()
+    );
+    assert_eq!(worker.deliver(&mut auditor, lane, 32).await.unwrap(), 2);
+    assert_eq!(worker.deliver(&mut auditor, lane, 32).await.unwrap(), 0);
+    let restored = audit::progress(&api, site, lane).await.unwrap();
+    assert_eq!(
+        (restored.tail, restored.acknowledged, restored.reserved),
+        (4, 4, 0)
+    );
+    restored.ready_after_replay(&proof).unwrap();
+    let receipts: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM audit_receipts WHERE stream='activity'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(receipts, 4);
+    println!(
+        "audit synthetic_age_minutes=99 signed_receipts={receipts} replay_us={}",
+        replay.as_micros()
+    );
+}

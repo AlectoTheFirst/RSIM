@@ -34,6 +34,7 @@ pub use query::{
     Release, SourceUpdate, SyncJob, WorkspaceKey, authorize_query, deny_request, expire_drafts,
 };
 pub use recovery::{Recovery, RecoveryAccess, Verification};
+use std::time::{Duration, Instant};
 use tokio_postgres::{Client, Transaction};
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Error>;
@@ -453,6 +454,45 @@ pub async fn logout(
     source: Source,
     credential: &str,
 ) -> Result<()> {
+    logout_measured(
+        db,
+        journal,
+        source,
+        credential,
+        &mut LogoutTiming::default(),
+    )
+    .await
+}
+
+/// Elapsed time in each sign-out phase. A missing duration means that the
+/// phase did not return. A measured phase can have returned an error.
+#[derive(Debug, Default)]
+pub struct LogoutTiming {
+    pub authorize: Option<Duration>,
+    pub audit: Option<Duration>,
+    pub prepare: Option<Duration>,
+    pub apply: Option<Duration>,
+    pub commit: Option<Duration>,
+    pub reconcile: Option<Duration>,
+}
+
+async fn measure<T>(elapsed: &mut Option<Duration>, work: impl Future<Output = T>) -> T {
+    let start = Instant::now();
+    let result = work.await;
+    *elapsed = Some(start.elapsed());
+    result
+}
+
+/// Keep phase timings with the authority caller, outside the identity reply.
+pub async fn logout_measured(
+    db: &Db,
+    journal: &mut Journal,
+    source: Source,
+    credential: &str,
+    timing: &mut LogoutTiming,
+) -> Result<()> {
+    *timing = LogoutTiming::default();
+    let start = Instant::now();
     let mut ctx = Context::fresh(db, journal, Namespace::Live).await?;
     if !matches!(ctx.before.state, State::Serving | State::Empty) {
         ctx.deny(12, Error::Forbidden).await?;
@@ -465,21 +505,38 @@ pub async fn logout(
     let actor = attempt.actor.ok_or(Error::Authority)?;
     let selector = hash(&[b"rsim.logout.v1\0", &token]);
     let change = ctx.transition(12, actor, &[&selector])?;
-    ctx.decision(12, actor, change.change, None).await?;
-    journal.prepare(change)?;
-    complete_logout(&mut ctx.client, &ctx.expected, change).await?;
-    reconcile_identity(db, journal).await
+    timing.authorize = Some(start.elapsed());
+    measure(
+        &mut timing.audit,
+        ctx.decision(12, actor, change.change, None),
+    )
+    .await?;
+    let start = Instant::now();
+    let prepared = journal.prepare(change);
+    timing.prepare = Some(start.elapsed());
+    prepared?;
+    complete_logout(&mut ctx.client, &ctx.expected, change, timing).await?;
+    measure(&mut timing.reconcile, reconcile_identity(db, journal)).await
 }
 
-async fn complete_logout(client: &mut Client, expected: &str, change: Transition) -> Result<()> {
-    let tx = bounded(client).await?;
-    tx.query_one(
-        "SELECT public.complete_logout($1::text::public.installation,$2,$3)",
-        &[&expected, &&change.operation.0[..], &&change.change.0[..]],
-    )
-    .await
-    .map_err(lost)?;
-    tx.commit().await.map_err(lost)
+async fn complete_logout(
+    client: &mut Client,
+    expected: &str,
+    change: Transition,
+    timing: &mut LogoutTiming,
+) -> Result<()> {
+    let tx = measure(&mut timing.apply, async {
+        let tx = bounded(client).await?;
+        tx.query_one(
+            "SELECT public.complete_logout($1::text::public.installation,$2,$3)",
+            &[&expected, &&change.operation.0[..], &&change.change.0[..]],
+        )
+        .await
+        .map_err(lost)?;
+        Ok::<_, Error>(tx)
+    })
+    .await?;
+    measure(&mut timing.commit, tx.commit()).await.map_err(lost)
 }
 
 /// Run only with the live authority stopped and clients fenced. A pending
@@ -507,7 +564,13 @@ pub async fn repair_identity(db: &Db, journal: &mut Journal) -> Result<()> {
             }
             // The installation row lock serializes with a late original
             // commit. A changed predecessor or existing history refuses it.
-            complete_logout(&mut client, &expected, pending).await?;
+            complete_logout(
+                &mut client,
+                &expected,
+                pending,
+                &mut LogoutTiming::default(),
+            )
+            .await?;
         }
     }
     reconcile_identity(db, journal).await
