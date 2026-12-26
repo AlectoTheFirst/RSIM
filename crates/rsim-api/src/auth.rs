@@ -935,10 +935,9 @@ pub fn route_auth(
                     "wrong user name or password".into(),
                 ));
             };
-            inv.run(db.forget_attempt(attempt)).map_err(from_error)?;
             let (session, hash) = new_secret("").map_err(from_error)?;
-            inv.run(db.start_session(a.user_id, &b.name, &hash, &client))
-                .map_err(from_error)?;
+            inv.run(db.finish_login(&a, &b.name, &hash, &client, attempt))
+                .map_err(|_| unauthorized("sign-in failed"))?;
             let principal = inv
                 .run(db.principal_for_session(a.user_id))
                 .map_err(from_error)?
@@ -1006,16 +1005,24 @@ pub fn route_auth(
             let b: TokenIn = body(req)?;
             check_known_tables(b.allowed_tables.as_deref())?;
             let (token, hash) = new_secret(TOKEN_PREFIX).map_err(from_error)?;
+            let Presented::Cookie(cookie) = presented(state, req) else {
+                return Err(unauthorized("interactive sign-in required"));
+            };
+            let tables = b
+                .allowed_tables
+                .or_else(|| u.allowed_tables.clone())
+                .unwrap_or_else(|| TABLES.iter().map(|t| t.name.to_string()).collect());
             let info = inv
-                .run(db.create_token(
+                .run(db.create_session_token(
                     u,
                     &CreateTokenInput {
                         name: &b.name,
                         scopes: &b.scopes,
-                        allowed_tables: b.allowed_tables.as_deref(),
+                        allowed_tables: Some(&tables),
                         expires_days: b.expires_days,
                         token_hash: &hash,
                     },
+                    &secret_hash(cookie),
                 ))
                 .map_err(from_error)?;
             Ok(with_status(json_out(&NewTokenOut { token, info }), 201))

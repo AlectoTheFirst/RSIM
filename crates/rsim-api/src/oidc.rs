@@ -27,10 +27,9 @@ use crate::sso::{
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
-const CLOCK_SKEW_SECS: i64 = 60;
 
 pub(crate) struct PendingOidc {
-    pub(crate) slug: String,
+    pub(crate) provider: SsoProviderRecord,
     pub(crate) nonce: String,
     pub(crate) code_verifier: String,
     pub(crate) redirect_uri: String,
@@ -115,12 +114,21 @@ pub(crate) fn pkce_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref())
 }
 
+fn same_authority(issuer: &Url, url: &Url) -> bool {
+    issuer.origin() == url.origin()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https"
+            || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
+}
+
 async fn fetch_discovery(
     state: &State,
     issuer_url: &str,
     ca_file: Option<&str>,
 ) -> Result<OidcDiscovery, String> {
-    let key = issuer_url.trim_end_matches('/').to_string();
+    let key = format!("{issuer_url}\0{ca_file:?}");
     {
         let cache = state
             .sso
@@ -133,14 +141,30 @@ async fn fetch_discovery(
             return Ok(entry.discovery.clone());
         }
     }
-    let url = format!("{key}/.well-known/openid-configuration");
+    let issuer = Url::parse(issuer_url).map_err(|_| "invalid issuer")?;
+    if issuer.query().is_some() || !same_authority(&issuer, &issuer) {
+        return Err("invalid issuer".into());
+    }
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer_url.trim_end_matches('/')
+    );
     let (status, body) = sso_request("GET", &url, &[], None, ca_file).await?;
     if status != 200 {
         return Err(format!("OIDC discovery returned HTTP {status}"));
     }
     let doc: OidcDiscovery =
         serde_json::from_slice(&body).map_err(|e| format!("invalid OIDC discovery JSON: {e}"))?;
-    if doc.issuer.trim_end_matches('/') != key {
+    if doc.issuer != issuer_url
+        || [
+            &doc.authorization_endpoint,
+            &doc.token_endpoint,
+            &doc.jwks_uri,
+        ]
+        .into_iter()
+        .chain(doc.userinfo_endpoint.iter())
+        .any(|v| Url::parse(v).map_or(true, |endpoint| !same_authority(&issuer, &endpoint)))
+    {
         return Err("OIDC discovery issuer does not match provider issuer_url".into());
     }
     let mut cache = state
@@ -155,6 +179,10 @@ async fn fetch_discovery(
         jwks: None,
         jwks_at: None,
     });
+    if entry.discovery.jwks_uri != doc.jwks_uri {
+        entry.jwks = None;
+        entry.jwks_at = None;
+    }
     entry.discovery = doc.clone();
     entry.discovery_at = now;
     Ok(doc)
@@ -167,7 +195,7 @@ async fn fetch_jwks(
     ca_file: Option<&str>,
     force_refresh: bool,
 ) -> Result<JwksDocument, String> {
-    let key = issuer_url.trim_end_matches('/').to_string();
+    let key = format!("{issuer_url}\0{ca_file:?}");
     {
         let cache = state
             .sso
@@ -175,6 +203,7 @@ async fn fetch_jwks(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = cache.get(&key)
+            && entry.discovery.jwks_uri == jwks_uri
             && let (Some(jwks), Some(at)) = (&entry.jwks, entry.jwks_at)
         {
             let age = at.elapsed();
@@ -195,7 +224,9 @@ async fn fetch_jwks(
         .oidc_cache
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(entry) = cache.get_mut(&key) {
+    if let Some(entry) = cache.get_mut(&key)
+        && entry.discovery.jwks_uri == jwks_uri
+    {
         entry.jwks = Some(jwks.clone());
         entry.jwks_at = Some(Instant::now());
     }
@@ -274,7 +305,7 @@ pub(crate) fn login(
         pending.insert(
             state_param,
             PendingOidc {
-                slug: record.provider.slug.clone(),
+                provider: record.clone(),
                 nonce,
                 code_verifier,
                 redirect_uri,
@@ -310,7 +341,12 @@ pub(crate) fn callback(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if params.contains_key("error") {
+    if params.len() != req.query.len()
+        || params.contains_key("error")
+        || params
+            .get("iss")
+            .is_some_and(|iss| Some(*iss) != record.provider.issuer_url.as_deref())
+    {
         return Ok(redirect_error("auth_failed"));
     }
     let (Some(code), Some(state_param)) = (params.get("code"), params.get("state")) else {
@@ -331,7 +367,15 @@ pub(crate) fn callback(
     let Some(pending) = pending else {
         return Ok(redirect_error("invalid_state"));
     };
-    if pending.slug != record.provider.slug || pending.created_at.elapsed() > PENDING_TTL {
+    if pending.provider != *record
+        || pending.created_at.elapsed() > PENDING_TTL
+        || pending.redirect_uri
+            != format!(
+                "{}/v1/auth/sso/{}/callback",
+                public_origin(state, req),
+                record.provider.slug
+            )
+    {
         return Ok(redirect_error("invalid_state"));
     }
     let Some(cookie) = read_sso_cookie(state, req) else {
@@ -458,15 +502,27 @@ pub(crate) fn callback(
     let Some(subject) = claims
         .get("sub")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty() && s.len() <= 255)
     else {
         return Ok(redirect_error("auth_failed"));
     };
 
+    let (Some(issued), Some(expires)) = (
+        claims.get("iat").and_then(Value::as_i64),
+        claims.get("exp").and_then(Value::as_i64),
+    ) else {
+        return Ok(redirect_error("auth_failed"));
+    };
+    let now = now_unix_secs();
+    if issued > now || issued <= now - 300 || expires <= now {
+        return Ok(redirect_error("auth_failed"));
+    }
     let mut groups_opt = extract_groups(&claims, &record.provider.group_claim);
     let mut username_opt = extract_username(&claims, &record.provider.username_claim);
 
+    if groups_opt.is_none() && lookup_claim(&claims, &record.provider.group_claim).is_some() {
+        return Ok(redirect_error("auth_failed"));
+    }
     if groups_opt.is_none()
         && let (Some(access_token), Some(userinfo_url)) = (
             token_resp.access_token.as_deref().filter(|s| !s.is_empty()),
@@ -480,7 +536,7 @@ pub(crate) fn callback(
             &[("authorization", &auth_header)],
             None,
             ca_file,
-        )) && let Ok(Value::Object(ui_claims)) = serde_json::from_slice::<Value>(&ui_bytes)
+        )) && let Some(ui_claims) = crate::sso::claims::object(&ui_bytes)
             && ui_claims.get("sub").and_then(Value::as_str) == Some(subject)
         {
             groups_opt = extract_groups(&ui_claims, &record.provider.group_claim);
@@ -490,9 +546,19 @@ pub(crate) fn callback(
         }
     }
 
-    let groups = groups_opt.unwrap_or_default();
+    let Some(groups) = groups_opt else {
+        return Ok(redirect_error("auth_failed"));
+    };
     let preferred_name = username_opt.unwrap_or_else(|| subject.to_string());
-    complete_federated_sign_in(state, req, record, subject, &preferred_name, &groups)
+    complete_federated_sign_in(
+        state,
+        req,
+        record,
+        subject,
+        &preferred_name,
+        &groups,
+        (issued, expires),
+    )
 }
 
 fn verify_jwt(
@@ -512,7 +578,18 @@ fn verify_jwt(
     let header_bytes = URL_SAFE_NO_PAD
         .decode(header_b64)
         .map_err(|_| JwtError::Invalid)?;
-    let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| JwtError::Invalid)?;
+    let header = crate::sso::claims::object(&header_bytes).ok_or(JwtError::Invalid)?;
+    if ["crit", "b64", "jwk", "jku", "x5u"]
+        .iter()
+        .any(|k| header.contains_key(*k))
+        || header
+            .get("typ")
+            .is_some_and(|v| v.as_str().is_none_or(|t| !t.eq_ignore_ascii_case("jwt")))
+    {
+        return Err(JwtError::Invalid);
+    }
+    let header: JwtHeader =
+        serde_json::from_value(Value::Object(header)).map_err(|_| JwtError::Invalid)?;
 
     let expected_kty = match header.alg.as_str() {
         "RS256" | "RS384" | "RS512" => "RSA",
@@ -541,6 +618,9 @@ fn verify_jwt(
         });
     }
 
+    if candidates.len() != 1 {
+        return Err(JwtError::Invalid);
+    }
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| JwtError::Invalid)?;
@@ -556,48 +636,29 @@ fn verify_jwt(
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| JwtError::Invalid)?;
-    let Value::Object(claims) =
-        serde_json::from_slice::<Value>(&payload_bytes).map_err(|_| JwtError::Invalid)?
-    else {
-        return Err(JwtError::Invalid);
-    };
-
-    let Some(iss) = claims.get("iss").and_then(Value::as_str) else {
-        return Err(JwtError::Invalid);
-    };
-    if iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
-        return Err(JwtError::Invalid);
-    }
-
-    let aud_ok = match claims.get("aud") {
+    let claims = crate::sso::claims::object(&payload_bytes).ok_or(JwtError::Invalid)?;
+    let single = match claims.get("aud") {
         Some(Value::String(s)) => s == expected_client_id,
-        Some(Value::Array(arr)) => {
-            let has_client = arr.iter().any(|v| v.as_str() == Some(expected_client_id));
-            if !has_client {
-                false
-            } else if arr.len() > 1 {
-                claims
-                    .get("azp")
-                    .and_then(Value::as_str)
-                    .is_none_or(|azp| azp == expected_client_id)
-            } else {
-                true
-            }
-        }
+        Some(Value::Array(a)) => a.len() == 1 && a[0].as_str() == Some(expected_client_id),
         _ => false,
     };
-    if !aud_ok {
+    if claims.get("iss").and_then(Value::as_str) != Some(expected_issuer)
+        || !single
+        || claims
+            .get("azp")
+            .is_some_and(|v| v.as_str() != Some(expected_client_id))
+    {
         return Err(JwtError::Invalid);
     }
-
     let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
         return Err(JwtError::Invalid);
     };
-    if now_secs > exp + CLOCK_SKEW_SECS {
+    if now_secs >= exp {
         return Err(JwtError::Invalid);
     }
-    if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64)
-        && now_secs + CLOCK_SKEW_SECS < nbf
+    if claims
+        .get("nbf")
+        .is_some_and(|v| v.as_i64().is_none_or(|nbf| now_secs < nbf))
     {
         return Err(JwtError::Invalid);
     }
@@ -692,15 +753,14 @@ pub(crate) fn lookup_claim<'a>(claims: &'a Map<String, Value>, path: &str) -> Op
 fn extract_groups(claims: &Map<String, Value>, group_claim: &str) -> Option<Vec<String>> {
     let val = lookup_claim(claims, group_claim)?;
     match val {
-        Value::Array(items) => Some(
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-        ),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .map(str::to_owned)
+            })
+            .collect(),
         Value::String(s) => {
             let t = s.trim();
             Some(if t.is_empty() {
@@ -709,7 +769,7 @@ fn extract_groups(claims: &Map<String, Value>, group_claim: &str) -> Option<Vec<
                 vec![t.to_string()]
             })
         }
-        _ => Some(Vec::new()),
+        _ => None,
     }
 }
 

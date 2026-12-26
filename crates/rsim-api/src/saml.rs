@@ -16,7 +16,6 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use rsim_inventory::SsoProviderRecord;
 use url::Url;
 
-use crate::auth::https;
 use crate::handler::{Request, Response, State};
 use crate::inventory::from_error;
 use crate::problem::Problem;
@@ -57,7 +56,7 @@ const MAX_XML_DEPTH: usize = 64;
 const CLOCK_SKEW_SECS: i64 = 60;
 
 pub(crate) struct PendingSaml {
-    pub(crate) slug: String,
+    pub(crate) provider: SsoProviderRecord,
     pub(crate) acs_url: String,
     pub(crate) sp_entity_id: String,
     pub(crate) cookie_token: String,
@@ -180,7 +179,7 @@ pub(crate) fn login(
         pending.insert(
             request_id,
             PendingSaml {
-                slug: record.provider.slug.clone(),
+                provider: record.clone(),
                 acs_url,
                 sp_entity_id,
                 cookie_token: cookie_token.clone(),
@@ -256,21 +255,12 @@ pub(crate) fn acs(
     let Some(pending) = pending else {
         return Ok(redirect_error("invalid_state"));
     };
-    if pending.slug != record.provider.slug || pending.created_at.elapsed() > PENDING_TTL {
-        return Ok(redirect_error("invalid_state"));
-    }
-    // Over HTTPS the browser sends the SameSite=None; Secure cookie on cross-site POST.
-    // If present on HTTP, still verify it matches.
-    let cookie = read_sso_cookie(state, req);
-    if https(state, req) {
-        let Some(c) = cookie else {
-            return Ok(redirect_error("invalid_state"));
-        };
-        if !eq_const_time(c, &pending.cookie_token) {
-            return Ok(redirect_error("invalid_state"));
-        }
-    } else if let Some(c) = cookie
-        && !eq_const_time(c, &pending.cookie_token)
+    if pending.provider != *record
+        || pending.created_at.elapsed() > PENDING_TTL
+        || pending.acs_url != acs_url_for(state, req, record)
+        || pending.sp_entity_id != sp_entity_id_for(state, req, record)
+        || read_sso_cookie(state, req)
+            .is_none_or(|value| !eq_const_time(value, &pending.cookie_token))
     {
         return Ok(redirect_error("invalid_state"));
     }
@@ -325,11 +315,14 @@ pub(crate) fn acs(
         &validated.subject,
         &validated.preferred_name,
         &validated.groups,
+        (validated.issued_at, validated.expires_at),
     )
 }
 
 #[derive(Debug)]
 struct ValidatedSaml {
+    issued_at: i64,
+    expires_at: i64,
     assertion_id: String,
     ttl_secs: i64,
     subject: String,
@@ -352,12 +345,15 @@ fn validate_saml_response(
 ) -> Result<ValidatedSaml, String> {
     check_unique_ids(root)?;
 
-    if let Some(dest) = root.attr("Destination")
-        && dest.trim() != expected_acs_url
+    if root.attr("Destination") != Some(expected_acs_url)
+        || root.attr("InResponseTo") != Some(expected_in_response_to)
+        || root.attr("Version") != Some("2.0")
+        || root.children(NS_SAMLP, "Status").count() != 1
+        || root.children(NS_SAML, "Issuer").count() > 1
+        || root.children(NS_DS, "Signature").count() > 1
     {
-        return Err("Response Destination mismatch".into());
+        return Err("invalid or ambiguous response".into());
     }
-
     if let Some(resp_issuer) = root.child(NS_SAML, "Issuer")
         && resp_issuer.text_content().trim() != expected_idp_entity_id
     {
@@ -379,6 +375,14 @@ fn validate_saml_response(
         return Err("SAML Response must contain exactly one Assertion".into());
     }
     let assertion = assertions[0];
+    if assertion.attr("Version") != Some("2.0")
+        || assertion.children(NS_DS, "Signature").count() > 1
+        || ["Issuer", "Subject", "Conditions"]
+            .iter()
+            .any(|tag| assertion.children(NS_SAML, tag).count() != 1)
+    {
+        return Err("ambiguous assertion".into());
+    }
 
     let resp_has_sig = root.children(NS_DS, "Signature").next().is_some();
     let assertion_has_sig = assertion.children(NS_DS, "Signature").next().is_some();
@@ -404,6 +408,15 @@ fn validate_saml_response(
         return Err("neither Response nor Assertion is signed".into());
     }
 
+    let issued_at = parse_iso8601_utc(
+        assertion
+            .attr("IssueInstant")
+            .ok_or("missing assertion time")?,
+    )?;
+    if issued_at > now || issued_at <= now - 300 {
+        return Err("stale assertion".into());
+    }
+    let mut expires_at = issued_at + 300;
     let assertion_id = assertion
         .attr("ID")
         .map(str::trim)
@@ -421,10 +434,18 @@ fn validate_saml_response(
     let subject_elem = assertion
         .child(NS_SAML, "Subject")
         .ok_or_else(|| "Assertion missing Subject".to_string())?;
+    if subject_elem.children(NS_SAML, "NameID").count() != 1
+        || subject_elem
+            .children(NS_SAML, "SubjectConfirmation")
+            .count()
+            != 1
+    {
+        return Err("ambiguous subject".into());
+    }
     let name_id = subject_elem
         .child(NS_SAML, "NameID")
-        .map(|n| n.text_content().trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|n| n.text_content())
+        .filter(|s| !s.is_empty() && s.trim() == s)
         .ok_or_else(|| "Assertion missing NameID".to_string())?;
 
     let mut bearer_ok = false;
@@ -432,6 +453,9 @@ fn validate_saml_response(
     for sc in subject_elem.children(NS_SAML, "SubjectConfirmation") {
         if sc.attr("Method") != Some(CM_BEARER) {
             continue;
+        }
+        if sc.children(NS_SAML, "SubjectConfirmationData").count() != 1 {
+            return Err("ambiguous confirmation".into());
         }
         let Some(scd) = sc.child(NS_SAML, "SubjectConfirmationData") else {
             continue;
@@ -446,7 +470,8 @@ fn validate_saml_response(
             return Err("SubjectConfirmationData missing NotOnOrAfter".into());
         };
         let exp = parse_iso8601_utc(not_on_or_after)?;
-        if now - CLOCK_SKEW_SECS >= exp {
+        expires_at = expires_at.min(exp);
+        if scd.attr("NotBefore").is_some() || now >= exp {
             return Err("SubjectConfirmationData expired".into());
         }
         ttl_secs = ttl_secs.max(exp - now + CLOCK_SKEW_SECS);
@@ -461,30 +486,32 @@ fn validate_saml_response(
         .ok_or_else(|| "Assertion missing Conditions".to_string())?;
     if let Some(nb) = conditions.attr("NotBefore") {
         let nb_ts = parse_iso8601_utc(nb)?;
-        if now + CLOCK_SKEW_SECS < nb_ts {
+        if now < nb_ts {
             return Err("Assertion not yet valid".into());
         }
     }
     if let Some(noa) = conditions.attr("NotOnOrAfter") {
         let noa_ts = parse_iso8601_utc(noa)?;
-        if now - CLOCK_SKEW_SECS >= noa_ts {
+        expires_at = expires_at.min(noa_ts);
+        if now >= noa_ts {
             return Err("Assertion Conditions expired".into());
         }
         ttl_secs = ttl_secs.max(noa_ts - now + CLOCK_SKEW_SECS);
     }
 
-    let mut audience_ok = false;
-    for ar in conditions.children(NS_SAML, "AudienceRestriction") {
-        for aud in ar.children(NS_SAML, "Audience") {
-            if aud.text_content().trim() == expected_sp_entity_id {
-                audience_ok = true;
-            }
-        }
-    }
-    if !audience_ok {
+    let mut restrictions = conditions
+        .children(NS_SAML, "AudienceRestriction")
+        .peekable();
+    if restrictions.peek().is_none()
+        || !restrictions.all(|r| {
+            r.children(NS_SAML, "Audience")
+                .any(|a| a.text_content() == expected_sp_entity_id)
+        })
+    {
         return Err("AudienceRestriction does not match SP entity ID".into());
     }
 
+    let mut has_groups = false;
     let mut groups = Vec::new();
     let mut username: Option<String> = None;
     let uname_attr = username_attribute.trim();
@@ -493,6 +520,10 @@ fn validate_saml_response(
             let name = attr.attr("Name").unwrap_or("");
             let friendly = attr.attr("FriendlyName").unwrap_or("");
             if name == group_attribute || friendly == group_attribute {
+                if has_groups {
+                    return Err("duplicate group assertion".into());
+                }
+                has_groups = true;
                 for val in attr.children(NS_SAML, "AttributeValue") {
                     let t = val.text_content().trim().to_string();
                     if !t.is_empty() {
@@ -514,6 +545,8 @@ fn validate_saml_response(
     }
 
     Ok(ValidatedSaml {
+        issued_at,
+        expires_at,
         assertion_id,
         ttl_secs,
         preferred_name: username.unwrap_or_else(|| name_id.clone()),
@@ -1442,7 +1475,7 @@ pub(crate) fn format_utc_iso8601(secs: i64) -> String {
 
 fn parse_iso8601_utc(input: &str) -> Result<i64, String> {
     let s = input.trim();
-    if s.len() < 20 {
+    if !s.is_ascii() || s.len() < 20 {
         return Err("ISO 8601 timestamp too short".into());
     }
     let b = s.as_bytes();
