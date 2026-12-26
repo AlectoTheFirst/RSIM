@@ -1,5 +1,7 @@
 mod audit_idle;
 mod auth;
+#[cfg(target_os = "linux")]
+mod identity_repair;
 mod ignored;
 mod pg;
 mod pins;
