@@ -1,7 +1,7 @@
 //! One credential exchange per private socket. Check the kernel peer before
 //! sending any credential. A reply is valid only on its originating request.
 use super::{Credentials, Exchange, Fault, Result, Secret, Source};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SystemRandom, generate};
 use rsim_store::codec::cbor::{Decoder, Encoder};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -38,9 +38,9 @@ impl UnixExchange {
                 credential,
                 name,
                 password,
-            } => (10, name, password, credential),
-            Credentials::SignIn { name, password } => (11, name, password, ""),
-            Credentials::SignOut { session } => (12, "", "", session),
+            } => (10, name, Some(password), credential),
+            Credentials::SignIn { name, password } => (11, name, Some(password), ""),
+            Credentials::SignOut { session } => (12, "", None, session),
         };
         let (nonce, reply) = self
             .roundtrip(source, action, name, password, credential)
@@ -53,7 +53,7 @@ impl UnixExchange {
         source: Source,
         action: u64,
         name: &str,
-        password: &str,
+        body: Option<&str>,
         credential: &str,
     ) -> Result<([u8; 32], Zeroizing<Vec<u8>>)> {
         let path = self.path.clone();
@@ -76,12 +76,14 @@ impl UnixExchange {
         if stream.peer_cred().map_err(unavailable)?.uid() != uid {
             return Err(Fault::Authority);
         }
-        let mut nonce = [0; 32];
-        SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
+        let nonce: [u8; 32] = generate(&SystemRandom::new())
+            .map_err(unavailable)?
+            .expose();
+        let body = body.map(str::as_bytes).unwrap_or_default();
         // A single reserved allocation keeps the secret fields in the
         // buffer that is cleared on cancellation and completion.
         if name.len() > 256
-            || password.len()
+            || body.len()
                 > (if matches!(action, 20 | 21) {
                     14_336
                 } else {
@@ -96,7 +98,7 @@ impl UnixExchange {
         e.bytes(&source.digest());
         e.uint(action);
         e.bytes(name.as_bytes());
-        e.bytes(password.as_bytes());
+        e.bytes(body);
         e.bytes(credential.as_bytes());
         e.bytes(&nonce);
         let wire = Zeroizing::new(e.0);
@@ -159,7 +161,7 @@ impl Exchange for UnixExchange {
         let request = std::str::from_utf8(body).map_err(|_| Fault::Forbidden)?;
         let (nonce, reply) = tokio::time::timeout(
             Duration::from_secs(10),
-            self.roundtrip(source, action, origin, request, credential),
+            self.roundtrip(source, action, origin, Some(request), credential),
         )
         .await
         .map_err(unavailable)??;
@@ -208,11 +210,13 @@ mod tests {
 
     #[test]
     fn credentials_only_on_matching_login_success() {
-        let nonce = [8; 32];
+        let nonce = generate(&SystemRandom::new()).unwrap().expose();
         let value = [b'a'; 64];
         let reply = response(nonce, 204, &value);
         assert!(decode(&reply, 11, nonce).unwrap().is_some());
-        assert!(decode(&reply, 11, [9; 32]).is_err());
+        let mut wrong = nonce;
+        wrong[0] ^= 1;
+        assert!(decode(&reply, 11, wrong).is_err());
         assert!(decode(&reply, 10, nonce).is_err());
         assert!(decode(&reply, 12, nonce).is_err());
         assert!(decode(&response(nonce, 204, &[b'x'; 64]), 11, nonce).is_err());
@@ -243,9 +247,10 @@ mod tests {
         let uid = path.metadata().unwrap().uid();
         let source = Source::peer("192.0.2.1".parse().unwrap());
         let client = UnixExchange::new(path.clone(), uid).unwrap();
+        let (password, _) = rsim_inventory::new_secret("").unwrap();
         let login = || Credentials::SignIn {
             name: "fixture",
-            password: "example-only",
+            password: &password,
         };
         let other = UnixExchange::new(path, uid.wrapping_add(1)).unwrap();
         assert!(matches!(
@@ -263,7 +268,7 @@ mod tests {
             assert_eq!(d.fixed::<32>().unwrap(), source.digest());
             assert_eq!(d.uint().unwrap(), 11);
             assert_eq!(d.bytes(32).unwrap(), b"fixture");
-            assert_eq!(d.bytes(32).unwrap(), b"example-only");
+            assert_eq!(d.bytes(64).unwrap(), password.as_bytes());
             assert!(d.bytes(0).unwrap().is_empty());
             let nonce = d.fixed::<32>().unwrap();
             d.finish().unwrap();

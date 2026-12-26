@@ -17,6 +17,7 @@ use rsim_store::{
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::{Command, Stdio};
 use tempfile::{NamedTempFile, TempDir};
 use tokio_postgres::{Client, Config};
 
@@ -76,12 +77,55 @@ async fn cluster() -> (Client, Db, NamedTempFile) {
         .unwrap()
         .get(0);
     assert!(allowed);
+    let data = std::path::PathBuf::from(std::env::var_os("RSIM_TEST_PGDATA").unwrap());
+    let actual: String = client
+        .query_one("SHOW data_directory", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        data.canonicalize().unwrap(),
+        std::path::Path::new(&actual).canonicalize().unwrap()
+    );
     let (secret, _) = rsim_inventory::new_secret("").unwrap();
     assert!(secret.bytes().all(|c| c.is_ascii_hexdigit()));
+    // psql sends the verifier to the disposable cluster. A detached session
+    // makes both password prompts read from the private pipe.
+    let mut child = Command::new("/usr/bin/setsid")
+        .env_clear()
+        .args([
+            "--wait",
+            "/usr/lib/postgresql/17/bin/psql",
+            "-X",
+            "-w",
+            "-h",
+        ])
+        .arg(data.parent().unwrap())
+        .args([
+            "-p",
+            "55432",
+            "-U",
+            "rsim",
+            "-d",
+            "rsim_verification",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            "SET password_encryption = 'scram-sha-256'",
+            "-c",
+            r"\password rsim_authority",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{secret}").unwrap();
+        writeln!(input, "{secret}").unwrap();
+    }
+    assert!(child.wait().unwrap().success());
     client
-        .batch_execute(&format!(
-            "ALTER ROLE rsim_authority LOGIN PASSWORD '{secret}'"
-        ))
+        .batch_execute("ALTER ROLE rsim_authority LOGIN")
         .await
         .expect("issue synthetic authority login");
     let mut file = NamedTempFile::new().unwrap();
@@ -322,4 +366,8 @@ pub(super) async fn run() {
         AND (SELECT count(*) FROM recovery_control WHERE expires_at<clock_timestamp() AND NOT confirmed)=1
         AND (SELECT authorization_revision FROM installation)=3", &[]).await.unwrap().get(0);
     assert!(unchanged);
+    client
+        .batch_execute("ALTER ROLE rsim_authority NOLOGIN PASSWORD NULL")
+        .await
+        .unwrap();
 }

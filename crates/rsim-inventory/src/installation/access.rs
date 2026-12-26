@@ -625,11 +625,11 @@ impl Context {
             .map_err(lost)?
             .unwrap_or(false);
         let password_version = if code == 31 || (finishing && local) {
-            Some(
-                attempt
-                    .password(req.password.as_deref().unwrap_or(""))
-                    .await?,
-            )
+            let Some(password) = req.password.as_deref().filter(|s| !s.is_empty()) else {
+                attempt.valid()?;
+                return Err(Error::MissingIdentity);
+            };
+            Some(attempt.password(password).await?)
         } else {
             attempt.valid()?;
             None
@@ -884,7 +884,7 @@ mod backup_tests {
             factors: Vec::new(),
             require_uv: false,
             local: true,
-            challenge: [11; 32],
+            challenge: random().unwrap(),
             started: 1,
             password_version: None,
         };

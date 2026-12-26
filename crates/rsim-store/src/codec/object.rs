@@ -38,11 +38,9 @@ struct Fresh {
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::Entropy)?;
-    Ok(bytes)
+    Ok(aws_lc_rs::rand::generate(&SystemRandom::new())
+        .map_err(|_| Error::Entropy)?
+        .expose())
 }
 
 impl Fresh {
@@ -245,19 +243,23 @@ impl Reference {
 }
 
 #[cfg(test)]
-pub(super) fn vector() -> Sealed {
-    let key = [3; 32];
-    Generation::new([1; 16], [2; 32], Scope::Generation, &key)
-        .unwrap()
-        .seal_with(
+impl Generation<'_> {
+    pub(super) fn vector(
+        &self,
+        dek: [u8; 32],
+        payload_nonce: [u8; 24],
+        wrap_nonce: [u8; 24],
+    ) -> Sealed {
+        self.seal_with(
             Purpose::RawSection,
             b"fixture",
             Fresh {
                 object: [4; 32],
-                dek: Zeroizing::new([5; 32]),
-                payload_nonce: [6; 24],
-                wrap_nonce: [7; 24],
+                dek: Zeroizing::new(dek),
+                payload_nonce,
+                wrap_nonce,
             },
         )
         .unwrap()
+    }
 }

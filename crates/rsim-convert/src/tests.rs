@@ -205,14 +205,14 @@ fn journal_binding_excludes_mixed_resume_and_partial_writes() {
 struct Os;
 impl rsim_store::Entropy for Os {
     fn key(&mut self) -> [u8; 32] {
-        let mut v = [0; 32];
-        SystemRandom::new().fill(&mut v).unwrap();
-        v
+        aws_lc_rs::rand::generate(&SystemRandom::new())
+            .unwrap()
+            .expose()
     }
     fn nonce(&mut self) -> [u8; 24] {
-        let mut v = [0; 24];
-        SystemRandom::new().fill(&mut v).unwrap();
-        v
+        aws_lc_rs::rand::generate(&SystemRandom::new())
+            .unwrap()
+            .expose()
     }
 }
 
@@ -241,8 +241,9 @@ fn make_rule() -> Rule {
 }
 
 fn legacy_store(path: &std::path::Path, tables: bool) -> rsim_store::Store {
+    use rsim_store::Entropy;
     use rsim_store::{Cell::Str, DeviceUpdate, HaSetting, Keys, SectionEntry, SectionStatus};
-    let store = rsim_store::Store::open(path, Keys::new([10; 32], [11; 32])).unwrap();
+    let store = rsim_store::Store::open(path, Keys::new(Os.key(), Os.key())).unwrap();
     let spec = make_rule();
     let blob = store.put_blob(BODY, &mut Os).unwrap();
     let entry = SectionEntry {

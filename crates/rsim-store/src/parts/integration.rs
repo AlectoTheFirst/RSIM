@@ -6,13 +6,14 @@ use rsim_store::{
     },
     parts::{Budget, Decoder, Error, InputRow, Request, Result, Source, Stage, StagedPage, Writer},
 };
-use std::cell::{Cell as Flag, RefCell};
+use std::cell::{Cell as Flag, OnceCell, RefCell};
 use std::collections::BTreeMap;
 
 const MIB: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Fixture {
+    key: OnceCell<[u8; 32]>,
     objects: BTreeMap<ObjectId, (Vec<u8>, Vec<u8>)>,
     reads: RefCell<Vec<ObjectId>>,
     revoked: Flag<bool>,
@@ -20,8 +21,14 @@ struct Fixture {
     fail_write: bool,
 }
 
-fn generation() -> Generation<'static> {
-    Generation::new([1; 16], [2; 32], Scope::Generation, &[3; 32]).unwrap()
+impl Fixture {
+    fn generation_key(&self) -> Generation<'_> {
+        use aws_lc_rs::rand::{SystemRandom, generate};
+        let key = self
+            .key
+            .get_or_init(|| generate(&SystemRandom::new()).unwrap().expose());
+        Generation::new([1; 16], [2; 32], Scope::Generation, key).unwrap()
+    }
 }
 
 impl Stage for Fixture {
@@ -29,7 +36,7 @@ impl Stage for Fixture {
         Source::check(self)
     }
     fn generation(&self) -> Result<Generation<'_>> {
-        Ok(generation())
+        Ok(self.generation_key())
     }
     fn stage(&mut self, part: &Sealed) -> Result<()> {
         if self.fail_write {
@@ -58,7 +65,7 @@ impl Source for Fixture {
     }
     fn generation(&self, id: [u8; 32]) -> Result<Generation<'_>> {
         assert_eq!(id, [2; 32]);
-        Ok(generation())
+        Ok(self.generation_key())
     }
     fn read(&self, r: &Reference, payload: &mut [u8], wrap: &mut [u8; WRAP_LENGTH]) -> Result<()> {
         self.reads.borrow_mut().push(r.object);
@@ -371,7 +378,10 @@ fn dictionary_fixture(
             .is_some()
     );
     assert!(file.len() < MIB);
-    let part = generation().seal(Purpose::TablePart, &file).unwrap();
+    let part = fixture
+        .generation_key()
+        .seal(Purpose::TablePart, &file)
+        .unwrap();
     fixture.stage(&part).unwrap();
     let rows = (distinct * repeats) as u64;
     TablePage {

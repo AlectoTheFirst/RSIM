@@ -6,10 +6,14 @@ use chacha20poly1305::{
 };
 
 const SITE: Installation = [1; 16];
-const KEY: [u8; 32] = [3; 32];
 
-fn data() -> Generation<'static> {
-    Generation::new(SITE, [2; 32], Scope::Generation, &KEY).unwrap()
+fn material<const N: usize>() -> [u8; N] {
+    use aws_lc_rs::rand::{SystemRandom, generate};
+    generate(&SystemRandom::new()).unwrap().expose()
+}
+
+fn data(key: &[u8; 32]) -> Generation<'_> {
+    Generation::new(SITE, [2; 32], Scope::Generation, key).unwrap()
 }
 
 fn reference(id: u8, purpose: Purpose) -> Reference {
@@ -25,16 +29,21 @@ fn reference(id: u8, purpose: Purpose) -> Reference {
 
 #[test]
 fn suite_one_payload_and_wrap_match_fixed_headers_and_aead() {
-    let sealed = object::vector();
+    let key = material();
+    let data = data(&key);
+    let dek = material();
+    let payload_nonce = material();
+    let wrap_nonce = material();
+    let sealed = data.vector(dek, payload_nonce, wrap_nonce);
     let mut payload = Vec::from(&b"RSB2\x01\x01"[..]);
     payload.extend_from_slice(&[1; 16]);
     payload.extend_from_slice(&[4; 32]);
     payload.extend_from_slice(&7u64.to_be_bytes());
-    payload.extend_from_slice(&[6; 24]);
+    payload.extend_from_slice(&payload_nonce);
     assert_eq!(payload.len(), 86);
-    let encrypted = XChaCha20Poly1305::new(&[5; 32].into())
+    let encrypted = XChaCha20Poly1305::new(&dek.into())
         .encrypt(
-            &[6; 24].into(),
+            &payload_nonce.into(),
             Payload {
                 msg: b"fixture",
                 aad: &payload,
@@ -49,13 +58,13 @@ fn suite_one_payload_and_wrap_match_fixed_headers_and_aead() {
     wrap.extend_from_slice(&[2; 32]);
     wrap.extend_from_slice(&1u64.to_be_bytes());
     wrap.extend_from_slice(&sha256(&payload));
-    wrap.extend_from_slice(&[7; 24]);
+    wrap.extend_from_slice(&wrap_nonce);
     assert_eq!(wrap.len(), 150);
-    let encrypted = XChaCha20Poly1305::new(&[3; 32].into())
+    let encrypted = XChaCha20Poly1305::new(&key.into())
         .encrypt(
-            &[7; 24].into(),
+            &wrap_nonce.into(),
             Payload {
-                msg: &[5; 32],
+                msg: &dek,
                 aad: &wrap,
             },
         )
@@ -65,35 +74,37 @@ fn suite_one_payload_and_wrap_match_fixed_headers_and_aead() {
     assert_eq!(wrap.len(), 198);
     assert_eq!(sealed.reference.generation_id(&wrap), Ok([2; 32]));
     assert_eq!(
-        &data().open(&sealed.reference, &payload, &wrap, 7).unwrap()[..],
+        &data.open(&sealed.reference, &payload, &wrap, 7).unwrap()[..],
         b"fixture"
     );
 }
 
 #[test]
 fn changed_context_missing_wrap_and_mutated_bytes_fail_before_use() {
-    let sealed = object::vector();
+    let key = material();
+    let data = data(&key);
+    let sealed = data.seal(Purpose::RawSection, b"fixture").unwrap();
     let r = sealed.reference;
     let payload = &sealed.payload;
     let wrap = &sealed.wrap;
     assert!(matches!(
-        data().open(&r, payload, wrap, 6),
+        data.open(&r, payload, wrap, 6),
         Err(Error::Oversize)
     ));
     assert!(matches!(
-        data().open(&r, payload, &[], 7),
+        data.open(&r, payload, &[], 7),
         Err(Error::Invalid)
     ));
     for len in 0..payload.len() {
-        assert!(data().open(&r, &payload[..len], wrap, 7).is_err());
+        assert!(data.open(&r, &payload[..len], wrap, 7).is_err());
     }
     for len in 0..wrap.len() {
-        assert!(data().open(&r, payload, &wrap[..len], 7).is_err());
+        assert!(data.open(&r, payload, &wrap[..len], 7).is_err());
     }
     for offset in [0, 4, 5, 6, 22, 54, 62, 86, 108] {
         let mut bad = payload.clone();
         bad[offset] ^= 1;
-        assert!(data().open(&r, &bad, wrap, 7).is_err());
+        assert!(data.open(&r, &bad, wrap, 7).is_err());
     }
     for offset in [0, 4, 5, 6, 22, 54, 86, 94, 126, 150, 197] {
         let mut bad = wrap.clone();
@@ -102,7 +113,7 @@ fn changed_context_missing_wrap_and_mutated_bytes_fail_before_use() {
             wrap_digest: sha256(&bad),
             ..r
         };
-        assert!(data().open(&modified, payload, &bad, 7).is_err());
+        assert!(data.open(&modified, payload, &bad, 7).is_err());
     }
     for other in [
         Reference {
@@ -122,37 +133,42 @@ fn changed_context_missing_wrap_and_mutated_bytes_fail_before_use() {
             ..r
         },
     ] {
-        assert!(data().open(&other, payload, wrap, 7).is_err());
+        assert!(data.open(&other, payload, wrap, 7).is_err());
     }
-    let other = Generation::new([2; 16], [2; 32], Scope::Generation, &KEY).unwrap();
+    let other = Generation::new([2; 16], [2; 32], Scope::Generation, &key).unwrap();
     assert!(matches!(
         other.open(&r, payload, wrap, 7),
         Err(Error::Context)
     ));
-    let wrong = Generation::new(SITE, [2; 32], Scope::Generation, &[9; 32]).unwrap();
+    let mut wrong_key = key;
+    wrong_key[0] ^= 1;
+    let wrong = Generation::new(SITE, [2; 32], Scope::Generation, &wrong_key).unwrap();
     assert!(matches!(
         wrong.open(&r, payload, wrap, 7),
         Err(Error::Integrity)
     ));
     assert!(matches!(
-        data().seal(Purpose::IndexPage, b"index"),
+        data.seal(Purpose::IndexPage, b"index"),
         Err(Error::Context)
     ));
     assert!(matches!(
-        data().seal(Purpose::RawSection, &vec![0; MAX_PLAINTEXT + 1]),
+        data.seal(Purpose::RawSection, &vec![0; MAX_PLAINTEXT + 1]),
         Err(Error::Oversize)
     ));
 }
 
 #[test]
 fn fresh_ids_and_rewrap_keep_the_payload_immutable() {
-    let a = data().seal(Purpose::RawSection, b"same").unwrap();
-    let b = data().seal(Purpose::RawSection, b"same").unwrap();
+    let key = material();
+    let data = data(&key);
+    let a = data.seal(Purpose::RawSection, b"same").unwrap();
+    let b = data.seal(Purpose::RawSection, b"same").unwrap();
     assert_ne!(a.reference.object, b.reference.object);
     assert_ne!(a.payload, b.payload);
-    assert!(data().open(&a.reference, &a.payload, &b.wrap, 4).is_err());
-    let next = Generation::new(SITE, [6; 32], Scope::Generation, &[7; 32]).unwrap();
-    let (updated, wrap) = data()
+    assert!(data.open(&a.reference, &a.payload, &b.wrap, 4).is_err());
+    let next_key = material();
+    let next = Generation::new(SITE, [6; 32], Scope::Generation, &next_key).unwrap();
+    let (updated, wrap) = data
         .rewrap(&a.reference, &a.payload, &a.wrap, &next)
         .unwrap();
     assert_eq!(updated.wrap_version, 2);
@@ -163,7 +179,7 @@ fn fresh_ids_and_rewrap_keep_the_payload_immutable() {
         b"same"
     );
     assert!(next.open(&updated, &a.payload, &a.wrap, 4).is_err());
-    assert!(data().open(&updated, &a.payload, &wrap, 4).is_err());
+    assert!(data.open(&updated, &a.payload, &wrap, 4).is_err());
 }
 
 #[test]
@@ -216,8 +232,10 @@ fn public(key: &Ed25519KeyPair) -> [u8; 32] {
 fn signed_empty_publication_authenticates_the_registry_and_index_before_first_cycle() {
     let publisher = Ed25519KeyPair::generate().unwrap();
     let registrar = Ed25519KeyPair::generate().unwrap();
-    let registry_key = Generation::new(SITE, [5; 32], Scope::RegistryBootstrap, &[6; 32]).unwrap();
-    let index_key = Generation::new(SITE, [7; 32], Scope::IndexBootstrap, &[8; 32]).unwrap();
+    let registry = material();
+    let index = material();
+    let registry_key = Generation::new(SITE, [5; 32], Scope::RegistryBootstrap, &registry).unwrap();
+    let index_key = Generation::new(SITE, [7; 32], Scope::IndexBootstrap, &index).unwrap();
     let registry_body = RegistryPage {
         generations: vec![],
         children: vec![],
@@ -507,7 +525,10 @@ fn section_evidence_preserves_partial_observations_and_absence() {
             logical_name: crate::Hash([1; 32]),
             parts: vec![CapturePart {
                 first_byte: 0,
-                reference: object::vector().reference,
+                reference: data(&material())
+                    .seal(Purpose::RawSection, b"fixture")
+                    .unwrap()
+                    .reference,
             }],
         }),
     };

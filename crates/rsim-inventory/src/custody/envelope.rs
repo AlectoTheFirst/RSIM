@@ -21,10 +21,9 @@ impl KeyMaterial {
 
     pub(super) fn wrap(&self, key: KeyRef, binding: Binding, material: &Self) -> Result<Vec<u8>> {
         let mut header = binding.header(b"RSK2", key)?;
-        let mut nonce = [0u8; 24];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| Error::ProviderUnavailable)?;
+        let nonce: [u8; 24] = aws_lc_rs::rand::generate(&SystemRandom::new())
+            .map_err(|_| Error::ProviderUnavailable)?
+            .expose();
         header.extend_from_slice(&nonce);
         let body = self
             .cipher()

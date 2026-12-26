@@ -24,7 +24,7 @@ use crate::{
 };
 use aws_lc_rs::{
     digest::{Context as HashContext, SHA256},
-    rand::{SecureRandom, SystemRandom},
+    rand::{SystemRandom, generate},
     signature::{ED25519, UnparsedPublicKey},
 };
 pub use provision::{Installation, Packet, RegisteredKey, Reissue, Standalone};
@@ -50,14 +50,14 @@ fn hash(fields: &[&[u8]]) -> [u8; 32] {
     for f in fields {
         ctx.update(f);
     }
-    let mut digest = [0; 32];
-    digest.copy_from_slice(ctx.finish().as_ref());
-    digest
+    ctx.finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 has 32 bytes")
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    SystemRandom::new().fill(&mut bytes).map_err(lost)?;
+    let bytes: [u8; N] = generate(&SystemRandom::new()).map_err(lost)?.expose();
     if bytes == [0; N] {
         return Err(Error::Integrity);
     }

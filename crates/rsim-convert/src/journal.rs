@@ -30,10 +30,10 @@ pub struct Journal {
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
-    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-    let mut b = [0; N];
-    SystemRandom::new().fill(&mut b).map_err(|_| Invalid)?;
-    Ok(b)
+    use aws_lc_rs::rand::{SystemRandom, generate};
+    Ok(generate(&SystemRandom::new())
+        .map_err(|_| Invalid)?
+        .expose())
 }
 impl Journal {
     pub fn open(path: &Path, key: Secret, binding: Digest) -> Result<Self> {

@@ -1,7 +1,7 @@
 //! Durable decisions, completion capacity and signed audit delivery.
 //! A committed event records an action. It cannot authorize output.
 use crate::security::{Digest, InstallationId, OperationId};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SystemRandom, generate};
 use tokio_postgres::{Client, Row, Transaction};
 
 mod admission;
@@ -49,11 +49,9 @@ impl From<tokio_postgres::Error> for Error {
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::Unavailable)?;
-    Ok(bytes)
+    Ok(generate(&SystemRandom::new())
+        .map_err(|_| Error::Unavailable)?
+        .expose())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
