@@ -28,6 +28,7 @@ pub struct Config {
     pub writer_epoch: u64,
     pub inventory_version: u64,
     pub time_ms: u64,
+    pub history_days: u32,
     pub max_capture_bytes: usize,
     pub rows_per_part: usize,
     pub rules: Rules,
@@ -74,6 +75,11 @@ impl<'a, A: Access> Assembly<'a, A> {
         config: Config,
     ) -> Result<Self> {
         access.check().map_err(storage)?;
+        rsim_inventory::Collection {
+            history_days: config.history_days,
+        }
+        .check()
+        .map_err(integrity)?;
         let prior = parent.descriptor().record();
         if config.generation == config.index
             || config.writer_epoch < prior.writer_epoch
@@ -462,6 +468,58 @@ impl<'a, A: Access> Assembly<'a, A> {
         Ok(())
     }
 
+    fn snapshot_entry(&self, snapshot: Snapshot, links: SnapshotGraph) -> Result<IndexEntry> {
+        let purpose = if snapshot.checkpoint {
+            Purpose::Checkpoint
+        } else {
+            Purpose::SnapshotManifest
+        };
+        Ok(IndexEntry {
+            name: snapshot_key(snapshot),
+            reference: self.seal(
+                purpose,
+                &links.encode(&snapshot.manifest()).map_err(integrity)?,
+            )?,
+        })
+    }
+
+    fn retained_history(&self) -> Result<Vec<IndexEntry>> {
+        let cutoff = self
+            .snapshot
+            .time_ms
+            .saturating_sub(u64::from(self.config.history_days) * 86_400_000);
+        let mut history: Vec<IndexEntry> = Vec::new();
+        let mut relink = false;
+        for &(mut snapshot, reference) in
+            self.parent.snapshots().filter(|(s, _)| s.time_ms >= cutoff)
+        {
+            // Each snapshot indexes the full device and table sets. Only the
+            // parent links through the next checkpoint need new manifests.
+            if snapshot.checkpoint {
+                relink = false;
+            } else if history.is_empty() {
+                relink = true;
+            }
+            if relink {
+                let bytes = self
+                    .store
+                    .read(self.parent, self.access, &reference, codec::MAX_PLAINTEXT)
+                    .map_err(storage)?;
+                let mut links =
+                    SnapshotGraph::decode(&bytes, &snapshot.manifest()).map_err(integrity)?;
+                snapshot.checkpoint = history.is_empty();
+                links.parent = history.last().map(|entry| entry.reference);
+                history.push(self.snapshot_entry(snapshot, links)?);
+            } else {
+                history.push(IndexEntry {
+                    name: snapshot_key(snapshot),
+                    reference,
+                });
+            }
+        }
+        Ok(history)
+    }
+
     pub(crate) fn finish(
         mut self,
         sign: impl FnOnce(&[u8]) -> codec::Result<[u8; 64]>,
@@ -496,44 +554,18 @@ impl<'a, A: Access> Assembly<'a, A> {
                 })
                 .collect(),
         )?;
-        let mut history: Vec<_> = self
-            .parent
-            .snapshots()
-            .map(|(s, r)| IndexEntry {
-                name: snapshot_key(*s),
-                reference: *r,
-            })
-            .collect();
-        let meta = rsim_store::SnapshotManifest {
-            cycle: self.snapshot.cycle,
-            time: self.snapshot.time_ms,
-            parent: self.snapshot.cycle.checked_sub(1),
-            checkpoint: self.snapshot.checkpoint,
-            inventory_version: Some(self.config.inventory_version),
-            devices: BTreeMap::new(),
-            removed: BTreeSet::new(),
-            sites: BTreeMap::new(),
-            schemas: BTreeMap::new(),
-        };
+        let mut history = self.retained_history()?;
+        self.snapshot.checkpoint |= history.is_empty();
         let graph = SnapshotGraph {
             devices,
             tables,
-            parent: if meta.checkpoint {
+            parent: if self.snapshot.checkpoint {
                 None
             } else {
                 Some(history.last().ok_or(Fault::Integrity)?.reference)
             },
         };
-        let purpose = if meta.checkpoint {
-            Purpose::Checkpoint
-        } else {
-            Purpose::SnapshotManifest
-        };
-        let reference = self.seal(purpose, &graph.encode(&meta).map_err(integrity)?)?;
-        history.push(IndexEntry {
-            name: snapshot_key(self.snapshot),
-            reference,
-        });
+        history.push(self.snapshot_entry(self.snapshot, graph)?);
         let index = self.index(history)?;
         let parent = self.parent.descriptor();
         let descriptor = Descriptor {

@@ -28,6 +28,8 @@ pub use tables::{TableSource, TableStage};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     Authority,
+    /// The table reader could not reserve a worker or memory for this request.
+    Capacity,
     Conflict,
     Integrity,
     Limit,

@@ -258,10 +258,11 @@ mod live {
             endpoint: cfg.endpoint,
             watchdog,
             service: service.clone(),
-            inventory: cfg
-                .copy_inventory
-                .then(rsim_inventory::backup::channel::listen)
-                .transpose()?,
+            inventory: if cfg.copy_inventory {
+                Some(rsim_inventory::backup::channel::listen().await?)
+            } else {
+                None
+            },
             tx,
         };
         let tls = tls()?;

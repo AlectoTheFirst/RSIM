@@ -2,7 +2,13 @@
 //! The backup role receives ciphertext references, never the reader's keys.
 use super::*;
 use rsim_store::codec::cbor::{Decoder, Encoder};
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
@@ -12,13 +18,39 @@ const SOCKET: &str = "/run/rsim/copy/inventory.sock";
 const API: u32 = 65531;
 const BACKUP: u32 = 65519;
 
-pub fn listen() -> Result<UnixListener> {
+pub async fn listen() -> Result<UnixListener> {
     if rustix::process::geteuid().as_raw() != API {
         return Err(Fault::Forbidden);
     }
-    let listener = UnixListener::bind(SOCKET).map_err(unavailable)?;
-    std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o660))
-        .map_err(unavailable)?;
+    bind(Path::new(SOCKET)).await
+}
+
+async fn bind(path: &Path) -> Result<UnixListener> {
+    let dir = File::open(path.parent().ok_or(Fault::Authority)?).map_err(unavailable)?;
+    dir.try_lock().map_err(unavailable)?;
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            let entry = fs::symlink_metadata(path).map_err(unavailable)?;
+            if !entry.file_type().is_socket() || entry.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Err(Fault::Forbidden);
+            }
+            let probe =
+                tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await;
+            if !matches!(probe, Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused) {
+                return Err(Fault::Authority);
+            }
+            let current = fs::symlink_metadata(path).map_err(unavailable)?;
+            if (entry.dev(), entry.ino()) != (current.dev(), current.ino()) {
+                return Err(Fault::Authority);
+            }
+            fs::remove_file(path).map_err(unavailable)?;
+            UnixListener::bind(path).map_err(unavailable)?
+        }
+        Err(e) => return Err(unavailable(e)),
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(unavailable)?;
     Ok(listener)
 }
 
@@ -129,4 +161,31 @@ pub async fn receive(source: &Store, pin: &PinnedGraph) -> Result<immutable::Cop
     tokio::time::timeout(Duration::from_secs(5), receive)
         .await
         .map_err(unavailable)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restart_reclaims_only_a_closed_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.sock");
+        let first = bind(&path).await.unwrap();
+        assert!(bind(&path).await.is_err());
+        UnixStream::connect(&path).await.unwrap();
+        drop(first);
+        let second = bind(&path).await.unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        let peer = UnixStream::connect(&path).await.unwrap();
+        second.accept().await.unwrap();
+        drop(peer);
+        let file = dir.path().join("file");
+        fs::write(&file, b"preserve").unwrap();
+        assert!(bind(&file).await.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"preserve");
+    }
 }

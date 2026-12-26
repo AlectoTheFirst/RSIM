@@ -69,6 +69,7 @@ fn measure(f: &Fixture, parent: &StagedGraph, step: u64) -> (Option<StagedGraph>
             recovery_epoch: 1,
             inventory_version: 1,
             time_ms,
+            history_days: rsim_inventory::DEFAULT_HISTORY_DAYS,
             max_capture_bytes: 1 << 20,
             rows_per_part: 1024,
             rules: Rules {

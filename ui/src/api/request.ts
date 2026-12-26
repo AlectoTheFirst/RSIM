@@ -55,6 +55,10 @@ export function operation(path: string, init: RequestInit = {}): Call {
   if (!body || Array.isArray(body) || typeof body !== "object") return invalid();
   const args: Json = (inventory || github) ? {} : { ...body };
   const call: Call = { operation, arguments: args };
+  if (operation === "createScenario") {
+    set(args, "scenario", args.name);
+    delete args.name;
+  }
   if (table && op === "listDevices") args.table = "devices";
   for (const [i, field] of pattern.slice(1).split("/").entries()) {
     if (!field.startsWith("{")) continue;

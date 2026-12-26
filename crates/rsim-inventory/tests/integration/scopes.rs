@@ -107,7 +107,7 @@ async fn a_tier_gives_the_scope_config_only_when_its_scopes_hold_it() {
 }
 
 #[tokio::test]
-async fn a_token_gives_the_scope_config_only_when_its_scopes_hold_it() {
+async fn configuration_access_requires_a_session_even_for_admins() {
     let Some((db, admin)) = with_admin("scope_config_token").await else {
         return;
     };
@@ -117,16 +117,14 @@ async fn a_token_gives_the_scope_config_only_when_its_scopes_hold_it() {
     let p = db.api_token(&hash).await.unwrap().unwrap();
     assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES]);
 
-    let hash = token(
+    let refused = token(
         &db,
         &admin,
         "config",
         &[SCOPE_TWIN_SOURCES, SCOPE_TWIN_CONFIG],
     )
-    .await
-    .unwrap();
-    let p = db.api_token(&hash).await.unwrap().unwrap();
-    assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES, SCOPE_TWIN_CONFIG]);
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 
     let assessor = user(&db, "assessor", TIER_CHANGE_ASSESSOR).await;
     assert!(!assessor.has(SCOPE_TWIN_CONFIG));
@@ -204,6 +202,17 @@ async fn the_migration_gives_the_scope_config_to_the_tiers_admin_superuser_and_s
     }
     let ops = tiers.iter().find(|t| t.name == "ops").unwrap();
     assert_eq!(ops.scopes, [SCOPE_TWIN_QUERY, SCOPE_TWIN_SOURCES]);
-    let p = db.api_token(&[0xab; 32]).await.unwrap().unwrap();
-    assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES, SCOPE_ADMIN]);
+    assert!(db.api_token(&[0xab; 32]).await.unwrap().is_none());
+    let retired = old
+        .query_one(
+            "SELECT scopes, revoked FROM api_tokens WHERE name = 'old'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retired.get::<_, Vec<String>>(0),
+        [SCOPE_TWIN_SOURCES, SCOPE_ADMIN]
+    );
+    assert!(retired.get::<_, bool>(1));
 }

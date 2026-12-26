@@ -35,17 +35,24 @@ pub fn table_key(table: &str, cycle: u64) -> Digest {
     sha256(&[&cycle.to_be_bytes()[..], table.as_bytes()].concat())
 }
 
-fn context(snapshot: Snapshot) -> SnapshotManifest {
-    SnapshotManifest {
-        cycle: snapshot.cycle,
-        time: snapshot.time_ms,
-        inventory_version: Some(snapshot.inventory_version),
-        parent: snapshot.cycle.checked_sub(1),
-        checkpoint: snapshot.checkpoint,
-        devices: BTreeMap::new(),
-        schemas: BTreeMap::new(),
-        sites: BTreeMap::new(),
-        removed: BTreeSet::new(),
+impl Snapshot {
+    /// The manifest fields shared by the snapshot index and its graph links.
+    pub fn manifest(self) -> SnapshotManifest {
+        SnapshotManifest {
+            cycle: self.cycle,
+            time: self.time_ms,
+            inventory_version: Some(self.inventory_version),
+            parent: if self.checkpoint {
+                None
+            } else {
+                self.cycle.checked_sub(1)
+            },
+            checkpoint: self.checkpoint,
+            devices: BTreeMap::new(),
+            schemas: BTreeMap::new(),
+            sites: BTreeMap::new(),
+            removed: BTreeSet::new(),
+        }
     }
 }
 
@@ -85,7 +92,7 @@ impl Store {
         let reference = self.seal(
             generation,
             Purpose::Checkpoint,
-            &links.encode(&context(snapshot))?,
+            &links.encode(&snapshot.manifest())?,
         )?;
         let root = IndexPage {
             level: 0,
@@ -405,7 +412,7 @@ impl<A: Access> Traversal<'_, A> {
                 Purpose::SnapshotManifest
             })?;
             let data = self.open(r, depth)?;
-            let links = SnapshotGraph::decode(&data, &context(snapshot))?;
+            let links = SnapshotGraph::decode(&data, &snapshot.manifest())?;
             if let Some((before, parent)) = previous {
                 if before.cycle >= snapshot.cycle
                     || before.time_ms / 1000 >= snapshot.time_ms / 1000
@@ -690,7 +697,7 @@ impl Store {
     ) -> Result<SnapshotManifest> {
         access.check()?;
         let snapshot = graph.snapshots.get(&cycle).ok_or(Error::Integrity)?.0;
-        let mut result = context(snapshot);
+        let mut result = snapshot.manifest();
         let observations = self.observations(graph, access, cycle)?;
         let previous = if snapshot.checkpoint {
             None

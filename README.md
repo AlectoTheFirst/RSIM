@@ -241,6 +241,10 @@ rsim-mcp --profile /run/rsim/client/profile.json
 
 See the [CLI](docs/src/content/docs/rsim/cli.md), [terminal](docs/src/content/docs/rsim/tui.md), [stdio](docs/src/content/docs/rsim/mcp.md) and [browser](docs/src/content/docs/rsim/browser-ui.md) guides. The installed commands use the [authenticated operation API](crates/rsim-api/installed.openapi.json). Use `POST /v1/operations` for operations and `POST /mcp` for tools. Submit selectors in the body. A shared reference identifies saved work. Each request still requires authorization.
 
+| MCP tool | Arguments | Result |
+|---|---|---|
+| `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the selected devices |
+
 ## Installation and recovery
 
 Read the [breaking changes and cutover sequence](deploy/release/README.md) before upgrading.

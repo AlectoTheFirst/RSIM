@@ -52,6 +52,19 @@ fn code(op: &str, value: &Value) -> u8 {
     if value.get("error").is_some_and(|x| !x.is_null()) {
         return 1;
     }
+    if op == "getImpact" {
+        return match value.get("regression") {
+            None if value
+                .get("suites")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)) =>
+            {
+                0
+            }
+            Some(v) if v == "pass" => 0,
+            Some(v) if v == "unknown" => 3,
+            _ => 1,
+        };
+    }
     if matches!(op, "runSuite" | "runClaim" | "runQueryClaim") {
         return match value["result"].as_str() {
             Some("pass" | "confirmed" | "Pass" | "Confirmed") => 0,
@@ -178,6 +191,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn impact_exits_with_the_regression_gate() {
+        let op = parse("impact", json!({})).unwrap().operation;
+        assert_eq!(code(&op, &json!({"suites":[]})), 0);
+        for (regression, expected) in [("pass", 0), ("fail", 1), ("unknown", 3)] {
+            assert_eq!(
+                code(&op, &json!({"candidate":"fail","regression":regression})),
+                expected
+            );
+        }
+        assert_eq!(code(&op, &json!({"suites":[{}]})), 1);
+    }
+
     #[test]
     fn command_and_exit_contract() {
         assert_eq!(

@@ -33,15 +33,21 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Service(Fault),
+    Busy,
     NoSnapshot,
     InvalidQuery,
     Build,
 }
 
 impl Error {
+    fn retires_reader(self) -> bool {
+        matches!(self, Self::Service(fault) if fault.http_status() >= 500 || fault == Fault::Limited)
+    }
+
     pub fn http_status(self) -> u16 {
         match self {
             Self::Service(fault) => fault.http_status(),
+            Self::Busy => Fault::Limited.http_status(),
             Self::NoSnapshot => 404,
             Self::InvalidQuery => 422,
             Self::Build => 503,
@@ -57,6 +63,7 @@ impl From<immutable::Error> for Error {
     fn from(error: immutable::Error) -> Self {
         match error {
             immutable::Error::Integrity => Self::Service(Fault::Integrity),
+            immutable::Error::Capacity => Self::Busy,
             immutable::Error::Limit => Self::Service(Fault::Limited),
             _ => unavailable(error),
         }
@@ -346,7 +353,7 @@ impl Twins {
             };
             // Evict after a protected read failure even if authorization
             // also changes while the failed operation is in flight.
-            if matches!(output, Err(Error::Service(fault)) if fault.http_status()>=500 || fault==Fault::Limited) {
+            if matches!(output, Err(error) if error.retires_reader()) {
                 return output;
             }
             permit.revalidate().await.map_err(Error::Service)?;
@@ -354,8 +361,7 @@ impl Twins {
             output
         }
         .await;
-        if matches!(result, Err(Error::Service(fault)) if fault.http_status() >= 500 || fault == Fault::Limited)
-        {
+        if matches!(result, Err(error) if error.retires_reader()) {
             self.retire(Some(&entry));
         }
         result

@@ -332,11 +332,14 @@ mod startup {
         }
         let mut no_keys = profile();
         no_keys.mount = fixture_mount(missing.path().into()).into();
-        assert!(matches!(Runtime::new(no_keys), Err(Fault::MissingVersion)));
+        assert!(matches!(
+            no_keys.startup_provider(),
+            Err(Fault::MissingVersion)
+        ));
         let mut no_directory = profile();
         no_directory.mount.path = copies.path().join("unmounted");
         assert!(matches!(
-            Runtime::new(no_directory),
+            no_directory.startup_provider(),
             Err(Fault::ProviderUnavailable)
         ));
         for i in 0..5 {
@@ -348,7 +351,10 @@ mod startup {
                 3 => other.manifest.naming.version += 1,
                 _ => other.signer.as_mut().unwrap().version += 1,
             }
-            assert!(matches!(Runtime::new(other), Err(Fault::MissingVersion)));
+            assert!(matches!(
+                other.startup_provider(),
+                Err(Fault::MissingVersion)
+            ));
         }
         assert!(profile().startup_provider().is_ok());
     }

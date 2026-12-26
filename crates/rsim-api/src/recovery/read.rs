@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub(super) fn fault(error: Error) -> Fault {
     match error {
+        Error::Busy => Fault::Limited,
         Error::Service(fault) if fault.http_status() >= 500 || fault == Fault::Limited => fault,
         _ => Fault::Integrity,
     }

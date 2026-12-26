@@ -137,6 +137,7 @@ pub async fn run(role: &'static str) -> Result<(), Fault> {
                 writer_epoch: lease.tuple().writer_epoch,
                 inventory_version: c.inventory_version,
                 time_ms: c.time_ms,
+                history_days: rsim_inventory::DEFAULT_HISTORY_DAYS,
                 max_capture_bytes: c.max_capture_bytes,
                 rows_per_part: c.rows_per_part,
                 rules: Rules {

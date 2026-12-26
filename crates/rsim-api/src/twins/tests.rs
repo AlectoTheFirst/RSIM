@@ -2,6 +2,21 @@ use super::*;
 use rsim_contract::twin::snapshot_name;
 use rsim_store::codec::{Purpose, Reference, Snapshot};
 
+#[test]
+fn decoder_contention_only_refuses_the_current_read() {
+    let limit = Error::from(immutable::Error::from(rsim_store::parts::Error::Capacity));
+    assert_eq!(limit.http_status(), 429);
+    assert!(!limit.retires_reader());
+    assert!(Error::from(immutable::Error::Limit).retires_reader());
+    for error in [
+        immutable::Error::Authority,
+        immutable::Error::Integrity,
+        immutable::Error::Storage,
+    ] {
+        assert!(Error::from(error).retires_reader());
+    }
+}
+
 fn history(count: u64) -> impl DoubleEndedIterator<Item = (Snapshot, Reference)> {
     (0..count).map(|cycle| {
         (
@@ -88,4 +103,16 @@ fn failed_protected_reads_cannot_use_the_fallback() {
         });
         assert!(matches!(result, Err(Error::Service(_))));
     }
+}
+
+#[test]
+fn decoder_contention_during_a_build_cannot_publish_stale_results() {
+    let result = Slots::build(history(3), |snapshot| {
+        if snapshot.cycle == 2 {
+            Err(LoadError::Read(immutable::Error::Capacity))
+        } else {
+            Ok(snapshot.cycle)
+        }
+    });
+    assert!(matches!(result, Err(Error::Busy)));
 }

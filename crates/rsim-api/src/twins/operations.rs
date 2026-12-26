@@ -204,48 +204,51 @@ fn tool(tools: &Tools, name: &str, mut args: Args) -> Result<Value> {
     serde_json::from_str(&out.json).map_err(|_| Error::Service(Fault::Integrity))
 }
 
+fn named_twin(
+    tools: &Tools,
+    base: &str,
+    name: &str,
+    revision: Option<&str>,
+) -> Result<Arc<Loaded>> {
+    let scenarios = tools.scenarios().map_err(query_error)?;
+    // Browser twin IDs identify the layers by hash. CLI revisions use r1, r2, ...
+    let plan = if let Some(id) = revision
+        .and_then(|r| rsim_contract::twin::ScenarioRef::parse(&format!("{base}~{name}~{r}")))
+    {
+        scenarios
+            .resolve(&id)
+            .map_err(query_error)?
+            .ok_or(Error::Service(Fault::PrivateMiss))?
+    } else {
+        scenarios.at(name, revision).map_err(query_error)?
+    };
+    tools.named(&plan).map_err(query_error)
+}
+
+fn report_base(args: &mut Args, snapshot: Option<&str>, base: &str) -> Result<()> {
+    if let Some(against) = args.remove("against")
+        && against != base
+        && !(snapshot.is_none() && against == STORE)
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
+}
+
 fn comparison(
-    c: &Call,
+    name: &str,
     mut args: Args,
     reference: &str,
-    twin: &Arc<Loaded>,
+    tools: &Tools,
     other: Option<&Arc<Loaded>>,
-    user: &Identity,
-    view: &View,
 ) -> Result<Value> {
     let down = string_list(args.remove("down"))?;
-    let scenario = args.remove("scenario");
-    let revision = args.remove("revision");
-    let apply = |t: &Arc<Loaded>| {
-        let tools = view.tools(
-            Tools::pinned(t.clone(), access(user)),
-            crate::whatif_store::installed::draft_selector(c),
-        );
-        if let Some(ref scenario) = scenario {
-            if !down.is_empty() {
-                return Err(DENIED);
-            }
-            let revision = revision
-                .as_ref()
-                .map(|r| r.as_str().ok_or(DENIED))
-                .transpose()?;
-            let plan = tools
-                .scenarios()
-                .map_err(query_error)?
-                .at(scenario.as_str().ok_or(DENIED)?, revision)
-                .map_err(query_error)?;
-            tools.named(&plan).map_err(query_error)
-        } else {
-            if revision.is_some() {
-                return Err(DENIED);
-            }
-            tools.scenario(t.clone(), &down).map_err(query_error)
-        }
-    };
-    let current = apply(twin)?;
-    let against = other.map(apply).transpose()?;
+    let current = tools
+        .scenario(tools.twin(STORE).map_err(query_error)?, &down)
+        .map_err(query_error)?;
+    let against = other.map(Arc::as_ref);
     args.insert("topology".into(), STORE.into());
-    match c.operation.as_str() {
+    match name {
         "diffTable" => {
             let table = field(&args, "table")?;
             let s = serde_json::from_value(Value::Object(
@@ -262,20 +265,20 @@ fn comparison(
             .map_err(invalid)?;
             let other = against.ok_or(DENIED)?;
             json_value(
-                rsim_cli::tables::diff(STORE, &current, &other, table, &s).map_err(query_error)?,
+                rsim_cli::tables::diff(STORE, &current, other, table, &s).map_err(query_error)?,
             )
         }
         "diffClaim" => {
             let a = serde_json::from_value(Value::Object(args)).map_err(invalid)?;
             let other = against.ok_or(DENIED)?;
-            let before = rsim_cli::claims::run(STORE, &other, &a).map_err(query_error)?;
+            let before = rsim_cli::claims::run(STORE, other, &a).map_err(query_error)?;
             let after = rsim_cli::claims::run(STORE, &current, &a).map_err(query_error)?;
             json_value(rsim_cli::diff::claim(&before, after))
         }
         "diffQuery" | "getPathDrawing" => {
             let set = rsim_cli::args::mode(&args).map_err(query_error)?;
             args.remove("mode");
-            if c.operation == "getPathDrawing" {
+            if name == "getPathDrawing" {
                 let answer = if set {
                     commands::run_set(
                         &rsim_cli::args::set_query(&args, &[]).map_err(query_error)?,
@@ -310,7 +313,7 @@ fn comparison(
                 reference,
                 &current.identity,
                 &other.identity,
-                &answer(&other)?,
+                &answer(other)?,
                 &answer(&current)?,
             ))
         }
@@ -407,15 +410,16 @@ fn execute(
         };
         return tool(&tools, method, args);
     }
-    if policy.resource != Resource::Workspace
-        && !matches!(
-            name,
-            "diffQuery" | "diffTable" | "diffClaim" | "getPathDrawing"
-        )
-    {
+    if matches!(name, "getImpact" | "blastRadius") {
+        report_base(&mut args, c.snapshot.as_deref(), &twin.identity.id)?;
+    }
+    if policy.resource != Resource::Workspace {
         if let Some(scenario) = args.remove("scenario") {
             if args.contains_key("down")
-                || !registry::OPERATIONS
+                || !matches!(
+                    name,
+                    "diffQuery" | "diffTable" | "diffClaim" | "getPathDrawing" | "getTopology"
+                ) && !registry::OPERATIONS
                     .iter()
                     .any(|op| op.id == name && op.layers)
             {
@@ -426,12 +430,12 @@ fn execute(
                 .as_ref()
                 .map(|r| r.as_str().ok_or(DENIED))
                 .transpose()?;
-            let plan = tools
-                .scenarios()
-                .map_err(query_error)?
-                .at(scenario.as_str().ok_or(DENIED)?, revision)
-                .map_err(query_error)?;
-            let named = tools.named(&plan).map_err(query_error)?;
+            let named = named_twin(
+                &tools,
+                &twin.identity.id,
+                scenario.as_str().ok_or(DENIED)?,
+                revision,
+            )?;
             tools = view.tools(
                 Tools::pinned_layer(named, twin.clone(), access(&user)),
                 layer_draft,
@@ -550,13 +554,11 @@ fn execute(
             json_value(crate::handler::coverage_report(STORE, twin, &request).map_err(invalid)?)
         }
         "diffTable" | "diffClaim" | "diffQuery" | "getPathDrawing" => comparison(
-            &c,
+            name,
             args,
             reference.as_deref().unwrap_or_default(),
-            twin,
+            &tools,
             other,
-            &user,
-            &view,
         ),
         "summarizeTable" | "lpmTable" | "topTable" | "uniqueTable" => {
             let verb = match name {
@@ -912,6 +914,90 @@ pub(crate) async fn batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparisons_and_reports_keep_the_unmodified_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        rsim_test_support::fixture_store::write_triangle(dir.path());
+        let base = Arc::new(commands::load(&format!("store:{}", dir.path().display())).unwrap());
+        let access = ToolAccess {
+            author: "operator".into(),
+            ..Default::default()
+        };
+        let tools = Tools::pinned(base.clone(), access.clone())
+            .with_scenarios(rsim_cli::scenarios::Scenarios::memory());
+        let args = |v: Value| v.as_object().unwrap().clone();
+        let query = json!({
+            "ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10", "destination.ip":"203.0.113.74",
+            "network.transport":"tcp", "source.port":40000, "destination.port":22, "reply":false
+        });
+        let mut inline = args(query.clone());
+        inline.insert("down".into(), json!(["r1:Ethernet1/1"]));
+        let diff = comparison("diffQuery", inline, "query", &tools, Some(&base)).unwrap();
+        assert_eq!(diff["against"]["id"], base.identity.id);
+        assert_ne!(diff["twin"]["id"], diff["against"]["id"]);
+        assert!(!diff["diff"]["branches"].as_array().unwrap().is_empty());
+
+        tool(
+            &tools,
+            "create_scenario",
+            args(json!({"scenario":"wan","base":base.identity.id})),
+        )
+        .unwrap();
+        let scenario = tool(
+            &tools,
+            "add_layer",
+            args(json!({
+                "scenario":"wan","edits":[{"kind":"state","text":"link-down r1:Ethernet1/1"}]
+            })),
+        )
+        .unwrap();
+        let id = scenario["twin"]["id"].as_str().unwrap();
+        let hash = id.rsplit_once('~').unwrap().1;
+        let named = named_twin(&tools, &base.identity.id, "wan", Some(hash)).unwrap();
+        assert_eq!(named.identity.id, id);
+        assert_eq!(
+            named_twin(&tools, &base.identity.id, "wan", Some("r2"))
+                .unwrap()
+                .identity
+                .id,
+            id
+        );
+        let candidate = Tools::pinned_layer(named, base.clone(), access);
+        let named_diff = comparison(
+            "diffQuery",
+            args(query.clone()),
+            "query",
+            &candidate,
+            Some(&base),
+        )
+        .unwrap();
+        assert_eq!(named_diff["against"]["id"], base.identity.id);
+        assert_eq!(named_diff["twin"]["id"], id);
+        assert!(
+            !named_diff["diff"]["branches"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        for (method, mut fields) in [
+            ("impact_report", Args::new()),
+            ("blast_radius", args(query)),
+        ] {
+            fields.insert("against".into(), json!(base.identity.id));
+            report_base(&mut fields, Some(&base.identity.id), &base.identity.id).unwrap();
+            let result = tool(&candidate, method, fields).unwrap();
+            assert_eq!(result["against"]["id"], base.identity.id);
+            assert_eq!(result["twin"]["id"], id);
+        }
+        let mut wrong = args(json!({"against":"old"}));
+        assert_eq!(
+            report_base(&mut wrong, Some(&base.identity.id), &base.identity.id),
+            Err(Error::InvalidQuery)
+        );
+    }
+
     #[test]
     fn batch_binds_each_item_and_rejects_unmapped_ops() {
         let mut c: Call = serde_json::from_value(

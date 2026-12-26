@@ -409,7 +409,7 @@ mod live {
             let c=&self.settings;
             let config=Config{generation:live.generation,index:live.index,recovery_epoch:l.tuple().recovery_epoch,
                 writer_epoch:l.tuple().writer_epoch,inventory_version:inv.version,time_ms:clock.now_ms(),
-                max_capture_bytes:c.max_capture_bytes,rows_per_part:c.rows_per_part,
+                history_days:inv.collection.history_days,max_capture_bytes:c.max_capture_bytes,rows_per_part:c.rows_per_part,
                 rules:Rules{classifier:c.classifier,extractor:c.extractor}};
             let mut dispatch=Dispatch{job:pending.job,requested,manual,
                 inventory:InventoryList{devices:runtime.devices,version:Some(inv.version)},limits:Limits::default(),

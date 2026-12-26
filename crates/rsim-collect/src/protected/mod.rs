@@ -31,6 +31,7 @@ fn integrity<T>(_: T) -> Fault {
 fn storage(error: immutable::Error) -> Fault {
     match error {
         immutable::Error::Authority => Fault::Authority,
+        immutable::Error::Capacity => Fault::Limited,
         immutable::Error::Limit => Fault::Oversize,
         immutable::Error::Storage => Fault::ProviderUnavailable,
         _ => Fault::Integrity,

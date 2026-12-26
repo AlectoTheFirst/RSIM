@@ -477,6 +477,7 @@ impl Pilot {
                 (response(404, br#"{"error":"no_snapshot"}"#.to_vec()), None)
             }
             Err(crate::twins::Error::Service(f)) => (refusal(f), None),
+            Err(crate::twins::Error::Busy) => (refusal(Fault::Limited), None),
             Err(e) => (
                 response(e.http_status(), br#"{"error":"unavailable"}"#.to_vec()),
                 None,

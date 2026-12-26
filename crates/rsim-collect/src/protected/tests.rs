@@ -208,6 +208,7 @@ impl Fixture {
                 recovery_epoch: 1,
                 inventory_version: 1,
                 time_ms,
+                history_days: 1,
                 max_capture_bytes: 1024 * 1024,
                 rows_per_part: 1,
                 rules: Rules {
@@ -269,6 +270,45 @@ impl Fixture {
         let second = next.finish(signer(&self.publication)).unwrap().unwrap();
         (first, second)
     }
+}
+
+#[test]
+fn retention_relinks_the_cutoff_and_preserves_the_pinned_parent() {
+    let f = Fixture::new();
+    let (_, second) = f.two();
+    let publish = |parent: &StagedGraph, time, change| {
+        let mut next = f.assembly(parent, time, 1);
+        next.apply(&f.devices[0], Some(f.captured(0, time, change)))
+            .unwrap();
+        next.apply(&f.devices[1], None).unwrap();
+        next.finish(signer(&f.publication)).unwrap().unwrap()
+    };
+    let third = publish(&second, 3000, false);
+    let fourth = publish(&third, 86_402_000, true);
+    assert_eq!(
+        fourth
+            .snapshots()
+            .map(|(s, _)| (s.cycle, s.checkpoint))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, false), (3, false)]
+    );
+    let checkpoint = f.store.snapshot_manifest(&fourth, &f, 1).unwrap();
+    assert_eq!(checkpoint.parent, None);
+    assert_eq!(checkpoint.devices.len(), 2);
+    for cycle in [1, 2] {
+        for device in ["r1", "r2"] {
+            assert!(
+                fourth.device_reference(cycle, device) == third.device_reference(cycle, device)
+            );
+        }
+    }
+    assert!(f.store.snapshot_manifest(&fourth, &f, 0).is_err());
+    assert!(f.store.snapshot_manifest(&third, &f, 0).is_ok());
+    let fifth = publish(&fourth, 172_803_000, false);
+    assert_eq!(fifth.snapshots().count(), 1);
+    let newest = f.store.snapshot_manifest(&fifth, &f, 4).unwrap();
+    assert!(newest.checkpoint);
+    assert_eq!(newest.devices.len(), 2);
 }
 
 struct Ports;

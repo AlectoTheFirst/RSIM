@@ -51,6 +51,7 @@ fn provider_fault(e: custody::Error) -> Fault {
 fn store_fault(e: immutable::Error) -> Fault {
     match e {
         immutable::Error::Authority => Fault::Authority,
+        immutable::Error::Capacity => Fault::Limited,
         immutable::Error::Storage => Fault::ProviderUnavailable,
         immutable::Error::Limit => Fault::Oversize,
         immutable::Error::Conflict | immutable::Error::Integrity => Fault::Integrity,

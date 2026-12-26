@@ -4,7 +4,8 @@ impl From<Error> for parts::Error {
     fn from(error: Error) -> Self {
         match error {
             Error::Authority => Self::Authority,
-            Error::Limit => Self::Capacity,
+            Error::Capacity => Self::Capacity,
+            Error::Limit => Self::Oversize,
             Error::Integrity => Self::Integrity,
             Error::Conflict | Error::Storage => Self::Storage,
         }
@@ -15,7 +16,8 @@ impl From<parts::Error> for Error {
     fn from(error: parts::Error) -> Self {
         match error {
             parts::Error::Authority => Self::Authority,
-            parts::Error::Capacity | parts::Error::Oversize => Self::Limit,
+            parts::Error::Capacity => Self::Capacity,
+            parts::Error::Oversize => Self::Limit,
             parts::Error::Integrity => Self::Integrity,
             parts::Error::Worker | parts::Error::Storage => Self::Storage,
         }

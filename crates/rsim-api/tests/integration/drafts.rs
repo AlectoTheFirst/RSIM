@@ -359,13 +359,16 @@ fn a_draft_is_private_to_its_user_and_a_promotion_needs_the_write_scope() {
         "rsim.twin.tables",
         "rsim.tokens.own",
     ];
-    let a = user_token(&s, &admin, "ann", &read);
-    let b = user_token(&s, &admin, "bob", &read);
+    let reader = user_token(&s, &admin, "reader", &read);
     let mut write = read.to_vec();
-    write.push("rsim.whatif.write");
+    write.extend(["rsim.whatif.write", "rsim.twin.export"]);
+    let a = user_token(&s, &admin, "ann", &write);
+    let b = user_token(&s, &admin, "bob", &write);
     let w = user_token(&s, &admin, "wes", &write);
 
     let first = json!({"layer": layer("state", "link-down r1:Ethernet1/1")});
+    let denied = call(&s, "POST", "/v1/drafts", Some(&first), Some(&reader));
+    assert_eq!(expect(denied, 403)["code"], "forbidden");
     let d = expect(call(&s, "POST", "/v1/drafts", Some(&first), Some(&a)), 201);
     let id = d["scenario"].as_str().unwrap().to_string();
     let twin = d["twin"]["id"].as_str().unwrap().to_string();
@@ -408,7 +411,7 @@ fn a_draft_is_private_to_its_user_and_a_promotion_needs_the_write_scope() {
         "POST",
         &format!("{path}/promote"),
         Some(&body),
-        Some(&a),
+        Some(&reader),
     );
     assert_eq!(expect(r, 403)["code"], "forbidden");
     let wd = expect(call(&s, "POST", "/v1/drafts", Some(&first), Some(&w)), 201);

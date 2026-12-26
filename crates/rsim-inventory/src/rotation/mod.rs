@@ -46,6 +46,7 @@ fn lost<T>(_: T) -> Fault {
 fn invalid(e: immutable::Error) -> Fault {
     match e {
         immutable::Error::Authority => Fault::Authority,
+        immutable::Error::Capacity => Fault::Limited,
         immutable::Error::Storage => Fault::ProviderUnavailable,
         immutable::Error::Limit => Fault::Oversize,
         _ => Fault::Integrity,

@@ -254,6 +254,7 @@ impl Recording {
             writer_epoch: lease.tuple().writer_epoch,
             inventory_version: self.version,
             time_ms,
+            history_days: rsim_inventory::DEFAULT_HISTORY_DAYS,
             max_capture_bytes: 8 << 20,
             rows_per_part: 256,
             rules,
