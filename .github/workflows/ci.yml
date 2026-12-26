@@ -260,6 +260,7 @@ jobs:
           ruby deploy/tests/security/pilot/claims.rb
           ruby deploy/tests/security/pilot/platform.rb
           python3 -B deploy/tests/security/compose/check.py
+          python3 -B deploy/tests/security/compose/dependencies.py
           python3 -B deploy/tests/security/pilot/copies_check.py
           bash deploy/tests/security/compose/tls.sh
 

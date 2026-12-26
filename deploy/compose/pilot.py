@@ -128,6 +128,65 @@ def selected(doc, role):
     return service["profiles"][:1]
 
 
+def service_ids(engine, project, role):
+    result = subprocess.run(
+        [engine, "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}",
+         "--filter", f"label=com.docker.compose.service={role}"],
+        capture_output=True, timeout=30, check=True)
+    return result.stdout.decode().split()
+
+
+def podman_service(project, name, service, *, dependency):
+    ids = service_ids("podman", project, name)
+    require(len(ids) == 1 and re.fullmatch(r"[a-f0-9]{64}", ids[0]), "expected one service")
+    result = subprocess.run(["podman", "container", "inspect", ids[0]],
+                            capture_output=True, timeout=30, check=True)
+    info, = json.loads(result.stdout)
+    config, state = info["Config"], info["State"]
+    labels = config["Labels"]
+    require(info["Id"] == ids[0] and labels["com.docker.compose.project"] == project
+            and labels["com.docker.compose.service"] == name and not info["RestartCount"]
+            and config["Image"] == service["image"] and config["User"] == service["user"]
+            and info["HostConfig"]["ReadonlyRootfs"] is True, "service identity")
+    mounts = {m["Destination"]: m for m in info["Mounts"]}
+    for expected in service["volumes"]:
+        mount = mounts[expected["target"]]
+        require(mount["Type"] == "bind" and mount["Source"] == expected["source"]
+                and mount["RW"] == (not expected["read_only"]), "service mount")
+    running = state["Running"] and state["Status"] == "running" and not state.get("Paused")
+    if dependency:
+        require(running and state["Health"]["Status"] == "healthy", "dependency not ready")
+    else:
+        completed = (name in {"stage", "migrator", "grant-admin", "backup", "rotation", "collector",
+                              "verifier", "restore", "key-release"} and state["Status"] in ("exited", "stopped")
+                     and state["ExitCode"] == 0 and not state.get("OOMKilled"))
+        require(running or completed, "service did not start")
+    return ids[0]
+
+
+def podman_dependencies(doc, project, starting):
+    # Some providers try to create and start dependencies even with
+    # --no-recreate. Only submit edges between the new launchers.
+    services = doc["services"]
+    checked = {}
+    for role in starting:
+        for name, policy in services[role].get("depends_on", {}).items():
+            if name in starting:
+                require((role, name) == ("verifier", "verify-api")
+                        and policy == {"condition": "service_started"}, "unexpected pair")
+            else:
+                require(name in ("postgres", "recovery-postgres", "verify-api")
+                        and policy == {"condition": "service_healthy"}, "unknown dependency")
+                checked[name] = podman_service(project, name, services[name], dependency=True)
+    # Keep one stable launch document across profiles. A different project
+    # hash can trigger provider teardown even with --no-recreate.
+    paired = set(starting) == {"verify-api", "verifier"}
+    for role in ROLES:
+        if not (role == "verifier" and paired):
+            services[role].pop("depends_on", None)
+    return checked
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=["docker", "podman"], required=True)
@@ -162,6 +221,12 @@ def main():
     if args.admission_seconds:
         for service in doc["services"].values():
             service.setdefault("environment", {})["RSIM_ADMISSION_WAIT_SECONDS"] = str(args.admission_seconds)
+    starting = ["verify-api", "verifier"] if args.paired_verification else [args.role]
+    if args.action == "up":
+        for role in starting:
+            require(not service_ids(args.engine, project, role), "role already exists")
+        if args.engine == "podman":
+            checked = podman_dependencies(doc, project, starting)
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as file:
         json.dump(doc, file)
         file.flush()
@@ -173,13 +238,13 @@ def main():
             json.dump(actual, sys.stdout)
             sys.stdout.write("\n")
         else:
-            for role in (["verify-api", "verifier"] if args.paired_verification else [args.role]):
-                found = subprocess.run(
-                    [args.engine, "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
-                     "--filter", f"label=com.docker.compose.service={role}"],
-                    capture_output=True, timeout=30, check=True)
-                require(not found.stdout.strip(), "role already exists")
             subprocess.run([*cmd, "up", "-d", "--no-recreate", args.role], check=True)
+            if args.engine == "podman":
+                for name, token in checked.items():
+                    require(podman_service(project, name, doc["services"][name], dependency=True) == token,
+                            "dependency changed during launch")
+                for role in starting:
+                    podman_service(project, role, doc["services"][role], dependency=False)
 
 
 if __name__ == "__main__":
