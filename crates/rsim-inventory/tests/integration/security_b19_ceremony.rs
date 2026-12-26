@@ -119,30 +119,38 @@ struct Browser<'a> {
     password: String,
     session: String,
 }
+pub(super) async fn access_call(
+    db: &Db,
+    journal: &mut Journal,
+    session: &str,
+    request: &Value,
+    expected: u64,
+) -> Value {
+    let mut wire = Encoder(Vec::new());
+    wire.record(70, 8);
+    wire.bytes(&[71; 32]);
+    wire.uint(20);
+    wire.bytes(ORIGIN.as_bytes());
+    wire.bytes(&serde_json::to_vec(request).unwrap());
+    wire.bytes(session.as_bytes());
+    wire.bytes(&[27; 32]);
+    let reply = channel::exchange(db, journal, &wire.0).await.unwrap();
+    let mut d = Decoder::new(&reply).unwrap();
+    d.record(71, 5).unwrap();
+    assert_eq!(d.fixed::<32>().unwrap(), [27; 32]);
+    assert_eq!(d.uint().unwrap(), expected);
+    let bytes = d.bytes(15000).unwrap();
+    d.finish().unwrap();
+    if expected != 200 {
+        assert!(bytes.is_empty());
+        return Value::Null;
+    }
+    serde_json::from_slice(bytes).unwrap()
+}
+
 impl Browser<'_> {
     async fn call(&mut self, request: &Value, expected: u64) -> Value {
-        let mut wire = Encoder(Vec::new());
-        wire.record(70, 8);
-        wire.bytes(&[71; 32]);
-        wire.uint(20);
-        wire.bytes(ORIGIN.as_bytes());
-        wire.bytes(&serde_json::to_vec(request).unwrap());
-        wire.bytes(self.session.as_bytes());
-        wire.bytes(&[27; 32]);
-        let reply = channel::exchange(self.db, &mut self.journal, &wire.0)
-            .await
-            .unwrap();
-        let mut d = Decoder::new(&reply).unwrap();
-        d.record(71, 5).unwrap();
-        assert_eq!(d.fixed::<32>().unwrap(), [27; 32]);
-        assert_eq!(d.uint().unwrap(), expected);
-        let bytes = d.bytes(15000).unwrap();
-        d.finish().unwrap();
-        if expected != 200 {
-            assert!(bytes.is_empty());
-            return Value::Null;
-        }
-        serde_json::from_slice(bytes).unwrap()
+        access_call(self.db, &mut self.journal, &self.session, request, expected).await
     }
     async fn provider(&mut self, request: Value, expected: u64) -> Value {
         let mut wire = Encoder(Vec::new());

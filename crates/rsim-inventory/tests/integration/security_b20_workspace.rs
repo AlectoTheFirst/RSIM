@@ -2,6 +2,7 @@
 use super::{
     security_b03_e01::{TestWatchdog, device},
     security_b09_e01::{key, provision, service},
+    security_b19_ceremony::access_call,
     tls_client,
 };
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -20,6 +21,7 @@ use rsim_store::{
     codec::{Generation, RegistryPage, Scope, WrappedGeneration, sha256},
     immutable::{self, Access, Trust},
 };
+use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio_postgres::Config;
 
@@ -177,18 +179,19 @@ async fn owner_and_one_use_release() {
         )
         .await
         .unwrap();
+    let issue = || Request {
+        service: "rsim_api",
+        instance: SERVER,
+        boot: InstanceId([8; 16]),
+        key: reader,
+        max_age: Duration::from_secs(60),
+    };
     let lease = acquire_lease(
         &authority,
         &journal,
         Arc::new(load()),
         Arc::new(TestWatchdog),
-        Request {
-            service: "rsim_api",
-            instance: SERVER,
-            boot: InstanceId([8; 16]),
-            key: reader,
-            max_age: Duration::from_secs(60),
-        },
+        issue(),
     )
     .await
     .unwrap();
@@ -265,26 +268,6 @@ async fn owner_and_one_use_release() {
         .finish(true)
         .await
         .unwrap();
-    let session_key = rsim_inventory::secret_hash(session.expose());
-    let config = auth("getConfigText").await.unwrap();
-    assert_eq!(config.consume_configuration().await, Err(Fault::Forbidden));
-    let target = config.target().resource(&lease);
-    // Stand in for the committed interactive approval. Exercise the exact
-    // session, publication and single-use semantics of the API role.
-    admin.execute("INSERT INTO identity_attempts(installation_id,attempt_id,purpose,source_digest,account_digest,
-        accepted,stamp,operation_digest,subject_id,presented,revision,consumed,release_target)
-        SELECT installation_id,decode(repeat('e1',16),'hex'),42,sha256($1),sha256($1),true,clock_timestamp(),
-        sha256($1),$1,$2,authorization_revision,true,$3 FROM installation",
-        &[&&subject[..],&session_key,&&target[..]]).await.unwrap();
-    config.consume_configuration().await.unwrap();
-    assert_eq!(config.consume_configuration().await, Err(Fault::Forbidden));
-    config
-        .release(200)
-        .await
-        .unwrap()
-        .finish(true)
-        .await
-        .unwrap();
     admin
         .batch_execute("UPDATE workspace_objects SET expires_at=now()-interval '1 second'")
         .await
@@ -302,5 +285,70 @@ async fn owner_and_one_use_release() {
         Err(Fault::Forbidden)
     ));
     read.release(200).await.unwrap().finish(true).await.unwrap();
+
+    let span = |lines: &str| {
+        QueryTarget::operation(
+            &Call {
+                operation: "getConfigText".to_owned(),
+                snapshot: Some("snapshot-2026-12-10-080000".to_owned()),
+                against: None,
+                arguments: serde_json::from_value(json!({
+                    "device":"r1", "section":"config", "lines":lines
+                }))
+                .unwrap(),
+            },
+            false,
+        )
+        .unwrap()
+    };
+    let config = installation::authorize_query(&api, &lease, Some(session.expose()), span("1-40"))
+        .await
+        .unwrap();
+    assert_eq!(config.consume_configuration().await, Err(Fault::Forbidden));
+    let target: String = config
+        .target()
+        .resource(&lease)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    config.interrupt().await.unwrap();
+
+    let mut proof = json!({"intent":{"operation":"unmask","target":target}});
+    let begin = access_call(&authority, &mut journal, session.expose(), &proof, 200).await;
+    assert_eq!(begin["password_required"], true);
+    assert_eq!(begin["approval"], false);
+    proof["password"] = json!(password);
+    proof["response"] = json!({"attempt":begin["attempt"]});
+    let approved = access_call(&authority, &mut journal, session.expose(), &proof, 200).await;
+    assert!(approved["handle"].is_string());
+    assert!(lease.check().is_err());
+
+    let renewed = acquire_lease(
+        &authority,
+        &journal,
+        Arc::new(load()),
+        Arc::new(TestWatchdog),
+        issue(),
+    )
+    .await
+    .unwrap();
+    let authorize =
+        |lines| installation::authorize_query(&api, &renewed, Some(session.expose()), span(lines));
+    let wrong = authorize("41-80").await.unwrap();
+    assert_eq!(wrong.consume_configuration().await, Err(Fault::Forbidden));
+    wrong.interrupt().await.unwrap();
+    let config = authorize("1-40").await.unwrap();
+    config.consume_configuration().await.unwrap();
+    assert_eq!(config.consume_configuration().await, Err(Fault::Forbidden));
+    config
+        .release(200)
+        .await
+        .unwrap()
+        .finish(true)
+        .await
+        .unwrap();
+    let repeat = authorize("1-40").await.unwrap();
+    assert_eq!(repeat.consume_configuration().await, Err(Fault::Forbidden));
+    repeat.interrupt().await.unwrap();
     assert_eq!(admin.query_one("SELECT count(*) FROM audit_reservations WHERE remaining<>0 AND operation_code in(123,124)",&[]).await.unwrap().get::<_,i64>(0),0);
 }

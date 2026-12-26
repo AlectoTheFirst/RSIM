@@ -305,13 +305,32 @@ async fn reserve(ctx: &mut Context, code: u16, transition: &Transition) -> Resul
         .map_err(audit_error)
 }
 
-async fn refused(ctx: &mut Context, receipt: &audit::Receipt) -> Result<()> {
-    let tx = bounded(&mut ctx.client).await?;
-    let outcome = audit::Outcome::new(audit::Kind::Failed, 403).map_err(audit_error)?;
-    audit::finish_action(tx, receipt.reservation().ok_or(Error::Integrity)?, &outcome)
-        .await
-        .map_err(audit_error)?;
-    Err(Error::Forbidden)
+// Roll back the eligibility check before synchronizing the journal. Both
+// executions check the same installation, deadline and audit reservation.
+async fn commit_conversion(
+    client: &mut Client,
+    journal: &mut Journal,
+    transition: Transition,
+    receipt: &audit::Receipt,
+    statement: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<()> {
+    let preview = bounded(client).await?;
+    let eligible = preview.query_one(statement, params).await.is_ok();
+    preview.rollback().await.map_err(lost)?;
+    if !eligible {
+        let tx = bounded(client).await?;
+        let outcome = audit::Outcome::new(audit::Kind::Failed, 403).map_err(audit_error)?;
+        audit::finish_action(tx, receipt.reservation().ok_or(Error::Integrity)?, &outcome)
+            .await
+            .map_err(audit_error)?;
+        return Err(Error::Forbidden);
+    }
+
+    journal.prepare(transition)?;
+    let tx = bounded(client).await?;
+    tx.query_one(statement, params).await.map_err(lost)?;
+    tx.commit().await.map_err(lost)
 }
 
 pub async fn apply(
@@ -348,8 +367,11 @@ pub async fn apply(
         }
         let transition = ctx.transition(code, actor, &[&digest, sig])?;
         let receipt = reserve(&mut ctx, code, &transition).await?;
-        let tx = bounded(&mut ctx.client).await?;
-        let applied=tx.query_one(
+        commit_conversion(
+            &mut ctx.client,
+            journal,
+            transition,
+            &receipt,
             "SELECT public.advance_conversion($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)",
             &[
                 &ctx.expected,
@@ -362,15 +384,7 @@ pub async fn apply(
                 &(order.expires as i64),
             ],
         )
-        .await;
-        if applied.is_err() {
-            tx.rollback().await.map_err(lost)?;
-            return refused(&mut ctx, &receipt).await;
-        }
-        // A refused SQL predicate must not strand an independent prepared
-        // entry. The transaction is still invisible and cannot commit first.
-        journal.prepare(transition)?;
-        tx.commit().await.map_err(lost)?;
+        .await?;
         return reconcile_identity(db, journal).await;
     }
     if before.state != State::Empty
@@ -420,30 +434,24 @@ pub async fn apply(
         change,
     };
     let receipt = reserve(&mut ctx, code, &transition).await?;
-    let tx = bounded(&mut ctx.client).await?;
-    let applied = tx
-        .query_one(
-            "SELECT public.promote_conversion($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)",
-            &[
-                &ctx.expected,
-                &&ctx.op.0[..],
-                &owner,
-                &packet,
-                &&digest[..],
-                &&change.0[..],
-                &&ctx.outcome[..],
-                &(order.expires as i64),
-            ],
-        )
-        .await;
-    if applied.is_err() {
-        tx.rollback().await.map_err(lost)?;
-        return refused(&mut ctx, &receipt).await;
-    }
-    // A refused SQL predicate must not strand an independent prepared
-    // entry. The transaction is still invisible and cannot commit first.
-    journal.prepare(transition)?;
-    tx.commit().await.map_err(lost)?;
+    commit_conversion(
+        &mut ctx.client,
+        journal,
+        transition,
+        &receipt,
+        "SELECT public.promote_conversion($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)",
+        &[
+            &ctx.expected,
+            &&ctx.op.0[..],
+            &owner,
+            &packet,
+            &&digest[..],
+            &&change.0[..],
+            &&ctx.outcome[..],
+            &(order.expires as i64),
+        ],
+    )
+    .await?;
     crate::publication::reconcile_publication(db, journal, transition).await?;
     Ok(())
 }

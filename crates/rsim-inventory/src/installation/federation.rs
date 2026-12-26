@@ -225,6 +225,7 @@ pub(super) async fn exchange(
         let transition = ctx.transition(code, actor, &[body, &verifier])?;
         if !preview {
             ctx.decision(code, actor, transition.change, None).await?;
+            journal.prepare(transition)?;
         }
         let tx = bounded(&mut ctx.client).await?;
         let result=tx.query_one(
@@ -241,7 +242,6 @@ pub(super) async fn exchange(
             if result.map_err(lost)?.try_get::<_, bool>(0).map_err(lost)? != allowed {
                 return Err(Error::Authority);
             }
-            journal.prepare(transition)?;
             tx.commit().await.map_err(lost)?;
         }
     }

@@ -684,6 +684,7 @@ impl Context {
         for preview in [true, false] {
             if !preview {
                 self.decision(code, actor, transition.change, None).await?;
+                journal.prepare(transition)?;
             }
             let tx = bounded(&mut self.client).await?;
             let result=tx.query_one(
@@ -698,7 +699,6 @@ impl Context {
                 }
             } else {
                 result.map_err(lost)?;
-                journal.prepare(transition)?;
                 tx.commit().await.map_err(lost)?;
             }
         }

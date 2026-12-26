@@ -622,20 +622,30 @@ impl<'a, 'p> Recovery<'a, 'p> {
             audit::Phase::Intent,
             0,
         )?;
-        let tx = bounded(&mut ctx.client).await?;
-        if let Some(keys) = factors {
-            tx.query_one(
-                "SELECT public.recover_factors($1::text::public.installation,$2,$3,$4)",
-                &[&ctx.expected, &&self.isolation[..], &&actor[..], &keys],
-            )
-            .await
-            .map_err(lost)?;
+        // Validate the factor set before preparing a permanent binding. The
+        // final transaction checks the same inputs again under the row lock.
+        for preview in [true, false] {
+            if !preview {
+                self.journal.prepare(transition)?;
+            }
+            let tx = bounded(&mut ctx.client).await?;
+            if let Some(keys) = &factors {
+                tx.query_one(
+                    "SELECT public.recover_factors($1::text::public.installation,$2,$3,$4)",
+                    &[&ctx.expected, &&self.isolation[..], &&actor[..], keys],
+                )
+                .await
+                .map_err(lost)?;
+            }
+            tx.query_one("SELECT public.recover_local($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[&ctx.expected,&&ctx.op.0[..],&&actor[..],&i32::from(code),&&self.isolation[..],
+                    &name,&password,&proof,&&self.owner[..],&allow_local,&&transition.change.0[..]]).await.map_err(lost)?;
+            if preview {
+                tx.rollback().await.map_err(lost)?;
+            } else {
+                tx.commit().await.map_err(lost)?;
+            }
         }
-        self.journal.prepare(transition)?;
-        tx.query_one("SELECT public.recover_local($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-            &[&ctx.expected,&&ctx.op.0[..],&&actor[..],&i32::from(code),&&self.isolation[..],
-                &name,&password,&proof,&&self.owner[..],&allow_local,&&transition.change.0[..]]).await.map_err(lost)?;
-        tx.commit().await.map_err(lost)?;
         reconcile_identity(self.db, self.journal).await?;
         self.record(
             &ctx,
