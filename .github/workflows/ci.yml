@@ -152,6 +152,8 @@ jobs:
           export RSIM_TEST_PILOT_ESTATE="$PWD/target/debug/examples/pilot_estate"
           cargo test --locked -p rsim-api --test integration pilot::client::renewal::uninterrupted_authenticated_reads_during_renewal -- --ignored --exact | tee "$RUNNER_TEMP/renewal-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/renewal-test.log"
+          cargo test --locked -p rsim-api --test integration pilot::client::relogin::stale_cookie_cannot_erase_the_new_login -- --ignored --exact | tee "$RUNNER_TEMP/relogin-test.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/relogin-test.log"
           cargo test --locked -p rsim-api --test integration pilot::authenticated_cycles -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/cycles-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/cycles-test.log"
           cargo test --locked -p rsim-api --lib recovery::tests::authenticated_restore -- --ignored | tee "$RUNNER_TEMP/verification-test.log"

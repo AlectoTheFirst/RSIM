@@ -10,7 +10,7 @@ fn field<'a>(input: &mut Decoder<'a>, limit: usize) -> Result<&'a str> {
 }
 
 pub async fn exchange(db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    exchange_with_approvals(db, journal, bytes, None).await
+    Box::pin(exchange_with_approvals(db, journal, bytes, None)).await
 }
 
 pub async fn exchange_with_approvals(
@@ -38,10 +38,12 @@ pub async fn exchange_with_approvals(
         return Err(Error::Forbidden);
     }
     if matches!(op, 20 | 21) {
+        // Allocate only the selected ceremony. Password and logout frames
+        // never need space for federation metadata or a WebAuthn exchange.
         let reply = if op == 21 && credential.is_empty() {
-            federation::exchange(db, journal, name, password.as_bytes()).await
+            Box::pin(federation::exchange(db, journal, name, password.as_bytes())).await
         } else if op == 20 {
-            access::exchange(
+            Box::pin(access::exchange(
                 db,
                 journal,
                 source,
@@ -49,7 +51,7 @@ pub async fn exchange_with_approvals(
                 credential,
                 password.as_bytes(),
                 approvals,
-            )
+            ))
             .await
         } else {
             return Err(Error::Forbidden);

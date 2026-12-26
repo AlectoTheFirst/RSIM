@@ -1,5 +1,7 @@
 //! Each request traverses the actual TLS listener, HTTP service and lease
 //! gate. The setup, login and logout calls cross the Unix identity channel.
+#[path = "relogin.rs"]
+mod relogin;
 #[path = "renewal.rs"]
 mod renewal;
 use super::*;

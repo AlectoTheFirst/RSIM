@@ -368,12 +368,7 @@ async fn dispatch<'pilot>(
         .await
     {
         Ok(reply) => reply,
-        Err(Fault::MissingIdentity)
-            if request.headers.contains_key("cookie")
-                && !request.headers.contains_key("authorization") =>
-        {
-            return Ok(crate::install::expired_cookie());
-        }
+        // A late refusal must never clear a newer session in this browser.
         Err(error) => return Ok(refusal(error)),
     };
     let response = match pending
@@ -436,7 +431,9 @@ async fn connection<'pilot>(
     }
     let handler = service_fn(|request| async move {
         gate.check()?;
-        let answer = dispatch(request, peer, service, gate).await?;
+        // Keep the largest installed operation out of every HTTP connection
+        // frame. Dropping this request still cancels it and its audit guard.
+        let answer = Box::pin(dispatch(request, peer, service, gate)).await?;
         gate.check()?;
         response(answer)
     });
@@ -456,6 +453,16 @@ async fn connection<'pilot>(
 
 /// Serve one TLS request and retain its audit reservation until shutdown.
 pub async fn query_exchange(
+    stream: TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    service: &PilotService,
+) -> io::Result<()> {
+    // TLS, HTTP and the completion guard must survive each suspension. Keep
+    // this per-connection state out of the caller's task and its parent.
+    Box::pin(serve_request(stream, tls, service)).await
+}
+
+async fn serve_request(
     stream: TcpStream,
     tls: Arc<rustls::ServerConfig>,
     service: &PilotService,

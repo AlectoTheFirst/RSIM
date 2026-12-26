@@ -136,15 +136,6 @@ fn response(status: u16, body: Vec<u8>) -> Response {
     }
 }
 
-pub(super) fn expired_cookie() -> Response {
-    let mut out = refusal(Fault::MissingIdentity);
-    out.headers.push((
-        "Set-Cookie".into(),
-        format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
-    ));
-    out
-}
-
 pub fn refusal(error: Fault) -> Response {
     let mut out = response(error.http_status(), br#"{"error":"unavailable"}"#.to_vec());
     if error == Fault::Limited {
@@ -448,19 +439,18 @@ impl Pilot {
                         .requirements()
                         .is_some_and(|r| r.operation == "runBatch") =>
                 {
-                    crate::twins::operations::batch(
+                    Box::pin(crate::twins::operations::batch(
                         twins,
                         &permit,
                         db,
                         credential,
                         req,
                         &mut members,
-                    )
+                    ))
                     .await
                     .map(|answer| (serde_json::to_vec(&answer.value), output, None))
                 }
-                QueryAction::Operation => twins
-                    .operation(&permit, req, &self.recipients)
+                QueryAction::Operation => Box::pin(twins.operation(&permit, req, &self.recipients))
                     .await
                     .map(|answer| (serde_json::to_vec(&answer.value), output, answer.reference)),
                 QueryAction::Status => twins

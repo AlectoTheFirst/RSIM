@@ -271,6 +271,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "backup_retention",
         include_str!("../migrations/0051_backup_retention.sql"),
     ),
+    (
+        52,
+        "interactive_login",
+        include_str!("../migrations/0052_interactive_login.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

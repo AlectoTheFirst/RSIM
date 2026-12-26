@@ -607,7 +607,10 @@ impl Context {
         let tx = bounded(&mut self.client).await?;
         let row=tx.query_one("SELECT * FROM public.access_attempt($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9)",
             &[&self.expected,&&self.op.0[..],&i32::from(code),&&source.0[..],&name,&session,&&target[..],&site,&finishing])
-            .await.map_err(lost)?;
+            .await.map_err(|e| match e.code().map(|code| code.code()) {
+                Some("P5211") => Error::Forbidden,
+                _ => lost(e),
+            })?;
         tx.commit().await.map_err(lost)?;
         let attempt = Attempt {
             status: row.try_get(0).map_err(lost)?,
@@ -731,12 +734,16 @@ pub(super) async fn exchange(
     if !matches!(ctx.before.state, State::Serving | State::Empty) {
         return Err(Error::Forbidden);
     }
-    let ticket = if code == 31 && session.is_empty() {
+    // A data response cannot clear a cookie because a newer sign-in may
+    // have happened since the request. Bind a stale cookie to both phases
+    // of fresh login. The primary rejects any still-active credential.
+    let ticket = if session.is_empty() {
+        if code != 31 {
+            return Err(Error::Forbidden);
+        }
         None
-    } else if code != 31 {
-        Some(hash(&[Secret::from_session(session)?.expose().as_bytes()]))
     } else {
-        return Err(Error::Forbidden);
+        Some(hash(&[Secret::from_session(session)?.expose().as_bytes()]))
     };
     if let Some(answer) = &req.response {
         ctx.op = OperationId(

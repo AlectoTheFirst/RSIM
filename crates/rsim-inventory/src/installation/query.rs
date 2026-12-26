@@ -449,12 +449,14 @@ impl QueryPermit {
             self.record(Kind::Interrupted, 0).await?;
             return Err(e);
         }
-        Ok(Release(self))
+        Ok(Release(Box::new(self)))
     }
 }
 
+// The releasing task owns the full authorization and connection state until
+// the final write. Keep a single owner while moving it through TLS and batches.
 #[must_use]
-pub struct Release(QueryPermit);
+pub struct Release(Box<QueryPermit>);
 impl Release {
     pub fn check(&self) -> Result<()> {
         self.0.check()
