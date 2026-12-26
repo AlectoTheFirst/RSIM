@@ -12,7 +12,7 @@ This candidate changes the installed API, clients, identity system, device trust
 
 ## Prepare the release
 
-Build the UI and all packages from one immutable commit. Check the dependency report produced by `bash deploy/release/dependencies.sh` in the Linux build environment. Match tool names, role digests, lockfiles, client contract and chart versions. Verify release checksums against an independently approved record. Keep the owner package separate.
+Build the UI and all packages from one immutable commit. Check the dependency report produced by `bash deploy/release/dependencies.sh` in the Linux build environment. Match tool names, role digests, lockfiles, client contract and chart versions. Check the image lock and all three tool archives against the independently approved SHA256SUMS for that build. The image workflow includes these files in the installed-tools artifact. A tagged release also lists its charts and deployment archives. Keep the owner package separate.
 
 The recovery archive contains the offline verifier, alarm evaluator, inventory instructions, product guides, pilot procedures and release targets. Supply sealed site records and the site checklist independently. Follow the [offline kit instructions](../recovery/README.md). Check each profile on a clean replacement, including an independently verified permanent administrator and a second backup. A kit inventory by itself cannot demonstrate recoverability.
 
