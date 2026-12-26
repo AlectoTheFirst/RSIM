@@ -1,7 +1,7 @@
 // Masked spans are the default. Explicit unmasking pins all pages to the
 // exact authorized section list, including when the view started at store.
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
-import { ApiProblem, allRows, getConfigText, getSourceLines, listConfigSections } from "../api/client";
+import { ApiProblem, CONFIG_PAGE, allRows, getConfigText, getSourceLines, listConfigSections } from "../api/client";
 import { hasScope, problemText } from "../auth/model";
 import { UserContext } from "../auth/user";
 import { type ConfigFileSpans, type ConfigLine, chunkSpanRanges, extractConfigFiles, sectionFiles } from "./sources";
@@ -72,13 +72,25 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   /** Each line of the section `f`, page after page, while the read `id` is the newest read. A page of another file than the file of `f` is a failed read. */
   const sectionLines = async (f: ConfigFileSpans, id: number): Promise<ConfigLine[]> => {
     const out: ConfigLine[] = [];
+    const total = f.ranges[0]?.[1] ?? 0;
     let first: number | null = 1;
     while (first !== null && id === read.current) {
       const page = await getConfigText(pinned.current, device.trim(), f.section, first);
-      if (page.file !== f.file) throw new Error(`${f.section} changed during the read`);
-      for (const l of page.lines) out.push({ number: l.number, text: l.text });
-      const next: number | null = page.next_line ?? null;
-      first = next !== null && next > first ? next : null;
+      // A replacement edit must never use a prefix, a hole, or a duplicated
+      // page as the complete file. Compare against the pinned section list.
+      const end: number = Math.min(total, first + CONFIG_PAGE - 1);
+      const next: number | null = end < total ? end + 1 : null;
+      if (page.file !== f.file || page.total_lines !== total || page.lines.length !== end - first + 1 ||
+          (page.next_line ?? null) !== next) {
+        throw new Error(`${f.section} changed during the read`);
+      }
+      for (const line of page.lines) {
+        if (line?.number !== out.length + 1 || typeof line.text !== "string") {
+          throw new Error(`${f.section} changed during the read`);
+        }
+        out.push({ number: line.number, text: line.text });
+      }
+      first = next;
     }
     return out;
   };
@@ -86,6 +98,9 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   const loadFileLines = async (f: ConfigFileSpans, id: number) => {
     setBusy(true);
     setError(null);
+    setLines([]);
+    setWhole(false);
+    setTruncated(false);
     try {
       const got = full ? { lines: await sectionLines(f, id), truncated: false } : await spanLines(f);
       if (id !== read.current) return;
@@ -125,6 +140,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
     setError(null);
     setLines([]);
     setWhole(false);
+    setTruncated(false);
     try {
       pinned.current = "";
       const found = await readFiles(id);

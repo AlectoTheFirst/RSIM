@@ -85,20 +85,26 @@ export async function exchange(path: Endpoint, body?: unknown, establishing = fa
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: "error", cache: "no-store", referrerPolicy: "no-referrer", signal: signal(),
     });
+  } catch {
     current(id);
-    if (!r.ok) {
-      if (data && !establishing && [401, 403].includes(r.status)) return expired();
-      throw failure(r.status, r.headers.get("retry-after"));
-    }
-    if (r.redirected || r.headers.get("cache-control") !== "no-store" ||
-        (r.status !== 204 && r.headers.get("content-type") !== "application/json")) return expired();
-    bytes = await r.arrayBuffer();
-    current(id);
-  } catch (e) {
-    current(id);
-    if (e instanceof ApiProblem) throw e;
     throw failure(503, null);
   }
+  current(id);
+  // An old request is cancelled above. A refusal of the current request
+  // clears the session and still reports its safe HTTP error to the caller.
+  if (!r.ok) {
+    if (data && !establishing && [401, 403].includes(r.status)) invalidate();
+    throw failure(r.status, r.headers.get("retry-after"));
+  }
+  if (r.redirected || r.headers.get("cache-control") !== "no-store" ||
+      (r.status !== 204 && r.headers.get("content-type") !== "application/json")) return expired();
+  try {
+    bytes = await r.arrayBuffer();
+  } catch {
+    current(id);
+    throw failure(503, null);
+  }
+  current(id);
   if (data) {
     const next = r.headers.get("x-rsim-context");
     if (r.status !== 200 || !next || !/^[a-f0-9]{32}$/.test(next) || (context && next !== context)) return expired();

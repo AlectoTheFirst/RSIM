@@ -32,9 +32,13 @@ export function proposal(pin:CurrentPin, raw:string): Json {
   return Object.fromEntries([...fields,"device","approver"].map(k=>[k,p[k]]));
 }
 
+/** An accepted dispatch returns both its job handle and the digest of the request. */
+export function queuedReceipt(value: Json) {
+  if (value?.queued !== true || !digest(value.job, 32) || !digest(value.request)) return unavailable();
+  return { job: value.job, request: value.request };
+}
+
 export function confirmation(value: Json, target: unknown) {
-  if (value?.queued !== true || !digest(value.job,32) || !digest(value.request) || !digest(target)) {
-    return unavailable();
-  }
-  return {operation:"confirm_pin", job:value.job, request:value.request, target} as const;
+  if (!digest(target)) return unavailable();
+  return { operation: "confirm_pin", ...queuedReceipt(value), target } as const;
 }

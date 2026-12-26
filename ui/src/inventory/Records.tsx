@@ -190,7 +190,7 @@ export function DevicePanel(props: {
           </button>
           {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
           {showsReplacePin(props.canReplacePin ?? true, props.pin) ? <ReplacePinButton key={stored.name} device={stored.name} pin={props.pin!} refuse={props.refuse} /> : null}
-          {showsImportSites(canWrite, props.resolved) ? <ImportSitesButton device={stored.name} refuse={props.refuse} /> : null}
+          {showsImportSites(canWrite, canCollect, props.resolved) ? <ImportSitesButton device={stored.name} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton

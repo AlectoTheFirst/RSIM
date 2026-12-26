@@ -1,7 +1,8 @@
 // The Inventory page as data, on a hand-built inventory with documentation
 // addresses.
-import { afterEach, describe, expect, it } from "vitest";
-import { ignoreDevice, listIgnoredDevices, stopIgnoringDevice } from "../src/api/client";
+import { describe, expect, it } from "vitest";
+import { browser, json } from "./installedBrowser";
+import { getInventory, ignoreDevice, listIgnoredDevices, stopIgnoringDevice } from "../src/api/client";
 import {
   type Inventory,
   type ResolvedDevice,
@@ -281,37 +282,51 @@ describe("devices seen by the twin", () => {
 });
 
 describe("the calls of Ignore and Stop ignoring", () => {
-  const real = globalThis.fetch;
-  /** The method and the path of each request. */
-  let sent: string[] = [];
-  const answer = (body: unknown) => {
-    sent = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      sent.push(`${init?.method ?? "GET"} ${String(input)}`);
-      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-    }) as typeof fetch;
-  };
-  afterEach(() => {
-    globalThis.fetch = real;
+  async function inventory(version: number) {
+    const api = browser();
+    await api.authenticate(["getInventory", "ignoreDevice", "stopIgnoringDevice", "listIgnoredDevices"],
+      ["rsim.inventory.read", "rsim.inventory.write"]);
+    api.reply(json({ version }));
+    expect((await getInventory()).version).toBe(version);
+    expect(api.calls()).toEqual([{ operation: "getInventory", arguments: {} }]);
+    return api;
+  }
+
+  it("uses the observed inventory version when ignoring a device and advances it for the next edit", async () => {
+    const api = await inventory(7);
+    api.reply(json({ version: 8 }), json({ version: 9 }));
+    await expect(ignoreDevice("ap:7")).resolves.toBe(8);
+    await expect(ignoreDevice("ap-8")).resolves.toBe(9);
+    expect(api.calls().slice(1)).toEqual([
+      { operation: "ignoreDevice", arguments: { name: "ap:7", version: 7, value: {} } },
+      { operation: "ignoreDevice", arguments: { name: "ap-8", version: 8, value: {} } },
+    ]);
   });
 
-  it("puts the name of the device and gives the inventory version", async () => {
-    answer({ version: 8 });
-    await expect(ignoreDevice("ap 7")).resolves.toBe(8);
-    expect(sent).toEqual(["PUT /v1/inventory/ignored-devices/ap%207"]);
-  });
-
-  it("deletes the name of the device and gives the inventory version", async () => {
-    answer({ version: 9 });
+  it("stops ignoring the named device at the expected version and returns the new revision", async () => {
+    const api = await inventory(8);
+    api.reply(json({ version: 9 }));
     await expect(stopIgnoringDevice("ap-7")).resolves.toBe(9);
-    expect(sent).toEqual(["DELETE /v1/inventory/ignored-devices/ap-7"]);
+    expect(api.calls().slice(1)).toEqual([{ operation: "stopIgnoringDevice", arguments: { name: "ap-7", version: 8 } }]);
   });
 
-  it("reads the ignored devices", async () => {
-    const devices = [{ name: "ap-7", actor: "ana", at: "2026-12-10T08:15:30.123456Z" }];
-    answer({ version: 8, devices });
+  it("reads the ignored devices with their actors and timestamps", async () => {
+    const api = await inventory(8);
+    const devices = [{ name: "ap-7", actor: "01".repeat(16), at: "2026-12-10T08:15:30.123456Z" }];
+    api.reply(json({ version: 8, devices }));
     await expect(listIgnoredDevices()).resolves.toEqual(devices);
-    expect(sent).toEqual(["GET /v1/inventory/ignored-devices"]);
+    expect(api.calls().slice(1)).toEqual([{ operation: "listIgnoredDevices", arguments: {} }]);
+  });
+
+  it("requires a loaded revision and never retries a refused edit against a newer one", async () => {
+    const api = browser();
+    await api.authenticate(["getInventory", "ignoreDevice"], ["rsim.inventory.read", "rsim.inventory.write"]);
+    await expect(ignoreDevice("ap-7")).rejects.toMatchObject({ status: 403 });
+    expect(api.calls()).toEqual([]);
+    api.reply(json({ version: 12 }), json({ version: 13, detail: "version changed" }, 403));
+    await getInventory();
+    await expect(ignoreDevice("ap-7")).rejects.toMatchObject({ status: 403, detail: "Access unavailable." });
+    expect(api.calls().slice(1)).toEqual([{ operation: "ignoreDevice", arguments: { name: "ap-7", version: 12, value: {} } }]);
   });
 });
 

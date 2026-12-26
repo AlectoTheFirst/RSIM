@@ -2,62 +2,39 @@
 // state of the config dialog and of the facts of the device panel after it.
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { browser, json, unavailable } from "./installedBrowser";
 import { listTwins } from "../src/api/client";
 import { type PanelFacts, useDeviceFacts } from "../src/topology/panelFacts";
 import { type ConfigRead, useConfigRead } from "../src/whatif/configRead";
 import { configBody } from "../src/whatif/sources";
 
-const real = globalThis.fetch;
-/** The path of each request, in the order of the requests. */
-let sent: string[] = [];
-
-/** An answer of an ingress: an HTML body and no reason phrase. */
-const html = (status: number) => () => new Response(`<html><body>${status}</body></html>`, { status, headers: { "content-type": "text/html" } });
-
-const json = (body: unknown, status = 200, statusText = "") => () =>
-  new Response(JSON.stringify(body), { status, statusText, headers: { "content-type": "application/json" } });
-
-/** Answers each request with the answer of the first key that its path holds. */
-function serve(routes: Record<string, () => Response>) {
-  sent = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const path = String(input);
-    sent.push(path);
-    const key = Object.keys(routes).find((k) => path.includes(k));
-    if (!key) throw new Error(`no answer for ${path}`);
-    return routes[key]!();
-  }) as typeof fetch;
-}
-
-// A container that holds a component that renders no element.
+let api: ReturnType<typeof browser>;
+const html = (status: number) => new Response("<html>Private diagnostics</html>", {
+  status, headers: { "content-type": "text/html" },
+});
 const container = { childNodes: [] } as unknown as HTMLElement;
-
+beforeEach(async () => {
+  api = browser();
+  await api.authenticate(["listTopologies", "queryTable", "getSourceLines"],
+    ["rsim.twin.query", "rsim.twin.tables", "rsim.twin.sources"]);
+});
 afterEach(async () => {
   await act(() => render(null, container));
-  globalThis.fetch = real;
 });
 
-describe("the problem of an answer with no JSON problem", () => {
-  it("has the text HTTP 504 for an answer with no JSON body and no reason phrase", async () => {
-    serve({ "/v1/twins": html(504) });
-    await expect(listTwins()).rejects.toMatchObject({ status: 504, code: "", detail: "HTTP 504", title: "HTTP 504", message: "HTTP 504" });
-    expect(sent).toEqual(["/v1/twins"]);
-  });
-
-  it("has the text of the status for a JSON body with no detail and no title", async () => {
-    serve({ "/v1/twins": json({ message: "upstream timeout" }, 502) });
-    await expect(listTwins()).rejects.toMatchObject({ status: 502, code: "", detail: "HTTP 502", title: "HTTP 502" });
-  });
-
-  it("has the reason phrase of an answer that has one", async () => {
-    serve({ "/v1/twins": () => new Response("", { status: 504, statusText: "Gateway Timeout" }) });
-    await expect(listTwins()).rejects.toMatchObject({ status: 504, detail: "Gateway Timeout", title: "Gateway Timeout" });
-  });
-
-  it("is not the text of a JSON problem with a detail", async () => {
-    serve({ "/v1/twins": json({ code: "no_such_twin", title: "No such twin", detail: "the twin store does not exist" }, 404) });
-    await expect(listTwins()).rejects.toMatchObject({ status: 404, code: "no_such_twin", detail: "the twin store does not exist", title: "No such twin" });
+describe("public errors for failed views", () => {
+  it.each([
+    ["an HTML page with no reason phrase", () => html(504), 504],
+    ["a JSON body with no title or detail", () => json({ message: "upstream timeout" }, 502), 502],
+    ["an arbitrary reason phrase", () => new Response("", { status: 504, statusText: "Private gateway" }), 504],
+    ["a JSON error with internal details", () => json({ code: "no_such_twin", title: "No such twin", detail: "private name" }, 404), 404],
+  ] as const)("keeps the HTTP status but hides %s", async (_description, response, status) => {
+    api.reply(response());
+    await expect(listTwins()).rejects.toMatchObject({
+      status, code: "unavailable", detail: unavailable, title: unavailable, message: unavailable,
+    });
+    expect(api.calls()).toEqual([{ operation: "listTopologies", arguments: {} }]);
   });
 });
 
@@ -104,49 +81,59 @@ describe("the read of the config dialog", () => {
     },
   };
 
-  it("shows the problem of a failed read of the table functions, and not the mark of a device with no config text", async () => {
-    serve({ "/tables/functions/rows": html(504) });
+  const functions = {
+    operation: "queryTable",
+    arguments: { table: "functions", columns: ["provenance"], filters: { device: ["r1"] }, limit: 1000 },
+  };
+  const lines = { operation: "getSourceLines", arguments: { file: "r1/config@abc", lines: "1-41" } };
+
+  it("distinguishes a failed functions read from an empty configuration", async () => {
+    api.reply(html(504));
     await settle();
-    expect(read.error).toBe("HTTP 504");
+    expect(read.error).toBe(unavailable);
     expect(body()).toBe("problem");
     expect(read.files).toEqual([]);
-    expect(sent).toEqual(["/v1/twins/store/tables/functions/rows?device=r1&columns=provenance&limit=1000"]);
+    expect(api.calls()).toEqual([functions]);
   });
 
-  it("shows the problem of a failed read of the lines", async () => {
-    serve({ "/tables/functions/rows": json(SPANS), "/sources": html(502) });
+  it("retains the selected file but no lines when the source request fails", async () => {
+    api.reply(json(SPANS), html(502));
     await settle();
-    expect(read.error).toBe("HTTP 502");
+    expect(read.error).toBe(unavailable);
     expect(body()).toBe("problem");
     expect(read.selectedFile).toBe("r1/config@abc");
+    expect(read.lines).toEqual([]);
+    expect(api.calls()).toEqual([functions, lines]);
   });
 
-  it("shows the mark of a device with no config text after an answer with no text span", async () => {
-    serve({ "/tables/functions/rows": json({ columns: ["provenance"], rows: [[["r1/routes#row:1"]]] }) });
+  it("shows no text for a successful answer without a text span", async () => {
+    api.reply(json({ columns: ["provenance"], rows: [[["r1/routes#row:1"]]] }));
     await settle();
     expect(read.error).toBeNull();
     expect(body()).toBe("no-text");
+    expect(api.calls()).toEqual([functions]);
   });
 
-  it("shows the lines of the first file", async () => {
-    serve({ "/tables/functions/rows": json(SPANS), "/sources": json(LINES) });
+  it("shows the lines from the requested range of the first file", async () => {
+    api.reply(json(SPANS), json(LINES));
     await settle();
     expect(read.error).toBeNull();
     expect(body()).toBe("lines");
     expect(read.lines).toEqual(LINES.source.lines);
-    expect(read.files?.map((f) => f.section)).toEqual(["config"]);
-    expect(sent[1]).toBe(`/v1/twins/store/sources?file=${encodeURIComponent("r1/config@abc")}&lines=1-41`);
+    expect(read.files?.map(f => f.section)).toEqual(["config"]);
+    expect(api.calls()).toEqual([functions, lines]);
   });
 
-  it("reads again after a failed read, and then shows the lines", async () => {
-    serve({ "/tables/functions/rows": html(504) });
+  it("reads again on explicit reload after a failure and then shows the lines", async () => {
+    api.reply(html(504), json(SPANS), json(LINES));
     await settle();
     expect(body()).toBe("problem");
-    serve({ "/tables/functions/rows": json(SPANS), "/sources": json(LINES) });
+    expect(api.calls()).toEqual([functions]);
     await act(() => read.reload());
     await vi.waitFor(() => expect(read.busy).toBe(false));
     expect(read.error).toBeNull();
     expect(body()).toBe("lines");
+    expect(api.calls()).toEqual([functions, functions, lines]);
   });
 });
 
@@ -158,37 +145,44 @@ describe("the facts of the device panel", () => {
   }
 
   const show = (device: string) => act(() => render(h(Probe, { twin: "store", device }), container));
+  const request = (device: string) => ({
+    operation: "queryTable", arguments: { table: "devices", filters: { device: [device] }, limit: 1 },
+  });
 
-  it("have the problem of a failed read", async () => {
-    serve({ "/tables/devices/rows": html(504) });
+  it("moves from loading to a safe error after a failed read", async () => {
+    api.reply(html(504));
     await show("r1");
     expect(facts).toEqual({ list: null, problem: null });
-    await vi.waitFor(() => expect(facts.problem).toBe("HTTP 504"));
+    await vi.waitFor(() => expect(facts.problem).toBe(unavailable));
     expect(facts.list).toBeNull();
-    expect(sent).toEqual(["/v1/twins/store/tables/devices/rows?device=r1&limit=1"]);
+    expect(api.calls()).toEqual([request("r1")]);
   });
 
-  it("have the detail of a JSON problem of a failed read", async () => {
-    serve({ "/tables/devices/rows": json({ code: "no_such_twin", title: "No such twin", detail: "the twin store does not exist" }, 404) });
+  it("keeps a JSON refusal private", async () => {
+    api.reply(json({ code: "no_such_twin", title: "No such twin", detail: "the twin store does not exist" }, 404));
     await show("r1");
-    await vi.waitFor(() => expect(facts.problem).toBe("the twin store does not exist"));
+    await vi.waitFor(() => expect(facts.problem).toBe(unavailable));
+    expect(facts.list).toBeNull();
+    expect(api.calls()).toEqual([request("r1")]);
   });
 
-  it("have the facts of the row and no problem", async () => {
-    serve({ "/tables/devices/rows": json({ columns: ["device", "vendor"], rows: [["r1", "nxos"]] }) });
+  it("has the facts of the row and no problem", async () => {
+    api.reply(json({ columns: ["device", "vendor"], rows: [["r1", "nxos"]] }));
     await show("r1");
     await vi.waitFor(() => expect(facts.list).not.toBeNull());
     expect(facts.problem).toBeNull();
     expect(facts.list![0]).toEqual({ fact: "vendor", value: "nxos", reason: null });
+    expect(api.calls()).toEqual([request("r1")]);
   });
 
-  it("do not have the problem of the read of the device before it", async () => {
-    serve({ "/tables/devices/rows?device=r1": html(504), "/tables/devices/rows?device=r2": json({ columns: ["device", "vendor"], rows: [["r2", "nxos"]] }) });
+  it("clears the previous device's error before the next row arrives", async () => {
+    api.reply(html(504), json({ columns: ["device", "vendor"], rows: [["r2", "nxos"]] }));
     await show("r1");
-    await vi.waitFor(() => expect(facts.problem).toBe("HTTP 504"));
+    await vi.waitFor(() => expect(facts.problem).toBe(unavailable));
     await show("r2");
     expect(facts).toEqual({ list: null, problem: null });
     await vi.waitFor(() => expect(facts.list).not.toBeNull());
     expect(facts.problem).toBeNull();
+    expect(api.calls()).toEqual([request("r1"), request("r2")]);
   });
 });

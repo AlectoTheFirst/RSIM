@@ -2,7 +2,7 @@
 import { ApiProblem, keep, recall, unavailable } from "./session";
 import { send as installed } from "./request";
 import { access } from "./access";
-import { confirmation, currentPin, proposal } from "./pins";
+import { confirmation, currentPin, proposal, queuedReceipt } from "./pins";
 import type { CurrentPin } from "../inventory/model";
 export { ApiProblem, identify as getMe, onUnauthorized } from "./session";
 export { signOut, signIn, setUp } from "./access";
@@ -562,8 +562,7 @@ export const putCollection = (c: Collection) => put("/v1/inventory/collection", 
 /** Requests a collection now; the answer is the requested devices. */
 async function collect(path: string): Promise<string[]> {
   const r = await send(path, { method: "POST", headers: { accept: "application/json" } });
-  const result = await r.json();
-  if (result.queued !== true) return unavailable();
+  queuedReceipt(await r.json());
   return [decodeURIComponent(path.split("/").at(-2)!)];
 }
 /** Queue one staged candidate and return the request for the second administrator. */
@@ -579,7 +578,7 @@ export async function replacePin(name: string, pin?: SshPin, reviewed = "") {
 /** Requests a site import of a device; the answer is the device. */
 export async function importSites(name: string): Promise<string> {
   const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/import-sites`, { method: "POST" });
-  if ((await r.json()).queued !== true) return unavailable();
+  queuedReceipt(await r.json());
   return name;
 }
 
