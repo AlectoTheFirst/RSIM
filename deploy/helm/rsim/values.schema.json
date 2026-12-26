@@ -4,13 +4,14 @@
   "additionalProperties": false,
   "required": [
     "operation", "zone", "installation", "profile", "collector", "webhook", "devices",
-    "images", "storage", "evidence", "database", "authority", "resources", "jobDeadlineSeconds"
+    "images", "storage", "evidence", "database", "resources", "jobDeadlineSeconds"
   ],
   "properties": {
     "networkPolicy": { "enum": ["chart", "platform"] },
     "admissionWaitSeconds": { "type": "integer", "minimum": 1, "maximum": 120 },
     "pilot": { "type": "boolean" },
-    "operation": { "enum": ["serve", "api", "audit", "collect", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
+    "installed": { "type": "boolean" },
+    "operation": { "enum": ["serve", "stage", "api", "audit", "collect", "migrator", "grant-admin", "backup", "git", "prune", "rotation", "demo-seed", "key-release", "restore", "verify", "converter"] },
     "zone": { "enum": ["live", "recovery", "conversion"] },
     "installation": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,20}[a-z0-9]$" },
     "profile": { "enum": ["standard", "development", "demo"] },
@@ -32,7 +33,7 @@
       "type": "object",
       "additionalProperties": false,
       "patternProperties": {
-        "^(api|collector|audit|webhook|migrator|grant-admin|backup|git|prune|rotation|demo-seed|key-release|restore|verify-api|verifier|converter)$": {
+        "^(stage|api|collector|audit|webhook|migrator|grant-admin|backup|git|prune|rotation|demo-seed|key-release|restore|verify-api|verifier|converter)$": {
           "type": "string",
           "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
         }

@@ -78,6 +78,7 @@ jobs:
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
             helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
           done
+          python3 -B deploy/tests/security/installed.py
 
   images:
     needs: verify
@@ -85,9 +86,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    outputs:
-      rsim_digest: ${{ steps.push.outputs.rsim_digest }}
-      rsim_collect_digest: ${{ steps.push.outputs.rsim_collect_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,32 +95,19 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Build and push the images
-        id: push
         env:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "| Image | Tags | Digest |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          for target in rsim rsim-collect; do
-            sha_ref="ghcr.io/$owner/$target:$GITHUB_SHA"
-            tag_ref="ghcr.io/$owner/$target:$TAG"
-            docker buildx build -f Containerfile --target "$target" --platform linux/amd64 \
-              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --label "org.opencontainers.image.version=$VERSION" \
-              --push -t "$sha_ref" -t "$tag_ref" .
-            digest=$(docker buildx imagetools inspect "$tag_ref" --format '{{.Manifest.Digest}}')
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Unexpected digest for $tag_ref: $digest" >&2
-              exit 1
-            fi
-            key="${target//-/_}_digest"
-            echo "$key=$digest" >> "$GITHUB_OUTPUT"
-            echo "| $target | \`$tag_ref\`, \`$sha_ref\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
-          done
+          docker buildx create --name rsim-builder --driver docker-container --use
+          python3 -B deploy/release/build.py release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-tools
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
       - name: Log out of the registry
         if: always()
         run: docker logout ghcr.io
@@ -136,59 +121,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Package the Helm chart and compute checksums
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installed-tools
+          path: ${{ runner.temp }}/dist
+      - name: Package the charts and deployment files
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/dist"
-          helm package deploy/helm/rsim --destination "$RUNNER_TEMP/dist"
-          archive="rsim-${VERSION}.tgz"
-          if [ ! -f "$RUNNER_TEMP/dist/$archive" ]; then
-            echo "Expected chart archive $archive was not created" >&2
-            exit 1
-          fi
-          (
-            cd "$RUNNER_TEMP/dist"
-            sha256sum "$archive" > SHA256SUMS
-          )
+          dist="$RUNNER_TEMP/dist"
+          for chart in rsim rsim-database; do
+            helm package "deploy/helm/$chart" --destination "$dist"
+            test -s "$dist/$chart-${VERSION}.tgz"
+          done
+          tar -czf "$dist/rsim-compose-$VERSION.tar.gz" compose.yaml compose.pilot.yaml \
+            deploy/compose/*.py deploy/compose/*.hba deploy/compose/README.md \
+            deploy/release/targets.json deploy/tests/security/compose/*.hba \
+            deploy/tests/security/compose/postgresql.conf
+          cd "$dist"
+          test -s images.lock.json
+          sha256sum -- *.tar.gz *.tgz images.lock.json > SHA256SUMS
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
-          RSIM_DIGEST: ${{ needs.images.outputs.rsim_digest }}
-          RSIM_COLLECT_DIGEST: ${{ needs.images.outputs.rsim_collect_digest }}
         run: |
           set -euo pipefail
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          archive="$RUNNER_TEMP/dist/rsim-${VERSION}.tgz"
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat <<EOF > "$notes"
-          ### Container images
-
-          | Image | Tag | Digest |
-          |---|---|---|
-          | \`rsim\` | \`ghcr.io/${owner}/rsim:${TAG}\` | \`${RSIM_DIGEST}\` |
-          | \`rsim-collect\` | \`ghcr.io/${owner}/rsim-collect:${TAG}\` | \`${RSIM_COLLECT_DIGEST}\` |
-
-          Each image is also tagged with the commit \`${GITHUB_SHA}\`.
-
-          ### Helm chart
-
-          The chart archive \`rsim-${VERSION}.tgz\` and \`SHA256SUMS\` are attached to this release.
-          EOF
-          args=(
-            "$TAG"
-            "$archive"
-            "$RUNNER_TEMP/dist/SHA256SUMS"
-            --title "$TAG"
-            --verify-tag
-            --notes "$(cat "$notes")"
-            --generate-notes
-          )
-          if [ "$PRERELEASE" = "true" ]; then
+          cd "$RUNNER_TEMP/dist"
+          args=("$TAG" *.tar.gz *.tgz images.lock.json SHA256SUMS --verify-tag --title "$TAG"
+                --notes "Use the per-role pins in images.lock.json with the matching charts or Compose bundle. Keep the offline owner tools separate. Verify all archives against SHA256SUMS." --generate-notes)
+          if [ "$PRERELEASE" = true ]; then
             args+=(--prerelease)
           fi
           gh release create "${args[@]}"

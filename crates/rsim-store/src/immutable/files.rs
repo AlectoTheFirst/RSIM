@@ -201,6 +201,18 @@ impl Store {
         self.read_pair(&|| access.check(), reference, payload, wrap)
     }
 
+    /// Recheck both immutable files on restart without opening an unpinned
+    /// plaintext object. Full verification still precedes delivery of the graph.
+    pub fn verify_staged(&self, access: &impl Access, reference: &Reference) -> Result<()> {
+        let bytes = reference.plaintext_length()? + codec::PAYLOAD_OVERHEAD;
+        self.files(
+            access,
+            reference,
+            &mut vec![0; bytes],
+            &mut [0; WRAP_LENGTH],
+        )
+    }
+
     fn read_pair(
         &self,
         check: &impl Fn() -> Result<()>,
@@ -380,6 +392,45 @@ impl Store {
         let digest = sha256(bytes);
         self.append(&signed_name(registry, digest), bytes)?;
         Ok(digest)
+    }
+
+    /// Called only under the database graph lock after a durable mark and
+    /// independent recheck. This cannot name a payload, wrap or registry.
+    pub fn retire_descriptor(&self, graph: Digest) -> Result<()> {
+        use rustix::fs::{AtFlags, statat, unlinkat};
+        let name = signed_name(false, graph);
+        match statat(&self.root, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => return self.sync(),
+            Err(_) => return Err(Error::Storage),
+            Ok(_) => {}
+        }
+        let bytes = self.signed(false, graph)?;
+        if sha256(&bytes) != graph {
+            return Err(Error::Integrity);
+        }
+        unlinkat(&self.root, name.as_str(), AtFlags::empty()).map_err(storage)?;
+        self.sync()
+    }
+
+    /// Resume a staged import after a lost response. An existing file must
+    /// be byte-identical and durable. Never replace or truncate a descriptor.
+    pub fn stage_import_descriptor(&self, bytes: &[u8]) -> Result<Digest> {
+        let digest = sha256(bytes);
+        match rustix::fs::statat(
+            &self.root,
+            signed_name(false, digest).as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => {
+                if self.signed(false, digest)? != bytes {
+                    return Err(Error::Integrity);
+                }
+                self.sync()?;
+                Ok(digest)
+            }
+            Err(Errno::NOENT) => self.put_descriptor(bytes),
+            Err(_) => Err(Error::Storage),
+        }
     }
 
     pub fn put_descriptor(&self, bytes: &[u8]) -> Result<Digest> {

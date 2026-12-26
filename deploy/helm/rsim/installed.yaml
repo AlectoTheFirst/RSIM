@@ -1,0 +1,4 @@
+# Merge with the site values and the matching digest pins from the release.
+installed: true
+networkPolicy: platform
+admissionWaitSeconds: 90

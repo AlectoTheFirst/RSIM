@@ -3,6 +3,7 @@
 mod initial;
 pub use initial::InitialGraph;
 mod pin;
+pub mod retention;
 pub use pin::{PinKind, PinnedGraph, Selector, pin_publication};
 
 use crate::authority::{Journal, Namespace};

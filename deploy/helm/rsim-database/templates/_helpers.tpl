@@ -30,6 +30,9 @@ labels: {{- include "rsimdb.selector" . | nindent 2 }}
 {{- if has $v.database (list "all" "sameuser" "samerole" "samegroup" "replication") -}}
   {{- fail "Use one explicit database name." -}}
 {{- end -}}
+{{- if and $v.installed (or (eq $v.storage.claim (printf "%s-%s-anchor" $v.installation $v.zone)) (not (contains "/rsim-postgres@sha256:" $v.image))) -}}
+  {{- fail "Pin the installed postgres image and keep its verification key off the data claim." -}}
+{{- end -}}
 {{- range $type := list "profile" "proof" "tls" -}}
   {{- if eq $v.storage.claim (printf "%s-%s-postgres-%s" $v.installation $v.zone $type) -}}
     {{- fail "Use distinct data and control claims." -}}
@@ -94,6 +97,9 @@ volumeMounts:
     {{- end }}
   {{- end }}
   - {name: tls, mountPath: /run/rsim/tls, readOnly: true}
+  {{- if .root.Values.installed }}
+  - {name: anchor, mountPath: /usr/local/share/rsim, readOnly: true}
+  {{- end }}
 {{- if not .init }}
 ports:
   - {name: postgres, containerPort: 5432, protocol: TCP}

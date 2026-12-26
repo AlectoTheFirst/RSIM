@@ -1,0 +1,27 @@
+{
+  "roles": {
+    "collector": "rsim-collect",
+    "demo-seed": "rsim-demo-seed",
+    "git": "rsim-git",
+    "webhook": "rsim-webhook",
+    "grant-admin": "rsim-grant-admin",
+    "migrator": "rsim-migrator",
+    "backup": "rsim-backup",
+    "audit": "rsim-audit",
+    "rotation": "rsim-rotation",
+    "prune": "rsim-prune",
+    "key-release": "rsim-key-release",
+    "restore": "rsim-restore",
+    "verify-api": "rsim-verify-api",
+    "verifier": "rsim-verifier",
+    "stage": "rsim-stage",
+    "postgres": "rsim-postgres",
+    "api": "rsim",
+    "converter": "rsim-converter"
+  },
+  "packages": [
+    "rsim-clients",
+    "rsim-host-tools",
+    "rsim-owner-tools"
+  ]
+}

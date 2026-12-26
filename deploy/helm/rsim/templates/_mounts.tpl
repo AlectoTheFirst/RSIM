@@ -18,7 +18,20 @@
 {{- if eq .role "converter" -}}
   {{- $mounts = append $mounts (dict "name" "source" "claim" (printf "%s-source" $prefix) "path" "/var/lib/rsim/legacy" "ro" true) -}}
 {{- end -}}
-{{- if .root.Values.pilot -}}
+{{- if .root.Values.installed -}}
+  {{- $mounts = append $mounts (dict "name" "anchor" "claim" (printf "%s-anchor" .site) "path" "/usr/local/share/rsim" "ro" true) -}}
+  {{- if eq .role "converter" -}}
+    {{- $mounts = append $mounts (dict "name" "migration" "claim" (printf "%s-migration" $prefix) "path" "/run/rsim/migration" "ro" true) -}}
+    {{- $mounts = append $mounts (dict "name" "journal" "claim" (printf "%s-journal" $prefix) "path" "/var/lib/rsim/migration" "ro" false) -}}
+  {{- end -}}
+  {{- if eq .role "stage" -}}
+    {{- $mounts = append $mounts (dict "name" "setup" "claim" (printf "%s-setup" $prefix) "path" "/var/lib/rsim/setup" "ro" false) -}}
+  {{- end -}}
+  {{- range $m := $mounts -}}
+    {{- if eq $m.name "fence" }}{{ $_ := set $m "ro" true }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- if or .root.Values.pilot .root.Values.installed -}}
   {{- if has .role (list "api" "backup") -}}
     {{- $mounts = append $mounts (dict "name" "copy" "claim" (printf "%s-copy" $prefix) "path" "/run/rsim/copy" "ro" (eq .role "backup")) -}}
   {{- end -}}

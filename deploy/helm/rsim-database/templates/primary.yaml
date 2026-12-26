@@ -55,6 +55,12 @@ spec:
         - name: database
           persistentVolumeClaim:
             claimName: {{ .Values.storage.claim | quote }}
+        {{- if .Values.installed }}
+        - name: anchor
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-%s-anchor" .Values.installation .Values.zone | quote }}
+            readOnly: true
+        {{- end }}
         {{- range $type := list "profile" "proof" "tls" }}
         - name: {{ $type }}
           persistentVolumeClaim:

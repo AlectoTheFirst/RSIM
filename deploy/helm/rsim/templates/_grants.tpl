@@ -1,5 +1,10 @@
 {{/* Database identities, file projections and network targets are fixed by role. */}}
 {{- define "rsim.grants" -}}
+stage:
+  uid: 65532
+  graph: write
+  files: [keys, publisher, registrar]
+  targets: []
 api:
   uid: 65531
   db: rsim_api

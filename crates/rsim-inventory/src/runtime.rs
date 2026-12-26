@@ -31,7 +31,7 @@ pub use trust::{TrustJob, TrustRetention};
 #[cfg(test)]
 mod tests;
 
-pub use access::Keys;
+pub use access::{Conversion, Keys};
 pub use config::{Bootstrap, Config, Manifest, MountConfig, Roots, Version};
 pub use rotation::Rotation;
 pub use setup::stage;

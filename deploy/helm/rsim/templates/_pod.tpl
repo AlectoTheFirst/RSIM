@@ -97,15 +97,19 @@ spec:
     runAsNonRoot: true
     runAsUser: {{ .grant.uid }}
     runAsGroup: {{ if .grant.graph }}65532{{ else }}{{ .grant.uid }}{{ end }}
-    {{- if and $v.pilot (eq .role "key-release") }}
+    {{- if and (or $v.pilot $v.installed) (eq .role "key-release") }}
     supplementalGroups: [65532]
-    {{- else if and $v.pilot (eq .role "restore") }}
+    {{- else if and (or $v.pilot $v.installed) (eq .role "restore") }}
     supplementalGroups: [65517]
     {{- end }}
     seccompProfile: { type: RuntimeDefault }
+  {{- if and $v.installed (has .role (list "api" "collector" "git")) }}
+  dnsPolicy: ClusterFirst
+  {{- else }}
   dnsPolicy: None
   dnsConfig:
     nameservers: ["127.0.0.1"]
+  {{- end }}
   {{- if .grant.targets }}
   hostAliases:
     {{- range $target := .grant.targets }}

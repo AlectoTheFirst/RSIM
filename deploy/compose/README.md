@@ -1,4 +1,16 @@
-# Start an isolated Compose pilot
+# Run an installed Compose release
+
+Use the Compose archive, the client and host packages and the image pins from the same verified release. The images run on Linux amd64. Use Python 3 and PyYAML. Preload each role image by its exact release digest. Keep the owner package offline.
+
+Set RSIM_PROJECT and separate absolute RSIM_CONTROL_ROOT, RSIM_PRIVATE_ROOT and RSIM_DATA_ROOT directories. For each of live, recovery and conversion, install the 32-byte public profile verification key in the control root under `<zone>/anchor/pilot.pub`. This file must be a root-owned regular file with one link and mode 0444. Keep its signer outside the installation. Use a separate directory for each zone.
+
+Run `python3 -B deploy/compose/pilot.py --engine ENGINE --images /absolute/path/images.lock.json config` to inspect the effective document. Set ENGINE to the installed Compose provider’s lowercase name. Use the same options with `--admission-seconds 90 up ROLE` to create a single prepared workload. Start the signed primary first, then the required jobs. Each launch requires independently mounted profiles, proof sockets, role credentials and the matching signed supervisor decision. The controller must fence the existing writer before attaching a new writer. The database, key owner, restricted importer and verification pair remain separate.
+
+The API listens on loopback port 8787 and the optional TLS webhook on loopback port 8788. Forward only the configured origin and callback. Keep request bodies, authorization headers and query strings out of proxy logs. Only the installed collector gets device opening keys. The demo job takes a signed, read-only recording. The conversion job sees a read-only legacy source and a fresh destination. The prune job receives no decryption or publication key. Use separate projects for replacement databases. Preserve the recovery audit and verification ordering below.
+
+## Rehearsal profiles
+
+The following pilot mode uses separately built rehearsal images. Release images require the independent verification mount provided by `--images`.
 
 Use an isolated Linux runner with Python 3, PyYAML, an approved Compose provider and the [required host inputs](../tests/security/compose/README.md). Use separate project names for the original installation and each recovery. Prepare the images, independent host supervisor and [private mounts](../tests/security/pilot/README.md) first.
 

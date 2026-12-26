@@ -13,6 +13,7 @@ members = [
     "crates/rsim-api",
     "crates/rsim-store",
     "crates/rsim-collect",
+    "crates/rsim-convert",
     "crates/rsim-ingest",
     "crates/rsim-textfsm",
     "crates/rsim-inventory",

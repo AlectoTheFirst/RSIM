@@ -1,6 +1,6 @@
 name: Image
 
-# Pushes the images rsim and rsim-collect to the GitHub Container Registry,
+# Pushes all installed role images to the GitHub Container Registry,
 # tagged with the commit, on a manual run. Release tags run release.yml.
 on:
   workflow_dispatch:
@@ -36,34 +36,15 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --name rsim-builder --driver docker-container --use
-          cache_from=()
-          if [ -f /tmp/.buildx-cache/index.json ]; then
-            cache_from=(--cache-from "type=local,src=/tmp/.buildx-cache")
-          fi
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "| Image | Reference | Digest |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          ref="ghcr.io/$owner/rsim:$GITHUB_SHA"
-          docker buildx build -f Containerfile --target rsim --platform linux/amd64 \
-            "${cache_from[@]}" \
-            --cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --push -t "$ref" .
-          digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
-          echo "| rsim | \`$ref\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
-
-          ref="ghcr.io/$owner/rsim-collect:$GITHUB_SHA"
-          docker buildx build -f Containerfile --target rsim-collect --platform linux/amd64 \
-            --cache-from "type=local,src=/tmp/.buildx-cache-new" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --push -t "$ref" .
-          digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
-          echo "| rsim-collect | \`$ref\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
-
+          python3 -B deploy/release/build.py commit
           rm -rf /tmp/.buildx-cache
           mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installed-tools
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
       - name: Log out of the registry
         if: always()
         run: docker logout ghcr.io

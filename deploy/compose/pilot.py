@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the signed pilot or start one role with either Linux Compose provider."""
+"""Start a signed role with either Linux Compose provider. Use --images for a release."""
 import argparse
 import json
 import os
@@ -18,6 +18,7 @@ PILOT = ROOT / "compose.pilot.yaml"
 ROLES = {"stage", "postgres", "recovery-postgres", "migrator", "grant-admin", "api",
          "audit", "collector", "backup", "rotation", "key-release", "restore",
          "verify-api", "verifier"}
+RELEASE = ROLES | {"git", "webhook", "prune", "demo-seed", "converter", "conversion-postgres"}
 
 
 class Refused(Exception):
@@ -119,7 +120,7 @@ def selected(doc, role):
     dependencies = set(service.get("depends_on", {}))
     for dependency in sorted(dependencies):
         dependencies.update(doc["services"][dependency].get("depends_on", {}))
-    require(dependencies <= ROLES, "unsupported dependency")
+    require(dependencies <= RELEASE, "unsupported dependency")
     for item in dependencies | {role}:
         for volume in doc["services"][item]["volumes"]:
             path = Path(volume["source"])
@@ -175,13 +176,13 @@ def podman_dependencies(doc, project, starting):
                 require((role, name) == ("verifier", "verify-api")
                         and policy == {"condition": "service_started"}, "unexpected pair")
             else:
-                require(name in ("postgres", "recovery-postgres", "verify-api")
+                require(name in ("postgres", "recovery-postgres", "conversion-postgres", "verify-api")
                         and policy == {"condition": "service_healthy"}, "unknown dependency")
                 checked[name] = podman_service(project, name, services[name], dependency=True)
     # Keep one stable launch document across profiles. A different project
     # hash can trigger provider teardown even with --no-recreate.
     paired = set(starting) == {"verify-api", "verifier"}
-    for role in ROLES:
+    for role in services:
         if not (role == "verifier" and paired):
             services[role].pop("depends_on", None)
     return checked
@@ -198,14 +199,25 @@ def main():
     parser.add_argument("--paired-verification", action="store_true",
                         help="measure both verification processes before either is admitted")
     parser.add_argument("action", choices=["config", "up"])
-    parser.add_argument("role", nargs="?", choices=sorted(ROLES))
+    parser.add_argument("--images", type=Path, help="absolute path to the release images.lock.json")
+    parser.add_argument("role", nargs="?", choices=sorted(RELEASE))
     args = parser.parse_args()
     require((args.action == "up") == bool(args.role), "select exactly one role for up")
     require(not args.base or args.action == "config", "base is for inspection")
+    if args.images:
+        from release import installed, pins
+        import json
+        require(not args.base, "release needs the full profile")
+        targets = json.loads((ROOT / "deploy/release/targets.json").read_bytes())["roles"]
+        images = pins(args.images, targets, require)
+    else:
+        require(args.role is None or args.role in ROLES, "role requires a release")
     project = environment()
     require(not args.replacement_audit or (args.role in (None, "recovery-postgres")
             and not args.base and not args.paired_verification), "replacement audit requires the restored primary")
     doc = stack(not args.base, replacement_audit=args.replacement_audit)
+    if args.images:
+        doc = installed(doc, images, BASE, require)
     # No provider-specific wildcard semantics or implicit service activation.
     modes = selected(doc, args.role) if args.role else profiles(doc)
     require(0 <= args.admission_seconds <= 120, "admission interval")

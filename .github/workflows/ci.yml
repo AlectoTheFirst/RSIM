@@ -128,6 +128,8 @@ jobs:
           cargo build --locked -p rsim-store --bin rsim-table-decoder
           export RSIM_TEST_TABLE_DECODER="$PWD/target/debug/rsim-table-decoder"
           test -x "$RSIM_TEST_TABLE_DECODER"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/deploy/tests/security/history.sh" \
+            cargo test --locked -p rsim-convert --lib -- --include-ignored
           cargo test --locked -p rsim-collect --lib protected::tests::two_encrypted_cycles_with_real_tables -- --ignored | tee "$RUNNER_TEMP/collection-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/collection-test.log"
           cargo test --locked -p rsim-api --lib twins::estate::cold_restart_ -- --ignored | tee "$RUNNER_TEMP/twin-test.log"
@@ -229,17 +231,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --name rsim-builder --driver docker-container --use
-          cache_from=()
-          if [ -f /tmp/.buildx-cache/index.json ]; then
-            cache_from=(--cache-from "type=local,src=/tmp/.buildx-cache")
-          fi
-          docker buildx build -f Containerfile --target rsim --platform linux/amd64 \
-            --output type=cacheonly \
-            "${cache_from[@]}" \
-            --cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max" .
-          docker buildx build -f Containerfile --target rsim-collect --platform linux/amd64 \
-            --output type=cacheonly \
-            --cache-from "type=local,src=/tmp/.buildx-cache-new" .
+          python3 -B deploy/release/build.py check
           rm -rf /tmp/.buildx-cache
           mv /tmp/.buildx-cache-new /tmp/.buildx-cache
 
@@ -272,6 +264,7 @@ jobs:
           python3 -B deploy/tests/security/compose/check.py
           python3 -B deploy/tests/security/compose/dependencies.py
           python3 -B deploy/tests/security/pilot/copies_check.py
+          python3 -B deploy/tests/security/installed.py
           bash deploy/tests/security/compose/tls.sh
 
   audit:

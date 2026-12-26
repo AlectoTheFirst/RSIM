@@ -48,7 +48,23 @@ labels:
 {{- define "rsim.context" -}}
 {{- $root := .root -}}
 {{- $grant := index (include "rsim.grants" $root | fromYaml) .role -}}
-{{- if $root.Values.pilot -}}
+{{- if $root.Values.installed -}}
+  {{/* The production services use scoped control sockets, not shared credentials. */}}
+  {{- $_ := set $grant "files" (without $grant.files "seal" "signing" "delivery" "legacy") -}}
+  {{- $_ := set $grant "targets" (without $grant.targets "authority" "audit" "legacy") -}}
+  {{- if eq .role "collector" -}}
+    {{- $_ := set $grant "files" (list "db" "control" "keys" "device-keys") -}}
+  {{- else if eq .role "demo-seed" -}}
+    {{- $_ := set $grant "files" (append $grant.files "device") -}}
+  {{- else if eq .role "git" -}}
+    {{- $_ := set $grant "files" (list "db" "control" "keys") -}}
+    {{- $_ := set $grant "server" true -}}
+  {{- else if eq .role "webhook" -}}
+    {{- $_ := set $grant "files" (list "db" "control" "keys" "tls") -}}
+  {{- else if eq .role "verify-api" -}}
+    {{- $_ := set $grant "server" false -}}
+  {{- end -}}
+{{- else if $root.Values.pilot -}}
   {{- if has .role (list "collector" "verify-api") -}}
     {{- $_ := set $grant "server" false -}}
   {{- end -}}
@@ -68,12 +84,18 @@ labels:
 {{- if or (gt (len .Release.Name) 48) (contains "." .Release.Name) -}}
   {{- fail "The release name must be a DNS label of at most 48 characters." -}}
 {{- end -}}
-{{- $ops := dict "live" (list "serve" "api" "audit" "collect" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
-{{- if and (has $v.operation (list "api" "audit")) (or (not $v.pilot) $v.collector $v.webhook) -}}
-  {{- fail "Use standalone api or audit only for a pilot with the other services disabled." -}}
+{{- if and $v.installed (or $v.pilot (not $v.database.release)) -}}
+  {{- fail "The installed profile requires its own database release and excludes pilot images." -}}
 {{- end -}}
-{{- if and (eq $v.operation "collect") (or (not $v.pilot) $v.collector) -}}
-  {{- fail "Use collect only for a separate pilot job with the service collector disabled." -}}
+{{- if and (not $v.installed) (or (eq $v.operation "stage") (not $v.authority)) -}}
+  {{- fail "Use the installed profile for staging. The compatibility profile requires an authority endpoint." -}}
+{{- end -}}
+{{- $ops := dict "live" (list "stage" "serve" "api" "audit" "collect" "migrator" "grant-admin" "git" "backup" "prune" "rotation" "demo-seed") "recovery" (list "key-release" "restore" "verify") "conversion" (list "converter") -}}
+{{- if and (has $v.operation (list "api" "audit")) (or (not (or $v.installed $v.pilot)) $v.collector $v.webhook) -}}
+  {{- fail "Standalone api or audit requires the installed or pilot profile with the other services disabled." -}}
+{{- end -}}
+{{- if and (eq $v.operation "collect") (or (not (or $v.installed $v.pilot)) $v.collector) -}}
+  {{- fail "Use collect with the installed or pilot profile and disable the service collector." -}}
 {{- end -}}
 {{- if and $v.pilot (or $v.devices $v.git $v.webhook (has $v.operation (list "git" "demo-seed" "prune" "converter"))) -}}
   {{- fail "Use recorded device replies and supported roles only in the isolated pilot." -}}
@@ -99,10 +121,10 @@ labels:
 {{- if and (eq $v.operation "demo-seed") (ne $v.profile "demo") -}}
   {{- fail "Only the demo profile accepts a synthetic publication." -}}
 {{- end -}}
-{{- if and (eq $v.profile "demo") (or $v.collector $v.devices $v.git $v.webhook) -}}
+{{- if and (eq $v.profile "demo") (or $v.collector $v.devices $v.git $v.webhook (has $v.operation (list "collect" "git"))) -}}
   {{- fail "The demo profile cannot contact live targets." -}}
 {{- end -}}
-{{- if and $v.collector (has $v.operation (list "rotation" "prune" "migrator" "grant-admin")) -}}
+{{- if and $v.collector (has $v.operation (list "stage" "demo-seed" "rotation" "prune" "migrator" "grant-admin")) -}}
   {{- fail "Stop and fence the collector before maintenance." -}}
 {{- end -}}
 {{- if $v.database.release -}}
@@ -134,10 +156,19 @@ labels:
 {{- range $v.evidence -}}
   {{- if regexMatch "^sha256:0+$" . }}{{ fail "Supply the signed evidence digest." }}{{ end -}}
 {{- end -}}
+{{- $pins := list -}}
 {{- range $role := include "rsim.roles" . | fromJsonArray -}}
   {{- $image := index $v.images $role -}}
   {{- if or (not $image) (regexMatch "@sha256:0+$" $image) -}}
     {{- fail (printf "Pin the %s image by digest." $role) -}}
+  {{- end -}}
+  {{- if $v.installed -}}
+    {{- $name := default (printf "rsim-%s" $role) (index (dict "api" "rsim" "collector" "rsim-collect") $role) -}}
+    {{- $pin := last (splitList "@" $image) -}}
+    {{- if or (not (hasSuffix (printf "/%s" $name) (first (splitList "@" $image)))) (has $pin $pins) -}}
+      {{- fail (printf "Use a separate release image for %s." $role) -}}
+    {{- end -}}
+    {{- $pins = append $pins $pin -}}
   {{- end -}}
   {{- $ctx := include "rsim.context" (dict "root" $ "role" $role) | fromJson -}}
   {{- range $target := $ctx.grant.targets -}}

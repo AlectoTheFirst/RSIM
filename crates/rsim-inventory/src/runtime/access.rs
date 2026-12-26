@@ -4,6 +4,7 @@ use crate::installation::{QueryTarget, Verification};
 enum Guard {
     Live(PinnedGraph, Vec<Lease>),
     Offline(Verification, QueryTarget),
+    Conversion(crate::pilot::ConversionPermit),
 }
 
 impl Guard {
@@ -11,6 +12,7 @@ impl Guard {
         match self {
             Self::Live(pin, grants) => check(pin, grants),
             Self::Offline(permit, target) => permit.check(target),
+            Self::Conversion(permit) => permit.check(),
         }
     }
 
@@ -39,6 +41,100 @@ impl Runtime {
         permit.check(target)?;
         let keys = Keys::open(self, Guard::Offline(permit.clone(), target.clone()))?;
         Ok((self.store.clone(), keys))
+    }
+}
+
+/// This object can only be obtained by the supervised converter process.
+/// Its signing key cannot sign an arbitrary successor of a live graph.
+pub struct Conversion {
+    pub profile: crate::pilot::Profile,
+    pub keys: Keys,
+    pub initial: StagedGraph,
+    pub store: Arc<Store>,
+    pub generation: Digest,
+    pub index: Digest,
+    provider: Arc<FileProvider>,
+    publisher: KeyRef,
+}
+
+impl Conversion {
+    pub fn admit() -> Result<Self> {
+        let profile = crate::pilot::role("converter")?;
+        if profile.zone != "conversion" || profile.uid != 65526 || profile.writer_epoch != 1 {
+            return Err(Fault::Forbidden);
+        }
+        let config: Config = serde_json::from_value(profile.settings["graph"].clone())
+            .map_err(|_| Fault::Integrity)?;
+        let expected: Digest = serde_json::from_value(profile.settings["genesis"].clone())
+            .map_err(|_| Fault::Integrity)?;
+        if config.mount.path != std::path::Path::new("/run/rsim/keys")
+            || config.root != std::path::Path::new("/var/lib/rsim/store")
+        {
+            return Err(Fault::Forbidden);
+        }
+        let runtime = Runtime::new(config)?;
+        let publisher = runtime.signer.ok_or(Fault::Forbidden)?;
+        let trust = runtime.manifest.trust();
+        if runtime
+            .provider
+            .verification_key(publisher)
+            .map_err(provider_fault)?
+            != trust.publication_key
+        {
+            return Err(Fault::Integrity);
+        }
+        let permit = crate::pilot::conversion_permit(&profile)?;
+        let keys = Keys::open(&runtime, Guard::Conversion(permit))?;
+        let initial = runtime
+            .store
+            .verify(&trust, &keys, 0, expected)
+            .map_err(store_fault)?;
+        let first = initial.descriptor().record();
+        if first.snapshot.is_some()
+            || first.writer_epoch != 1
+            || first.recovery_epoch != 1
+            || first.registry_revision != 1
+            || first.inventory_version != 0
+            || initial.snapshots().next().is_some()
+        {
+            return Err(Fault::Forbidden);
+        }
+        Ok(Self {
+            profile,
+            keys,
+            initial,
+            store: runtime.store,
+            generation: runtime.manifest.generation,
+            index: runtime.manifest.index.id,
+            provider: runtime.provider,
+            publisher,
+        })
+    }
+
+    pub fn sign(&self, candidate: &rsim_store::codec::Descriptor) -> Result<Vec<u8>> {
+        self.keys.check().map_err(store_fault)?;
+        let first = self.initial.descriptor();
+        let base = first.record();
+        if candidate.installation != base.installation
+            || candidate.writer_epoch != base.writer_epoch
+            || candidate.recovery_epoch != base.recovery_epoch
+            || candidate.registry_digest != base.registry_digest
+            || candidate.registry_revision != base.registry_revision
+            || candidate.counter != 1
+            || candidate.parent != Some(first.digest())
+            || candidate.snapshot.is_none()
+        {
+            return Err(Fault::Forbidden);
+        }
+        let bytes = candidate
+            .sign(|msg| {
+                self.provider
+                    .sign(self.publisher, msg)
+                    .map_err(|_| rsim_store::codec::Error::Signature)
+            })
+            .map_err(|_| Fault::Integrity)?;
+        self.keys.check().map_err(store_fault)?;
+        Ok(bytes)
     }
 }
 
@@ -156,7 +252,7 @@ impl Access for Keys {
         self.check()?;
         let key = match &self.guard {
             Guard::Live(pin, _) => pin.lease().key(),
-            Guard::Offline(..) => self.manifest.roots().store.key,
+            Guard::Offline(..) | Guard::Conversion(_) => self.manifest.roots().store.key,
         };
         if key != self.manifest.roots().store.key
             || entry.generation != self.manifest.generation

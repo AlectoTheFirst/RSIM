@@ -237,7 +237,32 @@ impl Profile {
 }
 
 pub fn signing_root() -> Option<[u8; 32]> {
-    read("/usr/local/share/rsim/pilot.pub", 32)?.try_into().ok()
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+    // The operator installs this public key independently of the signed profile.
+    // Refuse redirects, writable anchors and special files before reading.
+    let mut file = File::from(
+        openat2(
+            CWD,
+            "/usr/local/share/rsim/pilot.pub",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .ok()?,
+    );
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != 0
+        || meta.mode() & 0o6022 != 0
+        || meta.nlink() != 1
+        || meta.len() != 32
+    {
+        return None;
+    }
+    let mut key = [0; 32];
+    file.read_exact(&mut key).ok()?;
+    (key != [0; 32]).then_some(key)
 }
 
 fn signed(role: &str) -> Option<(Profile, [u8; 32])> {
@@ -327,6 +352,66 @@ pub fn launch() -> Option<()> {
         return None;
     }
     Some(())
+}
+
+/// A conversion authorization has no live lease and cannot be renewed in place.
+/// Re-check the immutable signed profile and the supervisor during a long scan.
+pub(crate) struct ConversionPermit {
+    digest: [u8; 32],
+    expires: Duration,
+    until: u64,
+    checked: std::sync::Mutex<Duration>,
+}
+
+pub(crate) fn conversion_permit(profile: &Profile) -> Result<ConversionPermit, Fault> {
+    let (fresh, digest) = signed("converter").ok_or(Fault::Authority)?;
+    let now = boottime().ok_or(Fault::Authority)?;
+    if fresh.zone != "conversion"
+        || fresh.zone != profile.zone
+        || fresh.settings != profile.settings
+        || fresh.deployment != profile.deployment
+        || fresh.until != profile.until
+        || fresh.supervisor != profile.supervisor
+        || fresh.executable != profile.executable
+        || fresh.database != profile.database
+        || fresh.writer_epoch != profile.writer_epoch
+    {
+        return Err(Fault::Forbidden);
+    }
+    let remaining = fresh
+        .until
+        .checked_sub(clock().ok_or(Fault::Authority)?)
+        .ok_or(Fault::Authority)?;
+    let expires = now
+        .checked_add(Duration::from_secs(remaining))
+        .ok_or(Fault::Authority)?;
+    Ok(ConversionPermit {
+        digest,
+        expires,
+        until: fresh.until,
+        checked: std::sync::Mutex::new(now),
+    })
+}
+
+impl ConversionPermit {
+    pub(crate) fn check(&self) -> Result<(), Fault> {
+        let now = boottime().ok_or(Fault::Authority)?;
+        let mut last = self.checked.lock().map_err(|_| Fault::Authority)?;
+        if now >= self.expires || now < *last || clock().ok_or(Fault::Authority)? >= self.until {
+            return Err(Fault::Authority);
+        }
+        if now - *last >= Duration::from_secs(1) {
+            let (fresh, digest) = signed("converter").ok_or(Fault::Authority)?;
+            if self.digest != digest {
+                return Err(Fault::Forbidden);
+            }
+            fresh
+                .authorize(Action::Attach, digest)
+                .ok_or(Fault::Authority)?;
+            *last = now;
+        }
+        Ok(())
+    }
 }
 
 mod postgres;
