@@ -252,6 +252,16 @@ impl Journal {
     pub fn head(&self) -> AuthorityTuple {
         self.log.head
     }
+    pub(crate) fn sign_access_review(
+        &self,
+        before: AuthorityTuple,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if self.head() != before || self.pending().is_some() || body.len() > 12288 {
+            return Err(Fault::Authority);
+        }
+        self.evict_on_loss(self.disk.sign(b"rsim.access.review.v1\0", body))
+    }
     pub fn checkpoint(&self) -> Position {
         self.disk.position
     }

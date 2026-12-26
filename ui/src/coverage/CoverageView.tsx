@@ -234,7 +234,7 @@ export function CoverageView(props: {
   useEffect(() => {
     if (!out) return;
     const next = writeCoverage({ ...st, device }, urlTwin ? { view: "coverage", twin: urlTwin } : { view: "coverage" });
-    if (next !== window.location.search) window.history.replaceState(null, "", next);
+    if (next !== props.search) props.navigate(next);
   }, [out, device]);
 
   useEffect(() => {

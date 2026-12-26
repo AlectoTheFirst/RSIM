@@ -273,3 +273,20 @@
   background: var(--raise);
   font-weight: var(--weight-control);
 }
+
+.auth-review {
+  max-width: min(94vw, 40rem);
+  border: 1px solid var(--border, #636a75);
+  background: var(--surface, Canvas);
+  color: var(--fg, CanvasText);
+  padding: 1.5rem;
+  border-radius: 0.6rem;
+}
+.auth-review::backdrop { background: rgb(0 0 0 / 45%); }
+.auth-review input, .auth-review textarea {
+  display: block;
+  width: 100%;
+  margin: 0.4rem 0;
+  padding: 0.5rem;
+}
+.auth-review pre { max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }

@@ -12,9 +12,9 @@ import { MenuButton } from "../page/Menu";
 import { PageButtons } from "../page/Parts";
 import { Chip } from "../page/Pill";
 import { Tabs } from "../page/Tabs";
-import { toast, toastProblem } from "../page/notes";
+
 import { endpointAddresses } from "../page/pick";
-import { cliTopology } from "../page/query";
+
 import { saveFile } from "../page/save";
 import { type RowHeight, SIZE } from "../theme";
 import { RowPanel } from "./RowPanel";
@@ -59,7 +59,7 @@ import {
   sortOf,
   stepRow,
   syncPages,
-  tableCommand,
+
   toggleHidden,
   visibleColumns,
   withoutFilter,
@@ -280,12 +280,7 @@ export function TablesView(props: {
   const openTable = (table: string, filters: TablesState["filters"] = []) =>
     go({ table, verb: "show", filters, sort: [], by: [], hide: [] });
 
-  function copy(text: string, what: string) {
-    navigator.clipboard
-      .writeText(text)
-      .then(() => toast(`${what} copied`))
-      .catch(() => toastProblem(`${what} not copied`));
-  }
+
 
   // The grid of the form: its columns, rows and cells.
   const grid = useMemo(() => {
@@ -441,9 +436,7 @@ export function TablesView(props: {
           if (!filterable || !names.length) return;
           startFilter(editing ?? names[0]!);
           break;
-        case "y":
-          copy(tableCommand(cliTopology(twin), st, def, down), "rsim command");
-          break;
+
         default:
           return;
       }
@@ -672,19 +665,7 @@ export function TablesView(props: {
                   </button>,
                 ])
               : null}
-            <button
-              type="button"
-              onClick={() => {
-                const o: Record<string, unknown> = {};
-                grid.columns.forEach((c, j) => (o[c] = row[j]));
-                copy(JSON.stringify(o), "row");
-              }}
-            >
-              <span class="with-icon">
-                <Icon name="copy" />
-                Copy row as JSON
-              </span>
-            </button>
+
           </>
         }
       />
@@ -738,49 +719,7 @@ export function TablesView(props: {
                   }
                 </MenuButton>
               ) : null}
-              <MenuButton
-                kind="menu"
-                label="Copy"
-                buttonClass="ghost"
-                button={
-                  <span class="with-icon">
-                    <Icon name="copy" />
-                    Copy
-                  </span>
-                }
-                align="end"
-              >
-                {(close) => (
-                  <>
-                    <button
-                      type="button"
-                      class="menu-item"
-                      role="menuitem"
-                      tabIndex={-1}
-                      disabled={!def}
-                      onClick={() => {
-                        close();
-                        copy(tableCommand(cliTopology(twin), st, def, down), "rsim command");
-                      }}
-                    >
-                      rsim command
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-item"
-                      role="menuitem"
-                      tabIndex={-1}
-                      disabled={!request}
-                      onClick={() => {
-                        close();
-                        if (request) copy(new URL(request, window.location.href).href, "API URL");
-                      }}
-                    >
-                      API URL
-                    </button>
-                  </>
-                )}
-              </MenuButton>
+
             </div>
             {params}
             {grid ? (

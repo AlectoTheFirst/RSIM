@@ -15,7 +15,7 @@ import {
   freshnessLabel,
   groupScenarios,
   originLabel,
-  rsimCommand,
+
   scenarioNameError,
   totalLayerCount,
 } from "./model";
@@ -50,7 +50,7 @@ export function WhatIfBar(props: {
   const total = totalLayerCount(props.session);
   const countText = `${enabled} of ${total} ${total === 1 ? "layer" : "layers"}`;
   const fresh = freshnessLabel(sc.base_state);
-  const command = rsimCommand(props.session, props.suites ?? []);
+
 
   const [scenarios, setScenarios] = useState<ScenarioBrief[]>([]);
   const [drafts, setDrafts] = useState<ScenarioBrief[]>([]);
@@ -170,12 +170,7 @@ export function WhatIfBar(props: {
         <button type="button" onClick={props.onExport}>
           Export spec JSON
         </button>
-        {command ? (
-          <button type="button" onClick={() => props.onCopy(command, "rsim command")}>
-            <Icon name="copy" size={SIZE.iconSmall} />
-            Copy command
-          </button>
-        ) : null}
+
         {props.showOpenWhatIf ? (
           <button type="button" onClick={props.onOpenWhatIf}>
             {sc.base_state === "stale" ? "Open What-If" : "Impact"}

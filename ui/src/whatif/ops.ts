@@ -95,41 +95,27 @@ export async function addLayerNoted(
   toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added to ${out.scenario.scenario}`);
 }
 
-/** Saves `data` as an indented JSON file with the name `name`. */
-export function downloadJson(name: string, data: unknown) {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(url);
+import { review } from "../page/save";
+import { current, exportReport, stamp } from "../api/session";
+import { toastProblem } from "../page/notes";
+export async function downloadJson(name:string,data:object) {
+  const id = stamp();
+  try {
+    const result = await exportReport(data);
+    current(id);
+    review(result,name);
+  } catch { if (stamp()===id) toastProblem("Export unavailable"); }
 }
-
-/** Saves the portable form of the session as `<name>.json`. */
 export async function exportSessionSpec(session: WhatIfSession): Promise<void> {
+  const id = stamp();
   const spec = await sessionOps(session).exportSpec();
-  downloadJson(`${spec.name || session.scenario.scenario}.json`, spec);
+  current(id);
+  review(spec, "Scenario specification");
 }
 
-/** The key of `sessionStorage` that holds the name of the active draft. */
+import { keep, recall } from "../api/session";
+/** The current session owns the only client-side draft reference. */
 export const DRAFT_KEY = "rsim.whatif.draft";
 
-/** Keeps the name of the active draft in `sessionStorage`, or removes it with null. */
-export function storeDraft(name: string | null) {
-  try {
-    if (name) window.sessionStorage.setItem(DRAFT_KEY, name);
-    else window.sessionStorage.removeItem(DRAFT_KEY);
-  } catch {
-    // A browser with no session storage keeps the draft in the URL only.
-  }
-}
-
-/** The name of the draft in `sessionStorage`, or null. */
-export function storedDraft(): string | null {
-  try {
-    return window.sessionStorage.getItem(DRAFT_KEY);
-  } catch {
-    return null;
-  }
-}
+export function storeDraft(name: string | null) { keep(DRAFT_KEY,name); }
+export function storedDraft(): string | null { return recall<string>(DRAFT_KEY) ?? null; }

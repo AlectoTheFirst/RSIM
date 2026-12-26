@@ -136,6 +136,15 @@ fn response(status: u16, body: Vec<u8>) -> Response {
     }
 }
 
+pub(super) fn expired_cookie() -> Response {
+    let mut out = refusal(Fault::MissingIdentity);
+    out.headers.push((
+        "Set-Cookie".into(),
+        format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
+    ));
+    out
+}
+
 pub fn refusal(error: Fault) -> Response {
     let mut out = response(error.http_status(), br#"{"error":"unavailable"}"#.to_vec());
     if error == Fault::Limited {
@@ -177,6 +186,19 @@ impl Pilot {
                 .parse::<std::net::IpAddr>()
                 .is_ok(),
         }
+    }
+
+    pub(crate) fn page_origin(&self, req: &Request) -> bool {
+        req.headers.get("host") == Some(&self.host)
+            && req
+                .headers
+                .get("origin")
+                .is_none_or(|value| value == &self.origin)
+            && req.query.is_empty()
+            && !req
+                .headers
+                .keys()
+                .any(|k| k == "forwarded" || k.starts_with("x-forwarded-") || k == "x-real-ip")
     }
 
     fn validate(&self, req: &Request) -> Result<Source> {
@@ -311,10 +333,14 @@ impl Pilot {
                     secret.expose()
                 ),
             )),
-            ("/v1/auth/logout", None) => out.headers.push((
-                "Set-Cookie".into(),
-                format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
-            )),
+            ("/v1/auth/logout", None) => {
+                out.headers
+                    .push(("Clear-Site-Data".into(), "\"cache\", \"storage\"".into()));
+                out.headers.push((
+                    "Set-Cookie".into(),
+                    format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
+                ));
+            }
             ("/v1/auth/setup", None) => (),
             _ => return Err(Fault::Authority),
         }
@@ -372,6 +398,34 @@ impl Pilot {
         };
         let subject = opaque(credential.unwrap_or_default().as_bytes());
         let slot = self.admit(req, Pool::Activity, subject)?;
+        // Bind subsequent requests to the same credential, installation and
+        // access revision, even when another tab replaces the browser cookie.
+        let tuple = lease.tuple();
+        let mut stamp = Vec::from(b"rsim.client.context.v1\0".as_slice());
+        stamp.extend(subject);
+        stamp.extend(tuple.installation.0);
+        stamp.extend(tuple.authorization.digest.0);
+        for n in [
+            tuple.authorization.revision,
+            tuple.recovery_epoch,
+            tuple.trust_revision,
+            tuple.policy_version,
+        ] {
+            stamp.extend(n.to_be_bytes());
+        }
+        let context = opaque(&stamp)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if req
+            .headers
+            .get("x-rsim-context")
+            .is_some_and(|prior| prior != &context)
+        {
+            let _denial = self.admit(req, Pool::Denial, subject)?;
+            installation::deny_request(db, lease, credential).await?;
+            return Err(Fault::Forbidden);
+        }
         let (target, body) = match self.target(req) {
             Ok(v) => v,
             Err(_) => {
@@ -422,6 +476,7 @@ impl Pilot {
         let (reply, output) = match result {
             Ok((Ok(bytes), output, reference)) => {
                 let mut reply = response(200, bytes);
+                reply.headers.push(("X-Rsim-Context".into(), context));
                 if let Some(id) = reference {
                     reply.headers.push(("X-Rsim-Query-Reference".into(), id));
                 }

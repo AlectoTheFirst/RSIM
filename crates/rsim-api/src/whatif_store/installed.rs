@@ -283,15 +283,36 @@ pub(crate) struct View {
     saved: Rows,
     documents: RwLock<BTreeMap<String, Value>>,
 }
+pub(crate) fn draft_selector(call: &Call) -> bool {
+    call.arguments
+        .get("scenario")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("d-"))
+        .is_some_and(|id| {
+            id.len() == 16
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
 impl View {
     pub async fn load(permit: &QueryPermit, key: &WorkspaceKey, call: &Call) -> Result<Self> {
         let grant = permit.target().requirements().ok_or(Fault::Forbidden)?;
         let resource = grant.policy.resource;
-        let drafts = resource == Resource::Draft;
+        let draft_layer = matches!(
+            resource,
+            Resource::Query
+                | Resource::Reference
+                | Resource::Table
+                | Resource::TableSet
+                | Resource::Twin
+        ) && draft_selector(call);
+        let drafts = resource == Resource::Draft || draft_layer;
         let saved = call.operation.ends_with("SavedQuery") || call.operation == "listSavedQueries";
         let scenarios = !saved
             && (resource == Resource::Workspace
-                || call.arguments.contains_key("scenario")
+                || call.arguments.contains_key("scenario") && !draft_layer
                 || matches!(call.operation.as_str(), "promoteDraft" | "createDraft"));
         let suites = matches!(
             call.operation.as_str(),

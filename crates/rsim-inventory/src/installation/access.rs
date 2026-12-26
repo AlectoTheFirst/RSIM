@@ -347,6 +347,7 @@ struct Validation {
     require_uv: bool,
     local: bool,
     challenge: [u8; 32],
+    started: i64,
     password_version: Option<[u8; 32]>,
 }
 
@@ -482,6 +483,7 @@ impl Context {
             require_uv: row.try_get(5).map_err(lost)?,
             factors,
             challenge,
+            started,
             password_version,
         })
     }
@@ -586,11 +588,23 @@ pub(super) async fn exchange(
         }
     };
     let Some(answer) = req.response.as_ref() else {
+        // The offline station authenticates the exact action and installation
+        // independently of the browser that transports the challenge.
+        let mut review = None;
+        if !matches!(code, 31 | 35 | 36 | 42) {
+            let body=serde_json::to_vec(&json!({
+                "installation":hex(&ctx.before.installation.0),"origin":origin,"subject":hex(&validated.subject),
+                "owner":hex(&validated.owner),"started":validated.started,"intent":req.intent,
+                "challenge":URL.encode(validated.challenge)
+            })).map_err(lost)?;
+            review = Some(URL.encode(journal.sign_access_review(ctx.before, body)?));
+        }
         return encode(
             &json!({"attempt":URL.encode(ctx.op.0),"subject":URL.encode(validated.subject),
-            "challenge":URL.encode(validated.challenge),"user_verification":validated.require_uv,
+            "challenge":URL.encode(validated.challenge),"user_verification":validated.require_uv||(!validated.local&&code!=32),
+            "password_required":validated.local,
             "credentials":validated.factors.iter().map(|f|json!({"id":f.key.id,"handle":f.handle})).collect::<Vec<_>>(),
-            "approval":!matches!(code,31|35|36|42),"expires_in":298}),
+            "approval":!matches!(code,31|35|36|42),"review":review,"expires_in":298}),
         );
     };
     let mut data = json!({"intent":req.intent,"origin":origin});

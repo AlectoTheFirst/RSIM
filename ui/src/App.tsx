@@ -1,3 +1,4 @@
+import { activeSearch, rememberSearch } from "./api/session";
 // The page: the frame with the top bar, and the views. The
 // page holds the query of the Trace view and its answer.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -48,16 +49,13 @@ export function timingText(ms: number, t: ServerTiming): string {
 }
 
 function readUrl(): { twin: string | null; q: string | null } {
-  const u = new URLSearchParams(window.location.search);
+  const u = new URLSearchParams(activeSearch());
   return { twin: u.get("twin"), q: u.get("q") };
 }
 
-/**
- * The views of the page. `user` is the signed-in user, or null on a server
- * with no sign-in, which has no view Tokens or Settings.
- */
-export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
-  const user = props.user ?? null;
+/** A new tree for every authenticated principal and access revision. */
+export function App(props: { user: Me; onSignOut: () => void }) {
+  const user = props.user;
   const navViews = useMemo(() => navFor(user), [user]);
   const canManageTokens = user !== null && hasScope(user, "rsim.tokens.own");
   const canAdmin = user !== null && hasScope(user, "rsim.admin");
@@ -87,8 +85,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [listed, setListed] = useState(false);
   // The problem of the last failed read of the twin list before the first list came.
   const [twinsProblem, setTwinsProblem] = useState<string | null>(null);
-  // The pinned twin of the URL, or null in Live mode.
-  const [pin, setPin] = useState<string | null>(() => pinOf(window.location.search));
+  // The pinned twin of the active view, or null in Live mode.
+  const [pin, setPin] = useState<string | null>(() => pinOf(activeSearch()));
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const twinsRef = useRef(twins);
@@ -99,19 +97,18 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [info, setInfo] = useState<Twin | null>(null);
   const [fields, setFields] = useState<Fields>({});
   const [result, setResult] = useState<Result | null>(null);
-  const resultRef = useRef(result);
-  resultRef.current = result;
+
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const requests = useMemo(() => new TraceRequests(), []);
   const rerunning = useRef(false);
-  // The view of the URL: Trace with no view parameter, else the view of the parameter `view`.
-  const [search, setSearch] = useState(window.location.search);
+  // The view of the active view: Trace with no view parameter, else the view of the parameter `view`.
+  const [search, setSearch] = useState(activeSearch());
   const [catalog, setCatalog] = useState<TableDef[] | null>(null);
   const [openedSession, setWhatIfSession] = useState<WhatIfSession | null>(null);
   const [requestedMode, setWhatIfMode] = useState<WhatIfMode>("scenario");
   const [whatIfSuites, setWhatIfSuites] = useState<string[]>([]);
-  // Whether the read of the draft of the URL or of the session storage is done.
+  // Whether the read of the draft of the active view or of this session is done.
   const [draftRestored, setDraftRestored] = useState(false);
   const [replacedScenario, setReplacedScenario] = useState<string | null>(null);
   const store = twins.find((t) => t.id === "store");
@@ -154,8 +151,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }, [canTables, view, catalog]);
 
   function navigate(next: string) {
-    if (next === window.location.search) return;
-    window.history.pushState(null, "", next || "/");
+    if (next === activeSearch()) return;
+    rememberSearch(next);
     setSearch(next);
   }
 
@@ -212,9 +209,9 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }
 
   useEffect(() => {
-    // The draft of the URL, of the twin of the URL or of the session storage.
-    const u = new URLSearchParams(window.location.search);
-    const name = canWhatIfRead ? (draftOf(window.location.search) ?? draftOfTwin(u.get("twin") ?? "") ?? storedDraft()) : null;
+    // The draft of the active view, of the twin of the active view or of this session.
+    const u = new URLSearchParams(activeSearch());
+    const name = canWhatIfRead ? (draftOf(activeSearch()) ?? draftOfTwin(u.get("twin") ?? "") ?? storedDraft()) : null;
     if (!name) {
       setDraftRestored(true);
       return;
@@ -231,9 +228,9 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   useEffect(() => {
     if (!draftRestored) return;
     storeDraft(activeDraft);
-    const next = withDraft(window.location.search, activeDraft);
-    if (next !== window.location.search) {
-      window.history.replaceState(null, "", next || "/");
+    const next = withDraft(activeSearch(), activeDraft);
+    if (next !== activeSearch()) {
+      rememberSearch(next);
       setSearch(next);
     }
   }, [activeDraft, draftRestored, search]);
@@ -282,7 +279,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }
 
   /**
-   * The twin of a request for the twin `t` of a URL: in Live mode, with
+   * The twin of a request for the twin `t` of a view: in Live mode, with
    * null, the held snapshot of the store, and the alias `store` before the
    * first list.
    */
@@ -310,8 +307,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       if (requested === sessionRef.current?.scenario.twin.id) setReplacedScenario(requested);
       if (pinRef.current !== requested) return;
       setPin(null);
-      const next = requested.includes("~") ? withTwin(window.location.search, null) : withPin(window.location.search, null);
-      window.history.replaceState(null, "", next || "/");
+      const next = requested.includes("~") ? withTwin(activeSearch(), null) : withPin(activeSearch(), null);
+      rememberSearch(next);
       setSearch(next);
     });
     return () => onReplaced(null);
@@ -322,9 +319,9 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     if (!stale || !whatIfSession) return;
     if (result?.twin === whatIfSession.scenario.twin.id) setResult(null);
     if (!expiredLink) return;
-    const next = withTwin(window.location.search, basePin);
+    const next = withTwin(activeSearch(), basePin);
     setPin(basePin);
-    window.history.replaceState(null, "", next || "/");
+    rememberSearch(next);
     setSearch(next);
   }, [stale, expiredLink, basePin, result?.twin, whatIfSession]);
 
@@ -365,18 +362,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   useEffect(() => {
     const { twin: t, q } = readUrl();
     if (canQuery && q) void load(requestTwin(t), q);
-    const onPop = () => {
-      invalidateQuery();
-      setSearch(window.location.search);
-      const u = readUrl();
-      setPin(pinOf(window.location.search));
-      const cached = resultRef.current;
-      if (canQuery && u.q && !(cached?.qid === u.q && (cached.twin === u.twin || (!u.twin && isSnapshot(cached.twin))))) {
-        void load(requestTwin(u.twin), u.q);
-      }
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
   }, [canQuery]);
 
   async function run() {
@@ -393,7 +378,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       void refreshTwins();
       // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
       const urlTwin = scenarioTwin !== null || made.twin === pinRef.current ? made.twin : "";
-      window.history.pushState(null, "", viewSearch("Trace", urlTwin, "", made.qid));
+      rememberSearch(viewSearch("Trace", urlTwin, "", made.qid));
       await load(made.twin, made.qid, since);
     } catch (e) {
       if (!current()) return;
@@ -425,19 +410,19 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   /**
    * Pins the page to a twin, or with null or the alias `store` sets Live
    * mode. A change of the mode on the same twin keeps the answer and the
-   * other parameters of the URL.
+   * other parameters of the active view.
    */
   const onTwin = (id: string | null) => {
     const next = id === "store" ? null : id;
     if (next === pin) return;
     setPin(next);
     if (shownTwin(twins, next) === twin) {
-      navigate(withPin(window.location.search, next));
+      navigate(withPin(activeSearch(), next));
       return;
     }
     invalidateQuery();
     setResult(null);
-    navigate(view === "Trace" ? viewSearch("Trace", next ?? "") : withTwin(window.location.search, next));
+    navigate(view === "Trace" ? viewSearch("Trace", next ?? "") : withTwin(activeSearch(), next));
   };
 
   const timing = result && !busy ? timingText(result.ms, result.timing) : null;
@@ -470,7 +455,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     if (requests.switchTo(activeTwin, liveTrace)) setBusy(false);
     setResult((last) => last && keepTrace(last.twin, activeTwin, liveTrace) ? last : null);
   }, [activeTwin, liveTrace]);
-  // The twin of the URL of a link: the scenario twin, else the pinned twin, else none in Live mode.
+  // The twin of the active view of a link: the scenario twin, else the pinned twin, else none in Live mode.
   const linkTwin = scenarioTwin ?? basePin ?? "";
   const traceBaseTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.base : null;
 
@@ -635,7 +620,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <TopBar
         view={view}
         views={navViews}
-        href={(v) => viewSearch(v, pin ?? "", search, result?.qid ?? null) || "/"}
+        href={() => "/"}
         onView={(v) => navigate(viewSearch(v, pin ?? "", search, result?.qid ?? null))}
         twins={twins}
         twin={twin}

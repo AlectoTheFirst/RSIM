@@ -2,5 +2,5 @@
 import { createContext } from "preact";
 import type { Me } from "../api/types";
 
-/** The signed-in user, or null on a server with no sign-in. */
+/** Protected views are mounted only after successful discovery. */
 export const UserContext = createContext<Me | null>(null);

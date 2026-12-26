@@ -227,7 +227,7 @@ pub fn installed_schema() -> serde_json::Value {
             }) && *s != "mcpMessage"
         })
         .collect::<std::collections::BTreeSet<_>>();
-    json!({"openapi":"3.1.0","info":{"title":"rsim installed API","version":"2"},
+    let mut schema = json!({"openapi":"3.1.0","info":{"title":"rsim installed API","version":"2"},
         "components":{"securitySchemes":{"session":{"type":"apiKey","in":"cookie","name":"__Host-rsim_session"},
             "token":{"type":"http","scheme":"bearer"}}},
         "paths":{"/v1/operations":{"post":{"operationId":"invoke","security":[{"session":[]},{"token":[]}],
@@ -237,7 +237,49 @@ pub fn installed_schema() -> serde_json::Value {
             "responses":{"200":{"description":"Authorized JSON v2 response"},"default":{"description":"Request unavailable"}}}},
             "/v1/auth/access":{"post":{"operationId":"access","responses":{"200":{"description":"Challenge or committed decision"}}}},
             "/mcp":{"post":{"operationId":"mcpMessage","security":[{"session":[]},{"token":[]}],
-                "responses":{"200":{"description":"Authorized JSON-RPC response"}}}}}})
+                "responses":{"200":{"description":"Authorized JSON-RPC response"}}}}}});
+    let paths = &mut schema["paths"];
+    for (path, id, credential) in [
+        ("/v1/auth/setup", "enroll", false),
+        ("/v1/auth/login", "localLogin", false),
+        ("/v1/auth/logout", "signOut", true),
+        ("/v1/auth/federation/start", "startFederation", false),
+        ("/v1/auth/federation/callback", "acceptFederation", false),
+        ("/v1/auth/federation/removal", "removeIdentity", false),
+        ("/v1/twins/status", "status", true),
+        ("/v1/twins/query", "point", true),
+    ] {
+        let security = if id == "signOut" {
+            json!([{"session":[]}])
+        } else if credential {
+            json!([{"session":[]},{"token":[]}])
+        } else {
+            json!([])
+        };
+        let mut post = json!({"operationId":id,"security":security,
+            "responses":{"2XX":{"description":"Accepted"},"default":{"description":"Request unavailable"}}});
+        if !matches!(id, "status" | "signOut") {
+            let mime = if id == "acceptFederation" {
+                "application/x-www-form-urlencoded"
+            } else {
+                "application/json"
+            };
+            post["requestBody"] =
+                json!({"required":true,"content":{(mime):{"schema":{"type":"object"}}}});
+        }
+        paths[path] = json!({"post":post});
+    }
+    paths["/v1/auth/access"]["post"]["responses"]["202"] = json!({"description":"Bound challenge"});
+    paths["/v1/auth/access"]["post"]["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{
+        "type":"object","additionalProperties":false,"required":["intent"],"properties":{
+            "intent":{"type":"object","required":["operation"],"properties":{"operation":{"type":"string"}}},
+            "password":{"type":"string","writeOnly":true},"response":{"type":"object","writeOnly":true}}}}}});
+    paths["/v1/operations"]["post"]["parameters"] = json!([{"name":"X-Rsim-Context","in":"header","schema":{"type":"string","pattern":"^[0-9a-f]{32}$"}}]);
+    paths["/v1/operations"]["post"]["responses"]["200"]["headers"] = json!({
+        "X-Rsim-Context":{"schema":{"type":"string","pattern":"^[0-9a-f]{32}$"}},
+        "X-Rsim-Query-Reference":{"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{32}$"}}
+    });
+    schema
 }
 
 pub fn tool(name: &str) -> Option<Policy> {
@@ -483,8 +525,25 @@ pub fn uses_overlay(args: &Map<String, Value>) -> bool {
 }
 
 pub fn requirements(name: &str, args: &Map<String, Value>, mcp: bool) -> Option<Requirements> {
-    let policy = operation(name)?;
+    let mut policy = operation(name)?;
     audit_code(name)?;
+    // Explicit report transfers are freshly executed under the same domain
+    // policy plus export scope. They must never authorize a cached result.
+    if args.contains_key("transfer")
+        && matches!(
+            name,
+            "getTopology" | "getImpact" | "blastRadius" | "sweepLinks"
+        )
+    {
+        policy.scopes = if name == "getTopology" {
+            &[TOPO, EXPORT]
+        } else {
+            &[WHATIF, Q, EXPORT]
+        };
+        policy.change = Change::Export;
+        policy.proof = Proof::Transfer;
+        policy.quota = Quota::Transfer;
+    }
     if policy.proof == Proof::Transfer {
         let transfer: Transfer = serde_json::from_value(args.get("transfer")?.clone()).ok()?;
         if mcp || !transfer.valid() {

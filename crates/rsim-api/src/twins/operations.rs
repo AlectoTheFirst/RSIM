@@ -217,7 +217,10 @@ fn comparison(
     let scenario = args.remove("scenario");
     let revision = args.remove("revision");
     let apply = |t: &Arc<Loaded>| {
-        let tools = view.tools(Tools::pinned(t.clone(), access(user)), false);
+        let tools = view.tools(
+            Tools::pinned(t.clone(), access(user)),
+            crate::whatif_store::installed::draft_selector(c),
+        );
         if let Some(ref scenario) = scenario {
             if !down.is_empty() {
                 return Err(DENIED);
@@ -328,10 +331,24 @@ fn execute(
     if name == "getMe" {
         return Ok(
             json!({"name":user.name,"subject":access(&user).author,"source":user.source,
-            "tiers":user.tiers,"scopes":user.scopes,"allowed_tables":user.tables,"session":user.delegation.is_none()}),
+            "tiers":user.tiers,"scopes":user.scopes,"allowed_tables":user.tables,"session":user.delegation.is_none(),
+            "tables":user.tables,"auth_source":user.source,"via":if user.delegation.is_none(){"session"}else{"token"}}),
         );
     }
-    if name == "listTopologies" || name == "getEntry" {
+    if name == "listTopologies" {
+        if rpc.is_some() {
+            return Ok(
+                json!({"rsim_json":rsim_contract::json::VERSION,"kind":"topologies","topologies":[STORE]}),
+            );
+        }
+        let state = ready.slots.status();
+        return Ok(
+            json!({"rsim_json":rsim_contract::json::VERSION,"kind":"twins",
+            "twins":[{"id":STORE,"held":state.current,"previous":state.previous,"newest":state.newest,
+            "stale":state.stale,"loading":null,"reload_error":null,"changed_devices":null,"removed_devices":null}]}),
+        );
+    }
+    if name == "getEntry" {
         return json_value(ready.slots.status());
     }
     if name == "capabilities" {
@@ -348,7 +365,12 @@ fn execute(
         .transpose()?;
     let policy = policy::operation(name).ok_or(DENIED)?;
     let draft = policy.resource == Resource::Draft;
-    let mut tools = view.tools(Tools::pinned(twin.clone(), access(&user)), draft);
+    let layer_draft = policy.resource != Resource::Workspace
+        && crate::whatif_store::installed::draft_selector(&c);
+    let mut tools = view.tools(
+        Tools::pinned(twin.clone(), access(&user)),
+        draft || layer_draft,
+    );
     let mut args = c.arguments.clone();
     if name == "mcpMessage" {
         let request = rpc.ok_or(DENIED)?;
@@ -412,13 +434,38 @@ fn execute(
             let named = tools.named(&plan).map_err(query_error)?;
             tools = view.tools(
                 Tools::pinned_layer(named, twin.clone(), access(&user)),
-                false,
+                layer_draft,
             );
         } else if args.contains_key("revision") || args.contains_key("draft") {
             return Err(DENIED);
         }
     }
+    let report_transfer = args.contains_key("transfer")
+        && matches!(
+            name,
+            "getTopology" | "getImpact" | "blastRadius" | "sweepLinks"
+        );
+    if report_transfer {
+        args.remove("transfer");
+    }
     match name {
+        "getTopology" if report_transfer => {
+            let format = args.remove("format").ok_or(DENIED)?;
+            let method = registry::OPERATIONS
+                .iter()
+                .find(|r| r.id == name)
+                .and_then(|r| r.tool)
+                .ok_or(DENIED)?;
+            let out: rsim_contract::topology::TopologyOut =
+                serde_json::from_value(tool(&tools, method, args)?).map_err(invalid)?;
+            let text = match format.as_str() {
+                Some("graphml") => out.graphml(),
+                Some("d2") => out.d2(),
+                Some("mermaid") => out.mermaid(),
+                _ => return Err(DENIED),
+            };
+            Ok(json!({"text":text}))
+        }
         "exportTable" => {
             use base64::Engine;
             let table = field(&args, "table")?;

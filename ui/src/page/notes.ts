@@ -14,6 +14,10 @@ let seq = 0;
 let current: ToastNote | null = null;
 const listeners = new Set<Listener>();
 
+export function clearNotes() {
+  current = null;
+  emit();
+}
 function emit() {
   for (const l of listeners) l(current);
 }

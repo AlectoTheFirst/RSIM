@@ -1,4 +1,9 @@
-// The calls of the UI to the REST API of rsim-api, on the origin of the page.
+// View adapters for the installed, body-only protocol.
+import { ApiProblem, keep, recall, unavailable } from "./session";
+import { send as installed } from "./request";
+import { access } from "./access";
+export { ApiProblem, identify as getMe, onUnauthorized } from "./session";
+export { signOut, signIn, setUp } from "./access";
 import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, SshPin, Vendors } from "../inventory/model";
 import type {
   AccessTier,
@@ -11,11 +16,9 @@ import type {
   GithubSourcePut,
   GroupMapping,
   GroupMappingIn,
-  Me,
   NewToken,
   PathAnswer,
   SetAnswer,
-  SetupState,
   SourceText,
   Span,
   SsoProvider,
@@ -53,20 +56,7 @@ type TableDiffOut = components["schemas"]["TableDiffOut"];
 type BlastRadiusOut = components["schemas"]["BlastRadiusOut"];
 type SweepOut = components["schemas"]["SweepOut"];
 
-/** A refused request: the problem object of RFC 9457. */
-export class ApiProblem extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    readonly detail: string,
-    /** The title of the problem: a fixed text for each code. */
-    readonly title: string = detail,
-    /** The seconds of the `Retry-After` header, or null with none. */
-    readonly retryAfter: number | null = null,
-  ) {
-    super(detail);
-  }
-}
+
 
 /** The error shown when opening or running a query. */
 export function queryProblem(e: unknown, qid?: string): string {
@@ -83,30 +73,7 @@ export function retryAfterSeconds(header: string | null): number | null {
   return Number(header);
 }
 
-/**
- * The problem of a refused request. An answer with no JSON problem has the
- * reason phrase of its status as the detail, and `HTTP <status>` with no
- * reason phrase.
- */
-async function problem(r: Response): Promise<ApiProblem> {
-  const wait = retryAfterSeconds(r.headers.get("retry-after"));
-  const reason = r.statusText || `HTTP ${r.status}`;
-  try {
-    const p = (await r.json()) as { code?: string; detail?: string; title?: string };
-    const detail = p.detail ?? p.title ?? reason;
-    return new ApiProblem(r.status, p.code ?? "", detail, p.title ?? detail, wait);
-  } catch {
-    return new ApiProblem(r.status, "", reason, reason, wait);
-  }
-}
 
-/** The handler of a 401 answer: the page goes back to the sign-in. */
-let unauthorized: (() => void) | null = null;
-
-/** Sets the handler of a 401 answer of a request, or removes it with null. */
-export function onUnauthorized(handler: (() => void) | null): void {
-  unauthorized = handler;
-}
 
 /** The handler of a snapshot that a newer snapshot replaced. */
 let replacedRun: ((twin: string) => void) | null = null;
@@ -120,7 +87,7 @@ export function onReplaced(handler: ((twin: string) => void) | null): void {
 }
 
 const SNAPSHOT_RE = /^snapshot-\d{4}-\d{2}-\d{2}-\d{6}$/;
-const REPLACED_RE = /\b(snapshot-\d{4}-\d{2}-\d{2}-\d{6})\b/;
+
 
 /**
  * The path of a request on the alias `store` in place of a replaced
@@ -169,37 +136,15 @@ export function busyWait(attempt: number, retryAfter: number | null, random: num
   return base + Math.floor(random * 250);
 }
 
-/**
- * Sends a request on the origin of the page with the session cookie. A
- * refused request throws its problem; a 401 also calls the handler of
- * `onUnauthorized`, except with `expect401`, where a 401 is an answer. A
- * 503 `too_many_queries` is sent again up to `BUSY_RETRIES` times after
- * `busyWait`; the server refuses it before its handler runs, so a retry of
- * a write is safe. A replaced snapshot calls the handler of `onReplaced`,
- * and the request is sent again on the newest run when `onNewestRun` gives
- * a path.
- */
-async function send(path: string, init: RequestInit = {}, expect401 = false): Promise<Response> {
-  let r = await fetch(path, { credentials: "same-origin", ...init });
-  let p: ApiProblem | null = null;
-  for (let attempt = 0; !r.ok && r.status === 503; attempt += 1) {
-    p = await problem(r);
-    if (p.code !== "too_many_queries" || attempt === BUSY_RETRIES) break;
-    await new Promise((done) => setTimeout(done, busyWait(attempt, p!.retryAfter)));
-    r = await fetch(path, { credentials: "same-origin", ...init });
-    p = null;
+async function send(path:string, init:RequestInit = {}):Promise<Response>{
+  try { return await installed(path,init); }
+  catch(e) {
+    if (e instanceof ApiProblem && e.status === 410) {
+      const requested = /^\/v1\/twins\/([^/?]+)/.exec(path)?.[1];
+      if (requested) replacedRun?.(requested);
+    }
+    throw e;
   }
-  if (r.ok) return r;
-  if (r.status === 401 && !expect401) unauthorized?.();
-  p ??= await problem(r);
-  if (p.code !== "snapshot_replaced") throw p;
-  const requested = /^\/v1\/twins\/([^/?]+)/.exec(path)?.[1] ?? "";
-  const replaced = REPLACED_RE.exec(p.detail)?.[1];
-  const against = new URLSearchParams(path.split("?")[1]).get("against");
-  replacedRun?.(!requested.includes("~") && against === replaced ? against : requested);
-  const again = onNewestRun(path, replaced) ?? onNewestRun(path);
-  if (again === null) throw p;
-  return send(again, init, expect401);
 }
 
 const JSON_HEADERS = { "content-type": "application/json", accept: "application/json" };
@@ -210,137 +155,123 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 /** Sends a JSON body and reads the JSON answer. */
-async function sendJson<T>(method: string, path: string, body: unknown, expect401 = false): Promise<T> {
-  const r = await send(path, { method, headers: JSON_HEADERS, body: JSON.stringify(body) }, expect401);
+async function sendJson<T>(method: string, path: string, body: unknown): Promise<T> {
+  const r = await send(path, { method, headers: JSON_HEADERS, body: JSON.stringify(body) });
   return (await r.json()) as T;
 }
 
-/** Whether the server has sign-in, and whether its setup can make the first admin. */
-export async function getSetup(): Promise<SetupState> {
-  return getJson("/v1/auth/setup");
+/** Stable server handles stay in the current volatile view. The numeric row
+ * id exists solely for the legacy table component. Never send it as a handle. */
+type DirectoryRow = Record<string, unknown>;
+function indexed<T>(kind: string, rows: DirectoryRow[]): T[] {
+  return rows.map(row=>{
+    const key = kind + ":row:" + JSON.stringify([row.handle,row.provider,row.external_group,row.tier]);
+    const id = recall<number>(key) ?? ((recall<number>("nextRow") ?? 0) + 1);
+    keep("nextRow", Math.max(id, recall<number>("nextRow") ?? 0));
+    keep(key,id);
+    keep(kind + ":" + id, row);
+    return { ...row, id } as T;
+  });
 }
-
-/** Makes the first admin and signs it in. */
-export async function setUp(name: string, password: string): Promise<Me> {
-  return sendJson("POST", "/v1/auth/setup", { name, password }, true);
+function selected(kind: string,id: number) {
+  return recall<DirectoryRow>(kind + ":" + id) ?? unavailable();
 }
-
-/** Signs in and sets the session cookie. */
-export async function signIn(name: string, password: string): Promise<Me> {
-  return sendJson("POST", "/v1/auth/login", { name, password }, true);
+function tokenRows<T>(kind:string,rows:DirectoryRow[]) {
+  return indexed<T>(kind,rows.map(r=>({...r, user:r.subject, name:r.label, created_at:r.issued_at, revoked:false})));
 }
-
-/** Ends the session of the cookie. */
-export async function signOut(): Promise<void> {
-  await send("/v1/auth/logout", { method: "POST", headers: { accept: "application/json" } }, true);
-}
-
-/** The user of the session; a 401 throws its problem with no call of the handler. */
-export async function getMe(): Promise<Me> {
-  const r = await send("/v1/auth/me", { headers: { accept: "application/json" } }, true);
-  return (await r.json()) as Me;
-}
-
-/** The API tokens of the user of the session. */
 export async function listTokens(): Promise<TokenInfo[]> {
-  const body = await getJson<{ tokens: TokenInfo[] }>("/v1/auth/tokens");
-  return body.tokens;
+  const {tokens} = await getJson<{tokens:DirectoryRow[]}>("/v1/auth/tokens");
+  return tokenRows<TokenInfo>("own",tokens);
 }
 
-/** Makes an API token; the answer holds its text one time only. */
 export async function createToken(body: TokenIn): Promise<NewToken> {
-  return sendJson("POST", "/v1/auth/tokens", body);
+  const { value } = await access({ operation:"issue", name:body.name, scopes:body.scopes,
+    tables:body.allowed_tables ?? [], days:body.expires_days ?? 30 });
+  if (typeof value.token !== "string" || !/^rsim_[0-9a-f]{64}$/.test(value.token)) return unavailable();
+  const info = (await listTokens()).find(row=>selected("own",row.id).handle === value.handle);
+  if (!info) return unavailable();
+  return {token:value.token,info};
 }
-
-/** Revokes an API token of the user of the session. */
 export async function revokeToken(id: number): Promise<void> {
-  await send(`/v1/auth/tokens/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+  await access({operation:"revoke",handle:selected("own",id).handle});
 }
-
-// Admin API
-
 export async function listUsers(): Promise<User[]> {
-  const body = await getJson<{ users: User[] }>("/v1/admin/users");
-  return body.users;
+  const {users} = await getJson<{users:DirectoryRow[]}>("/v1/admin/users");
+  for (const user of users) keep("user:" + user.name, user.subject);
+  return users.map(u=>({...u,disabled:!u.enabled})) as unknown as User[];
 }
-
 export async function putUser(name: string, body: UserIn): Promise<User> {
-  return sendJson("PUT", `/v1/admin/users/${encodeURIComponent(name)}`, body);
+  await access({operation:"user", name, tier:body.tier ?? "", enabled:!body.disabled,
+    own_tokens:body.manage_own_api_keys === true, reset:!!body.password},undefined,body.password ?? undefined);
+  return (await listUsers()).find(u=>u.name===name) ?? unavailable();
 }
-
-export async function deleteUser(name: string): Promise<void> {
-  await send(`/v1/admin/users/${encodeURIComponent(name)}`, { method: "DELETE", headers: { accept: "application/json" } });
+export async function deleteUser(name:string) {
+  const subject = recall<string>("user:" + name);
+  if (!subject) return unavailable();
+  await access({operation:"disable_user", subject});
 }
-
 export async function listTiers(): Promise<AccessTier[]> {
-  const body = await getJson<{ tiers: AccessTier[] }>("/v1/admin/tiers");
-  return body.tiers;
+  return (await getJson<{ tiers: AccessTier[] }>("/v1/admin/tiers")).tiers;
 }
-
 export async function putTier(name: string, body: TierIn): Promise<AccessTier> {
-  return sendJson("PUT", `/v1/admin/tiers/${encodeURIComponent(name)}`, body);
+  await access({operation:"tier",name,scopes:body.scopes,tables:body.allowed_tables,own_tokens:body.default_own_tokens});
+  return (await listTiers()).find(t=>t.name===name) ?? unavailable();
 }
-
-export async function deleteTier(name: string): Promise<void> {
-  await send(`/v1/admin/tiers/${encodeURIComponent(name)}`, { method: "DELETE", headers: { accept: "application/json" } });
-}
-
+export async function deleteTier(name: string) { await access({operation:"retire_tier",name}); }
 export async function listSsoProviders(): Promise<SsoProvider[]> {
-  const body = await getJson<{ providers: SsoProvider[] }>("/v1/admin/sso/providers");
-  return body.providers;
+  const { providers } = await getJson<{ providers: SsoProvider[] }>("/v1/admin/sso/providers");
+  return providers.map(p=>({...p, idp_certificates: p.idp_certificates ?? []}));
 }
-
+/** Provider setup is a complete, explicitly pinned public policy. */
 export async function putSsoProvider(slug: string, body: SsoProviderPut): Promise<SsoProvider> {
-  return sendJson("PUT", `/v1/admin/sso/providers/${encodeURIComponent(slug)}`, body);
+  const provider = {...body,slug};
+  if (!("verification_keys" in provider)) throw new ApiProblem(400,"invalid","Import a pinned provider policy.");
+  await access({operation:"provider",provider});
+  return (await listSsoProviders()).find(p=>p.slug===slug) ?? unavailable();
 }
-
-export async function deleteSsoProvider(slug: string): Promise<void> {
-  await send(`/v1/admin/sso/providers/${encodeURIComponent(slug)}`, { method: "DELETE", headers: { accept: "application/json" } });
-}
-
+export async function deleteSsoProvider(slug: string) { await access({operation:"retire_provider",provider:slug}); }
 export async function listGroupMappings(): Promise<GroupMapping[]> {
-  const body = await getJson<{ mappings: GroupMapping[] }>("/v1/admin/groups");
-  return body.mappings;
+  const {mappings}=await getJson<{mappings:DirectoryRow[]}>("/v1/admin/groups");
+  return indexed<GroupMapping>("mapping",mappings);
 }
-
-export async function createGroupMapping(body: GroupMappingIn): Promise<GroupMapping> {
-  return sendJson("POST", "/v1/admin/groups", body);
+export async function createGroupMapping(body:GroupMappingIn):Promise<GroupMapping>{
+  await access({operation:"mapping",provider:body.provider,group:body.external_group,tier:body.tier,
+    own_tokens:body.manage_own_api_keys,enabled:body.enabled});
+  return (await listGroupMappings()).find(m=>m.provider===body.provider && m.external_group===body.external_group && m.tier===body.tier) ?? unavailable();
 }
-
-export async function putGroupMapping(id: number, body: GroupMappingIn): Promise<GroupMapping> {
-  return sendJson("PUT", `/v1/admin/groups/${id}`, body);
+export async function putGroupMapping(id:number,body:GroupMappingIn) {
+  const prior = selected("mapping",id);
+  if (prior.provider!==body.provider || prior.external_group!==body.external_group || prior.tier!==body.tier)
+    throw new ApiProblem(400,"invalid","Retire the old mapping before changing its identity.");
+  return createGroupMapping(body);
 }
-
-export async function deleteGroupMapping(id: number): Promise<void> {
-  await send(`/v1/admin/groups/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+export async function deleteGroupMapping(id:number) {
+  const row=selected("mapping",id);
+  await access({operation:"retire_mapping", provider:row.provider, group:row.external_group, tier:row.tier});
 }
-
 export async function listAdminTokens(): Promise<AdminTokenInfo[]> {
-  const body = await getJson<{ tokens: AdminTokenInfo[] }>("/v1/admin/tokens");
-  return body.tokens;
+  const {tokens} = await getJson<{tokens:DirectoryRow[]}>("/v1/admin/tokens");
+  return tokenRows<AdminTokenInfo>("all",tokens);
 }
-
-export async function revokeAdminToken(id: number): Promise<void> {
-  await send(`/v1/admin/tokens/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+export async function revokeAdminToken(id:number) {
+  const row = selected("all",id);
+  await access({operation:"revoke_delegation",subject:row.subject,handle:row.handle});
 }
-
-export async function getAuthSettings(): Promise<AuthSettings> {
-  return getJson("/v1/admin/settings");
+export async function getAuthSettings():Promise<AuthSettings>{ return getJson("/v1/admin/settings"); }
+export async function putAuthSettings(body:AuthSettings): Promise<AuthSettings>{
+  await access({operation:"settings",local_enabled:body.local_enabled,sso_token_max_days:body.sso_token_max_days});
+  return getAuthSettings();
 }
-
-export async function putAuthSettings(body: AuthSettings): Promise<AuthSettings> {
-  return sendJson("PUT", "/v1/admin/settings", body);
-}
-
-export async function listAuthEvents(before?: number | null, limit = 100): Promise<AuthEventPage> {
-  const q = new URLSearchParams({ limit: String(limit) });
-  if (before != null) q.set("before", String(before));
-  return getJson(`/v1/admin/events?${q.toString()}`);
+export async function listAuthEvents(before?:number|null,limit=100):Promise<AuthEventPage>{
+  const offset = before ?? 0;
+  const page = await getJson<{events:DirectoryRow[];next_offset:number|null}>("/v1/admin/events?offset="+offset+"&limit="+limit);
+  return {events:page.events.map((row,i)=>({id:offset+i+1,at:String(row.recorded_at),subject:String(row.subject ?? ""),
+    event:String(row.kind),detail:"Operation "+String(row.operation_code)+" / decision "+String(row.reason_code)})),next_before:page.next_offset};
 }
 
 export interface TwinRef {
   id: string;
-  href: string;
+  href?: string;
   /** For the alias `store`: the newest built snapshot, or null before the first build. */
   held?: string | null;
   /** For the alias `store`: the number of devices that the held snapshot changed, or null when not known. */
@@ -369,10 +300,7 @@ export async function getTwin(id: string): Promise<{ twin: Twin; topology: strin
   return getJson(`/v1/twins/${encodeURIComponent(id)}`);
 }
 
-/**
- * Makes the query resource of a query. The server answers 303 and the
- * browser follows it, so the URL of the response names the query.
- */
+/** Only the authenticated reference crosses the boundary. */
 export async function createQuery(
   twin: string,
   body: Record<string, unknown>,
@@ -386,9 +314,9 @@ export async function createQuery(
     headers: JSON_HEADERS,
     body: JSON.stringify(body),
   });
-  const m = /^\/v1\/twins\/([^/]+)\/queries\/([^/]+)$/.exec(new URL(r.url).pathname);
-  if (!m) throw new ApiProblem(r.status, "", `no query resource: ${r.url}`);
-  return { twin: decodeURIComponent(m[1]!), qid: decodeURIComponent(m[2]!) };
+  const qid = r.headers.get("x-rsim-query-reference");
+  if (!qid || !/^[A-Za-z0-9_-]{32}$/.test(qid)) return unavailable();
+  return { twin, qid };
 }
 
 /** The engine time of a response, from its `Server-Timing` header. */
@@ -609,18 +537,22 @@ export const putCollection = (c: Collection) => put("/v1/inventory/collection", 
 /** Requests a collection now; the answer is the requested devices. */
 async function collect(path: string): Promise<string[]> {
   const r = await send(path, { method: "POST", headers: { accept: "application/json" } });
-  return ((await r.json()) as { devices: string[] }).devices;
+  const result = await r.json();
+  if (result.queued !== true) return unavailable();
+  return [decodeURIComponent(path.split("/").at(-2)!)];
 }
 /** Requests a new SSH host key pin of a device; the answer is the device. */
 export async function replacePin(name: string): Promise<string> {
-  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/replace-pin`, { method: "POST", headers: { accept: "application/json" } });
-  return ((await r.json()) as { device: string }).device;
+  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/replace-pin`, { method: "POST" });
+  if ((await r.json()).queued !== true) return unavailable();
+  return name;
 }
 
 /** Requests a site import of a device; the answer is the device. */
 export async function importSites(name: string): Promise<string> {
-  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/import-sites`, { method: "POST", headers: { accept: "application/json" } });
-  return ((await r.json()) as { device: string }).device;
+  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/import-sites`, { method: "POST" });
+  if ((await r.json()).queued !== true) return unavailable();
+  return name;
 }
 
 export const collectDevice = (name: string) => collect(`/v1/inventory/devices/${encodeURIComponent(name)}/collect`);

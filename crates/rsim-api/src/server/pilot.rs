@@ -220,6 +220,36 @@ async fn dispatch<'pilot>(
     };
     gate.check()?;
     let request = &request.0;
+    // The only unauthenticated GETs are the immutable files embedded at
+    // compile time. No dynamic routing, directory reads, query or SPA fallback.
+    if request.method == "GET"
+        && request.body.is_empty()
+        && !request.headers.contains_key("authorization")
+        && !request.headers.contains_key("range")
+        && service.pilot.page_origin(request)
+        && let Some(file) = crate::ui::get(&request.path)
+    {
+        return Ok(Response {
+            status: 200,
+            body: file.body.to_vec(),
+            headers: vec![
+                ("Content-Type".into(), file.content_type.into()),
+                (
+                    "Content-Security-Policy".into(),
+                    crate::ui::CONTENT_SECURITY_POLICY.into(),
+                ),
+                ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+                ("Cross-Origin-Resource-Policy".into(), "same-origin".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                ("Cache-Control".into(), "no-store".into()),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+                (
+                    "Strict-Transport-Security".into(),
+                    "max-age=31536000".into(),
+                ),
+            ],
+        });
+    }
     if matches!(
         request.path.as_str(),
         "/v1/auth/setup"
@@ -254,6 +284,12 @@ async fn dispatch<'pilot>(
         .await
     {
         Ok(reply) => reply,
+        Err(Fault::MissingIdentity)
+            if request.headers.contains_key("cookie")
+                && !request.headers.contains_key("authorization") =>
+        {
+            return Ok(crate::install::expired_cookie());
+        }
         Err(error) => return Ok(refusal(error)),
     };
     let response = match pending

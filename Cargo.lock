@@ -3319,6 +3319,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsim-client"
+version = "0.1.23"
+dependencies = [
+ "base64 0.22.1",
+ "rsim-contract",
+ "rustix",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "rsim-collect"
 version = "0.1.23"
 dependencies = [
@@ -3550,6 +3564,7 @@ dependencies = [
  "ratatui",
  "rsim-api",
  "rsim-cli",
+ "rsim-client",
  "rsim-contract",
  "rsim-store",
  "rsim-test-support",
