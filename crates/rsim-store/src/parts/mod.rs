@@ -61,6 +61,18 @@ pub trait Stage {
     fn stage(&mut self, part: &Sealed) -> Result<()>;
 }
 
+impl<S: Stage> Stage for &mut S {
+    fn check(&self) -> Result<()> {
+        (**self).check()
+    }
+    fn generation(&self) -> Result<Generation<'_>> {
+        (**self).generation()
+    }
+    fn stage(&mut self, part: &Sealed) -> Result<()> {
+        (**self).stage(part)
+    }
+}
+
 /// The path is fixed during installation and never taken from a stored record.
 pub struct Decoder(PathBuf);
 

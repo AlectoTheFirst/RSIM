@@ -1,3 +1,4 @@
+mod capacity;
 use super::*;
 use crate::{Extract, RawSection, Vendor};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};

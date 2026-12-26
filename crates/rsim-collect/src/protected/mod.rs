@@ -6,8 +6,7 @@ use rsim_store::{
     DeviceManifest, Hash, SectionStatus, TableRef,
     codec::{
         self, CapturePart, Descriptor, Digest, IndexEntry, IndexPage, Observation, Purpose,
-        Reference, Scope, SectionEvidence, Snapshot, SnapshotGraph, TablePage, TablePart,
-        device_key, sha256,
+        Reference, Scope, SectionEvidence, Snapshot, SnapshotGraph, device_key, sha256,
     },
     immutable::{self, Access, StagedGraph, Store, snapshot_key, table_key},
     parts::{InputRow, Writer},

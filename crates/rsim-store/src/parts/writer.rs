@@ -70,7 +70,8 @@ impl StagedPage {
 pub struct Writer<'a, S> {
     request: &'a Request,
     decoder: &'a Decoder,
-    stage: &'a mut S,
+    stage: S,
+    buffer_limit: usize,
     table: &'static TableSchema,
     staged: StagedPage,
     bytes: Zeroizing<Vec<u8>>,
@@ -80,7 +81,7 @@ pub struct Writer<'a, S> {
     _scratch: memory::Credit,
 }
 
-impl<'a, S: Stage> Writer<'a, S> {
+impl<'a, S: Stage> Writer<'a, &'a mut S> {
     pub fn new(
         request: &'a Request,
         decoder: &'a Decoder,
@@ -90,6 +91,57 @@ impl<'a, S: Stage> Writer<'a, S> {
         schema: u32,
         target_rows: usize,
     ) -> Result<Self> {
+        Self::start(
+            request,
+            decoder,
+            stage,
+            table,
+            cycle,
+            schema,
+            (target_rows, wire::MAX_WIRE),
+        )
+    }
+}
+impl<'a, S: Stage> Writer<'a, S> {
+    /// Share a bounded page builder across all devices in one collection.
+    pub fn packed(
+        request: &'a Request,
+        decoder: &'a Decoder,
+        stage: S,
+        table: &'static TableSchema,
+        cycle: u64,
+        schema: u32,
+        target_rows: usize,
+    ) -> Result<Self> {
+        Self::start(
+            request,
+            decoder,
+            stage,
+            table,
+            cycle,
+            schema,
+            (target_rows, MIB),
+        )
+    }
+    pub fn rows(&self) -> Result<u64> {
+        if self.failed {
+            return Err(Error::Integrity);
+        }
+        self.staged
+            .page
+            .rows
+            .checked_add(self.offsets.len() as u64)
+            .ok_or(Error::Oversize)
+    }
+    fn start(
+        request: &'a Request,
+        decoder: &'a Decoder,
+        stage: S,
+        table: &'static TableSchema,
+        cycle: u64,
+        schema: u32,
+        (target_rows, buffer_limit): (usize, usize),
+    ) -> Result<Self> {
         stage.check()?;
         if target_rows == 0
             || target_rows > wire::MAX_ROWS
@@ -98,7 +150,7 @@ impl<'a, S: Stage> Writer<'a, S> {
         {
             return Err(Error::Integrity);
         }
-        let scratch = request.reserve(wire::MAX_WIRE + MIB, false)?;
+        let scratch = request.reserve(buffer_limit + MIB, false)?;
         let credit = request.reserve(MIB, false)?;
         Ok(Self {
             request,
@@ -115,7 +167,8 @@ impl<'a, S: Stage> Writer<'a, S> {
                 },
                 _credit: credit,
             },
-            bytes: Zeroizing::new(Vec::with_capacity(wire::MAX_WIRE)),
+            buffer_limit,
+            bytes: Zeroizing::new(Vec::with_capacity(buffer_limit)),
             offsets: Vec::with_capacity(target_rows + 1),
             target_rows,
             failed: false,
@@ -134,11 +187,24 @@ impl<'a, S: Stage> Writer<'a, S> {
             .columns_of(self.staged.page.schema)
             .ok_or(Error::Integrity)?;
         let size = row.size(columns)?;
-        if self.offsets.len() == self.target_rows || self.bytes.len() + size > wire::MAX_WIRE {
+        if self.offsets.len() == self.target_rows || self.bytes.len() + size > self.buffer_limit {
             self.flush()?;
         }
-        self.offsets.push(self.bytes.len());
-        row.append(&mut self.bytes)?;
+        if size > self.buffer_limit {
+            // An unusually large row is encoded on its own. Reserve its
+            // complete wire representation before allocating the buffer.
+            let _extra = self.request.reserve(size, false)?;
+            let mut large = Zeroizing::new(Vec::with_capacity(size));
+            row.append(&mut large)?;
+            std::mem::swap(&mut self.bytes, &mut large);
+            self.offsets.push(0);
+            let result = self.flush();
+            std::mem::swap(&mut self.bytes, &mut large);
+            result?;
+        } else {
+            self.offsets.push(self.bytes.len());
+            row.append(&mut self.bytes)?;
+        }
         self.failed = false;
         Ok(())
     }

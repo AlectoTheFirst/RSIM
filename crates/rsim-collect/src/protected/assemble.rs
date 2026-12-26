@@ -43,7 +43,7 @@ pub struct Assembly<'a, A> {
     previous: BTreeMap<String, Observation>,
     devices: BTreeMap<String, Reference>,
     tables: BTreeMap<Digest, Reference>,
-    pages: BTreeMap<String, TablePage>,
+    pages: BTreeMap<String, Writer<'a, immutable::TableStage<'a, A>>>,
     captures: BTreeMap<Hash, codec::Capture>,
     last: Option<String>,
     changed: bool,
@@ -227,18 +227,25 @@ impl<'a, A: Access> Assembly<'a, A> {
         groups: Vec<(usize, Vec<rsim_store::Row>)>,
     ) -> Result<TableRef> {
         let table = rsim_store::table(name).ok_or(Fault::Integrity)?;
-        let (memory, decoder) = self.access.table_reader().map_err(storage)?;
-        let mut stage = self.store.table_stage(self.access, self.config.generation);
-        let mut writer = Writer::new(
-            memory,
-            decoder,
-            &mut stage,
-            table,
-            self.snapshot.cycle,
-            table.version,
-            self.config.rows_per_part,
-        )
-        .map_err(table_error)?;
+        let writer = match self.pages.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let (memory, decoder) = self.access.table_reader().map_err(storage)?;
+                let stage = self.store.table_stage(self.access, self.config.generation);
+                let writer = Writer::packed(
+                    memory,
+                    decoder,
+                    stage,
+                    table,
+                    self.snapshot.cycle,
+                    table.version,
+                    self.config.rows_per_part,
+                )
+                .map_err(table_error)?;
+                e.insert(writer)
+            }
+        };
+        let first_row = writer.rows().map_err(table_error)?;
         for (i, rows) in groups {
             let blob = sections
                 .get(i)
@@ -255,34 +262,16 @@ impl<'a, A: Access> Assembly<'a, A> {
                     .map_err(table_error)?;
             }
         }
-        let staged = writer.finish().map_err(table_error)?;
-        let page = self
-            .pages
-            .entry(name.to_owned())
-            .or_insert_with(|| TablePage {
-                table: name.to_owned(),
-                cycle: self.snapshot.cycle,
-                schema: table.version,
-                parts: Vec::new(),
-                rows: 0,
-            });
-        let first_row = page.rows;
-        for p in &staged.page().parts {
-            if page.parts.len() >= 4096 {
-                return Err(Fault::Oversize);
-            }
-            page.parts.push(TablePart {
-                first_row: page.rows,
-                rows: p.rows,
-                reference: p.reference,
-            });
-            page.rows = page.rows.checked_add(p.rows).ok_or(Fault::Oversize)?;
-        }
+
         Ok(TableRef {
             cycle: self.snapshot.cycle,
             version: table.version,
             first_row,
-            rows: page.rows - first_row,
+            rows: writer
+                .rows()
+                .map_err(table_error)?
+                .checked_sub(first_row)
+                .ok_or(Fault::Integrity)?,
         })
     }
 
@@ -491,7 +480,9 @@ impl<'a, A: Access> Assembly<'a, A> {
                 })
                 .collect(),
         )?;
-        for (_, page) in std::mem::take(&mut self.pages) {
+        for (_, writer) in std::mem::take(&mut self.pages) {
+            let staged = writer.finish().map_err(table_error)?;
+            let page = staged.page();
             let reference = self.seal(Purpose::TablePart, &page.encode().map_err(integrity)?)?;
             self.tables
                 .insert(table_key(&page.table, page.cycle), reference);
