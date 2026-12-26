@@ -15,9 +15,27 @@ import time
 
 PIN = re.compile("[0-9a-f]{64}")
 COMMIT = re.compile("[0-9a-f]{40}")
-ROLES = frozenset(("api", "audit", "backup", "collector", "converter", "demo-seed", "git", "grant-admin",
-                   "key-release", "migrator", "postgres", "prune", "restore", "rotation", "stage",
-                   "verifier", "verify-api", "webhook"))
+ROLE_USERS = {
+    "api": "65531:65532",
+    "audit": "65518:65518",
+    "backup": "65519:65532",
+    "collector": "65532:65532",
+    "converter": "65526:65532",
+    "demo-seed": "65528:65532",
+    "git": "65521:65521",
+    "grant-admin": "65523:65523",
+    "key-release": "65517:65517",
+    "migrator": "65522:65522",
+    "postgres": "999:999",
+    "prune": "65529:65532",
+    "restore": "65527:65532",
+    "rotation": "65530:65532",
+    "stage": "65532:65532",
+    "verifier": "65524:65524",
+    "verify-api": "65525:65532",
+    "webhook": "65520:65520",
+}
+ROLES = frozenset(ROLE_USERS)
 TOOLS = {
     "rsim-clients": {"rsim", "rsim-mcp", "rsim-tui"},
     "rsim-host-tools": {"rsim-" + name for name in (
@@ -73,7 +91,15 @@ def inspect_package(path, names):
     require(seen == names)
 
 
-def inspect_image(path, pin):
+def inspect_launch(settings, role, commit):
+    config = settings["config"]
+    require(config.get("Labels", {}).get("org.opencontainers.image.revision") == commit)
+    require(config.get("User") == ROLE_USERS[role])
+    require(config.get("Entrypoint") == ["/usr/local/bin/rsim-pilot"])
+    require(config.get("Cmd") == ["run", "--role", role, "--profile", "/etc/rsim/profile.json"])
+
+
+def inspect_image(path, pin, role, commit):
     # Inspect the OCI graph in place. Never unpack or invoke an image during review.
     blobs = {}
     index = None
@@ -106,7 +132,7 @@ def inspect_image(path, pin):
                 blobs[name] = (size, metadata)
     require(layout and index["schemaVersion"] == 2 and len(index["manifests"]) == 1)
     pending = index["manifests"][:]
-    runnable = False
+    runnable = 0
     require(pending[0]["digest"] == "sha256:" + pin)
     visited = set()
     while pending:
@@ -132,17 +158,37 @@ def inspect_image(path, pin):
             config = body["config"]["digest"]
             require(re.fullmatch("sha256:[0-9a-f]{64}", config))
             settings = json.loads(blobs[config[7:]][1], object_pairs_hook=unique)
-            runnable |= settings.get("os") == "linux" and settings.get("architecture") == "amd64"
+            system = (settings.get("os"), settings.get("architecture"))
+            if "platform" in child:
+                platform = child["platform"]
+                require((platform["os"], platform["architecture"]) == system)
+            if system == ("linux", "amd64"):
+                inspect_launch(settings, role, commit)
+                runnable += 1
             pending.extend([body["config"], *body["layers"]])
         else:
             require(name != pin)
-    require(runnable and visited == set(blobs))
+    require(runnable == 1 and visited == set(blobs))
+
+
+def check_release(root, entries):
+    # The release workflow checksums the image lock, all three tool archives
+    # and deployment bundles. The sealed site records contain the bundles.
+    sums = {}
+    manifest = small(root / "SHA256SUMS")
+    require(hashlib.sha256(manifest).hexdigest() == entries["SHA256SUMS"]["sha256"])
+    for line in manifest.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9][a-zA-Z0-9+._-]*)", line)
+        require(match and match[2] not in sums)
+        sums[match[2]] = match[1]
+    for path in ["images.lock.json", *("tools/" + name + "-linux-amd64.tar.gz" for name in TOOLS)]:
+        require(sums.get(Path(path).name) == entries[path]["sha256"])
 
 
 def inventory(root):
     require(root.is_absolute() and root.resolve(strict=True) == root and root.is_dir())
     require(not root.stat().st_mode & 0o022)
-    required = {"images.lock.json", "targets.json"}
+    required = {"images.lock.json", "targets.json", "SHA256SUMS"}
     required.update("site/" + section + ".sealed" for section in SITE)
     required.update("guides/" + guide + ".md" for guide in GUIDES)
     required.update("images/" + role + ".oci" for role in ROLES)
@@ -164,9 +210,11 @@ def inventory(root):
             require(m.st_size == size and m == regular(path))
             entries[name] = {"size": size, "sha256": digest}
     require(set(entries) == required)
+    check_release(root, entries)
     targets = json.loads(small(root / "targets.json"), object_pairs_hook=unique)
     lock = json.loads(small(root / "images.lock.json"), object_pairs_hook=unique)
-    require(set(targets["roles"]) == set(ROLES) == set(lock["images"]) and set(targets["packages"]) == set(TOOLS))
+    require(set(targets) == {"roles", "packages"} and set(targets["roles"]) == ROLES == set(lock["images"]))
+    require(sorted(targets["packages"]) == sorted(TOOLS))
     require(set(lock) == {"version", "commit", "images"} and type(lock["version"]) is int
             and lock["version"] == 1 and COMMIT.fullmatch(lock["commit"]) and int(lock["commit"], 16))
     distinct = set()
@@ -177,7 +225,7 @@ def inventory(root):
         pin = value.rsplit(":", 1)[1]
         require(pin not in distinct)
         distinct.add(pin)
-        inspect_image(root / ("images/" + role + ".oci"), pin)
+        inspect_image(root / ("images/" + role + ".oci"), pin, role, lock["commit"])
     for name, members in TOOLS.items():
         inspect_package(root / ("tools/" + name + "-linux-amd64.tar.gz"), members)
     return lock["commit"], entries
@@ -224,6 +272,8 @@ def review(args):
     require(PIN.fullmatch(body["set_digest"]) and int(body["set_digest"], 16))
     commit, files = inventory(root)
     require(body["files"] == files and body["commit"] == commit)
+    # Large archives can take longer to read than the remaining approval window.
+    require(body["created"] <= int(time.time()) < body["expires"])
     print("Offline inventory verified. Check custody and current denials before release.")
 
 

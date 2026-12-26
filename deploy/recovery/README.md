@@ -8,7 +8,7 @@ Use a private working directory on a trusted Linux runtime. Provision the verifi
 
 | Location | Required contents |
 |---|---|
-| Root | The approved `images.lock.json` and the matching [targets.json](../release/targets.json). |
+| Root | Copy `images.lock.json`, `SHA256SUMS` and the matching [targets.json](../release/targets.json) from the approved release. |
 | `images` | One uncompressed OCI archive named after each role with the suffix `.oci`. Retain the original manifest digest and all referenced blobs, including the Linux amd64 image. |
 | `tools` | The three release archives `rsim-clients-linux-amd64.tar.gz`, `rsim-host-tools-linux-amd64.tar.gz` and `rsim-owner-tools-linux-amd64.tar.gz`. Keep the owner tools on the independent device when using them. |
 | `guides` | Copy deployment.md and recovery.md from the product guides. Include operator.md, offline.md, monitor.md, receivers.md, provision.md, approvals.md, copies.md and exercise.md from the [qualification procedures](../tests/security/pilot/). Add the approved site instructions as site.md. |
@@ -23,6 +23,8 @@ The site records cover these subjects.
 - `expected-answers` records separately approved positive and denied comparisons for the selected cut. `rollback` identifies the isolated pre-cutover set, first-write evidence, issuer changes and the approved recovery point.
 
 ## Verify the inventory
+
+Check `SHA256SUMS` against the independent release record. The inventory command compares it with the image lock and all three tool archives. For each role it verifies the Linux amd64 image digest, revision label, service account, entry point and profile command before requesting approval. It reads the archives in place.
 
 Run the following command on the staging host. All paths are absolute. Use UTC seconds for the expiry. The set digest and site ID use lower-case hexadecimal.
 

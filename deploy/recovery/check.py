@@ -7,6 +7,7 @@ import json
 import subprocess
 import tarfile
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 import contextlib
 import alarms
@@ -20,14 +21,17 @@ def add(tar, name, data, mode=0o444):
     tar.addfile(info, io.BytesIO(data))
 
 
-def image(path, role):
+def image(path, role, revision="1" * 40, user=None, command=None):
     with tarfile.open(path, "w") as archive:
         def blob(data, kind):
             raw = json.dumps(data).encode()
             pin = hashlib.sha256(raw).hexdigest()
             add(archive, "blobs/sha256/" + pin, raw)
             return dict(size=len(raw), digest="sha256:" + pin, mediaType="application/vnd.oci.image." + kind)
-        config = blob(dict(os="linux", architecture="amd64"), "config.v1+json")
+        launch = dict(User=user or kit.ROLE_USERS[role], Entrypoint=["/usr/local/bin/rsim-pilot"],
+                      Cmd=command or ["run", "--role", role, "--profile", "/etc/rsim/profile.json"],
+                      Labels={"org.opencontainers.image.revision": revision})
+        config = blob(dict(os="linux", architecture="amd64", config=launch), "config.v1+json")
         layer = blob(role, "layer.v1.tar")
         item = blob(dict(schemaVersion=2, config=config, layers=[layer]), "manifest.v1+json")
         add(archive, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
@@ -36,6 +40,37 @@ def image(path, role):
 
 
 class Offline(unittest.TestCase):
+    def test_release_targets(self):
+        root = Path(kit.__file__).resolve().parents[2]
+        targets = json.loads((root / "deploy/release/targets.json").read_bytes())["roles"]
+        self.assertEqual(set(targets), kit.ROLES)
+        stages = {}
+        for line in (root / "Containerfile").read_text().splitlines():
+            if line.startswith("FROM "):
+                _, base, _, stage = line.split()
+                stages[stage] = dict(stages.get(base, {}))
+            elif line.startswith(("USER ", "CMD ", "ENTRYPOINT ")):
+                key, value = line.split(" ", 1)
+                stages[stage][key] = value if key == "USER" else json.loads(value)
+        for role, name in targets.items():
+            with self.subTest(role=role):
+                target = stages[name]
+                self.assertEqual(target["USER"], kit.ROLE_USERS[role])
+                self.assertEqual(target["ENTRYPOINT"], ["/usr/local/bin/rsim-pilot"])
+                self.assertEqual(target["CMD"], ["run", "--role", role, "--profile", "/etc/rsim/profile.json"])
+
+    def test_launch_matches_release(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "image.oci"
+            for change in (dict(revision="2" * 40), dict(user="65532:65532"),
+                           dict(command=["run", "--role", "collector", "--profile", "/etc/rsim/profile.json"])):
+                with self.subTest(change=change):
+                    digest = image(path, "api", **change)
+                    with self.assertRaises(ValueError):
+                        kit.inspect_image(path, digest[7:], "api", "1" * 40)
+            digest = image(path, "api")
+            kit.inspect_image(path, digest[7:], "api", "1" * 40)
+
     def test_inventory(self):
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
             parent = Path(work).resolve()
@@ -57,6 +92,17 @@ class Offline(unittest.TestCase):
                 with tarfile.open(root / f"tools/{name}-linux-amd64.tar.gz", "w:gz") as archive:
                     for command in members:
                         add(archive, command, b"synthetic member", 0o555)
+            packages = [root / "images.lock.json", *sorted((root / "tools").iterdir())]
+            sums = "".join(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.name + "\n" for p in packages)
+            release = root / "SHA256SUMS"
+            first, *tools = sums.splitlines(keepends=True)
+            wrong_tool = "0" * 64 + tools[0][64:]
+            for invalid in ("".join(tools), sums + first, first + "".join(tools[1:]),
+                            first + wrong_tool + "".join(tools[1:])):
+                release.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    kit.inventory(root)
+            release.write_text(sums)
             args = SimpleNamespace(action="prepare", root=root, manifest=parent / "inventory.json",
                                    set_digest="2"*64, sequence=3, site="4"*32, profile="helm",
                                    expires=int(kit.time.time()) + 600)
@@ -71,6 +117,9 @@ class Offline(unittest.TestCase):
             subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", seed,
                             "-in", args.manifest, "-out", args.signature], check=True)
             kit.review(args)
+            with patch.object(kit.time, "time", side_effect=[args.expires - 1, args.expires]):
+                with self.assertRaises(ValueError):
+                    kit.review(args)
             (root / "site/trust.sealed").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 kit.review(args)
