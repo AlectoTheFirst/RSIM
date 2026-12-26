@@ -56,6 +56,40 @@ enum Intent {
         retiring: Option<String>,
         enabled: bool,
     },
+    Schedule {
+        version: i64,
+        policy: String,
+        interval_seconds: u32,
+        expires: i64,
+        enabled: bool,
+    },
+    ConfirmPin {
+        job: String,
+        target: String,
+        request: String,
+    },
+    DisableUser {
+        subject: String,
+    },
+    RetireTier {
+        name: String,
+    },
+    RetireProvider {
+        provider: String,
+    },
+    RetireMapping {
+        provider: String,
+        group: String,
+        tier: String,
+    },
+    RevokeDelegation {
+        subject: String,
+        handle: String,
+    },
+    Settings {
+        local_enabled: bool,
+        sso_token_max_days: u32,
+    },
     Approve {
         target: String,
     },
@@ -182,6 +216,51 @@ impl Intent {
                 38
             }
             Self::Provider { provider } if provider.acceptable() => 40,
+            Self::Schedule {
+                version,
+                policy,
+                interval_seconds: 10..=86400,
+                expires,
+                ..
+            } if *version > 0
+                && *expires > 0
+                && policy.len() == 64
+                && policy.bytes().all(|v| v.is_ascii_hexdigit()) =>
+            {
+                41
+            }
+            Self::ConfirmPin {
+                job,
+                target,
+                request,
+            } if handle(job)
+                && [target, request]
+                    .into_iter()
+                    .all(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
+                41
+            }
+            Self::DisableUser { subject } if handle(subject) => 41,
+            Self::RetireTier { name } if crate::valid_tier_name(name) => 41,
+            Self::RetireProvider { provider } if crate::valid_provider_slug(provider) => 41,
+            Self::RetireMapping {
+                provider,
+                group,
+                tier,
+            } if crate::valid_provider_slug(provider)
+                && identifier(group)
+                && crate::valid_tier_name(tier) =>
+            {
+                41
+            }
+            Self::RevokeDelegation {
+                subject,
+                handle: id,
+            } if handle(subject) && handle(id) => 41,
+            Self::Settings {
+                sso_token_max_days: 1..=90,
+                ..
+            } => 41,
             Self::Approve { target }
                 if target.len() == 64
                     && target

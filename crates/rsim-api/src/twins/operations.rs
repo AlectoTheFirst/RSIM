@@ -149,19 +149,22 @@ fn checked<'a>(
     Ok(&slot.value)
 }
 fn catalogue(user: &Identity, tools: Tools) -> Result<Value> {
-    let entries = registry::OPERATIONS
-        .iter()
-        .filter(|op| {
-            let Some(p) = policy::operation(op.id) else {
+    let entries = policy::installed_operations()
+        .filter(|name| {
+            let Some(p) = policy::operation(name) else {
                 return false;
             };
             p.allows(user.delegation.is_none(), |s| user.has(s))
-                && op.tool.is_none_or(|t| tools.visible(t))
-                && (!registry::is_scenario(op) || tools.has_scenarios())
-                && (!registry::is_suite(op) || tools.has_suites())
+                && registry::OPERATIONS
+                    .iter()
+                    .find(|op| op.id == *name)
+                    .is_none_or(|op| {
+                        op.tool.is_none_or(|t| tools.visible(t))
+                            && (!registry::is_scenario(op) || tools.has_scenarios())
+                            && (!registry::is_suite(op) || tools.has_suites())
+                    })
         })
-        .map(|op| op.id)
-        .collect::<Vec<_>>();
+        .collect::<std::collections::BTreeSet<_>>();
     Ok(
         json!({"operations":entries,"tables":user.tables,"scopes":user.scopes,"session":user.delegation.is_none()}),
     )
@@ -571,6 +574,51 @@ impl Twins {
                 .collect::<String>();
             return Ok(Answer {
                 value: json!({"target":digest}),
+                reference: None,
+            });
+        }
+        if call.operation == "getOpenApi" {
+            return Ok(Answer {
+                value: policy::installed_schema(),
+                reference: None,
+            });
+        }
+        if grant.policy.resource == Resource::Admin && grant.policy.change == policy::Change::Read
+            || matches!(call.operation.as_str(), "listTokens" | "listSshPins")
+        {
+            let argument = |name: &str, default: i32| -> Result<i32> {
+                match call.arguments.get(name) {
+                    None => Ok(default),
+                    Some(v) => i32::try_from(v.as_i64().ok_or(DENIED)?).map_err(invalid),
+                }
+            };
+            let start = argument("offset", 0)?;
+            let limit = argument("limit", 100)?;
+            let value = permit
+                .directory(start, limit)
+                .await
+                .map_err(Error::Service)?;
+            let field = match call.operation.as_str() {
+                "listUsers" => Some("users"),
+                "listTokens" | "listAllTokens" => Some("tokens"),
+                "listGroupMappings" => Some("mappings"),
+                "listTiers" => Some("tiers"),
+                "listSsoProviders" => Some("providers"),
+                "listAuthEvents" => Some("events"),
+                "listSshPins" => Some("pins"),
+                "getAuthSettings" => None,
+                _ => return Err(DENIED),
+            };
+            let value = if let Some(field) = field {
+                let more = value
+                    .as_array()
+                    .is_some_and(|rows| rows.len() == limit as usize);
+                json!({(field):value,"next_offset":more.then_some(start+limit)})
+            } else {
+                value
+            };
+            return Ok(Answer {
+                value,
                 reference: None,
             });
         }

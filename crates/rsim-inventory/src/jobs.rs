@@ -78,6 +78,12 @@ impl Claim {
         }
         Ok(())
     }
+    pub(crate) fn complete_import(&self) -> Result<()> {
+        if self.job.purpose != Purpose::SiteImport {
+            return Err(Fault::Forbidden);
+        }
+        self.move_from(STARTED, STOPPED)
+    }
     fn move_from(&self, before: u8, next: u8) -> Result<()> {
         self.phase
             .compare_exchange(before, next, Ordering::AcqRel, Ordering::Acquire)

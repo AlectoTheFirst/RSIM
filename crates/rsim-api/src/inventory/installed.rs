@@ -101,6 +101,67 @@ pub(crate) async fn execute(
         return value(vendors());
     }
     let mut frame = permit.inventory(key).await?;
+    if matches!(
+        op,
+        "collectDevice" | "collectGroup" | "replacePin" | "importSites"
+    ) {
+        let request_id = crate::github::installed::request_id(&call)?;
+        let inventory = &frame.contents.inventory;
+        let version = inventory.version;
+        let name = call
+            .arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(Fault::Forbidden)?;
+        if call.arguments.get("version").and_then(Value::as_u64) != Some(version)
+            || !(if op == "collectGroup" {
+                inventory.group(name).is_some()
+            } else {
+                inventory.devices.iter().any(|d| d.name == name)
+            })
+        {
+            return Err(Fault::Forbidden);
+        }
+        if op == "replacePin" {
+            for p in ["device", "approver"] {
+                let Some(s) = call.arguments.get(p).and_then(Value::as_str) else {
+                    return Err(Fault::Forbidden);
+                };
+                crate::github::installed::opaque::<16>(s)?;
+            }
+            for key in [
+                "previous",
+                "previous_policy",
+                "fingerprint",
+                "endpoint",
+                "policy",
+                "history",
+                "staged",
+                "target",
+            ] {
+                let value = call
+                    .arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .ok_or(Fault::Forbidden)?;
+                crate::github::installed::opaque::<32>(value)?;
+            }
+        }
+        let job = permit
+            .enqueue(
+                key,
+                request_id,
+                version.try_into().map_err(|_| Fault::Forbidden)?,
+                None,
+                &call,
+            )
+            .await?;
+        let request = key.dispatch_digest(permit.lease().tuple(), job, version as i64, &call)?;
+        return Ok(
+            json!({"job":job.iter().map(|b|format!("{b:02x}")).collect::<String>(),
+                "request":request.iter().map(|b|format!("{b:02x}")).collect::<String>(),"queued":true}),
+        );
+    }
     let state = &mut frame.contents;
     let c = &mut state.inventory;
     let version = c.version;
@@ -246,6 +307,7 @@ pub(crate) async fn execute(
     }
     match op {
         "putDevice" | "deleteDevice" => {
+            state.site_sources.remove(&name);
             edit!(c.devices, inv::Device, inv::valid_device_name(&name))
         }
         "putGroup" | "deleteGroup" => edit!(c.groups, inv::Group, inv::valid_name(&name)),

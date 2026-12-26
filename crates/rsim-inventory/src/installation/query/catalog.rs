@@ -15,6 +15,8 @@ use tokio_postgres::types::ToSql;
 pub struct Catalogue {
     pub inventory: Inventory,
     pub sites: Vec<Site>,
+    #[serde(default)]
+    pub site_sources: BTreeMap<String, String>,
     pub ignored: Vec<IgnoredDevice>,
     pub history: Vec<AuditRecord>,
     pub envelopes: BTreeMap<String, scoped::Envelope>,
@@ -36,6 +38,36 @@ impl WorkspaceKey {
     }
 }
 impl InventoryFrame {
+    pub(crate) fn site_id(&self) -> [u8; 16] {
+        self.site
+    }
+    pub(crate) fn next_payload(mut self, key: &WorkspaceKey) -> Result<Vec<u8>> {
+        let version = self.revision.checked_add(1).ok_or(Error::Integrity)?;
+        self.contents.inventory.version = version as u64;
+        self.encrypt(key, version)
+    }
+    fn encrypt(&self, key: &WorkspaceKey, version: i64) -> Result<Vec<u8>> {
+        let src = Zeroizing::new(serde_json::to_vec(&self.contents).map_err(|_| Error::Integrity)?);
+        if src.len() > 33_554_432 {
+            return Err(Error::Oversize);
+        }
+        let nonce = random::<24>()?;
+        let aad = [&self.site[..], &version.to_be_bytes()].concat();
+        let mut payload = nonce.to_vec();
+        payload.extend_from_slice(
+            &key.catalogue_cipher(&self.site)
+                .encrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: &src,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| Error::Integrity)?,
+        );
+
+        Ok(payload)
+    }
     fn open(key: &WorkspaceKey, site: [u8; 16], row: tokio_postgres::Row) -> Result<Self> {
         let revision: i64 = row.try_get(0).map_err(lost)?;
         let payload: Option<&[u8]> = row.try_get(1).map_err(lost)?;
@@ -94,6 +126,40 @@ impl InventoryFrame {
         lease.check()?;
         Ok(frame)
     }
+}
+
+pub async fn expire_drafts(db: &Db, lease: &Lease) -> Result<usize> {
+    lease.check()?;
+    if lease.service() != "rsim_api" || lease.key().purpose != Purpose::Store {
+        return Err(Error::Forbidden);
+    }
+    let mut client = connect(db).await?;
+    let (current, encoded) = read(&client, lease.tuple()).await?;
+    if current != lease.tuple() {
+        return Err(Error::Authority);
+    }
+    let tx = bounded(&mut client).await?;
+    let row = tx
+        .query_one(
+            "SELECT public.expire_drafts($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9)",
+            &[
+                &encoded,
+                &&lease.lease_id()[..],
+                &&lease.instance().0[..],
+                &&lease.boot().0[..],
+                &&lease.key().id[..],
+                &(lease.key().version as i64),
+                &&random::<16>()?[..],
+                &&random::<16>()?[..],
+                &&random::<16>()?[..],
+            ],
+        )
+        .await
+        .map_err(lost)?;
+    lease.check()?;
+    tx.commit().await.map_err(lost)?;
+    lease.check()?;
+    usize::try_from(row.try_get::<_, i32>(0).map_err(lost)?).map_err(lost)
 }
 
 impl QueryPermit {
@@ -194,6 +260,26 @@ impl QueryPermit {
         self.check()
     }
 
+    pub async fn directory(&self, start: i32, limit: i32) -> Result<serde_json::Value> {
+        let r = self.target.requirements().ok_or(Error::Forbidden)?;
+        if !(r.policy.resource == policy::Resource::Admin
+            && r.policy.change == policy::Change::Read
+            || matches!(r.operation.as_str(), "listTokens" | "listSshPins"))
+            || !(0..=1_000_000).contains(&start)
+            || !(1..=200).contains(&limit)
+        {
+            return Err(Error::Forbidden);
+        }
+        let row=self.operational_read(
+            "SELECT public.directory_page($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            &[&start,&limit]).await?;
+        let data: &str = row.try_get(0).map_err(lost)?;
+        if data.len() > 1_048_576 {
+            return Err(Error::Oversize);
+        }
+        serde_json::from_str(data).map_err(|_| Error::Integrity)
+    }
+
     pub async fn inventory(&self, key: &WorkspaceKey) -> Result<InventoryFrame> {
         if !self
             .target
@@ -227,25 +313,7 @@ impl QueryPermit {
         let dependency = credential
             .map(|name| frame.contents.envelopes.get(name).ok_or(Error::Integrity))
             .transpose()?;
-        let src =
-            Zeroizing::new(serde_json::to_vec(&frame.contents).map_err(|_| Error::Integrity)?);
-        if src.len() > 33_554_432 {
-            return Err(Error::Oversize);
-        }
-        let nonce = random::<24>()?;
-        let aad = [&frame.site[..], &version.to_be_bytes()].concat();
-        let mut payload = nonce.to_vec();
-        payload.extend_from_slice(
-            &key.catalogue_cipher(&frame.site)
-                .encrypt(
-                    (&nonce).into(),
-                    Payload {
-                        msg: &src,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| Error::Integrity)?,
-        );
+        let payload = frame.encrypt(key, version)?;
         self.operational_write(125,"SELECT public.inventory_commit($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
             &[&frame.revision,&payload,&dependency.map(|d|&d.recipient[..]),&dependency.map(|d|&d.id[..]),
             &dependency.map(|d|d.version as i64),&dependency.map(|d|hash(&[&d.ciphertext]).to_vec())]).await

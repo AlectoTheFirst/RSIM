@@ -155,6 +155,7 @@ macro_rules! rule {
             authentication:Authentication::$auth,proof:Proof::$proof,quota:Quota::$quota,phase:Phase::$phase}
     };
 }
+pub mod workloads;
 include!("policy/bindings.rs");
 
 /// Match exactly one template shape. Registered aliases must agree on policy.
@@ -174,6 +175,69 @@ pub fn route(method: &str, segments: &[&str]) -> Option<&'static Route> {
                     .is_some_and(|p| p == *part || p.starts_with('{') && p.ends_with('}'))
         }) && path.next().is_none()
     })
+}
+
+/// Installed commands for the body-based protocol. Identity changes
+/// have a separate, interactive authority exchange.
+pub fn installed_operations() -> impl Iterator<Item = &'static str> {
+    ROUTES
+        .iter()
+        .map(|r| r.operation)
+        .chain([
+            "capabilities",
+            "inventoryDevices",
+            "prepareApproval",
+            "prepareUnmask",
+            "runPathQuery",
+            "runSetQuery",
+        ])
+        .chain(super::OPERATIONS.iter().map(|r| r.id))
+}
+
+pub fn access_intent(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "signIn" => "login",
+        "createToken" => "issue",
+        "revokeToken" => "revoke",
+        "deleteUser" => "disable_user",
+        "putUser" => "user",
+        "putTier" => "tier",
+        "deleteTier" => "retire_tier",
+        "createGroupMapping" | "putGroupMapping" => "mapping",
+        "deleteGroupMapping" => "retire_mapping",
+        "putSsoProvider" => "provider",
+        "deleteSsoProvider" => "retire_provider",
+        "putAuthSettings" => "settings",
+        "revokeAnyToken" => "revoke_delegation",
+        _ => return None,
+    })
+}
+
+pub fn installed_schema() -> serde_json::Value {
+    use serde_json::json;
+    let ids = installed_operations()
+        .filter(|s| {
+            operation(s).is_some_and(|p| {
+                p.phase == Phase::Live
+                    && p.change != Change::Identity
+                    && !matches!(
+                        p.authentication,
+                        Authentication::Signed | Authentication::Exchange
+                    )
+            }) && *s != "mcpMessage"
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    json!({"openapi":"3.1.0","info":{"title":"rsim installed API","version":"2"},
+        "components":{"securitySchemes":{"session":{"type":"apiKey","in":"cookie","name":"__Host-rsim_session"},
+            "token":{"type":"http","scheme":"bearer"}}},
+        "paths":{"/v1/operations":{"post":{"operationId":"invoke","security":[{"session":[]},{"token":[]}],
+            "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,
+                "required":["operation"],"properties":{"operation":{"type":"string","enum":ids},
+                    "snapshot":{"type":"string"},"against":{"type":"string"},"arguments":{"type":"object"}}}}}},
+            "responses":{"200":{"description":"Authorized JSON v2 response"},"default":{"description":"Request unavailable"}}}},
+            "/v1/auth/access":{"post":{"operationId":"access","responses":{"200":{"description":"Challenge or committed decision"}}}},
+            "/mcp":{"post":{"operationId":"mcpMessage","security":[{"session":[]},{"token":[]}],
+                "responses":{"200":{"description":"Authorized JSON-RPC response"}}}}}})
 }
 
 pub fn tool(name: &str) -> Option<Policy> {

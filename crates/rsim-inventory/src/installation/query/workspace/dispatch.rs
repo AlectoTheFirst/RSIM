@@ -7,6 +7,8 @@ use crate::{
     scoped::{Envelope, Recipients, Use},
 };
 use tokio_postgres::types::ToSql;
+mod collection;
+pub use collection::PendingCollection;
 mod worker;
 pub use worker::{Delivery, IntegrationWorker, SyncJob};
 
@@ -310,15 +312,7 @@ impl QueryPermit {
                 return Err(Error::Forbidden);
             }
             let raw = Zeroizing::new(encode(request)?);
-            let target = key.subkey(&[
-                b"rsim.collect.request.v1\0",
-                &site,
-                &job,
-                &revision.to_be_bytes(),
-                &tuple.publication.digest.0,
-                &tuple.trust_revision.to_be_bytes(),
-                &raw,
-            ]);
+            let target = key.dispatch_digest(tuple, job, revision, request)?;
             let secret = Zeroizing::new(key.subkey(&[b"rsim.dispatch.v1\0", &site, &job]));
             (None, target, Some(encrypt(&secret, &target, &raw)?))
         };

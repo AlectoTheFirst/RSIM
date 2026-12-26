@@ -118,17 +118,7 @@ impl Profile {
         {
             return None;
         }
-        match (self.zone.as_str(), role) {
-            ("live" | "recovery" | "conversion", "postgres" | "migrator")
-            | (
-                "live",
-                "stage" | "api" | "collector" | "audit" | "backup" | "rotation" | "prune"
-                | "grant-admin" | "demo-seed" | "git" | "webhook",
-            )
-            | ("recovery", "key-release" | "restore" | "verify-api" | "verifier")
-            | ("conversion", "converter") => (),
-            _ => return None,
-        }
+        let policy = rsim_contract::registry::policy::workloads::workload(&self.zone, role)?;
         for (name, expected) in [
             ("RSIM_INSTALLATION", self.installation.as_str()),
             ("RSIM_ZONE", self.zone.as_str()),
@@ -138,15 +128,11 @@ impl Profile {
                 return None;
             }
         }
-        let login = match role {
-            "postgres" => return postgres::check(self),
-            "stage" | "key-release" | "verifier" => {
-                return self.database.is_none().then_some(());
-            }
-            "demo-seed" => "collector",
-            "verify-api" => "api",
-            "grant-admin" => "grant_admin",
-            name => name,
+        if role == "postgres" {
+            return postgres::check(self);
+        }
+        let Some(login) = policy.login else {
+            return self.database.is_none().then_some(());
         };
         let endpoint = self.database.as_deref()?;
         let config = endpoint.parse::<tokio_postgres::Config>().ok()?;

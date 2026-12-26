@@ -1,5 +1,5 @@
 mod catalog;
-pub use catalog::{Catalogue, InventoryFrame};
+pub use catalog::{Catalogue, InventoryFrame, expire_drafts};
 mod private;
 mod workspace;
 use super::*;
@@ -13,8 +13,8 @@ use rsim_contract::registry::policy::{self, Call, Requirements};
 use rustix::time::{DynamicClockId, clock_gettime_dynamic};
 use std::time::Duration;
 pub use workspace::{
-    Collection, Delivery, Document, Imported, IntegrationWorker, Record, SourceUpdate, SyncJob,
-    WorkspaceKey,
+    Collection, Delivery, Document, Imported, IntegrationWorker, PendingCollection, Record,
+    SourceUpdate, SyncJob, WorkspaceKey,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

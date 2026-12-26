@@ -6,7 +6,9 @@ use chacha20poly1305::{
     XChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
-pub use dispatch::{Delivery, Imported, IntegrationWorker, SourceUpdate, SyncJob};
+pub use dispatch::{
+    Delivery, Imported, IntegrationWorker, PendingCollection, SourceUpdate, SyncJob,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

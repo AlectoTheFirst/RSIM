@@ -102,6 +102,7 @@ mod live {
             stop: &mut watch::Receiver<bool>,
         ) -> Result<(), Fault> {
             let lease = live.pin.lease().clone();
+            rsim_inventory::installation::expire_drafts(&self.db, &lease).await?;
             self.twins
                 .preload(live.pin.clone(), live.store.clone(), live.access.clone())
                 .await

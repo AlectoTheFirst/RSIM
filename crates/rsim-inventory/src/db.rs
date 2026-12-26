@@ -256,6 +256,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "service_dispatch",
         include_str!("../migrations/0048_service_dispatch.sql"),
     ),
+    (
+        49,
+        "protected_directory",
+        include_str!("../migrations/0049_protected_directory.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

@@ -29,8 +29,8 @@ use aws_lc_rs::{
 pub use provision::{Installation, Packet, RegisteredKey, Reissue, Standalone};
 pub use query::{
     Catalogue, Collection, Delivery, Document, Identity, Imported, IntegrationWorker,
-    InventoryFrame, QueryAction, QueryPermit, QueryTarget, Record, ReferenceKey, Release,
-    SourceUpdate, SyncJob, WorkspaceKey, authorize_query, deny_request,
+    InventoryFrame, PendingCollection, QueryAction, QueryPermit, QueryTarget, Record, ReferenceKey,
+    Release, SourceUpdate, SyncJob, WorkspaceKey, authorize_query, deny_request, expire_drafts,
 };
 pub use recovery::{Recovery, RecoveryAccess, Verification};
 use tokio_postgres::{Client, Transaction};
