@@ -106,13 +106,12 @@ impl Watchdog for HostWatchdog {
         }
     }
     fn fence(&self, f: Fence) {
-        if let Ok(mut scopes) = self.scopes.lock() {
-            if let Some(position) = scopes.iter().position(|(scope, _)| *scope == f) {
-                let (_, mut registration) = scopes.swap_remove(position);
-                // Retire only this authenticated registration. If the
-                // nonblocking write fails the host still fences the holder.
-                let _ = registration.write_all(&[1]);
-            }
+        if let Ok(mut scopes) = self.scopes.lock()
+            && let Some(position) = scopes.iter().position(|(scope, _)| *scope == f)
+        {
+            let (_, mut registration) = scopes.swap_remove(position);
+            // The host fences the holder even if the nonblocking write fails.
+            let _ = registration.write_all(&[1]);
         }
     }
 }

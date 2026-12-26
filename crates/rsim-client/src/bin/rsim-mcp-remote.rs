@@ -28,13 +28,10 @@ impl Bridge {
         mut req: Value,
         post: impl FnOnce(&Value) -> Result<Value>,
     ) -> Option<Value> {
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
         if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
             return Some(error(&Value::Null, -32600, "Invalid request"));
         }
-        if req.get("id").is_none() {
-            return None;
-        }
+        let id = req.get("id")?.clone();
         if !id.is_string() && !id.is_i64() {
             return Some(error(&Value::Null, -32600, "Invalid request"));
         }

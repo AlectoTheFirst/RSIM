@@ -52,7 +52,11 @@ impl Recording {
     pub fn devices_only(mut self) -> Self {
         let root = tempfile::tempdir().unwrap();
         for name in std::iter::once(demo::DEVICES.to_owned()).chain((1..=3).map(demo::cycle_dir)) {
-            fs::rename(self.folder.join(&name), root.path().join(name)).unwrap();
+            rsim_test_support::security::installation::retain_recording(
+                &self.folder.join(&name),
+                &root.path().join(name),
+            )
+            .unwrap();
         }
         self.folder = root.path().to_owned();
         self._root = root;

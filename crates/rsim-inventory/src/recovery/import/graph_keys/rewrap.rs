@@ -224,8 +224,7 @@ impl Rewrap {
 
     pub fn prepare(
         self,
-        destination: Mount,
-        naming: KeyRef,
+        (destination, naming): (Mount, KeyRef),
         evidence: Evidence,
         deposit: impl FnOnce(&Deposit) -> std::result::Result<[u8; 64], custody::Error>,
         archive: Custodian,

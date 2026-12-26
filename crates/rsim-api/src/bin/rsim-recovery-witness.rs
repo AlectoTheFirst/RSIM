@@ -3,7 +3,7 @@
 mod recovery_host;
 #[cfg(target_os = "linux")]
 mod host {
-    use super::recovery_host::{Window, bind, directory, lost, peer, receive};
+    use super::recovery_host::{Peer, Window, bind, directory, lost, receive};
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use rsim_api::recovery::{Challenge, Evidence, Observation, Plan, Review};
     use rsim_inventory::{
@@ -13,7 +13,7 @@ mod host {
     use serde::Deserialize;
     use std::{
         fs::File,
-        os::unix::{fs::MetadataExt, net::UnixStream},
+        os::unix::fs::MetadataExt,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -159,10 +159,7 @@ mod host {
             let request = receive(&mut client)?;
             let challenge = Challenge::decode(&request)?;
             review.check(&challenge)?;
-            let mut counter = peer(
-                UnixStream::connect(&cfg.counter_socket).map_err(lost)?,
-                cfg.counter_uid,
-            )?;
+            let mut counter = Peer::host(&cfg.counter_socket, cfg.counter_uid)?;
             write_frame(&mut counter, &request)?;
             let response = receive(&mut counter)?;
             let sample = Observation::decode(&response)?;

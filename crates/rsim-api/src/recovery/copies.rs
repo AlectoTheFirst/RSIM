@@ -41,7 +41,7 @@ fn ordinary_copy_needs_independent_keys_for_the_same_capture() {
         let entry = entry.unwrap();
         assert!(entry.file_type().unwrap().is_file());
         let copy = target.path().join(entry.file_name());
-        fs::copy(entry.path(), &copy).unwrap();
+        security::copy_artifact(&entry.path(), &copy).unwrap();
         let bytes = fs::read(&copy).unwrap();
         assert!(!bytes.windows(marker.len()).any(|part| part == marker));
         files += 1;

@@ -50,8 +50,7 @@ pub(super) struct Site {
 
 pub(super) fn mount(base: &Path, name: &str) -> Mount {
     let path = base.join(name);
-    fs::create_dir(&path).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    rsim_test_support::security::installation::private_mount(&path).unwrap();
     let meta = path.metadata().unwrap();
     let info = statx(CWD, &path, AtFlags::empty(), StatxFlags::MNT_ID).unwrap();
     Mount {
@@ -259,7 +258,7 @@ impl Site {
                 assert!(file.file_type().unwrap().is_file());
                 let path = to.path.join(file.file_name());
                 assert!(!path.exists());
-                fs::copy(file.path(), path).unwrap();
+                rsim_test_support::security::copy_artifact(&file.path(), &path).unwrap();
             }
         };
         let [registry, index, naming] = [

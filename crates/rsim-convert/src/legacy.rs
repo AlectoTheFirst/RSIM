@@ -299,11 +299,13 @@ pub struct Cycle {
     pub manifest: SnapshotManifest,
     pub devices: BTreeMap<String, Id>,
 }
+/// Source table and cycle, then the exact row interval and source device.
+pub type OriginalRanges = BTreeMap<(String, u64), BTreeMap<(u64, u64, String), Range>>;
 pub struct History {
     pub cycles: Vec<Cycle>,
     pub devices: BTreeMap<Id, DeviceManifest>,
     pub uses: BTreeMap<Id, BTreeMap<Id, Option<Id>>>,
-    pub ranges: BTreeMap<(String, u64), BTreeMap<(u64, u64, String), Range>>,
+    pub ranges: OriginalRanges,
     pub quarantined: BTreeSet<u64>,
 }
 #[derive(Clone, PartialEq, Eq)]

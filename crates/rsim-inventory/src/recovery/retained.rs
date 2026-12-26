@@ -33,9 +33,9 @@ impl Outcome {
             observed: u64::from_be_bytes(bytes[..8].try_into().map_err(invalid)?),
             evidence: checks
                 .iter()
-                .zip(bytes[8..end].chunks_exact(32))
-                .map(|(check, b)| Ok((*check, b.try_into().map_err(invalid)?)))
-                .collect::<Result<_>>()?,
+                .copied()
+                .zip(bytes[8..end].as_chunks::<32>().0.iter().copied())
+                .collect(),
             signature: bytes[end..].try_into().map_err(invalid)?,
         };
         outcome.message()?;

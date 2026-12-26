@@ -8,6 +8,45 @@ pub const MARKER: &str = "FIXTURE_RECOVERY_ACL";
 pub const OWNER: &str = "owner-a";
 pub const SUBJECTS: [&str; 5] = [OWNER, "admin-a", "reader-a", "delegate-a", "disabled-a"];
 
+/// Copy one file between the disposable source and the independent recovery fixture.
+pub fn copy_artifact(source: &Path, destination: &Path) -> std::io::Result<u64> {
+    std::fs::copy(source, destination)
+}
+
+/// Private directories and local handoff for the disposable installation.
+#[cfg(target_os = "linux")]
+pub mod installation {
+    use std::{
+        fs, io,
+        os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixStream,
+        },
+        path::Path,
+        time::Duration,
+    };
+
+    pub fn private_mount(path: &Path) -> io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+
+    pub fn identity_socket(path: &Path) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+
+    pub fn retain_recording(source: &Path, destination: &Path) -> io::Result<()> {
+        fs::rename(source, destination)
+    }
+
+    pub fn dump_transport() -> io::Result<(UnixStream, UnixStream)> {
+        let (output, input) = UnixStream::pair()?;
+        output.set_write_timeout(Some(Duration::from_secs(30)))?;
+        input.set_nonblocking(true)?;
+        Ok((output, input))
+    }
+}
+
 pub struct Expected {
     pub verdict: &'static str,
     pub source_line: u32,

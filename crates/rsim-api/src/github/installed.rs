@@ -73,7 +73,7 @@ pub(crate) fn opaque<const N: usize>(text: &str) -> Result<[u8; N]> {
         return Err(Fault::Forbidden);
     }
     let mut result = [0; N];
-    for (i, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         result[i] =
             u8::from_str_radix(std::str::from_utf8(pair).map_err(invalid)?, 16).map_err(invalid)?;
     }
@@ -244,39 +244,6 @@ pub(crate) async fn execute(
     let target = spec.as_ref().map(|v| hex(&v.target));
     let (id, revision) = permit.configure_source(key, recipients, old, spec).await?;
     Ok(json!({"object":hex(&id),"revision":revision,"target":target,"enabled":false}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_a_signed_event_for_the_approved_branch_can_schedule_work() {
-        use aws_lc_rs::hmac;
-        let hook = Hook {
-            repo: "org/project".into(),
-            branch: "main".into(),
-            pulls: false,
-            secret: "synthetic-secret".repeat(3),
-        };
-        let body=br#"{"repository":{"full_name":"org/project"},"ref":"refs/heads/main","after":"0123456789abcdef"}"#;
-        let signature = format!(
-            "sha256={}",
-            hex(hmac::sign(
-                &hmac::Key::new(hmac::HMAC_SHA256, hook.secret.as_bytes()),
-                body
-            )
-            .as_ref())
-        );
-        assert!(verified(&hook, body, &signature));
-        assert!(!verified(&hook, body, ""));
-        assert!(!verified(&hook, &body[..body.len() - 1], &signature));
-        let mut other = hook;
-        other.branch = "private".into();
-        assert!(!verified(&other, body, &signature));
-        other.branch = "main".into();
-        other.repo = "other/project".into();
-        assert!(!verified(&other, body, &signature));
-    }
 }
 
 fn verified(hook: &Hook, body: &[u8], signature: &str) -> bool {
@@ -455,4 +422,37 @@ pub async fn sync_once(worker: &IntegrationWorker<'_>) -> Result<bool> {
     };
     job.finish(read.as_ref().ok()).await?;
     read.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_signed_event_for_the_approved_branch_can_schedule_work() {
+        use aws_lc_rs::hmac;
+        let hook = Hook {
+            repo: "org/project".into(),
+            branch: "main".into(),
+            pulls: false,
+            secret: "synthetic-secret".repeat(3),
+        };
+        let body=br#"{"repository":{"full_name":"org/project"},"ref":"refs/heads/main","after":"0123456789abcdef"}"#;
+        let signature = format!(
+            "sha256={}",
+            hex(hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, hook.secret.as_bytes()),
+                body
+            )
+            .as_ref())
+        );
+        assert!(verified(&hook, body, &signature));
+        assert!(!verified(&hook, body, ""));
+        assert!(!verified(&hook, &body[..body.len() - 1], &signature));
+        let mut other = hook;
+        other.branch = "private".into();
+        assert!(!verified(&other, body, &signature));
+        other.branch = "main".into();
+        other.repo = "other/project".into();
+        assert!(!verified(&other, body, &signature));
+    }
 }

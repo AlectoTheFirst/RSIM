@@ -155,7 +155,7 @@ fn project(from: &Mount, to: &Mount) {
         assert!(entry.file_type().unwrap().is_file());
         let target = to.path.join(entry.file_name());
         assert!(!target.exists());
-        fs::copy(entry.path(), target).unwrap();
+        rsim_test_support::security::copy_artifact(&entry.path(), &target).unwrap();
     }
 }
 

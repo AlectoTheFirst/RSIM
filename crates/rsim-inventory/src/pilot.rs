@@ -189,9 +189,7 @@ impl Profile {
                 .env("RSIM_INVENTORY_CA_FILE", "/run/rsim/db/ca.pem");
         }
         if crate::db::transport::client_auth().ok()? {
-            if self.database.is_none() {
-                return None;
-            }
+            self.database.as_ref()?;
             command.env(crate::db::transport::CLIENT_AUTH, "required");
         }
         match self.role.as_str() {

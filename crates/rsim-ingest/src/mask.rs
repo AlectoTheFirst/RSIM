@@ -597,7 +597,7 @@ fn uncertain_multiline(line: &str) -> bool {
     if !sensitive {
         return false;
     }
-    let quoted = [b'"', b'\''].into_iter().any(|quote| {
+    let quoted = b"\"'".iter().copied().any(|quote| {
         let mut count = 0;
         let mut escape = false;
         for byte in l.bytes() {

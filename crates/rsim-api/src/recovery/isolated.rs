@@ -1,14 +1,12 @@
 use super::*;
 use rsim_inventory::{
-    authority::{read_frame, write_frame},
-    installation::link::Link,
+    installation::link::{self, Link},
     runtime::{Keys, Runtime},
 };
 use rsim_store::{
     codec::{Generation, Scope, WrappedGeneration, cbor::Decoder},
     immutable, parts,
 };
-use std::{os::unix::net::UnixStream, time::Duration};
 
 struct Offline {
     keys: Keys,
@@ -210,15 +208,7 @@ impl Monitor for IsolationMonitor {
         self.key
     }
     fn observe(&mut self, challenge: &Challenge) -> Result<Observation> {
-        let mut peer = UnixStream::connect("/run/rsim/control/monitor.sock").map_err(lost)?;
-        if rsim_inventory::pilot::peer_uid(&peer).map_err(lost)? != self.uid {
-            return Err(Fault::Forbidden);
-        }
-        let limit = Some(Duration::from_secs(2));
-        peer.set_read_timeout(limit).map_err(lost)?;
-        peer.set_write_timeout(limit).map_err(lost)?;
-        write_frame(&mut peer, &challenge.encode())?;
-        Observation::decode(&read_frame(&mut peer)?.ok_or(Fault::Authority)?)
+        Observation::decode(&link::observe(self.uid, &challenge.encode())?)
     }
 }
 

@@ -6,8 +6,6 @@ use rsim_inventory::{
     security::State,
 };
 use std::io::Write;
-use std::os::unix::net::UnixStream;
-use std::time::Duration;
 use tempfile::NamedTempFile;
 use tokio_postgres::Client;
 
@@ -145,11 +143,8 @@ impl Database {
     }
 
     pub fn transfer(&self, plan: &Plan, dump: &VerifiedDump<'_>) -> Restored {
-        let (mut output, input) = UnixStream::pair().unwrap();
-        output
-            .set_write_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        input.set_nonblocking(true).unwrap();
+        let (mut output, input) =
+            rsim_test_support::security::installation::dump_transport().unwrap();
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()

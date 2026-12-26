@@ -16,7 +16,6 @@ mod client {
     use std::{
         io::ErrorKind,
         net::{SocketAddr, TcpStream},
-        os::unix::net::UnixStream,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -58,18 +57,8 @@ mod client {
         Err(Fault::Authority)
     }
 
-    fn local(path: &str, uid: u32) -> Result<UnixStream> {
-        let socket = UnixStream::connect(path).map_err(lost)?;
-        if [0, 65524, 65525].contains(&uid)
-            || rsim_inventory::pilot::peer_uid(&socket).map_err(lost)? != uid
-        {
-            return Err(Fault::Forbidden);
-        }
-        let timeout = Some(Duration::from_secs(5));
-        socket.set_read_timeout(timeout).map_err(lost)?;
-        socket.set_write_timeout(timeout).map_err(lost)?;
-        Ok(socket)
-    }
+    use rsim_inventory::installation::link::Peer;
+
     pub fn run() -> Result<()> {
         let profile = pilot::role("verifier")?;
         let cfg: Settings = serde_json::from_value(profile.settings).map_err(lost)?;
@@ -109,7 +98,7 @@ mod client {
             if pilot::role("verifier")?.deployment != profile.deployment {
                 return Err(Fault::Authority);
             }
-            let mut issuer = local("/run/rsim/client/credential.sock", cfg.authority_uid)?;
+            let mut issuer = Peer::issuer(cfg.authority_uid)?;
             write_frame(&mut issuer, &identity.plan.digest())?;
             let token = channel::read(&mut issuer)?;
             if token.len() != 64 {
@@ -126,7 +115,7 @@ mod client {
         if pilot::role("verifier")?.deployment != profile.deployment {
             return Err(Fault::Authority);
         }
-        let mut witness = local("/run/rsim/client/evidence.sock", cfg.witness_uid)?;
+        let mut witness = Peer::witness(cfg.witness_uid)?;
         write_frame(&mut witness, &bytes)?;
         let signature = read_frame(&mut witness)?.ok_or(Fault::Authority)?;
         pilot::verified(

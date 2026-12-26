@@ -280,6 +280,7 @@ jobs:
           python3 -B deploy/tests/security/pilot/copies_check.py
           python3 -B deploy/tests/security/installed.py
           python3 -B deploy/recovery/check.py
+          python3 -B deploy/tests/security/browser/check.py
           bash deploy/tests/security/compose/tls.sh
 
   audit:

@@ -1,7 +1,7 @@
 //! Host-side observation for a single verification run. The guard sits
 //! between all rehearsal supervisors and their existing interlock. It has
 //! no interlock signing key, and ordinary launches never reach the interlock.
-use super::recovery_host::{Window, bind, directory, lost, peer, receive};
+use super::recovery_host::{Peer, Window, bind, directory, lost, receive};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rsim_api::recovery::{Challenge, Counters, Observation, Plan};
 use rsim_inventory::{authority::write_frame, pilot, security::Fault};
@@ -11,10 +11,7 @@ use serde::Deserialize;
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
-    os::unix::{
-        fs::MetadataExt,
-        net::{UnixListener, UnixStream},
-    },
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -169,10 +166,7 @@ impl Role {
             4 if self.current.as_ref().is_some_and(|p| p.pid == pid) => self.alive()?,
             _ => return Err(Fault::Forbidden),
         }
-        let mut interlock = peer(
-            UnixStream::connect(&cfg.interlock_socket).map_err(lost)?,
-            cfg.interlock_uid,
-        )?;
+        let mut interlock = Peer::host(&cfg.interlock_socket, cfg.interlock_uid)?;
         write_frame(&mut interlock, frame)?;
         let mut signature = [0; 64];
         interlock.read_exact(&mut signature).map_err(lost)?;
@@ -252,7 +246,7 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn admit(&mut self, mut stream: UnixStream, window: &Window) -> Result<()> {
+    fn admit(&mut self, mut stream: Peer, window: &Window) -> Result<()> {
         let frame = receive(&mut stream)?;
         let start = window.now()?;
         if !matches!(frame.len(), 170 | 350)
@@ -291,7 +285,7 @@ impl Guard<'_> {
         }
     }
 
-    fn sample(&mut self, mut stream: UnixStream, window: &Window) -> Result<()> {
+    fn sample(&mut self, mut stream: Peer, window: &Window) -> Result<()> {
         let bytes = receive(&mut stream)?;
         let request = Challenge::decode(&bytes)?;
         let c = self.plan.controls();
@@ -334,14 +328,6 @@ impl Guard<'_> {
         self.log.sync_data().map_err(lost)?;
         window.now()?;
         write_frame(&mut stream, &response)
-    }
-}
-
-fn incoming(listener: &UnixListener, uid: u32) -> Result<Option<UnixStream>> {
-    match listener.accept() {
-        Ok((socket, _)) => peer(socket, uid).map(Some),
-        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(_) => Err(Fault::Authority),
     }
 }
 
@@ -447,14 +433,14 @@ pub fn run(path: &Path) -> Result<()> {
     loop {
         let now = window.now()?;
         // Never skip an admission already in the queue when signing a sample.
-        if let Some(stream) = incoming(&supervisor, cfg.supervisor_uid)? {
+        if let Some(stream) = supervisor.incoming(cfg.supervisor_uid)? {
             if now < c.not_before_us {
                 return Err(Fault::Forbidden);
             }
             guard.admit(stream, &window)?;
             continue;
         }
-        if let Some(stream) = incoming(&monitor, cfg.monitor_uid)? {
+        if let Some(stream) = monitor.incoming(cfg.monitor_uid)? {
             if now < c.not_before_us || guard.nonces.len() >= plan.samples() {
                 return Err(Fault::Forbidden);
             }

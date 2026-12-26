@@ -6,7 +6,9 @@ use rsim_store::codec::cbor::{Decoder, Encoder};
 use std::{os::unix::net::UnixStream, sync::Arc};
 
 mod batch;
+mod local;
 pub use batch::Batch;
+pub use local::{Listener, Peer};
 
 const API: u32 = 65525;
 const LIMIT: Duration = Duration::from_secs(60);
@@ -20,15 +22,24 @@ pub(super) fn connected(socket: &UnixStream) -> Result<()> {
 }
 
 fn configure(stream: &UnixStream, uid: u32) -> Result<()> {
+    configure_peer(stream, uid, Duration::from_secs(3))
+}
+
+/// Ask the independent recovery monitor for its signed challenge response.
+/// The caller verifies the exact plan, window and counters before releasing data.
+pub fn observe(uid: u32, challenge: &[u8]) -> Result<Vec<u8>> {
+    let mut peer = UnixStream::connect("/run/rsim/control/monitor.sock").map_err(lost)?;
+    configure_peer(&peer, uid, Duration::from_secs(2))?;
+    write_frame(&mut peer, challenge)?;
+    crate::authority::read_frame(&mut peer)?.ok_or(Error::Authority)
+}
+
+fn configure_peer(stream: &UnixStream, uid: u32, limit: Duration) -> Result<()> {
     if uid == 0 || crate::pilot::peer_uid(stream).map_err(lost)? != uid {
         return Err(Error::Forbidden);
     }
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(lost)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .map_err(lost)
+    stream.set_read_timeout(Some(limit)).map_err(lost)?;
+    stream.set_write_timeout(Some(limit)).map_err(lost)
 }
 
 pub fn target(plan: [u8; 32]) -> Result<QueryTarget> {

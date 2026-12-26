@@ -7,7 +7,7 @@ mod guard;
 mod recovery_host;
 #[cfg(target_os = "linux")]
 mod host {
-    use super::recovery_host::{Window, bind, directory, lost, peer, receive};
+    use super::recovery_host::{Peer, Window, bind, directory, lost, receive};
     use aws_lc_rs::signature::Ed25519KeyPair;
     use rsim_api::recovery::{Challenge, Observation, Plan, Sampling};
     use rsim_inventory::{authority::write_frame, pilot, security::Fault};
@@ -17,7 +17,6 @@ mod host {
         fs::File,
         io::ErrorKind,
         net::{SocketAddr, TcpListener},
-        os::unix::net::UnixStream,
         path::PathBuf,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
@@ -189,10 +188,7 @@ mod host {
             let request = receive(&mut client)?;
             let challenge = Challenge::decode(&request)?;
             sampling.check(&challenge)?;
-            let mut host = peer(
-                UnixStream::connect(&cfg.host_socket).map_err(lost)?,
-                cfg.host_uid,
-            )?;
+            let mut host = Peer::host(&cfg.host_socket, cfg.host_uid)?;
             let start = window.now()?;
             write_frame(&mut host, &request)?;
             let report = receive(&mut host)?;

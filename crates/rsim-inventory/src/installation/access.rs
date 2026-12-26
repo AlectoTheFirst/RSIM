@@ -414,6 +414,14 @@ fn encode(value: &Value) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+struct ApprovedAccess<'a> {
+    actor: [u8; 16],
+    code: u16,
+    session: Option<&'a [u8]>,
+    target: [u8; 32],
+    data: &'a Value,
+}
+
 impl Context {
     async fn challenge(
         &mut self,
@@ -492,12 +500,15 @@ impl Context {
         mut self,
         db: &Db,
         journal: &mut Journal,
-        actor: [u8; 16],
-        code: u16,
-        session: Option<&[u8]>,
-        target: [u8; 32],
-        data: &Value,
+        approved: ApprovedAccess<'_>,
     ) -> Result<()> {
+        let ApprovedAccess {
+            actor,
+            code,
+            session,
+            target,
+            data,
+        } = approved;
         let bytes = Zeroizing::new(serde_json::to_vec(data).map_err(lost)?);
         let transition = self.transition(code, actor, &[&target, &hash(&[&bytes])])?;
         for preview in [true, false] {
@@ -639,7 +650,17 @@ pub(super) async fn exchange(
         data["verifier"] = json!(hex(&crate::secret_hash(&wire)));
         result[if code == 31 { "session" } else { "token" }] = Value::String(wire);
     }
-    ctx.apply(db, journal, validated.subject, code, session, digest, &data)
-        .await?;
+    ctx.apply(
+        db,
+        journal,
+        ApprovedAccess {
+            actor: validated.subject,
+            code,
+            session,
+            target: digest,
+            data: &data,
+        },
+    )
+    .await?;
     encode(&result)
 }

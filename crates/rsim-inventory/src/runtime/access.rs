@@ -3,7 +3,7 @@ use crate::installation::{QueryTarget, Verification};
 
 enum Guard {
     Live(PinnedGraph, Vec<Lease>),
-    Offline(Verification, QueryTarget),
+    Offline(Box<Verification>, Box<QueryTarget>),
     Conversion(crate::pilot::ConversionPermit),
 }
 
@@ -39,7 +39,10 @@ impl Runtime {
             return Err(Fault::Forbidden);
         }
         permit.check(target)?;
-        let keys = Keys::open(self, Guard::Offline(permit.clone(), target.clone()))?;
+        let keys = Keys::open(
+            self,
+            Guard::Offline(Box::new(permit.clone()), Box::new(target.clone())),
+        )?;
         Ok((self.store.clone(), keys))
     }
 }

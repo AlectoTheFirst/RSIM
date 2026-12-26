@@ -72,8 +72,7 @@ pub(super) fn prepare(
     };
     let prepared = profile
         .prepare(
-            output.clone(),
-            naming,
+            (output.clone(), naming),
             proof(vec![signature]),
             |record| {
                 let message = record.retain(&offline.escrow, record.slot, offline.recovery)?;

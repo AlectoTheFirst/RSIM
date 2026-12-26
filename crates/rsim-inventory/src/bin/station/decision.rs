@@ -20,9 +20,9 @@ impl Station {
                     evidence: step
                         .required()
                         .iter()
-                        .zip(reviewed.chunks_exact(32))
-                        .map(|(check, value)| Some((*check, value.try_into().ok()?)))
-                        .collect::<Option<_>>()?,
+                        .copied()
+                        .zip(reviewed.as_chunks::<32>().0.iter().copied())
+                        .collect(),
                     signature: [0; 64],
                 };
                 outcome.signature = self.sign(&[], &outcome.message().ok()?).try_into().ok()?;

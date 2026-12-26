@@ -254,8 +254,7 @@ pub fn run() -> Option<()> {
             output(
                 &profile
                     .prepare(
-                        mount,
-                        key,
+                        (mount, key),
                         evidence,
                         deposit,
                         link.archive.custodian(),

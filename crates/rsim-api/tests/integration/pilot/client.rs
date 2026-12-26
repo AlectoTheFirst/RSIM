@@ -66,7 +66,7 @@ impl Api {
             .unwrap()
             .join("identity.sock");
         let identity = UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        rsim_test_support::security::installation::identity_socket(&socket).unwrap();
         let uid = socket.metadata().unwrap().uid();
         let authority = UnixExchange::new(socket, uid).unwrap();
         let limits = Admission::new(|_| Capacity {
