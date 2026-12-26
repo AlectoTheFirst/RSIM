@@ -14,7 +14,7 @@ openssl x509 -req -in request -CA ca.pem -CAkey ca.key -CAcreateserial \
   -days 1 -extfile extensions -out server.pem
 initdb --no-locale -D db -U rsim --auth-host=scram-sha-256 --auth-local=trust --pwfile=password
 printf '%s\n' 'local all all trust' 'hostssl all all 127.0.0.1/32 scram-sha-256' > db/pg_hba.conf
-pg_ctl -D db -l pg.log -o "-c listen_addresses=127.0.0.1 -p 55432 -k $dir -c ssl=on -c ssl_cert_file=$dir/server.pem -c ssl_key_file=$dir/server.key" start
+pg_ctl -D "$dir/db" -l pg.log -o "-c listen_addresses=127.0.0.1 -p 55432 -k $dir -c ssl=on -c ssl_cert_file=$dir/server.pem -c ssl_key_file=$dir/server.key" start
 {
   echo "RSIM_TEST_PGDATA=$dir/db"
   echo "RSIM_INVENTORY_PASSWORD_FILE=$dir/password"
