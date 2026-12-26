@@ -33,6 +33,29 @@ impl UnixExchange {
         source: Source,
         credentials: Credentials<'_>,
     ) -> Result<Option<Secret>> {
+        let (action, name, password, credential) = match credentials {
+            Credentials::Setup {
+                credential,
+                name,
+                password,
+            } => (10, name, password, credential),
+            Credentials::SignIn { name, password } => (11, name, password, ""),
+            Credentials::SignOut { session } => (12, "", "", session),
+        };
+        let (nonce, reply) = self
+            .roundtrip(source, action, name, password, credential)
+            .await?;
+        decode(&reply, action, nonce)
+    }
+
+    async fn roundtrip(
+        &self,
+        source: Source,
+        action: u64,
+        name: &str,
+        password: &str,
+        credential: &str,
+    ) -> Result<([u8; 32], Zeroizing<Vec<u8>>)> {
         let path = self.path.clone();
         let uid = self.uid;
         let allowed = tokio::task::spawn_blocking(move || {
@@ -53,20 +76,19 @@ impl UnixExchange {
         if stream.peer_cred().map_err(unavailable)?.uid() != uid {
             return Err(Fault::Authority);
         }
-        let (action, name, password, credential) = match credentials {
-            Credentials::Setup {
-                credential,
-                name,
-                password,
-            } => (10, name, password, credential),
-            Credentials::SignIn { name, password } => (11, name, password, ""),
-            Credentials::SignOut { session } => (12, "", "", session),
-        };
         let mut nonce = [0; 32];
         SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
         // A single reserved allocation keeps the secret fields in the
         // buffer that is cleared on cancellation and completion.
-        if name.len() > 256 || password.len() > 4096 || credential.len() > 128 {
+        if name.len() > 256
+            || password.len()
+                > (if matches!(action, 20 | 21) {
+                    14_336
+                } else {
+                    4096
+                })
+            || credential.len() > 128
+        {
             return Err(Fault::Oversize);
         }
         let mut e = Encoder(Vec::with_capacity(16 * 1024));
@@ -86,12 +108,18 @@ impl UnixExchange {
         drop(wire);
         stream.shutdown().await.map_err(unavailable)?;
         let len = stream.read_u32().await.map_err(unavailable)? as usize;
-        if !(1..=256).contains(&len) {
+        if !(1..=if matches!(action, 20 | 21) {
+            16_384
+        } else {
+            256
+        })
+            .contains(&len)
+        {
             return Err(Fault::Authority);
         }
         let mut reply = Zeroizing::new(vec![0; len]);
         stream.read_exact(&mut reply).await.map_err(unavailable)?;
-        decode(&reply, action, nonce)
+        Ok((nonce, reply))
     }
 }
 
@@ -117,6 +145,41 @@ fn decode(reply: &[u8], action: u64, nonce: [u8; 32]) -> Result<Option<Secret>> 
 }
 
 impl Exchange for UnixExchange {
+    async fn control(
+        &self,
+        source: Source,
+        origin: &str,
+        credential: &str,
+        body: &[u8],
+        action: u64,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        if !matches!(action, 20 | 21) {
+            return Err(Fault::Forbidden);
+        }
+        let request = std::str::from_utf8(body).map_err(|_| Fault::Forbidden)?;
+        let (nonce, reply) = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.roundtrip(source, action, origin, request, credential),
+        )
+        .await
+        .map_err(unavailable)??;
+        let mut d = Decoder::new(&reply).map_err(unavailable)?;
+        d.record(71, 5).map_err(unavailable)?;
+        if d.fixed::<32>().map_err(unavailable)? != nonce {
+            return Err(Fault::Authority);
+        }
+        let status = d.uint().map_err(unavailable)?;
+        let bytes = d.bytes(15_000).map_err(unavailable)?;
+        d.finish().map_err(unavailable)?;
+        match status {
+            200 => crate::sso::claims::object(bytes).ok_or(Fault::Authority),
+            401 => Err(Fault::MissingIdentity),
+            403 => Err(Fault::Forbidden),
+            429 => Err(Fault::Limited),
+            _ => Err(Fault::Authority),
+        }
+    }
+
     async fn authenticate(
         &self,
         source: Source,

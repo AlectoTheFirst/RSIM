@@ -561,6 +561,76 @@ pub(crate) fn callback(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn pinned_assertion(
+    cfg: &rsim_inventory::installation::federation::Configuration,
+    nonce: &str,
+    verifier: &str,
+    code: &str,
+    callback: &str,
+) -> Option<rsim_inventory::installation::federation::Assertion> {
+    let p = &cfg.provider;
+    let body = encode_form_urlencoded(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", callback),
+        ("code_verifier", verifier),
+        ("client_id", &p.audience),
+    ]);
+    let (status, response) = sso_request(
+        "POST",
+        p.token_url.as_deref()?,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(body.into_bytes()),
+        None,
+    )
+    .await
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let response = zeroize::Zeroizing::new(response);
+    let response = crate::sso::claims::object(&response)?;
+    let token = response.get("id_token")?.as_str()?;
+    let keys = p
+        .verification_keys
+        .iter()
+        .map(|s| serde_json::from_str::<Jwk>(s).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let now = now_unix_secs();
+    let claims = verify_jwt(
+        token,
+        &JwksDocument { keys },
+        &p.issuer,
+        &p.audience,
+        nonce,
+        now,
+    )
+    .ok()?;
+    let issued = claims.get("iat")?.as_i64()?;
+    if issued > now || issued <= now - 300 + i64::from(p.propagation_seconds) {
+        return None;
+    }
+    let subject = claims.get("sub")?.as_str()?;
+    if subject.is_empty() || subject.len() > 255 || !subject.is_ascii() {
+        return None;
+    }
+    let groups = if lookup_claim(&claims, &p.group_attribute).is_some() {
+        extract_groups(&claims, &p.group_attribute)?
+    } else {
+        Vec::new()
+    };
+    Some(rsim_inventory::installation::federation::Assertion {
+        provider: p.slug.clone(),
+        revision: cfg.revision,
+        subject: subject.to_owned(),
+        groups,
+        issued,
+        expires: claims.get("exp")?.as_i64()?,
+        event: URL_SAFE_NO_PAD.encode(digest(&SHA256, token.as_bytes()).as_ref()),
+    })
+}
+
 fn verify_jwt(
     token: &str,
     jwks: &JwksDocument,

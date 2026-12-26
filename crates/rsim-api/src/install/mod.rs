@@ -14,6 +14,7 @@ use serde::Deserialize;
 use std::future::Future;
 use zeroize::Zeroize;
 
+mod federation;
 mod unix;
 pub use unix::UnixExchange;
 
@@ -38,6 +39,14 @@ pub enum Credentials<'a> {
 }
 
 pub trait Exchange: Sync {
+    fn control(
+        &self,
+        source: Source,
+        origin: &str,
+        credential: &str,
+        body: &[u8],
+        action: u64,
+    ) -> impl Future<Output = Result<serde_json::Map<String, serde_json::Value>>> + Send;
     fn authenticate(
         &self,
         source: Source,
@@ -68,6 +77,7 @@ struct Point {
 }
 
 pub struct Pilot {
+    federation: federation::Pending,
     host: String,
     origin: String,
     limits: Admission,
@@ -140,6 +150,7 @@ impl Pilot {
         Ok(Self {
             host: host.to_owned(),
             origin: format!("https://{host}"),
+            federation: Default::default(),
             limits,
         })
     }
@@ -166,7 +177,6 @@ impl Pilot {
             || req.headers.keys().any(|k| {
                 k == "forwarded"
                     || k.starts_with("x-forwarded-")
-                    || k == "authorization"
                     || k == "proxy-authorization"
                     || k == "x-real-ip"
                     || k == "upgrade"
@@ -209,7 +219,52 @@ impl Pilot {
     }
 
     pub async fn exchange(&self, authority: &impl Exchange, req: &Request) -> Result<Response> {
+        if req.path.starts_with("/v1/auth/federation/") {
+            return self.federation(authority, req).await;
+        }
         let source = self.validate(req)?;
+        if req.headers.contains_key("authorization") {
+            return Err(Fault::Forbidden);
+        }
+        if req.path == "/v1/auth/access" {
+            if req.body.len() > 14_336 {
+                return Err(Fault::Oversize);
+            }
+            let _slot = self.admit(req, Pool::Authentication, opaque(&req.body))?;
+            let mut answer = authority
+                .control(
+                    source,
+                    &self.origin,
+                    session(req)?.unwrap_or(""),
+                    &req.body,
+                    20,
+                )
+                .await?;
+            let stage = answer.contains_key("challenge");
+            let secret = answer.remove("session");
+            let mut out = response(
+                if stage { 202 } else { 200 },
+                serde_json::to_vec(&answer).map_err(|_| Fault::Authority)?,
+            );
+            if let Some(value) = secret {
+                let serde_json::Value::String(raw) = value else {
+                    return Err(Fault::Authority);
+                };
+                let raw = zeroize::Zeroizing::new(raw);
+                let cookie = Secret::from_session(&raw)?;
+                if stage || answer.contains_key("token") {
+                    return Err(Fault::Authority);
+                }
+                out.headers.push((
+                    "Set-Cookie".into(),
+                    format!(
+                        "{COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800",
+                        cookie.expose()
+                    ),
+                ));
+            }
+            return Ok(out);
+        }
         if req.body.len() > 8192 {
             return Err(Fault::Oversize);
         }
@@ -292,7 +347,18 @@ impl Pilot {
         if req.body.len() > 1_048_576 {
             return Err(Fault::Oversize);
         }
-        let credential = session(req).ok().flatten();
+        let credential = match (session(req), req.headers.get("authorization")) {
+            (Ok(cookie), None) => cookie,
+            (Ok(None), Some(value)) => value.strip_prefix("Bearer ").filter(|s| {
+                s.strip_prefix(rsim_inventory::TOKEN_PREFIX)
+                    .is_some_and(|v| {
+                        v.len() == 64
+                            && v.bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    })
+            }),
+            _ => None,
+        };
         let subject = opaque(credential.unwrap_or_default().as_bytes());
         let slot = self.admit(req, Pool::Activity, subject)?;
         let (target, body) = match self.target(req) {

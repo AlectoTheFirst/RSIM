@@ -1,10 +1,13 @@
 //! Standalone enrollment and identity changes witnessed by the authority.
 //! The API only receives opaque session material and request-scoped permits.
+mod access;
 pub mod approvals;
 pub mod channel;
+pub mod federation;
 mod provision;
 mod query;
 mod recovery;
+mod webauthn;
 #[cfg(target_os = "linux")]
 pub use recovery::link;
 
@@ -24,7 +27,9 @@ use aws_lc_rs::{
     signature::{ED25519, UnparsedPublicKey},
 };
 pub use provision::{Installation, Packet, RegisteredKey, Reissue, Standalone};
-pub use query::{QueryAction, QueryPermit, QueryTarget, Release, authorize_query, deny_request};
+pub use query::{
+    Identity, QueryAction, QueryPermit, QueryTarget, Release, authorize_query, deny_request,
+};
 pub use recovery::{Recovery, RecoveryAccess, Verification};
 use tokio_postgres::{Client, Transaction};
 use zeroize::Zeroizing;

@@ -144,6 +144,19 @@ impl Station {
                 self.binding = data[32..].try_into().ok()?;
                 signature.to_vec()
             }
+            (6, 4)
+                if self.phase == 3
+                    && data.starts_with(&self.binding)
+                    && data.get(32) == Some(&b'{')
+                    && data.len() <= 632 =>
+            {
+                let reply = self.approval(anchor, packet)?;
+                if reply.first() != Some(&b'{') || reply.len() > 15_000 {
+                    return None;
+                }
+                self.phase = 4;
+                return Some(reply);
+            }
             (6, 3 | 4) if self.phase + 1 == action && data == self.binding => {
                 let secret = self.approval(anchor, packet)?;
                 rsim_inventory::check_password(std::str::from_utf8(&secret).ok()?).ok()?;

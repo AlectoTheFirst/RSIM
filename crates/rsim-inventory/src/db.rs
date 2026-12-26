@@ -221,6 +221,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "entitlements",
         include_str!("../migrations/0041_entitlements.sql"),
     ),
+    (
+        42,
+        "administration",
+        include_str!("../migrations/0042_administration.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

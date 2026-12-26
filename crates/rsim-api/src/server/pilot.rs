@@ -187,7 +187,11 @@ async fn read(request: hyper::Request<Incoming>, peer: std::net::IpAddr) -> Resu
             return Err(Fault::Forbidden);
         }
     }
-    let limit = if request.0.path.starts_with("/v1/auth/") {
+    let limit = if request.0.path == "/v1/auth/federation/callback" {
+        1_048_576
+    } else if request.0.path == "/v1/auth/access" {
+        14_336
+    } else if request.0.path.starts_with("/v1/auth/") {
         8192
     } else {
         1_048_576
@@ -218,10 +222,18 @@ async fn dispatch<'pilot>(
     let request = &request.0;
     if matches!(
         request.path.as_str(),
-        "/v1/auth/setup" | "/v1/auth/login" | "/v1/auth/logout"
+        "/v1/auth/setup"
+            | "/v1/auth/login"
+            | "/v1/auth/logout"
+            | "/v1/auth/access"
+            | "/v1/auth/federation/start"
+            | "/v1/auth/federation/callback"
+            | "/v1/auth/federation/removal"
     ) {
         let result = service.pilot.exchange(&service.authority, request).await;
-        if result.is_ok() {
+        if request.path != "/v1/auth/federation/start"
+            && result.as_ref().is_ok_and(|r| r.status != 202)
+        {
             // Identity commits change the authority tuple. Retire the selected
             // reader before acknowledging the change, so the very next request
             // cannot start on the old lease while the reader is refreshing.

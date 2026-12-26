@@ -61,13 +61,37 @@ pub(super) fn elapsed() -> Result<Duration> {
         .map_err(lost)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub subject: [u8; 16],
+    pub delegation: Option<[u8; 16]>,
+    pub credential: Option<[u8; 16]>,
+    pub scopes: Vec<String>,
+    pub tables: Option<Vec<String>>,
+    pub user_id: i64,
+    pub name: String,
+    pub source: crate::AuthSource,
+    pub tiers: Vec<String>,
+}
+
+impl Identity {
+    pub fn has(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+    pub fn allows(&self, table: &str) -> bool {
+        self.tables
+            .as_ref()
+            .is_none_or(|t| t.iter().any(|s| s == table))
+    }
+}
+
 async fn session(
     db: &Db,
     lease: &Lease,
     verifier: &[u8],
     action: u16,
     reservation: Option<OperationId>,
-) -> Result<([u8; 16], bool, Duration)> {
+) -> Result<(Identity, bool, Duration)> {
     lease.check()?;
     if lease.service() != "rsim_api" || lease.key().purpose != Purpose::Store {
         return Err(Error::Authority);
@@ -83,7 +107,7 @@ async fn session(
     lease.check()?;
     let row = tx
         .query_opt(
-            "SELECT * FROM public.session_check($1::text::public.installation,
+            "SELECT * FROM public.principal_check($1::text::public.installation,
         $2,$3,$4,$5,$6,$7,$8,$9)",
             &[
                 &encoded,
@@ -119,14 +143,33 @@ async fn session(
     if elapsed()? >= end {
         return Err(Error::MissingIdentity);
     }
-    Ok((subject, row.try_get(1).map_err(lost)?, end))
+    let actor = Identity {
+        subject,
+        delegation: row
+            .try_get::<_, Option<&[u8]>>(3)
+            .map_err(lost)?
+            .map(|s| s.try_into().map_err(lost))
+            .transpose()?,
+        credential: row
+            .try_get::<_, Option<&[u8]>>(10)
+            .map_err(lost)?
+            .map(|s| s.try_into().map_err(lost))
+            .transpose()?,
+        scopes: row.try_get(4).map_err(lost)?,
+        tables: row.try_get(5).map_err(lost)?,
+        user_id: row.try_get(6).map_err(lost)?,
+        name: row.try_get(7).map_err(lost)?,
+        source: crate::AuthSource::parse(row.try_get(8).map_err(lost)?).ok_or(Error::Integrity)?,
+        tiers: row.try_get(9).map_err(lost)?,
+    };
+    Ok((actor, row.try_get(1).map_err(lost)?, end))
 }
 
 #[must_use]
 pub struct QueryPermit {
     db: Db,
     lease: Lease,
-    subject: [u8; 16],
+    identity: Identity,
     target: QueryTarget,
     receipt: audit::Receipt,
     verifier: Zeroizing<Vec<u8>>,
@@ -144,11 +187,12 @@ async fn decide(
         .as_ref()
         .map_or_else(|| hash(&[b"unmapped"]), QueryTarget::digest);
     let verifier = Zeroizing::new(crate::secret_hash(credential.unwrap_or_default()));
-    let (subject, valid, expires) = match session(db, lease, &verifier, code, None).await {
-        Ok(v) => v,
-        Err(Error::MissingIdentity) => ([0; 16], false, Duration::ZERO),
+    let (identity, valid, expires) = match session(db, lease, &verifier, code, None).await {
+        Ok((user, ok, end)) => (Some(user), ok, end),
+        Err(Error::MissingIdentity) => (None, false, Duration::ZERO),
         Err(e) => return Err(e),
     };
+    let subject = identity.as_ref().map_or([0; 16], |u| u.subject);
     let allowed = valid && target.is_some() && credential.is_some();
     let denied = if subject == [0; 16] {
         Error::MissingIdentity
@@ -159,7 +203,10 @@ async fn decide(
     let request = audit::Request::new(audit::Decision {
         operation: op,
         actor: audit::ActorId(subject),
-        delegation: None,
+        delegation: identity
+            .as_ref()
+            .and_then(|u| u.delegation)
+            .map(audit::DelegationId),
         resource: Digest(hash(&[&digest, &lease.tuple().publication.digest.0])),
         action: code,
         permission: u16::from(allowed),
@@ -179,7 +226,7 @@ async fn decide(
     let permit = QueryPermit {
         db: db.reopen(),
         lease: lease.clone(),
-        subject,
+        identity: identity.ok_or(Error::MissingIdentity)?,
         target: target.ok_or(Error::Forbidden)?,
         receipt,
         verifier,
@@ -212,7 +259,10 @@ impl QueryPermit {
         &self.lease
     }
     pub fn subject(&self) -> [u8; 16] {
-        self.subject
+        self.identity.subject
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.identity
     }
     pub fn graph(&self) -> Position {
         self.lease.tuple().publication
@@ -240,7 +290,7 @@ impl QueryPermit {
         )
         .await?;
         self.check()?;
-        if actor != self.subject || !allowed {
+        if actor != self.identity || !allowed {
             return Err(Error::Forbidden);
         }
         Ok(())

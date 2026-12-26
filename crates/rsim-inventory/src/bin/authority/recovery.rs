@@ -365,10 +365,13 @@ impl Offline {
                 .ok()?;
         }
         {
-            let confirm = operator.request(4, &message)?;
             t.check().ok()?;
             control
-                .confirm(source, &account, std::str::from_utf8(&confirm).ok()?)
+                .confirm_interactive(source, &account, |extra| {
+                    let reply = operator.request(4, &[message.as_slice(), extra].concat())?;
+                    t.check().ok()?;
+                    Some(reply)
+                })
                 .await
                 .ok()?;
         }

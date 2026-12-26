@@ -18,12 +18,38 @@ pub async fn exchange(db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Ze
     let source = Source(input.fixed().map_err(|_| Error::Forbidden)?);
     let op = input.uint().map_err(|_| Error::Forbidden)?;
     let name = field(&mut input, 256)?;
-    let password = field(&mut input, 4096)?;
+    let password = field(
+        &mut input,
+        if matches!(op, 20 | 21) { 14_336 } else { 4096 },
+    )?;
     let credential = field(&mut input, 128)?;
     let nonce: [u8; 32] = input.fixed().map_err(|_| Error::Forbidden)?;
     input.finish().map_err(|_| Error::Forbidden)?;
     if nonce == [0; 32] || source.0 == [0; 32] {
         return Err(Error::Forbidden);
+    }
+    if matches!(op, 20 | 21) {
+        let reply = if op == 21 && credential.is_empty() {
+            federation::exchange(db, journal, name, password.as_bytes()).await
+        } else if op == 20 {
+            access::exchange(db, journal, source, name, credential, password.as_bytes()).await
+        } else {
+            return Err(Error::Forbidden);
+        };
+        let mut out = Encoder(Vec::with_capacity(16_384));
+        out.record(71, 5);
+        out.bytes(&nonce);
+        match reply {
+            Ok(data) => {
+                out.uint(200);
+                out.bytes(&data);
+            }
+            Err(error) => {
+                out.uint(u64::from(error.http_status()));
+                out.bytes(&[]);
+            }
+        }
+        return Ok(Zeroizing::new(out.0));
     }
     let result = match op {
         10 if !credential.is_empty() => enroll(db, journal, source, credential, name, password)
@@ -63,7 +89,7 @@ pub fn read(reader: &mut impl Read) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub fn write(writer: &mut impl Write, response: &[u8]) -> Result<()> {
-    if response.is_empty() || response.len() > 256 {
+    if response.is_empty() || response.len() > 16384 {
         return Err(Error::Oversize);
     }
     writer

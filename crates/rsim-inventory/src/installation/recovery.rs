@@ -434,6 +434,130 @@ impl<'a, 'p> Recovery<'a, 'p> {
                 token: &message,
             },
             allow_local,
+            None,
+        )
+        .await
+    }
+
+    /// The offline operator receives the challenge over the existing
+    /// authenticated station channel. A standalone site keeps its usual prompt.
+    pub async fn confirm_interactive(
+        &mut self,
+        source: Source,
+        name: &str,
+        answer: impl FnOnce(&[u8]) -> Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<()> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as URL};
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Answer {
+            password: String,
+            devices: [webauthn::Registration; 2],
+            signature: String,
+        }
+        impl Drop for Answer {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(&mut self.password);
+            }
+        }
+        let mut ctx = self.context().await?;
+        let tx = bounded(&mut ctx.client).await?;
+        let row = tx
+            .query_one(
+                "SELECT * FROM public.recovery_profile($1::text::public.installation,$2)",
+                &[&ctx.expected, &&self.isolation[..]],
+            )
+            .await
+            .map_err(lost)?;
+        tx.commit().await.map_err(lost)?;
+        if !row.try_get::<_, bool>(0).map_err(lost)? {
+            let raw = answer(&[]).ok_or(Error::Forbidden)?;
+            return self
+                .confirm(source, name, std::str::from_utf8(&raw).map_err(lost)?)
+                .await;
+        }
+        let origin: &str = row.try_get(1).map_err(lost)?;
+        let actor: [u8; 16] = row
+            .try_get::<_, &[u8]>(2)
+            .map_err(lost)?
+            .try_into()
+            .map_err(lost)?;
+        let head = hash(&[&crate::authority::initial_record(ctx.before)]);
+        let challenge = hash(&[
+            b"rsim.recovery.webauthn.v1\0",
+            &head,
+            &ctx.op.0,
+            &actor,
+            &self.isolation,
+            &random::<32>()?,
+        ]);
+        let nonces = [0u8, 1].map(|index| hash(&[&challenge, &[index]]));
+        let prompt = serde_json::to_vec(
+            &serde_json::json!({"origin":origin,"subject":URL.encode(actor),
+            "challenge":URL.encode(challenge),"registration":nonces.map(|v|URL.encode(v))}),
+        )
+        .map_err(lost)?;
+        let started = query::elapsed()?;
+        let attempt = ctx.attempt(16, source, name, &[], false).await?;
+        if attempt.actor != Some(actor) {
+            return self.deny(&ctx, 16, Error::Forbidden);
+        }
+        let reply = answer(&prompt).ok_or(Error::Forbidden)?;
+        let Ok(value) = serde_json::from_slice::<Answer>(&reply) else {
+            return self.deny(&ctx, 16, Error::Forbidden);
+        };
+        let proof = match attempt.password(&value.password).await {
+            Ok(v) => v,
+            Err(e) => return self.deny(&ctx, 16, e),
+        };
+        let approved = (|| -> Result<_> {
+            let left = value.devices[0].validate(origin, &nonces[0], &actor)?;
+            let right = value.devices[1].validate(origin, &nonces[1], &actor)?;
+            if left.id == right.id || left.public_key == right.public_key {
+                return Err(Error::Forbidden);
+            }
+            let binding = |f: &webauthn::Factor| hash(&[&f.public_key, &hash(&[f.id.as_bytes()])]);
+            let message = [
+                b"rsim.recovery.factors.v1\0".as_slice(),
+                &challenge,
+                &binding(&left),
+                &binding(&right),
+            ]
+            .concat();
+            let signature = URL.decode(&value.signature).map_err(|_| Error::Forbidden)?;
+            verify_approval(
+                self.owner,
+                &message,
+                signature
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Forbidden)?,
+            )?;
+            let elapsed = query::elapsed()?
+                .checked_sub(started)
+                .ok_or(Error::Authority)?;
+            if elapsed >= Duration::from_secs(298) {
+                return Err(Error::Forbidden);
+            }
+            Ok(serde_json::json!([left, right]))
+        })();
+        let devices = match approved {
+            Ok(v) => v,
+            Err(e) => return self.deny(&ctx, 16, e),
+        };
+        let digest = hash(&[&challenge, &serde_json::to_vec(&devices).map_err(lost)?]);
+        self.commit(
+            ctx,
+            Local {
+                code: 16,
+                actor,
+                name,
+                password: "",
+                proof: &proof,
+                token: &digest,
+            },
+            false,
+            Some(devices),
         )
         .await
     }
@@ -459,6 +583,7 @@ impl<'a, 'p> Recovery<'a, 'p> {
                 token: &[],
             },
             false,
+            None,
         )
         .await
     }
@@ -468,6 +593,7 @@ impl<'a, 'p> Recovery<'a, 'p> {
         mut ctx: Context,
         change: Local<'_>,
         allow_local: bool,
+        factors: Option<serde_json::Value>,
     ) -> Result<()> {
         let Local {
             code,
@@ -496,8 +622,16 @@ impl<'a, 'p> Recovery<'a, 'p> {
             audit::Phase::Intent,
             0,
         )?;
-        self.journal.prepare(transition)?;
         let tx = bounded(&mut ctx.client).await?;
+        if let Some(keys) = factors {
+            tx.query_one(
+                "SELECT public.recover_factors($1::text::public.installation,$2,$3,$4)",
+                &[&ctx.expected, &&self.isolation[..], &&actor[..], &keys],
+            )
+            .await
+            .map_err(lost)?;
+        }
+        self.journal.prepare(transition)?;
         tx.query_one("SELECT public.recover_local($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
             &[&ctx.expected,&&ctx.op.0[..],&&actor[..],&i32::from(code),&&self.isolation[..],
                 &name,&password,&proof,&&self.owner[..],&allow_local,&&transition.change.0[..]]).await.map_err(lost)?;

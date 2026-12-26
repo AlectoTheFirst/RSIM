@@ -144,23 +144,7 @@ pub(crate) fn login(
     let cookie_token = random_base64url(24)?;
     let sp_entity_id = sp_entity_id_for(state, req, record);
     let acs_url = acs_url_for(state, req, record);
-    let issue_instant = format_utc_iso8601(now_unix_secs());
-
-    let authn_xml = format!(
-        "<samlp:AuthnRequest xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
-         ID=\"{}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" \
-         Destination=\"{}\" ProtocolBinding=\"{BINDING_HTTP_POST}\" \
-         AssertionConsumerServiceURL=\"{}\">\
-         <saml:Issuer>{}</saml:Issuer>\
-         </samlp:AuthnRequest>",
-        escape_attr(&request_id),
-        escape_attr(idp_sso_url),
-        escape_attr(&acs_url),
-        escape_text(&sp_entity_id),
-    );
-    let deflated = deflate_raw_stored(authn_xml.as_bytes());
-    let encoded = BASE64_STD.encode(&deflated);
-
+    let encoded = authn_request(&request_id, idp_sso_url, &acs_url, &sp_entity_id);
     let mut target = match Url::parse(idp_sso_url) {
         Ok(u) => u,
         Err(_) => return Ok(redirect_error("auth_failed")),
@@ -197,6 +181,30 @@ pub(crate) fn login(
         ],
         body: Vec::new(),
     })
+}
+
+pub(crate) fn authn_request(
+    request_id: &str,
+    idp_sso_url: &str,
+    acs_url: &str,
+    sp_entity_id: &str,
+) -> String {
+    let issue_instant = format_utc_iso8601(now_unix_secs());
+
+    let authn_xml = format!(
+        "<samlp:AuthnRequest xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
+         ID=\"{}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" \
+         Destination=\"{}\" ProtocolBinding=\"{BINDING_HTTP_POST}\" \
+         AssertionConsumerServiceURL=\"{}\">\
+         <saml:Issuer>{}</saml:Issuer>\
+         </samlp:AuthnRequest>",
+        escape_attr(request_id),
+        escape_attr(idp_sso_url),
+        escape_attr(acs_url),
+        escape_text(sp_entity_id),
+    );
+    let deflated = deflate_raw_stored(authn_xml.as_bytes());
+    BASE64_STD.encode(&deflated)
 }
 
 /// Handles `POST /v1/auth/sso/{slug}/acs` for a SAML 2.0 provider.
@@ -317,6 +325,66 @@ pub(crate) fn acs(
         &validated.groups,
         (validated.issued_at, validated.expires_at),
     )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pinned_assertion(
+    cfg: &rsim_inventory::installation::federation::Configuration,
+    request: &str,
+    callback: &str,
+    encoded: &str,
+) -> Option<rsim_inventory::installation::federation::Assertion> {
+    if encoded.len() > MAX_XML_BYTES * 2 {
+        return None;
+    }
+    let xml = BASE64_STD.decode(encoded.as_bytes()).ok()?;
+    if xml.len() > MAX_XML_BYTES {
+        return None;
+    }
+    let root = parse_xml(std::str::from_utf8(&xml).ok()?).ok()?;
+    if root.ns_uri != NS_SAMLP || root.local != "Response" {
+        return None;
+    }
+    let p = &cfg.provider;
+    let keys = parse_provider_keys(&p.verification_keys);
+    if keys.len() != p.verification_keys.len() {
+        return None;
+    }
+    let now = now_unix_secs();
+    let a = validate_saml_response(
+        &root,
+        request,
+        callback,
+        &p.audience,
+        &p.issuer,
+        true,
+        &keys,
+        &p.group_attribute,
+        "",
+        now,
+    )
+    .ok()?;
+    let name = root
+        .child(NS_SAML, "Assertion")?
+        .child(NS_SAML, "Subject")?
+        .child(NS_SAML, "NameID")?;
+    if name.attr("Format") != Some("urn:oasis:names:tc:SAML:2.0:nameid-format:persistent")
+        || name.attr("NameQualifier").is_some_and(|s| s != p.issuer)
+        || name
+            .attr("SPNameQualifier")
+            .is_some_and(|s| s != p.audience)
+    {
+        return None;
+    }
+    Some(rsim_inventory::installation::federation::Assertion {
+        provider: p.slug.clone(),
+        revision: cfg.revision,
+        subject: a.subject,
+        groups: a.groups,
+        issued: a.issued_at,
+        expires: a.expires_at,
+        event: a.assertion_id,
+    })
 }
 
 #[derive(Debug)]

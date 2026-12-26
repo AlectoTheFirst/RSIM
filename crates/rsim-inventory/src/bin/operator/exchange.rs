@@ -274,12 +274,19 @@ impl Operation<'_> {
         write_frame(socket, &signature)?;
         for action in [3, 4] {
             let frame = receive(socket, action)?;
-            if &frame[1..] != message {
+            let extra = frame[1..].strip_prefix(message).ok_or(Fault::Forbidden)?;
+            if !extra.is_empty()
+                && (action != 4 || extra.len() > 600 || extra.first() != Some(&b'{'))
+            {
                 return Err(Fault::Forbidden);
             }
-            let password = self.station(action, message)?;
-            rsim_inventory::check_password(std::str::from_utf8(&password).map_err(invalid)?)
-                .map_err(invalid)?;
+            let password = self.station(action, &frame[1..])?;
+            if extra.is_empty() {
+                rsim_inventory::check_password(std::str::from_utf8(&password).map_err(invalid)?)
+                    .map_err(invalid)?;
+            } else if password.first() != Some(&b'{') {
+                return Err(Fault::Forbidden);
+            }
             let n = u32::try_from(password.len()).map_err(invalid)?;
             socket.write_all(&n.to_be_bytes()).map_err(lost)?;
             socket.write_all(&password).map_err(lost)?;

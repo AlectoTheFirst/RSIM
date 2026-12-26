@@ -123,12 +123,12 @@ impl Console {
         for (i, b) in nonce.iter_mut().enumerate() {
             *b = u8::from_str_radix(&challenge[2 * i..2 * i + 2], 16).ok()?;
         }
-        let mut data = Zeroizing::new(Vec::with_capacity(4096 + 33));
+        let mut data = Zeroizing::new(Vec::with_capacity(15_000 + 33));
         data.push(1);
         data.extend_from_slice(&nonce);
         if let Some(path) = reply {
             let bytes = pilot::credential(&path).ok()?;
-            if bytes.len() > 4096 {
+            if bytes.len() > 15_000 {
                 return None;
             }
             data.extend_from_slice(&bytes);
