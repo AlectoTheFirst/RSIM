@@ -131,7 +131,21 @@ impl Services {
         );
         let journal = Arc::new(Mutex::new(journal));
         let mut listeners = Vec::new();
-        for binding in self.bindings {
+        // Signer pins come from the separate approval listener. Never
+        // accept a verifier chosen by the API or by an interactive client.
+        let mut policies = self
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.channel, Kind::Approval))
+            .filter_map(|b| b.approvals.as_ref());
+        let policy = policies.next().cloned();
+        if policies.next().is_some() {
+            return None;
+        }
+        for mut binding in self.bindings {
+            if matches!(binding.channel, Kind::Identity) {
+                binding.approvals = policy.clone();
+            }
             if binding.uid == 0
                 || !binding.socket.is_absolute()
                 || matches!(binding.channel, Kind::Identity)
@@ -204,7 +218,12 @@ impl Binding {
                 let answer = {
                     let mut j = journal.lock().ok()?;
                     runtime
-                        .block_on(channel::exchange(db, &mut j, &request))
+                        .block_on(channel::exchange_with_approvals(
+                            db,
+                            &mut j,
+                            &request,
+                            self.approvals.as_ref(),
+                        ))
                         .ok()?
                 };
                 channel::write(stream, &answer).ok()

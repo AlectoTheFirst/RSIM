@@ -54,7 +54,8 @@ async function register(c: Challenge, abort: AbortSignal) {
 
 // The offline device retains its private key. Only the single-use public
 // challenge and its detached signature pass through this view.
-function proofDialog(password: boolean, approval: string | null, abort: AbortSignal): Promise<{ password?: string; owner_signature?: string }> {
+type Proof = { password?: string; owner_signature?: string; second_signature?: string; reviewer_signature?: string };
+function proofDialog(password: boolean, approval: string | null, abort: AbortSignal, backup: boolean): Promise<Proof> {
   if (!password && !approval) return Promise.resolve({});
   return new Promise((resolve, reject) => {
     const dialog = document.createElement("dialog");
@@ -85,7 +86,9 @@ function proofDialog(password: boolean, approval: string | null, abort: AbortSig
       challenge.rows = 7;
       form.append(info, challenge);
     }
-    const signature = approval ? input("One-time signature", "text") : null;
+    const signature = approval ? input(backup ? "Owner signature" : "One-time signature", "text") : null;
+    const second = backup ? input("Second approver signature", "text") : null;
+    const reviewer = backup ? input("Independent reviewer signature", "text") : null;
     const ok = document.createElement("button");
     ok.type = "submit";
     ok.className = "auth-submit";
@@ -104,7 +107,8 @@ function proofDialog(password: boolean, approval: string | null, abort: AbortSig
     dialog.oncancel = cancel;
     form.onsubmit = (event) => {
       event.preventDefault();
-      const result = { password: secret?.value, owner_signature: signature?.value.trim() };
+      const result = { password: secret?.value, owner_signature: signature?.value.trim(),
+        second_signature: second?.value.trim(), reviewer_signature: reviewer?.value.trim() };
       close();
       resolve(result);
     };
@@ -140,9 +144,13 @@ export async function access(intent: Json, password?: string, newPassword?: stri
   current(id);
   if (c.approval && !c.review) return unavailable();
   const request = c.approval ? JSON.stringify({review:c.review,new_key:encode(digest.buffer)},null,2) : null;
-  const proof = await proofDialog(c.password_required && password === undefined, request, abort);
+  const backup = intent.operation === "review_backup";
+  if (backup && !request) return unavailable();
+  const proof = await proofDialog(c.password_required && password === undefined, request, abort, backup);
   current(id);
   response.owner_signature = proof.owner_signature;
+  response.second_signature = proof.second_signature;
+  response.reviewer_signature = proof.reviewer_signature;
   const final = await exchange("/v1/auth/access", { intent, password: password ?? proof.password, response });
   if (final.status !== 200) return unavailable();
   const value = await final.json();

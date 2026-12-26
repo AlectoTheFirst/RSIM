@@ -14,7 +14,8 @@ export function AccessControl({admin=false}:{admin?:boolean}) {
       let intent:Json = {operation};
       if (operation === "policy") {
         intent = JSON.parse(text);
-        if (!admin || !["service","schedule","confirm_pin","integration","share","remove_factor"].includes(String(intent.operation))) {
+        if (!admin || !["service","schedule","confirm_pin","integration","share","remove_factor",
+            "review_backup","hold_backup","abandon_backup","expire_backup","abandon_backup_pin","reclaim_service_pin"].includes(String(intent.operation))) {
           setStatus("Select a supported administrative action.");
           return;
         }
@@ -34,8 +35,8 @@ export function AccessControl({admin=false}:{admin?:boolean}) {
         {admin && <button type="button" disabled={busy} onClick={()=>void change("enterprise")}>Review enterprise activation</button>}
       </span>
       {admin && <details>
-        <summary>Service, schedule and access approvals</summary>
-        <p>Enter a complete service, schedule, confirm_pin, integration, share or remove_factor request. Use only public identifiers and policy values.</p>
+        <summary>Service, backup and access approvals</summary>
+        <p>Enter an approved request for a service, schedule, device pin, integration, share, factor or backup. Use only public identifiers and policy values.</p>
         <label class="t-label" for="access-review">Request JSON</label>
         <textarea id="access-review" class="t-query" rows={6} value={text} autoComplete="off" spellcheck={false} onInput={e=>setText(e.currentTarget.value)}/>
         <button type="button" disabled={busy || !text.trim()} onClick={()=>void change("policy")}>Review request</button>

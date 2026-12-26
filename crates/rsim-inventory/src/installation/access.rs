@@ -86,6 +86,53 @@ enum Intent {
         subject: String,
         handle: String,
     },
+    ReviewBackup {
+        sequence: i64,
+        marker: String,
+        envelope: String,
+        receipt: String,
+        evidence: String,
+        decision: String,
+        drill: Option<String>,
+    },
+    HoldBackup {
+        sequence: i64,
+        marker: String,
+        until: i64,
+        evidence: String,
+    },
+    AbandonBackup {
+        sequence: i64,
+        marker: String,
+        pin: String,
+        holder: String,
+        state: String,
+        evidence: String,
+    },
+    ExpireBackup {
+        sequence: i64,
+        marker: String,
+        pin: String,
+        holder: String,
+        state: String,
+        successor: i64,
+        proof: String,
+        evidence: String,
+    },
+    ReclaimServicePin {
+        graph: String,
+        holder: String,
+        pin: String,
+        service: String,
+        kind: String,
+        evidence: String,
+    },
+    AbandonBackupPin {
+        graph: String,
+        pin: String,
+        holder: String,
+        evidence: String,
+    },
     Settings {
         local_enabled: bool,
         sso_token_max_days: u32,
@@ -139,6 +186,8 @@ struct Response {
     assertion: Option<Assertion>,
     registration: Option<Registration>,
     owner_signature: Option<String>,
+    second_signature: Option<String>,
+    reviewer_signature: Option<String>,
     new_password: Option<String>,
 }
 impl Drop for Response {
@@ -155,6 +204,12 @@ fn hex(value: &[u8]) -> String {
 }
 fn handle(s: &str) -> bool {
     s.len() == 32
+        && s.bytes()
+            .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+}
+fn digest_id(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes().any(|b| b != b'0')
         && s.bytes()
             .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
 }
@@ -257,6 +312,99 @@ impl Intent {
                 subject,
                 handle: id,
             } if handle(subject) && handle(id) => 41,
+            Self::ReviewBackup {
+                sequence,
+                marker,
+                envelope,
+                receipt,
+                evidence,
+                decision,
+                drill,
+            } if *sequence > 0
+                && [marker, envelope, receipt, evidence]
+                    .iter()
+                    .all(|d| digest_id(d))
+                && match decision.as_str() {
+                    "restore_verified" => drill
+                        .as_ref()
+                        .is_some_and(|s| handle(s) && s.bytes().any(|b| b != b'0')),
+                    "integrity_checked" | "quarantined" => drill.is_none(),
+                    _ => false,
+                } =>
+            {
+                41
+            }
+            Self::HoldBackup {
+                sequence,
+                marker,
+                until,
+                evidence,
+            } if *sequence > 0 && *until > 0 && digest_id(marker) && digest_id(evidence) => 41,
+            Self::AbandonBackup {
+                sequence,
+                marker,
+                pin,
+                holder,
+                state,
+                evidence,
+            } if *sequence > 0
+                && digest_id(marker)
+                && handle(pin)
+                && handle(holder)
+                && matches!(
+                    state.as_str(),
+                    "copying" | "copied" | "integrity_checked" | "quarantined"
+                )
+                && digest_id(evidence) =>
+            {
+                41
+            }
+            Self::ExpireBackup {
+                sequence,
+                marker,
+                pin,
+                holder,
+                state,
+                successor,
+                proof,
+                evidence,
+            } if *sequence > 0
+                && successor > sequence
+                && digest_id(marker)
+                && handle(pin)
+                && handle(holder)
+                && matches!(state.as_str(), "restore_verified" | "quarantined")
+                && digest_id(proof)
+                && digest_id(evidence) =>
+            {
+                41
+            }
+            Self::ReclaimServicePin {
+                graph,
+                holder,
+                pin,
+                service,
+                kind,
+                evidence,
+            } if digest_id(graph)
+                && handle(holder)
+                && handle(pin)
+                && digest_id(evidence)
+                && matches!(
+                    (service.as_str(), kind.as_str()),
+                    ("rsim_api", "read" | "build")
+                        | ("rsim_collector", "read" | "publish")
+                        | ("rsim_rotation", "rotation")
+                ) =>
+            {
+                41
+            }
+            Self::AbandonBackupPin {
+                graph,
+                pin,
+                holder,
+                evidence,
+            } if digest_id(graph) && handle(pin) && handle(holder) && digest_id(evidence) => 41,
             Self::Settings {
                 sso_token_max_days: 1..=90,
                 ..
@@ -357,8 +505,14 @@ impl Validation {
         code: u16,
         origin: &str,
         response: &Response,
+        signers: Option<[[u8; 32]; 2]>,
         data: &mut Value,
     ) -> Result<()> {
+        if signers.is_none()
+            && (response.second_signature.is_some() || response.reviewer_signature.is_some())
+        {
+            return Err(Error::Forbidden);
+        }
         if let Some(assertion) = response.assertion.as_ref() {
             let item = self
                 .factors
@@ -400,6 +554,19 @@ impl Validation {
             ]
             .concat();
             verify_approval(self.owner, &message, &signature)?;
+            if let Some([second, reviewer]) = signers {
+                for (key, value) in [
+                    (second, &response.second_signature),
+                    (reviewer, &response.reviewer_signature),
+                ] {
+                    let signature = URL
+                        .decode(value.as_deref().ok_or(Error::Forbidden)?)
+                        .map_err(forbidden)?
+                        .try_into()
+                        .map_err(forbidden)?;
+                    verify_approval(key, &message, &signature)?;
+                }
+            }
             data["approved_by"] = json!(hex(&self.owner));
         }
         Ok(())
@@ -543,6 +710,7 @@ pub(super) async fn exchange(
     origin: &str,
     session: &str,
     body: &[u8],
+    approvals: Option<&approvals::Approvals>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if body.len() > 14336
         || origin.len() > 255
@@ -598,16 +766,40 @@ pub(super) async fn exchange(
             return Err(e);
         }
     };
+    let signers = if matches!(req.intent, Intent::ReviewBackup { .. }) {
+        let keys = match approvals {
+            Some(policy) => {
+                policy
+                    .review_keys(&ctx, validated.owner, validated.subject)
+                    .await
+            }
+            None => Err(Error::Forbidden),
+        };
+        match keys {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                ctx.op = receipt;
+                ctx.deny(code, e).await?;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let Some(answer) = req.response.as_ref() else {
         // The offline station authenticates the exact action and installation
         // independently of the browser that transports the challenge.
         let mut review = None;
         if !matches!(code, 31 | 35 | 36 | 42) {
-            let body=serde_json::to_vec(&json!({
+            let mut statement = json!({
                 "installation":hex(&ctx.before.installation.0),"origin":origin,"subject":hex(&validated.subject),
                 "owner":hex(&validated.owner),"started":validated.started,"intent":req.intent,
                 "challenge":URL.encode(validated.challenge)
-            })).map_err(lost)?;
+            });
+            if let Some(keys) = signers {
+                statement["backup_signers"] = json!(keys.map(|key| hex(&key)));
+            }
+            let body = serde_json::to_vec(&statement).map_err(lost)?;
             review = Some(URL.encode(journal.sign_access_review(ctx.before, body)?));
         }
         return encode(
@@ -619,10 +811,13 @@ pub(super) async fn exchange(
         );
     };
     let mut data = json!({"intent":req.intent,"origin":origin});
-    if let Err(e) = validated.verify(code, origin, answer, &mut data) {
+    if let Err(e) = validated.verify(code, origin, answer, signers, &mut data) {
         ctx.op = receipt;
         ctx.deny(code, e).await?;
         return Err(e);
+    }
+    if signers.is_some() {
+        data["intent"]["review_operation"] = json!(hex(&ctx.op.0));
     }
     let mut result = json!({"handle":hex(&ctx.op.0)});
     if let Some(h) = validated.password_version {
@@ -663,4 +858,68 @@ pub(super) async fn exchange(
     )
     .await?;
     encode(&result)
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn backup_review_needs_all_three_pinned_signatures_on_one_challenge() {
+        let keys = [(); 3].map(|_| Ed25519KeyPair::generate().unwrap());
+        let [owner, second, reviewer]: [[u8; 32]; 3] = keys
+            .each_ref()
+            .map(|k| k.public_key().as_ref().try_into().unwrap());
+        let mut approval = Validation {
+            subject: [7; 16],
+            owner,
+            factors: Vec::new(),
+            require_uv: false,
+            local: true,
+            challenge: [11; 32],
+            started: 1,
+            password_version: None,
+        };
+        let message = [
+            b"rsim.offline.approve.v1\0".as_slice(),
+            &approval.challenge,
+            &[0; 32],
+        ]
+        .concat();
+        let [one, two, three] = keys
+            .each_ref()
+            .map(|k| URL.encode(k.sign(&message).as_ref()));
+        let mut answer = Response {
+            attempt: URL.encode([13; 16]),
+            assertion: None,
+            registration: None,
+            new_password: None,
+            owner_signature: Some(one),
+            second_signature: Some(two.clone()),
+            reviewer_signature: Some(three.clone()),
+        };
+        let accepted = |check: &mut Validation, r: &Response| {
+            check
+                .verify(
+                    41,
+                    "https://operator.test",
+                    r,
+                    Some([second, reviewer]),
+                    &mut json!({}),
+                )
+                .is_ok()
+        };
+        assert!(accepted(&mut approval, &answer));
+        answer.reviewer_signature = None;
+        assert!(!accepted(&mut approval, &answer));
+        answer.reviewer_signature = Some(two);
+        assert!(!accepted(&mut approval, &answer));
+        answer.reviewer_signature = Some(three);
+        approval.challenge[0] ^= 1;
+        assert!(!accepted(&mut approval, &answer));
+        approval.challenge[0] ^= 1;
+        approval.require_uv = true;
+        assert!(!accepted(&mut approval, &answer));
+    }
 }

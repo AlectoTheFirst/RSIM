@@ -266,6 +266,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "converted_publication",
         include_str!("../migrations/0050_converted_publication.sql"),
     ),
+    (
+        51,
+        "backup_retention",
+        include_str!("../migrations/0051_backup_retention.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

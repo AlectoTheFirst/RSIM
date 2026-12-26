@@ -26,6 +26,8 @@ mod security_b10_trust;
 mod security_b12_e03;
 mod security_b13_e12;
 #[cfg(target_os = "linux")]
+mod security_b13_retention;
+#[cfg(target_os = "linux")]
 mod security_b14_restore;
 #[cfg(target_os = "linux")]
 mod security_b17_e10;

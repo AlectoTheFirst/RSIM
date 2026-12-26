@@ -10,6 +10,15 @@ fn field<'a>(input: &mut Decoder<'a>, limit: usize) -> Result<&'a str> {
 }
 
 pub async fn exchange(db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    exchange_with_approvals(db, journal, bytes, None).await
+}
+
+pub async fn exchange_with_approvals(
+    db: &Db,
+    journal: &mut Journal,
+    bytes: &[u8],
+    approvals: Option<&approvals::Approvals>,
+) -> Result<Zeroizing<Vec<u8>>> {
     if bytes.len() > 16384 {
         return Err(Error::Oversize);
     }
@@ -32,7 +41,16 @@ pub async fn exchange(db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Ze
         let reply = if op == 21 && credential.is_empty() {
             federation::exchange(db, journal, name, password.as_bytes()).await
         } else if op == 20 {
-            access::exchange(db, journal, source, name, credential, password.as_bytes()).await
+            access::exchange(
+                db,
+                journal,
+                source,
+                name,
+                credential,
+                password.as_bytes(),
+                approvals,
+            )
+            .await
         } else {
             return Err(Error::Forbidden);
         };

@@ -5,7 +5,7 @@ use super::*;
 use rsim_store::codec::cbor::Decoder;
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approvals {
     owner: [u8; 32],
@@ -14,7 +14,7 @@ pub struct Approvals {
     custody: Option<Custody>,
     approver: [u8; 16],
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Custody {
     recipient: [u8; 16],
@@ -106,6 +106,37 @@ struct Control<'a> {
 }
 
 impl Approvals {
+    /// The installed access channel uses the same pinned roles as a local
+    /// review. A retired or unregistered signing subject cannot cosign.
+    pub(super) async fn review_keys(
+        &self,
+        ctx: &Context,
+        owner: [u8; 32],
+        actor: [u8; 16],
+    ) -> Result<[[u8; 32]; 2]> {
+        let reviewer = self.reviewer.ok_or(Error::Forbidden)?;
+        if owner != self.owner
+            || [owner, [0; 32]].contains(&self.second)
+            || [owner, self.second, [0; 32]].contains(&reviewer)
+            || [actor, [0; 16], ctx.before.writer.0].contains(&self.approver)
+        {
+            return Err(Error::Forbidden);
+        }
+        let active: bool = ctx
+            .client
+            .query_one(
+                "SELECT public.pilot_signer($1::text::public.installation,$2,$3)",
+                &[&ctx.expected, &&self.approver[..], &&self.second[..]],
+            )
+            .await
+            .map_err(lost)?
+            .try_get(0)
+            .map_err(lost)?;
+        if !active {
+            return Err(Error::Forbidden);
+        }
+        Ok([self.second, reviewer])
+    }
     pub async fn apply(&self, db: &Db, journal: &mut Journal, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut input = Decoder::new(bytes).map_err(|_| Error::Forbidden)?;
         input.record(74, 6).map_err(|_| Error::Forbidden)?;

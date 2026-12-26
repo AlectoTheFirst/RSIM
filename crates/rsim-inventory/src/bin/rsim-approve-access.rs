@@ -21,6 +21,7 @@ mod approval {
         subject: String,
         intent: Value,
         new_key: Option<String>,
+        role: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -35,11 +36,12 @@ mod approval {
         origin: String,
         subject: String,
         owner: String,
+        backup_signers: Option<[String; 2]>,
         intent: Value,
         started: u64,
         challenge: String,
     }
-    fn check(policy: Policy, packet: Packet, now: u64) -> Option<(Review, [u8; 32])> {
+    fn check(policy: Policy, packet: Packet, now: u64) -> Option<(String, String, [u8; 32])> {
         let signed = URL.decode(packet.review).ok()?;
         let (body, sig) = signed.split_at(signed.len().checked_sub(64)?);
         if body.len() > 12288 {
@@ -68,7 +70,17 @@ mod approval {
         } else if key != [0; 32] || policy.new_key.is_some() {
             return None;
         }
-        Some((review, key))
+        let backup = review.intent["operation"] == "review_backup";
+        if backup != review.backup_signers.is_some() {
+            return None;
+        }
+        let signer = match policy.role.as_deref().unwrap_or("owner") {
+            "owner" => review.owner,
+            "second" if backup => review.backup_signers?[0].clone(),
+            "reviewer" if backup => review.backup_signers?[1].clone(),
+            _ => return None,
+        };
+        Some((signer, review.challenge, key))
     }
 
     pub fn approve() -> Option<String> {
@@ -79,8 +91,8 @@ mod approval {
         let policy = serde_json::from_slice(&read("/run/rsim/owner/expected.json")?).ok()?;
         let packet = serde_json::from_slice(&read("/run/rsim/transfer/review.json")?).ok()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let (review, key) = check(policy, packet, now)?;
-        let challenge: [u8; 32] = URL.decode(review.challenge).ok()?.try_into().ok()?;
+        let (signer, challenge, key) = check(policy, packet, now)?;
+        let challenge: [u8; 32] = URL.decode(challenge).ok()?.try_into().ok()?;
         let pair =
             Ed25519KeyPair::from_seed_unchecked(&read("/run/rsim/owner/approval.seed")?).ok()?;
         if pair
@@ -89,7 +101,7 @@ mod approval {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
-            != review.owner
+            != signer
         {
             return None;
         }

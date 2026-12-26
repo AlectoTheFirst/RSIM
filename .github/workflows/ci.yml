@@ -113,9 +113,9 @@ jobs:
           test -n "$RSIM_TEST_DATABASE_URL"
           log="$RUNNER_TEMP/installed-db.log"
           cargo test --locked -p rsim-inventory --test integration -- \
-            security_b19_ security_b20_ security_b21_ security_b23_ security_b26_ \
+            security_b13_retention:: security_b19_ security_b20_ security_b21_ security_b23_ security_b26_ \
             --include-ignored --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -q 'test result: ok. 8 passed; 0 failed; 0 ignored' "$log"
+          grep -q 'test result: ok. 10 passed; 0 failed; 0 ignored' "$log"
           if grep -q 'skipped .*RSIM_TEST' "$log"; then exit 1; fi
       - name: Verify audit delivery during a concurrent append
         run: |

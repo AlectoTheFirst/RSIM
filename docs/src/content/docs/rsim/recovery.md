@@ -67,3 +67,40 @@ Use an independent operator and an offline copy of the kit. Assume the original 
 8. Approve current trust and each replacement credential. Start one collector and demonstrate exclusive publication. Reapprove each integration separately. Keep uncertain work disabled. Verify the replacement backup by a separate cold restore and record the final receipt.
 
 Run the paired recovery exercises quarterly and after a format, storage or provider change. Keep 30 days of snapshot history by default. Take hourly cuts, retain every verified set for 48 hours, then one daily for 30 days and one monthly for 12 months. Keep audit evidence for at least 12 months. Apply signed holds before any retention action. Never retire the previous eligible set before its successor passes.
+
+### Review a backup
+
+Use **Account security** in a signed-in administrator session. In **Service, backup and access approvals**, enter the complete request as JSON. Use lowercase hexadecimal for identifiers and digests. Take the set number, marker and signed receipts from the independent set ledger. Compare them with the current installation before signing.
+
+For `review_backup`, specify `operation`, `sequence`, `marker`, `envelope`, `receipt`, `evidence`, `decision` and `drill`. Each digest has 64 hexadecimal characters. Record the SHA-256 digest of the independent report as `evidence`. Supply a new 32-character drill identifier for `restore_verified`. Use JSON null for `drill` on other decisions.
+
+1. Choose `integrity_checked` only after a complete inspection of the received copy.
+2. Choose `restore_verified` only after the isolated, independently approved drill has completed R6. The same receipt and envelope must match the inspected copy. Keep the drill report and exact set together.
+3. Choose `quarantined` if the copy, inspection or later trust check fails. A prior verification record remains in the history. Never use a quarantined set for recovery.
+
+Each review needs the administrator's fresh verification and three separate offline signatures. The authority must have one approval listener with its owner, active second signer and independent reviewer pinned. On each station run `rsim-approve-access` with that station's own seed, independently prepared expected action and the same authority-signed challenge. Set `role` in the station's `expected.json` to `owner`, `second` or `reviewer`. Return only each signature. If the challenge expires, check the current state and request a new review. Never copy a seed to the browser.
+
+### Retain and release pins
+
+Use the same administration form with a fresh owner approval. Keep the signed evidence, including the holder's fence and every applicable hold, outside the installation. Use an authorized database operator's read-only session to compare the recorded marker, holder, pin and current state. Keep the results private.
+
+```sql
+SELECT b.set_sequence, b.state, b.hold_until,
+       encode(e.marker_digest,'hex') AS marker,
+       encode(e.holder_id,'hex') AS holder, encode(e.pin_id,'hex') AS pin,
+       encode(b.restore_proof,'hex') AS proof
+FROM backup_sets b JOIN backup_exports e USING (installation_id,set_sequence)
+WHERE e.pin_id IS NOT NULL ORDER BY b.set_sequence;
+```
+
+All five operations require `evidence`, the 64-character digest of the approved disposition or hold record. A release only detaches a backup pin. It leaves independent pins, receipts, copies, keys and review evidence intact. Handle disposal separately.
+
+| Operation | Required fields and checks |
+|---|---|
+| `hold_backup` | Give `sequence`, `marker` and `until` as a UTC Unix timestamp in seconds. A new hold must extend the previous deadline. |
+| `abandon_backup` | Give `sequence`, `marker`, `state`, `holder` and `pin`. Resolve missing acknowledgements first. Use only for an explicitly abandoned attempt that never passed verification. |
+| `expire_backup` | Give the same five fields plus the verified replacement's `successor` sequence and `proof` digest. This also applies if a previously verified set was later quarantined. Supply a later verified cut from the same UTC day or month while those periods are protected. |
+| `abandon_backup_pin` | For a failed pre-cut attempt only, give `holder`, `pin` and the 64-character `graph` digest from the detached backup entry in `graph_pins`. Any matching export blocks the request. |
+| `reclaim_service_pin` | For a crashed reader, builder, publisher or rotation job, supply the exact `service`, `kind`, `graph`, `holder` and `pin`. Fence the retired instance, revoke its grants and drain its leases first. Transfer the active writer separately. Backup and conversion pins are excluded. |
+
+Before releasing a pin, stop the old backup instance, permanently revoke its service grants and allow at least 60 seconds for every issued lease to drain. Do not reuse the identity. Resolve other active holders independently. A protected graph or unexpired hold blocks the release. Check the recorded disposition and next eligible backup before resuming the schedule.
