@@ -173,9 +173,11 @@ pub async fn lifecycle(admin: &Client, config: Config, ca: &str) {
         .batch_execute("UPDATE identity_attempts SET stamp=clock_timestamp()-interval '16 minutes'")
         .await
         .unwrap();
+    let incorrect = rsim_inventory::new_secret("").unwrap().0;
+    assert!(incorrect != password);
     for _ in 0..5 {
         assert!(matches!(
-            installation::sign_in(&authority, &mut journal, source, "admin-a", "bad fixture").await,
+            installation::sign_in(&authority, &mut journal, source, "admin-a", &incorrect).await,
             Err(Fault::MissingIdentity)
         ));
     }

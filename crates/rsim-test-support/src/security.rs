@@ -8,6 +8,32 @@ pub const MARKER: &str = "FIXTURE_RECOVERY_ACL";
 pub const OWNER: &str = "owner-a";
 pub const SUBJECTS: [&str; 5] = [OWNER, "admin-a", "reader-a", "delegate-a", "disabled-a"];
 
+/// PostgreSQL receives only a salted SCRAM verifier for a disposable service role.
+#[cfg(feature = "postgres")]
+pub fn login_statement(role: &str, password: &str) -> String {
+    assert!(matches!(
+        role,
+        "rsim_migrator"
+            | "rsim_authority"
+            | "rsim_grant_admin"
+            | "rsim_api"
+            | "rsim_collector"
+            | "rsim_rotation"
+            | "rsim_git"
+            | "rsim_webhook"
+            | "rsim_audit"
+            | "rsim_backup"
+            | "rsim_prune"
+            | "rsim_dump"
+            | "rsim_restore"
+            | "rsim_verifier"
+            | "rsim_converter"
+    ));
+    assert!(password.len() == 64 && password.bytes().all(|c| c.is_ascii_hexdigit()));
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    format!("ALTER ROLE {role} LOGIN PASSWORD '{verifier}'")
+}
+
 /// Copy one file between the disposable source and the independent recovery fixture.
 pub fn copy_artifact(source: &Path, destination: &Path) -> std::io::Result<u64> {
     std::fs::copy(source, destination)

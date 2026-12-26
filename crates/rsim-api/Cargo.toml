@@ -35,7 +35,7 @@ rustix = { version = "1.1.6", features = ["fs", "time", "net"] }
 
 [dev-dependencies]
 tempfile = "3"
-rsim-test-support.workspace = true
+rsim-test-support = { workspace = true, features = ["postgres"] }
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
 boon = "=0.6.1"
 getrandom = "0.4.3"
