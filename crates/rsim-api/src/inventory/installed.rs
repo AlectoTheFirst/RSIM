@@ -4,7 +4,7 @@ use super::{InventoryOut, vendors};
 use rsim_contract::registry::policy::{Call, Change};
 use rsim_inventory::{
     self as inv, Action, AuditRecord, Credential, CredentialSource, IgnoredDevice,
-    installation::{Catalogue, QueryPermit, WorkspaceKey},
+    installation::{QueryPermit, WorkspaceKey},
     scoped::{Recipients, Use},
     security::Fault,
 };
@@ -19,72 +19,6 @@ fn value(v: impl serde::Serialize) -> Result<Value> {
 }
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|_| Fault::Forbidden)
-}
-fn address(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && !s
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "/@?#\\".contains(c))
-}
-fn check_settings(s: &inv::Settings, inv: &inv::Inventory) -> bool {
-    s.tls_trust != Some(inv::TlsTrust::None)
-        && s.credential
-            .as_deref()
-            .is_none_or(|n| inv.credential(n).is_some())
-        && s.route.as_deref().is_none_or(|n| inv.route(n).is_some())
-        && s.tls_ca_file
-            .as_ref()
-            .is_none_or(|s| s.strip_prefix("/run/rsim/ca/").is_some_and(inv::valid_name))
-}
-fn validate(state: &Catalogue) -> Result<()> {
-    let c = &state.inventory;
-    if c.collection.check().is_err()
-        || c.resolve().is_err()
-        || c.credentials.iter().any(|v| {
-            v.check().is_err()
-                || v.source != CredentialSource::Managed
-                || state
-                    .envelopes
-                    .get(&v.name)
-                    .is_none_or(|e| Some(e.revision) != v.secret_revision || e.usage != Use::Device)
-        })
-        || c.groups.iter().any(|g| {
-            !inv::COLLECTOR_VENDORS.iter().any(|(v, _)| *v == g.vendor)
-                || !check_settings(&g.settings, c)
-        })
-        || c.devices.iter().any(|d| {
-            !address(&d.address)
-                || !check_settings(&d.settings, c)
-                || d.site
-                    .as_ref()
-                    .is_some_and(|s| !state.sites.iter().any(|site| site.name == *s))
-        })
-        || c.jump_hosts
-            .iter()
-            .any(|j| !address(&j.address) || c.credential(&j.credential).is_none())
-        || c.routes.iter().any(|r| {
-            r.jumps.len() > 8
-                || r.jumps.iter().any(|n| c.jump_host(n).is_none())
-                || r.proxy_credential
-                    .as_deref()
-                    .is_some_and(|n| c.credential(n).is_none())
-                || r.proxy
-                    .as_deref()
-                    .is_some_and(|url| !url.strip_prefix("https://").is_some_and(address))
-        })
-        || c.bindings
-            .edge_devices
-            .iter()
-            .any(|b| !c.devices.iter().any(|d| d.name == b.device))
-        || c.bindings
-            .fabric_ports
-            .iter()
-            .any(|b| !c.devices.iter().any(|d| d.name == b.device))
-    {
-        return Err(Fault::Forbidden);
-    }
-    Ok(())
 }
 
 pub(crate) async fn execute(
@@ -383,7 +317,7 @@ pub(crate) async fn execute(
         }
         _ => return Err(Fault::Forbidden),
     }
-    validate(state)?;
+    state.validate()?;
     state.history.push(AuditRecord {
         id: next as i64,
         actor: owner,

@@ -116,6 +116,29 @@ impl WorkspaceKey {
         ));
         XChaCha20Poly1305::new((&*key).into())
     }
+    /// Conversion starts each imported object at revision one in a new
+    /// installation. The entire prior revision history is inside the document.
+    pub fn seal_import(
+        &self,
+        site: [u8; 16],
+        owner: [u8; 16],
+        object: [u8; 16],
+        collection: Collection,
+        document: Document,
+    ) -> Result<([u8; 32], Vec<u8>)> {
+        if [site, owner, object].contains(&[0; 16]) || collection == Collection::GitSource {
+            return Err(Error::Forbidden);
+        }
+        self.seal(&Record {
+            site,
+            owner,
+            object,
+            collection,
+            document,
+            writable: false,
+            revision: 1,
+        })
+    }
     fn seal(&self, record: &Record) -> Result<([u8; 32], Vec<u8>)> {
         let index = self.label(&record.site, record.collection, &record.document.name)?;
         let src =

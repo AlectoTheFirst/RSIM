@@ -60,6 +60,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         --bin rsim-recovery-plan \
         --bin rsim-table-decoder \
         --bin rsim-approve-access \
+        --bin rsim-approve-conversion \
         --bin rsim-recovery-station \
     && mkdir -p /out/bin \
     && cd target/release \
@@ -96,6 +97,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           rsim-recovery-plan \
           rsim-table-decoder \
           rsim-approve-access \
+          rsim-approve-conversion \
           rsim-recovery-station \
           /out/bin/
 
@@ -118,6 +120,7 @@ COPY --from=build --chmod=0555 /out/bin/rsim-recovery-plan /rsim-recovery-plan
 COPY --from=build --chmod=0555 /out/bin/rsim-table-decoder /rsim-table-decoder
 
 FROM scratch AS rsim-owner-tools
+COPY --from=build --chmod=0555 /out/bin/rsim-approve-conversion /rsim-approve-conversion
 COPY --from=build --chmod=0555 /out/bin/rsim-approve-access /rsim-approve-access
 COPY --from=build --chmod=0555 /out/bin/rsim-recovery-station /rsim-recovery-station
 

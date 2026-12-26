@@ -3,6 +3,7 @@
 mod access;
 pub mod approvals;
 pub mod channel;
+pub mod cutover;
 pub mod federation;
 mod provision;
 mod query;

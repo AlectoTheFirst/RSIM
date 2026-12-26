@@ -28,6 +28,9 @@ mod service {
         Initialize,
         /// Confirm one prepared live identity change against committed primary history.
         ReconcileIdentity,
+        AdvanceConversion,
+        AssessRollback,
+        ReconcileConversion,
         Recover,
         Serve,
     }
@@ -82,6 +85,9 @@ mod service {
     }
 
     fn private_file(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
+        bounded_file(path, 65536)
+    }
+    fn bounded_file(path: &Path, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
         use std::os::unix::fs::MetadataExt;
         if !path.is_absolute() {
@@ -102,12 +108,12 @@ mod service {
             || meta.nlink() != 1
             || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
             || meta.uid() != rustix::process::geteuid().as_raw()
-            || !(1..=65536).contains(&meta.len())
+            || !(1..=limit).contains(&meta.len())
         {
             return None;
         }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(65537));
-        file.take(65537).read_to_end(&mut bytes).ok()?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
         (bytes.len() as u64 == meta.len()).then_some(bytes)
     }
 
@@ -260,6 +266,24 @@ mod service {
                 let frame = authority::read_frame(&mut input).ok()??;
                 let initial = authority::decode_initial(&frame).ok()?;
                 Journal::create(mount, provider, key, namespace, initial).ok()?;
+            }
+            Command::AssessRollback => {
+                if namespace != Namespace::Live || cfg.offline.is_some() || cfg.tls.is_some() {
+                    return None;
+                }
+                let mut journal = Journal::open(mount, provider, key, namespace).ok()?;
+                let result = cfg.services?.assess_rollback(&mut journal)?;
+                writeln!(output, "{}", result.code()).ok()?;
+            }
+            Command::AdvanceConversion | Command::ReconcileConversion => {
+                if namespace != Namespace::Live || cfg.offline.is_some() || cfg.tls.is_some() {
+                    return None;
+                }
+                let mut journal = Journal::open(mount, provider, key, namespace).ok()?;
+                cfg.services?.conversion(
+                    &mut journal,
+                    matches!(args.command, Command::ReconcileConversion),
+                )?;
             }
             Command::ReconcileIdentity => {
                 if namespace != Namespace::Live || cfg.offline.is_some() || cfg.tls.is_some() {

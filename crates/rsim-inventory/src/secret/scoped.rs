@@ -59,6 +59,54 @@ impl Destination {
             .map(|_| ())
             .map_err(|_| Fault::Forbidden)
     }
+    /// The job may seal replacements only to a recipient listed in its own
+    /// independently signed conversion profile. There is no stored-secret read.
+    pub fn replace(
+        self,
+        job: &crate::runtime::Conversion,
+        object: [u8; 32],
+        revision: u64,
+        bytes: &[u8],
+    ) -> Result<Envelope> {
+        use rsim_store::immutable::Access;
+        job.keys.check().map_err(|_| Fault::Authority)?;
+        let approved: Vec<Destination> =
+            serde_json::from_value(job.profile.settings["replacements"].clone())
+                .map_err(|_| Fault::Forbidden)?;
+        let mut candidates = approved.iter().filter(|d| d.usage == self.usage);
+        let selected = candidates.next().ok_or(Fault::Forbidden)?;
+        let site = InstallationId(job.initial.trust().installation);
+        if candidates.next().is_some()
+            || selected.key(site) != self.key(site)
+            || selected.public != self.public
+            || revision == 0
+            || bytes.is_empty()
+        {
+            return Err(Fault::Forbidden);
+        }
+        let recipient =
+            Recipient::new(self.key(site), self.public).map_err(|_| Fault::Integrity)?;
+        let ciphertext = recipient
+            .seal(
+                Binding {
+                    object,
+                    version: revision,
+                },
+                bytes,
+            )
+            .map_err(|_| Fault::Integrity)?;
+        job.keys.check().map_err(|_| Fault::Authority)?;
+        Ok(Envelope {
+            usage: self.usage,
+            recipient: self.recipient,
+            id: self.id,
+            version: self.version,
+            object,
+            revision,
+            ciphertext,
+        })
+    }
+
     pub fn seal(
         self,
         lease: &Lease,

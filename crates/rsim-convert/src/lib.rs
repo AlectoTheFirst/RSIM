@@ -2,8 +2,10 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+pub mod cutover;
 pub mod journal;
 pub mod legacy;
+pub mod references;
 #[cfg(test)]
 mod tests;
 pub mod translation;

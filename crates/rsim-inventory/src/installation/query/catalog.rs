@@ -22,6 +22,77 @@ pub struct Catalogue {
     pub envelopes: BTreeMap<String, scoped::Envelope>,
 }
 
+fn address(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "/@?#\\".contains(c))
+}
+fn check_settings(s: &crate::Settings, inv: &crate::Inventory) -> bool {
+    s.tls_trust != Some(crate::TlsTrust::None)
+        && s.credential
+            .as_deref()
+            .is_none_or(|n| inv.credential(n).is_some())
+        && s.route.as_deref().is_none_or(|n| inv.route(n).is_some())
+        && s.tls_ca_file.as_ref().is_none_or(|s| {
+            s.strip_prefix("/run/rsim/ca/")
+                .is_some_and(crate::valid_name)
+        })
+}
+impl Catalogue {
+    pub fn validate(&self) -> Result<()> {
+        use crate::{CredentialSource, scoped::Use, security::Fault};
+        let state = self;
+        let c = &state.inventory;
+        if c.collection.check().is_err()
+            || c.resolve().is_err()
+            || c.credentials.iter().any(|v| {
+                v.check().is_err()
+                    || v.source != CredentialSource::Managed
+                    || state.envelopes.get(&v.name).is_none_or(|e| {
+                        Some(e.revision) != v.secret_revision || e.usage != Use::Device
+                    })
+            })
+            || c.groups.iter().any(|g| {
+                !crate::COLLECTOR_VENDORS.iter().any(|(v, _)| *v == g.vendor)
+                    || !check_settings(&g.settings, c)
+            })
+            || c.devices.iter().any(|d| {
+                !address(&d.address)
+                    || !check_settings(&d.settings, c)
+                    || d.site
+                        .as_ref()
+                        .is_some_and(|s| !state.sites.iter().any(|site| site.name == *s))
+            })
+            || c.jump_hosts
+                .iter()
+                .any(|j| !address(&j.address) || c.credential(&j.credential).is_none())
+            || c.routes.iter().any(|r| {
+                r.jumps.len() > 8
+                    || r.jumps.iter().any(|n| c.jump_host(n).is_none())
+                    || r.proxy_credential
+                        .as_deref()
+                        .is_some_and(|n| c.credential(n).is_none())
+                    || r.proxy
+                        .as_deref()
+                        .is_some_and(|url| !url.strip_prefix("https://").is_some_and(address))
+            })
+            || c.bindings
+                .edge_devices
+                .iter()
+                .any(|b| !c.devices.iter().any(|d| d.name == b.device))
+            || c.bindings
+                .fabric_ports
+                .iter()
+                .any(|b| !c.devices.iter().any(|d| d.name == b.device))
+        {
+            return Err(Fault::Forbidden);
+        }
+        Ok(())
+    }
+}
+
 pub struct InventoryFrame {
     pub contents: Catalogue,
     pub observed: String,
@@ -45,6 +116,33 @@ impl InventoryFrame {
         let version = self.revision.checked_add(1).ok_or(Error::Integrity)?;
         self.contents.inventory.version = version as u64;
         self.encrypt(key, version)
+    }
+    pub fn seal_import(
+        key: &WorkspaceKey,
+        site: [u8; 16],
+        catalogue: Catalogue,
+    ) -> Result<Vec<u8>> {
+        let version = i64::try_from(catalogue.inventory.version).map_err(|_| Error::Integrity)?;
+        if version < 1
+            || catalogue.envelopes.len() != catalogue.inventory.credentials.len()
+            || catalogue.inventory.credentials.iter().any(|c| {
+                c.secret_revision != Some(version as u64)
+                    || catalogue
+                        .envelopes
+                        .get(&c.name)
+                        .is_none_or(|e| e.object != key.device_object(&site, &c.name))
+            })
+        {
+            return Err(Error::Integrity);
+        }
+        catalogue.validate()?;
+        Self {
+            site,
+            revision: version,
+            contents: catalogue,
+            observed: String::new(),
+        }
+        .encrypt(key, version)
     }
     fn encrypt(&self, key: &WorkspaceKey, version: i64) -> Result<Vec<u8>> {
         let src = Zeroizing::new(serde_json::to_vec(&self.contents).map_err(|_| Error::Integrity)?);

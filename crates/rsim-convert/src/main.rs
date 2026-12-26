@@ -87,6 +87,7 @@ async fn run() -> Result<(), rsim_convert::Failure> {
     let report = translation::convert(&plan, &source, &target, |d| {
         job.sign(d).map_err(|_| Destination)
     })?;
+    rsim_convert::cutover::export(&job, &plan, &report, &journal)?;
     println!(
         "Verified {} snapshots, {} distinct captures and {} retained rows. {} cycles quarantined. Publication remains closed.",
         report.snapshots,

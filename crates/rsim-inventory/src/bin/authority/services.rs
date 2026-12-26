@@ -43,6 +43,57 @@ impl Services {
         Db::new(&self.database, Some(std::str::from_utf8(&ca).ok()?)).ok()
     }
 
+    fn assess_rollback(
+        &self,
+        journal: &mut Journal,
+    ) -> Option<rsim_inventory::installation::cutover::rollback::RecoveryPath> {
+        use rsim_inventory::installation::cutover::rollback;
+        let db = self.database()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let input = Path::new("/run/rsim/conversion");
+        let assessment =
+            serde_json::from_slice(&private_file(&input.join("rollback.json"))?).ok()?;
+        let sig = private_file(&input.join("rollback.sig"))?;
+        rt.block_on(rollback::assess(&db, journal, &assessment, &sig))
+            .ok()
+    }
+    fn conversion(&self, journal: &mut Journal, reconcile: bool) -> Option<()> {
+        use rsim_inventory::{installation::cutover, security::ChangeKind};
+        let db = self.database()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        if reconcile {
+            let pending = journal.pending()?;
+            if journal.next_denial().is_some()
+                || pending.kind != ChangeKind::Publish
+                || pending.predecessor != journal.head()
+                || pending.predecessor.publication.revision != 0
+            {
+                return None;
+            }
+            rt.block_on(rsim_inventory::publication::reconcile_publication(
+                &db, journal, pending,
+            ))
+            .ok()?;
+            return Some(());
+        }
+        let input = Path::new("/run/rsim/conversion");
+        let order: cutover::Order =
+            serde_json::from_slice(&private_file(&input.join("order.json"))?).ok()?;
+        let signature = private_file(&input.join("order.sig"))?;
+        let data = if order.step == cutover::Step::Import {
+            bounded_file(&input.join("candidate.json"), cutover::LIMIT as u64)?
+        } else {
+            Zeroizing::new(Vec::new())
+        };
+        rt.block_on(cutover::apply(&db, journal, &order, &signature, &data))
+            .ok()
+    }
     fn reconcile_identity(&self, mut journal: Journal) -> Option<()> {
         use rsim_inventory::security::ChangeKind;
         let pending = journal.pending()?;

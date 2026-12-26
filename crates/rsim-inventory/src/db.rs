@@ -261,6 +261,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "protected_directory",
         include_str!("../migrations/0049_protected_directory.sql"),
     ),
+    (
+        50,
+        "converted_publication",
+        include_str!("../migrations/0050_converted_publication.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
