@@ -20,7 +20,9 @@ Use the [request types and signature inputs](../../../../crates/rsim-inventory/s
 
 ## Interrupted sign-in or logout
 
-If the live authority has a prepared identity change and PostgreSQL may have committed it, fence the clients and stop the authority. Preserve the journal and the primary. Under the authority identity, run `rsim-authority reconcile-identity --config` with the same private service configuration, database certificate and password file used for `serve`. The command opens no listeners. It compares the operation, change digest, previous state and exact successor with the primary's committed identity history. Only a match can finalize that entry. It never submits another sign-in, issues a session, cancels a denial or rewrites history.
+If the live authority has a prepared identity change, fence the clients and stop the authority. Preserve the journal and the primary. Under the authority identity, run `rsim-authority reconcile-identity --config` with the same private service configuration, database certificate and password file used for `serve`. The command opens no listeners. It compares the operation, change digest, previous state and exact successor with the primary's committed identity history. Only a match can finalize that entry.
+
+For an interrupted sign-out at the unchanged previous state, the command can complete the original withdrawal. It requires the signed preparation, the same session, the original attempt and its reserved audit outcome. PostgreSQL locks the installation and checks the change again before withdrawing that session. If any check fails, keep the installation fenced. The command never submits another sign-in or issues a session.
 
 After success, restart the authority and compare its signed head with the primary before admitting clients. Reconcile any remaining audit reservations under the owning service. A missing preparation, conflicting history, outstanding emergency denial or unavailable primary leaves the command unsuccessful. Keep the installation fenced and inspect the signed checkpoint before deciding whether a previous attempt already finished.
 

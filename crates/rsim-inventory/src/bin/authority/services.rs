@@ -112,7 +112,7 @@ impl Services {
             .build()
             .ok()?;
         runtime
-            .block_on(rsim_inventory::installation::reconcile_identity(
+            .block_on(rsim_inventory::installation::repair_identity(
                 &db,
                 &mut journal,
             ))

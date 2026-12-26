@@ -276,6 +276,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "interactive_login",
         include_str!("../migrations/0052_interactive_login.sql"),
     ),
+    (
+        53,
+        "pending_logout",
+        include_str!("../migrations/0053_pending_logout.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

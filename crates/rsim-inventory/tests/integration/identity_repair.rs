@@ -8,6 +8,7 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rsim_inventory::{
     authority::{Journal, Namespace},
     custody::{Custodian, FileProvider, Inventory, Purpose, Recipient, Status},
+    installation::{self, Source},
     security::{
         AuthorityTuple, ChangeKind, Digest, InstallationId, InstanceId, OperationId, Transition,
         primary::decode_primary,
@@ -40,6 +41,21 @@ async fn primary(db: &Client) -> AuthorityTuple {
 #[tokio::test]
 #[ignore = "requires a fresh clone of the migrated role fixture"]
 async fn one_committed_logout() {
+    check_repair(Cut::AfterCommit).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh clone of the migrated role fixture"]
+async fn one_prepared_logout() {
+    check_repair(Cut::BeforeCommit).await;
+}
+
+enum Cut {
+    BeforeCommit,
+    AfterCommit,
+}
+
+async fn check_repair(cut: Cut) {
     let url = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
     let mut config: Config = url.parse().unwrap();
     assert_eq!(config.get_user(), Some("rsim"));
@@ -49,7 +65,11 @@ async fn one_committed_logout() {
     source.write_all(ca.as_bytes()).unwrap();
     config.dbname("postgres");
     let setup = tls_client(config.clone(), &ca).await;
-    let database = format!("rsim_identity_repair_{}", std::process::id());
+    let suffix = match cut {
+        Cut::BeforeCommit => "prepared",
+        Cut::AfterCommit => "committed",
+    };
+    let database = format!("rsim_identity_{suffix}_{}", std::process::id());
     setup
         .batch_execute(&format!(
             "CREATE DATABASE {database} TEMPLATE rsim_verification"
@@ -64,8 +84,8 @@ async fn one_committed_logout() {
         .await
         .unwrap();
     config.dbname(&database);
-    let admin = tls_client(config.clone(), &ca).await;
-    let (_db, login) = service(&admin, config, &ca, "rsim_authority").await;
+    let mut admin = tls_client(config.clone(), &ca).await;
+    let (db, login) = service(&admin, config, &ca, "rsim_authority").await;
     admin.batch_execute("BEGIN;
         INSERT INTO installation VALUES (decode(repeat('01',16),'hex'),decode(repeat('02',16),'hex'),
            decode(repeat('03',16),'hex'),1,1,'empty',true,0,sha256('auth'::bytea),0,
@@ -76,17 +96,6 @@ async fn one_committed_logout() {
             0,sha256('index'::bytea),NULL,NULL,0,writer_epoch,false FROM installation;
         COMMIT;").await.unwrap();
     let predecessor = primary(&admin).await;
-    let mut successor = predecessor;
-    successor.authorization.revision += 1;
-    successor.authorization.digest = Digest([19; 32]);
-    let change = Transition {
-        operation: OperationId([18; 16]),
-        kind: ChangeKind::Denial,
-        predecessor,
-        successor,
-        change: Digest([20; 32]),
-    };
-
     let keys = tempfile::tempdir().unwrap();
     let log = tempfile::tempdir().unwrap();
     let root = key(Purpose::AuthoritySignature, 10, PRIMARY);
@@ -113,10 +122,6 @@ async fn one_committed_logout() {
     };
     let mut journal =
         Journal::create(device(&log), provider(), root, Namespace::Live, predecessor).unwrap();
-    journal.prepare(change).unwrap();
-    let prepared = journal.checkpoint();
-    drop(journal);
-
     let host = url
         .strip_prefix("postgres://rsim@")
         .unwrap()
@@ -143,6 +148,92 @@ async fn one_committed_logout() {
         output.status.success()
     };
     let reopen = || Journal::open(device(&log), provider(), root, Namespace::Live).unwrap();
+    if matches!(cut, Cut::BeforeCommit) {
+        let target = rsim_inventory::new_secret("").unwrap();
+        let other = rsim_inventory::new_secret("").unwrap();
+        admin.batch_execute(
+            "INSERT INTO audit_cursors (installation_id,stream,capacity,last_confirmed)
+                SELECT installation_id,s,100,clock_timestamp() FROM installation,
+                    unnest(ARRAY['activity','denial']) s;
+             INSERT INTO installation_policy(installation_id,owner_key)
+                SELECT installation_id,sha256('owner'::bytea) FROM installation;
+             INSERT INTO users (name,password_hash,tier_id)
+                SELECT 'reader','$argon2id$fixture',id FROM access_tiers WHERE name='admin';
+             INSERT INTO identity_versions(installation_id,subject_id,user_id,revision,enabled)
+                SELECT installation_id,writer_id,id,1,true FROM installation,users WHERE name='reader';",
+        ).await.unwrap();
+        for verifier in [&target.1, &other.1] {
+            admin.execute(
+                "INSERT INTO access_verifiers(installation_id,subject_id,revision,verifier,kind,
+                    issued_at,expires_at,last_used_at,issued_scopes)
+                 SELECT installation_id,subject_id,revision,$1,'session',now(),now()+interval '1 day',
+                    now(),'{}' FROM identity_versions",
+                &[verifier],
+            ).await.unwrap();
+        }
+        // Keep the selected session locked until both the original request
+        // and the offline command have hit the transaction's lock deadline.
+        let lock = admin.transaction().await.unwrap();
+        lock.query_one(
+            "SELECT 1 FROM access_verifiers WHERE verifier=$1 FOR UPDATE",
+            &[&target.1],
+        )
+        .await
+        .unwrap();
+        let source = Source::peer("192.0.2.1".parse().unwrap());
+        assert!(
+            installation::logout(&db, &mut journal, source, &target.0)
+                .await
+                .is_err()
+        );
+        let pending = journal.pending().unwrap();
+        assert!(pending.kind == ChangeKind::Denial && pending.predecessor == predecessor);
+        let prepared = journal.checkpoint();
+        drop(journal);
+        assert!(!run());
+        assert!(reopen().checkpoint() == prepared);
+        lock.rollback().await.unwrap();
+        assert!(primary(&admin).await == predecessor);
+        let operation = &pending.operation.0[..];
+        let counts = || async {
+            let row = admin.query_one(
+                "SELECT (SELECT count(*) FROM access_verifiers WHERE verifier=$2),
+                        (SELECT count(*) FROM access_verifiers WHERE verifier=$3),
+                        (SELECT count(*) FROM identity_attempts WHERE attempt_id=$1),
+                        (SELECT count(*) FROM authority_history WHERE operation_id=$1),
+                        (SELECT count(*) FROM audit_events WHERE operation_id=$1 AND kind='completed'),
+                        remaining::bigint FROM audit_reservations WHERE operation_id=$1 AND operation_code=112",
+                &[&operation, &target.1, &other.1],
+            ).await.unwrap();
+            std::array::from_fn::<i64, 6, _>(|i| row.get(i))
+        };
+        assert_eq!(counts().await, [1, 1, 1, 0, 0, 1]);
+        assert!(run());
+        assert!(primary(&admin).await == pending.successor);
+        let final_position = reopen().checkpoint();
+        assert_eq!(final_position.revision, prepared.revision + 1);
+        assert!(reopen().pending().is_none());
+        assert_eq!(counts().await, [0, 1, 0, 1, 1, 0]);
+        assert!(!run());
+        assert_eq!(counts().await, [0, 1, 0, 1, 1, 0]);
+        assert!(reopen().checkpoint() == final_position);
+        return;
+    }
+    let mut successor = predecessor;
+    successor.authorization.revision += 1;
+    successor.authorization.digest = Digest([19; 32]);
+    let change = Transition {
+        operation: OperationId([18; 16]),
+        kind: ChangeKind::Denial,
+        predecessor,
+        successor,
+        change: Digest([20; 32]),
+    };
+
+    journal.prepare(change).unwrap();
+    let prepared = journal.checkpoint();
+    drop(journal);
+
     assert!(!run());
     assert!(reopen().checkpoint() == prepared);
     admin.batch_execute("BEGIN;

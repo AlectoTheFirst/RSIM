@@ -22,6 +22,10 @@ A service lease lasts at most 60 seconds. Renewal requires a new authority and p
 
 After a receiver outage, authenticate the receiver, replay in order, verify the signed acknowledgments and reconcile the independent recovery stream. Preserve any gap. Reclaim only acknowledged records. Check free space and a fresh durable event before admitting normal work. A site loss may include the whole unconfirmed tail. An installation configured for synchronous offsite confirmation must stop when the receiver disconnects.
 
+If sign-out fails, treat the browser session as active until you confirm its removal. When the authority has a pending identity change, fence the clients and stop the authority. Preserve the journal and the primary. As the authority user, run `rsim-authority reconcile-identity --config` with the service configuration file and the same protected credential files. The command opens no listeners.
+
+A matching committed change needs only journal confirmation. If the primary still shows the previous state, the command can complete only the recorded sign-out. It checks the original attempt, session and audit reservation in one transaction. If the command fails, keep the site closed. After success, compare the signed head with the primary and confirm the audit outcome before resuming service.
+
 If a transition lost its reply, compare the operation ID, predecessor, successor and committed history. Use the authority’s matching reconciliation command only for the recorded transition. Leave an ambiguous transition closed. Never recover a primary by choosing the higher row count or restoring its database alone. If continuity evidence is lost, use the site replacement procedure.
 
 ## Key custody and rotation

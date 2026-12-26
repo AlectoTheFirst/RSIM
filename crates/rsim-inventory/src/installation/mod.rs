@@ -222,7 +222,7 @@ impl Context {
         let row = tx
             .query_one(
                 "SELECT * FROM public.identity_attempt($1::text::public.installation,
-            $2,$3,$4,$5,$6,$7,$8)",
+            $2,$3,$4,$5,$6,$7,$8,$9)",
                 &[
                     &self.expected,
                     &&self.op.0[..],
@@ -232,6 +232,7 @@ impl Context {
                     &proof,
                     &isolation.as_ref().map(|n| &n[..]),
                     &allow_local,
+                    &(code == 12).then_some(&self.outcome[..]),
                 ],
             )
             .await
@@ -462,22 +463,57 @@ pub async fn logout(
         ctx.deny(12, e).await?;
     }
     let actor = attempt.actor.ok_or(Error::Authority)?;
-    ctx.local(
-        db,
-        journal,
-        Local {
-            code: 12,
-            actor,
-            name: "",
-            password: "",
-            proof: &[],
-            token: &token,
-        },
-    )
-    .await
+    let selector = hash(&[b"rsim.logout.v1\0", &token]);
+    let change = ctx.transition(12, actor, &[&selector])?;
+    ctx.decision(12, actor, change.change, None).await?;
+    journal.prepare(change)?;
+    complete_logout(&mut ctx.client, &ctx.expected, change).await?;
+    reconcile_identity(db, journal).await
 }
 
-/// A predecessor or conflicting operation stays isolated until independently fenced.
+async fn complete_logout(client: &mut Client, expected: &str, change: Transition) -> Result<()> {
+    let tx = bounded(client).await?;
+    tx.query_one(
+        "SELECT public.complete_logout($1::text::public.installation,$2,$3)",
+        &[&expected, &&change.operation.0[..], &&change.change.0[..]],
+    )
+    .await
+    .map_err(lost)?;
+    tx.commit().await.map_err(lost)
+}
+
+/// Run only with the live authority stopped and clients fenced. A pending
+/// sign-out may still need its transaction. No other change is submitted.
+pub async fn repair_identity(db: &Db, journal: &mut Journal) -> Result<()> {
+    let pending = journal.pending().ok_or(Error::Authority)?;
+    if journal.head() != pending.predecessor || journal.next_denial().is_some() {
+        return Err(Error::Authority);
+    }
+    if pending.kind == ChangeKind::Denial {
+        let mut client = connect(db).await?;
+        let (actual, expected) = read(&client, pending.predecessor).await?;
+        if actual == pending.predecessor {
+            let next = pending.successor.authorization;
+            let digest = hash(&[
+                b"rsim.authority-chain.v2\0",
+                &actual.authorization.digest.0,
+                &next.revision.to_be_bytes(),
+                &pending.change.0,
+            ]);
+            if next.digest != Digest(digest)
+                || journal.reconcile(pending, actual, None, true)? != Reconciliation::CarryForward
+            {
+                return Err(Error::Authority);
+            }
+            // The installation row lock serializes with a late original
+            // commit. A changed predecessor or existing history refuses it.
+            complete_logout(&mut client, &expected, pending).await?;
+        }
+    }
+    reconcile_identity(db, journal).await
+}
+
+/// Finalize only a committed change with the exact predecessor and successor.
 pub async fn reconcile_identity(db: &Db, journal: &mut Journal) -> Result<()> {
     let pending = journal.pending().ok_or(Error::Authority)?;
     let client = connect(db).await?;

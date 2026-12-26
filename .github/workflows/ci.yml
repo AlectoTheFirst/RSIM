@@ -122,11 +122,11 @@ jobs:
           set -euo pipefail
           cargo test --locked -p rsim-inventory --test integration audit_idle::event_supersedes_idle_heartbeat -- --ignored --exact | tee "$RUNNER_TEMP/audit-idle-test.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/audit-idle-test.log"
-      - name: Reconcile a committed identity change exactly once
+      - name: Recover a sign-out before and after commit
         run: |
           set -euo pipefail
-          cargo test --locked -p rsim-inventory --test integration identity_repair::one_committed_logout -- --ignored --exact | tee "$RUNNER_TEMP/identity-repair.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/identity-repair.log"
+          cargo test --locked -p rsim-inventory --test integration identity_repair:: -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/identity-repair.log"
+          grep -q 'test result: ok. 2 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/identity-repair.log"
       - name: Verify pilot approvals and replacement on an isolated database
         run: |
           set -euo pipefail
