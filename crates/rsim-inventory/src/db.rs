@@ -241,6 +241,21 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "workspace_access",
         include_str!("../migrations/0045_workspace_access.sql"),
     ),
+    (
+        46,
+        "operational_authority",
+        include_str!("../migrations/0046_operational_authority.sql"),
+    ),
+    (
+        47,
+        "protected_inventory",
+        include_str!("../migrations/0047_protected_inventory.sql"),
+    ),
+    (
+        48,
+        "service_dispatch",
+        include_str!("../migrations/0048_service_dispatch.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

@@ -7,6 +7,8 @@
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod installed;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};

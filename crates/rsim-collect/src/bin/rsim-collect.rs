@@ -1082,12 +1082,12 @@ fn managed_credential(
         .sealed
         .get(&c.name)
         .ok_or("the managed credential has no sealed secret")?;
-    let secret = key.open(&c.name, kind, sealed)?;
+    let mut secret = key.open(&c.name, kind, sealed)?;
     let user = c.user.clone().unwrap_or_default();
     match (kind, used) {
         (CredentialKind::Password, Use::Ssh | Use::Https) => Ok(Credential {
             user,
-            secret: Secret::Password(secret.value),
+            secret: Secret::Password(std::mem::take(&mut secret.value)),
         }),
         (CredentialKind::Password, Use::Token) => {
             Err("a password credential is not a token of a VeloCloud orchestrator".into())
@@ -1103,7 +1103,7 @@ fn managed_credential(
         }
         (CredentialKind::Password, Use::OAuth) => Ok(Credential {
             user,
-            secret: Secret::OAuthClient(secret.value),
+            secret: Secret::OAuthClient(std::mem::take(&mut secret.value)),
         }),
         (CredentialKind::ApiKey, Use::OAuth) => {
             Err("an api-key credential is not an OAuth2 client of an Equinix account".into())
@@ -1111,25 +1111,25 @@ fn managed_credential(
         (CredentialKind::SshKey, Use::Ssh) => Ok(Credential {
             user,
             secret: Secret::Key {
-                pem: secret.value,
-                passphrase: secret.passphrase,
+                pem: std::mem::take(&mut secret.value),
+                passphrase: secret.passphrase.take(),
             },
         }),
         (CredentialKind::ApiKey, Use::Https) => Ok(Credential {
             user: String::new(),
-            secret: Secret::ApiKey(secret.value),
+            secret: Secret::ApiKey(std::mem::take(&mut secret.value)),
         }),
         (CredentialKind::ApiKey, Use::Token) => Ok(Credential {
             user: String::new(),
-            secret: Secret::Token(secret.value),
+            secret: Secret::Token(std::mem::take(&mut secret.value)),
         }),
         (CredentialKind::ApiKey, Use::PveToken) => Ok(Credential {
             user: String::new(),
-            secret: Secret::PveToken(secret.value),
+            secret: Secret::PveToken(std::mem::take(&mut secret.value)),
         }),
         (CredentialKind::ApiKey, Use::InfrahubKey) => Ok(Credential {
             user: String::new(),
-            secret: Secret::InfrahubKey(secret.value),
+            secret: Secret::InfrahubKey(std::mem::take(&mut secret.value)),
         }),
         (
             CredentialKind::SshKey,

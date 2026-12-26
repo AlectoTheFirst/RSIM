@@ -1,3 +1,5 @@
+mod catalog;
+pub use catalog::{Catalogue, InventoryFrame};
 mod private;
 mod workspace;
 use super::*;
@@ -10,7 +12,10 @@ pub use private::ReferenceKey;
 use rsim_contract::registry::policy::{self, Call, Requirements};
 use rustix::time::{DynamicClockId, clock_gettime_dynamic};
 use std::time::Duration;
-pub use workspace::{Collection, Document, Record, WorkspaceKey};
+pub use workspace::{
+    Collection, Delivery, Document, Imported, IntegrationWorker, Record, SourceUpdate, SyncJob,
+    WorkspaceKey,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -377,12 +382,18 @@ impl QueryPermit {
 
     /// Claim the signed interactive approval before opening the source.
     pub async fn consume_configuration(&self) -> Result<()> {
+        self.consume_proof(policy::Proof::Unmask).await
+    }
+    pub async fn consume_approval(&self) -> Result<()> {
+        self.consume_proof(policy::Proof::Witness).await
+    }
+    async fn consume_proof(&self, proof: policy::Proof) -> Result<()> {
         self.check()?;
         if self.identity.delegation.is_some()
             || !self
                 .target
                 .requirements()
-                .is_some_and(|r| r.policy.proof == policy::Proof::Unmask && !r.mcp)
+                .is_some_and(|r| r.policy.proof == proof && !r.mcp)
         {
             return Err(Error::Forbidden);
         }
@@ -396,8 +407,11 @@ impl QueryPermit {
         let reservation = self.receipt.reservation().ok_or(Error::Audit)?.operation();
         let claimed: bool = tx
             .query_one(
-                "SELECT public.consume_configuration($1::text::public.installation,
-            $2,$3,$4,$5,$6,$7,$8)",
+                if proof==policy::Proof::Unmask{
+                    "SELECT public.consume_configuration($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)"
+                }else{
+                    "SELECT public.consume_approval($1::text::public.installation,$2,$3,$4,$5,$6,$7,$8)"
+                },
                 &[
                     &encoded,
                     &&lease.lease_id()[..],

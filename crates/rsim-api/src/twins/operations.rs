@@ -530,7 +530,12 @@ fn execute(
 }
 
 impl Twins {
-    pub(crate) async fn operation(&self, permit: &QueryPermit, req: &Request) -> Result<Answer> {
+    pub(crate) async fn operation(
+        &self,
+        permit: &QueryPermit,
+        req: &Request,
+        recipients: &rsim_inventory::scoped::Recipients,
+    ) -> Result<Answer> {
         let mut input = Invocation::parse(req)?;
         if &input.target()? != permit.target() {
             return Err(DENIED);
@@ -543,9 +548,22 @@ impl Twins {
                 .await
                 .map_err(Error::Service)?;
         }
-        if call.operation == "prepareUnmask" {
-            call.operation = "getConfigText".into();
-            let target = QueryTarget::operation(&call, false).map_err(Error::Service)?;
+        if matches!(call.operation.as_str(), "prepareUnmask" | "prepareApproval") {
+            let proof = if call.operation == "prepareApproval" {
+                call = serde_json::from_value(call.arguments.remove("request").ok_or(DENIED)?)
+                    .map_err(invalid)?;
+                Proof::Witness
+            } else {
+                call.operation = "getConfigText".into();
+                Proof::Unmask
+            };
+            let target = Invocation { call, rpc: None }.target()?;
+            if !target
+                .requirements()
+                .is_some_and(|r| r.policy.proof == proof && permit.identity().permits(r))
+            {
+                return Err(DENIED);
+            }
             let digest = target
                 .resource(permit.lease())
                 .iter()
@@ -553,6 +571,45 @@ impl Twins {
                 .collect::<String>();
             return Ok(Answer {
                 value: json!({"target":digest}),
+                reference: None,
+            });
+        }
+        if grant.policy.resource == Resource::Integration {
+            let entry = self.output(permit)?.0;
+            let ready = entry.ready.get().ok_or(Error::Service(Fault::Authority))?;
+            let key = ready
+                .workspace
+                .as_ref()
+                .ok_or(Error::Service(Fault::Authority))?;
+            let base = if call.operation == "putGithubSource" {
+                Some(ready.slots.select(call.snapshot.as_deref())?.name.as_str())
+            } else {
+                None
+            };
+            permit.revalidate().await.map_err(Error::Service)?;
+            let value = crate::github::installed::execute(permit, key, recipients, call, base)
+                .await
+                .map_err(Error::Service)?;
+            entry.check()?;
+            return Ok(Answer {
+                value,
+                reference: None,
+            });
+        }
+        if grant.policy.resource == Resource::Inventory {
+            let entry = self.output(permit)?.0;
+            let key = entry
+                .ready
+                .get()
+                .and_then(|r| r.workspace.as_ref())
+                .ok_or(Error::Service(Fault::Authority))?;
+            permit.revalidate().await.map_err(Error::Service)?;
+            let value = crate::inventory::installed::execute(permit, key, recipients, call)
+                .await
+                .map_err(Error::Service)?;
+            entry.check()?;
+            return Ok(Answer {
+                value,
                 reference: None,
             });
         }
@@ -718,7 +775,7 @@ pub(crate) async fn batch(
         let mut size = 0usize;
         for member in &requests {
             let permit = granted.front().ok_or(DENIED)?;
-            let answer = twins.operation(permit, member).await?;
+            let answer = twins.operation(permit, member, &Default::default()).await?;
             size = size.saturating_add(serde_json::to_vec(&answer.value).map_err(invalid)?.len());
             if size > 16 * 1024 * 1024 {
                 return Err(Error::Service(Fault::Oversize));

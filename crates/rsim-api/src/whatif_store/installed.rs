@@ -300,7 +300,16 @@ impl View {
             && permit.identity().has("rsim.twin.claims");
         let load = |read: bool, kind| async move {
             if read {
-                permit.workspace(key, kind, None).await
+                let mut rows = permit.workspace(key, kind, None).await?;
+                if matches!(kind, Collection::Scenario | Collection::Suite)
+                    && permit.identity().has("rsim.whatif.read")
+                {
+                    for (name, row) in permit.imports(key, kind).await? {
+                        // A remote source cannot take over an existing local name.
+                        rows.entry(name).or_insert(row);
+                    }
+                }
+                Ok(rows)
             } else {
                 Ok(Rows::new())
             }

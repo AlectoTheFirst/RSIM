@@ -17,10 +17,6 @@ mod live {
         runtime::{Config, Live, Runtime},
         security::{Fault, InstanceId, State},
     };
-    use rustls::{
-        ServerConfig,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    };
     use serde::Deserialize;
     use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
     use tokio::{
@@ -35,6 +31,8 @@ mod live {
     struct Settings {
         host: String,
         copy_inventory: bool,
+        #[serde(default)]
+        recipients: Vec<rsim_inventory::scoped::Destination>,
         listen: SocketAddr,
         connections: u32,
         per_source: u32,
@@ -48,27 +46,7 @@ mod live {
         Fault::Authority
     }
 
-    fn tls() -> Result<Arc<ServerConfig>, Fault> {
-        let chain = pilot::credential(Path::new("/run/rsim/tls/chain.pem"))?;
-        let key = pilot::credential(Path::new("/run/rsim/tls/key.pem"))?;
-        let mut tls = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(lost)?
-        .with_no_client_auth()
-        .with_single_cert(
-            CertificateDer::pem_slice_iter(&chain)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(lost)?,
-            PrivateKeyDer::from_pem_slice(&key).map_err(lost)?,
-        )
-        .map_err(lost)?;
-        tls.send_tls13_tickets = 0;
-        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Arc::new(tls))
-    }
+    use rsim_api::install::tls;
 
     struct Reader {
         db: Db,
@@ -204,6 +182,10 @@ mod live {
         {
             return Err(Fault::Forbidden);
         }
+        let recipients = rsim_inventory::scoped::Recipients::new(
+            rsim_inventory::security::InstallationId(cfg.graph.site),
+            cfg.recipients,
+        )?;
         let watchdog = Arc::new(HostWatchdog::new("api", &cfg.endpoint)?);
         let auth = UnixExchange::new("/run/rsim/control/identity.sock".into(), cfg.endpoint.uid)
             .map_err(lost)?;
@@ -229,7 +211,7 @@ mod live {
             tx,
         };
         let service = PilotService::new(
-            Pilot::new(&cfg.host, limits)?,
+            Pilot::new(&cfg.host, limits)?.with_recipients(recipients),
             auth,
             db,
             reader.twins.clone(),

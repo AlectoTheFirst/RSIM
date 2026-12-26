@@ -1,10 +1,12 @@
 //! Durable, owner-bound records. Only opaque names, object IDs, revision
 //! numbers, expiry and encrypted bodies enter the database.
+mod dispatch;
 use super::*;
 use chacha20poly1305::{
     XChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
+pub use dispatch::{Delivery, Imported, IntegrationWorker, SourceUpdate, SyncJob};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -78,6 +80,12 @@ impl Record {
 }
 pub struct WorkspaceKey(Zeroizing<[u8; 32]>);
 impl WorkspaceKey {
+    pub(super) fn subkey(&self, fields: &[&[u8]]) -> [u8; 32] {
+        private::mac(self.0.as_ref(), fields)
+    }
+    pub fn integration_target(&self, input: &[u8]) -> [u8; 32] {
+        self.subkey(&[b"rsim.source.target.v1\0", input])
+    }
     pub fn derive(source: &[u8; 32]) -> Self {
         Self(Zeroizing::new(private::mac(
             source,
@@ -249,6 +257,9 @@ impl QueryPermit {
         before: Option<&Record>,
         after: Option<Document>,
     ) -> Result<()> {
+        if kind == Collection::GitSource {
+            return Err(Error::Forbidden);
+        }
         self.workspace_guard(kind, true)?;
         let l = self.lease();
         let site = l.tuple().installation;

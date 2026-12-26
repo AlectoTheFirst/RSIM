@@ -216,6 +216,8 @@ pub fn operation(name:&str)->Option<Policy> {
             rule!([WHATIF, Q], Workspace, Read, Principal, None, Activity, Live),
         "putSavedQuery" | "deleteSavedQuery" =>
             rule!([WRITE, WHATIF, Q], Workspace, Write, Principal, None, Activity, Live),
+        "prepareApproval" =>
+            rule!([ADMIN], Caller, Read, Session, None, Activity, Live),
         "prepareUnmask" =>
             rule!([CONFIG, SOURCES], Span, Read, Session, None, Activity, Live),
         "deleteGroupMapping" | "deleteSsoProvider" | "deleteTier" | "revokeAnyToken" | "deleteUser" | "createGroupMapping" | "putGroupMapping" | "putAuthSettings" | "putSsoProvider" | "putTier" | "putUser" =>

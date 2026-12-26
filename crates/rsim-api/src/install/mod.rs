@@ -15,7 +15,11 @@ use std::future::Future;
 use zeroize::Zeroize;
 
 mod federation;
+#[cfg(target_os = "linux")]
+mod tls;
 mod unix;
+#[cfg(target_os = "linux")]
+pub use tls::tls;
 pub use unix::UnixExchange;
 
 type Result<T> = std::result::Result<T, Fault>;
@@ -77,6 +81,7 @@ struct Point {
 }
 
 pub struct Pilot {
+    recipients: rsim_inventory::scoped::Recipients,
     federation: federation::Pending,
     host: String,
     origin: String,
@@ -151,10 +156,15 @@ impl Pilot {
             host: host.to_owned(),
             origin: format!("https://{host}"),
             federation: Default::default(),
+            recipients: Default::default(),
             limits,
         })
     }
 
+    pub fn with_recipients(mut self, recipients: rsim_inventory::scoped::Recipients) -> Self {
+        self.recipients = recipients;
+        self
+    }
     pub(crate) fn matches_server_name(&self, name: Option<&str>) -> bool {
         let Ok(authority) = self.host.parse::<hyper::http::uri::Authority>() else {
             return false;
@@ -396,7 +406,7 @@ impl Pilot {
                     .map(|answer| (serde_json::to_vec(&answer.value), output, None))
                 }
                 QueryAction::Operation => twins
-                    .operation(&permit, req)
+                    .operation(&permit, req, &self.recipients)
                     .await
                     .map(|answer| (serde_json::to_vec(&answer.value), output, answer.reference)),
                 QueryAction::Status => twins

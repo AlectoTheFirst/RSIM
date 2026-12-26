@@ -56,6 +56,23 @@ enum Intent {
         retiring: Option<String>,
         enabled: bool,
     },
+    Approve {
+        target: String,
+    },
+    Share {
+        object: String,
+        subject: String,
+        revision: i64,
+        enabled: bool,
+        write: bool,
+    },
+    Integration {
+        object: String,
+        target: String,
+        revision: i64,
+        enabled: bool,
+        expires: i64,
+    },
     Unmask {
         target: String,
     },
@@ -165,6 +182,34 @@ impl Intent {
                 38
             }
             Self::Provider { provider } if provider.acceptable() => 40,
+            Self::Approve { target }
+                if target.len() == 64
+                    && target
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+            {
+                44
+            }
+            Self::Share {
+                object,
+                subject,
+                revision,
+                ..
+            } if handle(object) && handle(subject) && *revision > 0 => 45,
+            Self::Integration {
+                object,
+                target,
+                revision,
+                expires,
+                ..
+            } if handle(object)
+                && *revision > 0
+                && *expires > 0
+                && target.len() == 64
+                && target.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                46
+            }
             Self::Unmask { target }
                 if target.len() == 64 && target.bytes().all(|b| b.is_ascii_hexdigit()) =>
             {

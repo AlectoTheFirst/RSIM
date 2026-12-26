@@ -187,6 +187,7 @@ pub fn tool(name: &str) -> Option<Policy> {
 #[rustfmt::skip]
 pub fn audit_code(name:&str)->Option<u16>{
     Some(match name {
+        "prepareApproval" => 1139,
         "addDraftLayer" => 1000,
         "addLayer" => 1001,
         "blastRadius" => 1002,

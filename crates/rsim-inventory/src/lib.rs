@@ -43,6 +43,8 @@ mod db;
 pub mod env;
 mod resolve;
 mod secret;
+#[cfg(target_os = "linux")]
+pub use secret::scoped;
 pub mod security;
 mod types;
 
