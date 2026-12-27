@@ -26,14 +26,18 @@ fn fingerprint(key: &crypto::DecapKey) -> Vec<u8> {
 }
 
 pub(crate) fn provision() -> Result<(PrivateSeed, Vec<u8>), StoreError> {
+    let hash = random::<32>()?;
+    seal_keys(&hash)
+}
+
+pub(crate) fn seal_keys(hash: &[u8; 32]) -> Result<(PrivateSeed, Vec<u8>), StoreError> {
     let seed: PrivateSeed = random()?;
     let key = recipient(&seed[..])?;
-    let hash = random::<32>()?;
     let encryption = random::<32>()?;
 
     // Keep the 2 lines of Keys::from_hex inside the authenticated content.
     let mut text = Zeroizing::new(String::with_capacity(130));
-    for bytes in [&hash, &encryption] {
+    for bytes in [hash, &encryption] {
         for byte in bytes.iter() {
             write!(text, "{byte:02x}").expect("write to String");
         }

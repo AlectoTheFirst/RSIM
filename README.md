@@ -390,7 +390,7 @@ The command palette accepts the `rsim` CLI commands without the twin argument, i
 
 ## Snapshot keys
 
-Use a fresh data folder and a separate key pair for each instance. This release cannot read or convert a legacy store in place. Keep existing volumes and their keys intact with the matching binaries. Readers never fall back to plaintext.
+Use separate keys for each instance. AES-256-GCM encrypts the snapshot files in segments. An ML-KEM-1024 envelope protects the encryption and naming keys. For an existing v0.1.23 store, follow [offline conversion](#offline-conversion) instead of running `init-keys`.
 
 Before the first collection or demo seed, run the following command outside the repository.
 
@@ -401,6 +401,32 @@ rsim-collect --data "$HOME/rsim-data" init-keys
 This creates `$HOME/rsim-data.snapshot-keys/envelope.cms` and `$HOME/rsim-data.snapshot-keys/private.key`. It refuses to overwrite either file. The first `run` or `seed` initializes the encrypted store. For a different data folder, the default key directory is the folder path with `.snapshot-keys` appended.
 
 To override the defaults, set both `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` to absolute file paths outside the data folder. The collector, CLI, MCP server and API need the same two files. Give only the collector write access to the store. Give readers read-only access to the store and both key files. Restrict key files to the service account or a dedicated group. Save separate recovery copies of both files outside snapshot backups. Losing either file prevents recovery.
+
+### Offline conversion
+
+Stop collection and pruning. Use a trusted v0.1.23 data folder with a published snapshot, its original restricted `keys` file and its `store` directory. Only `convert` reads this format. It preserves snapshot numbers, source IDs, scenario references and table bytes. It creates a fresh encryption key and separate key files for the destination.
+
+Choose a new data folder outside the source. Its parent must exist. These examples use the default key paths.
+
+```sh
+rsim-collect --data "$HOME/rsim-new" convert --from "$HOME/rsim-old"
+rsim-collect --data "$HOME/rsim-new" verify
+```
+
+The converter leaves the source untouched. Only snapshot history moves. Keep the collector's trust pins and other configuration separately. If interrupted, keep the source and retry with unused destination and key paths. Never replace a key file to clear an error.
+
+### Back up and restore snapshots
+
+Stop collection and pruning. Copy the complete encrypted `store/` directory, including `LOCK`, into a backup folder. Keep the envelope and private key in separate recovery locations outside the backup. To restore, recover both files at the configured paths for a **new** destination. For the example below, put them in `$HOME/rsim-restored.snapshot-keys/`.
+
+```sh
+rsim-collect --data "$HOME/rsim-restored" restore --from "$HOME/rsim-backup"
+rsim-collect --data "$HOME/rsim-restored" verify
+```
+
+`restore` checks the backup and the staged copy before publishing. `verify` checks every segment, retained reference and table, including files outside the newest snapshot. A failure stops the operation. Keep readers off the destination until verification succeeds and known queries match.
+
+Switch all readers together and start the collector last. Before the first write, rollback can use the original folder, keys and binaries. After new writes, preserve and reconcile both histories before rollback. Retire legacy copies and staging files only after a successful restore and the rollback window. Apply the site's retention policy to old backups and keep their keys until expiry.
 
 ## Containers
 

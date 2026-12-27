@@ -190,7 +190,7 @@ pub(crate) fn cycle_name(cycle: u64) -> String {
     format!("{cycle:020}")
 }
 
-fn seal_head(keys: &Keys, cycle: Option<u64>) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn seal_head(keys: &Keys, cycle: Option<u64>) -> Result<Vec<u8>, StoreError> {
     let bytes = serde_json::to_vec(&(cycle, keys.hash(b"HEAD")))?;
     Context::new("head", "HEAD").seal(keys.encryption_key(), &bytes)
 }
@@ -208,7 +208,7 @@ fn read_head(dir: &Path, keys: &Keys) -> Result<Option<u64>, StoreError> {
     Ok(cycle)
 }
 
-fn table_name(table: &str, cycle: u64) -> String {
+pub(crate) fn table_name(table: &str, cycle: u64) -> String {
     format!("{table}/{cycle:020}.parquet")
 }
 

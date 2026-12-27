@@ -172,6 +172,20 @@ struct Cli {
 enum Command {
     /// Creates the envelope and private key for a new store.
     InitKeys,
+    /// Converts the stopped v0.1.23 store into a new data folder and creates its keys.
+    Convert {
+        /// The v0.1.23 data folder with keys and store.
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Restores an encrypted backup into a new data folder with separately recovered keys.
+    Restore {
+        /// The backup folder containing the store.
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Checks the entire offline store, including unused files and all table segments.
+    Verify,
     /// Collects the devices.
     Run {
         /// Runs cycles until SIGINT or SIGTERM. Without this flag, runs one
@@ -2223,6 +2237,15 @@ fn main() -> ExitCode {
             Keys::provision_for(dir)
                 .map(drop)
                 .map_err(|e| e.to_string())
+        }),
+        Command::Convert { from } => data(&cli).and_then(|dest| {
+            rsim_store::convert_store(from, dest).map_err(|e| format!("convert store: {e}"))
+        }),
+        Command::Restore { from } => data(&cli).and_then(|dest| {
+            rsim_store::restore_store(from, dest).map_err(|e| format!("restore store: {e}"))
+        }),
+        Command::Verify => data(&cli).and_then(|dir| {
+            rsim_store::verify_store(dir).map_err(|e| format!("verify store: {e}"))
         }),
         Command::Run {
             repeat,

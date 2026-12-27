@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use crate::error::file_id;
 use crate::{Keys, StoreError, envelope};
 
-struct Files {
+pub(crate) struct Files {
     data: PathBuf,
     envelope: PathBuf,
     private: PathBuf,
@@ -65,7 +65,7 @@ fn resolve(path: &Path) -> Result<PathBuf, StoreError> {
 }
 
 impl Files {
-    fn configured(data: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn configured(data: &Path) -> Result<Self, StoreError> {
         let envelope = std::env::var_os("RSIM_STORE_ENVELOPE").map(PathBuf::from);
         let private = std::env::var_os("RSIM_STORE_PRIVATE_KEY").map(PathBuf::from);
         Self::new(data, envelope.as_deref(), private.as_deref())
@@ -111,7 +111,19 @@ impl Files {
         })
     }
 
-    fn provision(&self) -> Result<Keys, StoreError> {
+    pub(crate) fn outside(&self, source: &Path) -> Result<(), StoreError> {
+        if [&self.data, &self.envelope, &self.private]
+            .iter()
+            .any(|p| p.starts_with(source))
+        {
+            return Err(StoreError::Invalid(
+                "keep the destination and key files outside the source".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_new(&self) -> Result<(), StoreError> {
         for path in [&self.data.join("keys"), &self.envelope, &self.private] {
             match fs::symlink_metadata(path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -141,20 +153,30 @@ impl Files {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::io(&store, e)),
         }
+        Ok(())
+    }
+
+    fn provision(&self) -> Result<Keys, StoreError> {
+        self.check_new()?;
         let (seed, sealed) = envelope::provision()?;
         let keys = envelope::open(&seed[..], &sealed)?;
-        let private = stage(&self.private, &seed[..])?;
-        let envelope = stage(&self.envelope, &sealed)?;
+        self.publish(&seed[..], &sealed)?;
+        Ok(keys)
+    }
+
+    pub(crate) fn publish(&self, seed: &[u8], sealed: &[u8]) -> Result<(), StoreError> {
+        let private = stage(&self.private, seed)?;
+        let envelope = stage(&self.envelope, sealed)?;
         private
             .persist_noclobber(&self.private)
             .map_err(|e| StoreError::io(&self.private, e.error))?;
         envelope
             .persist_noclobber(&self.envelope)
             .map_err(|e| StoreError::io(&self.envelope, e.error))?;
-        Ok(keys)
+        Ok(())
     }
 
-    fn load(&self) -> Result<Keys, StoreError> {
+    pub(crate) fn load(&self) -> Result<Keys, StoreError> {
         let seed = read(&self.private, stillpost::crypto::MLKEM1024_SEED_SIZE as u64)?;
         // Bound the input before DER decoding. A single recipient and both keys fit in 4 KiB.
         let sealed = read(&self.envelope, 4096)?;
@@ -189,7 +211,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile, StoreError> {
     Ok(file)
 }
 
-fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+pub(crate) fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let invalid = || StoreError::Invalid(format!("read restricted key {}", file_id(path)));
     if !fs::metadata(path)
         .map_err(|e| StoreError::io(path, e))?

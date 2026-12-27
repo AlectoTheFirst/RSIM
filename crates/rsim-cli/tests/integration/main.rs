@@ -9,6 +9,7 @@ mod equinix;
 mod forwarding;
 mod impact;
 mod pve;
+mod restore;
 mod scenario;
 mod schema;
 mod search;

@@ -24,11 +24,16 @@ mod envelope;
 mod error;
 mod hash;
 mod key_files;
+mod legacy;
+#[cfg(test)]
+mod legacy_tests;
 mod manifest;
+mod offline;
 mod prune;
 mod segments;
 mod store;
 mod table;
+mod verify;
 
 pub use canonical::{Format, canonical, change_hash, change_hash_kept, keep_only, strip_volatile};
 pub use error::StoreError;
@@ -37,6 +42,7 @@ pub use manifest::{
     CHECKPOINT_INTERVAL, CaptureBgp, Class, DeviceManifest, HaSetting, HostKeyPin, SectionEntry,
     SectionStatus, SnapshotManifest, TableRef,
 };
+pub use offline::{convert_store, restore_store, verify_store};
 pub use prune::Pruned;
 pub use store::{Cycle, DeviceUpdate, Prepared, Snapshot, Store};
 pub use table::{

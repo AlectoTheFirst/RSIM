@@ -51,15 +51,18 @@ fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
     if s.len() != 2 * N {
         return Err(bad());
     }
-    let mut out = Vec::with_capacity(N);
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(N));
     for i in 0..N {
         let pair = s.get(2 * i..2 * i + 2).ok_or_else(bad)?;
-        if pair.bytes().any(|c| c.is_ascii_uppercase()) {
+        if !pair
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
             return Err(bad());
         }
         out.push(u8::from_str_radix(pair, 16).map_err(|_| bad())?);
     }
-    out.try_into().map_err(|_| bad())
+    out.as_slice().try_into().map_err(|_| bad())
 }
 
 /// The store uses independent keys for object names and file encryption.
@@ -104,6 +107,10 @@ impl Keys {
         Hash(*blake3::keyed_hash(&self.hash, bytes).as_bytes())
     }
 
+    pub(crate) fn naming_key(&self) -> &[u8; 32] {
+        &self.hash
+    }
+
     pub(crate) fn encryption_key(&self) -> &[u8; 32] {
         &self.encryption
     }
@@ -119,6 +126,7 @@ mod tests {
         let h = k.hash(b"abc");
         assert_eq!(h.to_string().parse::<Hash>().unwrap(), h);
         assert!("AB".repeat(32).parse::<Hash>().is_err());
+        assert!("+1".repeat(32).parse::<Hash>().is_err());
         assert_ne!(Keys::new([3; 32], [2; 32]).hash(b"abc"), h);
     }
 
