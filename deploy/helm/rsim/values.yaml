@@ -80,6 +80,8 @@ snapshotKeys:
 
 # The encrypted store and the pins in /data/rsim.
 persistence:
+  # The chart creates this claim. The default name is <instance>-data.
+  claimName: ""
   size: 10Gi
   storageClass: ""
   accessMode: ReadWriteOnce

@@ -12,6 +12,10 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "rsim.dataClaim" -}}
+{{- default (printf "%s-data" (include "rsim.fullname" .)) .Values.persistence.claimName -}}
+{{- end -}}
+
 {{- define "rsim.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "rsim.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
