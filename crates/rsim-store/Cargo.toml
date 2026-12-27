@@ -8,23 +8,22 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+agrafe-crypto = "0.1.0"
 arrow-array = "60.1.0"
 arrow-schema = "60.1.0"
 arrow-select = "60.1.0"
 blake3 = { version = "1.8.7", features = ["pure"] }
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+bytes = "1"
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
 parquet = { version = "60.1.0", default-features = false, features = ["arrow", "snap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[dev-dependencies]
-agrafe-crypto = "0.1.0"
-bytes = "1"
-getrandom = "0.4.3"
-ml-kem = { version = "0.3.4", features = ["zeroize"] }
 stillpost = { version = "0.4.0", default-features = false, features = ["spt1"] }
 tempfile = "3"
-zeroize = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+getrandom = "0.4.3"
 
 [lints]
 workspace = true

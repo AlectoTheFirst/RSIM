@@ -4,10 +4,12 @@
 #   echo "RSIM_DB_PASSWORD=$(openssl rand -hex 16)" > .env
 #   echo "RSIM_ENV_FILE=<env file outside the repository>" >> .env
 #   echo "RSIM_SECRET_KEY=$(openssl rand -hex 32)" >> <env file>
+#   Set RSIM_STORE_ENVELOPE and RSIM_STORE_PRIVATE_KEY in .env to the
+#   absolute host paths of the 2 files from rsim-collect init-keys.
 #   podman compose up --build
 #   podman compose --profile collect up --build
 #
-# The store, the store keys and the pins are in the volume rsim-data.
+# The encrypted store and the pins are in the volume rsim-data.
 # RSIM_ENV_FILE=<env file> mounts an env file in rsim-api and the collector:
 # the secrets of the credentials with the source env or env-url, and
 # RSIM_SECRET_KEY, the key of the secrets of the managed credentials, which
@@ -15,6 +17,26 @@
 # repository.
 
 name: rsim
+
+x-store-env: &store-env
+  RSIM_STORE_ENVELOPE: /run/rsim-envelope/envelope.cms
+  RSIM_STORE_PRIVATE_KEY: /run/rsim-private/private.key
+
+x-envelope: &envelope
+  type: bind
+  source: ${RSIM_STORE_ENVELOPE:?set RSIM_STORE_ENVELOPE in .env}
+  target: /run/rsim-envelope/envelope.cms
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-private-key: &private-key
+  type: bind
+  source: ${RSIM_STORE_PRIVATE_KEY:?set RSIM_STORE_PRIVATE_KEY in .env}
+  target: /run/rsim-private/private.key
+  read_only: true
+  bind:
+    create_host_path: false
 
 services:
   postgres:
@@ -38,10 +60,13 @@ services:
       target: rsim
     image: localhost/rsim:dev
     environment:
+      <<: *store-env
       RSIM_INVENTORY_URL: postgres://rsim:${RSIM_DB_PASSWORD}@postgres:5432/rsim
     command: ["--listen", "0.0.0.0:8787", "--store", "/data", "--env", "/run/rsim/collect.env"]
     volumes:
       - rsim-data:/data:ro
+      - *envelope
+      - *private-key
       - ${RSIM_ENV_FILE:-/dev/null}:/run/rsim/collect.env:ro
     ports:
       - "127.0.0.1:8787:8787"
@@ -58,9 +83,12 @@ services:
       target: rsim-collect
     image: localhost/rsim-collect:dev
     environment:
+      <<: *store-env
       RSIM_INVENTORY_URL: postgres://rsim:${RSIM_DB_PASSWORD}@postgres:5432/rsim
     volumes:
       - rsim-data:/data
+      - *envelope
+      - *private-key
       - ${RSIM_ENV_FILE:-/dev/null}:/run/rsim/collect.env:ro
     read_only: true
     depends_on:

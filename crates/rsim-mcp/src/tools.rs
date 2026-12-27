@@ -1525,12 +1525,7 @@ mod tests {
             .blob
             .unwrap();
         let file = format!("r1/config@{}", &hash.to_string()[..12]);
-        let store = rsim_store::Store::open(
-            dir.join("store"),
-            rsim_store::Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
+        let store = rsim_store::Store::open(dir.join("store"), fixture_store::keys(&dir)).unwrap();
         let second = first + 1000;
         let mut cycle = store.begin(second).unwrap();
         cycle.remove("r1");

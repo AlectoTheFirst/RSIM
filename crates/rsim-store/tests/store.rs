@@ -1,12 +1,14 @@
 //! The snapshot store: content addressing, the cycle that writes nothing,
 //! the load of a table across parents and a checkpoint, the removal of a
-//! device, a stopped cycle, the keys and the determinism of the files.
+//! device, a stopped cycle, the keys and the determinism of the logical bytes.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use agrafe_crypto::Key;
+use agrafe_crypto::streaming::{Layout, decrypt, encrypt};
 use arrow_array::{Array, StringArray};
 use rsim_store::*;
 
@@ -17,37 +19,8 @@ fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// The random bytes of the test process, the same for each source.
-fn block() -> &'static [u8; 256] {
-    static BLOCK: OnceLock<[u8; 256]> = OnceLock::new();
-    BLOCK.get_or_init(random)
-}
-
-/// A source that gives the bytes of the block from a start position, so 2
-/// sources with the same start give the same keys and nonces.
-struct Replay(usize);
-
-impl Replay {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        std::array::from_fn(|_| {
-            let byte = block()[self.0 % 256];
-            self.0 += 1;
-            byte
-        })
-    }
-}
-
-impl Entropy for Replay {
-    fn key(&mut self) -> [u8; 32] {
-        self.bytes()
-    }
-    fn nonce(&mut self) -> [u8; 24] {
-        self.bytes()
-    }
-}
-
-/// The wrap key of the tests, made one time in each test process.
-fn wrap_key() -> [u8; 32] {
+/// The encryption key of the tests, made one time in each test process.
+fn encryption_key() -> [u8; 32] {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     *KEY.get_or_init(random)
 }
@@ -59,7 +32,47 @@ fn hash_key() -> [u8; 32] {
 }
 
 fn keys() -> Keys {
-    Keys::new(hash_key(), wrap_key())
+    Keys::new(hash_key(), encryption_key())
+}
+
+const SEGMENT_SIZE: usize = 64 * 1024;
+
+fn aad(path: &str) -> Vec<u8> {
+    let (kind, name) = match path.split_once('/') {
+        Some(("snapshots", name)) => ("snapshot", name),
+        Some(("devices", name)) => ("device", name),
+        Some(("tables", name)) => ("table", name),
+        Some(("blobs", name)) => ("blob", name),
+        None if path == "HEAD" => ("head", path),
+        _ => panic!("unexpected snapshot file {path}"),
+    };
+    serde_json::to_vec(&("rsim-snapshot-v1", SEGMENT_SIZE, 1u32, kind, name)).unwrap()
+}
+
+fn plaintext(path: &str, bytes: &[u8]) -> Vec<u8> {
+    decrypt(
+        &Key::from_bytes(encryption_key()),
+        &aad(path),
+        Layout::new(SEGMENT_SIZE).unwrap(),
+        bytes,
+    )
+    .unwrap()
+}
+
+fn write_encrypted(dir: &Path, path: &str, bytes: &[u8]) {
+    let sealed = encrypt(
+        &Key::from_bytes(encryption_key()),
+        &aad(path),
+        Layout::new(SEGMENT_SIZE).unwrap(),
+        bytes,
+    )
+    .unwrap();
+    fs::write(dir.join(path), sealed).unwrap();
+}
+
+fn snapshot_text(dir: &Path, cycle: u64) -> String {
+    let path = format!("snapshots/{cycle:020}");
+    String::from_utf8(plaintext(&path, &fs::read(dir.join(&path)).unwrap())).unwrap()
 }
 
 fn files(dir: &Path) -> Vec<String> {
@@ -107,13 +120,12 @@ fn update(
     config: &str,
     speeds: Option<&[(&str, u64)]>,
 ) -> DeviceUpdate {
-    let mut e = Replay(0);
-    let cfg = store.put_blob(config.as_bytes(), &mut e).unwrap();
+    let cfg = store.put_blob(config.as_bytes()).unwrap();
     let mut sections = vec![section("config", cfg, Class::Configuration)];
     let mut tables = BTreeMap::new();
     if let Some(s) = speeds {
         let text: String = s.iter().map(|(i, m)| format!("{i} {m}\n")).collect();
-        let b = store.put_blob(text.as_bytes(), &mut e).unwrap();
+        let b = store.put_blob(text.as_bytes()).unwrap();
         sections.push(section("speeds", b, Class::Observation));
         let rows = s.iter().map(|(i, m)| speed_row(i, *m)).collect();
         tables.insert("link_speeds".to_string(), vec![(b, rows)]);
@@ -170,8 +182,11 @@ fn speeds(store: &Store, s: &Snapshot) -> Vec<(String, Vec<String>)> {
 fn equal_bytes_are_stored_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
-    let a = store.put_blob(b"same", &mut Replay(0)).unwrap();
-    let b = store.put_blob(b"same", &mut Replay(50)).unwrap();
+    let a = store.put_blob(b"same").unwrap();
+    let path = dir.path().join("blobs").join(a.to_string());
+    let first = fs::read(&path).unwrap();
+    let b = store.put_blob(b"same").unwrap();
+    assert_eq!(fs::read(path).unwrap(), first);
     assert_eq!(a, b);
     assert_eq!(files(&dir.path().join("blobs")).len(), 1);
     assert_eq!(store.read_blob(&a).unwrap(), b"same");
@@ -347,17 +362,87 @@ fn other_keys_do_not_read_the_store() {
     let blob = s.devices["r1"].sections[0].blob.unwrap();
     let raw = fs::read(dir.path().join("blobs").join(blob.to_string())).unwrap();
     assert!(!raw.windows(6).any(|w| w == b"secret"));
-    let other_wrap = Store::open(dir.path(), Keys::new(hash_key(), random())).unwrap();
+    let wrong = Keys::new(hash_key(), random());
+    assert!(matches!(
+        Store::open(dir.path(), wrong.clone()),
+        Err(StoreError::Integrity(_))
+    ));
+    let other_wrap = Store::open_read(dir.path(), wrong).unwrap();
     assert!(matches!(
         other_wrap.read_blob(&blob),
         Err(StoreError::Integrity(_))
     ));
-    let other_hash = Store::open(dir.path(), Keys::new(random(), wrap_key())).unwrap();
+    let wrong = Keys::new(random(), encryption_key());
+    assert!(matches!(
+        Store::open(dir.path(), wrong.clone()),
+        Err(StoreError::Integrity(_))
+    ));
+    let other_hash = Store::open_read(dir.path(), wrong).unwrap();
     assert!(matches!(other_hash.latest(), Err(StoreError::Integrity(_))));
 }
 
 #[test]
-fn the_same_input_gives_the_same_files() {
+fn a_missing_head_never_reinitializes_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let head = dir.path().join("HEAD");
+    assert_eq!(store.head().unwrap(), None);
+    let empty = fs::read(&head).unwrap();
+    assert_eq!(
+        plaintext("HEAD", &empty),
+        serde_json::to_vec(&(None::<u64>, keys().hash(b"HEAD"))).unwrap()
+    );
+    commit(&store, 0, vec![update(&store, "r1", "config", None)]).unwrap();
+    fs::remove_file(&head).unwrap();
+    assert!(matches!(store.latest(), Err(StoreError::Integrity(_))));
+    drop(store);
+    assert!(matches!(
+        Store::open(dir.path(), keys()),
+        Err(StoreError::Integrity(_))
+    ));
+    assert!(!head.exists());
+}
+
+#[test]
+fn the_store_rejects_plaintext_in_each_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let marker = "synthetic-router-secret";
+    let snapshot = commit(
+        &store,
+        0,
+        vec![update(&store, marker, marker, Some(&[(marker, 1)]))],
+    )
+    .unwrap();
+    let blob = snapshot.devices[marker].sections[0].blob.unwrap();
+    for path in files(dir.path()) {
+        assert!(!path.contains(marker));
+        let file = dir.path().join(&path);
+        let sealed = fs::read(&file).unwrap();
+        assert!(!sealed.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        if matches!(path.as_str(), "LOCK" | "PUBLISH") {
+            continue;
+        }
+        let plain = plaintext(&path, &sealed);
+        fs::write(&file, plain).unwrap();
+        if let Some(name) = path.strip_prefix("blobs/") {
+            let hash = name.parse().unwrap();
+            assert!(store.read_blob(&hash).is_err());
+        } else if path.starts_with("tables/") {
+            assert!(store.read_table(&snapshot, &LINK_SPEEDS).is_err());
+        } else {
+            assert!(store.latest().is_err(), "{path}");
+        }
+        fs::write(file, sealed).unwrap();
+    }
+    assert_eq!(store.read_blob(&blob).unwrap(), marker.as_bytes());
+    assert_eq!(store.latest().unwrap().unwrap(), snapshot);
+    fs::write(dir.path().join("HEAD"), b"0\n").unwrap();
+    assert!(store.head().is_err());
+}
+
+#[test]
+fn the_same_input_gives_the_same_names_and_logical_bytes_with_fresh_ciphertext() {
     let make = || {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), keys()).unwrap();
@@ -375,7 +460,18 @@ fn the_same_input_gives_the_same_files() {
         }
         out
     };
-    assert_eq!(make(), make());
+    let first = make();
+    let second = make();
+    assert!(first.keys().eq(second.keys()));
+    for (path, bytes) in &first {
+        let other = &second[path];
+        if matches!(path.as_str(), "LOCK" | "PUBLISH") {
+            assert_eq!(bytes, other);
+        } else {
+            assert_ne!(bytes, other, "{path}");
+            assert_eq!(plaintext(path, bytes), plaintext(path, other), "{path}");
+        }
+    }
 }
 
 #[test]
@@ -523,8 +619,7 @@ fn a_snapshot_manifest_without_removed_devices_reads() {
     let s1 = commit(&store, 1, vec![update(&store, "r1", "a1", None)]).unwrap();
     // A manifest with no removed device has no field `removed`.
     for c in 0..2u64 {
-        let path = dir.path().join("snapshots").join(format!("{c:020}"));
-        let text = fs::read_to_string(&path).unwrap();
+        let text = snapshot_text(dir.path(), c);
         assert!(!text.contains("removed"), "{text}");
     }
     assert_eq!(store.snapshot(1).unwrap(), s1);
@@ -548,11 +643,10 @@ fn a_snapshot_records_the_inventory_version_and_an_older_manifest_has_none() {
         store.snapshot(1).unwrap().manifest.inventory_version,
         Some(7)
     );
-    let path = |c: u64| dir.path().join("snapshots").join(format!("{c:020}"));
-    let text = fs::read_to_string(path(1)).unwrap();
+    let text = snapshot_text(dir.path(), 1);
     assert!(text.contains("\"inventory_version\": 7"), "{text}");
     // A cycle with no inventory database writes no field.
-    let text = fs::read_to_string(path(0)).unwrap();
+    let text = snapshot_text(dir.path(), 0);
     assert!(!text.contains("inventory_version"), "{text}");
     assert_eq!(store.snapshot(0).unwrap().manifest.inventory_version, None);
     let plain = r#"{"cycle":1,"time":1,"parent":0,"checkpoint":false,"schemas":{},"devices":{}}"#;
@@ -685,10 +779,6 @@ fn a_device_manifest_records_the_ha_setting_and_an_older_manifest_has_none() {
     assert!(!serde_json::to_string(&m).unwrap().contains(r#""ha""#));
 }
 
-fn snapshot_file(dir: &Path, cycle: u64) -> std::path::PathBuf {
-    dir.join("snapshots").join(format!("{cycle:020}"))
-}
-
 #[test]
 fn a_snapshot_whose_parent_is_not_older_is_an_integrity_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -697,10 +787,14 @@ fn a_snapshot_whose_parent_is_not_older_is_an_integrity_error() {
     commit(&store, 1, vec![update(&store, "r1", "a1", None)]).unwrap();
     commit(&store, 2, vec![update(&store, "r1", "a2", None)]).unwrap();
     let set_parent = |cycle: u64, parent: u64| {
-        let path = snapshot_file(dir.path(), cycle);
-        let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_str(&snapshot_text(dir.path(), cycle)).unwrap();
         m["parent"] = parent.into();
-        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        write_encrypted(
+            dir.path(),
+            &format!("snapshots/{cycle:020}"),
+            &serde_json::to_vec(&m).unwrap(),
+        );
     };
     // A manifest that names itself as its parent.
     set_parent(1, 1);
@@ -724,13 +818,7 @@ fn a_table_range_that_overflows_is_an_integrity_error() {
     // A device manifest whose row range does not fit in a u64.
     let mut d: serde_json::Value = serde_json::to_value(&s0.devices["r1"]).unwrap();
     d["tables"]["link_speeds"]["first_row"] = u64::MAX.into();
-    let bytes = serde_json::to_vec(&d).unwrap();
-    let name = keys().hash(&bytes);
-    fs::write(dir.path().join("devices").join(name.to_string()), &bytes).unwrap();
-    let path = snapshot_file(dir.path(), 0);
-    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    m["devices"]["r1"] = name.to_string().into();
-    fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    replace_manifest(dir.path(), &d);
     let s = store.snapshot(0).unwrap();
     assert!(matches!(
         store.read_table(&s, &LINK_SPEEDS),
@@ -839,6 +927,8 @@ fn a_prune_keeps_the_newest_snapshots_and_makes_the_oldest_kept_a_checkpoint() {
     assert_eq!((p.snapshots, p.checkpoint), (3, Some(3)));
     assert_eq!(snapshot_cycles(dir.path()), [3, 4, 5]);
     let first = store.snapshot(3).unwrap().manifest;
+    let checkpoint: SnapshotManifest = serde_json::from_str(&snapshot_text(dir.path(), 3)).unwrap();
+    assert_eq!(checkpoint, first);
     assert!(first.checkpoint);
     assert_eq!(first.parent, None);
     assert_eq!(first.time, 3_000);
@@ -917,9 +1007,7 @@ fn a_prune_fails_and_deletes_nothing_while_another_writer_has_the_store_open() {
     let store = Store::open(dir.path(), keys()).unwrap();
     six_cycles(&store);
     let other = Store::open(dir.path(), keys()).unwrap();
-    let blob = other
-        .put_blob(b"not yet published", &mut Replay(0))
-        .unwrap();
+    let blob = other.put_blob(b"not yet published").unwrap();
     let before = files(dir.path());
     assert!(matches!(store.prune(3_000), Err(StoreError::Conflict(_))));
     assert_eq!(files(dir.path()), before);
@@ -946,13 +1034,22 @@ fn a_prune_fails_and_deletes_nothing_while_another_writer_has_the_store_open() {
 }
 
 #[test]
-fn a_store_opened_to_read_is_not_pruned() {
+fn readers_can_pin_but_cannot_write_or_prune() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     six_cycles(&store);
     let reader = Store::open_read(dir.path(), keys()).unwrap();
     let before = files(dir.path());
-    assert!(matches!(reader.prune(3_000), Err(StoreError::Invalid(_))));
+    let (pinned, snapshot) = reader.pinned_snapshot(None).unwrap().unwrap();
+    for handle in [&reader, &pinned, &store.read_handle()] {
+        assert_eq!(handle.latest().unwrap().unwrap(), snapshot);
+        assert!(matches!(handle.begin(6_000), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            handle.put_blob(b"unpublished config"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(handle.prune(3_000), Err(StoreError::Invalid(_))));
+    }
     assert_eq!(files(dir.path()), before);
 }
 
@@ -1074,11 +1171,14 @@ fn route_row(prefix: &str, interface: Option<&str>, kind: Option<&str>) -> Row {
 fn replace_manifest(dir: &Path, d: &serde_json::Value) {
     let bytes = serde_json::to_vec(d).unwrap();
     let name = keys().hash(&bytes);
-    fs::write(dir.join("devices").join(name.to_string()), &bytes).unwrap();
-    let snap = snapshot_file(dir, 0);
-    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
+    write_encrypted(dir, &format!("devices/{name}"), &bytes);
+    let mut m: serde_json::Value = serde_json::from_str(&snapshot_text(dir, 0)).unwrap();
     m["devices"]["r1"] = name.to_string().into();
-    fs::write(&snap, serde_json::to_vec(&m).unwrap()).unwrap();
+    write_encrypted(
+        dir,
+        &format!("snapshots/{:020}", 0),
+        &serde_json::to_vec(&m).unwrap(),
+    );
 }
 
 #[test]
@@ -1086,7 +1186,7 @@ fn a_routes_file_of_version_1_or_2_reads_with_each_column_of_a_later_version_nul
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     let mut u = update(&store, "r1", "a", None);
-    let b = store.put_blob(b"routes", &mut Replay(0)).unwrap();
+    let b = store.put_blob(b"routes").unwrap();
     u.tables.insert(
         "routes".to_string(),
         vec![(
@@ -1118,12 +1218,11 @@ fn a_routes_file_of_version_1_or_2_reads_with_each_column_of_a_later_version_nul
         let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
         w.write(&old).unwrap();
         w.close().unwrap();
-        let path = dir
-            .path()
-            .join("tables")
-            .join("routes")
-            .join(format!("{:020}.parquet", 0));
-        fs::write(&path, buf).unwrap();
+        write_encrypted(
+            dir.path(),
+            &format!("tables/routes/{}", table_file(0)),
+            &buf,
+        );
         d["tables"]["routes"]["version"] = version.into();
         replace_manifest(dir.path(), &d);
         let s = store.snapshot(0).unwrap();
@@ -1196,10 +1295,9 @@ fn bgp_readers_keep_one_complete_cycle_across_competing_publications() {
     let reader = open();
     let bgp = |store: &Store, name: &str, version: &str| {
         let mut u = update(store, name, version, None);
-        let mut bytes = Replay(0);
         for section_name in ["bgp_sessions", "bgp_routes"] {
             let text = format!("{name}/{section_name}/{version}");
-            let blob = store.put_blob(text.as_bytes(), &mut bytes).unwrap();
+            let blob = store.put_blob(text.as_bytes()).unwrap();
             u.sections
                 .push(section(section_name, blob, Class::Observation));
         }

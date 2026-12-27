@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsim_store::{
-    Class, DeviceManifest, DeviceUpdate, Entropy, HaSetting, Hash, HostKeyPin, Pruned, Row,
-    Snapshot, Store, StoreError,
+    Class, DeviceManifest, DeviceUpdate, HaSetting, Hash, HostKeyPin, Pruned, Row, Snapshot, Store,
+    StoreError,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -53,26 +53,6 @@ impl Clock for TokioClock {
         self.epoch_ms
             .saturating_add(u64::try_from(e).unwrap_or(u64::MAX))
     }
-}
-
-/// Random bytes from the operating system.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OsEntropy;
-
-impl Entropy for OsEntropy {
-    fn key(&mut self) -> [u8; 32] {
-        os_random()
-    }
-    fn nonce(&mut self) -> [u8; 24] {
-        os_random()
-    }
-}
-
-/// `N` random bytes from the operating system.
-fn os_random<const N: usize>() -> [u8; N] {
-    let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).expect("the operating system gives random bytes");
-    bytes
 }
 
 /// Receives the devices that changed in a published snapshot.
@@ -724,9 +704,8 @@ async fn process_stage(
                 let prev = state.get(&capture.device.id);
                 let old = |h: &Hash| store.read_blob(h).map(Some);
                 let c = classify_with_reader(store.keys(), &capture, prev, forced, &old)?;
-                let mut entropy = OsEntropy;
                 for (_, bytes) in &c.blobs {
-                    store.put_blob(bytes, &mut entropy)?;
+                    store.put_blob(bytes)?;
                 }
                 Ok(c)
             })

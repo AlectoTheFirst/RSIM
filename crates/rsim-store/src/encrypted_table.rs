@@ -1,6 +1,7 @@
 //! Parquet offsets refer to the plaintext file. Each cursor has its own
 //! position and shares the authenticated segment reader.
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -8,9 +9,15 @@ use bytes::Bytes;
 use parquet::errors::{ParquetError, Result};
 use parquet::file::reader::{ChunkReader, Length};
 
-use crate::segments::SegmentReader;
+use crate::segments::{Context, SegmentReader};
 
-struct EncryptedTable(Arc<SegmentReader>);
+pub(crate) struct EncryptedTable(Arc<SegmentReader>);
+
+impl EncryptedTable {
+    pub(crate) fn open(file: File, key: &[u8; 32], context: Context<'_>) -> io::Result<Self> {
+        Ok(Self(Arc::new(SegmentReader::open(file, key, context)?)))
+    }
+}
 
 impl Length for EncryptedTable {
     fn len(&self) -> u64 {
@@ -18,7 +25,7 @@ impl Length for EncryptedTable {
     }
 }
 
-struct Cursor {
+pub(crate) struct Cursor {
     reader: Arc<SegmentReader>,
     position: u64,
 }
@@ -90,7 +97,7 @@ mod tests {
         {
             let keys = envelope::open(&seed[..], &sealed).unwrap();
             let file = File::create_new(&path).unwrap();
-            let output = SegmentWriter::new(file, keys.wrap_key(), context).unwrap();
+            let output = SegmentWriter::new(file, keys.encryption_key(), context).unwrap();
             let props = WriterProperties::builder()
                 .set_compression(Compression::SNAPPY)
                 .set_statistics_enabled(EnabledStatistics::None)
@@ -118,7 +125,7 @@ mod tests {
         let keys = envelope::open(&seed[..], &sealed).unwrap();
         let reopen = || {
             let file = File::open(&path).unwrap();
-            let reader = SegmentReader::open(file, keys.wrap_key(), context).unwrap();
+            let reader = SegmentReader::open(file, keys.encryption_key(), context).unwrap();
             EncryptedTable(Arc::new(reader))
         };
         let select = |index| -> Result<Vec<RecordBatch>> {

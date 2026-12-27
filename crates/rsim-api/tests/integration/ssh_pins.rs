@@ -13,7 +13,7 @@ use rsim_inventory::{
     CreateTokenInput, Db, PutUserInput, TIER_ADMIN, TIER_CHANGE_ASSESSOR, TIER_MCP_ACCESS,
     TIER_READ_ALL, TIER_SRE, TIER_SUPERUSER, TOKEN_PREFIX, TOKEN_SCOPES, hash_password, new_secret,
 };
-use rsim_store::{DeviceUpdate, HostKeyPin, Keys, Store};
+use rsim_store::{DeviceUpdate, HostKeyPin, Store};
 use serde_json::{Value, json};
 
 use rsim_test_support::fixture_store;
@@ -71,14 +71,7 @@ fn pinned_store(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let (hash, wrap) = (fixture_store::random(), fixture_store::random());
-    std::fs::write(
-        dir.join("keys"),
-        format!("{}\n{}\n", hex(&hash), hex(&wrap)),
-    )
-    .unwrap();
-    let store = Store::open(dir.join("store"), Keys::new(hash, wrap)).unwrap();
+    let store = Store::open(dir.join("store"), fixture_store::keys(&dir)).unwrap();
     let (old, new, site) = (
         pin("192.0.2.1", "SHA256:old"),
         pin("192.0.2.1", "SHA256:new"),

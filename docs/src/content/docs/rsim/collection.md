@@ -3,7 +3,7 @@ title: Collection
 description: Device collection with rsim-collect, vendor credentials, PostgreSQL inventory and the synthetic demo estate.
 ---
 
-`rsim-collect` reads devices into a snapshot store:
+Provision the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) before running `rsim-collect` or seeding a demo.
 
 ```sh
 rsim-collect --env <env file> --data <data folder> run --repeat

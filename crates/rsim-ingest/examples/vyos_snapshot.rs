@@ -14,12 +14,8 @@ use rsim_store::{Keys, Store};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (data, device) = (&args[1], &args[2]);
-    let keys = std::fs::read_to_string(format!("{data}/keys")).expect("the key file is readable");
-    let store = Store::open_read(
-        format!("{data}/store"),
-        Keys::from_hex(&keys).expect("valid keys"),
-    )
-    .expect("the store opens");
+    let keys = Keys::load_for(std::path::Path::new(data)).expect("read store keys");
+    let store = Store::open_read(format!("{data}/store"), keys).expect("the store opens");
     let snap = store
         .latest()
         .expect("the store reads")

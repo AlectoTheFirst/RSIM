@@ -83,8 +83,7 @@ impl std::ops::Deref for Loaded {
 }
 
 /// The twin of `store:<folder>`: the newest snapshot of the store in the
-/// data folder of `rsim-collect`. The folder holds the store in `store` and
-/// the store keys in `keys`.
+/// data folder of `rsim-collect`.
 pub fn load(topology: &str) -> Result<Loaded, QueryError> {
     if let Some(folder) = topology.strip_prefix(STORE_PREFIX) {
         return load_store(folder);
@@ -317,15 +316,13 @@ pub fn load_store(folder: &str) -> Result<Loaded, QueryError> {
     load_store_at(folder, None, &[])
 }
 
-/// The store in a data folder, opened to read: the folder holds the store
-/// in `store` and the store keys in `keys`.
+/// Opens the collector store and its separate key files for reading.
 pub fn open_store(folder: &str) -> Result<rsim_store::Store, QueryError> {
-    let err = |d: String| QueryError::new(ErrorCode::Store, d);
-    let folder = home_path(folder);
-    let keys = std::fs::read_to_string(format!("{folder}/keys"))
-        .map_err(|e| err(format!("{folder}/keys: {e}")))?;
-    let keys = rsim_store::Keys::from_hex(&keys).map_err(|e| err(e.to_string()))?;
-    rsim_store::Store::open_read(format!("{folder}/store"), keys).map_err(|e| err(e.to_string()))
+    let folder = std::path::PathBuf::from(home_path(folder));
+    let keys = rsim_store::Keys::load_for(&folder)
+        .map_err(|e| QueryError::new(ErrorCode::Store, format!("read store keys: {e}")))?;
+    rsim_store::Store::open_read(folder.join("store"), keys)
+        .map_err(|e| QueryError::new(ErrorCode::Store, e.to_string()))
 }
 
 /// A data folder with `~/` replaced by the home folder.
@@ -336,11 +333,13 @@ fn home_path(folder: &str) -> String {
     }
 }
 
-/// True for a data folder with no store keys and no store: the collector
-/// has not written to it yet.
+/// A missing store is distinct from an inaccessible or damaged store.
 pub fn new_data_folder(folder: &str) -> bool {
     let folder = std::path::PathBuf::from(home_path(folder));
-    !folder.join("keys").exists() && !folder.join("store").exists()
+    matches!(
+        folder.join("store").symlink_metadata(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// The twin of the snapshot `cycle` of a store, or of its newest snapshot

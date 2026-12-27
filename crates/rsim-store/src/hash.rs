@@ -62,13 +62,11 @@ fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
     out.try_into().map_err(|_| bad())
 }
 
-/// The 2 keys of a store. Both are outside the store. The hash key makes
-/// the names of blobs and manifests. The wrap key encrypts the data key of
-/// each blob.
-#[derive(Clone)]
+/// The store uses independent keys for object names and file encryption.
+#[derive(Clone, zeroize::ZeroizeOnDrop)]
 pub struct Keys {
     hash: [u8; 32],
-    wrap: [u8; 32],
+    encryption: [u8; 32],
 }
 
 impl fmt::Debug for Keys {
@@ -78,12 +76,12 @@ impl fmt::Debug for Keys {
 }
 
 impl Keys {
-    pub fn new(hash: [u8; 32], wrap: [u8; 32]) -> Keys {
-        Keys { hash, wrap }
+    pub fn new(hash: [u8; 32], encryption: [u8; 32]) -> Keys {
+        Keys { hash, encryption }
     }
 
-    /// Reads the keys from 2 lines of 64 hex digits: the hash key, then the
-    /// wrap key.
+    /// Reads the keys from 2 lines of 64 hex digits: the naming key, then
+    /// the encryption key.
     pub fn from_hex(text: &str) -> Result<Keys, StoreError> {
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
         let mut next = || {
@@ -92,13 +90,13 @@ impl Keys {
                 .ok_or_else(|| StoreError::Invalid("the key text needs 2 lines".into()))
         };
         let hash = hex::<32>(next()?)?;
-        let wrap = hex::<32>(next()?)?;
-        if hash == wrap {
+        let encryption = hex::<32>(next()?)?;
+        if hash == encryption {
             return Err(StoreError::Invalid(
-                "the hash key and the wrap key must be different".into(),
+                "the hash key and the encryption key must be different".into(),
             ));
         }
-        Ok(Keys { hash, wrap })
+        Ok(Keys { hash, encryption })
     }
 
     /// The keyed BLAKE3 hash of the bytes.
@@ -106,8 +104,8 @@ impl Keys {
         Hash(*blake3::keyed_hash(&self.hash, bytes).as_bytes())
     }
 
-    pub(crate) fn wrap_key(&self) -> &[u8; 32] {
-        &self.wrap
+    pub(crate) fn encryption_key(&self) -> &[u8; 32] {
+        &self.encryption
     }
 }
 

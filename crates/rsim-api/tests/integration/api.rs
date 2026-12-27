@@ -441,12 +441,7 @@ fn next_second(name: &str) -> String {
 }
 
 fn open_store(dir: &std::path::Path) -> rsim_store::Store {
-    let keys = std::fs::read_to_string(dir.join("keys")).unwrap();
-    rsim_store::Store::open(
-        dir.join("store"),
-        rsim_store::Keys::from_hex(&keys).unwrap(),
-    )
-    .unwrap()
+    rsim_store::Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap()
 }
 
 /// Writes a snapshot of the second after the newest snapshot of the store
@@ -465,29 +460,6 @@ fn remove_device(dir: &std::path::Path, device: &str) -> String {
         .manifest
         .time;
     snapshot_name(time)
-}
-
-/// Makes the newest snapshot of the store in `dir` a snapshot of the next
-/// second that names a device manifest that the store does not have, and
-/// gives its name.
-#[allow(clippy::disallowed_methods)]
-fn write_broken_snapshot(dir: &std::path::Path) -> String {
-    let store = open_store(dir);
-    let mut m = store.head_manifest().unwrap().unwrap();
-    m.parent = Some(m.cycle);
-    m.cycle += 7;
-    m.time = (m.time / 1000 + 1) * 1000;
-    m.checkpoint = false;
-    m.removed.clear();
-    m.devices = [("r9".to_string(), "0".repeat(64).parse().unwrap())].into();
-    let snapshots = dir.join("store/snapshots");
-    std::fs::write(
-        snapshots.join(format!("{:020}", m.cycle)),
-        serde_json::to_vec(&m).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(dir.join("store/HEAD"), format!("{}\n", m.cycle)).unwrap();
-    snapshot_name(m.time)
 }
 
 #[test]
@@ -677,6 +649,11 @@ fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous
         second
     );
 
+    // Save a published pointer to test a missing manifest after the cache moves on.
+    let head_path = dir.join("store/HEAD");
+    let saved_head = std::fs::read(&head_path).unwrap();
+    let saved_cycle = open_store(&dir).head().unwrap().unwrap();
+
     // A third snapshot: the first one is replaced.
     let third = remove_device(&dir, "r1");
     assert_eq!(get(&s, "/v1/twins/store").status, 307);
@@ -694,7 +671,7 @@ fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous
 
     // A newest snapshot that does not build leaves the current twin, and
     // the twin list names it.
-    let broken = write_broken_snapshot(&dir);
+    let broken = snapshot_name(fixture_store::write_broken_snapshot(&dir));
     let r = get(&s, "/v1/twins/store");
     assert_eq!(r.status, 307);
     s.wait_store();
@@ -719,7 +696,8 @@ fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous
     assert_eq!(get(&s, &format!("/v1/twins/{previous}")).status, 410);
 
     // A HEAD with no snapshot manifest is a HEAD that cannot be read.
-    std::fs::write(dir.join("store/HEAD"), "999999\n").unwrap();
+    std::fs::remove_file(dir.join(format!("store/snapshots/{saved_cycle:020}"))).unwrap();
+    std::fs::write(head_path, saved_head).unwrap();
     assert_eq!(get(&s, "/v1/twins/store").status, 307);
     let entry = store_entry(&s);
     assert_eq!(entry["held"], second.as_str());
@@ -736,7 +714,7 @@ fn change_router(dir: &std::path::Path) -> String {
     let mut router = before.devices.remove("r1").unwrap();
     let mut change = |name: &str, data: &[u8]| {
         let entry = router.sections.iter_mut().find(|e| e.name == name).unwrap();
-        let hash = store.put_blob(data, &mut fixture_store::Os).unwrap();
+        let hash = store.put_blob(data).unwrap();
         entry.change_hash = Some(hash);
         entry.blob = Some(hash);
         entry.collected_at = Some(time);
@@ -2050,7 +2028,7 @@ fn a_vendor_change_removes_the_old_routes_and_next_hop_joins_on_reload() {
     let first = fixture_store::TIME + 1000;
     let second = first + 1000;
     let section = |name: &str, data: &[u8], class, time| {
-        let hash = store.put_blob(data, &mut fixture_store::Os).unwrap();
+        let hash = store.put_blob(data).unwrap();
         SectionEntry {
             name: name.into(),
             command: name.into(),

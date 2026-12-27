@@ -7,6 +7,8 @@ description: Model Context Protocol stdio server and available tools in rsim-mcp
 
 ## Setup
 
+Give the server read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) for its store.
+
 1. Build the server with `cargo build --release -p rsim-mcp`.
 2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
 

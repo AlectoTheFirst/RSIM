@@ -72,8 +72,13 @@ demo:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "2", memory: 2Gi }
 
-# The volume of the data folder: the store, the store keys and the pins. The
-# data folder is /data/rsim.
+# Names of 2 existing Secrets. The defaults use the full instance name with
+# suffixes -envelope (key envelope.cms) and -private (key private.key).
+snapshotKeys:
+  envelopeSecret: ""
+  privateKeySecret: ""
+
+# The encrypted store and the pins in /data/rsim.
 persistence:
   size: 10Gi
   storageClass: ""

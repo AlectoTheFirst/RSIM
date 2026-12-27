@@ -3,7 +3,7 @@ title: CLI
 description: Path queries, packet-set queries, tables, claims, named scenarios, suites, impact reports and sweeps in rsim.
 ---
 
-The twin argument is `store:<data folder>`, which opens the newest snapshot of the store in the data folder of `rsim-collect`. rsim has no built-in topology. A twin comes only from collected data.
+The twin argument is `store:<data folder>`, which opens the newest snapshot of the store in the data folder of `rsim-collect`. rsim has no built-in topology. A twin comes only from collected data. The CLI needs read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys).
 
 ## Commands
 

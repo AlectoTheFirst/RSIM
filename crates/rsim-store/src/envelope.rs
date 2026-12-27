@@ -65,7 +65,7 @@ fn separate_files_recover_both_keys_after_reopen() {
     let identifiers = |keys: Keys| {
         (
             keys.hash(b"capture"),
-            crate::Hash(*blake3::keyed_hash(keys.wrap_key(), b"capture").as_bytes()),
+            crate::Hash(*blake3::keyed_hash(keys.encryption_key(), b"capture").as_bytes()),
         )
     };
     let expected = {

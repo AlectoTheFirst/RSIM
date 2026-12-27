@@ -5,7 +5,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 use agrafe_crypto::Key;
-use agrafe_crypto::streaming::{Decryptor, Encryptor, HEADER_LEN, Header, Layout};
+use agrafe_crypto::streaming::{self, Decryptor, Encryptor, HEADER_LEN, Header, Layout};
+
+use crate::StoreError;
+use crate::error::file_id;
 
 pub(crate) const SEGMENT_SIZE: usize = 64 * 1024;
 
@@ -20,15 +23,38 @@ pub(crate) struct Context<'a> {
     pub(crate) name: &'a str,
 }
 
-impl Context<'_> {
-    fn aad(self) -> io::Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&(
+impl<'a> Context<'a> {
+    pub(crate) fn new(kind: &'a str, name: &'a str) -> Self {
+        Self {
+            key_version: 1,
+            kind,
+            name,
+        }
+    }
+
+    fn aad(self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(
             "rsim-snapshot-v1",
             SEGMENT_SIZE,
             self.key_version,
             self.kind,
             self.name,
-        ))?)
+        ))
+    }
+
+    pub(crate) fn seal(self, key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, StoreError> {
+        streaming::encrypt(&Key::from_bytes(*key), &self.aad()?, layout(), plain)
+            .map_err(|_| StoreError::Integrity(format!("encrypt {}", file_id(self.name.as_ref()))))
+    }
+
+    pub(crate) fn open(self, key: &[u8; 32], mut bytes: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+        let len =
+            streaming::decrypt_in_place(&Key::from_bytes(*key), &self.aad()?, layout(), &mut bytes)
+                .map_err(|_| {
+                    StoreError::Integrity(format!("authenticate {}", file_id(self.name.as_ref())))
+                })?;
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 
@@ -264,5 +290,33 @@ mod tests {
         assert!(reader.read_at(SEGMENT_SIZE as u64, &mut out).is_err());
         assert_eq!(reader.read_at(0, &mut out).unwrap(), 1);
         assert_eq!(out, [4]);
+    }
+
+    #[test]
+    fn streams_and_buffers_open_each_others_files() {
+        for size in [0, 7, layout().first_segment_plaintext(), 2 * SEGMENT_SIZE] {
+            let plain: Vec<_> = (0..size).map(|i| i as u8).collect();
+            let bytes = TABLE.seal(&KEY, &plain).unwrap();
+            let reader = open(&bytes, &KEY, TABLE).unwrap();
+            let mut out = vec![0; size];
+            assert_eq!(reader.read_at(0, &mut out).unwrap(), size);
+            assert_eq!(out, plain);
+            assert_eq!(TABLE.open(&KEY, encrypt(&plain)).unwrap(), plain);
+        }
+    }
+
+    #[test]
+    fn failed_authentication_omits_the_logical_name_and_plaintext() {
+        let marker = "synthetic-configuration";
+        let context = Context {
+            name: marker,
+            ..TABLE
+        };
+        let mut bytes = context.seal(&KEY, marker.as_bytes()).unwrap();
+        bytes.pop();
+        let error = context.open(&KEY, bytes).unwrap_err();
+        assert!(matches!(error, StoreError::Integrity(_)));
+        assert!(error.to_string().contains(&file_id(marker.as_ref())));
+        assert!(!format!("{error:?}").contains(marker));
     }
 }
