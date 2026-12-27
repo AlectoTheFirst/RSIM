@@ -549,21 +549,15 @@ async fn the_name_limit_and_the_client_limit_hold_each_alone() {
         matches!(a, Attempt::Wait(w) if (1..=900).contains(&w)),
         "{a:?}"
     );
-    assert!(matches!(
-        db.begin_sign_in("admin", "192.0.2.51").await.unwrap(),
-        Attempt::Wait(_)
-    ));
-    for i in 0..5 {
+    assert!(go(db.begin_sign_in("admin", "192.0.2.51").await.unwrap()));
+    for i in 0..44 {
         let a = db
-            .begin_sign_in("operator", &format!("198.51.100.{i}"))
+            .begin_sign_in("admin", &format!("198.51.100.{}", i / 5))
             .await
             .unwrap();
         assert!(go(a), "{i}");
     }
-    let a = db
-        .begin_sign_in("operator", "198.51.100.200")
-        .await
-        .unwrap();
+    let a = db.begin_sign_in("admin", "198.51.100.200").await.unwrap();
     assert!(
         matches!(a, Attempt::Wait(w) if (1..=900).contains(&w)),
         "{a:?}"

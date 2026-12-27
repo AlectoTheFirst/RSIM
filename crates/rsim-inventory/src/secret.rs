@@ -42,17 +42,6 @@ impl fmt::Debug for SecretInput {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub mod scoped;
-
-impl Drop for SecretInput {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.value.zeroize();
-        self.passphrase.zeroize();
-    }
-}
-
 impl SecretInput {
     /// The check of the secret for its kind.
     pub fn check(&self, kind: CredentialKind) -> Result<(), String> {

@@ -20,8 +20,6 @@ use crate::oidc::{CachedOidc, PendingOidc};
 use crate::problem::{Problem, problem};
 use crate::saml::PendingSaml;
 
-pub(crate) mod claims;
-
 /// Cookie name binding an in-flight SSO request to the browser over HTTPS.
 pub const SSO_COOKIE_HTTPS: &str = "__Host-rsim_sso";
 /// Cookie name binding an in-flight SSO request to the browser over HTTP.
@@ -246,7 +244,6 @@ pub(crate) fn complete_federated_sign_in(
     subject: &str,
     preferred_name: &str,
     groups: &[String],
-    validity: (i64, i64),
 ) -> Result<Response, Problem> {
     let inv = state
         .inventory
@@ -263,10 +260,7 @@ pub(crate) fn complete_federated_sign_in(
         client_addr: &client,
     };
     match inv
-        .run(
-            inv.db()
-                .verified_sign_in(&input, record, validity.0, validity.1),
-        )
+        .run(inv.db().federated_sign_in(&input))
         .map_err(from_error)?
     {
         FederatedSignIn::Allowed(_) => Ok(redirect_signed_in(state, req, &session)),
@@ -296,16 +290,9 @@ pub(crate) fn prune_pending<T>(map: &mut BTreeMap<String, T>, created_at: impl F
 
 /// Decodes an `application/x-www-form-urlencoded` body into key-value pairs.
 pub(crate) fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    for (name, value) in url::form_urlencoded::parse(body) {
-        if fields
-            .insert(name.into_owned(), value.into_owned())
-            .is_some()
-        {
-            return BTreeMap::new();
-        }
-    }
-    fields
+    url::form_urlencoded::parse(body)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
 }
 
 /// Encodes key-value pairs as `application/x-www-form-urlencoded`.

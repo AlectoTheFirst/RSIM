@@ -7,14 +7,12 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod output;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use output::{Frames, Socket};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -175,53 +173,13 @@ impl Limits {
     }
 }
 
-fn to_hyper(r: Response) -> hyper::Response<Frames> {
+fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
     let mut b = hyper::Response::builder().status(r.status);
     for (k, v) in &r.headers {
         b = b.header(k, v);
     }
-    b.body(Frames(Bytes::from(r.body)))
-        .unwrap_or_else(|_| hyper::Response::new(Frames(Bytes::new())))
-}
-
-#[cfg(target_os = "linux")]
-mod pilot;
-#[cfg(target_os = "linux")]
-pub use pilot::{PilotService, query_exchange, serve_pilot};
-
-#[cfg(test)]
-async fn exchange<P, F, R>(
-    stream: tokio::net::TcpStream,
-    lease: P,
-    cancelled: impl Future<Output = ()>,
-    handler: F,
-) -> std::io::Result<()>
-where
-    P: output::Permit + Unpin + Clone,
-    F: Fn(hyper::Request<Incoming>) -> R,
-    R: Future<Output = std::io::Result<Response>>,
-{
-    use output::Permit;
-    Permit::check(&lease)?;
-    let socket = TokioIo::new(Socket(stream, lease.clone()));
-    let svc = service_fn(|req| async {
-        Permit::check(&lease)?;
-        let answer = handler(req).await?;
-        Permit::check(&lease)?;
-        Ok::<_, std::io::Error>(to_hyper(answer))
-    });
-    let mut builder = http1::Builder::new();
-    builder
-        .keep_alive(false)
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
-        .max_buf_size(64 * 1024);
-    tokio::select! {
-        biased;
-        _ = cancelled => Err(ErrorKind::PermissionDenied.into()),
-        result = builder.serve_connection(socket, svc) =>
-            result.map_err(|_| ErrorKind::ConnectionAborted.into()),
-    }
+    b.body(Full::new(Bytes::from(r.body)))
+        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
 }
 
 /// True for the resource of a query, `/v1/twins/{twin}/queries/{qid}`,
@@ -287,7 +245,7 @@ async fn serve_one(
     limits: Arc<Limits>,
     peer: std::net::IpAddr,
     req: hyper::Request<Incoming>,
-) -> Result<hyper::Response<Frames>, Infallible> {
+) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
     let (parts, body) = req.into_parts();
     let max = state.settings.max_body;
     let collect = Limited::new(body, max).collect();
@@ -436,7 +394,7 @@ pub async fn serve_with(
             }
         };
         let peer = addr.ip();
-        let io = TokioIo::new(Socket(stream, output::Legacy));
+        let io = TokioIo::new(stream);
         let state = Arc::clone(&state);
         let limits = Arc::clone(&limits);
         tokio::spawn(async move {

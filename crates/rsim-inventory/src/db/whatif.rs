@@ -167,8 +167,7 @@ fn suite_row(r: &Row) -> SuiteRow {
 }
 
 /// A Git source with no secret.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubSource {
     pub slug: String,
     /// `<owner>/<repository>`.

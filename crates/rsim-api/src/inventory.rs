@@ -7,8 +7,6 @@
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
 
-#[cfg(target_os = "linux")]
-pub(crate) mod installed;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -39,7 +37,7 @@ pub const DB_CALL_LIMIT: Duration = Duration::from_secs(5);
 
 fn parse_url(url: &str) -> Result<tokio_postgres::Config, Error> {
     url.parse::<tokio_postgres::Config>()
-        .map_err(|_| Error::Invalid("invalid inventory endpoint".into()))
+        .map_err(|e| Error::Invalid(format!("the inventory URL: {e}")))
 }
 
 /// The inventory database of a URL with the limits of [`connection_limits`]
@@ -48,6 +46,14 @@ pub fn database(url: &str, ca_pem: Option<&str>, limit: Duration) -> Result<Db, 
     let mut config = parse_url(url)?;
     connection_limits(&mut config, limit);
     statement_limit(&mut config, limit);
+    Db::with_config(config, ca_pem)
+}
+
+/// The inventory database of a URL for the migrations at the start, with
+/// the limits of [`connection_limits`] and no statement limit.
+pub fn migration_database(url: &str, ca_pem: Option<&str>, limit: Duration) -> Result<Db, Error> {
+    let mut config = parse_url(url)?;
+    connection_limits(&mut config, limit);
     Db::with_config(config, ca_pem)
 }
 

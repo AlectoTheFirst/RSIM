@@ -11,14 +11,10 @@ use serde_json::{Value, json};
 
 const PORT: u16 = 8787;
 
-#[derive(Clone)]
-enum Auth {
-    Session(String),
-    Token(String),
-}
-
 thread_local! {
-    static AUTH: std::cell::RefCell<Option<Auth>> = const { std::cell::RefCell::new(None) };
+    /// The API token of the admin of the database of the test on this
+    /// thread, which `call` sends.
+    static TOKEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 fn state() -> State {
@@ -49,20 +45,9 @@ fn call(s: &State, method: &str, path: &str, body: Option<Value>) -> Response {
         body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
         peer: None,
     };
-    match AUTH.with(|a| a.borrow().clone()) {
-        Some(Auth::Session(session)) => {
-            r.headers.insert(
-                "cookie".into(),
-                format!("{}={session}", rsim_api::auth::COOKIE_HTTP),
-            );
-            r.headers
-                .insert("origin".into(), format!("http://127.0.0.1:{PORT}"));
-        }
-        Some(Auth::Token(token)) => {
-            r.headers
-                .insert("authorization".into(), format!("Bearer {token}"));
-        }
-        None => (),
+    if let Some(t) = TOKEN.with(|t| t.borrow().clone()) {
+        r.headers
+            .insert("authorization".into(), format!("Bearer {t}"));
     }
     handle(s, &r)
 }
@@ -87,16 +72,34 @@ fn with_db_key(name: &str, key: Option<&str>) -> Option<(State, tokio::runtime::
         .build()
         .unwrap();
     let db = rt.block_on(rsim_inventory::test_database(name))?;
-    let session = rt.block_on(async {
+    let token = rt.block_on(async {
         let (password, _) = rsim_inventory::new_secret("").unwrap();
         let hash = rsim_inventory::hash_password(&password).unwrap();
-        let (text, session) = rsim_inventory::new_secret("").unwrap();
-        db.setup("admin", &hash, &session, "127.0.0.1")
+        let (_, session) = rsim_inventory::new_secret("").unwrap();
+        let admin = db
+            .setup("admin", &hash, &session, "127.0.0.1")
             .await
             .unwrap();
+        let (text, th) = rsim_inventory::new_secret(rsim_inventory::TOKEN_PREFIX).unwrap();
+        let scopes: Vec<String> = rsim_inventory::TOKEN_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        db.create_token(
+            &admin,
+            &rsim_inventory::CreateTokenInput {
+                name: "test",
+                scopes: &scopes,
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
         text
     });
-    AUTH.with(|a| *a.borrow_mut() = Some(Auth::Session(session)));
+    TOKEN.with(|t| *t.borrow_mut() = Some(token));
     let mut h = InventoryHandle::new(Arc::new(db), rt.handle().clone());
     if let Some(k) = key {
         h = h.with_secret_key(rsim_inventory::SecretKey::parse(k).unwrap());
@@ -186,8 +189,7 @@ fn the_history_setting_reads_and_writes_with_its_range() {
         assert_eq!(r.status, 422, "{days}");
     }
     let r = call(&s, "DELETE", "/v1/inventory/collection", None);
-    assert_eq!(r.status, 403);
-    assert_eq!(json(&r)["code"], "forbidden");
+    assert_eq!(r.status, 405);
 }
 
 #[test]
@@ -304,7 +306,7 @@ fn the_inventory_routes_write_with_an_audit_and_resolve_the_devices() {
     );
     assert_eq!(
         call(&s, "POST", "/v1/inventory/devices/r1", None).status,
-        403
+        405
     );
 
     let w = ok(call(&s, "DELETE", "/v1/inventory/devices/r1", None));
@@ -531,7 +533,7 @@ fn collect_now_requests_a_device_or_the_devices_of_a_group() {
     );
     assert_eq!(
         call(&s, "GET", "/v1/inventory/devices/r1/collect", None).status,
-        403
+        405
     );
 }
 
@@ -571,7 +573,7 @@ fn with_shared_db(name: &str) -> Option<(State, Arc<rsim_inventory::Db>, tokio::
         .unwrap();
         text
     });
-    AUTH.with(|a| *a.borrow_mut() = Some(Auth::Token(token)));
+    TOKEN.with(|t| *t.borrow_mut() = Some(token));
     let s = state().with_inventory(InventoryHandle::new(db.clone(), rt.handle().clone()));
     Some((s, db, rt))
 }
@@ -691,7 +693,7 @@ fn the_site_routes_write_a_manual_site_with_an_audit() {
         ("POST", "/v1/inventory/sites/ktw-1"),
     ] {
         let body = (method != "GET").then(|| json!({}));
-        assert_eq!(call(&s, method, path, body).status, 403, "{method} {path}");
+        assert_eq!(call(&s, method, path, body).status, 405, "{method} {path}");
     }
 
     let w = ok(call(&s, "DELETE", "/v1/inventory/sites/ktw-1", None));
@@ -839,7 +841,7 @@ fn a_site_import_is_requested_for_an_infrahub_device() {
     let unknown = call(&s, "POST", "/v1/inventory/devices/r9/import-sites", None);
     assert_eq!(unknown.status, 404);
     assert_eq!(json(&unknown)["code"], "not_found");
-    assert_eq!(call(&s, "GET", path, None).status, 403);
+    assert_eq!(call(&s, "GET", path, None).status, 405);
     assert!(requests().is_empty());
 }
 
@@ -919,7 +921,7 @@ fn the_ignored_device_routes_add_list_and_remove_a_name_with_an_audit() {
         ("GET", "/v1/inventory/ignored-devices/ap-7"),
         ("POST", "/v1/inventory/ignored-devices/ap-7"),
     ] {
-        assert_eq!(call(&s, method, p, None).status, 403, "{method} {p}");
+        assert_eq!(call(&s, method, p, None).status, 405, "{method} {p}");
     }
 
     // A token with only the read scope lists the names and cannot write.
@@ -945,14 +947,14 @@ fn the_ignored_device_routes_add_list_and_remove_a_name_with_an_audit() {
         .unwrap();
         text
     });
-    let writer = AUTH.with(|a| a.replace(Some(Auth::Token(reader))));
+    let writer = TOKEN.with(|t| t.replace(Some(reader)));
     assert_eq!(names(&ok(call(&s, "GET", path, None))).len(), 1);
     for method in ["PUT", "DELETE"] {
         let r = call(&s, method, "/v1/inventory/ignored-devices/cam-2", None);
         assert_eq!(r.status, 403, "{method}");
         assert_eq!(json(&r)["code"], "forbidden");
     }
-    AUTH.with(|a| *a.borrow_mut() = writer);
+    TOKEN.with(|t| *t.borrow_mut() = writer);
 
     let w = ok(call(
         &s,
