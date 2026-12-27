@@ -414,8 +414,7 @@ fn errors_are_problem_objects() {
 
 #[test]
 fn the_store_alias_redirects_to_its_snapshot() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-store");
-    fixture_store::write(&dir);
+    let (_root, dir) = fixture_store::temporary();
     let s = state(Some(dir.display().to_string()));
     let r = get(&s, "/v1/twins/store/tables/devices/rows");
     assert_eq!(r.status, 307);
@@ -846,8 +845,7 @@ fn a_held_run_keeps_its_cold_routes_config_and_masked_sources_through_prune() {
 
 #[test]
 fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-coverage");
-    fixture_store::write(&dir);
+    let (_root, dir) = fixture_store::temporary();
     let s = state(Some(dir.display().to_string()));
     let r = get(&s, "/v1/twins/store/coverage");
     assert_eq!(r.status, 307);
@@ -1603,8 +1601,7 @@ fn a_mode_that_is_not_path_or_set_is_refused() {
 
 #[test]
 fn the_store_alias_keeps_the_query_of_the_request() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-store-query");
-    fixture_store::write(&dir);
+    let (_root, dir) = fixture_store::temporary();
     let s = state(Some(dir.display().to_string()));
     let mut r = req("GET", "/v1/twins/store/tables/devices/rows");
     r.query = vec![

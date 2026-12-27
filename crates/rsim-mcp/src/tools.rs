@@ -1494,15 +1494,11 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn a_scenario_and_a_request_keep_their_sources_while_a_new_run_builds() {
         use rsim_cli::{commands, config, sources, tables};
         use rsim_test_support::fixture_store;
 
-        let id = u64::from_ne_bytes(fixture_store::random());
-        let dir = std::env::temp_dir().join(format!("rsim-mcp-held-{id}"));
-        std::fs::create_dir(&dir).unwrap();
-        fixture_store::write(&dir);
+        let (_root, dir) = fixture_store::temporary();
         let folder = dir.display().to_string();
         let gate = Arc::new(Mutex::new(()));
         let wait = Arc::clone(&gate);
@@ -1567,8 +1563,6 @@ mod tests {
         drop(scenario);
         store.prune(u64::MAX).unwrap();
         assert!(store.read_blob(&hash).is_err());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

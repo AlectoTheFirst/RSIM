@@ -1835,6 +1835,13 @@ async fn a_vendor_change_ends_inheritance_of_sections_and_tables() {
 
     let independent_dir = tempfile::tempdir().unwrap();
     let independent = independent_dir.path().join("data");
+    // Source spans include keyed blob names. Compare the same input under the same keys.
+    let original_keys = data.with_added_extension("snapshot-keys");
+    let control_keys = independent.with_added_extension("snapshot-keys");
+    std::fs::create_dir(&control_keys).unwrap();
+    for file in ["envelope.cms", "private.key"] {
+        std::fs::copy(original_keys.join(file), control_keys.join(file)).unwrap();
+    }
     let mut fresh =
         data_collector(&independent, &t, vec![cluster.clone()]).with_source(source.clone());
     assert_eq!(fresh.run_cycle().await.unwrap().snapshot, Some(0));

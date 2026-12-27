@@ -636,8 +636,7 @@ use rsim_test_support::fixture_store;
 
 #[test]
 fn the_store_topology_answers_a_path_query_and_writes_nothing() {
-    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-store-data");
-    fixture_store::write(&data);
+    let (_root, data) = fixture_store::temporary();
     let dir = empty_dir("store");
     let folder = data.display().to_string();
     let args = json!({

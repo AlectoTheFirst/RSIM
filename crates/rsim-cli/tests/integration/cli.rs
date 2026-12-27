@@ -869,8 +869,7 @@ use rsim_test_support::fixture_store;
 /// 2 runs.
 #[test]
 fn a_path_query_on_a_store_crosses_layer_2_and_the_router() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-store");
-    fixture_store::write(&dir);
+    let (_root, dir) = fixture_store::temporary();
     let topology = format!("store:{}", dir.display());
     let args = path_args(
         &topology,

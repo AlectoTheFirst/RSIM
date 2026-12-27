@@ -86,6 +86,14 @@ fn s(v: &str) -> Cell {
 /// The time of the snapshot of a new store: 2026-11-22 14:05:12 UTC.
 pub const TIME: u64 = 1_795_356_312_000;
 
+/// Keep a fresh store and its sibling key files under one temporary directory.
+pub fn temporary() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    write(&data);
+    (root, data)
+}
+
 /// Writes the collector store in `dir/store` and keeps its keys outside `dir`.
 /// Writes one snapshot at [`TIME`], or at the
 /// second after the newest snapshot of a store that has one.

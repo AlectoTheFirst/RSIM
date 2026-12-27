@@ -13,6 +13,7 @@ rsim-core.workspace = true
 rsim-engine.workspace = true
 rsim-ingest.workspace = true
 rsim-store.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true
