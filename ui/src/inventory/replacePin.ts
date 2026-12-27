@@ -12,21 +12,18 @@ export function showsReplacePin(canReplacePin: boolean, pin: SshPin | undefined)
 }
 
 /** The state of the button "Replace the pin" of a device: busy from a press to the answer. */
-export function useReplacePin(device: string, refuse: Refuse, pin?: SshPin) {
+export function useReplacePin(device: string, refuse: Refuse): { busy: boolean; press: () => Promise<void> } {
   const [busy, setBusy] = useState(false);
-  const [receipt, setReceipt] = useState("");
-  const press = async (reviewed = "") => {
-    if (busy || receipt) return;
+  const press = async () => {
     setBusy(true);
     try {
-      const request = await replacePin(device,pin,reviewed);
-      setReceipt(JSON.stringify(request,null,2));
-      toast(`pin replacement requested for ${device}`);
+      const name = await replacePin(device);
+      toast(`pin replacement requested for ${name}`);
     } catch (e) {
       refuse(problemOf(e));
     } finally {
       setBusy(false);
     }
   };
-  return { busy, press, receipt };
+  return { busy, press };
 }

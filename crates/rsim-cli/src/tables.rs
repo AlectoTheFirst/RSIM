@@ -108,13 +108,11 @@ pub fn parts(t: &Loaded, name: &str) -> Result<Vec<Arc<Frame>>, QueryError> {
         .iter()
         .position(|x| x.name == d.name)
         .expect("a table of the catalog");
-    let frames = t.tables.0[i]
+    Ok(t.tables.0[i]
         .get()
         .and_then(|b| b.as_ref().ok())
         .map(|(_, p)| p.clone())
-        .unwrap_or_default();
-    t.check_source()?;
-    Ok(frames)
+        .unwrap_or_default())
 }
 
 /// A table of a twin: its columns, and for a table of the collected state
@@ -144,14 +142,11 @@ pub fn frame<'a>(t: &'a Loaded, def: &'static TableDef) -> Result<&'a Frame, Que
         .iter()
         .position(|d| d.name == def.name)
         .expect("a table of the catalog");
-    t.check_source()?;
-    let frame = t.tables.0[i]
+    t.tables.0[i]
         .get_or_init(|| build(t, def))
         .as_ref()
         .map(|(f, _)| f)
-        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))?;
-    t.check_source()?;
-    Ok(frame)
+        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))
 }
 
 /// The text by which a prefix sorts in the key order: its family, its
@@ -1287,13 +1282,9 @@ fn search_groups(
     value: &str,
     contains: bool,
     devices: &[String],
-    allowed: &impl Fn(&str) -> bool,
 ) -> Result<Vec<SearchGroup>, QueryError> {
     let mut groups = Vec::new();
     for d in table::TABLES {
-        if !allowed(d.name) {
-            continue;
-        }
         let mut filters = search_filters(d, kind, value, contains);
         for device in devices {
             for f in search_filters(d, SearchKind::Device, device, false) {
@@ -1378,27 +1369,14 @@ fn other_name_devices(t: &Loaded, name: &str) -> Vec<String> {
 /// device of the store snapshot also compares the device columns with the
 /// name of that device.
 pub fn search(topology: &str, t: &Loaded, q: &str) -> Result<SearchOut, QueryError> {
-    search_allowed(topology, t, q, |_| true)
-}
-
-/// Exclude denied sources before resolving aliases, inspecting frames or
-/// choosing the fallback from exact to substring matches.
-pub fn search_allowed(
-    topology: &str,
-    t: &Loaded,
-    q: &str,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<SearchOut, QueryError> {
     let (kind, value) = search_kind(q)?;
     let devices = match kind {
-        SearchKind::Device | SearchKind::Text if allowed("devices") => {
-            other_name_devices(t, &value)
-        }
+        SearchKind::Device | SearchKind::Text => other_name_devices(t, &value),
         _ => Vec::new(),
     };
-    let mut groups = search_groups(t, kind, &value, false, &devices, &allowed)?;
+    let mut groups = search_groups(t, kind, &value, false, &devices)?;
     if groups.is_empty() && matches!(kind, SearchKind::Device | SearchKind::Text) {
-        groups = search_groups(t, kind, &value, true, &devices, &allowed)?;
+        groups = search_groups(t, kind, &value, true, &devices)?;
     }
     Ok(SearchOut {
         rsim_json: VERSION,

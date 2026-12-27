@@ -3,11 +3,23 @@ title: Terminal client
 description: The terminal UI client rsim-tui for rsim-api.
 ---
 
-Run `rsim-tui --profile /run/rsim/client/profile.json` with the same [connection profile](/RSIM/rsim/cli/#connection-profile) as the CLI. Use `--motion on` or `--motion off` for animation and `--scheme light`, `dark`, `darcula` or `mono` for colours.
+`rsim-tui` is the terminal client of `rsim-api`. It reads `RSIM_URL`, `RSIM_TOKEN` and the optional `RSIM_CA_FILE` from an env file or from the environment.
 
-The terminal client uses the authenticated API. Restart it with a current profile after a change of identity. Private transfers expire. Keep terminal recordings and any retained output under the same access restrictions as the query.
+```sh
+cargo run -p rsim-tui -- --env-file <env file>
+```
 
-The Trace form uses connection defaults. An exit marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
+The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
+
+An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
+
+For a local server with no sign-in, set `RSIM_URL` directly:
+
+```sh
+RSIM_URL=http://127.0.0.1:8787 cargo run -p rsim-tui
+```
+
+`--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
 
 ## Tabs
 

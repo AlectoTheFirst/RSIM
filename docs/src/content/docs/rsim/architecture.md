@@ -70,9 +70,11 @@ flowchart LR
   GD -->|"guards"| ES
   ES -->|"TwinBuilder"| TW
   Q --> EX
-    AN --> API["Authenticated rsim API"]
-    SCN -.->|"used by"| API
-    API --> UI["browser UI, rsim-tui, rsim, rsim-mcp"]
+  AN --> CLI["rsim-cli, rsim-mcp"]
+  AN --> API["rsim-api"]
+  SCN -.->|"used by"| CLI
+  SCN -.->|"used by"| API
+  API --> UI["browser UI, rsim-tui"]
 ```
 
 ## Function graph

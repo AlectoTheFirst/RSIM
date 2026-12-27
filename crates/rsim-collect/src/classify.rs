@@ -66,39 +66,6 @@ pub(crate) fn classify_with_reader<E>(
     forced: bool,
     old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<Classified, E> {
-    classify_named(keys, capture, prev, forced, old_bytes, &|_| false)
-}
-
-pub(crate) trait Naming {
-    fn hash(&self, bytes: &[u8]) -> Hash;
-    fn change(
-        &self,
-        spec: &crate::SectionSpec,
-        bytes: &[u8],
-    ) -> Result<Hash, rsim_store::StoreError>;
-}
-
-impl Naming for Keys {
-    fn hash(&self, bytes: &[u8]) -> Hash {
-        Keys::hash(self, bytes)
-    }
-    fn change(
-        &self,
-        spec: &crate::SectionSpec,
-        bytes: &[u8],
-    ) -> Result<Hash, rsim_store::StoreError> {
-        change_hash_kept(self, spec.format, bytes, spec.volatile, spec.keep)
-    }
-}
-
-pub(crate) fn classify_named<E>(
-    keys: &impl Naming,
-    capture: &Capture,
-    prev: Option<&DeviceManifest>,
-    forced: bool,
-    old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
-    revised: &impl Fn(usize) -> bool,
-) -> Result<Classified, E> {
     let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
     let mut out = Classified {
         device: capture.device.clone(),
@@ -116,13 +83,10 @@ pub(crate) fn classify_named<E>(
     for (i, raw) in capture.sections.iter().enumerate() {
         let spec = &raw.spec;
         let old = prev.and_then(|m| m.section(spec.name));
-        let updated = revised(i);
         if raw.absent() {
             let reason = raw.result.as_ref().err().map(|e| e.to_string());
             let entry = match old {
-                Some(o) if !updated && matches!(o.status, SectionStatus::Absent { .. }) => {
-                    o.clone()
-                }
+                Some(o) if matches!(o.status, SectionStatus::Absent { .. }) => o.clone(),
                 _ => {
                     out.changed.insert(spec.class);
                     SectionEntry {
@@ -160,7 +124,6 @@ pub(crate) fn classify_named<E>(
                 rsim_store::transport::WIREGUARD | rsim_store::transport::WIREGUARD_STATS
             ) && o.blob.is_some()
                 && !forced
-                && !updated
                 && (o.change_hash == Some(hash) || spec.class == Class::Volatile)
         };
         // An incomplete extract has a blob for ingestion but no reusable hash.
@@ -170,7 +133,7 @@ pub(crate) fn classify_named<E>(
             .as_ref()
             .map_err(|e| e.to_string())
             .and_then(|b| {
-                keys.change(spec, b)
+                change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
                     .map(|h| (b, h))
                     .map_err(|e| format!("the reply is not valid: {e}"))
             })
@@ -191,7 +154,7 @@ pub(crate) fn classify_named<E>(
                 }
                 let blob = keys.hash(b);
                 if let Some(o) = old.filter(|o| o.blob == Some(blob) && o.change_hash.is_some()) {
-                    if !updated && (!versioned || o.change_hash == Some(h)) {
+                    if !versioned || o.change_hash == Some(h) {
                         return Ok((b, h, Some(blob)));
                     }
                     refresh.push(i);
@@ -216,7 +179,7 @@ pub(crate) fn classify_named<E>(
                     }
                 }
                 if errors.is_empty() {
-                    if partial && !forced && !updated && old.and_then(|o| o.blob) == Some(blob) {
+                    if partial && !forced && old.and_then(|o| o.blob) == Some(blob) {
                         return Ok((b, h, None));
                     }
                     return Ok((b, h, Some(blob)));
@@ -265,7 +228,7 @@ pub(crate) fn classify_named<E>(
                     if old.and_then(|o| o.blob) != Some(blob) {
                         out.blobs.push((i, bytes.clone()));
                     }
-                    if updated || old.and_then(|o| o.change_hash) != Some(hash) {
+                    if old.and_then(|o| o.change_hash) != Some(hash) {
                         out.changed.insert(spec.class);
                     }
                     SectionEntry {
@@ -292,14 +255,6 @@ pub(crate) fn classify_named<E>(
                 .and_then(|m| m.section(raw.spec.name))
                 .is_some_and(|o| o.blob.is_some())
     });
-    refresh.extend(out.sections.iter().enumerate().filter_map(|(i, section)| {
-        (revised(i)
-            && matches!(
-                section.status,
-                SectionStatus::Fresh | SectionStatus::Absent { .. }
-            ))
-        .then_some(i)
-    }));
     let changed_tables: BTreeSet<&str> = out
         .blobs
         .iter()

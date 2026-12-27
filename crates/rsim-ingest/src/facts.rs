@@ -5,9 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::estate::SnapshotReader;
 use rsim_core::SourceSpan;
-use rsim_store::{SectionStatus, Snapshot, StoreError};
+use rsim_store::{SectionStatus, Snapshot, Store, StoreError};
 use serde_json::Value;
 
 use crate::stanza::read_json;
@@ -423,7 +422,7 @@ fn pve_nodes(
 
 /// The facts of each device of a snapshot, by twin device.
 pub fn of_snapshot(
-    store: &dyn SnapshotReader,
+    store: &Store,
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceFacts>, StoreError> {
     let mut out = BTreeMap::new();
