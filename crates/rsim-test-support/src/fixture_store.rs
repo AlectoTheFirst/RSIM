@@ -26,7 +26,9 @@ pub fn keys(dir: &Path) -> Keys {
     let root = dir.with_added_extension("snapshot-keys");
     let sealed = root.join("envelope.cms");
     let private = root.join("private.key");
-    if root.exists() {
+    // The Rust build cache can retain empty fixture directories. If either
+    // file exists, require both so a partial pair still fails to load.
+    if sealed.exists() || private.exists() {
         Keys::load_from(&dir, &sealed, &private).unwrap()
     } else {
         Keys::provision_at(&dir, &sealed, &private).unwrap()
@@ -830,4 +832,17 @@ Vlan    Mac Address       Type        Ports
             .unwrap();
     }
     cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn an_empty_cached_key_directory_can_hold_a_fresh_fixture() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let key_dir = data.with_added_extension("snapshot-keys");
+    std::fs::create_dir(&key_dir).unwrap();
+    let original = keys(&data);
+    assert!(key_dir.join("envelope.cms").is_file());
+    assert!(key_dir.join("private.key").is_file());
+    assert_eq!(keys(&data).hash(b"fixture"), original.hash(b"fixture"));
 }
