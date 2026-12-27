@@ -72,6 +72,7 @@ helm install rsim deploy/helm/rsim -n rsim -f <values file>
 | Value | Content |
 |---|---|
 | `image`, `collector.image` | The images `rsim` and `rsim-collect`, by `digest` or `tag` |
+| `persistence.claimName` | Name of the snapshot volume claim the chart manages. The default is the full instance name with the suffix `-data`. For an upgrade, protect the original claim from pruning and verify the converted store on the new claim before switching. |
 | `snapshotKeys.envelopeSecret`, `snapshotKeys.privateKeySecret` | Separate Secret names. Defaults append `-envelope` and `-private` to the full instance name. The API, collector and demo seed mount `envelope.cms` and `private.key` read-only with mode 0440 and the pod group. |
 | `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets and the secrets of a GitHub source. Keep the key across upgrades. |
 | `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |

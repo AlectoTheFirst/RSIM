@@ -165,7 +165,7 @@ spec:
                 path: private.key
         - name: data
           persistentVolumeClaim:
-            claimName: {{ include "rsim.fullname" . }}-data
+            claimName: {{ include "rsim.dataClaim" . | quote }}
         {{- if .Values.scenarios.enabled }}
         - name: scenarios
           persistentVolumeClaim:

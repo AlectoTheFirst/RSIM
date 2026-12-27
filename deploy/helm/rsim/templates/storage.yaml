@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "rsim.fullname" . }}-data
+  name: {{ include "rsim.dataClaim" . | quote }}
   labels: {{- include "rsim.labels" . | nindent 4 }}
   annotations:
     # The store is the source of each twin: an uninstall keeps it.
