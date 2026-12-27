@@ -104,6 +104,10 @@ impl Keys {
         Hash(*blake3::keyed_hash(&self.hash, bytes).as_bytes())
     }
 
+    pub(crate) fn naming_key(&self) -> &[u8; 32] {
+        &self.hash
+    }
+
     pub(crate) fn encryption_key(&self) -> &[u8; 32] {
         &self.encryption
     }
