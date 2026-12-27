@@ -127,6 +127,106 @@ jobs:
             exit 1
           fi
 
+  snapshot-compatibility:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASELINE: e802138ac9c7eec8926cc419723c03c5aecf53bd
+      TOKIO_WORKER_THREADS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: false
+      - name: Build both collectors and the same store probe
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}"
+          mkdir -p "$CARGO_TARGET_DIR"
+          CARGO_TARGET_DIR=$(realpath "$CARGO_TARGET_DIR")
+          df -h "$CARGO_TARGET_DIR"
+          root=$(mktemp -d "$RUNNER_TEMP/snapshots.XXXXXXXX")
+          echo "SNAPSHOT_RUN=$root" >> "$GITHUB_ENV"
+          echo "TARGET_VOLUME=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          echo "baseline $BASELINE, candidate $(git rev-parse HEAD)"
+          for version in old new; do
+            ref=HEAD
+            if [[ $version == old ]]; then ref=$BASELINE; fi
+            src="$root/$version"
+            git worktree add --detach "$src" "$ref"
+            examples="$src/crates/rsim-store/examples"
+            mkdir -p "$examples"
+            probe="$examples/snapshot_probe.rs"
+            cp .github/snapshot_probe.rs "$probe"
+            echo 'fn load_keys(data: &Path) -> Keys {' >> "$probe"
+            if [[ $version == old ]]; then
+              echo 'Keys::from_hex(&std::fs::read_to_string(data.join("keys")).unwrap()).unwrap()' >> "$probe"
+            else
+              echo 'Keys::load_for(data).unwrap()' >> "$probe"
+            fi
+            echo '}' >> "$probe"
+            (
+              cd "$src"
+              cargo build --locked -p rsim-collect --bin rsim-collect
+              cargo build --locked -p rsim-store --example snapshot_probe
+            )
+            cp "$CARGO_TARGET_DIR/debug/rsim-collect" "$root/collect-$version"
+            cp "$CARGO_TARGET_DIR/debug/examples/snapshot_probe" "$root/probe-$version"
+          done
+      - name: Compare original and restored captures, manifests and rows
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$SNAPSHOT_RUN"
+          ./collect-old --data original seed --demo "$GITHUB_WORKSPACE/demo-global" > /dev/null
+          ./probe-old original digest > expected
+          ./collect-new --data converted convert --from original
+          ./collect-new --data converted verify
+          ./probe-new converted digest > observed
+          cmp expected observed
+          ./probe-old original digest > unchanged
+          cmp expected unchanged
+          mkdir backup
+          cp -a converted/store backup/store
+          cp -a converted.snapshot-keys restored.snapshot-keys
+          ./collect-new --data restored restore --from backup
+          ./collect-new --data restored verify
+          ./probe-new restored digest > recovered
+          cmp expected recovered
+      - name: Compare collection and selective reads on the global demo
+        run: |
+          set -euo pipefail
+          umask 077
+          df -h "$TARGET_VOLUME"
+          if (( $(df -B1 --output=avail "$TARGET_VOLUME" | tail -1) < 20 * 1024**3 )); then
+            echo "::warning::Skipping snapshot measurements below 20 GiB available"
+            exit 0
+          fi
+          cd "$SNAPSHOT_RUN"
+          echo "Dev profile, 2 Tokio workers, 43 devices, 3 cycles, 100 route reads per sample"
+          for trial in 1 2 3; do
+            versions=(old new)
+            if [[ $trial == 2 ]]; then versions=(new old); fi
+            for version in "${versions[@]}"; do
+              data="$SNAPSHOT_RUN/$version-$trial"
+              if [[ $version == new ]]; then ./collect-new --data "$data" init-keys; fi
+              fmt="trial=$trial version=$version elapsed_s=%e peak_KiB=%M"
+              /usr/bin/time -f "seed $fmt" "./collect-$version" --data "$data" seed \
+                --demo "$GITHUB_WORKSPACE/demo-global" > /dev/null
+              /usr/bin/time -f "read $fmt" "./probe-$version" "$data" read
+            done
+          done
+
   sweep-check:
     needs: changes
     if: needs.changes.outputs.code == 'true'
