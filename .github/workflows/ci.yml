@@ -131,7 +131,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       BASELINE: e802138ac9c7eec8926cc419723c03c5aecf53bd
       TOKIO_WORKER_THREADS: "2"
@@ -160,6 +160,11 @@ jobs:
           echo "TARGET_VOLUME=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
           echo "baseline $BASELINE, candidate $(git rev-parse HEAD)"
           for version in old new; do
+            df -h "$CARGO_TARGET_DIR"
+            if (( $(df -B1 --output=avail "$CARGO_TARGET_DIR" | tail -1) < 20 * 1024**3 )); then
+              echo "::error::Release comparison needs 20 GiB available"
+              exit 1
+            fi
             ref=HEAD
             if [[ $version == old ]]; then ref=$BASELINE; fi
             src="$root/$version"
@@ -177,11 +182,11 @@ jobs:
             echo '}' >> "$probe"
             (
               cd "$src"
-              cargo build --locked -p rsim-collect --bin rsim-collect
-              cargo build --locked -p rsim-store --example snapshot_probe
+              cargo build --release --locked -p rsim-collect --bin rsim-collect
+              cargo build --release --locked -p rsim-store --example snapshot_probe
             )
-            cp "$CARGO_TARGET_DIR/debug/rsim-collect" "$root/collect-$version"
-            cp "$CARGO_TARGET_DIR/debug/examples/snapshot_probe" "$root/probe-$version"
+            cp "$CARGO_TARGET_DIR/release/rsim-collect" "$root/collect-$version"
+            cp "$CARGO_TARGET_DIR/release/examples/snapshot_probe" "$root/probe-$version"
           done
       - name: Compare original and restored captures, manifests and rows
         run: |
@@ -213,7 +218,7 @@ jobs:
             exit 0
           fi
           cd "$SNAPSHOT_RUN"
-          echo "Dev profile, 2 Tokio workers, 43 devices, 3 cycles, 100 route reads per sample"
+          echo "Release profile, 2 Tokio workers, 43 devices, 3 cycles, 100 route reads per sample"
           for trial in 1 2 3; do
             versions=(old new)
             if [[ $trial == 2 ]]; then versions=(new old); fi
