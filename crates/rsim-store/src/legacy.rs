@@ -25,9 +25,7 @@ pub(crate) fn keys(source: &Path) -> Result<Keys, StoreError> {
     if text.len() != 130
         || !text.ends_with('\n')
         || text.lines().count() != 2
-        || text
-            .lines()
-            .any(|line| line.len() != 64 || !line.bytes().all(|b| b.is_ascii_hexdigit()))
+        || text.lines().any(|line| line.len() != 64)
     {
         return Err(bad());
     }

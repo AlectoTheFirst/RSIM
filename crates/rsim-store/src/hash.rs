@@ -51,15 +51,18 @@ fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
     if s.len() != 2 * N {
         return Err(bad());
     }
-    let mut out = Vec::with_capacity(N);
-    for i in 0..N {
+    let mut out = [0; N];
+    for (i, byte) in out.iter_mut().enumerate() {
         let pair = s.get(2 * i..2 * i + 2).ok_or_else(bad)?;
-        if pair.bytes().any(|c| c.is_ascii_uppercase()) {
+        if !pair
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
             return Err(bad());
         }
-        out.push(u8::from_str_radix(pair, 16).map_err(|_| bad())?);
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
     }
-    out.try_into().map_err(|_| bad())
+    Ok(out)
 }
 
 /// The store uses independent keys for object names and file encryption.
@@ -123,6 +126,7 @@ mod tests {
         let h = k.hash(b"abc");
         assert_eq!(h.to_string().parse::<Hash>().unwrap(), h);
         assert!("AB".repeat(32).parse::<Hash>().is_err());
+        assert!("+1".repeat(32).parse::<Hash>().is_err());
         assert_ne!(Keys::new([3; 32], [2; 32]).hash(b"abc"), h);
     }
 

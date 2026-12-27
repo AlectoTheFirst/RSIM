@@ -25,6 +25,8 @@ mod error;
 mod hash;
 mod key_files;
 mod legacy;
+#[cfg(test)]
+mod legacy_tests;
 mod manifest;
 mod offline;
 mod prune;

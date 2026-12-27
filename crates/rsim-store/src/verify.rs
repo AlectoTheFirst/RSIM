@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use arrow_array::{Array, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{ChunkReader, Length};
 
@@ -13,7 +14,9 @@ use crate::error::file_id;
 use crate::offline::{require_directory, require_regular};
 use crate::segments::Context;
 use crate::store::{read, table_name};
-use crate::{Hash, SectionStatus, SnapshotManifest, Store, StoreError, TableSchema, table};
+use crate::{
+    Hash, SectionStatus, SnapshotManifest, Store, StoreError, TableRef, TableSchema, table,
+};
 
 fn invalid(path: &Path) -> StoreError {
     StoreError::Integrity(format!("verify {}", file_id(path)))
@@ -51,17 +54,10 @@ fn cycle(name: &str, suffix: &str, path: &Path) -> Result<u64, StoreError> {
 }
 
 fn object_hash(dir: &Path, name: &str) -> Result<Hash, StoreError> {
-    let hash: Hash = name.parse().map_err(|_| invalid(&dir.join(name)))?;
-    if hash.to_string() != name {
-        return Err(invalid(&dir.join(name)));
-    }
-    Ok(hash)
+    name.parse().map_err(|_| invalid(&dir.join(name)))
 }
 
-struct TableFile {
-    version: u32,
-    rows: u64,
-}
+type Ranges = BTreeMap<String, TableRef>;
 
 impl Store {
     /// The caller holds LOCK exclusively or owns an unpublished restore directory.
@@ -70,7 +66,13 @@ impl Store {
         for name in names(root)? {
             let path = root.join(&name);
             match name.as_str() {
-                "HEAD" | "LOCK" | "PUBLISH" => require_regular(&path)?,
+                "HEAD" => require_regular(&path)?,
+                "LOCK" | "PUBLISH" => {
+                    require_regular(&path)?;
+                    if path.metadata().map_err(|e| StoreError::io(&path, e))?.len() != 0 {
+                        return Err(invalid(&path));
+                    }
+                }
                 "snapshots" | "pins" | "devices" | "blobs" | "tables" => require_directory(&path)?,
                 _ => return Err(invalid(&path)),
             }
@@ -156,17 +158,7 @@ impl Store {
             blobs.insert(hash);
         }
 
-        let dir = root.join("tables");
-        let mut tables = BTreeMap::new();
-        for name in names(&dir)? {
-            let folder = dir.join(&name);
-            let schema = table(&name).ok_or_else(|| invalid(&folder))?;
-            for file in files(&folder)? {
-                let number = cycle(&file, ".parquet", &folder.join(&file))?;
-                tables.insert((schema.name, number), self.verify_table(schema, number)?);
-            }
-        }
-
+        let mut tables = BTreeMap::<(&str, u64), Ranges>::new();
         let dir = root.join("devices");
         for name in files(&dir)? {
             let path = dir.join(&name);
@@ -194,27 +186,40 @@ impl Store {
             }
             for (name, rows) in manifest.tables {
                 let schema = table(&name).ok_or_else(|| invalid(&path))?;
-                let file = tables
-                    .get(&(schema.name, rows.cycle))
-                    .ok_or_else(|| invalid(&self.table_path(schema.name, rows.cycle)))?;
-                if rows.cycle > first
-                    || file.version != rows.version
-                    || rows
-                        .first_row
-                        .checked_add(rows.rows)
-                        .is_none_or(|end| end > file.rows)
-                {
+                let ranges = tables.entry((schema.name, rows.cycle)).or_default();
+                if rows.cycle > first || ranges.get(&device).is_some_and(|r| r != &rows) {
                     return Err(invalid(&path));
                 }
+                ranges.insert(device.clone(), rows);
             }
         }
         if let Some(hash) = devices.keys().next() {
             return Err(invalid(&dir.join(hash.to_string())));
         }
+
+        let dir = root.join("tables");
+        for name in names(&dir)? {
+            let folder = dir.join(&name);
+            let schema = table(&name).ok_or_else(|| invalid(&folder))?;
+            for file in files(&folder)? {
+                let number = cycle(&file, ".parquet", &folder.join(&file))?;
+                let ranges = tables.remove(&(schema.name, number)).unwrap_or_default();
+                self.verify_table(schema, number, ranges, &blobs)?;
+            }
+        }
+        if let Some(&(name, cycle)) = tables.keys().next() {
+            return Err(invalid(&self.table_path(name, cycle)));
+        }
         Ok(())
     }
 
-    fn verify_table(&self, schema: &TableSchema, cycle: u64) -> Result<TableFile, StoreError> {
+    fn verify_table(
+        &self,
+        schema: &TableSchema,
+        cycle: u64,
+        ranges: Ranges,
+        blobs: &BTreeSet<Hash>,
+    ) -> Result<(), StoreError> {
         let path = self.table_path(schema.name, cycle);
         let file = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
         let encrypted = EncryptedTable::open(
@@ -236,16 +241,64 @@ impl Store {
             .ok_or_else(|| invalid(&path))?;
         let rows = u64::try_from(reader.metadata().file_metadata().num_rows())
             .map_err(|_| invalid(&path))?;
-        // Imported Parquet pages came from a plaintext store. Decode each
-        // batch before accepting the converted file, even if its footer is valid.
+        // A shared file can outlive some of its devices. Only retained
+        // ranges require their sources, but every batch must decode.
+        let mut end = 0;
+        for r in ranges.values() {
+            if r.version != version
+                || r.first_row < end
+                || r.first_row > rows
+                || r.rows > rows - r.first_row
+            {
+                return Err(invalid(&path));
+            }
+            end = r.first_row + r.rows;
+        }
+        let mut ranges = ranges.into_iter().peekable();
         let mut decoded = 0u64;
         for batch in reader.build().map_err(|_| invalid(&path))? {
-            decoded += batch.map_err(|_| invalid(&path))?.num_rows() as u64;
+            let batch = batch.map_err(|_| invalid(&path))?;
+            let strings = |n| {
+                batch
+                    .column(n)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| invalid(&path))
+            };
+            let (devices, ids) = (strings(0)?, strings(1)?);
+            let mut last_id = None;
+            for i in 0..batch.num_rows() {
+                let index = decoded + i as u64;
+                while ranges
+                    .peek()
+                    .is_some_and(|(_, r)| r.first_row + r.rows <= index)
+                {
+                    ranges.next();
+                }
+                let Some((device, range)) = ranges.peek() else {
+                    break;
+                };
+                if index < range.first_row {
+                    continue;
+                }
+                if devices.is_null(i) || devices.value(i) != device.as_str() || ids.is_null(i) {
+                    return Err(invalid(&path));
+                }
+                let id = ids.value(i);
+                if last_id != Some(id) {
+                    let blob: Hash = id.parse().map_err(|_| invalid(&path))?;
+                    if !blobs.contains(&blob) {
+                        return Err(invalid(&self.blob_path(&blob)));
+                    }
+                    last_id = Some(id);
+                }
+            }
+            decoded += batch.num_rows() as u64;
         }
         if decoded != rows {
             return Err(invalid(&path));
         }
-        Ok(TableFile { version, rows })
+        Ok(())
     }
 }
 

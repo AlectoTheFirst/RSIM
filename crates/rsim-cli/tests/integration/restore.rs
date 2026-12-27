@@ -113,6 +113,12 @@ fn a_cold_restore_preserves_queries_spans_and_rows_of_each_retained_cycle() {
     assert!(restore_store(&archive, &restored).is_err());
     assert!(!restored.exists());
     fs::copy(keys.join("private.key"), recovery.join("private.key")).unwrap();
+    let table = archive.join("store/tables/routes/00000000000000000000.parquet");
+    let sealed = fs::read(&table).unwrap();
+    fs::write(&table, &sealed[..sealed.len() - 1]).unwrap();
+    assert!(restore_store(&archive, &restored).is_err());
+    assert!(!restored.exists());
+    fs::write(&table, sealed).unwrap();
     restore_store(&archive, &restored).unwrap();
     verify_store(&restored).unwrap();
 
