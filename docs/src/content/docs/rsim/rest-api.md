@@ -5,6 +5,8 @@ description: HTTP resources, Streamable HTTP MCP transport, snapshot reloads and
 
 `rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, drafts, GitHub sources, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`, rendered in the [REST API reference](/RSIM/rsim/api-reference/).
 
+Give the server read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) for its store.
+
 ```sh
 cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 ```

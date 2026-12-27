@@ -146,7 +146,7 @@ impl Store {
                 Err(e) => return Err(StoreError::io(&pin, e)),
             }
         }
-        write_replace(&path, &serde_json::to_vec_pretty(m)?)
+        write_replace(&path, &self.seal_snapshot(m)?)
     }
 
     /// [`Store::prune`] with the exclusive lock held.

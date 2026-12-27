@@ -11,7 +11,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
-use crate::blob::{self, Entropy};
+use crate::blob;
+use crate::encrypted_table::EncryptedTable;
+use crate::error::file_id;
+use crate::segments::{Context, SegmentWriter};
 use crate::{
     CHECKPOINT_INTERVAL, CaptureBgp, DeviceManifest, HaSetting, Hash, HostKeyPin, Keys, Row,
     SectionEntry, SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
@@ -122,7 +125,7 @@ fn write_cycle_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     } else {
         Err(StoreError::Conflict(format!(
             "{} exists: another writer wrote the same cycle",
-            path.display()
+            file_id(path)
         )))
     }
 }
@@ -178,7 +181,7 @@ fn write_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
 
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, StoreError> {
     fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => StoreError::NotFound(path.display().to_string()),
+        std::io::ErrorKind::NotFound => StoreError::NotFound(file_id(path)),
         _ => StoreError::io(path, e),
     })
 }
@@ -187,12 +190,45 @@ pub(crate) fn cycle_name(cycle: u64) -> String {
     format!("{cycle:020}")
 }
 
+fn seal_head(keys: &Keys, cycle: Option<u64>) -> Result<Vec<u8>, StoreError> {
+    let bytes = serde_json::to_vec(&(cycle, keys.hash(b"HEAD")))?;
+    Context::new("head", "HEAD").seal(keys.encryption_key(), &bytes)
+}
+
+fn read_head(dir: &Path, keys: &Keys) -> Result<Option<u64>, StoreError> {
+    let bytes = read(&dir.join("HEAD")).map_err(|e| match e {
+        StoreError::NotFound(_) => StoreError::Integrity("missing snapshot HEAD".into()),
+        e => e,
+    })?;
+    let plain = Context::new("head", "HEAD").open(keys.encryption_key(), bytes)?;
+    let (cycle, check): (Option<u64>, Hash) = serde_json::from_slice(&plain)?;
+    if check != keys.hash(b"HEAD") {
+        return Err(StoreError::Integrity("snapshot naming key mismatch".into()));
+    }
+    Ok(cycle)
+}
+
+fn table_name(table: &str, cycle: u64) -> String {
+    format!("{table}/{cycle:020}.parquet")
+}
+
 impl Store {
     /// Opens the store in `dir` and makes its directories if they do not
     /// exist. The store holds a shared lock on the file `LOCK` until it is
     /// dropped. The open waits while a prune holds the exclusive lock.
     pub fn open(dir: impl Into<PathBuf>, keys: Keys) -> Result<Store, StoreError> {
         let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|e| StoreError::io(&dir, e))?;
+        let head = dir.join("HEAD");
+        if fs::read_dir(&dir)
+            .map_err(|e| StoreError::io(&dir, e))?
+            .next()
+            .is_none()
+        {
+            write_once(&head, &seal_head(&keys, None)?)?;
+        }
+        // Authenticate both keys before creating any files in an existing store.
+        read_head(&dir, &keys)?;
         for sub in ["blobs", "devices", "snapshots", "pins"] {
             let p = dir.join(sub);
             fs::create_dir_all(&p).map_err(|e| StoreError::io(&p, e))?;
@@ -225,7 +261,7 @@ impl Store {
         if !p.is_dir() {
             return Err(StoreError::NotFound(format!(
                 "{} is not a store",
-                dir.display()
+                file_id(&dir)
             )));
         }
         Ok(Store {
@@ -265,9 +301,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let path = self.snapshot_path(cycle);
                 open(&path).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        StoreError::NotFound(path.display().to_string())
-                    }
+                    std::io::ErrorKind::NotFound => StoreError::NotFound(file_id(&path)),
                     _ => StoreError::io(&path, e),
                 })
             }
@@ -333,34 +367,40 @@ impl Store {
         self.dir.join("snapshots").join(cycle_name(cycle))
     }
 
+    fn require_writer(&self) -> Result<(), StoreError> {
+        if self.lock.is_none() {
+            return Err(StoreError::Invalid("store is read-only".into()));
+        }
+        Ok(())
+    }
+
     /// Stores the raw bytes of a section, and returns the blob name. Bytes
     /// that the store has already cost no write.
-    pub fn put_blob(&self, plain: &[u8], entropy: &mut dyn Entropy) -> Result<Hash, StoreError> {
+    pub fn put_blob(&self, plain: &[u8]) -> Result<Hash, StoreError> {
+        self.require_writer()?;
         let name = self.keys.hash(plain);
         let path = self.blob_path(&name);
         if !path.exists() {
-            write_once(&path, &blob::encrypt(&self.keys, &name, plain, entropy))?;
+            write_once(&path, &blob::seal(&self.keys, &name, plain)?)?;
         }
         Ok(name)
     }
 
     /// The raw bytes of a blob.
     pub fn read_blob(&self, name: &Hash) -> Result<Vec<u8>, StoreError> {
-        blob::decrypt(&self.keys, name, &read(&self.blob_path(name))?)
+        blob::open(&self.keys, name, read(&self.blob_path(name))?)
     }
 
     /// The number of the newest published snapshot.
     pub fn head(&self) -> Result<Option<u64>, StoreError> {
-        let path = self.dir.join("HEAD");
-        match fs::read_to_string(&path) {
-            Ok(s) => s
-                .trim()
-                .parse()
-                .map(Some)
-                .map_err(|_| StoreError::Invalid(format!("HEAD {s:?} is not a cycle number"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StoreError::io(&path, e)),
-        }
+        read_head(&self.dir, &self.keys)
+    }
+
+    pub(crate) fn seal_snapshot(&self, manifest: &SnapshotManifest) -> Result<Vec<u8>, StoreError> {
+        Context::new("snapshot", &cycle_name(manifest.cycle)).seal(
+            self.keys.encryption_key(),
+            &serde_json::to_vec_pretty(manifest)?,
+        )
     }
 
     /// The newest published snapshot.
@@ -370,7 +410,11 @@ impl Store {
 
     /// The manifest of the snapshot of a cycle.
     pub fn snapshot_manifest(&self, cycle: u64) -> Result<SnapshotManifest, StoreError> {
-        let m: SnapshotManifest = serde_json::from_slice(&read(&self.snapshot_path(cycle))?)?;
+        let bytes = Context::new("snapshot", &cycle_name(cycle)).open(
+            self.keys.encryption_key(),
+            read(&self.snapshot_path(cycle))?,
+        )?;
+        let m: SnapshotManifest = serde_json::from_slice(&bytes)?;
         if m.cycle != cycle {
             return Err(StoreError::Integrity(format!(
                 "snapshot file {cycle} holds cycle {}",
@@ -382,7 +426,11 @@ impl Store {
 
     /// The device manifest with this name.
     pub fn device_manifest(&self, name: &Hash) -> Result<DeviceManifest, StoreError> {
-        let bytes = read(&self.dir.join("devices").join(name.to_string()))?;
+        let id = name.to_string();
+        let bytes = Context::new("device", &id).open(
+            self.keys.encryption_key(),
+            read(&self.dir.join("devices").join(&id))?,
+        )?;
         if self.keys.hash(&bytes) != *name {
             return Err(StoreError::Integrity(format!(
                 "device manifest {name} does not have its name"
@@ -490,6 +538,7 @@ impl Store {
     /// newest snapshot, so each snapshot has its own second; another time
     /// fails with [`StoreError::Invalid`].
     pub fn begin(&self, time: u64) -> Result<Cycle<'_>, StoreError> {
+        self.require_writer()?;
         let base = self.latest()?;
         if let Some(b) = base
             .as_ref()
@@ -588,7 +637,13 @@ impl Store {
     ) -> Result<RecordBatch, StoreError> {
         let path = self.table_path(table.name, cycle);
         let file = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+        let encrypted = EncryptedTable::open(
+            file,
+            self.keys.encryption_key(),
+            Context::new("table", &table_name(table.name, cycle)),
+        )
+        .map_err(|e| StoreError::io(&path, e))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(encrypted)?.build()?;
         let schema =
             table
                 .arrow_schema_of_version(version)
@@ -606,7 +661,7 @@ impl Store {
         {
             return Err(StoreError::Integrity(format!(
                 "{} has a schema that is not the schema of version {}",
-                path.display(),
+                file_id(&path),
                 version
             )));
         }
@@ -644,7 +699,7 @@ impl<'a> Cycle<'a> {
     ) -> Result<(), StoreError> {
         for (name, parts) in &update.tables {
             let schema = crate::table(name)
-                .ok_or_else(|| StoreError::Invalid(format!("no table {name}")))?;
+                .ok_or_else(|| StoreError::Invalid("unknown table in device update".into()))?;
             for (_, rows) in parts {
                 schema.check(rows)?;
             }
@@ -757,11 +812,20 @@ impl<'a> Cycle<'a> {
                 .set_compression(Compression::SNAPPY)
                 .set_created_by("rsim-store".to_string())
                 .build();
-            let mut buf = Vec::new();
-            let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))?;
+            let path = store.table_path(t.name, self.cycle);
+            let output = SegmentWriter::new(
+                Vec::new(),
+                store.keys.encryption_key(),
+                Context::new("table", &table_name(t.name, self.cycle)),
+            )
+            .map_err(|e| StoreError::io(&path, e))?;
+            let mut w = ArrowWriter::try_new(output, batch.schema(), Some(props))?;
             w.write(&batch)?;
-            w.close()?;
-            table_files.push((store.table_path(t.name, self.cycle), buf));
+            let encrypted = w
+                .into_inner()?
+                .finish()
+                .map_err(|e| StoreError::io(&path, e))?;
+            table_files.push((path, encrypted));
         }
 
         let changed: BTreeMap<String, DeviceManifest> = manifests
@@ -780,7 +844,14 @@ impl<'a> Cycle<'a> {
         for (d, m) in &changed {
             let bytes = serde_json::to_vec_pretty(m)?;
             let name = store.keys.hash(&bytes);
-            files.push((store.dir.join("devices").join(name.to_string()), bytes));
+            let id = name.to_string();
+            let path = store.dir.join("devices").join(&id);
+            if !path.try_exists().map_err(|e| StoreError::io(&path, e))? {
+                files.push((
+                    path,
+                    Context::new("device", &id).seal(store.keys.encryption_key(), &bytes)?,
+                ));
+            }
             names.insert(d.clone(), name);
         }
         write_all_once(&files)?;
@@ -817,7 +888,7 @@ impl<'a> Cycle<'a> {
         };
         write_cycle_file(
             &store.snapshot_path(self.cycle),
-            &serde_json::to_vec_pretty(&manifest)?,
+            &store.seal_snapshot(&manifest)?,
         )?;
         Ok(Some(Prepared {
             store,
@@ -854,7 +925,7 @@ impl Prepared<'_> {
         }
         write_replace(
             &self.store.dir.join("HEAD"),
-            format!("{}\n", self.snapshot.manifest.cycle).as_bytes(),
+            &seal_head(self.store.keys(), Some(self.snapshot.manifest.cycle))?,
         )?;
         Ok(self.snapshot)
     }

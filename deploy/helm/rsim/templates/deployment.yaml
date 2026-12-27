@@ -1,4 +1,9 @@
 {{- include "rsim.validate" . -}}
+{{- $envelope := default (printf "%s-envelope" (include "rsim.fullname" .)) .Values.snapshotKeys.envelopeSecret -}}
+{{- $private := default (printf "%s-private" (include "rsim.fullname" .)) .Values.snapshotKeys.privateKeySecret -}}
+{{- if eq $envelope $private -}}
+{{- fail "The snapshot envelope and private key need separate Secrets." -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,9 +56,11 @@ spec:
             - --demo
             - /usr/share/rsim/{{ .Values.demo.estate }}
             - --if-empty
+          env: {{- include "rsim.storeEnv" . | nindent 12 }}
           securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
           resources: {{- toYaml .Values.demo.resources | nindent 12 }}
           volumeMounts:
+            {{- include "rsim.storeKeyMounts" . | nindent 12 }}
             - name: data
               mountPath: /data
         {{- end }}
@@ -82,7 +89,9 @@ spec:
             - --trusted-proxy
             - {{ . | quote }}
             {{- end }}
-          env: {{- include "rsim.databaseEnv" . | nindent 12 }}
+          env:
+            {{- include "rsim.databaseEnv" . | nindent 12 }}
+            {{- include "rsim.storeEnv" . | nindent 12 }}
           ports:
             - name: http
               containerPort: 8787
@@ -95,6 +104,7 @@ spec:
           securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
           resources: {{- toYaml .Values.api.resources | nindent 12 }}
           volumeMounts:
+            {{- include "rsim.storeKeyMounts" . | nindent 12 }}
             - name: data
               mountPath: /data
               readOnly: true
@@ -123,10 +133,13 @@ spec:
             {{- if .Values.collector.strictPins }}
             - --strict-pins
             {{- end }}
-          env: {{- include "rsim.databaseEnv" . | nindent 12 }}
+          env:
+            {{- include "rsim.databaseEnv" . | nindent 12 }}
+            {{- include "rsim.storeEnv" . | nindent 12 }}
           securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
           resources: {{- toYaml .Values.collector.resources | nindent 12 }}
           volumeMounts:
+            {{- include "rsim.storeKeyMounts" . | nindent 12 }}
             - name: data
               mountPath: /data
             {{- if .Values.collector.envSecret }}
@@ -136,6 +149,20 @@ spec:
             {{- end }}
         {{- end }}
       volumes:
+        - name: snapshot-envelope
+          secret:
+            secretName: {{ $envelope | quote }}
+            defaultMode: 0440
+            items:
+              - key: envelope.cms
+                path: envelope.cms
+        - name: snapshot-private
+          secret:
+            secretName: {{ $private | quote }}
+            defaultMode: 0440
+            items:
+              - key: private.key
+                path: private.key
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "rsim.fullname" . }}-data

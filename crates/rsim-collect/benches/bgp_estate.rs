@@ -21,7 +21,6 @@ mod measurement;
 #[path = "bgp_estate/staged.rs"]
 mod staged;
 
-use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +28,7 @@ use rsim_cli::commands::{self, Loaded};
 use rsim_cli::{args, claims, impact, text};
 use rsim_contract::claim::{ClaimArgs, ClaimResult};
 use rsim_ingest::scenario::Layer;
-use rsim_store::{Keys, Store};
+use rsim_store::Store;
 use serde_json::json;
 
 fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
@@ -51,17 +50,7 @@ fn seed(folder: &Path, generated: Option<&combined::Estate>, global: bool) {
                 .join("../..")
                 .join(name)
         });
-    let mut keys = tempfile::NamedTempFile::new_in(folder).unwrap();
-    let mut bytes = [0; 32];
-    for _ in 0..2 {
-        getrandom::fill(&mut bytes).unwrap();
-        for b in bytes {
-            write!(keys, "{b:02x}").unwrap();
-        }
-        writeln!(keys).unwrap();
-    }
-    keys.persist_noclobber(folder.join("keys")).unwrap();
-    let keys = Keys::from_hex(&std::fs::read_to_string(folder.join("keys")).unwrap()).unwrap();
+    let keys = rsim_test_support::fixture_store::keys(folder);
     let store = Store::open(folder.join("store"), keys).unwrap();
     if let Some(estate) = generated {
         return estate.seed(store);
@@ -209,12 +198,13 @@ fn main() {
         return staged::run(Path::new(&output), stage.to_str().unwrap(), &estate);
     }
     let tmp = tempfile::tempdir().unwrap();
-    let folder = tmp.path().to_str().unwrap();
+    let data = tmp.path().join("data");
+    let folder = data.to_str().unwrap();
     let topology = format!("{}{folder}", commands::STORE_PREFIX);
     let generated = combined::Estate::from_env();
     let global = std::env::var("RSIM_ESTATE_GLOBAL").as_deref() == Ok("1");
     assert!(!global || generated.is_none(), "choose one estate");
-    phase("seed", || seed(tmp.path(), generated.as_ref(), global));
+    phase("seed", || seed(&data, generated.as_ref(), global));
     let base = phase("base", || commands::load_store(folder).unwrap());
     if global {
         global::check(folder, &topology, &base);

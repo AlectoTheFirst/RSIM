@@ -41,6 +41,22 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{ include "rsim.fullname" . }}-postgres
 {{- end -}}
 
+{{- define "rsim.storeEnv" -}}
+- name: RSIM_STORE_ENVELOPE
+  value: /run/rsim-envelope/envelope.cms
+- name: RSIM_STORE_PRIVATE_KEY
+  value: /run/rsim-private/private.key
+{{- end -}}
+
+{{- define "rsim.storeKeyMounts" -}}
+- name: snapshot-envelope
+  mountPath: /run/rsim-envelope
+  readOnly: true
+- name: snapshot-private
+  mountPath: /run/rsim-private
+  readOnly: true
+{{- end -}}
+
 {{/* The environment of the inventory database URL. */}}
 {{- define "rsim.databaseEnv" -}}
 - name: RSIM_DB_PASSWORD

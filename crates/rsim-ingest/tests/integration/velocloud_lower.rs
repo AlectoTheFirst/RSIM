@@ -2225,7 +2225,7 @@ fn an_alternate_wan_address_forwards_only_the_published_service() {
 fn a_failed_enterprise_read_keeps_its_edges_and_gives_unknown() {
     use rsim_ingest::collected::RouteRow;
     use rsim_store::{Class, DeviceUpdate, Format, Keys, SectionEntry, SectionStatus, Store};
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir =
         std::env::temp_dir().join(format!("rsim-enterprise-{}", u64::from_le_bytes(random())));
     let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
@@ -2240,9 +2240,7 @@ fn a_failed_enterprise_read_keeps_its_edges_and_gives_unknown() {
     let entries: Vec<_> = m
         .iter()
         .map(|(name, v)| {
-            let hash = store
-                .put_blob(&serde_json::to_vec(v).unwrap(), &mut Os)
-                .unwrap();
+            let hash = store.put_blob(&serde_json::to_vec(v).unwrap()).unwrap();
             SectionEntry {
                 name: name.clone(),
                 command: name.clone(),

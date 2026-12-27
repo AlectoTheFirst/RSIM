@@ -306,14 +306,7 @@ fn the_impact_route_compares_a_twin_with_layers_to_its_base() {
 fn seed_demo(root: &Path) {
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let keys = format!(
-        "{}\n{}\n",
-        hex(fixture_store::random()),
-        hex(fixture_store::random())
-    );
-    std::fs::write(data.join("keys"), &keys).unwrap();
-    let keys = rsim_store::Keys::from_hex(&keys).unwrap();
+    let keys = fixture_store::keys(&data);
     let store = rsim_store::Store::open(data.join("store"), keys).unwrap();
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
     tokio::runtime::Builder::new_current_thread()

@@ -268,13 +268,11 @@ fn an_old_version_section_keeps_the_identity_facts() {
     use rsim_store::{
         Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
     };
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir = std::env::temp_dir().join(format!("rsim-identity-{}", u64::from_le_bytes(random())));
     let pair = (random(), random());
     let store = Store::open(&dir, Keys::new(pair.0, pair.1)).unwrap();
-    let blob = store
-        .put_blob(&fixture("vyos/version.txt"), &mut Os)
-        .unwrap();
+    let blob = store.put_blob(&fixture("vyos/version.txt")).unwrap();
     for cycle in 1..=3 {
         let mut writer = store.begin(cycle * 1000).unwrap();
         let old = cycle == 2;
@@ -326,12 +324,12 @@ fn a_reader_open_during_collection_uses_only_the_current_configuration() {
     use rsim_store::{
         Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
     };
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir = std::env::temp_dir().join(format!("rsim-current-{}", u64::from_le_bytes(random())));
     let pair = (random(), random());
     let store = Store::open(&dir, Keys::new(pair.0, pair.1)).unwrap();
     let config = br#"{"system":{"host-name":"r1"},"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}}}"#;
-    let blob = store.put_blob(config, &mut Os).unwrap();
+    let blob = store.put_blob(config).unwrap();
     let reader = Store::open_read(&dir, Keys::new(pair.0, pair.1)).unwrap();
     for cycle in 1..=3 {
         let old = cycle == 2;

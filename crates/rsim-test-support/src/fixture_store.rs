@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rsim_store::{
-    Cell, Class, DeviceUpdate, Entropy, Format, Hash, Keys, Row, SectionEntry, SectionStatus, Store,
+    Cell, Class, DeviceUpdate, Format, Hash, Keys, Row, SectionEntry, SectionStatus, Store,
 };
 
 use crate::triangle;
@@ -18,30 +18,45 @@ pub fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// Random keys and nonces from the operating system.
-pub struct Os;
-
-impl Entropy for Os {
-    fn key(&mut self) -> [u8; 32] {
-        random()
-    }
-    fn nonce(&mut self) -> [u8; 24] {
-        random()
+/// Use the same external files as local clients, independent of the test runner's environment.
+#[allow(clippy::disallowed_methods)]
+pub fn keys(dir: &Path) -> Keys {
+    std::fs::create_dir_all(dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let root = dir.with_added_extension("snapshot-keys");
+    let sealed = root.join("envelope.cms");
+    let private = root.join("private.key");
+    if root.exists() {
+        Keys::load_from(&dir, &sealed, &private).unwrap()
+    } else {
+        Keys::provision_at(&dir, &sealed, &private).unwrap()
     }
 }
 
-/// The keys of the data folder: those of its file `keys`, else new random
-/// keys, which the file then holds.
+/// Publish a valid snapshot referencing a missing device manifest for reload tests.
 #[allow(clippy::disallowed_methods)]
-fn keys(dir: &Path) -> Keys {
-    let path = dir.join("keys");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        return Keys::from_hex(&text).unwrap();
-    }
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let text = format!("{}\n{}\n", hex(&random::<32>()), hex(&random::<32>()));
-    std::fs::write(&path, &text).unwrap();
-    Keys::from_hex(&text).unwrap()
+pub fn write_broken_snapshot(dir: &Path) -> u64 {
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let time = (store.head_manifest().unwrap().unwrap().time / 1000 + 1) * 1000;
+    let mut cycle = store.begin(time).unwrap();
+    cycle
+        .add(DeviceUpdate {
+            device: "r9".into(),
+            vendor: "vyos".into(),
+            collected_at: time,
+            sections: Vec::new(),
+            tables: BTreeMap::new(),
+            management_address: None,
+            ssh_host_key: None,
+            other_names: Vec::new(),
+            ha: rsim_store::HaSetting::None,
+        })
+        .unwrap();
+    let prepared = cycle.prepare().unwrap().unwrap();
+    let id = prepared.snapshot().manifest.devices["r9"];
+    std::fs::remove_file(store.dir().join("devices").join(id.to_string())).unwrap();
+    prepared.publish().unwrap();
+    time
 }
 
 fn fixture(rel: &str) -> Vec<u8> {
@@ -71,8 +86,16 @@ fn s(v: &str) -> Cell {
 /// The time of the snapshot of a new store: 2026-11-22 14:05:12 UTC.
 pub const TIME: u64 = 1_795_356_312_000;
 
-/// Writes the data folder of `rsim-collect` in `dir`: the store keys in
-/// `keys` and the store in `store`, with one snapshot at [`TIME`], or at the
+/// Keep a fresh store and its sibling key files under one temporary directory.
+pub fn temporary() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    write(&data);
+    (root, data)
+}
+
+/// Writes the collector store in `dir/store` and keeps its keys outside `dir`.
+/// Writes one snapshot at [`TIME`], or at the
 /// second after the newest snapshot of a store that has one.
 #[allow(dead_code)]
 pub fn write(dir: &Path) {
@@ -91,8 +114,7 @@ pub fn write_l2(dir: &Path) {
 fn write_with(dir: &Path, l2: bool) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
-    let mut e = Os;
-    let mut put = |b: &[u8]| store.put_blob(b, &mut e).unwrap();
+    let put = |b: &[u8]| store.put_blob(b).unwrap();
 
     let config = put(&fixture("vyos/r1-config.json"));
     let routes = put(b"routes");
@@ -334,7 +356,6 @@ fn triangle_updates(
     change: Option<(&str, &str)>,
     lldp_name: Option<(&str, bool)>,
 ) -> Vec<DeviceUpdate> {
-    let mut e = Os;
     let opt = |v: &Option<String>| v.as_deref().map_or(Cell::Null, s);
     let mut updates = Vec::new();
     for mut d in triangle::devices(false) {
@@ -352,7 +373,7 @@ fn triangle_updates(
                 other_names.push(name.to_string());
             }
         }
-        let mut put = |b: &[u8]| store.put_blob(b, &mut e).unwrap();
+        let put = |b: &[u8]| store.put_blob(b).unwrap();
         let config = put(d.config.as_bytes());
         let lldp = put(d.lldp.as_bytes());
         let routes = put(format!("{}/routes", d.name).as_bytes());
@@ -439,12 +460,12 @@ pub fn write_triangle_unread(dir: &Path) {
     config.push_str(
         "ip access-list CLIENT-IN\n  10 deny tcp addrgroup OFFICE any\n  20 permit ip any any\n",
     );
-    let blob = store.put_blob(config.as_bytes(), &mut Os).unwrap();
+    let blob = store.put_blob(config.as_bytes()).unwrap();
     let section = r1.sections.iter_mut().find(|s| s.name == "config").unwrap();
     section.change_hash = Some(blob);
     section.blob = Some(blob);
     let invalid = store
-        .put_blob(br#"{"detail":"PRIVATE-PARSER-MARKER"}"#, &mut Os)
+        .put_blob(br#"{"detail":"PRIVATE-PARSER-MARKER"}"#)
         .unwrap();
     r1.sections
         .push(entry("vlans", invalid, Class::Observation));
@@ -552,7 +573,7 @@ pub fn write_sweep_links(dir: &Path) {
             60 + n
         ));
         let members = store
-            .put_blob(b"10 Po10(RU) Eth LACP Eth1/4(P) Eth1/5(P)\n", &mut Os)
+            .put_blob(b"10 Po10(RU) Eth LACP Eth1/4(P) Eth1/5(P)\n")
             .unwrap();
         d.sections.push(SectionEntry {
             format: Format::Text,
@@ -621,7 +642,7 @@ pub fn write_sweep_links(dir: &Path) {
         lldp.push_str("]}}");
         for (name, data) in [("config", config), ("lldp", lldp)] {
             let row = d.sections.iter_mut().find(|s| s.name == name).unwrap();
-            let blob = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            let blob = store.put_blob(data.as_bytes()).unwrap();
             row.blob = Some(blob);
             row.change_hash = Some(blob);
         }
@@ -638,7 +659,7 @@ pub fn write_sweep_links(dir: &Path) {
 pub fn write_xr_without_rib(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
-    let config = store.put_blob(b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n", &mut Os).unwrap();
+    let config = store.put_blob(b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n").unwrap();
     let mut c = store.begin(TIME).unwrap();
     c.add(DeviceUpdate {
         device: "pe1".into(),
@@ -782,7 +803,7 @@ Vlan    Mac Address       Type        Ports
         ]
         .into_iter()
         .map(|(name, data)| {
-            let hash = store.put_blob(data.as_bytes(), &mut Os).unwrap();
+            let hash = store.put_blob(data.as_bytes()).unwrap();
             let class = if name == "config" {
                 Class::Configuration
             } else {

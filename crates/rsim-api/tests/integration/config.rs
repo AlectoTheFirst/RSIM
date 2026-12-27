@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rsim_api::auth::Prefix;
 use rsim_api::handler::{Request, Response, Settings, State, handle};
 use rsim_api::inventory::InventoryHandle;
-use rsim_store::{Class, DeviceUpdate, Format, Keys, SectionEntry, SectionStatus, Store};
+use rsim_store::{Class, DeviceUpdate, Format, SectionEntry, SectionStatus, Store};
 use serde_json::{Value, json};
 
 use rsim_test_support::fixture_store;
@@ -91,7 +91,7 @@ fn fixture_dir(name: &str) -> PathBuf {
 
 #[allow(clippy::disallowed_methods)]
 fn open(dir: &Path) -> Store {
-    let keys = Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap()).unwrap();
+    let keys = fixture_store::keys(dir);
     Store::open_read(dir.join("store"), keys).unwrap()
 }
 
@@ -168,15 +168,8 @@ fn pages(
 fn one_device_store(dir: &Path, device: &str, vendor: &str, format: Format, bytes: &[u8]) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let (hash, wrap) = ([7u8; 32], fixture_store::random());
-    std::fs::write(
-        dir.join("keys"),
-        format!("{}\n{}\n", hex(&hash), hex(&wrap)),
-    )
-    .unwrap();
-    let store = Store::open(dir.join("store"), Keys::new(hash, wrap)).unwrap();
-    let blob = store.put_blob(bytes, &mut fixture_store::Os).unwrap();
+    let store = Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
+    let blob = store.put_blob(bytes).unwrap();
     let mut c = store.begin(1).unwrap();
     c.add(DeviceUpdate {
         device: device.into(),

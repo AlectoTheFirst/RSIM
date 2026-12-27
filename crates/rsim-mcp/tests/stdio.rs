@@ -636,8 +636,7 @@ use rsim_test_support::fixture_store;
 
 #[test]
 fn the_store_topology_answers_a_path_query_and_writes_nothing() {
-    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-store-data");
-    fixture_store::write(&data);
+    let (_root, data) = fixture_store::temporary();
     let dir = empty_dir("store");
     let folder = data.display().to_string();
     let args = json!({
@@ -844,7 +843,7 @@ fn sweep_previews_and_refuses_before_execution_over_stdio() {
 fn a_failed_initial_store_build_has_no_served_snapshot_over_stdio() {
     let dir = empty_dir("first-build-error");
     let data = triangle_data("first-build-error");
-    write_broken_snapshot(&data);
+    fixture_store::write_broken_snapshot(&data);
     let r = session_with(
         &dir,
         &["--store", &data.display().to_string()],
@@ -1657,34 +1656,7 @@ impl Live {
 
 #[allow(clippy::disallowed_methods)]
 fn open_store(dir: &Path) -> rsim_store::Store {
-    let keys = std::fs::read_to_string(dir.join("keys")).unwrap();
-    rsim_store::Store::open(
-        dir.join("store"),
-        rsim_store::Keys::from_hex(&keys).unwrap(),
-    )
-    .unwrap()
-}
-
-/// Makes the newest snapshot of the store in `dir` a snapshot of the next
-/// second that names a device manifest that the store does not have, and
-/// gives its name.
-#[allow(clippy::disallowed_methods)]
-fn write_broken_snapshot(dir: &Path) -> String {
-    let store = open_store(dir);
-    let mut m = store.head_manifest().unwrap().unwrap();
-    m.parent = Some(m.cycle);
-    m.cycle += 7;
-    m.time = (m.time / 1000 + 1) * 1000;
-    m.checkpoint = false;
-    m.removed.clear();
-    m.devices = [("r9".to_string(), "0".repeat(64).parse().unwrap())].into();
-    std::fs::write(
-        dir.join("store/snapshots").join(format!("{:020}", m.cycle)),
-        serde_json::to_vec(&m).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(dir.join("store/HEAD"), format!("{}\n", m.cycle)).unwrap();
-    rsim_contract::twin::snapshot_name(m.time)
+    rsim_store::Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap()
 }
 
 /// A fresh data folder with the triangle store, below the temporary folder
@@ -1741,7 +1713,7 @@ fn the_agent_knows_which_snapshot_answered_after_a_build_failure() {
     assert_eq!(current.newest.as_ref(), Some(&current.served));
     assert_eq!(current.reload_error, None);
 
-    let broken = write_broken_snapshot(&data);
+    let broken = rsim_contract::twin::snapshot_name(fixture_store::write_broken_snapshot(&data));
     let started = list();
     assert!(!started.is_error);
     assert_eq!(started.freshness.unwrap().served, current.served);
@@ -1908,7 +1880,7 @@ fn a_snapshot_that_does_not_build_keeps_the_current_twin_and_gives_reload_error(
     let first = s.store_twin();
     assert_eq!(tools.twin("store").unwrap().identity.id, first);
 
-    let broken = write_broken_snapshot(&data);
+    let broken = rsim_contract::twin::snapshot_name(fixture_store::write_broken_snapshot(&data));
     assert_eq!(s.store_twin(), first);
     let line = s.wait_for_log(&broken);
     assert!(line.contains("does not build"), "{line}");

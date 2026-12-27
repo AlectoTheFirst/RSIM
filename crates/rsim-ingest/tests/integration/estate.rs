@@ -4585,7 +4585,7 @@ fn an_unavailable_inventory_retains_only_previously_observed_devices() {
     use rsim_store::{
         Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
     };
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir = std::env::temp_dir().join(format!("rsim-inventory-{}", u64::from_le_bytes(random())));
     let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
     let devices: [(&str,&str,&[u8],&str,&str);3]=[
@@ -4603,20 +4603,14 @@ fn an_unavailable_inventory_retains_only_previously_observed_devices() {
                         error: "not reached".into(),
                     },
                 ),
-                2 => (
-                    Some(store.put_blob(data, &mut Os).unwrap()),
-                    SectionStatus::Fresh,
-                ),
+                2 => (Some(store.put_blob(data).unwrap()), SectionStatus::Fresh),
                 3 | 4 => (
-                    Some(store.put_blob(data, &mut Os).unwrap()),
+                    Some(store.put_blob(data).unwrap()),
                     SectionStatus::Old {
                         error: format!("read failed in cycle {cycle}"),
                     },
                 ),
-                _ => (
-                    Some(store.put_blob(b"[]", &mut Os).unwrap()),
-                    SectionStatus::Fresh,
-                ),
+                _ => (Some(store.put_blob(b"[]").unwrap()), SectionStatus::Fresh),
             };
             writer
                 .add(DeviceUpdate {
@@ -4908,11 +4902,11 @@ fn failed_router(vendor: &str, old: Option<&[u8]>) -> Vec<Input> {
     use rsim_store::{
         Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
     };
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir = std::env::temp_dir().join(format!("rsim-wan-{}", u64::from_le_bytes(random())));
     let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
     let mut writer = store.begin(1000).unwrap();
-    let blob = old.map(|b| store.put_blob(b, &mut Os).unwrap());
+    let blob = old.map(|b| store.put_blob(b).unwrap());
     let error = "private device failure text".to_string();
     writer
         .add(DeviceUpdate {
@@ -5031,17 +5025,17 @@ fn an_old_dhcp_address_blocks_only_its_gateway_until_the_next_lease() {
     use rsim_store::{
         Cell, Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
     };
-    use rsim_test_support::fixture_store::{Os, random};
+    use rsim_test_support::fixture_store::random;
     let dir = std::env::temp_dir().join(format!("rsim-lease-{}", u64::from_le_bytes(random())));
     let store = Store::open(&dir, Keys::new(random(), random())).unwrap();
-    let config=store.put_blob(br#"{"system":{"host-name":"d"},"interfaces":{"ethernet":{"eth0":{"address":"dhcp"}}}}"#,&mut Os).unwrap();
+    let config=store.put_blob(br#"{"system":{"host-name":"d"},"interfaces":{"ethernet":{"eth0":{"address":"dhcp"}}}}"#).unwrap();
     for cycle in 1..=3 {
         let address = if cycle == 3 {
             "203.0.113.145/25"
         } else {
             "203.0.113.140/25"
         };
-        let blob = store.put_blob(address.as_bytes(), &mut Os).unwrap();
+        let blob = store.put_blob(address.as_bytes()).unwrap();
         let lease = vec![Cell::Str("eth0".into()), Cell::Str(address.into())];
         let mut writer = store.begin(cycle * 1000).unwrap();
         writer

@@ -2852,7 +2852,7 @@ mod twin {
         use rsim_store::{
             Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
         };
-        use rsim_test_support::fixture_store::{Os, random};
+        use rsim_test_support::fixture_store::random;
         use serde_json::json;
         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("vyos-prefix-{}", u64::from_le_bytes(random())));
@@ -2890,7 +2890,7 @@ mod twin {
             }
             let time = (i as u64 + 1) * 1000;
             let put = |name: &str, data: &[u8], class, format| {
-                let blob = store.put_blob(data, &mut Os).unwrap();
+                let blob = store.put_blob(data).unwrap();
                 SectionEntry {
                     name: name.into(),
                     command: name.into(),

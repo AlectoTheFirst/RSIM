@@ -395,7 +395,7 @@ impl TableSchema {
                 ) || (c.nullable && *v == Cell::Null);
                 if !ok {
                     return Err(StoreError::Invalid(format!(
-                        "row {i} of {}: {v:?} is not valid for column {}",
+                        "row {i} of {}: invalid value for column {}",
                         self.name, c.name
                     )));
                 }
@@ -508,5 +508,18 @@ mod tests {
                 .check(&[vec![Cell::Str("eth0".into())]])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn invalid_cell_omits_its_value() {
+        let marker = "synthetic-credential";
+        let row = vec![
+            Cell::Str("eth0".into()),
+            Cell::Str(marker.into()),
+            Cell::Null,
+        ];
+        let error = LINK_SPEEDS.check(&[row]).unwrap_err();
+        assert!(error.to_string().contains("row 0"));
+        assert!(!format!("{error:?}").contains(marker));
     }
 }

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use rsim_api::handler::{Request, Response, Settings, State, handle};
-use rsim_store::{Class, DeviceUpdate, Format, Keys, SectionEntry, SectionStatus, Store};
+use rsim_store::{Class, DeviceUpdate, Format, SectionEntry, SectionStatus, Store};
 use serde_json::{Value, json};
 
 use rsim_test_support::fixture_store;
@@ -64,7 +64,7 @@ fn twin(s: &State) -> String {
 /// The file name of a section of the newest snapshot of a data folder.
 #[allow(clippy::disallowed_methods)]
 fn file_of(dir: &Path, device: &str, section: &str) -> String {
-    let keys = Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap()).unwrap();
+    let keys = fixture_store::keys(dir);
     let store = Store::open_read(dir.join("store"), keys).unwrap();
     let snap = store.latest().unwrap().unwrap();
     let blob = snap.devices[device].section(section).unwrap().blob.unwrap();
@@ -280,7 +280,7 @@ fn conflicting_neighbours_block_the_routed_link_in_the_table_and_topology() {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-arp-{conflict}"));
         let _ = std::fs::remove_dir_all(&dir);
         fixture_store::write_triangle(&dir);
-        let keys = Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap()).unwrap();
+        let keys = fixture_store::keys(&dir);
         let store = Store::open(dir.join("store"), keys).unwrap();
         let mut base = store.latest().unwrap().unwrap();
         let time = fixture_store::TIME + 1000;
@@ -305,9 +305,7 @@ fn conflicting_neighbours_block_the_routed_link_in_the_table_and_topology() {
                     );
                 }
             }
-            let hash = store
-                .put_blob(doc.to_string().as_bytes(), &mut fixture_store::Os)
-                .unwrap();
+            let hash = store.put_blob(doc.to_string().as_bytes()).unwrap();
             lldp.blob = Some(hash);
             lldp.change_hash = Some(hash);
             lldp.collected_at = Some(time);
@@ -353,9 +351,7 @@ fn the_links_table_keeps_each_vpc_members_neighbour_rows_separate() {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-vpc-{member}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let keys = format!("{}\n{}\n", "31".repeat(32), "54".repeat(32));
-        std::fs::write(dir.join("keys"), &keys).unwrap();
-        let store = Store::open(dir.join("store"), Keys::from_hex(&keys).unwrap()).unwrap();
+        let store = Store::open(dir.join("store"), fixture_store::keys(&dir)).unwrap();
         let mut cycle = store.begin(fixture_store::TIME).unwrap();
         let link = |port: u32, peer: &str, remote: u32| {
             json!({
@@ -367,9 +363,7 @@ fn the_links_table_keeps_each_vpc_members_neighbour_rows_separate() {
             let mut cfg = format!("hostname {name}\nvlan 1,10\n");
             let mut sections = Vec::new();
             let mut add = |name: &str, data: String| {
-                let blob = store
-                    .put_blob(data.as_bytes(), &mut fixture_store::Os)
-                    .unwrap();
+                let blob = store.put_blob(data.as_bytes()).unwrap();
                 let config = name == "config";
                 sections.push(SectionEntry {
                     name: name.into(),
@@ -543,19 +537,9 @@ fn a_step_gives_the_masked_lines_of_its_spans_on_request() {
 fn no_mask_store(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let (hash, wrap) = ([3u8; 32], fixture_store::random());
-    std::fs::write(
-        dir.join("keys"),
-        format!("{}\n{}\n", hex(&hash), hex(&wrap)),
-    )
-    .unwrap();
-    let store = Store::open(dir.join("store"), Keys::new(hash, wrap)).unwrap();
+    let store = Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
     let blob = store
-        .put_blob(
-            b"config system admin\n  set password FAKEPASSWORD\nend\n",
-            &mut fixture_store::Os,
-        )
+        .put_blob(b"config system admin\n  set password FAKEPASSWORD\nend\n")
         .unwrap();
     let mut c = store.begin(1).unwrap();
     c.add(DeviceUpdate {
@@ -604,13 +588,6 @@ fn a_section_of_a_vendor_with_no_mask_is_not_served() {
 fn container_store(dir: &Path) -> Vec<String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let (hash, wrap) = ([5u8; 32], fixture_store::random());
-    std::fs::write(
-        dir.join("keys"),
-        format!("{}\n{}\n", hex(&hash), hex(&wrap)),
-    )
-    .unwrap();
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rsim-ingest/tests/fixtures/vyos/r1-config.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
@@ -620,8 +597,8 @@ fn container_store(dir: &Path) -> Vec<String> {
         "label": {"traefik.example.users": {"value": "admin:$apr1$FAKESALT$FAKEHASH"}}
     }}});
     let bytes = config.to_string().into_bytes();
-    let store = Store::open(dir.join("store"), Keys::new(hash, wrap)).unwrap();
-    let blob = store.put_blob(&bytes, &mut fixture_store::Os).unwrap();
+    let store = Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
+    let blob = store.put_blob(&bytes).unwrap();
     let mut c = store.begin(1).unwrap();
     c.add(DeviceUpdate {
         device: "r1".into(),

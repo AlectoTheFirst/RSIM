@@ -66,8 +66,9 @@
 //! `_SECTION`, with its `<P>_<NAME>_TIMEOUT` set is an error, because the
 //! key is also the section time of the vendor or of another device name.
 //!
-//! The data folder holds the store, the store keys and the pin file. The
-//! keys are made at the first run. The command `seed` writes the cycles of a
+//! The data folder holds the store and the pin file. Run `init-keys` once
+//! to create the separate envelope and private key outside the data folder.
+//! The command `seed` writes the cycles of a
 //! demo folder into a new store through the fake transport, with no env
 //! file and no network. The commands `discover <name>` and `probe <name>`
 //! read the VeloCloud orchestrator `<name>` of the env file: `discover`
@@ -169,6 +170,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Creates the envelope and private key for a new store.
+    InitKeys,
     /// Collects the devices.
     Run {
         /// Runs cycles until SIGINT or SIGTERM. Without this flag, runs one
@@ -1850,43 +1853,21 @@ async fn configure_from_inventory(
     Ok((inv, devices))
 }
 
-/// Reads the store keys, or makes new keys in a file that only the owner
-/// can read.
-fn keys(path: &Path) -> Result<Keys, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Keys::from_hex(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut bytes = [0u8; 64];
-            getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-            let text = format!("{}\n{}\n", hex(&bytes[..32]), hex(&bytes[32..]));
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut f = options
-                .open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            f.write_all(text.as_bytes())
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            eprintln!("new store keys in {}", path.display());
-            Keys::from_hex(&text).map_err(|e| e.to_string())
-        }
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+fn open_store(data: &Path) -> Result<Store, String> {
+    let keys = Keys::load_for(data).map_err(|e| e.to_string())?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .recursive(true)
+        .create(data)
+        .map_err(|e| format!("create collector data folder: {}", e.kind()))?;
+    Store::open(data.join("store"), keys).map_err(|e| e.to_string())
 }
 
-fn open_store(data: &Path) -> Result<Store, String> {
-    std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("{}: {e}", data.display()))?;
-    }
-    let keys = keys(&data.join("keys"))?;
-    Store::open(data.join("store"), keys).map_err(|e| e.to_string())
+fn read_store(data: &Path) -> Result<Store, String> {
+    let keys = Keys::load_for(data).map_err(|e| e.to_string())?;
+    Store::open_read(data.join("store"), keys).map_err(|e| e.to_string())
 }
 
 fn status(store: &Store) -> Result<(), String> {
@@ -1901,7 +1882,9 @@ fn status(store: &Store) -> Result<(), String> {
             let size = s
                 .blob
                 .as_ref()
-                .and_then(|b| store.read_blob(b).ok())
+                .map(|b| store.read_blob(b))
+                .transpose()
+                .map_err(|e| e.to_string())?
                 .map_or(String::new(), |b| format!(" {} bytes", b.len()));
             let state = match &s.status {
                 SectionStatus::Fresh if s.change_hash.is_none() => "partial".to_string(),
@@ -2002,7 +1985,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
     match memory.warm_from(collector.store()) {
         Ok(0) => {}
         Ok(n) => eprintln!("VeloCloud modules of {n} devices from the store"),
-        Err(e) => eprintln!("error: VeloCloud modules from the store: {e}"),
+        Err(e) => return Err(format!("VeloCloud modules from the store: {e}")),
     }
     match db {
         None => {
@@ -2236,6 +2219,11 @@ async fn stop_signal() {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::InitKeys => data(&cli).and_then(|dir| {
+            Keys::provision_for(dir)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }),
         Command::Run {
             repeat,
             strict_pins,
@@ -2244,9 +2232,9 @@ fn main() -> ExitCode {
             .build()
             .map_err(|e| e.to_string())
             .and_then(|rt| rt.block_on(run(&cli, *repeat, *strict_pins))),
-        Command::Status => data(&cli).and_then(open_store).and_then(|s| status(&s)),
+        Command::Status => data(&cli).and_then(read_store).and_then(|s| status(&s)),
         Command::Show { device, section } => data(&cli)
-            .and_then(open_store)
+            .and_then(read_store)
             .and_then(|s| show(&s, device, section)),
         Command::Discover { name } | Command::Probe { name } => {
             let probe = matches!(cli.command, Command::Probe { .. });

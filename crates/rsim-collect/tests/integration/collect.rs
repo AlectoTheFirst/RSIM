@@ -1702,10 +1702,9 @@ fn data_collector(
     t: &Arc<FakeTransport>,
     devices: Vec<Device>,
 ) -> Collector {
-    let key_text = format!("{}\n{}\n", "11".repeat(32), "22".repeat(32));
-    std::fs::write(folder.join("keys"), &key_text).unwrap();
+    let keys = rsim_test_support::fixture_store::keys(folder);
     Collector::new(
-        Store::open(folder.join("store"), Keys::from_hex(&key_text).unwrap()).unwrap(),
+        Store::open(folder.join("store"), keys).unwrap(),
         Box::new(devices),
         Schedule {
             spread: false,
@@ -1724,11 +1723,12 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
     use rsim_ingest::collected;
 
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().to_str().unwrap();
+    let data = dir.path().join("data");
+    let folder = data.to_str().unwrap();
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     let d = vyos("r1");
     load(&t, &d);
-    let mut c = data_collector(dir.path(), &t, vec![d.clone()]);
+    let mut c = data_collector(&data, &t, vec![d.clone()]);
     assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(0));
     let first = c.store().snapshot(0).unwrap();
     let old = first.devices["r1"].section("routes_ipv6").unwrap();
@@ -1829,12 +1829,21 @@ async fn a_vendor_change_ends_inheritance_of_sections_and_tables() {
     let router = vyos(id);
     load(&t, &router);
     let dir = tempfile::tempdir().unwrap();
-    let mut c = data_collector(dir.path(), &t, vec![router.clone()]);
+    let data = dir.path().join("data");
+    let mut c = data_collector(&data, &t, vec![router.clone()]);
     assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(0));
 
-    let independent = tempfile::tempdir().unwrap();
+    let independent_dir = tempfile::tempdir().unwrap();
+    let independent = independent_dir.path().join("data");
+    // Source spans include keyed blob names. Compare the same input under the same keys.
+    let original_keys = data.with_added_extension("snapshot-keys");
+    let control_keys = independent.with_added_extension("snapshot-keys");
+    std::fs::create_dir(&control_keys).unwrap();
+    for file in ["envelope.cms", "private.key"] {
+        std::fs::copy(original_keys.join(file), control_keys.join(file)).unwrap();
+    }
     let mut fresh =
-        data_collector(independent.path(), &t, vec![cluster.clone()]).with_source(source.clone());
+        data_collector(&independent, &t, vec![cluster.clone()]).with_source(source.clone());
     assert_eq!(fresh.run_cycle().await.unwrap().snapshot, Some(0));
     c.reconfigure(
         Box::new(InventoryList {
@@ -1853,7 +1862,7 @@ async fn a_vendor_change_ends_inheritance_of_sections_and_tables() {
     assert_eq!(second.devices[id].tables, expected.devices[id].tables);
     assert!(second.devices[id].tables.is_empty());
 
-    let folder = dir.path().to_str().unwrap();
+    let folder = data.to_str().unwrap();
     let reader = commands::open_store(folder).unwrap();
     let original = reader.snapshot(0).unwrap();
     let rows = collected::read(&reader, &original, id).unwrap();
@@ -1862,7 +1871,7 @@ async fn a_vendor_change_ends_inheritance_of_sections_and_tables() {
     let rows = collected::read(&reader, &second, id).unwrap();
     assert!(rows.routes.is_empty() && rows.addresses.is_empty());
     let actual = commands::load_store(folder).unwrap();
-    let control = commands::load_store(independent.path().to_str().unwrap()).unwrap();
+    let control = commands::load_store(independent.to_str().unwrap()).unwrap();
     for name in ["routes", "interfaces", "guests"] {
         let def = tables::def(name).unwrap();
         let a = tables::frame(&actual, def).unwrap();

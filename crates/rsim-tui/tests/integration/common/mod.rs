@@ -121,12 +121,7 @@ pub fn folder(name: &str) -> PathBuf {
 /// Writes a snapshot of the second after the newest snapshot of the store
 /// in `dir` with the device `device` removed, and gives its name.
 pub fn remove_device(dir: &Path, device: &str) -> String {
-    let keys = std::fs::read_to_string(dir.join("keys")).unwrap();
-    let store = rsim_store::Store::open(
-        dir.join("store"),
-        rsim_store::Keys::from_hex(&keys).unwrap(),
-    )
-    .unwrap();
+    let store = rsim_store::Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
     let newest = store.head_manifest().unwrap().unwrap().time;
     let mut c = store.begin(newest / 1000 * 1000 + 1000).unwrap();
     c.remove(device);
