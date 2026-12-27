@@ -125,6 +125,7 @@ mod tests {
             ParquetRecordBatchReaderBuilder::try_new(reopen())?
                 .with_row_groups(vec![index])
                 .build()?
+                .map(|batch| batch.map_err(ParquetError::from))
                 .collect()
         };
         let table = reopen();
@@ -132,7 +133,10 @@ mod tests {
         assert!(table.get_bytes(u64::MAX, 1).is_err());
         assert!(table.get_bytes(table.len(), usize::MAX).is_err());
         assert_eq!(select(0).unwrap()[0].num_rows(), 1);
-        assert_eq!(select(1).unwrap(), [expected.clone()]);
+        assert_eq!(
+            select(1).unwrap().as_slice(),
+            std::slice::from_ref(&expected)
+        );
 
         // Damage a segment inside group 0. Selecting group 1 must skip it.
         let offset = 2 * SEGMENT_SIZE;
