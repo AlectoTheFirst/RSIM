@@ -12,6 +12,7 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
 use crate::blob::{self, Entropy};
+use crate::error::file_id;
 use crate::{
     CHECKPOINT_INTERVAL, CaptureBgp, DeviceManifest, HaSetting, Hash, HostKeyPin, Keys, Row,
     SectionEntry, SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
@@ -122,7 +123,7 @@ fn write_cycle_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     } else {
         Err(StoreError::Conflict(format!(
             "{} exists: another writer wrote the same cycle",
-            path.display()
+            file_id(path)
         )))
     }
 }
@@ -178,7 +179,7 @@ fn write_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
 
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, StoreError> {
     fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => StoreError::NotFound(path.display().to_string()),
+        std::io::ErrorKind::NotFound => StoreError::NotFound(file_id(path)),
         _ => StoreError::io(path, e),
     })
 }
@@ -225,7 +226,7 @@ impl Store {
         if !p.is_dir() {
             return Err(StoreError::NotFound(format!(
                 "{} is not a store",
-                dir.display()
+                file_id(&dir)
             )));
         }
         Ok(Store {
@@ -265,9 +266,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let path = self.snapshot_path(cycle);
                 open(&path).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        StoreError::NotFound(path.display().to_string())
-                    }
+                    std::io::ErrorKind::NotFound => StoreError::NotFound(file_id(&path)),
                     _ => StoreError::io(&path, e),
                 })
             }
@@ -357,7 +356,7 @@ impl Store {
                 .trim()
                 .parse()
                 .map(Some)
-                .map_err(|_| StoreError::Invalid(format!("HEAD {s:?} is not a cycle number"))),
+                .map_err(|_| StoreError::Invalid("HEAD is not a cycle number".into())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StoreError::io(&path, e)),
         }
@@ -606,7 +605,7 @@ impl Store {
         {
             return Err(StoreError::Integrity(format!(
                 "{} has a schema that is not the schema of version {}",
-                path.display(),
+                file_id(&path),
                 version
             )));
         }
@@ -644,7 +643,7 @@ impl<'a> Cycle<'a> {
     ) -> Result<(), StoreError> {
         for (name, parts) in &update.tables {
             let schema = crate::table(name)
-                .ok_or_else(|| StoreError::Invalid(format!("no table {name}")))?;
+                .ok_or_else(|| StoreError::Invalid("unknown table in device update".into()))?;
             for (_, rows) in parts {
                 schema.check(rows)?;
             }

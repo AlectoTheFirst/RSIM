@@ -47,7 +47,7 @@ impl<'de> Deserialize<'de> for Hash {
 }
 
 fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
-    let bad = || StoreError::Invalid(format!("{s:?} is not {N} bytes of lower-case hex"));
+    let bad = || StoreError::Invalid(format!("expected {N} bytes of lower-case hex"));
     if s.len() != 2 * N {
         return Err(bad());
     }
@@ -132,5 +132,22 @@ mod tests {
         assert!(Keys::from_hex(&"01".repeat(32)).is_err());
         let same = format!("{}\n{}\n", "01".repeat(32), "01".repeat(32));
         assert!(Keys::from_hex(&same).is_err());
+    }
+
+    #[test]
+    fn key_diagnostics_omit_both_lines() {
+        let good = "ab".repeat(32);
+        for bad in ["synthetic-password".to_owned(), "ZZ".repeat(32)] {
+            for text in [format!("{bad}\n{good}"), format!("{good}\n{bad}")] {
+                let error = Keys::from_hex(&text).unwrap_err();
+                assert!(matches!(error, StoreError::Invalid(_)));
+                for message in [error.to_string(), format!("{error:?}")] {
+                    assert!(!message.contains(&bad));
+                    assert!(!message.contains(&good));
+                }
+            }
+        }
+        let keys = Keys::from_hex(&format!("{good}\n{}", "cd".repeat(32))).unwrap();
+        assert_eq!(format!("{keys:?}"), "Keys(..)");
     }
 }

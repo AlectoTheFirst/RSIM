@@ -20,10 +20,16 @@
 
 mod blob;
 mod canonical;
+#[cfg(test)]
+mod encrypted_table;
+#[cfg(test)]
+mod envelope;
 mod error;
 mod hash;
 mod manifest;
 mod prune;
+#[cfg(test)]
+mod segments;
 mod store;
 mod table;
 
