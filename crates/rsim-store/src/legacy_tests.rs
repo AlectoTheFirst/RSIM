@@ -16,7 +16,12 @@ use crate::{
 };
 
 const MARKER: &[u8] = b"synthetic-router-configuration";
-const WRAP: [u8; 32] = [2; 32];
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+}
 
 fn original(data: &Path) -> Hash {
     let store = data.join("store");
@@ -26,17 +31,24 @@ fn original(data: &Path) -> Hash {
     fs::write(store.join("LOCK"), []).unwrap();
     fs::write(store.join("HEAD"), "9\n").unwrap();
     let mut keys = tempfile::NamedTempFile::new_in(data).unwrap();
-    writeln!(keys, "{}\n{}", Hash([1; 32]), Hash(WRAP)).unwrap();
+    let old = Keys::new(random(), random());
+    writeln!(
+        keys,
+        "{}\n{}",
+        Hash(*old.naming_key()),
+        Hash(*old.encryption_key())
+    )
+    .unwrap();
     keys.persist(data.join("keys")).unwrap();
 
-    let old = Keys::new([1; 32], WRAP);
     let id = old.hash(MARKER);
-    let mut data_key = [0; 32];
-    getrandom::fill(&mut data_key).unwrap();
+    let data_key = random::<32>();
     let mut blob = b"RSB1".to_vec();
-    for (key, msg) in [(&WRAP, data_key.as_slice()), (&data_key, MARKER)] {
-        let mut nonce = [0; 24];
-        getrandom::fill(&mut nonce).unwrap();
+    for (key, msg) in [
+        (old.encryption_key(), data_key.as_slice()),
+        (&data_key, MARKER),
+    ] {
+        let nonce = random::<24>();
         let cipher = XChaCha20Poly1305::new(&(*key).into());
         let sealed = cipher
             .encrypt(&nonce.into(), Payload { msg, aad: &id.0 })
@@ -108,7 +120,8 @@ fn conversion_preserves_the_original_bytes_and_named_history() {
     verify_store(&dest).unwrap();
     let keys = Keys::load_for(&dest).unwrap();
     assert_eq!(keys.hash(MARKER), id);
-    assert!(keys.encryption_key() != &WRAP);
+    let original_keys = crate::legacy::keys(&data).unwrap();
+    assert!(keys.encryption_key() != original_keys.encryption_key());
     let store = Store::open_read(dest.join("store"), keys).unwrap();
     assert_eq!(store.read_blob(&id).unwrap(), MARKER);
     assert_eq!(store.head().unwrap(), Some(9));

@@ -51,8 +51,8 @@ fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
     if s.len() != 2 * N {
         return Err(bad());
     }
-    let mut out = [0; N];
-    for (i, byte) in out.iter_mut().enumerate() {
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(N));
+    for i in 0..N {
         let pair = s.get(2 * i..2 * i + 2).ok_or_else(bad)?;
         if !pair
             .bytes()
@@ -60,9 +60,9 @@ fn hex<const N: usize>(s: &str) -> Result<[u8; N], StoreError> {
         {
             return Err(bad());
         }
-        *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+        out.push(u8::from_str_radix(pair, 16).map_err(|_| bad())?);
     }
-    Ok(out)
+    out.as_slice().try_into().map_err(|_| bad())
 }
 
 /// The store uses independent keys for object names and file encryption.
