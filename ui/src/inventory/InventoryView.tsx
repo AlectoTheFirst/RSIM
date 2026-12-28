@@ -1,4 +1,4 @@
-// The Inventory view: the parts Devices, Credentials, Routes and Collection
+// The Inventory view: devices, credentials, routes and collection settings
 // as tabs. Devices holds the device groups with their devices as virtual
 // rows, the devices that the twin sees and the inventory does not have, the
 // ignored devices, and the panel of the opened device or group. Each write
@@ -71,7 +71,7 @@ const PARTS: readonly { id: Part; label: string }[] = [
   { id: "devices", label: "Devices" },
   { id: "credentials", label: "Credentials" },
   { id: "routes", label: "Routes" },
-  { id: "collection", label: "Collection" },
+  { id: "collection", label: "Collection and retention" },
 ];
 
 type Adding = "credential" | "jump host" | "route" | null;
@@ -800,7 +800,7 @@ export function InventoryView(props: {
           <JumpHosts inv={inv} adding={adding === "jump host"} onAdding={() => toggleAdd("jump host")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} canWrite={canWrite} />
         </>
       ) : null}
-      {part === "collection" ? <CollectionSettings inv={inv} write={write} refuse={refuse} canWrite={canWrite} /> : null}
+      {part === "collection" ? <CollectionSettings days={inv.collection.history_days} write={write} canWrite={canWrite} /> : null}
       <datalist id={VENDOR_LIST}>
         {(vendors?.vendors ?? []).map((v) => (
           <option value={v.vendor} />

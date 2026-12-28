@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
 [![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
-[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.21-0F1689?logo=helm)](deploy/helm/rsim)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.25-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
 rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
@@ -343,7 +343,7 @@ With no inventory database, the server has no sign-in and accepts only a loopbac
 2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
 3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
 
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot selector, "Load newest snapshot", the 5 views, the Preferences menu (theme, colours and row height) and the account menu ("My API tokens" and "Sign out").
+A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar shows the rsim version under the wordmark. The GitHub release workflow checks that the tag matches the workspace version used by the UI. The bar also holds the snapshot selector, the views, Preferences and the account menu.
 
 | View | Content |
 |---|---|
@@ -351,7 +351,7 @@ A build of `rsim-api` without a built UI serves a page that gives the build comm
 | Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, physical and overlay (VXLAN, WireGuard, VCMP) layers, Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
 | Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
-| Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection settings, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
+| Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection and retention, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
 
 In Trace, TCP queries default to `syn` for both hosts and subnets. Select `any` in `tcp_flags` to include all flag combinations.
 
@@ -497,6 +497,14 @@ rsim-api --inventory "$RSIM_INVENTORY_URL" --env <env file>   # GET and PUT /v1/
 ```
 
 With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
+
+### Snapshot retention
+
+In Inventory, open Collection and retention. Under Snapshot retention, enter 1 to 3650 whole days and select Save. The default is 30 days. The collector [prunes expired snapshots](docs/src/content/docs/rsim/collection.md#snapshot-retention) after a write, at most once per hour. It keeps the newest snapshot and any that readers still hold.
+
+### Remote collection through SSH jump hosts
+
+Use one collector per store. In Inventory, add credentials for the jump hosts and routers. In Routes, add the jump hosts in connection order to a named route. Assign it to a group or device in Devices. Each jump host must allow SSH TCP forwarding to the next hop. The [jump host guide](docs/src/content/docs/rsim/collection.md#remote-collection-through-ssh-jump-hosts) covers the UI, env files and host key pins.
 
 ### Demo estate
 
