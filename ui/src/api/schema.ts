@@ -3151,6 +3151,7 @@ export interface components {
         /** PathAnswerOut */
         PathAnswerOut: {
             answer: components["schemas"]["AnswerJson"];
+            drawing?: components["schemas"]["TopologyOut"];
             kind: string;
             /** @description Notes */
             notes?: string[];
@@ -3234,7 +3235,7 @@ export interface components {
              * @description ECN
              */
             ecn?: number | null;
-            /** @description Ignored. Select the answer form on GET. */
+            /** @description Ignored. Select the answer form in the URL. */
             form?: unknown;
             /** @description Fragment */
             fragment?: components["schemas"]["FragmentName"] | null;
@@ -3937,6 +3938,7 @@ export interface components {
         /** SetAnswerOut */
         SetAnswerOut: {
             answer: components["schemas"]["AnswerJson"];
+            drawing?: components["schemas"]["TopologyOut"];
             kind: string;
             query: components["schemas"]["SetEcho"];
             /** Format: uint32 */
@@ -4005,7 +4007,7 @@ export interface components {
             dscp?: components["schemas"]["SetArg"] | null;
             /** @description ECN values */
             ecn?: components["schemas"]["SetArg"] | null;
-            /** @description Ignored. Select the answer form on GET. */
+            /** @description Ignored. Select the answer form in the URL. */
             form?: unknown;
             /** @description Fragments */
             fragment?: components["schemas"]["SetArg"] | null;
@@ -8584,6 +8586,10 @@ export interface operations {
     createQuery: {
         parameters: {
             query?: {
+                /** @description Answer form */
+                form?: string;
+                /** @description Include the path drawing with form=full (requires rsim.twin.topology) */
+                drawing?: string;
                 /** @description Links down, each as <device>:<interface> */
                 down?: string[];
             };
@@ -8624,6 +8630,8 @@ export interface operations {
             query?: {
                 /** @description Answer form */
                 form?: string;
+                /** @description Include the path drawing with form=full (requires rsim.twin.topology) */
+                drawing?: string;
                 /** @description Links down, each as <device>:<interface> */
                 down?: string[];
             };
@@ -9243,8 +9251,8 @@ export interface operations {
                 layer?: string;
                 /** @description Devices */
                 device?: string;
-                /** @description Around device */
-                around?: string;
+                /** @description Devices at the centre of the neighbourhood */
+                around?: string[];
                 /** @description Hops */
                 hops?: string;
                 /** @description Claims */

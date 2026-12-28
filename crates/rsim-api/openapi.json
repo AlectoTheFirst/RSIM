@@ -4646,6 +4646,9 @@
           "answer": {
             "$ref": "#/components/schemas/AnswerJson"
           },
+          "drawing": {
+            "$ref": "#/components/schemas/TopologyOut"
+          },
           "kind": {
             "type": "string"
           },
@@ -4892,7 +4895,7 @@
             ]
           },
           "form": {
-            "description": "Ignored. Select the answer form on GET."
+            "description": "Ignored. Select the answer form in the URL."
           },
           "fragment": {
             "anyOf": [
@@ -7092,6 +7095,9 @@
           "answer": {
             "$ref": "#/components/schemas/AnswerJson"
           },
+          "drawing": {
+            "$ref": "#/components/schemas/TopologyOut"
+          },
           "kind": {
             "type": "string"
           },
@@ -7419,7 +7425,7 @@
             "description": "ECN values"
           },
           "form": {
-            "description": "Ignored. Select the answer form on GET."
+            "description": "Ignored. Select the answer form in the URL."
           },
           "fragment": {
             "anyOf": [
@@ -16409,6 +16415,24 @@
             }
           },
           {
+            "description": "Answer form",
+            "in": "query",
+            "name": "form",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include the path drawing with form=full (requires rsim.twin.topology)",
+            "in": "query",
+            "name": "drawing",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Links down, each as <device>:<interface>",
             "in": "query",
             "name": "down",
@@ -16499,6 +16523,15 @@
             "description": "Answer form",
             "in": "query",
             "name": "form",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include the path drawing with form=full (requires rsim.twin.topology)",
+            "in": "query",
+            "name": "drawing",
             "required": false,
             "schema": {
               "type": "string"
@@ -17887,12 +17920,15 @@
             }
           },
           {
-            "description": "Around device",
+            "description": "Devices at the centre of the neighbourhood",
             "in": "query",
             "name": "around",
             "required": false,
             "schema": {
-              "type": "string"
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           {

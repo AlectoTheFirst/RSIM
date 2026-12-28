@@ -378,7 +378,11 @@ export async function createQuery(
   body: Record<string, unknown>,
   down: readonly string[] = [],
 ): Promise<{ twin: string; qid: string }> {
-  const q = new URLSearchParams();
+  const { twin: resolved, qid } = await postQuery(twin, body, down, new URLSearchParams());
+  return { twin: resolved, qid };
+}
+
+async function postQuery(twin: string, body: Record<string, unknown>, down: readonly string[], q: URLSearchParams) {
   for (const d of down) q.append("down", d);
   const qs = q.toString();
   const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries${qs ? `?${qs}` : ""}`, {
@@ -386,9 +390,10 @@ export async function createQuery(
     headers: JSON_HEADERS,
     body: JSON.stringify(body),
   });
-  const m = /^\/v1\/twins\/([^/]+)\/queries\/([^/]+)$/.exec(new URL(r.url).pathname);
+  const url = new URL(r.url);
+  const m = /^\/v1\/twins\/([^/]+)\/queries\/([^/]+)$/.exec(url.pathname);
   if (!m) throw new ApiProblem(r.status, "", `no query resource: ${r.url}`);
-  return { twin: decodeURIComponent(m[1]!), qid: decodeURIComponent(m[2]!) };
+  return { twin: decodeURIComponent(m[1]!), qid: decodeURIComponent(m[2]!), response: r, url };
 }
 
 /** The engine time of a response, from its `Server-Timing` header. */
@@ -418,19 +423,69 @@ export function serverTiming(header: string | null): ServerTiming {
   return out;
 }
 
+export interface QueryResult {
+  out: PathAnswer | SetAnswer;
+  timing: ServerTiming;
+}
+
+export interface TraceResult extends QueryResult {
+  twin: string;
+  qid: string;
+  down: readonly string[];
+  ms: number;
+}
+
+/** Reuse only the displayed trace of this exact snapshot and ordered scenario. */
+export async function queryForMap(twin: string, qid: string, down: readonly string[], current?: TraceResult | null) {
+  const start = performance.now();
+  const same = current && twin !== "store" && current.twin === twin && current.qid === qid &&
+    (down.length ? current.out.twin.base : current.out.twin.id) === twin &&
+    down.length === current.down.length && down.every((d, i) => d === current.down[i]);
+  const result = same ? current : await getQuery(twin, qid, down, true);
+  const resolved = down.length ? result.out.twin.base : result.out.twin.id;
+  // A full answer without the drawing still has a separate drawing resource.
+  const drawing = result.out.drawing ?? await getPathDrawing(resolved, qid, down);
+  if (drawing.twin.id !== result.out.twin.id) throw new Error("The path drawing belongs to another snapshot.");
+  const trace = same && current.out.drawing ? current : {
+    twin: resolved, qid, down: [...down], ms: performance.now() - start, timing: result.timing, out: { ...result.out, drawing },
+  };
+  return { trace, drawing };
+}
+
+function fullParams(drawing: boolean) {
+  const q = new URLSearchParams({ form: "full" });
+  if (drawing) q.set("drawing", "true");
+  return q;
+}
+
+async function readAnswer(r: Response): Promise<QueryResult> {
+  const out = (await r.json()) as PathAnswer | SetAnswer;
+  return { out, timing: serverTiming(r.headers.get("server-timing")) };
+}
+
+/** Use the GET that follows the 303, including its timing and resolved snapshot. */
+export async function runQuery(twin: string, body: Record<string, unknown>, drawing: boolean, down: readonly string[] = []) {
+  const made = await postQuery(twin, body, down, fullParams(drawing));
+  // A redirect without a form returns only the summary.
+  const result = made.url.searchParams.get("form") === "full"
+    ? await readAnswer(made.response)
+    : await getQuery(made.twin, made.qid, down, drawing);
+  return { twin: made.twin, qid: made.qid, ...result };
+}
+
 /** The full form of a query answer, with the server timing of the response. */
 export async function getQuery(
   twin: string,
   qid: string,
   down: readonly string[] = [],
-): Promise<{ out: PathAnswer | SetAnswer; timing: ServerTiming }> {
-  const q = new URLSearchParams({ form: "full" });
+  drawing = false,
+): Promise<QueryResult> {
+  const q = fullParams(drawing);
   for (const d of down) q.append("down", d);
   const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?${q.toString()}`, {
     headers: { accept: "application/json" },
   });
-  const out = (await r.json()) as PathAnswer | SetAnswer;
-  return { out, timing: serverTiming(r.headers.get("server-timing")) };
+  return readAnswer(r);
 }
 
 /** The URL of the resource of one trace step. */
@@ -516,7 +571,7 @@ export async function tableUnique(twin: string, table: string, params: Record<st
 }
 
 /** The topology of a twin, with the parameters `layer`, `device`, `around` and `hops`. */
-export async function getTopology(twin: string, params: Record<string, string>): Promise<TopologyOut> {
+export async function getTopology(twin: string, params: Record<string, string> | URLSearchParams): Promise<TopologyOut> {
   const q = new URLSearchParams(params).toString();
   return getJson(`/v1/twins/${encodeURIComponent(twin)}/topology${q ? `?${q}` : ""}`);
 }

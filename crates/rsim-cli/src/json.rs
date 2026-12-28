@@ -6,6 +6,7 @@ mod forwarding;
 use crate::error::{ErrorCode, QueryError};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 type Render<T> = Result<T, QueryError>;
 
 use rsim_core::{
@@ -41,14 +42,10 @@ pub fn snake<T: Debug>(v: &T) -> String {
 }
 
 pub fn ingress_json(packets: &PacketSet, i: &Ingress) -> IngressJson {
-    try_ingress_json(packets, i, None).expect("a valid ingress")
+    render_ingress(PacketSetJson::new(packets), i, None)
 }
 
-fn try_ingress_json(
-    packets: &PacketSet,
-    i: &Ingress,
-    assumption: Option<String>,
-) -> Render<IngressJson> {
+fn render_ingress(packets: PacketSetJson, i: &Ingress, assumption: Option<String>) -> IngressJson {
     let brief = ingress_brief(i, assumption);
     let (network, spans) = match i {
         Ingress::Found {
@@ -61,8 +58,8 @@ fn try_ingress_json(
         } => (None, spans.as_slice()),
         _ => (None, &[][..]),
     };
-    Ok(IngressJson {
-        packets: packet_json(packets)?,
+    IngressJson {
+        packets,
         assumption: brief.assumption,
         found: brief.found,
         device: brief.device,
@@ -73,7 +70,7 @@ fn try_ingress_json(
         host_confirmed: i.host_confirmed(),
         provenance: spans.iter().map(SpanJson::new).collect(),
         reason: brief.reason,
-    })
+    }
 }
 
 fn ingress_brief(i: &Ingress, assumption: Option<String>) -> IngressBriefJson {
@@ -113,11 +110,18 @@ fn ingress_brief(i: &Ingress, assumption: Option<String>) -> IngressBriefJson {
 }
 
 fn summary_parts_json(parts: &[rsim_engine::Part]) -> Render<Vec<PartJson>> {
+    render_parts(parts, packet_json)
+}
+
+fn render_parts(
+    parts: &[rsim_engine::Part],
+    mut describe: impl FnMut(&PacketSet) -> Render<PacketSetJson>,
+) -> Render<Vec<PartJson>> {
     parts
         .iter()
         .map(|p| {
             Ok(PartJson {
-                packets: packet_json(&p.packets)?,
+                packets: describe(&p.packets)?,
                 result: SummaryResultJson::new(&p.summary),
             })
         })
@@ -146,13 +150,19 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
         },
-        input: packet_json(&a.input)?,
+        input: shared.packets.owned(&a.input)?,
         ingress: a
             .runs
             .iter()
-            .map(|r| try_ingress_json(&r.input, &r.ingress, r.assumption.clone()))
+            .map(|r| {
+                Ok(render_ingress(
+                    shared.packets.owned(&r.input)?,
+                    &r.ingress,
+                    r.assumption.clone(),
+                ))
+            })
             .collect::<Render<_>>()?,
-        summary: summary_parts_json(&a.summary)?,
+        summary: render_parts(&a.summary, |set| shared.packets.owned(set))?,
         forwarding_groups: forwarding::groups(a, &listed, top, total)?,
         branches: listed
             .iter()
@@ -322,17 +332,37 @@ impl<'a> FromEngine<BranchView<'a>> for BranchJson {
     }
 }
 
-/// The JSON of the trace steps, the packet sets and the reply answers that
-/// the listed branches of an answer and of its replies share, by the address
-/// of the engine value. The engine values outlive the map.
+/// Only shared while rendering one answer. The engine steps and replies
+/// outlive their pointer keys.
 #[derive(Default)]
 struct Shared {
     steps: HashMap<(*const TraceStep, usize), TraceStepJson>,
-    packets: HashMap<*const PacketSet, PacketSetJson>,
+    packets: RenderedPackets,
     /// A reply answer with no reply, by its address and the number of its
     /// listed branches.
     replies: HashMap<(*const Answer, usize), AnswerJson>,
     sessions: HashMap<*const Answer, Option<u32>>,
+}
+
+/// PacketSet compares the arena identity and the decision diagram edge,
+/// including both original and current headers. Equal sets need only one
+/// bounded description even on different branches or after a rewrite.
+#[derive(Default)]
+struct RenderedPackets(HashMap<PacketSet, Arc<PacketSetJson>>);
+
+impl RenderedPackets {
+    fn owned(&mut self, set: &PacketSet) -> Render<PacketSetJson> {
+        Ok((*self.describe(set)?).clone())
+    }
+
+    fn describe(&mut self, set: &PacketSet) -> Render<Arc<PacketSetJson>> {
+        if let Some(value) = self.0.get(set) {
+            return Ok(Arc::clone(value));
+        }
+        let value = Arc::new(packet_json(set)?);
+        self.0.insert(set.clone(), Arc::clone(&value));
+        Ok(value)
+    }
 }
 
 /// The JSON of the reply answer `a`, which takes its listed branches from
@@ -358,15 +388,11 @@ fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> Render<Answe
 
 /// The JSON of the branch `b`, with the steps and the packets of `shared`.
 fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> Render<BranchJson> {
-    use std::collections::hash_map::Entry;
     Ok(BranchJson {
         round_trip: None,
         index: b.index,
         verdict: VerdictJson::new(b.verdict),
-        packets: match shared.packets.entry(std::ptr::from_ref(b.packets)) {
-            Entry::Occupied(o) => o.get().clone(),
-            Entry::Vacant(v) => v.insert(packet_json(b.packets)?).clone(),
-        },
+        packets: shared.packets.owned(b.packets)?,
         delay: DelayJson::new(&b.delay),
         mtu: b.mtu.as_ref().map(PathMtuJson::new),
         steps: branch_steps(&b.steps, shared)?,
@@ -376,17 +402,12 @@ fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> Render<BranchJson> {
 fn branch_steps(steps: &[&TraceStep], shared: &mut Shared) -> Render<Vec<TraceStepJson>> {
     use std::collections::hash_map::Entry;
     let mut rendered = Vec::<TraceStepJson>::with_capacity(steps.len());
-    let mut previous = None;
     for (i, &step) in steps.iter().enumerate() {
         let row = match shared.steps.entry((std::ptr::from_ref(step), i)) {
             Entry::Occupied(o) => o.get().clone(),
-            Entry::Vacant(v) => {
-                let last = previous.zip(rendered.last().map(|row| &row.output));
-                v.insert(render_step(i, step, last)?).clone()
-            }
+            Entry::Vacant(v) => v.insert(render_step(i, step, &mut shared.packets)?).clone(),
         };
         rendered.push(row);
-        previous = Some(&step.output);
     }
     Ok(rendered)
 }
@@ -470,32 +491,21 @@ pub fn trace_step_json(index: usize, s: &TraceStep) -> TraceStepJson {
 }
 
 pub fn try_trace_step_json(index: usize, s: &TraceStep) -> Render<TraceStepJson> {
-    render_step(index, s, None)
+    render_step(index, s, &mut RenderedPackets::default())
 }
 
 fn render_step(
     index: usize,
     s: &TraceStep,
-    previous: Option<(&PacketSet, &PacketSetJson)>,
+    packets: &mut RenderedPackets,
 ) -> Render<TraceStepJson> {
-    // PacketSet equality covers the arena and the original and current headers.
-    // A split can narrow the input even when the previous step did no rewrite.
-    let input = match previous {
-        Some((set, json)) if set == &s.input => json.clone(),
-        _ => packet_json(&s.input)?,
-    };
-    let output = if s.output == s.input {
-        input.clone()
-    } else {
-        packet_json(&s.output)?
-    };
     Ok(TraceStepJson {
         index,
         function: s.function.to_string(),
         kind: snake(&s.kind),
         device: s.device.as_ref().map(|d| d.to_string()),
-        input,
-        output,
+        input: packets.describe(&s.input)?,
+        output: packets.describe(&s.output)?,
         outcome: OutcomeJson::new(&s.outcome),
         reason: ReasonJson::new(&s.reason),
         provenance: s.provenance.iter().map(SpanJson::new).collect(),
@@ -955,6 +965,19 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn equal_packets_share_one_description_only_within_the_same_arena() {
+        let a = SetArena::standalone();
+        let b = SetArena::standalone();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let mut rendered = RenderedPackets::default();
+        let first = rendered.describe(&PacketSet::single(&a, &h)).unwrap();
+        let other = rendered.describe(&PacketSet::single(&b, &h)).unwrap();
+        let again = rendered.describe(&PacketSet::single(&a, &h)).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 
     #[test]

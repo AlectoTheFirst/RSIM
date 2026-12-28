@@ -5,6 +5,7 @@
 //! values are the Rust names in snake case.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -331,8 +332,10 @@ pub struct TraceStepJson {
     pub function: String,
     pub kind: String,
     pub device: Option<String>,
-    pub input: PacketSetJson,
-    pub output: PacketSetJson,
+    #[schemars(with = "PacketSetJson")]
+    pub input: Arc<PacketSetJson>,
+    #[schemars(with = "PacketSetJson")]
+    pub output: Arc<PacketSetJson>,
     pub outcome: OutcomeJson,
     pub reason: ReasonJson,
     pub provenance: Vec<SpanJson>,

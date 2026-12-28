@@ -15,6 +15,8 @@ cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 
 For a topology view, use singular query keys and comma-separated lists, as in `GET /v1/twins/store/topology?device=leaf1,leaf2&layer=physical`. If any device name is unknown, the request returns HTTP 422 with `invalid_filter`. An unsupported query key such as `devices` returns HTTP 422 with `invalid_query`. The [MCP tool](/RSIM/rsim/mcp/#tools) uses plural array arguments.
 
+Repeat `around` to see several neighbourhoods together. For example, `?around=leaf1&around=leaf2&hops=1` selects both leaves and every device within one physical hop of either. The graph includes links between the two neighbourhoods. A `device` filter further restricts the result.
+
 Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
 
 Query URLs include the canonical query up to 1,024 bytes. For longer queries the URL contains a hash. With `--inventory`, the server stores the query arguments in PostgreSQL before returning the URL. The URL survives a restart with the same database while the twin remains available. A standalone server keeps long queries in memory until restart.
@@ -65,7 +67,9 @@ The URL selects the twin. Omit `mode` or use `"mode": "path"` for one packet. Fo
 }
 ```
 
-Follow `Location` with `GET`. The default answer is a summary. Add `?form=full` for packet and step details. The server ignores `topology` and `form` in the POST body.
+Follow `Location` with `GET`. The default answer is a summary. Set `form=steps` or `form=full` in the POST URL to select the answer in the redirect, or set it on GET. The server ignores `topology` and `form` in the POST body.
+
+Use `?form=full&drawing=true` on POST or GET to get packet details and the path drawing from one execution. The optional `drawing` field has the same content as `GET <query resource>/topology`. With sign-in enabled, the combined answer requires both `rsim.twin.query` and `rsim.twin.topology`. These parameters leave the query identifier unchanged.
 
 For set queries, `answer.summary` groups original requests by outcome. Direct traffic and WireGuard traffic can share one physical exit. When multiple exit branches share forwarding decisions, `answer.forwarding_groups` can combine equivalent paths and keep direct and tunneled traffic separate.
 

@@ -372,7 +372,7 @@ impl Joins {
 /// The joins of a twin, built at the first table that needs them.
 pub(super) fn joins(t: &Loaded) -> Result<&Joins, String> {
     t.tables
-        .1
+        .joins
         .get_or_init(|| Joins::build(t))
         .as_ref()
         .map_err(Clone::clone)
