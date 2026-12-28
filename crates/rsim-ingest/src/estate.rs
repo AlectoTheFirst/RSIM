@@ -321,24 +321,38 @@ struct Reuse {
 }
 
 impl BgpCalls<'_> {
-    /// The next calculation of the pass.
-    fn build(
+    /// Only the first calculation can supply next hops without a full result.
+    fn calculate(
         &mut self,
         devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
-    ) -> crate::bgp_build::BgpBuild {
+    ) -> std::ops::ControlFlow<crate::bgp_build::Rounds, crate::bgp_build::BgpBuild> {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
-        let mut built = crate::bgp_build::build_round(
+        use crate::bgp_build::Stage;
+        let stage = if self.call != 0 {
+            Stage::Later
+        } else if !self.keep && self.scenario.is_none() && self.held.is_none() {
+            Stage::SnapshotStart
+        } else {
+            Stage::Initial
+        };
+        let mut built = match crate::bgp_build::build_round(
             devices,
             facts,
             before,
-            self.call == 0,
+            stage,
             self.scenario.as_ref(),
             held,
             Some(&self.paths),
             &mut self.budget,
-        );
+        ) {
+            std::ops::ControlFlow::Continue(built) => built,
+            std::ops::ControlFlow::Break(next) => {
+                self.call += 1;
+                return std::ops::ControlFlow::Break(next);
+            }
+        };
         let taken = held
             .and_then(|r| r.result.as_ref()?.result.as_ref())
             .zip(built.result.as_ref())
@@ -359,7 +373,18 @@ impl BgpCalls<'_> {
             }
             self.reads.push(read);
         }
-        built
+        std::ops::ControlFlow::Continue(built)
+    }
+
+    fn build(
+        &mut self,
+        devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
+        facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
+        before: &crate::bgp_build::Rounds,
+    ) -> crate::bgp_build::BgpBuild {
+        self.calculate(devices, facts, before)
+            .continue_value()
+            .expect("only the initial snapshot calculation can defer hosts")
     }
 }
 
@@ -6339,12 +6364,18 @@ fn assemble_pass(
         call: 0,
         reused: 0,
     };
-    let mut first = calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new());
+    let mut resolving = crate::bgp_build::Rounds::new();
+    let mut first = match calls.calculate(&bgp_devices, &e.bgp, &resolving) {
+        std::ops::ControlFlow::Continue(full) => full,
+        std::ops::ControlFlow::Break(next) => {
+            resolving = next;
+            calls.build(&bgp_devices, &e.bgp, &resolving)
+        }
+    };
     // The first round with an unknown route runs again with the routes of
     // the calculation before that resolve a next hop, until these routes do
     // not change.
-    let mut resolving = crate::bgp_build::Rounds::new();
-    for _ in 1..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
+    for _ in calls.call..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
         let next = crate::bgp_build::resolving(&first.installed);
         if next == resolving || first.installed.values().all(|i| i.unknown.is_empty()) {
             break;

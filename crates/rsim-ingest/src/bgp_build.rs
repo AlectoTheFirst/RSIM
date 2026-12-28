@@ -2021,12 +2021,85 @@ pub fn build(
         devices,
         facts,
         before,
-        before.is_empty(),
+        if before.is_empty() {
+            Stage::Initial
+        } else {
+            Stage::Later
+        },
         scenario,
         held,
         None,
         &mut Default::default(),
     )
+    .continue_value()
+    .expect("a standalone calculation always returns the full result")
+}
+
+/// Only a full calculation can supply a retained read or a final result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    SnapshotStart,
+    Initial,
+    Later,
+}
+
+/// Compute only the state consumed by the first recursive retry. When
+/// no retry is justified, the caller runs the complete calculation.
+fn underlay(
+    input: &BgpInput,
+    igp: &BTreeMap<(String, String), IgpTable>,
+    comps: &Components,
+    budget: &mut rsim_routing::bgp::RoundBudget,
+) -> Option<Rounds> {
+    // An already reachable tunnel needs no preliminary BGP calculation.
+    let tunnels: BTreeSet<_> = input
+        .processes
+        .iter()
+        .flat_map(|p| &p.mac_ips)
+        .filter_map(|m| m.next_hop)
+        .collect();
+    if !tunnels.iter().any(|&hop| {
+        igp.values()
+            .any(|t| t.lookup(hop).is_some_and(|(_, r)| r.kind == BGP))
+    }) {
+        return None;
+    }
+    let view = Igp { tables: igp };
+    budget.underlay(input, &view, &ROUND_EVENTS, |result, deferred| {
+        // Combined installation can resolve a recursive gateway through
+        // a host route. Keep those calculations on the full input.
+        let via_host = |c: &Candidate| {
+            c.gateways
+                .iter()
+                .any(|a| deferred.contains(&Prefix::host(*a)))
+        };
+        if igp.values().flat_map(|t| &t.cands).any(via_host) {
+            return None;
+        }
+        let mut vrfs = BTreeMap::<String, BTreeMap<String, VrfBgp>>::new();
+        for ((d, v), mut candidates) in install_candidates(result, &input.processes) {
+            if candidates.iter().any(via_host) {
+                return None;
+            }
+            for c in &mut candidates {
+                if let Some(why) = comps.cover(&d, &v, family(c.prefix)) {
+                    *c = Candidate::new(c.prefix, c.distance, Route::unknown(BGP, why, Vec::new()));
+                }
+            }
+            vrfs.entry(d).or_default().entry(v).or_default().candidates = candidates;
+        }
+        for ((d, v), overlay) in overlay_candidates(result, &input.processes) {
+            vrfs.entry(d).or_default().entry(v).or_default().overlay = overlay;
+        }
+        let state = installed(result, &input.processes, igp, &vrfs, &|d, v, f| {
+            comps.cover(d, v, f)
+        });
+        if state.values().all(|i| i.unknown.is_empty()) {
+            return None;
+        }
+        let next = resolving(&state);
+        (!next.is_empty()).then_some(next)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2034,12 +2107,12 @@ pub(crate) fn build_round(
     devices: &BTreeMap<String, DeviceInput>,
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
     before: &Rounds,
-    initial: bool,
+    stage: Stage,
     scenario: Option<&Scenario<'_>>,
     held: Option<&Read>,
     paths: Option<&TransportPaths<'_>>,
     budget: &mut rsim_routing::bgp::RoundBudget,
-) -> BgpBuild {
+) -> std::ops::ControlFlow<Rounds, BgpBuild> {
     let mut refused: Vec<(usize, String)> = Vec::new();
     let mut changed: Vec<SessionChange> = Vec::new();
     let mut processes: Vec<BgpProcess> = Vec::new();
@@ -3141,7 +3214,7 @@ pub(crate) fn build_round(
     for ((d, v), t) in igp.iter_mut() {
         let mut set: BTreeSet<Prefix> = comps
             .of(d, v)
-            .filter(|_| initial)
+            .filter(|_| stage != Stage::Later)
             .and_then(|r| comp_keys.get(&r))
             .cloned()
             .unwrap_or_default();
@@ -4063,6 +4136,11 @@ pub(crate) fn build_round(
         igp_routes,
         observed,
     };
+    if stage == Stage::SnapshotStart
+        && let Some(next) = underlay(&input, &igp, &comps, budget)
+    {
+        return std::ops::ControlFlow::Break(next);
+    }
     // Collected choices remain evidence only for unchanged dependencies
     // of a calculation at the same position in the base pass.
     let base_read = scenario.and_then(|sc| {
@@ -4510,7 +4588,7 @@ pub(crate) fn build_round(
         Some(Err(e)) => failed_round(e, devices, before, scenario.and_then(|s| s.base), &mut vrfs),
         None => Rounds::new(),
     };
-    BgpBuild {
+    std::ops::ControlFlow::Continue(BgpBuild {
         as_path_sources,
         input,
         igp,
@@ -4522,7 +4600,7 @@ pub(crate) fn build_round(
         refused,
         changed,
         reads: Vec::new(),
-    }
+    })
 }
 
 /// Compare one direction of an established session, including policy calls.
@@ -5166,6 +5244,7 @@ mod med_tests;
 
 #[cfg(test)]
 mod tests {
+    mod underlay;
     use super::*;
     use rsim_core::{FunctionId, InterfaceId};
     use rsim_functions::Fib;

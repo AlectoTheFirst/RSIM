@@ -4803,6 +4803,16 @@ fn class_matchers<'a>(
             }
         }
     }
+    // Several processes can use identical lists. A single decision for
+    // each distinct ordered list gives the same partition of prefixes.
+    // Charge for comparing the lists before reducing the per-group cost.
+    if out.len() > 1 {
+        let levels = out.len().ilog2() as usize + 1;
+        budget.visit(checks.checked_mul(levels)?).ok()?;
+        out.sort_unstable_by(|a, b| a.entries.cmp(&b.entries));
+        out.dedup();
+        checks = out.iter().map(|list| list.entries.len().max(1)).sum();
+    }
     Some((out, checks))
 }
 
@@ -4860,12 +4870,48 @@ struct PecObserved {
     next_hops: BTreeSet<IpAddr>,
 }
 
+/// Routing inputs of a single, known local Type-2 origin. Its host MAC
+/// identifies the route. The router MAC, in contrast, affects import.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecHost {
+    proc_idx: usize,
+    tag: u32,
+    vni: u32,
+    next_hop: IpAddr,
+    route_targets: Vec<super::AdminValue>,
+    router_mac: Option<[u8; 6]>,
+    spans: usize,
+}
+
+/// The identity to restore on every key of a class member. A Type-2
+/// binding belongs only on that key, never on a related unicast key.
+#[derive(Clone, Copy)]
+struct PecTarget {
+    prefix: Prefix,
+    binding: Option<(u32, [u8; 6])>,
+}
+
+impl PecTarget {
+    fn key(self, k: RouteKey) -> RouteKey {
+        RouteKey {
+            prefix: self.prefix,
+            binding: if k.family == Family::EvpnMacIp {
+                self.binding
+            } else {
+                None
+            },
+            ..k
+        }
+    }
+}
+
 /// The signature of a prefix equivalence class: a group of keys of 1
 /// prefix with no aggregate. The groups with 1 signature have the same
-/// result up to the prefix and the spans of the prefix.
+/// result up to the host identity and source spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecSig {
     is_ipv4: bool,
+    host: Option<PecHost>,
     key_shape: Vec<(Family, Option<super::RouteDistinguisher>)>,
     policy_bits: Vec<bool>,
     networks: Vec<PecNetwork>,
@@ -4875,7 +4921,7 @@ struct PecSig {
 }
 
 /// The spans of the prefix of a class, in the order of the `network`
-/// statements, the installed routes and the seeds of its signature.
+/// statements, the installed routes and the seeds, after any local host.
 type PecSpans<'a> = Vec<&'a [SourceSpan]>;
 
 fn pec_signature<'a>(
@@ -4884,14 +4930,11 @@ fn pec_signature<'a>(
     matchers: &[&super::lists::PrefixList],
     checks: usize,
     budget: &mut ClassBudget,
-) -> Option<(Prefix, PecSig, PecSpans<'a>)> {
+) -> Option<(PecTarget, PecSig, PecSpans<'a>)> {
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
     if prefix.len() == 0
-        // A received type-2 route can have a binding even when no
-        // local process originates a MAC/IP route. Prefix substitution
-        // cannot reconstruct the other host's Ethernet tag and MAC.
-        || keys.iter().any(|k| k.prefix != prefix || k.family == Family::EvpnMacIp || k.binding.is_some())
+        || keys.iter().any(|k| k.prefix != prefix)
         || net.uncovered.contains_key(&prefix)
         || net.aggregate_prefixes.contains(&prefix)
     {
@@ -4911,6 +4954,45 @@ fn pec_signature<'a>(
         policy_bits.push(list.decision(prefix)?);
     }
     let mut spans: PecSpans<'a> = Vec::new();
+    let mut target = PecTarget {
+        prefix,
+        binding: None,
+    };
+    let mut host = None;
+    for key in keys {
+        if key.family != Family::EvpnMacIp {
+            if key.binding.is_some() {
+                return None;
+            }
+            continue;
+        }
+        // Never conflate competing origins, two bindings of one prefix,
+        // or a received advertisement with a local one.
+        let &[(pi, mi)] = net.mac_ips_by_prefix.get(&prefix)?.as_slice() else {
+            return None;
+        };
+        let p = net.procs[pi];
+        let m = &p.mac_ips[mi];
+        if host.is_some() || m.nlri() != *key || p.uncertain_attachments.contains_key(key) {
+            return None;
+        }
+        let mut route_targets = Vec::new();
+        budget.reserve(&mut route_targets, m.route_targets.len())?;
+        route_targets.extend(m.route_targets.iter().copied());
+        budget.reserve(&mut spans, 1)?;
+        budget.visit(m.spans.len()).ok()?;
+        spans.push(&m.spans);
+        target.binding = key.binding;
+        host = Some(PecHost {
+            proc_idx: pi,
+            tag: key.binding?.0,
+            vni: m.vni,
+            next_hop: m.next_hop?,
+            route_targets,
+            router_mac: m.router_mac,
+            spans: m.spans.len(),
+        });
+    }
     let mut networks = Vec::new();
     if let Some(ns) = net.networks_by_prefix.get(&prefix) {
         budget.reserve(&mut networks, ns.len())?;
@@ -4965,6 +5047,9 @@ fn pec_signature<'a>(
         budget.reserve(&mut spans, sis.len())?;
         for &si in sis {
             let s: &'a super::propagate::Seed = net.seeds[si];
+            if s.key.family == Family::EvpnMacIp {
+                return None;
+            }
             budget.path(&s.path).ok()?;
             let pi = net
                 .procs
@@ -4991,6 +5076,9 @@ fn pec_signature<'a>(
         .map_or(&[][..], Vec::as_slice);
     budget.reserve(&mut observed, marked.len())?;
     for &(pi, k) in marked {
+        if k.family == Family::EvpnMacIp {
+            return None;
+        }
         let o = net.observed[&(pi, k)];
         let count = o.peers.len().checked_add(o.next_hops.len())?;
         budget.visit(count).ok()?;
@@ -5004,8 +5092,9 @@ fn pec_signature<'a>(
         });
     }
     Some((
-        prefix,
+        target,
         PecSig {
+            host,
             is_ipv4: prefix.is_ipv4(),
             key_shape,
             policy_bits,
@@ -5031,6 +5120,14 @@ fn prefix_free_spans<'a>(net: &Net<'a>) -> BTreeSet<&'a SourceSpan> {
             out.extend(a.spans.iter());
         }
         out.extend(p.targets.spans.iter());
+        // Route maps append only spans that are not already on the path.
+        for policy in p.policy.policies.values() {
+            if let super::policy::PolicyBody::RouteMap(clauses) = &policy.body {
+                for clause in clauses {
+                    out.extend(clause.spans.iter());
+                }
+            }
+        }
     }
     out
 }
@@ -5043,10 +5140,17 @@ fn span_map(
     from: &PecSpans<'_>,
     to: &PecSpans<'_>,
     fixed: &BTreeSet<&SourceSpan>,
+    host: bool,
 ) -> Option<Vec<(SourceSpan, SourceSpan)>> {
     let mut map: BTreeMap<&SourceSpan, &SourceSpan> = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
     for (f, t) in from.iter().zip(to) {
         for (a, b) in f.iter().zip(t.iter()) {
+            // Keep host evidence one-to-one and preserve the solver's
+            // byte charges for paths containing file names.
+            if host && (a.file.len() != b.file.len() || *reverse.entry(b).or_insert(a) != a) {
+                return None;
+            }
             if *map.entry(a).or_insert(b) != b {
                 return None;
             }
@@ -5055,7 +5159,7 @@ fn span_map(
     let mut out = Vec::new();
     for (a, b) in map {
         if a != b {
-            if fixed.contains(a) {
+            if fixed.contains(a) || (host && fixed.contains(b)) {
                 return None;
             }
             out.push((a.clone(), b.clone()));
@@ -5121,10 +5225,6 @@ fn mapped_best(b: &BestPath, map: &[(SourceSpan, SourceSpan)]) -> BestPath {
         BestPath::Path(p) => BestPath::Path(mapped_path(p, map)),
         other => other.clone(),
     }
-}
-
-fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
-    RouteKey { prefix: to, ..k }
 }
 
 /// A map of the indices of the routes of one group to the indices of the
@@ -5264,9 +5364,9 @@ impl AtMap<'_> {
 
 /// The map of the key indices of the group `from` of `net` to the key
 /// indices of the group of the same keys at the prefix `to`.
-fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u32)> {
+fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: PecTarget) -> Vec<(u32, u32)> {
     from.iter()
-        .map(|k| (net.key_id(k), net.key_id(&remap_key(*k, to))))
+        .map(|k| (net.key_id(k), net.key_id(&to.key(*k))))
         .collect()
 }
 
@@ -5681,6 +5781,9 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
     };
     let text = prefix.to_string();
     let has_macs = res.keys.iter().any(|k| k.family == Family::EvpnMacIp);
+    if has_macs && (!res.fixed_point || !matches!(res.convergence, Convergence::Converged { .. })) {
+        return false;
+    }
     !matches!(res.convergence, Convergence::Unknown { .. })
         && !res.forward_cycles().any(|cycle| {
             cycle.changing.values().flatten().any(
@@ -5726,7 +5829,7 @@ fn worker_count(units: usize, workers: impl FnOnce() -> usize) -> usize {
 }
 
 const UNEXAMINED: &str = "prefix group admission";
-type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
+type Member<'a> = (usize, Option<(PecTarget, PecSpans<'a>)>);
 
 // Charge one visit per key and the logical queue storage of the whole
 // group before classification or reuse. A failed admission spends nothing
@@ -5819,6 +5922,8 @@ fn compute_with_workers(
 /// its logical queue storage count again on every round, even on a hit.
 #[derive(Default)]
 pub struct RoundBudget(WorkBudget<false>);
+
+mod underlay;
 
 impl RoundBudget {
     /// Whether a second solve of these groups fits without displacing any
@@ -5922,11 +6027,11 @@ fn compute_round(
             .as_ref()
             .and_then(|(lists, checks)| pec_signature(&net, keys, lists, *checks, &mut allowance))
         {
-            Some((prefix, sig, spans)) => {
+            Some((target, sig, spans)) => {
                 pec_map
                     .entry(sig)
                     .or_default()
-                    .push((gi, Some((prefix, spans))));
+                    .push((gi, Some((target, spans))));
             }
             None => {
                 work_units.push(vec![(gi, None)]);
@@ -5987,14 +6092,14 @@ fn compute_round(
         let reusable = unit.len() > 1
             && rep_class
                 .as_ref()
-                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
+                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, p.prefix));
         for (gi, class) in &unit[1..] {
             let gi = *gi;
             let shared = reusable
                 .then_some(())
                 .and(rep_class.as_ref().zip(class.as_ref()))
                 .and_then(|((_, from), (to, spans))| {
-                    span_map(from, spans, &fixed).map(|m| (*to, m))
+                    span_map(from, spans, &fixed, to.binding.is_some()).map(|m| (*to, m))
                 });
             let Some((to, spans)) = shared else {
                 publish(gi, run(gi));
@@ -6005,7 +6110,7 @@ fn compute_round(
                 keys: key_map(&net, &groups_keys[rep_gi], to),
                 spans,
             };
-            let res = map.group(&rep_res, |k| remap_key(k, to));
+            let res = map.group(&rep_res, |k| to.key(k));
             let events = map.events(&rep_events, gi);
             publish(
                 gi,
@@ -6487,8 +6592,10 @@ mod tests {
     mod accounting;
     mod classification;
     mod effects;
+    mod evpn_classes;
     mod reuse;
     mod stable_effects;
+    mod underlay;
     mod witness_budget;
 
     use std::net::Ipv4Addr;
