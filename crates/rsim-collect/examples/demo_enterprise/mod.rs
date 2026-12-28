@@ -204,7 +204,14 @@ pub fn generate_global(out: &Path) -> io::Result<()> {
     generate_with(out, global::estate)
 }
 
-/// Writes the folder of the estate that `estate` gives for each cycle.
+/// Generates a global estate in a new directory. Never replace a recorded demo.
+pub fn generate_scaled(out: &Path, count: &str) -> io::Result<()> {
+    let population = global::population(count)?;
+    std::fs::create_dir(out)?;
+    write_cycles(out, |n| global::with_population(n, Some(population)))
+}
+
+/// Replace the recorded cycles of a fixed demo.
 fn generate_with(out: &Path, estate: fn(usize) -> Estate) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
     for entry in std::fs::read_dir(out)? {
@@ -214,6 +221,10 @@ fn generate_with(out: &Path, estate: fn(usize) -> Estate) -> io::Result<()> {
             std::fs::remove_dir_all(entry.path())?;
         }
     }
+    write_cycles(out, estate)
+}
+
+fn write_cycles(out: &Path, estate: impl Fn(usize) -> Estate) -> io::Result<()> {
     let mut before: Option<Files> = None;
     for n in 1..=CYCLES {
         let (files, devices) = cycle(estate(n));

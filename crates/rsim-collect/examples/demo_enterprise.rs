@@ -16,8 +16,14 @@ fn main() {
             out,
             demo_enterprise::generate_global(std::path::Path::new(out)),
         ),
+        [out, estate, option, count] if estate == "global" && option == "--endpoints" => (
+            out,
+            demo_enterprise::generate_scaled(std::path::Path::new(out), count),
+        ),
         _ => {
-            eprintln!("usage: demo_enterprise <output folder> [global]");
+            eprintln!(
+                "usage: demo_enterprise <output folder> [global [--endpoints 100|1000|10000|50000]]"
+            );
             std::process::exit(2);
         }
     };

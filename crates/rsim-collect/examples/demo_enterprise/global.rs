@@ -8,6 +8,9 @@ use std::net::Ipv4Addr;
 use super::build::{Builder, nbr, passive_ospf, sc};
 use super::model::*;
 
+mod scale;
+pub(crate) use scale::population;
+
 /// The short name of each site: the 2 data centres, the head office, the
 /// regional offices and the branches.
 pub const SITES: [&str; 9] = [
@@ -927,6 +930,10 @@ fn office(
 
 /// The estate of a cycle, from 1.
 pub fn estate(cycle: usize) -> Estate {
+    with_population(cycle, None)
+}
+
+pub(crate) fn with_population(cycle: usize, population: Option<[usize; 9]>) -> Estate {
     let mut b = Builder {
         e: Estate::default(),
         p2p: Default::default(),
@@ -988,6 +995,9 @@ pub fn estate(cycle: usize) -> Estate {
             [(dcs[near].wans[br % 2], 80), (dcs[far].wans[br % 2], 180)],
             ip(10, 100, 255, b8),
         );
+    }
+    if let Some(counts) = population {
+        scale::expand(&mut b, counts);
     }
     passive_ospf(&mut b.e);
     b.e.check();
