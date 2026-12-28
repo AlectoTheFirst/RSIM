@@ -510,6 +510,27 @@ rsim-collect --data <data folder> seed --demo demo
 
 The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
 
+### Global demo size
+
+Use `global --endpoints` to generate three collection cycles in a new directory. Its parent must exist. The generator rejects other counts and existing destinations. The count includes the 56 named hosts in the global demo. Without this option, both demo commands keep their fixed sizes. The example uses a new store with its own snapshot keys.
+
+```sh
+cargo run --release --locked -p rsim-collect --example demo_enterprise -- ../demo-10000 global --endpoints 10000
+rsim-collect --data ../store-10000 init-keys
+rsim-collect --data ../store-10000 seed --demo ../demo-10000
+```
+
+| Endpoints | Network devices | Guests and servers in both data centres | Office and branch endpoints |
+|---:|---:|---:|---:|
+| 100 | 57 | 50 | 50 |
+| 1000 | 62 | 500 | 500 |
+| 10000 | 157 | 5000 | 5000 |
+| 50000 | 584 | 25000 | 25000 |
+
+Each guest has its own IP and MAC on a shared server uplink. Each new office workstation has its own access port. The generator adds VLANs, gateways, access and distribution switches, and extends the WAN database restrictions to the new database subnets. The three cycles retain the same host attachments, the Amsterdam firewall change and the provider failure.
+
+Generate large estates on demand outside the repository. To check a size from generation through replay, set `RSIM_DEMO_ENDPOINTS` to the count and run `cargo test --locked -p rsim-collect --test integration -- demo::scale::scaled_global_replays_all_cycles --ignored --nocapture`. Without the environment variable, the nightly check compares two 100-host generations and seeds all three snapshots. Setting the count also runs the routing, attachment and path checks on the twins.
+
 ## Decisions and assumptions
 
 rsim decides a packet outcome from collected operational state, classified config stanzas and vendor profiles backed by vendor documentation and RFCs. Computed routes, OSPF databases and spanning trees are checked against collected tables before a scenario relies on them. When evidence is missing or vendor behaviour is unconfirmed, rsim returns `Unknown` with the cause and source lines for the affected packets and leaves unrelated traffic decided.

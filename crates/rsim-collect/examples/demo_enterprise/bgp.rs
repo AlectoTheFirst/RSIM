@@ -118,11 +118,11 @@ pub fn tables(e: &Estate, t: &Tables, d: usize, n: &Neighbor) -> NeighborTables 
         return NeighborTables::default();
     }
     let key = (d, n.vrf.clone(), n.addr);
-    let installed_elsewhere = |prefix: (Ipv4Addr, u8)| {
-        t.ribs[d].iter().any(|r| {
-            r.vrf == n.vrf && r.prefix == prefix && !matches!(r.kind, Kind::Ebgp | Kind::Ibgp)
-        })
-    };
+    let non_bgp: std::collections::BTreeSet<_> = t.ribs[d]
+        .iter()
+        .filter(|r| r.vrf == n.vrf && !matches!(r.kind, Kind::Ebgp | Kind::Ibgp))
+        .map(|r| r.prefix)
+        .collect();
     let of = |x: &super::bgpsim::Rx, best: bool| Path {
         prefix: x.prefix,
         next_hop: x.next_hop.unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -133,7 +133,7 @@ pub fn tables(e: &Estate, t: &Tables, d: usize, n: &Neighbor) -> NeighborTables 
         weight: x.weight,
         from: x.from,
         best,
-        rib_failure: best && installed_elsewhere(x.prefix),
+        rib_failure: best && non_bgp.contains(&x.prefix),
         community: None,
     };
     let rx = t.bgp.received.get(&key).cloned().unwrap_or_default();

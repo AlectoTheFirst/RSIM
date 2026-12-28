@@ -604,19 +604,25 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
             } else {
                 s.vrf.as_str()
             };
-            let cost = |p: &Rx, vrf: &str| -> Option<u32> {
+            // Host routes on a VTEP share one resolution in this round.
+            let mut costs = BTreeMap::new();
+            let mut cost = |p: &Rx, vrf: &str| -> Option<u32> {
                 let Some(nh) = p.next_hop else {
                     return Some(0);
                 };
-                if own[i].contains(&nh) {
-                    return None;
-                }
-                let r = lookup(&igp[s.d], vrf, nh).or_else(|| {
-                    lookup(&rib[s.d], vrf, nh).filter(|r| matches!(r.kind, Kind::Ebgp | Kind::Ibgp))
-                })?;
-                Some(match r.kind {
-                    Kind::Connected | Kind::Local | Kind::Ebgp | Kind::Ibgp => 0,
-                    _ => r.metric,
+                // The only lookup contexts are the speaker VRF and the underlay.
+                *costs.entry((vrf == "default", nh)).or_insert_with(|| {
+                    if own[i].contains(&nh) {
+                        return None;
+                    }
+                    let r = lookup(&igp[s.d], vrf, nh).or_else(|| {
+                        lookup(&rib[s.d], vrf, nh)
+                            .filter(|r| matches!(r.kind, Kind::Ebgp | Kind::Ibgp))
+                    })?;
+                    Some(match r.kind {
+                        Kind::Connected | Kind::Local | Kind::Ebgp | Kind::Ibgp => 0,
+                        _ => r.metric,
+                    })
                 })
             };
             let seeds = s.nbs.iter().flat_map(|n| &n.seeds);

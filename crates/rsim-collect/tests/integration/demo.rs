@@ -905,3 +905,5 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
         delivered(t);
     }
 }
+
+mod scale;
