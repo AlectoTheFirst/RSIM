@@ -60,6 +60,8 @@ The volume `rsim-data` holds the encrypted store and the pins. The API mounts it
 
 The Helm chart `deploy/helm/rsim` installs one instance. It creates one pod with `rsim-api` and, when `collector.enabled` is true, the collector on one volume with the data folder `/data/rsim`, plus a PostgreSQL StatefulSet for the inventory and sign-in. `rsim-api` applies the database migrations at startup, so the chart has no migration job.
 
+For routers outside the pod's network, configure [SSH jump hosts](/RSIM/rsim/collection/#remote-collection-through-ssh-jump-hosts) in Inventory. Set [snapshot retention](/RSIM/rsim/collection/#snapshot-retention) in the same inventory.
+
 Create two Secrets in the target namespace before installation. The following example uses the default [snapshot key](#snapshot-keys) paths above and the release name `rsim`. Keep the file contents out of Helm values and manifests.
 
 ```sh
@@ -76,6 +78,7 @@ helm install rsim deploy/helm/rsim -n rsim -f <values file>
 | `snapshotKeys.envelopeSecret`, `snapshotKeys.privateKeySecret` | Separate Secret names. Defaults append `-envelope` and `-private` to the full instance name. The API, collector and demo seed mount `envelope.cms` and `private.key` read-only with mode 0440 and the pod group. |
 | `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets and the secrets of a GitHub source. Keep the key across upgrades. |
 | `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |
+| `collector.strictPins` | Rejects unpinned SSH host keys and unpinned certificates when using certificate pins. The default is `false`. |
 | `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/<demo.estate>` when the store is empty |
 | `demo.estate` | The folder of the demo estate in the collector image, `demo` or `demo-global`. The default is `demo` |
 | `ingress.host`, `ingress.tls.secretName`, `api.trustedProxies` | The host behind the ingress. An HTTPS host needs the address of the proxy in `api.trustedProxies`. |

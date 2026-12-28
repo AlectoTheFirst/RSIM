@@ -15,6 +15,8 @@ import { Pill } from "./Pill";
 import { Segmented } from "./Segmented";
 import { reloadMark } from "./url";
 
+declare const __RSIM_VERSION__: string;
+
 /** The current time in ms, read again each second. */
 function useNow(): number {
   const [now, setNow] = useState(Date.now());
@@ -249,7 +251,10 @@ export function TopBar(props: {
   const layers = props.info?.id === props.twin ? props.info.layers.length : 0;
   return (
     <header class="topbar">
-      <span class="topbar-mark t-wordmark">RSIM</span>
+      <span class="topbar-mark">
+        <span class="t-wordmark">RSIM</span>
+        <span class="t-label">{__RSIM_VERSION__}</span>
+      </span>
       <SnapshotControl twins={props.twins} twin={props.twin} pin={props.pin} info={props.info} state={props.state} onTwin={props.onTwin} />
       <Nav view={props.view} views={props.views} href={props.href} onView={props.onView} whatIfCount={props.whatIfCount} />
       {layers && !props.whatIfCount ? <span class="muted">{layers} what-if layers</span> : null}

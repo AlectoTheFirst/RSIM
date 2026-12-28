@@ -13,6 +13,7 @@ FROM docker.io/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410
 WORKDIR /src/ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
+COPY Cargo.toml /src/
 COPY ui/ ./
 RUN npm run build
 

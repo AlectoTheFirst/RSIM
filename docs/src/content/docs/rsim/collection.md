@@ -23,6 +23,63 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `pa
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
+## Remote collection through SSH jump hosts
+
+Run one `rsim-collect` writer per snapshot store. The collector connects to the first jump host over SSH. Each jump host must allow SSH TCP forwarding (`direct-tcpip`) to the next host and port. The last jump host must reach the router's SSH port, normally 22. A shell login alone does not establish that forwarding works.
+
+The jump hosts need no rsim software. A site that can only initiate outbound connections cannot use this route. rsim has no remote agent that sends results back to the central collector.
+
+### Configure a route in Inventory
+
+The Helm chart uses the PostgreSQL inventory. Editing routes requires `rsim.inventory.write`. Requesting a collection requires `rsim.inventory.collect`.
+
+1. In Credentials, add a credential for each jump host and a separate read-only credential for the routers. SSH accepts a password or a private key.
+2. In Routes, select Add jump host. Enter a name, an address (`host` or `host:port`) and the host's credential. Save each host.
+3. Select Add route. Give the route a name and select the jump hosts in order, starting with the one the collector can reach. Leave the proxy empty unless the first connection uses a proxy. Select Save.
+4. In Devices, edit the group. Select the router credential and the route, then save. To test a single router first, open its device panel, select Override group settings and save the route on that device.
+5. Select Collect now on one router. Check the last cycle in Devices and the [collection status](#failed-reads). When it loads the inventory, the collector logs the device address and the jump hosts in connection order.
+
+An empty device setting inherits the group route. For a directly reachable router in a group that uses jump hosts, create a named route with no proxy and no jump hosts. Select that route on the router.
+
+### Env file without PostgreSQL
+
+In this example, the collector reaches `edge` through `gateway` and then `branch`. It connects to `local` directly. The key files must be readable by the collector.
+
+```text
+JUMP_GATEWAY_IP=192.0.2.10
+JUMP_GATEWAY_USER=transit
+JUMP_GATEWAY_KEY_FILE=/run/keys/gateway
+JUMP_BRANCH_IP=198.51.100.10:2222
+JUMP_BRANCH_USER=transit
+JUMP_BRANCH_KEY_FILE=/run/keys/branch
+
+IOSXE_USER=readonly
+IOSXE_KEY_FILE=/run/keys/routers
+IOSXE_EDGE_IP=203.0.113.20
+IOSXE_EDGE_VIA=gateway,branch
+IOSXE_LOCAL_IP=192.0.2.20
+```
+
+`IOSXE_VIA` sets the jump hosts for all IOS-XE routers. A device value takes precedence. An empty `IOSXE_LOCAL_VIA=` skips the jump hosts for `local`. Proxy settings apply independently. The same rules apply to `VYOS`, `NXOS` and `IOSXR`.
+
+After a collection, run `rsim-collect --data <data folder> status` to check the latest snapshot. For a failed section, `old` indicates a retained copy and `missing` indicates no successful read.
+
+With `RSIM_INVENTORY_URL` set, the collector reads the routes from PostgreSQL. Configure the routes in Inventory or [import the env file](#postgresql-inventory).
+
+### SSH host keys
+
+For SSH routers, the collector pins each host key on first contact by default. It rejects a key that differs from its pin. With `run --strict-pins` or Helm `collector.strictPins: true`, provision the verified public host keys in `<data folder>/pins` before starting the collector. The chart uses `/data/rsim/pins`.
+
+Each SSH line has the form `ssh <route> <key type> <base64 public key>`. Use the first two fields of the OpenSSH public key without its comment. The direct router `local` uses `192.0.2.20` as its route. The connection to `edge` needs a pin for each of these routes.
+
+```text
+192.0.2.10
+192.0.2.10>198.51.100.10:2222
+192.0.2.10>198.51.100.10:2222>203.0.113.20
+```
+
+A proxy address precedes the first hop when the route uses a proxy. A change to the path can require new pins even when the router address stays the same.
+
 ## UniFi switch uplinks
 
 When a switch reports its parent switch and the parent port but omits its own uplink port, rsim checks LLDP for a unique local port. An LLDP port ID or the parent’s downlink table must confirm the connection. Conflicting records leave the link unresolved. VLAN membership, port state and spanning tree still determine which frames can cross the link.
@@ -80,6 +137,14 @@ rsim-api --inventory "$RSIM_INVENTORY_URL" --env <env file>   # GET and PUT /v1/
 ```
 
 With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
+
+## Snapshot retention
+
+In Inventory, open Collection and retention. Under Snapshot retention, enter a whole number from 1 to 3650 days and select Save. The setting applies to the whole store. The default is 30 days. A collector without a PostgreSQL inventory uses the default.
+
+The collector reads the new value at the next inventory reload. It checks for expired snapshots after writing a snapshot, at most once per hour. It always keeps the newest snapshot and preserves snapshots that readers still hold. Shortening the period can delete existing history at the next cleanup. Increasing it cannot recover deleted snapshots.
+
+At one published snapshot per minute, 30 days of history can contain 43,200 snapshots. The [snapshot control](/RSIM/rsim/browser-ui/#snapshot-control) lists the runs the API holds in memory.
 
 ## Demo estate
 

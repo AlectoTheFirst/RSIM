@@ -406,6 +406,8 @@ button.link {
 }
 
 .topbar-mark {
+  display: flex;
+  flex-direction: column;
   color: var(--ink);
 }
 

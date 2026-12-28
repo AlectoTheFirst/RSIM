@@ -11,7 +11,9 @@ description: The TypeScript, Preact and Vite browser interface embedded in rsim-
 2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
 3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
 
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot control, the 6 views, the Preferences menu (theme, colours, row height and "Map colours") and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
+A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar shows the rsim version under the wordmark. The UI build uses the workspace version with the same `v` prefix as the GitHub release tag.
+
+The top bar also holds the snapshot control, the 6 views, the Preferences menu (theme, colours, row height and "Map colours") and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
 
 ## Snapshot control
 
@@ -45,8 +47,12 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 | What-If | Scenario list by origin with the drafts of the user, layers with toggles, previews and the layer editor, guardrail suite selection, JSON import and export, clone, revert and promotion of a draft, and the modes Impact, Blast radius and N-1 Sweep with a detail panel of each change. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
 | Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
-| Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection settings, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
+| Inventory | Devices, Credentials, Routes with [SSH jump hosts](/RSIM/rsim/collection/#remote-collection-through-ssh-jump-hosts), Collection and retention, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
 | Settings | The tabs Users, Access tiers, Group mappings, SSO providers, API tokens, GitHub (the GitHub sources with "Sync"), Settings and Events. |
+
+## Snapshot retention
+
+Open Inventory and select Collection and retention. The Snapshot retention card shows how many days the collector keeps. Users with `rsim.inventory.write` can set [the retention period](/RSIM/rsim/collection/#snapshot-retention) and select Save or press Enter. Cancel or Escape restores the saved value.
 
 ## Query defaults
 
