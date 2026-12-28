@@ -499,20 +499,33 @@ fn down(req: &Request) -> Vec<String> {
         .collect()
 }
 
-/// The parameters `down` of a request as the query part of a URL, or an
-/// empty text with none.
-fn down_query(req: &Request) -> String {
-    down(req)
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            format!(
-                "{}down={}",
-                if i == 0 { '?' } else { '&' },
-                percent_encode(v)
-            )
-        })
-        .collect()
+/// Keep the representation out of the query id. The redirect names the
+/// requested form so a client following it can use the first answer.
+fn answer_query(req: &Request) -> String {
+    let p = params(req);
+    let mut suffix = String::new();
+    let mut append = |key: &str, value: &str| {
+        suffix.push(if suffix.is_empty() { '?' } else { '&' });
+        suffix.push_str(key);
+        suffix.push('=');
+        suffix.push_str(&percent_encode(value));
+    };
+    for key in ["form", "drawing"] {
+        if let Some(value) = p.get(key) {
+            append(key, value);
+        }
+    }
+    for link in down(req) {
+        append("down", &link);
+    }
+    suffix
+}
+
+#[derive(Serialize)]
+struct WithDrawing<T> {
+    #[serde(flatten)]
+    answer: T,
+    drawing: rsim_contract::topology::TopologyOut,
 }
 
 fn form(req: &Request) -> Result<Form, Problem> {
@@ -750,7 +763,7 @@ fn route(
     parts: &[&str],
     user: Option<&rsim_inventory::Principal>,
 ) -> Result<Response, Problem> {
-    let contract = contract_version();
+    let mut contract = contract_version();
     let not_found = || problem(404, "not_found", format!("{} is not a resource", req.path));
     match parts {
         [] | ["index.html"] | ["assets", _] | ["fonts", _] => {
@@ -936,6 +949,30 @@ fn route(
                     "invalid_query",
                     format!("down is not a parameter of {}", req.path),
                 ));
+            }
+            // Check both scopes before a conditional GET can return 304.
+            if matches!(rest, ["queries"] | ["queries", _]) {
+                let f = form(req)?;
+                match params(req).get("drawing").copied() {
+                    None | Some("false") => {}
+                    Some("true") if f == Form::Full => {
+                        if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_TOPOLOGY)) {
+                            return Err(problem(
+                                403,
+                                "forbidden",
+                                "drawing requires the scope rsim.twin.topology".into(),
+                            ));
+                        }
+                        contract.push_str(".drawing");
+                    }
+                    _ => {
+                        return Err(problem(
+                            422,
+                            "invalid_query",
+                            "drawing must be true or false and requires form=full when true".into(),
+                        ));
+                    }
+                }
             }
             let whatif = !down.is_empty()
                 || twin.contains('~')
@@ -1244,7 +1281,7 @@ fn twin_route(
             } else {
                 &l.identity.base
             };
-            let location = format!("/v1/twins/{segment}/queries/{q}{}", down_query(req));
+            let location = format!("/v1/twins/{segment}/queries/{q}{}", answer_query(req));
             let body =
                 json!({"rsim_json": VERSION, "kind": "query_ref", "qid": q, "href": location});
             let mut r = json_response(&body);
@@ -1256,15 +1293,30 @@ fn twin_route(
             method(req, "GET")?;
             let (a, set) = query_args(state.recall(q)?, top)?;
             let f = form(req)?;
+            let drawing = p.get("drawing") == Some(&"true");
             if set {
                 let input = args::set_query(&a, &[]).map_err(err)?;
                 Ok(match f {
+                    Form::Full if drawing => {
+                        let answer = commands::run_set(&input, l).map_err(err)?;
+                        json_response(&WithDrawing {
+                            answer: commands::set_output(&input, l, &answer).map_err(err)?,
+                            drawing: rsim_cli::topology::drawing(top, l, &answer),
+                        })
+                    }
                     Form::Full => json_response(&commands::set(&input, l).map_err(err)?),
                     f => json_response(&commands::set_brief(&input, l, f).map_err(err)?),
                 })
             } else {
                 let input = args::query(&a, &[]).map_err(err)?;
                 Ok(match f {
+                    Form::Full if drawing => {
+                        let answer = commands::run(&input, l).map_err(err)?;
+                        json_response(&WithDrawing {
+                            answer: commands::path_output(&input, l, &answer).map_err(err)?,
+                            drawing: rsim_cli::topology::drawing(top, l, &answer),
+                        })
+                    }
                     Form::Full => json_response(&commands::path(&input, l).map_err(err)?),
                     f => json_response(&commands::path_brief(&input, l, f).map_err(err)?),
                 })
@@ -1416,7 +1468,7 @@ fn twin_route(
                 level: p.get("level").map(|s| s.to_string()),
                 layers: list("layer"),
                 devices: list("device"),
-                around: p.get("around").map(|s| s.to_string()),
+                around: None,
                 hops: match p.get("hops") {
                     Some(h) => Some(h.parse().map_err(|_| {
                         problem(422, "invalid_filter", format!("hops {h} is not a number"))
@@ -1427,7 +1479,14 @@ fn twin_route(
                 protocol: list("protocol"),
                 family: list("family"),
             };
-            let out = rsim_cli::topology::topology(top, l, &view).map_err(err)?;
+            let centres: Vec<_> = req
+                .query
+                .iter()
+                .filter(|(k, _)| k == "around")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            let out =
+                rsim_cli::topology::topology_with_centres(top, l, &view, &centres).map_err(err)?;
             export(&out, p.get("format").copied())
         }
         ["queries", q, "topology"] => {
@@ -1929,6 +1988,9 @@ fn mcp(
         },
     })
 }
+
+#[cfg(test)]
+mod query_tests;
 
 #[cfg(test)]
 mod tests {

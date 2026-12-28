@@ -119,6 +119,8 @@ export interface ScopeApi {
   /** The twin devices named by a column of the table `devices` (`device` or `store_device`), at most `limit`, and the number of all. */
   devicesWhere(column: "device" | "store_device", values: readonly string[], limit: number): Promise<{ devices: string[]; total: number }>;
   topology(params: Record<string, string>): Promise<TopologyOut>;
+  /** One induced graph including links between neighbours of different centres. */
+  neighbourhood?(centres: readonly string[]): Promise<TopologyOut>;
   /** The endpoints of each device: the counts of the table `attachments` by device. */
   endpointCounts(devices: readonly string[]): Promise<Map<string, number>>;
   /** The rows of the table `neighbours` of the devices. */
@@ -139,6 +141,11 @@ export function scopeApi(twin: string): ScopeApi {
       return { devices: out.rows.map((r) => r[i]).filter((d): d is string => typeof d === "string"), total: out.total };
     },
     topology: (params) => getTopology(twin, params),
+    neighbourhood(centres) {
+      const params = new URLSearchParams({ layer: MAP_LAYERS, hops: "1" });
+      for (const centre of centres) params.append("around", centre);
+      return getTopology(twin, params);
+    },
     async endpointCounts(devices) {
       if (devices.length === 0) return new Map();
       const out = await tableUnique(twin, "attachments", { columns: "device", device: devices.join(",") });
@@ -229,6 +236,28 @@ export async function resolveScope(
     const topology = await api.topology({ device: devices.join(","), layer: MAP_LAYERS });
     return { state: "draw", topology, devices: deviceNames(topology), neighbours: true };
   };
+  const neighbourhood = async (own: string[], expand: string[]): Promise<ScopeResult> => {
+    const centres = [...new Set([...own, ...expand])];
+    if (centres.length > MAX_DRAWN) return { state: "too-many", count: centres.length };
+    if (api.neighbourhood) {
+      try {
+        const topology = await api.neighbourhood(centres);
+        const devices = deviceNames(topology);
+        if (devices.length > MAX_DRAWN) return { state: "too-many", count: devices.length };
+        // A server that reads a single centre can return an incomplete graph.
+        const present = new Set(devices);
+        if (centres.every((d) => present.has(d))) return { state: "draw", topology, devices, neighbours: true };
+      } catch (e) {
+        const count = tooManyNodes(e);
+        if (count !== undefined) return { state: "too-many", count };
+        // A proxy can reject a long URL with one parameter per device.
+        if (!(e instanceof ApiProblem && e.status === 414)) throw e;
+      }
+    }
+    const all = new Set(own);
+    const fits = await addNeighbours(api, centres, all);
+    return fits === true ? byList([...all].sort(natural)) : { state: "too-many", count: fits };
+  };
   switch (scope.kind) {
     case "twin": {
       const total = await api.deviceTotal();
@@ -249,20 +278,16 @@ export async function resolveScope(
       if (behind.total > MAX_DRAWN || all.size > MAX_DRAWN) return { state: "too-many", count: Math.max(behind.total, all.size) };
       return byList([...all].sort(natural));
     }
-    case "device": {
-      const all = new Set([scope.device]);
-      const fits = await addNeighbours(api, [scope.device, ...scope.expand], all);
-      if (fits !== true) return { state: "too-many", count: fits };
-      return byList([...all].sort(natural));
-    }
+    case "device":
+      return neighbourhood([scope.device], scope.expand);
     case "paths": {
       const own = pathDevices(paths ?? []);
       if (own.length === 0) return { state: "none" };
       if (own.length > MAX_DRAWN) return { state: "too-many", count: own.length };
-      const all = new Set(own);
-      const fits = (await addNeighbours(api, [...own, ...scope.expand.filter((d) => !own.includes(d))], all)) === true;
-      const r = await byList(fits ? [...all] : own);
-      return r.state === "draw" ? { ...r, neighbours: fits } : r;
+      const view = await neighbourhood(own, scope.expand);
+      if (view.state !== "too-many") return view;
+      const r = await byList(own);
+      return r.state === "draw" ? { ...r, neighbours: false } : r;
     }
   }
 }

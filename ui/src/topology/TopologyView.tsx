@@ -2,7 +2,7 @@
 // it, the chips of the query and the scope, its controls, and the panel of
 // the selected card.
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getPathDrawing, getQuery, tableRows, topologyFileUrl } from "../api/client";
+import { ApiProblem, type TraceResult, getInventory, queryForMap, tableRows, topologyFileUrl } from "../api/client";
 import { type Site, sitesByName } from "../inventory/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { Icon } from "../page/Icon";
@@ -26,6 +26,8 @@ export interface TopologyProps {
   twin: string;
   /** The query id of the page, or null. */
   qid: string | null;
+  trace?: TraceResult | null;
+  onTrace?: (trace: TraceResult) => void;
   down?: readonly string[];
   /** The search part of the URL of the page. */
   search: string;
@@ -118,7 +120,7 @@ export function TopologyView(props: TopologyProps) {
 
   const rawBranch = new URLSearchParams(props.search).get("branch");
   const branch = rawBranch !== null && /^\d+$/.test(rawBranch) ? Number(rawBranch) : null;
-  const pathKey = `${twin}\u0000${qid ?? ""}\u0000${down.join(",")}\u0000${branch ?? ""}`;
+  const pathKey = JSON.stringify([twin, qid, down, branch]);
   const drawKey = `${pathKey}\u0000${scopeKey}`;
   // The number of reads of the inventory and of the paths after a failed read.
   const [inventoryTry, setInventoryTry] = useState(0);
@@ -161,10 +163,11 @@ export function TopologyView(props: TopologyProps) {
     }
     let live = true;
     setPaths(null);
-    Promise.all([getQuery(twin, qid, down), getPathDrawing(twin, qid, down)])
-      .then(([{ out }, drawing]) => {
-        if (live)
-          setPaths({ key: pathKey, list: withPeers(pathsOf(out, branch), drawing), text: queryText(out), overlay: overlayOf(drawing), problem: null });
+    queryForMap(twin, qid, down, props.trace)
+      .then(({ trace, drawing }) => {
+        if (!live) return;
+        if (trace !== props.trace) props.onTrace?.(trace);
+        setPaths({ key: pathKey, list: withPeers(pathsOf(trace.out, branch), drawing), text: queryText(trace.out), overlay: overlayOf(drawing), problem: null });
       })
       .catch((e: unknown) => {
         if (live) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });

@@ -701,6 +701,15 @@ pub fn run(input: &QueryInput, twin: &Twin) -> Result<Answer, QueryError> {
 
 pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryError> {
     let answer = run(input, twin)?;
+    path_output(input, twin, &answer)
+}
+
+/// Render a path from the same execution used for the path drawing.
+pub fn path_output(
+    input: &QueryInput,
+    twin: &Loaded,
+    answer: &Answer,
+) -> Result<PathAnswerOut, QueryError> {
     Ok(PathAnswerOut {
         rsim_json: VERSION,
         kind: "path_answer".into(),
@@ -708,7 +717,7 @@ pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryErr
         twin: twin.identity.clone(),
         query: input.echo(),
         notes: input.notes(),
-        answer: crate::json::try_answer_json(&answer)?,
+        answer: crate::json::try_answer_json(answer)?,
     })
 }
 
@@ -769,13 +778,22 @@ pub fn run_set(input: &SetInput, twin: &Twin) -> Result<Answer, QueryError> {
 
 pub fn set(input: &SetInput, twin: &Loaded) -> Result<SetAnswerOut, QueryError> {
     let answer = run_set(input, twin)?;
+    set_output(input, twin, &answer)
+}
+
+/// Render a set from the same execution used for the path drawing.
+pub fn set_output(
+    input: &SetInput,
+    twin: &Loaded,
+    answer: &Answer,
+) -> Result<SetAnswerOut, QueryError> {
     Ok(SetAnswerOut {
         rsim_json: VERSION,
         kind: "set_answer".into(),
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        answer: crate::json::try_answer_json(&answer)?,
+        answer: crate::json::try_answer_json(answer)?,
     })
 }
 

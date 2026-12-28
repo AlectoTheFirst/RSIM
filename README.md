@@ -329,6 +329,8 @@ The server keeps up to 64 MiB of long query text. It removes the oldest entries 
 | A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
 
+To get a full trace and its path drawing from one execution, use `POST /v1/twins/store/queries?form=full&drawing=true` and follow the redirect. This requires both `rsim.twin.query` and `rsim.twin.topology` when sign-in is enabled. For a graph around several devices, repeat `around` on the topology URL, for example `?around=leaf1&around=leaf2&hops=1`.
+
 The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. Named scenario twins use `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
 
 The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced`. A page of another origin needs `--allow-origin <origin>`.

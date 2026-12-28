@@ -108,7 +108,7 @@ pub fn parts(t: &Loaded, name: &str) -> Result<Vec<Arc<Frame>>, QueryError> {
         .iter()
         .position(|x| x.name == d.name)
         .expect("a table of the catalog");
-    Ok(t.tables.0[i]
+    Ok(t.tables.frames[i]
         .get()
         .and_then(|b| b.as_ref().ok())
         .map(|(_, p)| p.clone())
@@ -119,19 +119,20 @@ pub fn parts(t: &Loaded, name: &str) -> Result<Vec<Arc<Frame>>, QueryError> {
 /// the frames of the rows of each device that it is made of.
 type Built = Result<(Frame, Vec<Arc<Frame>>), String>;
 
-/// The columns of each table of a twin, built when a request first names
-/// the table and kept with the twin, and the facts of the join columns.
-pub struct TableCache(
-    Vec<OnceLock<Built>>,
-    OnceLock<Result<collected::Joins, String>>,
-);
+/// Columns and indexes built on first use and owned by one immutable twin.
+pub struct TableCache {
+    frames: Vec<OnceLock<Built>>,
+    joins: OnceLock<Result<collected::Joins, String>>,
+    pub(crate) topology: crate::topology::Indexes,
+}
 
 impl Default for TableCache {
     fn default() -> Self {
-        TableCache(
-            table::TABLES.iter().map(|_| OnceLock::new()).collect(),
-            OnceLock::new(),
-        )
+        TableCache {
+            frames: table::TABLES.iter().map(|_| OnceLock::new()).collect(),
+            joins: OnceLock::new(),
+            topology: Default::default(),
+        }
     }
 }
 
@@ -142,7 +143,7 @@ pub fn frame<'a>(t: &'a Loaded, def: &'static TableDef) -> Result<&'a Frame, Que
         .iter()
         .position(|d| d.name == def.name)
         .expect("a table of the catalog");
-    t.tables.0[i]
+    t.tables.frames[i]
         .get_or_init(|| build(t, def))
         .as_ref()
         .map(|(f, _)| f)

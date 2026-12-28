@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use rsim_contract::args::TopologyViewArgs;
 use rsim_contract::claim;
@@ -27,21 +28,45 @@ use crate::json::{VERSION, snake};
 /// The largest number of nodes of one response.
 pub const MAX_NODES: usize = 2000;
 
+type TunnelEnds = BTreeMap<IpAddr, BTreeSet<String>>;
+
+/// Only facts of the immutable twin. Filters, claims and path answers are
+/// specific to a request and never enter these indexes.
+#[derive(Default)]
+pub(crate) struct Indexes {
+    devices: OnceLock<BTreeMap<String, TopoNode>>,
+    physical: OnceLock<Physical>,
+    wireguard: OnceLock<TunnelEnds>,
+    vcmp: OnceLock<TunnelEnds>,
+    gateways: OnceLock<BTreeMap<String, BTreeSet<IpAddr>>>,
+}
+
+#[derive(Default)]
+struct Physical {
+    neighbours: BTreeMap<String, BTreeSet<String>>,
+    // Both directions of a pair are filed under its smaller endpoint.
+    pairs: BTreeMap<String, BTreeMap<String, Vec<Cable>>>,
+}
+
+struct Cable {
+    subject: String,
+    facts: Option<LinkFacts>,
+}
+
 fn invalid(d: String) -> QueryError {
     QueryError::new(ErrorCode::InvalidFilter, d)
 }
 
-/// The links of the twin: the device of each end, the subject and the
-/// link facts.
-fn links(t: &Loaded) -> Vec<(String, String, String, Option<&LinkFacts>)> {
+/// Index the same directed egress links used for the evidence of a pair.
+fn links(t: &Loaded) -> Physical {
     let device_of = |f: &rsim_core::FunctionId| {
         t.function(f)
             .and_then(|x| x.device())
             .map(ToString::to_string)
     };
-    let mut out = Vec::new();
+    let mut out = Physical::default();
     for f in t.functions() {
-        let Some(d) = f.device().map(ToString::to_string) else {
+        let Some(device) = f.device() else {
             continue;
         };
         let any: &dyn Any = f.as_ref();
@@ -59,11 +84,33 @@ fn links(t: &Loaded) -> Vec<(String, String, String, Option<&LinkFacts>)> {
             } else {
                 Vec::new()
             };
+        let d = device.as_str();
         for (peer, facts) in peers {
             if let Some(pd) = device_of(peer)
                 && pd != d
             {
-                out.push((d.clone(), pd, format!("{} to {peer}", f.id()), facts));
+                out.neighbours
+                    .entry(d.to_string())
+                    .or_default()
+                    .insert(pd.clone());
+                out.neighbours
+                    .entry(pd.clone())
+                    .or_default()
+                    .insert(d.to_string());
+                let (a, b) = if d <= pd.as_str() {
+                    (d.to_string(), pd)
+                } else {
+                    (pd, d.to_string())
+                };
+                out.pairs
+                    .entry(a)
+                    .or_default()
+                    .entry(b)
+                    .or_default()
+                    .push(Cable {
+                        subject: format!("{} to {peer}", f.id()),
+                        facts: facts.cloned(),
+                    });
             }
         }
     }
@@ -137,20 +184,22 @@ fn edge(id: String, layer: &str, from: String, to: String) -> TopoEdge {
 
 /// The physical edges between devices: one edge for each pair of devices,
 /// with the links between them.
-fn physical(t: &Loaded, want_claim: bool) -> Vec<TopoEdge> {
-    let mut by_pair: BTreeMap<(String, String), Vec<rsim_contract::claim::Evidence>> =
-        BTreeMap::new();
-    for (a, b, subject, facts) in links(t) {
-        let key = if a <= b { (a, b) } else { (b, a) };
-        by_pair
-            .entry(key)
-            .or_default()
-            .push(speed_duplex(subject, facts));
-    }
-    by_pair
-        .into_iter()
-        .map(|((a, b), ev)| {
-            let mut e = edge(format!("physical:{a}|{b}"), "physical", a, b);
+fn physical(index: &Physical, keep: &BTreeSet<String>, want_claim: bool) -> Vec<TopoEdge> {
+    keep.iter()
+        .filter_map(|a| index.pairs.get(a).map(|pairs| (a, pairs)))
+        .flat_map(|(a, pairs)| pairs.iter().map(move |(b, cables)| (a, b, cables)))
+        .filter(|(_, b, _)| keep.contains(*b))
+        .map(|(a, b, cables)| {
+            let ev: Vec<_> = cables
+                .iter()
+                .map(|c| speed_duplex(c.subject.clone(), c.facts.as_ref()))
+                .collect();
+            let mut e = edge(
+                format!("physical:{a}|{b}"),
+                "physical",
+                a.clone(),
+                b.clone(),
+            );
             e.facts = json!({
                 "links": ev.iter().map(|x| json!({
                     "link": x.subject,
@@ -265,18 +314,16 @@ fn vcmp_peer_node(v: &VcmpEncap) -> TopoNode {
 /// decapsulation, else to a node `peer`, and has the state of its tunnel in
 /// the selection of the overlay. The nodes of the peers outside the twin come
 /// with the edges.
-fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
+fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
     let mut ends: BTreeMap<std::net::IpAddr, BTreeSet<String>> = BTreeMap::new();
     let mut encaps = Vec::new();
-    let wg_ends = wireguard_ends(t);
+    let index = &t.tables.topology;
+    let wg_ends = index.wireguard.get_or_init(|| wireguard_ends(t));
     let mut wgs: Vec<(String, String, &WireguardEncap)> = Vec::new();
     let mut vcmps: Vec<(String, String, &VcmpEncap)> = Vec::new();
-    let vends = vcmp_ends(t);
+    let vends = index.vcmp.get_or_init(|| vcmp_ends(t));
     // The state of the tunnel of each VCMP encapsulation.
     let mut vcmp_states: BTreeMap<String, TunnelState> = BTreeMap::new();
-    // The gateways of the route next hops that go to each function: the
-    // peers of an encapsulation that takes its peer from the next hop.
-    let mut gateways: BTreeMap<String, BTreeSet<std::net::IpAddr>> = BTreeMap::new();
     for f in t.functions() {
         let any: &dyn Any = f.as_ref();
         if let Some(e) = any.downcast_ref::<VxlanEncap>()
@@ -300,35 +347,57 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
                 vcmp_states.insert(tunnel.next.to_string(), tunnel.state);
             }
         }
-        if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+    }
+    // Only VXLAN encapsulations that take a peer from a next hop need a
+    // FIB scan. Keep just their gateways, once across all device scopes.
+    let gateways = index.gateways.get_or_init(|| {
+        let mut gateways: BTreeMap<String, BTreeSet<IpAddr>> = encaps
+            .iter()
+            .filter(|(_, _, e)| matches!(e.peer, TunnelPeer::NextHop))
+            .map(|(_, id, _)| (id.clone(), BTreeSet::new()))
+            .collect();
+        if gateways.is_empty() {
+            return gateways;
+        }
+        for f in t.functions() {
+            let any: &dyn Any = f.as_ref();
+            let Some(rl) = any.downcast_ref::<RouteLookup>() else {
+                continue;
+            };
             for fib in rl.tables.values() {
                 for (_, route) in fib.entries() {
                     for nh in route.next_hops() {
-                        if let Some(g) = nh.gateway {
-                            gateways.entry(nh.next.to_string()).or_default().insert(g);
+                        if let Some(g) = nh.gateway
+                            && let Some(peers) = gateways.get_mut(nh.next.as_str())
+                        {
+                            peers.insert(g);
                         }
                     }
                 }
             }
         }
-    }
+        gateways
+    });
     let mut out: BTreeMap<String, TopoEdge> = BTreeMap::new();
     // The tunnels of each edge, keyed by the encapsulation function and the
     // peer address, so each edge lists each tunnel once and in order.
     let mut tunnels: BTreeMap<String, BTreeMap<(String, String), serde_json::Value>> =
         BTreeMap::new();
-    let pairs = encaps.iter().flat_map(|(d, id, e)| {
-        let peers: Vec<std::net::IpAddr> = match e.peer {
-            TunnelPeer::Fixed(p) => vec![p],
-            TunnelPeer::NextHop => gateways.get(id).into_iter().flatten().copied().collect(),
-        };
-        peers
-            .into_iter()
-            .map(move |p| (d.clone(), id.clone(), *e, p))
-    });
+    let pairs = encaps
+        .iter()
+        .filter(|(d, _, _)| keep.contains(d))
+        .flat_map(|(d, id, e)| {
+            let peers: Vec<std::net::IpAddr> = match e.peer {
+                TunnelPeer::Fixed(p) => vec![p],
+                TunnelPeer::NextHop => gateways.get(id).into_iter().flatten().copied().collect(),
+            };
+            peers
+                .into_iter()
+                .map(move |p| (d.clone(), id.clone(), *e, p))
+        });
     for (d, encap, e, peer) in pairs {
         for pd in ends.get(&peer).into_iter().flatten() {
-            if *pd == d {
+            if *pd == d || !keep.contains(pd) {
                 continue;
             }
             let id = format!("overlay:{d}>{pd}");
@@ -354,7 +423,7 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
     let mut peers: BTreeMap<String, TopoNode> = BTreeMap::new();
     for (d, encap, w) in &wgs {
         for p in w.peers() {
-            let far = wireguard_far(&wg_ends, d, p);
+            let far = wireguard_far(wg_ends, d, p);
             let targets = if far.is_empty() {
                 let id = peer_node_id(d, w, p);
                 peers.entry(id.clone()).or_insert_with(|| TopoNode {
@@ -371,6 +440,9 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
                 far
             };
             for to in targets {
+                if !keep.contains(d) || !(keep.contains(&to) || peers.contains_key(&to)) {
+                    continue;
+                }
                 let id = format!("overlay:{d}>{to}");
                 out.entry(id.clone())
                     .or_insert_with(|| edge(id.clone(), "overlay", d.clone(), to.clone()));
@@ -390,7 +462,7 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
         }
     }
     for (d, encap, v) in &vcmps {
-        let far = vcmp_far(&vends, d, v.peer);
+        let far = vcmp_far(vends, d, v.peer);
         let targets = if far.is_empty() {
             let node = vcmp_peer_node(v);
             let id = node.id.clone();
@@ -401,6 +473,9 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
         };
         let segments: BTreeSet<u32> = v.segments.values().copied().collect();
         for to in targets {
+            if !keep.contains(d) || !(keep.contains(&to) || peers.contains_key(&to)) {
+                continue;
+            }
             let id = format!("overlay:{d}>{to}");
             out.entry(id.clone())
                 .or_insert_with(|| edge(id.clone(), "overlay", d.clone(), to.clone()));
@@ -585,16 +660,20 @@ fn bgp_pairing(s: &FarSide) -> (&'static str, Option<usize>) {
 /// address of the far side is the peer address of the near side. A far side
 /// with no fact has the state `unknown`. The links of a session are the
 /// links of the egress interfaces of the facts of both sides.
-fn underlay_bgp(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
+fn underlay_bgp(t: &Loaded, keep: &BTreeSet<String>) -> BTreeMap<(String, String), Vec<Entry>> {
     let states: BTreeMap<(&str, &str, IpAddr), &rsim_ingest::control::Session> = t
         .control
         .sessions
         .iter()
+        .filter(|s| keep.contains(&s.device))
         .map(|s| ((s.device.as_str(), s.vrf.as_str(), s.peer), s))
         .collect();
     let mut seen: BTreeSet<Vec<(&str, usize)>> = BTreeSet::new();
     let mut out: BTreeMap<(String, String), Vec<Entry>> = BTreeMap::new();
     for (device, facts) in &t.bgp {
+        if !keep.contains(device) {
+            continue;
+        }
         for (i, a) in facts.iter().enumerate() {
             let (
                 PeerSource::Configured,
@@ -606,7 +685,7 @@ fn underlay_bgp(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
             else {
                 continue;
             };
-            if a.vrf != UNDERLAY_VRF || far == device {
+            if a.vrf != UNDERLAY_VRF || far == device || !keep.contains(far) {
                 continue;
             }
             let (pairing, j) = bgp_pairing(side);
@@ -695,11 +774,24 @@ fn ospf_side(a: &Adjacency) -> Value {
 /// state `unknown`. An adjacency whose interface has no link, or links to
 /// more than one device, has no entry. The links of an adjacency are the
 /// links between the 2 devices of the interface of each side.
-fn underlay_ospf(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
+fn underlay_ospf(t: &Loaded, keep: &BTreeSet<String>) -> BTreeMap<(String, String), Vec<Entry>> {
     let all = &t.control.adjacencies;
+    // Keep every candidate. A second match makes the far side unresolved.
+    let mut by_port: BTreeMap<(&str, &str, &str), Vec<usize>> = BTreeMap::new();
+    for (i, a) in all.iter().enumerate() {
+        if keep.contains(&a.device) {
+            by_port
+                .entry((&a.device, a.process.version, &a.interface))
+                .or_default()
+                .push(i);
+        }
+    }
     let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
     let mut out: BTreeMap<(String, String), Vec<Entry>> = BTreeMap::new();
     for (i, a) in all.iter().enumerate() {
+        if !keep.contains(&a.device) {
+            continue;
+        }
         let ends = t
             .links
             .get(&(a.device.clone(), a.interface.clone()))
@@ -713,20 +805,20 @@ fn underlay_ospf(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
         let [far] = fars.into_iter().collect::<Vec<_>>()[..] else {
             continue;
         };
+        if !keep.contains(far) {
+            continue;
+        }
         let ports: BTreeSet<&str> = ends
             .iter()
             .filter(|(d, _)| d == far)
             .map(|(_, p)| p.as_str())
             .collect();
-        let found: Vec<usize> = all
+        let found: Vec<usize> = ports
             .iter()
-            .enumerate()
-            .filter(|(_, x)| {
-                x.device == far
-                    && x.process.version == a.process.version
-                    && ports.contains(x.interface.as_str())
-            })
-            .map(|(j, _)| j)
+            .filter_map(|port| by_port.get(&(far, a.process.version, *port)))
+            .flatten()
+            .copied()
+            .take(2)
             .collect();
         let (pairing, key) = match found[..] {
             [j] => ("paired", vec![i.min(j), i.max(j)]),
@@ -777,9 +869,9 @@ fn underlay_ospf(t: &Loaded) -> BTreeMap<(String, String), Vec<Entry>> {
 
 /// The device pairs with a BGP session of the default VRF or an OSPF
 /// adjacency.
-fn underlay_pairs(t: &Loaded) -> Vec<Underlay> {
-    let mut bgp = underlay_bgp(t);
-    let mut ospf = underlay_ospf(t);
+fn underlay_pairs(t: &Loaded, keep: &BTreeSet<String>) -> Vec<Underlay> {
+    let mut bgp = underlay_bgp(t, keep);
+    let mut ospf = underlay_ospf(t, keep);
     let pairs: BTreeSet<(String, String)> = bgp.keys().chain(ospf.keys()).cloned().collect();
     pairs
         .into_iter()
@@ -879,6 +971,17 @@ pub fn topology(
     t: &Loaded,
     args: &TopologyViewArgs,
 ) -> Result<TopologyOut, QueryError> {
+    topology_with_centres(topology, t, args, &[])
+}
+
+/// One induced graph for the union of the physical neighbourhoods.
+/// The HTTP API can supply several centres by repeating `around`.
+pub fn topology_with_centres(
+    topology: &str,
+    t: &Loaded,
+    args: &TopologyViewArgs,
+    centres: &[&str],
+) -> Result<TopologyOut, QueryError> {
     let level = args.level.as_deref().unwrap_or("device");
     let all_layers: &[&str] = match level {
         "device" => &["physical", "overlay", "underlay"],
@@ -919,7 +1022,9 @@ pub fn topology(
             )));
         }
     }
-    let devices = device_nodes(t);
+    let index = &t.tables.topology;
+    let devices = index.devices.get_or_init(|| device_nodes(t));
+    let physical_index = || index.physical.get_or_init(|| links(t));
     // The devices of the view: the filter, then the neighbourhood.
     let mut keep: BTreeSet<String> = match &args.devices {
         Some(names) => {
@@ -928,44 +1033,56 @@ pub fn topology(
             }
             names.iter().cloned().collect()
         }
-        None => devices.keys().cloned().collect(),
+        None if args.around.is_none() && centres.is_empty() => devices.keys().cloned().collect(),
+        None => BTreeSet::new(),
     };
-    let phys = physical(t, claims.iter().any(|c| c == "link-speed-duplex"));
-    if let Some(center) = &args.around {
-        if !devices.contains_key(center) {
-            return Err(invalid(format!("{center} is not a device")));
+    if args.around.is_some() || !centres.is_empty() {
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for centre in args
+            .around
+            .as_deref()
+            .into_iter()
+            .chain(centres.iter().copied())
+        {
+            if !devices.contains_key(centre) {
+                return Err(invalid(format!("{centre} is not a device")));
+            }
+            if seen.insert(centre.to_string()) {
+                queue.push_back((centre.to_string(), 0usize));
+            }
         }
         let hops = args.hops.unwrap_or(1);
-        let mut seen = BTreeSet::from([center.clone()]);
-        let mut queue = VecDeque::from([(center.clone(), 0usize)]);
         while let Some((d, n)) = queue.pop_front() {
             if n == hops {
                 continue;
             }
-            for e in &phys {
-                let other = if e.from == d {
-                    &e.to
-                } else if e.to == d {
-                    &e.from
-                } else {
-                    continue;
-                };
+            for other in physical_index().neighbours.get(&d).into_iter().flatten() {
                 if seen.insert(other.clone()) {
                     queue.push_back((other.clone(), n + 1));
                 }
             }
         }
-        keep = keep.intersection(&seen).cloned().collect();
+        if args.devices.is_some() {
+            keep.retain(|d| seen.contains(d));
+        } else {
+            seen.retain(|d| devices.contains_key(d));
+            keep = seen;
+        }
     }
     let mut choices = None;
     let (nodes, mut edges): (Vec<TopoNode>, Vec<TopoEdge>) = if level == "device" {
         let mut nodes: Vec<TopoNode> = keep.iter().map(|d| devices[d].clone()).collect();
         let mut e = Vec::new();
         if layers.iter().any(|l| l == "physical") {
-            e.extend(phys);
+            e.extend(physical(
+                physical_index(),
+                &keep,
+                claims.iter().any(|c| c == "link-speed-duplex"),
+            ));
         }
         if layers.iter().any(|l| l == "overlay") {
-            let (tunnels, peers) = overlay(t);
+            let (tunnels, peers) = overlay(t, &keep);
             let shown: BTreeSet<&str> = tunnels
                 .iter()
                 .filter(|x| keep.contains(&x.from))
@@ -980,10 +1097,7 @@ pub fn topology(
             e.extend(tunnels);
         }
         if layers.iter().any(|l| l == "underlay") {
-            let mut pairs: Vec<Underlay> = underlay_pairs(t)
-                .into_iter()
-                .filter(|x| keep.contains(&x.a) && keep.contains(&x.b))
-                .collect();
+            let mut pairs = underlay_pairs(t, &keep);
             choices = Some(underlay_choices(&pairs));
             pairs.retain_mut(|x| {
                 underlay_filter(x, args.protocol.as_deref(), args.family.as_deref())
@@ -1099,9 +1213,8 @@ fn close(
 /// node `peer`. Another tunnel with no decapsulation in the branch gives
 /// underlay edges with only the start device and no overlay edge.
 pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
-    let devices = device_nodes(t);
-    let ends = wireguard_ends(t);
-    let vends = vcmp_ends(t);
+    let index = &t.tables.topology;
+    let devices = index.devices.get_or_init(|| device_nodes(t));
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut peers: BTreeMap<String, TopoNode> = BTreeMap::new();
     let mut edges: BTreeMap<String, TopoEdge> = BTreeMap::new();
@@ -1110,7 +1223,8 @@ pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
             let e = edges
                 .entry(id.clone())
                 .or_insert_with(|| edge(id, layer, from.to_string(), to.to_string()));
-            if !e.branches.contains(&b) {
+            // Branches visit an edge in index order, sometimes more than once.
+            if e.branches.last() != Some(&b) {
                 e.branches.push(b);
             }
             if e.overlay.is_none() {
@@ -1145,8 +1259,8 @@ pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
                 if let Some(o) = tunnel.take() {
                     close(&mut add, &o.start, o.far.as_deref(), o.hops, b.index);
                 }
-                let far = wireguard_step(t, &ends, s)
-                    .or_else(|| vcmp_step(t, &vends, s))
+                let far = wireguard_step(t, index.wireguard.get_or_init(|| wireguard_ends(t)), s)
+                    .or_else(|| vcmp_step(t, index.vcmp.get_or_init(|| vcmp_ends(t)), s))
                     .map(|(far, node)| {
                         if let Some(n) = node {
                             peers.entry(n.id.clone()).or_insert(n);
@@ -1972,6 +2086,32 @@ mod tests {
             neighbor: neighbor.into(),
             state: "FULL".into(),
         }
+    }
+
+    #[test]
+    fn ospf_pairing_keeps_ambiguous_ports_and_separates_protocol_versions() {
+        let mut t = devices(&["r1", "r2", "r3"]);
+        wire(&mut t, "r1", "Gi1", "r2", "Gi2");
+        wire(&mut t, "r1", "Gi3", "r3", "Gi4");
+        let mut v3 = ospf_adjacency("r2", "Gi2", "10.0.0.1");
+        v3.process.version = "ospfv3";
+        t.control.adjacencies = vec![
+            ospf_adjacency("r1", "Gi1", "10.0.0.2"),
+            ospf_adjacency("r2", "Gi2", "10.0.0.1"),
+            v3,
+            ospf_adjacency("r1", "Gi3", "10.0.0.3"),
+            ospf_adjacency("r3", "Gi4", "10.0.0.1"),
+            ospf_adjacency("r3", "Gi4", "10.0.0.4"),
+        ];
+        let mut args = view(&["underlay"], &[], &[]);
+        let out = super::topology("ospf", &t, &args).unwrap();
+        let edges = underlay_edges(&out);
+        assert_eq!(edges[0].facts["adjacencies"][0]["pairing"], "paired");
+        assert_eq!(edges[0].facts["adjacencies"][1]["pairing"], "absent");
+        assert_eq!(edges[1].facts["adjacencies"][0]["pairing"], "unresolved");
+        args.devices = Some(vec!["r1".into(), "r3".into()]);
+        let scoped = super::topology("ospf", &t, &args).unwrap();
+        assert_eq!(underlay_edges(&scoped)[0].facts, edges[1].facts);
     }
 
     /// The fact `f` with the egress interfaces `e`.

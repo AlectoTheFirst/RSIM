@@ -35,7 +35,7 @@ fn object() -> Value {
     json!({"type": "object"})
 }
 
-/// The URL selects the twin and the GET request selects the answer form.
+/// The URL selects the twin and the answer form.
 fn query_body(mut body: Value, set: bool) -> Value {
     let required = body["required"].as_array_mut().unwrap();
     required.retain(|name| name != "topology");
@@ -44,7 +44,7 @@ fn query_body(mut body: Value, set: bool) -> Value {
     }
     let fields = &mut body["properties"];
     fields["topology"] = json!({"description": "Ignored. The URL selects the twin."});
-    fields["form"] = json!({"description": "Ignored. Select the answer form on GET."});
+    fields["form"] = json!({"description": "Ignored. Select the answer form in the URL."});
     fields["mode"] = if set {
         json!({"const": "set"})
     } else {
@@ -52,6 +52,19 @@ fn query_body(mut body: Value, set: bool) -> Value {
     };
     body
 }
+
+fn full_answer(mut body: Value) -> Value {
+    body["properties"]["drawing"] = json!({"$ref": "#/components/schemas/TopologyOut"});
+    body
+}
+
+const ANSWER_QUERY: &[(&str, &str)] = &[
+    ("form", "Answer form"),
+    (
+        "drawing",
+        "Include the path drawing with form=full (requires rsim.twin.topology)",
+    ),
+];
 
 const SELECTION: &[(&str, &str)] = &[
     ("columns", "Columns"),
@@ -91,7 +104,7 @@ pub(crate) const TOPOLOGY_QUERY: &[(&str, &str)] = &[
     ("level", "Level"),
     ("layer", "Layers"),
     ("device", "Devices"),
-    ("around", "Around device"),
+    ("around", "Devices at the centre of the neighbourhood"),
     ("hops", "Hops"),
     ("claims", "Claims"),
     ("protocol", "Underlay protocols: bgp, ospf"),
@@ -254,7 +267,7 @@ pub const ROUTES: &[Route] = &[
         path: "/v1/twins/{twin}/queries",
         id: "createQuery",
         summary: "New query",
-        query: &[],
+        query: ANSWER_QUERY,
         body: &[
             || query_body(schema::<PathQueryArgs>(), false),
             || query_body(schema::<SetQueryArgs>(), true),
@@ -266,15 +279,15 @@ pub const ROUTES: &[Route] = &[
         path: "/v1/twins/{twin}/queries/{qid}",
         id: "getQuery",
         summary: "Query answer",
-        query: &[("form", "Answer form")],
+        query: ANSWER_QUERY,
         body: &[],
         ok: (
             200,
             &[
                 schema::<PathBriefOut>,
                 schema::<SetBriefOut>,
-                schema::<PathAnswerOut>,
-                schema::<SetAnswerOut>,
+                || full_answer(schema::<PathAnswerOut>()),
+                || full_answer(schema::<SetAnswerOut>()),
             ],
         ),
     },
@@ -564,7 +577,12 @@ pub fn document() -> Value {
             })
             .collect();
         params.extend(r.query.iter().map(|(name, d)| {
-            json!({"name": name, "in": "query", "required": false, "description": d, "schema": {"type": "string"}})
+            let schema = if r.id == "getTopology" && *name == "around" {
+                json!({"type": "array", "items": {"type": "string"}})
+            } else {
+                json!({"type": "string"})
+            };
+            json!({"name": name, "in": "query", "required": false, "description": d, "schema": schema})
         }));
         let rest: Vec<&str> = r
             .path

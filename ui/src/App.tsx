@@ -1,8 +1,8 @@
 // The page: the frame with the top bar, and the views. The
 // page holds the query of the Trace view and its answer.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, type ServerTiming, type TwinRef, createQuery, deleteDraft, getCatalog, getDraft, getQuery, getScenario, getSourceLines, getTwin, listTwins, onReplaced, promoteDraft, queryProblem } from "./api/client";
-import type { Me, PathAnswer, SetAnswer, Span, TableDef, Twin } from "./api/types";
+import { ApiProblem, type ServerTiming, type TraceResult, type TwinRef, deleteDraft, getCatalog, getDraft, getQuery, getScenario, getSourceLines, getTwin, listTwins, onReplaced, promoteDraft, queryProblem, runQuery } from "./api/client";
+import type { Me, Span, TableDef, Twin } from "./api/types";
 import { AdminView } from "./admin/AdminView";
 import { TokensView } from "./auth/TokensView";
 import { allowsTable, hasScope } from "./auth/model";
@@ -24,16 +24,6 @@ import { WhatIfBar } from "./whatif/WhatIfBar";
 import { WhatIfView } from "./whatif/WhatIfView";
 import { type EditIn, type WhatIfMode, type WhatIfSession, activeTwinId, draftOfTwin, enabledLayerCount, parseEditsOverlay, scenarioSelection, sessionForStore, sessionOf } from "./whatif/model";
 import { addLayerNoted, exportSessionSpec, storeDraft, storedDraft } from "./whatif/ops";
-
-interface Result {
-  twin: string;
-  qid: string;
-  out: PathAnswer | SetAnswer;
-  /** The round trip of the query in ms, and the timing that the server gives. */
-  ms: number;
-  timing: ServerTiming;
-  down: string[];
-}
 
 /** True for the problem of a snapshot that a newer snapshot replaced. */
 function replaced(e: unknown): boolean {
@@ -98,7 +88,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [collects, setCollects] = useState(0);
   const [info, setInfo] = useState<Twin | null>(null);
   const [fields, setFields] = useState<Fields>({});
-  const [result, setResult] = useState<Result | null>(null);
+  const [result, setResult] = useState<TraceResult | null>(null);
   const resultRef = useRef(result);
   resultRef.current = result;
   const [problem, setProblem] = useState<string | null>(null);
@@ -243,20 +233,25 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setBusy(false);
   }
 
+  function showTrace(trace: TraceResult, refresh = false) {
+    setProblem(null);
+    setResult(trace);
+    if (!refresh) setFields(traceEcho(trace.out.query as unknown as Record<string, unknown>));
+  }
+
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = [], refresh = false) {
     if (!canQuery) return;
     const current = requests.start(t);
     setBusy(true);
     setProblem(null);
     try {
-      const { out, timing } = await getQuery(t, qid, down);
+      const { out, timing } = await getQuery(t, qid, down, canTopology);
       if (!current()) return;
       // A twin with `down` is addressed by its base snapshot plus `down`.
       const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
-      setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
+      showTrace({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] }, refresh);
       // An answer of another snapshot than the requested twin reads the twin list again.
       if (resultTwin !== t) void refreshTwins();
-      if (!refresh) setFields(traceEcho(out.query as unknown as Record<string, unknown>));
     } catch (e) {
       if (!current()) return;
       if (refresh) {
@@ -364,20 +359,22 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   useEffect(() => {
     const { twin: t, q } = readUrl();
-    if (canQuery && q) void load(requestTwin(t), q);
+    // Topology resolves its own links once the exact twin is ready.
+    const mapLink = () => canTopology && viewOf(window.location.search) === "Topology";
+    if (canQuery && q && !mapLink()) void load(requestTwin(t), q);
     const onPop = () => {
       invalidateQuery();
       setSearch(window.location.search);
       const u = readUrl();
       setPin(pinOf(window.location.search));
       const cached = resultRef.current;
-      if (canQuery && u.q && !(cached?.qid === u.q && (cached.twin === u.twin || (!u.twin && isSnapshot(cached.twin))))) {
+      if (canQuery && u.q && !mapLink() && !(cached?.qid === u.q && (cached.twin === u.twin || (!u.twin && isSnapshot(cached.twin))))) {
         void load(requestTwin(u.twin), u.q);
       }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [canQuery]);
+  }, [canQuery, canTopology]);
 
   async function run() {
     if (!canQuery) return;
@@ -388,18 +385,21 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await createQuery(targetTwin, requestBody(traceFields(fields)));
+      const made = await runQuery(targetTwin, requestBody(traceFields(fields)), canTopology);
       if (!current()) return;
-      void refreshTwins();
+      if (targetTwin !== made.out.twin.id) void refreshTwins();
       // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
       const urlTwin = scenarioTwin !== null || made.twin === pinRef.current ? made.twin : "";
-      window.history.pushState(null, "", viewSearch("Trace", urlTwin, "", made.qid));
-      await load(made.twin, made.qid, since);
+      const next = viewSearch("Trace", urlTwin, "", made.qid);
+      window.history.pushState(null, "", next);
+      setSearch(next);
+      showTrace({ ...made, twin: made.out.twin.id, ms: performance.now() - since, down: [] });
     } catch (e) {
       if (!current()) return;
       setResult(null);
       setProblem(queryProblem(e));
-      setBusy(false);
+    } finally {
+      if (current()) setBusy(false);
     }
   }
 
@@ -548,6 +548,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         <TopologyView
           twin={evalTwin}
           qid={expiredLink ? null : queryOf(search)}
+          trace={canQuery && !expiredTrace ? result : null}
+          onTrace={showTrace}
           search={search}
           navigate={navigate}
           onFunctions={canFunctions ? (device) => navigate(functionsSearch(linkTwin, device)) : undefined}
