@@ -3,6 +3,7 @@ import starlight from '@astrojs/starlight';
 import mermaid from 'astro-mermaid';
 import starlightLlmsTxt from 'starlight-llms-txt';
 import starlightOpenAPI, { createOpenAPISidebarGroup } from 'starlight-openapi';
+import { apiReference, sections } from './src/navigation.mjs';
 
 const rsimApiSidebarGroup = createOpenAPISidebarGroup();
 
@@ -54,10 +55,10 @@ export default defineConfig({
       plugins: [
         starlightOpenAPI([
           {
-            base: 'rsim/api-reference',
+            base: apiReference.slug,
             schema: '.astro/openapi.json',
             sidebar: {
-              label: 'REST API reference',
+              label: apiReference.label,
               collapsed: true,
               group: rsimApiSidebarGroup,
             },
@@ -70,24 +71,11 @@ export default defineConfig({
         }),
       ],
       sidebar: [
-        {
-          label: 'rsim',
-          items: [
-            { label: 'Overview', slug: 'rsim/overview' },
-            { label: 'Architecture', slug: 'rsim/architecture' },
-            { label: 'Crates and build', slug: 'rsim/crates-and-build' },
-            { label: 'Collection', slug: 'rsim/collection' },
-            { label: 'CLI', slug: 'rsim/cli' },
-            { label: 'MCP server', slug: 'rsim/mcp' },
-            { label: 'What-if scenarios', slug: 'rsim/what-if' },
-            { label: 'Decisions and assumptions', slug: 'rsim/assumptions' },
-            { label: 'REST API', slug: 'rsim/rest-api' },
-            { label: 'Browser UI', slug: 'rsim/browser-ui' },
-            { label: 'Terminal client', slug: 'rsim/tui' },
-            { label: 'Deployment', slug: 'rsim/deployment' },
-            rsimApiSidebarGroup,
-          ],
-        },
+        'rsim/overview',
+        ...sections.map(({ label, items }) => ({
+          label,
+          items: items.map((item) => item === apiReference ? rsimApiSidebarGroup : item),
+        })),
       ],
     }),
   ],

@@ -1,5 +1,5 @@
-# The shape of the instance rsim: the collector of the home network, with
-# TLS at the ingress. The real values are in argo-setup.
+# CI tests the collector with an env Secret and TLS ingress.
+# The registry, digests and host are examples.
 image:
   repository: ghcr.io/example/rsim
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

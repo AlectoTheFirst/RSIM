@@ -1,5 +1,5 @@
 ---
-title: Decisions and assumptions
+title: Simulation assumptions and limitations
 description: How rsim reaches forwarding decisions, which vendor rules it encodes and when it returns Unknown.
 ---
 
@@ -12,6 +12,8 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 3. Vendor profiles supply defaults and protocol tie-breakers from vendor documentation and RFCs. Profiles keep vendor differences separate from the core engine.
 4. Guards verify computed control-plane state before a scenario uses it. The RIB guard compares computed routes against the collected route table, the OSPF guard compares computed LSAs against the collected link-state database, and the spanning tree solver checks the computed base tree against `show spanning-tree`.
 5. The engine returns `Unknown` with a cause for packets whose outcome it cannot determine. Trace steps identify ranges of text lines or table rows when available. An unresolved ingress can leave the trace empty. Unaffected packets keep their `Deliver`, `Drop` or `Exit` outcomes.
+
+For each device and VRF, the RIB guard counts `match`, `differ`, `only_computed` and `only_collected` in the match rate. A route marked `seeded` comes directly from the collected table. A row marked `not_computed` gives the reason the guard could not compare it. Both categories fall outside the rate. If there are no comparable rows, the rate is unavailable.
 
 A change to OSPF cost recalculates the path in the scenario. A direct path costing 22 beats a detour costing 30. If another edit reduces that detour to 21, the detour wins. A change to the selected cost needs a new comparison even when the next hop stays the same. The snapshot continues to use the collected forwarding table. If lowering the cost of a backup link changes the winner only under the collected metrics, the scenario reports `Unknown` with the database conflict. A metric discrepancy cannot supply a new forwarding route.
 

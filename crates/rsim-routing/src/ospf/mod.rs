@@ -723,9 +723,9 @@ impl OspfProfile {
     ///   collected cost, a collected cost other than 0 with no configured
     ///   cost, and a configured cost other than 0 with no collected cost
     ///   are not known, because the release of FRR is not known.
-    /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
-    ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
-    ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
+    /// - For IOS-XE, IOS-XR and NX-OS, rsim uses the configured cost, then
+    ///   the collected cost. With neither, it assumes 1 for OSPFv2 and
+    ///   0 for OSPFv3 (RFC 5340 section 4.4.3.9).
     pub fn loopback_cost(
         &self,
         version: Version,

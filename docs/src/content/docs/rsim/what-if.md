@@ -17,6 +17,10 @@ A link failure can split a VLAN while both switched virtual interfaces (SVIs) or
 
 The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
 
+Use a draft to try edits privately. If the API drops the base snapshot, open What-If and select Rebase to apply the layers to the newest built snapshot. Review the result before promotion. Promotion creates a shared named scenario and requires `rsim.whatif.write` when sign-in is enabled.
+
+Scenarios synchronized from a [GitHub source](/RSIM/rsim/rest-api/#github-sources) are read-only in rsim. Edit them in the repository and sync the source.
+
 ## Edit kinds
 
 An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` and `macro` take the field `text`. `rsim scenario add-layer --edit` accepts the text alone or the JSON object.
@@ -177,9 +181,9 @@ A sweep selects failure targets with `--device` and `--link`. The default `--uni
 
 The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 
-A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
+A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. For example, a report limited to 10 rows can still count 25 changes. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
-The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
+The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
 
@@ -228,7 +232,7 @@ A next hop on a link of a `link-add` layer with no collected ARP row resolves th
 
 ## Limits
 
-- The macro `fail-site` and the layer `ha-active` are refused. The twin has no sites and no HA pair.
+- rsim refuses `fail-site` and `ha-active`. [Imported sites](/RSIM/rsim/collection/#infrahub) group devices in Inventory. They do not define failure targets. Select the affected devices or links explicitly.
 - `link-override` sets only the MTU, and `link-add` takes no attributes.
 - `fail-selector` takes device names only, with no name pattern and no session selector.
 - The sweep fails links only. It does not fail devices or sessions.

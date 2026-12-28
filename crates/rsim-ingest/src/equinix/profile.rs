@@ -49,8 +49,8 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 ///
 /// The values come from HST `reasoner/_constants.py`, the HST fixtures in
 /// `tests/test_equinix_network_edge.py`, the Equinix Network Edge REST API,
-/// the Equinix Terraform provider and the decisions of the owner. No capture
-/// of an account confirms them. The Equinix lowering reads no field of the
+/// and the Equinix Terraform provider. No account capture confirms these
+/// assumptions. The Equinix lowering reads no field of the
 /// [`VendorProfile`].
 pub fn profile() -> VendorProfile {
     VendorProfile {

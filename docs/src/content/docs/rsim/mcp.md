@@ -9,7 +9,7 @@ description: Model Context Protocol stdio server and available tools in rsim-mcp
 
 Give the server read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) for its store.
 
-1. Build the server with `cargo build --release -p rsim-mcp`.
+1. Build the server with `cargo build --release --locked -p rsim-mcp`.
 2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
 
 ## Snapshot freshness
@@ -23,6 +23,8 @@ When the snapshots differ, a build is in progress, a reload failed or the count 
 Errors and scenario management operations carry no snapshot freshness. A successful query on a named scenario reports the snapshot behind that answer.
 
 ## Tools
+
+Use `tools/list` to check which tools the server offers. The stdio server exposes suite tools with `--suites` and named scenario tools with `--scenarios`. Both listing calls take an empty arguments object (`{}`).
 
 For `get_topology`, pass `devices` and `layers` as arrays, for example `{"topology":"store","devices":["leaf1","leaf2"],"layers":["physical"]}`. If any device name is unknown, the whole filter fails with `invalid_filter`. An unsupported argument such as `device` returns `invalid_query`.
 
@@ -40,10 +42,12 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `list_claims` | None | The catalog of the 9 claims and their scopes |
 | `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
 | `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the scope |
-| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
+| `list_suites` | `{}` | The guardrail suite catalog |
+| `run_suite` | `topology`, `suite` and optional `down` or `scenario` | The suite verdict and assertion results |
 | `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links`, `unit`, `depth`, `preview` and `members`) | Changed packet sets and paths for a scenario or across selected failures |
-| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
+| `list_scenarios` | `{}` | The named scenarios |
+| `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
 
 For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
 

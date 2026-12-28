@@ -3,13 +3,17 @@ title: Browser UI
 description: The TypeScript, Preact and Vite browser interface embedded in rsim-api.
 ---
 
-`rsim-api` serves the browser UI at `/` from its binary. The UI is in `ui/` using TypeScript, Preact and Vite. Node 24 is required.
+The `rsim-api` binary serves the browser UI at `/`. For a container or Helm installation, follow [Deployment](/RSIM/rsim/deployment/).
 
 ## Build and start
 
+To build the UI from source, use Node 24 and a store with at least one snapshot. Give the API read access to the store and both [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys).
+
 1. Build the UI with `npm --prefix ui ci` and `npm --prefix ui run build`.
-2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
-3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
+2. Start the server with `cargo run --locked -p rsim-api -- --listen 127.0.0.1:8787 --store "$HOME/rsim-data"`. Substitute the path of the populated data folder.
+3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store` and run the query.
+
+Without an inventory database the API listens only on loopback and has no sign-in. For sign-in, device management and retention settings, start the API with a [PostgreSQL inventory](/RSIM/rsim/collection/#postgresql-inventory). The first visitor creates the first admin. Complete setup before granting access to other users.
 
 A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar shows the rsim version under the wordmark. The UI build uses the workspace version with the same `v` prefix as the GitHub release tag.
 
@@ -47,12 +51,22 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 | What-If | Scenario list by origin with the drafts of the user, layers with toggles, previews and the layer editor, guardrail suite selection, JSON import and export, clone, revert and promotion of a draft, and the modes Impact, Blast radius and N-1 Sweep with a detail panel of each change. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
 | Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
-| Inventory | Devices, Credentials, Routes with [SSH jump hosts](/RSIM/rsim/collection/#remote-collection-through-ssh-jump-hosts), Collection and retention, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
+| Inventory | Devices, Credentials, Routes with [SSH jump hosts](/RSIM/rsim/remote-collection/), Collection and retention, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
 | Settings | The tabs Users, Access tiers, Group mappings, SSO providers, API tokens, GitHub (the GitHub sources with "Sync"), Settings and Events. |
+
+## Access and Settings
+
+In Settings, use Access tiers to grant scopes and restrict which tables a tier can read. Assign a tier to a local user in Users. Review [Device config](#device-config) before granting `rsim.twin.config`. It exposes raw configuration, including secrets. The `rsim.twin.sources` scope gives access to masked source lines.
+
+For single sign-on, configure an OIDC or SAML provider in SSO providers and associate its groups with tiers in Group mappings. Matching groups grant their tiers together. A user without a matching group is denied access.
+
+Users with permission to manage their own tokens can open My API tokens from the account menu. Each token grants only its assigned scopes. Disabling a user invalidates the user's sessions and tokens.
+
+In GitHub, choose the repository, branch and folders for scenarios and suites. Select Pull request sync to include scenarios from open pull requests. Save the source and select Sync. Check the last sync and any errors. The [REST API guide](/RSIM/rsim/rest-api/#github-sources) covers polling, webhooks and read-only scenarios.
 
 ## Snapshot retention
 
-Open Inventory and select Collection and retention. The Snapshot retention card shows how many days the collector keeps. Users with `rsim.inventory.write` can set [the retention period](/RSIM/rsim/collection/#snapshot-retention) and select Save or press Enter. Cancel or Escape restores the saved value.
+Open Inventory and select Collection and retention. The Snapshot retention card shows how many days the collector keeps. Users with `rsim.inventory.write` can set [the retention period](/RSIM/rsim/snapshot-management/#snapshot-retention) and select Save or press Enter. Cancel or Escape restores the saved value.
 
 ## Query defaults
 
@@ -201,4 +215,4 @@ With no picked line, the first 2 buttons take the shown lines when the dialog sh
 | UI tests | `npm --prefix ui test` |
 | UI types from the OpenAPI document | `npm --prefix ui run api` |
 | Check that UI types match `openapi.json` | `npm --prefix ui run api:check` |
-| UI with reload on change | `npm --prefix ui run dev` on port 5173, with `cargo run -p rsim-api -- --allow-origin http://localhost:5173` |
+| UI with reload on change | `npm --prefix ui run dev` on port 5173, with `cargo run --locked -p rsim-api -- --allow-origin http://localhost:5173` |

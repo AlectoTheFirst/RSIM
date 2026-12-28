@@ -2,11 +2,18 @@
 
 Valdris Logistics is a fictional freight company with a head office in London and data centres in Amsterdam and Ashburn. It has regional offices in Singapore and São Paulo and 4 branches.
 
-The estate has 43 devices in 3 collection cycles. The example `demo_enterprise` writes this folder:
+The estate has 43 devices in 3 collection cycles. From the repository root, seed a new store with the included snapshots. Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset to create separate [snapshot keys](https://alectothefirst.github.io/RSIM/rsim/deployment/#snapshot-keys) for the demo.
 
+```sh
+data="$(mktemp -d)/rsim-global"
+rsim-collect --data "$data" init-keys
+rsim-collect --data "$data" seed --demo demo-global
 ```
-cargo run -p rsim-collect --example demo_enterprise -- demo-global global
-rsim-collect --data <data folder> seed --demo demo-global
+
+The seed reads the files in `demo-global/`. To generate another copy of the input files, choose a new destination outside the repository.
+
+```sh
+cargo run --locked -p rsim-collect --example demo_enterprise -- ../demo-global-copy global
 ```
 
 All addresses are RFC 1918 addresses or documentation addresses (RFC 5737). All AS numbers are private AS numbers or documentation AS numbers (RFC 5398). The MAC addresses of the devices and the hosts are locally administered. The anycast gateway MAC is the documentation MAC 00:00:5e:00:53:00 (RFC 7042). The HSRP virtual MACs of the London cores have the Cisco form.

@@ -1,5 +1,5 @@
-# The shape of the instance rsim-demo: no collector, the demo seed, with TLS at
-# the ingress. The real values are in argo-setup.
+# CI tests the global demo seed with TLS ingress and no running collector.
+# The registry, digests and host are examples.
 image:
   repository: ghcr.io/example/rsim
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
