@@ -13,7 +13,7 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Run a path query with its reply | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --source.port 40000 --destination.port 53` |
 | Mark an exit for one path or set query | Add `--edge <device>:<interface>` for each unlinked routed interface. Packets that reach it give `Exit`. The store stays unchanged. |
 | Run a path query with a link down | Add `--down <device>:<interface>` (repeatable) |
-| Run a query on a named scenario | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
+| Run a query on a [named scenario](/RSIM/rsim/what-if/#scenario-kinds) | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
 | Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |
 | Show one trace step of the reply of branch 0 | Add `--reply-of 0` to `explain` |
 | Show masked source lines of a trace step | Add `--source-lines` to `explain` or `explain-set` |
@@ -28,9 +28,9 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Print or export the topology | `cargo run -p rsim-cli -- store:<data folder> topology` (optional `--as mermaid`, `d2` or `graphml`, `--device`, `--around`, `--hops`, `--level`, `--layer`) |
 | List or run claims | `cargo run -p rsim-cli -- store:<data folder> claim list` and `claim run <claim>` |
 | Manage named scenarios | `cargo run -p rsim-cli -- scenario <list\|show\|create\|clone\|add-layer\|change-layer\|delete-layer\|rebase\|revert> --scenarios <folder>` (writes also take `--store <data folder>`) |
-| Run a guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>` |
+| Run a [guardrail suite](/RSIM/rsim/what-if/#guardrail-suites) | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>` |
 | Run an impact report | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>` (or `--down <device>:<interface>`) |
-| Compute blast radius of a scenario | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --scenario <name> --scenarios <folder>` (or `--down <device>:<interface>`) |
+| Compute the [blast radius of a scenario](/RSIM/rsim/what-if/#blast-radius-and-sweep) | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --scenario <name> --scenarios <folder>` (or `--down <device>:<interface>`) |
 | Sweep single-link failures | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>` |
 | Show all flags | `cargo run -p rsim-cli -- path --help` |
 

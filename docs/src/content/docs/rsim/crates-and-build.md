@@ -5,7 +5,7 @@ description: The 19 Cargo workspace crates and the build, test, lint and benchma
 
 ## Crates
 
-The Cargo workspace holds 19 crates.
+The Cargo workspace holds 19 crates. The [module diagram](/RSIM/rsim/architecture/#modules) shows how data moves between them.
 
 | Crate | Contents |
 |---|---|

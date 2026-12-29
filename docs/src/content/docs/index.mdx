@@ -1,7 +1,8 @@
 ---
 title: rsim
 description: In-memory network simulation engine built from collected device configs and operational state.
-template: splash
+tableOfContents: false
+next: false
 hero:
   title: rsim
   tagline: Reachability queries, guardrail claims and what-if scenarios compiled from live device configs.
@@ -19,14 +20,16 @@ hero:
 import { Card, CardGrid } from '@astrojs/starlight/components';
 import { sections } from '../../navigation.mjs';
 
-<CardGrid>
-  {sections.map(({ label, items }) => (
-    <Card title={label}>
-      <ul>
-        {items.map((item) => (
-          <li><a href={`/RSIM/${item.slug}/`}>{item.label}</a></li>
-        ))}
-      </ul>
-    </Card>
-  ))}
-</CardGrid>
+<nav class="guide-index" aria-label="Guides">
+  <CardGrid>
+    {sections.map(({ label, items }) => (
+      <Card title={label}>
+        <ul>
+          {items.map((item) => (
+            <li><a href={`/RSIM/${item.slug}/`}>{item.label}</a></li>
+          ))}
+        </ul>
+      </Card>
+    ))}
+  </CardGrid>
+</nav>

@@ -71,6 +71,7 @@ export default defineConfig({
         }),
       ],
       sidebar: [
+        { label: 'Documentation home', slug: 'index' },
         'rsim/overview',
         ...sections.map(({ label, items }) => ({
           label,

@@ -136,12 +136,35 @@ html:not([data-has-sidebar]) {
   color: var(--sl-color-white);
 }
 
+.guide-index .card-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+}
+
+.guide-index ul {
+  padding: 0;
+  list-style: none;
+}
+
+.guide-index li + li {
+  margin-top: 0;
+}
+
+.guide-index a {
+  display: block;
+  padding-block: 0.5rem;
+}
+
 @media (min-width: 50rem) {
   .hero .stack {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 1.5rem;
+  }
+
+  .hero .copy {
+    flex: 1 1 24rem;
   }
 }
 
