@@ -14,4 +14,4 @@ Read [AGENTS.md](../../../AGENTS.md), the [function contract](../../../docs/cont
 4. For incomplete evidence, restrict `Unknown` to the affected packets. Test a packet outside that scope. Preserve the cause and source span in the trace.
 5. Add a case to the appropriate suite. Check the [contract](../../../crates/rsim-engine/tests/integration/contract.rs) and [forwarding tests](../../../crates/rsim-engine/tests/integration/forwarding.rs). Compare a set with singletons under equivalent initial state. For a changed dependency, compare the incremental result with a full build.
 
-Follow the [test instructions](../../../docs/contributing/testing.md) and build location in AGENTS.md. Report the input, expected and observed decisions, and any checks still pending.
+Follow the [test instructions](../../../docs/contributing/testing.md). Report the input, expected and observed decisions, and any checks still pending.
