@@ -2,7 +2,12 @@
 
 rsim compiles collected snapshots into immutable Rust network functions, computes routing convergence and traces packet sets and replies. The scale target is 10,000 routers and 50,000 endpoints or more.
 
-## Start here
+## Choose a task
+
+- For network queries, collection failures and change assessments, use the [rsim operator skill](.agents/skills/rsim/SKILL.md).
+- For changes to this repository, follow the contributor instructions below. Use [rsim-new-function](.agents/skills/rsim-new-function/SKILL.md) for a network function or [rsim-lower-stanza](.agents/skills/rsim-lower-stanza/SKILL.md) for vendor input.
+
+## Contribute to rsim
 
 - Check `git status -sb` and the current revision. Preserve unrelated changes. For a review, identify the exact revision and keep the checkout unchanged.
 - Read the matching files under `.claude/rules/` before working on a crate. For a vendor, read both `ingest.md` and its `ingest-<vendor>.md`. Match the `paths` in each file.

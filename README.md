@@ -85,6 +85,7 @@ The collector keeps 30 days of history by default. With PostgreSQL, change the p
 ## Run rsim
 
 - The [CLI](https://alectothefirst.github.io/RSIM/rsim/cli/) reads a store directly. Use JSON for automation or export tables as CSV or Parquet.
+- [Connect an AI agent](https://alectothefirst.github.io/RSIM/rsim/ai-agents/) to a local store or a shared instance. The [rsim skill](.agents/skills/rsim/SKILL.md) covers path queries, failed collections and network changes.
 - `rsim-api` serves the [browser UI](https://alectothefirst.github.io/RSIM/rsim/browser-ui/), [REST API](https://alectothefirst.github.io/RSIM/rsim/rest-api/) and MCP over HTTP. The [terminal UI](https://alectothefirst.github.io/RSIM/rsim/tui/) connects to the same API. See the [API reference](https://alectothefirst.github.io/RSIM/rsim/api-reference/) for request and response schemas.
 - For a shared instance with sign-in, use [Compose](https://alectothefirst.github.io/RSIM/rsim/deployment/#containers) or the [Helm chart](https://alectothefirst.github.io/RSIM/rsim/deployment/#kubernetes). Use the same release tag for the [`rsim`](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim) and [`rsim-collect`](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim-collect) images.
 

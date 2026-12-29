@@ -27,6 +27,7 @@ export const sections = [
       { label: 'REST API', slug: 'rsim/rest-api' },
       apiReference,
       { label: 'MCP', slug: 'rsim/mcp' },
+      { label: 'AI agents', slug: 'rsim/ai-agents' },
     ],
   },
   {

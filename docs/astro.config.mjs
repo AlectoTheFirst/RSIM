@@ -67,7 +67,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'rsim',
           description: 'In-memory network digital twin engine for reachability queries, guardrail claims and what-if scenarios.',
-          promote: ['rsim/overview*', 'rsim/architecture*', 'rsim/assumptions*', 'rsim/cli*'],
+          promote: ['rsim/overview*', 'rsim/ai-agents*', 'rsim/mcp*', 'rsim/architecture*', 'rsim/assumptions*', 'rsim/cli*'],
         }),
       ],
       sidebar: [

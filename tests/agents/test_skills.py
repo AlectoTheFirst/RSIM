@@ -1,0 +1,141 @@
+"""Check skill discovery and run the documented requests on isolated demo stores."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILLS = ROOT / ".agents/skills"
+EXAMPLES = SKILLS / "rsim/examples"
+BIN = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug"
+
+
+def client(transport):
+    path = ROOT / f"examples/ai/mcp-{transport}.json"
+    return json.loads(path.read_text())
+
+
+def input_ref(item):
+    return "${input:" + item["id"] + "}"
+
+
+def requests(example):
+    text = (EXAMPLES / f"{example}.md").read_text()
+    return [json.loads(body) for body in re.findall(r"^```json\n(.*?)\n```$", text, re.M | re.S)]
+
+
+class Discovery(unittest.TestCase):
+    def test_entry_points(self):
+        instructions = (ROOT / "AGENTS.md").read_text()
+        for name in ("rsim", "rsim-new-function", "rsim-lower-stanza"):
+            directory = SKILLS / name
+            entry = directory / "SKILL.md"
+            self.assertIn(str(entry.relative_to(ROOT)), instructions)
+            self.assertTrue((ROOT / ".claude/skills" / name).samefile(directory))
+            metadata = entry.read_text().split("---\n")[1].splitlines()
+            self.assertIn(f"name: {name}", metadata)
+            self.assertTrue(any(line.startswith("description: ") for line in metadata))
+
+    def test_local_references(self):
+        for page in SKILLS.glob("rsim*/**/*.md"):
+            for link in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+                if link.startswith("https://"):
+                    continue
+                target = (page.parent / link.split("#")[0]).resolve()
+                self.assertTrue(target.exists(), f"{page}: {link}")
+                if page.is_relative_to(SKILLS / "rsim"):
+                    self.assertTrue(target.is_relative_to(SKILLS / "rsim"), link)
+
+    def test_client_inputs(self):
+        stdio = client("stdio")
+        server = stdio["servers"]["rsim"]
+        self.assertEqual(server["type"], "stdio")
+        self.assertEqual(server["command"], "rsim-mcp")
+        self.assertEqual(server["args"], ["--store", input_ref(stdio["inputs"][0])])
+        http = client("http")
+        token, = http["inputs"]
+        self.assertTrue(token["password"])
+        self.assertNotIn("default", token)
+        server = http["servers"]["rsim"]
+        self.assertEqual(server["type"], "http")
+        self.assertEqual(server["url"], "https://rsim.example.com/mcp")
+        self.assertEqual(server["headers"]["Authorization"], "Bearer " + input_ref(token))
+
+
+class Demo(unittest.TestCase):
+    def query(self, demo, calls):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "store"
+            env = os.environ.copy()
+            for key in ("RSIM_STORE_ENVELOPE", "RSIM_STORE_PRIVATE_KEY"):
+                env.pop(key, None)
+            for args in (["init-keys"], ["seed", "--demo", ROOT / demo]):
+                subprocess.run([BIN / "rsim-collect", "--data", store, *args],
+                               env=env, check=True, stdout=subprocess.DEVNULL, timeout=120)
+
+            messages = [("initialize", {"protocolVersion": "2025-11-25",
+                         "clientInfo": {"name": "rsim-test", "version": "1"}, "capabilities": {}}),
+                        ("tools/list", {})]
+            messages.extend(("tools/call", {"name": name, "arguments": args}) for name, args in calls)
+            lines = [json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+                     for i, (method, params) in enumerate(messages)]
+            lines.insert(1, json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            run = subprocess.run([BIN / "rsim-mcp", "--store", store], env=env, check=True,
+                                 input="\n".join(lines) + "\n", text=True, stdout=subprocess.PIPE,
+                                 timeout=180)
+        results = {msg["id"]: msg["result"] for msg in map(json.loads, run.stdout.splitlines())}
+        tools = {tool["name"]: tool for tool in results[1]["tools"]}
+        snapshots = set()
+        answers = []
+        for i, (name, args) in enumerate(calls, start=2):
+            tool = tools[name]
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertIn(args["topology"], tool["inputSchema"]["properties"]["topology"]["enum"])
+            result = results[i]
+            self.assertFalse(result["isError"], result["structuredContent"])
+            snapshots.add(result["_meta"]["rsim/freshness"]["served"])
+            answers.append(result["structuredContent"])
+        self.assertEqual(len(snapshots), 1)
+        return answers
+
+    def check_path(self, answer, expected_reply):
+        branches = answer["branches"]
+        self.assertTrue(branches)
+        for branch in branches:
+            self.assertEqual(branch["verdict"]["kind"], "deliver")
+        replies = answer["replies"]
+        self.assertEqual({r["forward_branch"] for r in replies}, {b["index"] for b in branches})
+        for reply in replies:
+            self.assertTrue(reply["ran"])
+            self.assertEqual({b["verdict"]["kind"] for b in reply["answer"]["branches"]},
+                             {expected_reply})
+
+    def test_wan_failure(self):
+        baseline, failure = requests("change-assessment")
+        self.assertEqual(failure, {**baseline, "down": ["fra-wan2:TenGigE0/0/0/0"]})
+        before, after = self.query("demo", [("path_query", baseline), ("path_query", failure)])
+        for response in (before, after):
+            self.check_path(response["answer"], "deliver")
+        for branch in after["answer"]["branches"]:
+            devices = {step["device"] for step in branch["steps"]}
+            self.assertTrue({"fra-wan1", "par-wan1"} <= devices)
+
+    def test_database_reply(self):
+        path, subnet = requests("reachability")
+        devices, = requests("failed-collection")
+        inventory, flow, group = self.query("demo-global", [
+            ("list_devices", devices), ("path_query", path), ("set_query", subnet)
+        ])
+        self.assertTrue(inventory["devices"])
+        self.check_path(flow["answer"], "drop")
+        self.assertIn("PROD-IN/50", json.dumps(flow["answer"]["replies"]))
+        self.assertTrue(group["answer"]["branches"])
+
+
+if __name__ == "__main__":
+    unittest.main()

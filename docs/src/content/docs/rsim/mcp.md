@@ -1,9 +1,11 @@
 ---
 title: MCP server
-description: Model Context Protocol stdio server and available tools in rsim-mcp.
+description: Connect to rsim over stdio or HTTP, check snapshot freshness and select an MCP tool.
 ---
 
 `rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
+
+For HTTP, connect to the [Streamable HTTP endpoint](/RSIM/rsim/rest-api/#streamable-http-mcp-and-snapshot-reload) on `rsim-api`. The [AI agent guide](/RSIM/rsim/ai-agents/) includes client configurations for both transports.
 
 ## Setup
 
@@ -24,7 +26,7 @@ Errors and scenario management operations carry no snapshot freshness. A success
 
 ## Tools
 
-Use `tools/list` to check which tools the server offers. The stdio server exposes suite tools with `--suites` and named scenario tools with `--scenarios`. Both listing calls take an empty arguments object (`{}`).
+Use `tools/list` to check the available tools and their input schemas. The `topology` field lists the available twin names in `enum`. The stdio server exposes suite tools with `--suites` and named scenario tools with `--scenarios`. The `readOnlyHint` annotation is false for tools that write scenario files.
 
 For `get_topology`, pass `devices` and `layers` as arrays, for example `{"topology":"store","devices":["leaf1","leaf2"],"layers":["physical"]}`. If any device name is unknown, the whole filter fails with `invalid_filter`. An unsupported argument such as `device` returns `invalid_query`.
 
@@ -47,7 +49,8 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links`, `unit`, `depth`, `preview` and `members`) | Changed packet sets and paths for a scenario or across selected failures |
 | `list_scenarios` | `{}` | The named scenarios |
-| `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
+| `get_scenario` | Scenario name | The saved scenario |
+| `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits as specified by the tool | These operations write to the scenario folder. |
 
 For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
 

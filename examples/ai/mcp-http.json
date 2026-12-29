@@ -1,0 +1,19 @@
+{
+  "servers": {
+    "rsim": {
+      "type": "http",
+      "url": "https://rsim.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${input:rsim-token}"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "rsim-token",
+      "description": "Read-only rsim API token",
+      "password": true
+    }
+  ]
+}
