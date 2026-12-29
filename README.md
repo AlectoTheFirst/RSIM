@@ -6,23 +6,38 @@
 [![Release](https://img.shields.io/github/v/release/AlectoTheFirst/RSIM)](https://github.com/AlectoTheFirst/RSIM/releases/latest)
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 
-rsim compiles device configurations and operational state into a digital twin of a multi-vendor network. Its Rust engine traces packets and replies through the network as collected, then recalculates forwarding after a proposed change. Simulations run entirely in memory without sending test traffic to live devices.
+rsim is a high-performance network simulation and verification engine written in Rust. It compiles device configurations and operational state into a graph of virtual network functions, forming an in-memory digital twin of an entire multi-vendor network.
 
-In the [global demo](demos/global/README.md#flows), a [firewall change](demos/global/cycle-2/ams-fw1/config.txt#L137-L154) opens TCP port 5432 from development to a production database. The connection still fails. The trace shows that rule `DEV-IN/60` admits the request and the database receives it. On the return path, rule `PROD-IN/50` drops the reply.
+Each virtual network function implements a specific part of a device's behaviour, from Ethernet switching and routing to stateful firewall inspection, NAT and tunnel encapsulation. rsim connects these functions across devices and vendors, computes OSPF and BGP convergence and validates the resulting forwarding state against the operational network.
+
+The engine uses binary decision diagrams (BDDs) to process packet sets symbolically. A single query can evaluate entire address spaces and port ranges, including every forwarding alternative and its return path, while preserving individual firewall sessions and address translations.
 
 [Documentation](https://alectothefirst.github.io/RSIM/) | [How rsim works](https://alectothefirst.github.io/RSIM/rsim/overview/) | [Feature support by platform](https://alectothefirst.github.io/RSIM/rsim/feature-support/) | [Releases](https://github.com/AlectoTheFirst/RSIM/releases)
 
-## Capabilities
+## What-If simulation
+
+Network engineers can modify configurations, withdraw routes, simulate infrastructure failures and evaluate maintenance scenarios entirely in memory. Incremental recomputation allows rsim to reuse unaffected parts of the digital twin and determine how changes affect connectivity, segmentation and redundancy across the network.
+
+The [What-If module](https://alectothefirst.github.io/RSIM/rsim/what-if/) supports layered scenarios built on any collected network snapshot. [Individual layers](https://alectothefirst.github.io/RSIM/rsim/what-if/#edit-kinds) can contain configuration patches, topology changes, routing policy modifications and simulated failures. Layers can be enabled and disabled independently to evaluate individual changes and their combined effects.
+
+rsim recalculates routing and forwarding behaviour after each change and compares the resulting digital twin against its original snapshot.
+
+- [Blast radius analysis](https://alectothefirst.github.io/RSIM/rsim/what-if/#blast-radius-and-sweep) identifies affected traffic, newly reachable destinations, lost connectivity and changes in forwarding paths.
+- [Failure sweeps](https://alectothefirst.github.io/RSIM/rsim/what-if/#blast-radius-and-sweep) systematically simulate individual and simultaneous link failures to identify weaknesses in network redundancy.
+- [Maintenance simulations](https://alectothefirst.github.io/RSIM/rsim/what-if/#macro) model device drains through OSPF cost changes and BGP graceful shutdown, revealing traffic that continues to depend on the affected infrastructure.
+- [Guardrail suites](https://alectothefirst.github.io/RSIM/rsim/what-if/#guardrail-suites) verify reachability, network isolation and stateful path symmetry against predefined requirements.
+- [Impact reports](https://alectothefirst.github.io/RSIM/rsim/what-if/#impact-report) compare scenario results against the baseline, distinguishing confirmed changes from outcomes that require additional evidence.
+
+Scenarios are [versioned](https://alectothefirst.github.io/RSIM/rsim/what-if/#revisions), can be combined with guardrail suites and integrated into [GitHub pull request workflows](https://alectothefirst.github.io/RSIM/rsim/rest-api/#github-sources) to evaluate proposed network changes before deployment.
+
+## Network analysis
 
 | Analysis | What rsim shows |
 |---|---|
-| [Reachability](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#set-traces) | Evaluate entire IP prefixes and port ranges as symbolic packet sets. See which combinations reach a service, which drop and which depend on the choice of equal-cost path. |
-| [Packet traces](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#tcp-traces) | Follow ACL matches, NAT translations and firewall sessions in both directions. Inspect the configuration lines or table rows behind each decision when available. |
-| [Topology](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#topology-layers) | Map a trace to physical ports and links. Overlay BGP sessions, OSPF adjacencies or the paths of VXLAN, WireGuard and SD-WAN tunnels. |
-| [Routing](https://alectothefirst.github.io/RSIM/rsim/assumptions/#how-rsim-decides) | Compute OSPF and BGP convergence. Compare routes and OSPF link-state databases with collected state to find discrepancies before simulating a change. |
-| [What-If](https://alectothefirst.github.io/RSIM/rsim/what-if/#edit-kinds) | Patch a configuration, withdraw a BGP route or drain a router for maintenance. See which flows still use the router after convergence. |
-| [Blast radius](https://alectothefirst.github.io/RSIM/rsim/what-if/#blast-radius-and-sweep) | Simulate single and paired failures of links or port channel members. Distinguish lost connectivity from a reroute that leaves the service reachable. |
-| [Guardrail suites](https://alectothefirst.github.io/RSIM/rsim/what-if/#guardrail-suites) | Check service reachability, network isolation and whether replies traverse the same stateful devices. Compare results across snapshots and proposed changes. |
+| [Reachability](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#set-traces) | Which address and port combinations reach a service, which drop and which depend on the choice of equal-cost path. |
+| [Packet traces](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#tcp-traces) | ACL matches, NAT translations and firewall sessions in both directions, with the configuration lines or table rows behind each decision when available. |
+| [Topology](https://alectothefirst.github.io/RSIM/rsim/browser-ui/#topology-layers) | The physical ports and links along a path, with overlays for BGP sessions, OSPF adjacencies and VXLAN, WireGuard or SD-WAN tunnels. |
+| [Routing](https://alectothefirst.github.io/RSIM/rsim/assumptions/#how-rsim-decides) | Differences between computed and collected routes and OSPF link-state databases. |
 
 A trace can end in `Deliver`, `Drop`, `Exit` or `Unknown`. An `Exit` identifies where traffic leaves the model. Delivery beyond that point is unverified. Missing data or unsupported behaviour produces `Unknown` with [a reason](https://alectothefirst.github.io/RSIM/rsim/assumptions/#fail-closed-unknown-cases) for the affected packets. The rest of the query can still return a definite result.
 
@@ -88,8 +103,6 @@ The collector keeps 30 days of history by default. With PostgreSQL, change the p
 - [Connect an AI agent](https://alectothefirst.github.io/RSIM/rsim/ai-agents/) to a local store or a shared instance. The [rsim skill](.agents/skills/rsim/SKILL.md) covers path queries, failed collections and network changes.
 - `rsim-api` serves the [browser UI](https://alectothefirst.github.io/RSIM/rsim/browser-ui/), [REST API](https://alectothefirst.github.io/RSIM/rsim/rest-api/) and MCP over HTTP. The [terminal UI](https://alectothefirst.github.io/RSIM/rsim/tui/) connects to the same API. See the [API reference](https://alectothefirst.github.io/RSIM/rsim/api-reference/) for request and response schemas.
 - For a shared instance with sign-in, use [Compose](https://alectothefirst.github.io/RSIM/rsim/deployment/#containers) or the [Helm chart](https://alectothefirst.github.io/RSIM/rsim/deployment/#kubernetes). Use the same release tag for the [`rsim`](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim) and [`rsim-collect`](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim-collect) images.
-
-To review changes in pull requests, [connect a GitHub repository](https://alectothefirst.github.io/RSIM/rsim/rest-api/#github-sources) with scenario files and guardrail suites. rsim can import each pull request's scenarios alongside the target branch.
 
 For development, see the [contributor guides and tests by component and vendor](CONTRIBUTING.md), [architecture diagrams](https://alectothefirst.github.io/RSIM/rsim/architecture/) and [workspace build and test commands](https://alectothefirst.github.io/RSIM/rsim/crates-and-build/). The [global demo generator](https://alectothefirst.github.io/RSIM/rsim/collection/#global-demo-size) creates synthetic networks with up to 50,000 endpoints.
 
