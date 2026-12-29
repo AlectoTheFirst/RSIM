@@ -632,9 +632,9 @@ pub const TUNNEL_TAKES_UNTAGGED: bool = true;
 /// <translated-id>` on a trunk maps the customer VLAN to the translated
 /// VLAN at the ingress, and "Symmetrical mapping to the customer C-VLAN
 /// occurs when packets exit the port". No section states the handling of a
-/// frame with the tag of the translated VLAN, and it is `Unknown`. The
-/// selective forms with `dot1q-tunnel` are not lowered. Not confirmed
-/// against a device.
+/// frame with the tag of the translated VLAN, and it is `Unknown`. A
+/// selective mapping with `dot1q-tunnel` pushes the service tag on ingress
+/// and removes it on egress. This behaviour lacks device confirmation.
 pub const VLAN_MAPPING_ENABLED: bool = true;
 
 /// The VLANs that a VLAN mapping cannot use: "Default native VLANs,

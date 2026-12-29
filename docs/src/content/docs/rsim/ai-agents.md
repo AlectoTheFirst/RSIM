@@ -7,7 +7,7 @@ description: Connect an agent to a local rsim store or a shared instance and ver
 
 The [rsim skill](https://github.com/AlectoTheFirst/RSIM/tree/main/.agents/skills/rsim) contains the instructions, references and examples for network investigations.
 
-- In a checkout, clients that scan `.agents/skills` can load `rsim`. The entries in `.claude/skills` link to the same directories.
+- In a checkout, clients that scan `.agents/skills` can load `rsim`.
 - For a separate workspace, copy the complete `rsim` directory from the matching release into the client's skills directory. Keep `references` and `examples` alongside `SKILL.md`.
 - For a client without skill discovery, open `rsim/SKILL.md` as instructions and give the client access to the linked files.
 

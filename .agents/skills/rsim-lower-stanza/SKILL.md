@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Lower a vendor stanza
 
-Read [AGENTS.md](../../../AGENTS.md), the [ingestion rules](../../../.claude/rules/ingest.md) and the platform rules under [vendor changes](../../../.agent-guides/project.md#vendor-changes).
+Read [AGENTS.md](../../../AGENTS.md), the [ingestion guide](../../../docs/contributing/components/ingestion.md) and each affected platform guide under [vendor changes](../../../CONTRIBUTING.md#vendor-changes).
 
 1. Identify the vendor, platform, input format and expected network effect. Check the collector command or API request and its [fixtures](../../../crates/rsim-collect/tests/fixtures/). Model a successful empty read separately from a missing or failed read.
 2. Add minimal synthetic [ingestion fixtures](../../../crates/rsim-ingest/tests/fixtures/) for a match, a near miss and an unsupported variant. Preserve the enclosing stanza, VRF, address family, policy order and canonical line ranges. Check masking for any sensitive field.

@@ -111,7 +111,7 @@ These behaviours have no live device capture in the project and follow the curre
 | OSPF external order | NX-OS | Uses `Type5First` (RFC 1587 order) when a Type-5 LSA and a Type-7 LSA with distinct forwarding addresses have equal cost. NX-OS documentation cites RFC 3101 section 2.5(3) for NSSA defaults and omits the tie-breaker across different forwarding addresses. |
 | Static discard recursion | NX-OS, IOS-XR, IOS-XE | A recursive static route whose next-hop IP resolves only through a `Null0` discard route does not resolve as a candidate route. |
 | Mixed discard and forwarding paths | NX-OS, IOS-XR, IOS-XE, VyOS | Each selected forwarding path remains an alternative. An active discard at the same preference adds a `Drop` alternative. The summary gives `depends_on_path` when the verdicts differ. |
-| Plain underlay to LAN | VeloCloud | A non-encapsulated packet entering a private underlay interface toward a LAN prefix follows the segment route lookup without a separate underlay firewall rule. |
+| Plain underlay to LAN | VeloCloud | The WAN table contains local addresses and host routes for published translations. A plain packet arriving on a private WAN interface for an unmatched LAN address drops with `NoRoute`. |
 
 ## Fail-closed `Unknown` cases
 

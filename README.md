@@ -91,7 +91,7 @@ The collector keeps 30 days of history by default. With PostgreSQL, change the p
 
 To review changes in pull requests, [connect a GitHub repository](https://alectothefirst.github.io/RSIM/rsim/rest-api/#github-sources) with scenario files and guardrail suites. rsim can import each pull request's scenarios alongside the target branch.
 
-For development, see the [architecture diagrams](https://alectothefirst.github.io/RSIM/rsim/architecture/) and [workspace build and test commands](https://alectothefirst.github.io/RSIM/rsim/crates-and-build/). The [global demo generator](https://alectothefirst.github.io/RSIM/rsim/collection/#global-demo-size) creates synthetic networks with up to 50,000 endpoints.
+For development, see the [contributor guides and tests by component and vendor](CONTRIBUTING.md), [architecture diagrams](https://alectothefirst.github.io/RSIM/rsim/architecture/) and [workspace build and test commands](https://alectothefirst.github.io/RSIM/rsim/crates-and-build/). The [global demo generator](https://alectothefirst.github.io/RSIM/rsim/collection/#global-demo-size) creates synthetic networks with up to 50,000 endpoints.
 
 ## License
 

@@ -179,9 +179,9 @@ pub struct Unread {
     /// True if no rule of the current state matched the line; false if its
     /// record was discarded.
     pub unmatched: bool,
-    /// The text of each value after the line, in the order of the header:
-    /// the values of the record being built and the Filldown values. A list
-    /// is the empty text.
+    /// The current text in header order, including Filldown values.
+    /// A List slot can hold the latest capture before record assembly.
+    /// An assembled list or an unset slot gives empty text.
     pub values: Vec<String>,
 }
 

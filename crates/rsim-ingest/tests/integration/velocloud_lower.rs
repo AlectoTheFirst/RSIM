@@ -1798,6 +1798,21 @@ fn a_direct_rule_requires_a_readable_overlay_table() {
 }
 
 #[test]
+fn plain_traffic_on_a_private_wan_has_no_route_to_a_lan_host() {
+    let t = twin(&base());
+    let answer = run_from(&t, "GE1", "172.16.1.1", "10.10.10.20");
+    let mut branches = answer.branches();
+    let branch = branches.next().unwrap();
+    assert!(branches.next().is_none());
+    assert_eq!(branch.verdict.kind(), VerdictKind::Drop);
+    assert_eq!(code(branch.verdict), Some(ReasonCode::NoRoute));
+    assert_eq!(
+        branch.steps.last().unwrap().function.as_str(),
+        format!("{BR}/wan/route")
+    );
+}
+
+#[test]
 fn only_the_permitted_port_reaches_the_inbound_translation() {
     let mut m = direct_sections(true);
     branch_module(&mut m, 3)["inbound"] = json!([{

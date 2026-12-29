@@ -30,13 +30,15 @@ def requests(example):
 
 
 class Discovery(unittest.TestCase):
+    def test_claude_imports_agent_instructions(self):
+        self.assertEqual((ROOT / "CLAUDE.md").read_text().splitlines(), ["@AGENTS.md"])
+
     def test_entry_points(self):
         instructions = (ROOT / "AGENTS.md").read_text()
         for name in ("rsim", "rsim-new-function", "rsim-lower-stanza"):
             directory = SKILLS / name
             entry = directory / "SKILL.md"
             self.assertIn(str(entry.relative_to(ROOT)), instructions)
-            self.assertTrue((ROOT / ".claude/skills" / name).samefile(directory))
             metadata = entry.read_text().split("---\n")[1].splitlines()
             self.assertIn(f"name: {name}", metadata)
             self.assertTrue(any(line.startswith("description: ") for line in metadata))

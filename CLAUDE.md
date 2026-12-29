@@ -1,3 +1,1 @@
-# rsim
-
 @AGENTS.md

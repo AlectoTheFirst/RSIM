@@ -10,16 +10,9 @@ rsim compiles collected snapshots into immutable Rust network functions, compute
 ## Contribute to rsim
 
 - Check `git status -sb` and the current revision. Preserve unrelated changes. For a review, identify the exact revision and keep the checkout unchanged.
-- Read the matching files under `.claude/rules/` before working on a crate. For a vendor, read both `ingest.md` and its `ingest-<vendor>.md`. Match the `paths` in each file.
-- Open the relevant guide below for the task. Paths in the guides are relative to the repository root.
+- Match each changed file against [CONTRIBUTING.md](CONTRIBUTING.md). Read every matching guide. For vendor changes, include [ingestion](docs/contributing/components/ingestion.md) and each [affected platform](CONTRIBUTING.md#vendor-changes). Include fixtures and integration tests when identifying the platforms.
+- Use the [engineering requirements](docs/contributing/engineering.md) for code and review, the [test instructions](docs/contributing/testing.md) for verification and the [writing guide](docs/contributing/writing.md) for all text, including replies.
 - Use the [README](README.md) for examples and the [user guides](docs/src/content/docs/rsim/) for documented behaviour.
-
-| Task | Guide |
-|---|---|
-| Code changes, reviews, tests, dependencies and API contracts | [.agent-guides/engineering.md](.agent-guides/engineering.md) |
-| Commands, fixtures, benchmarks, UI and deployment | [.agent-guides/commands.md](.agent-guides/commands.md) |
-| Product text, comments, docs, commits and review responses | [.agent-guides/writing.md](.agent-guides/writing.md) |
-| Crate rules, test cases and vendor fixtures | [.agent-guides/project.md](.agent-guides/project.md) |
 
 ## Before changing architecture or behaviour
 
@@ -56,3 +49,4 @@ rsim compiles collected snapshots into immutable Rust network functions, compute
 
 - This repository is public. Keep real data, credentials, private hostnames, design notes and benchmark reports outside it. Use documentation addresses and synthetic secrets in fixtures. Keep collection data and environment files outside the checkout.
 - Keep tracked documentation current. State the outcome first. Give evidence, checks run, blocked checks and material uncertainty. Distinguish local results from existing CI results. Use plain language without decorative glyphs.
+- Omit praise, apologies, restatements of the request and unsolicited offers. Present options only when the maintainer must decide. Claim only results supported by the evidence.

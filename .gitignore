@@ -1,17 +1,11 @@
 # Local tool state
 /.codex/
-/.claude/*
-!/.claude/rules/
+/.claude/
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/rsim/
 !/.agents/skills/rsim-new-function/
 !/.agents/skills/rsim-lower-stanza/
-!/.claude/skills/
-/.claude/skills/*
-!/.claude/skills/rsim
-!/.claude/skills/rsim-new-function
-!/.claude/skills/rsim-lower-stanza
 /.code-review-graph/
 /.kiro/
 

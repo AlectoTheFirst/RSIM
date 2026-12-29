@@ -21,9 +21,8 @@
 //! ID of the default VRF and the VRF ID: 3 for the first `vrf context` other
 //! than `management`, and one more for each next one. `route-target auto` is
 //! the AS and the VNI, for a 2-byte AS. The VRF IDs and the auto values are
-//! not confirmed against a device. The route targets of the IPv4 unicast
-//! family apply to the VRF, and an IPv6 unicast family with other route
-//! targets is a gap of IPv6. An `import` and an `export` line of a family of
+//! not confirmed against a device. Each unicast family has its own import
+//! and export route targets. An `import` and an `export` line of a family of
 //! a `vrf context`, a `route-target` line that is not read, and the
 //! `address-family l2vpn evpn` stanza of a `vrf` of `router bgp` are gaps of
 //! their VRF. An `export vrf default` line is a gap of the default VRF too.
