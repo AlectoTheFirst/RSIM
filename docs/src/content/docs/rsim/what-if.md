@@ -12,7 +12,7 @@ A link failure can split a VLAN while both switched virtual interfaces (SVIs) or
 | Kind | Layers | Interfaces |
 |---|---|---|
 | Unnamed scenario | `link-down` only | `--down <device>:<interface>` of `rsim`, the argument `down` of the MCP tools and the query parameter `down` of the REST API |
-| Named scenario | Each edit kind | `rsim scenario`, the scenario tools of `rsim-mcp`, `/v1/scenarios` and the view What-If |
+| Named scenario | Each edit kind | `rsim scenario`, the [scenario tools of `rsim-mcp`](/RSIM/rsim/mcp/#tools), [`/v1/scenarios`](/RSIM/rsim/rest-api/#scenarios-drafts-and-suites) and the [What-If view](/RSIM/rsim/browser-ui/#views) |
 | Draft | Each edit kind | `/v1/drafts` and the view What-If |
 
 The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
@@ -22,6 +22,8 @@ Use a draft to try edits privately. If the API drops the base snapshot, open Wha
 Scenarios synchronized from a [GitHub source](/RSIM/rsim/rest-api/#github-sources) are read-only in rsim. Edit them in the repository and sync the source.
 
 ## Edit kinds
+
+[Feature support by platform](/RSIM/rsim/feature-support/#what-if) lists the edits available for each device platform.
 
 An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` and `macro` take the field `text`. `rsim scenario add-layer --edit` accepts the text alone or the JSON object.
 

@@ -5,7 +5,7 @@ description: Workspace modules, 9 collection sources and the forwarding function
 
 ## Modules
 
-The collector reads 8 forwarding platforms and [Infrahub](/RSIM/rsim/collection/#infrahub). Infrahub supplies cabling and patch panel data. The link builder uses it to identify the ports at each end of a connection. An Infrahub branch adds no forwarding device to the twin.
+The [collector](/RSIM/rsim/collection/) reads [8 forwarding platforms](/RSIM/rsim/feature-support/) and [Infrahub](/RSIM/rsim/collection/#infrahub). Infrahub supplies cabling and patch panel data. The link builder uses it to identify the ports at each end of a connection. An Infrahub branch adds no forwarding device to the twin.
 
 ```mermaid
 flowchart LR

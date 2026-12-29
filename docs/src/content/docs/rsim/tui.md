@@ -3,7 +3,7 @@ title: Terminal client
 description: The terminal UI client rsim-tui for rsim-api.
 ---
 
-`rsim-tui` is the terminal client of `rsim-api`. It reads `RSIM_URL`, `RSIM_TOKEN` and the optional `RSIM_CA_FILE` from an env file or from the environment.
+`rsim-tui` is the terminal client of [`rsim-api`](/RSIM/rsim/rest-api/). It reads `RSIM_URL`, `RSIM_TOKEN` and the optional `RSIM_CA_FILE` from an env file or from the environment.
 
 ```sh
 cargo run -p rsim-tui -- --env-file <env file>
@@ -11,7 +11,7 @@ cargo run -p rsim-tui -- --env-file <env file>
 
 By default, the terminal client reads `.env` in the current directory if it exists. An explicit `--env-file` must exist. Process environment variables override file values. On Unix, the client refuses a file readable by the group or other users. Mode `0600` works.
 
-The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
+The Trace form uses [connection defaults](/RSIM/rsim/cli/#query-flags-and-semantics). Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
 
 An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
 
@@ -37,4 +37,4 @@ If the server returns 410 `snapshot_replaced`, the client refreshes the twin lis
 
 When a set query lists Forwarding groups, select a group and press Enter to open Group paths. Select a path and press Enter to inspect its hops. Press Esc to return to the paths and Esc again to return to the group list.
 
-The command palette accepts the `rsim` CLI commands without the twin argument, including `down <device>:<interface>` and `up <device>:<interface>` to test link-down scenarios.
+The command palette accepts the [`rsim` CLI commands](/RSIM/rsim/cli/#commands) without the twin argument, including `down <device>:<interface>` and `up <device>:<interface>` to test link-down scenarios.

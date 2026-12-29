@@ -5,7 +5,7 @@ description: How rsim reaches forwarding decisions, which vendor rules it encode
 
 ## How rsim decides
 
-rsim evaluates every packet against collected device evidence and explicit vendor rules in a fixed order.
+rsim evaluates every packet against [collected device evidence](/RSIM/rsim/collection/) and explicit vendor rules in a fixed order.
 
 1. Collected operational state takes priority in a snapshot twin. Forwarding tables, ARP and NDP tables, MAC tables, spanning tree port states, link status and tunnel peers come from read-only device commands.
 2. Device configuration supplies policy, ACL, NAT, VRF, VLAN, tunnel and routing rules. Every stanza is classified as handled, known-irrelevant or unhandled. An unhandled stanza gates only the packets that reach its scope.
@@ -15,7 +15,7 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 
 For each device and VRF, the RIB guard counts `match`, `differ`, `only_computed` and `only_collected` in the match rate. A route marked `seeded` comes directly from the collected table. A row marked `not_computed` gives the reason the guard could not compare it. Both categories fall outside the rate. If there are no comparable rows, the rate is unavailable.
 
-A change to OSPF cost recalculates the path in the scenario. A direct path costing 22 beats a detour costing 30. If another edit reduces that detour to 21, the detour wins. A change to the selected cost needs a new comparison even when the next hop stays the same. The snapshot continues to use the collected forwarding table. If lowering the cost of a backup link changes the winner only under the collected metrics, the scenario reports `Unknown` with the database conflict. A metric discrepancy cannot supply a new forwarding route.
+A [change to OSPF cost](/RSIM/rsim/what-if/#semantic) recalculates the path in the scenario. A direct path costing 22 beats a detour costing 30. If another edit reduces that detour to 21, the detour wins. A change to the selected cost needs a new comparison even when the next hop stays the same. The snapshot continues to use the collected forwarding table. If lowering the cost of a backup link changes the winner only under the collected metrics, the scenario reports `Unknown` with the database conflict. A metric discrepancy cannot supply a new forwarding route.
 
 For a UniFi wireless client, a unique neighbour entry on the connected router can confirm the WLAN VLAN even when the client reports a different network. The router interface, client IP and MAC must match. Conflicting entries for the client IP prevent confirmation.
 
