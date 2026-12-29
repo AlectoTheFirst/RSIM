@@ -1,5 +1,5 @@
 ---
-title: Decisions and assumptions
+title: Simulation assumptions and limitations
 description: How rsim reaches forwarding decisions, which vendor rules it encodes and when it returns Unknown.
 ---
 
@@ -12,6 +12,8 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 3. Vendor profiles supply defaults and protocol tie-breakers from vendor documentation and RFCs. Profiles keep vendor differences separate from the core engine.
 4. Guards verify computed control-plane state before a scenario uses it. The RIB guard compares computed routes against the collected route table, the OSPF guard compares computed LSAs against the collected link-state database, and the spanning tree solver checks the computed base tree against `show spanning-tree`.
 5. The engine returns `Unknown` with a cause for packets whose outcome it cannot determine. Trace steps identify ranges of text lines or table rows when available. An unresolved ingress can leave the trace empty. Unaffected packets keep their `Deliver`, `Drop` or `Exit` outcomes.
+
+For each device and VRF, the RIB guard counts `match`, `differ`, `only_computed` and `only_collected` in the match rate. A route marked `seeded` comes directly from the collected table. A row marked `not_computed` gives the reason the guard could not compare it. Both categories fall outside the rate. If there are no comparable rows, the rate is unavailable.
 
 A change to OSPF cost recalculates the path in the scenario. A direct path costing 22 beats a detour costing 30. If another edit reduces that detour to 21, the detour wins. A change to the selected cost needs a new comparison even when the next hop stays the same. The snapshot continues to use the collected forwarding table. If lowering the cost of a backup link changes the winner only under the collected metrics, the scenario reports `Unknown` with the database conflict. A metric discrepancy cannot supply a new forwarding route.
 
@@ -28,6 +30,36 @@ A UniFi access point with a single port serving as its active wired uplink can l
 A failed read retains the previous observation for history and device identity. A current forwarding lookup cannot use a retained route, MAC address or neighbour entry. The same rule applies to stale WAN or control plane settings inside a fresh VeloCloud enterprise response. For example, a device can report two next hops on the first cycle, only one of two on the second and both on the third. The second observation is partial. It cannot establish a withdrawal or borrow the other next hop from the first cycle.
 
 Route coverage is per VRF and address family. An explicit empty table has no selected route. A missing IOS XE or IOS XR table has a reason in `fib` and contributes no row to `routes`. A successful IPv6 read remains usable when IPv4 fails. VyOS main tables and NX-OS IPv4 can use configured connected and static routes where the profile establishes them. A dynamic default needs an observation in the same family. A configured default alone cannot prove an external handoff.
+
+## Routing between VRFs
+
+On NX-OS, IOS-XE and IOS-XR, rsim compares the route targets that a VRF exports with those that another VRF imports. For example, if both use `65000:10`, a selected route can enter the importing VRF. Forwarding still requires a usable next hop. The calculation does not cover every import policy. A separate set of IPv6 route targets can leave IPv6 routes unresolved.
+
+On VyOS, rsim can collect BGP sessions in named VRFs. Packet lookups and route comparisons use the default VRF. A packet entering a named VRF can stop with `Unknown` at ingress, before a route lookup. A policy route can still select a numbered table in the default VRF.
+
+Redistribution into BGP uses installed routes. For example, a static route with an unresolved next hop cannot supply a working path through redistribution.
+
+On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To forward a flooded frame, rsim uses the VNI’s ingress replication list or the collected multicast routes. A known unicast destination alone cannot establish the path for a broadcast.
+
+## Policy and QoS
+
+On VyOS, IPv4 policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. IPv6 packets on an interface with `policy route6` return `Unknown`.
+
+On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. rsim does not evaluate ePBR service chains bound with `epbr ip policy <name> [reverse]`.
+
+An ACL can match the packet’s existing DSCP value. If rsim cannot evaluate a marking policy, the trace identifies the policy and the resulting marking is unknown. A later rule that depends on the marking can change the verdict to `Unknown`. If a policer could drop the packet and rsim cannot evaluate it, the trace returns `Unknown` at the policer.
+
+A filter can match GRE by IP protocol 47 on the outer packet. rsim does not trace encapsulation and decapsulation through a configured GRE tunnel.
+
+## VeloCloud hub selection
+
+When a business policy directs traffic to a hub cluster, rsim checks the branch’s SD-WAN peers for live paths to each hub. If the collector could not read the peers, the HA setting in Inventory determines which hubs rsim tries.
+
+| HA setting | Result without peer records |
+|---|---|
+| `none` (default) | The trace returns `Unknown` for traffic to the cluster. |
+| `all` | rsim considers every hub in the cluster. |
+| `one` | rsim assumes the first hub in order of logical ID and records the assumption in the trace. |
 
 ## Documented vendor rules
 
@@ -79,7 +111,7 @@ These behaviours have no live device capture in the project and follow the curre
 | OSPF external order | NX-OS | Uses `Type5First` (RFC 1587 order) when a Type-5 LSA and a Type-7 LSA with distinct forwarding addresses have equal cost. NX-OS documentation cites RFC 3101 section 2.5(3) for NSSA defaults and omits the tie-breaker across different forwarding addresses. |
 | Static discard recursion | NX-OS, IOS-XR, IOS-XE | A recursive static route whose next-hop IP resolves only through a `Null0` discard route does not resolve as a candidate route. |
 | Mixed discard and forwarding paths | NX-OS, IOS-XR, IOS-XE, VyOS | Each selected forwarding path remains an alternative. An active discard at the same preference adds a `Drop` alternative. The summary gives `depends_on_path` when the verdicts differ. |
-| Plain underlay to LAN | VeloCloud | A non-encapsulated packet entering a private underlay interface toward a LAN prefix follows the segment route lookup without a separate underlay firewall rule. |
+| Plain underlay to LAN | VeloCloud | The WAN table contains local addresses and host routes for published translations. A plain packet arriving on a private WAN interface for an unmatched LAN address drops with `NoRoute`. |
 
 ## Fail-closed `Unknown` cases
 

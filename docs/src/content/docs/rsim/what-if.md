@@ -17,6 +17,10 @@ A link failure can split a VLAN while both switched virtual interfaces (SVIs) or
 
 The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
 
+Use a draft to try edits privately. If the API drops the base snapshot, open What-If and select Rebase to apply the layers to the newest built snapshot. Review the result before promotion. Promotion creates a shared named scenario and requires `rsim.whatif.write` when sign-in is enabled.
+
+Scenarios synchronized from a [GitHub source](/RSIM/rsim/rest-api/#github-sources) are read-only in rsim. Edit them in the repository and sync the source.
+
 ## Edit kinds
 
 An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` and `macro` take the field `text`. `rsim scenario add-layer --edit` accepts the text alone or the JSON object.
@@ -58,7 +62,7 @@ A drain leaves links, active BGP sessions, connected routes and static routes av
 
 ### Config
 
-The config edits apply to the section `config` of a VyOS, NX-OS, IOS-XR or IOS-XE device, in the order of the layers.
+rsim applies edits to the `config` section of a VyOS, NX-OS, IOS-XR or IOS-XE device in layer order. To change a static route or a BGP policy, edit the device configuration. Individual forwarding functions are read-only.
 
 | `kind` | Fields | Result |
 |---|---|---|
@@ -171,15 +175,19 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to vary unspecified fields. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
 
-The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
+The blast radius compares the same packet set before and after the scenario. The report omits changes to MTU or packet markings alone.
+
+In the browser, Summary counts causes, Results counts changed results and Raw paths counts paths. If a switch floods a frame to multiple ports, several paths can end at unused ports for the same reason. Summary groups those copies under one cause.
+
+It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
 
 A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
 The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 
-A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
+A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. For example, a report limited to 10 rows can still count 25 changes. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
-The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
+The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
 
@@ -203,11 +211,13 @@ If the election remains unknown, check the group state, ARP and MAC tables, allo
 
 A snapshot uses the collected port states. A scenario can calculate the stable tree after a link or device failure, a new link or a configuration edit. For example, when a switch loses its uplink, a blocked alternate can start forwarding. Another port that previously forwarded can block.
 
-The calculation supports STP and RSTP with the same links across the member VLANs, PVST+ and Rapid PVST+ per VLAN, and MST per instance within one MST region. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+The calculation supports STP and RSTP with the same links across the member VLANs, and PVST+ and Rapid PVST+ per VLAN. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+
+rsim reads collected MST port states and VLAN assignments. If a change requires a new MST tree, affected paths return `Unknown` even within a single region. For example, pruning one VLAN from a trunk cannot establish a separate tree for that VLAN within a shared MST instance.
 
 A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
 
-The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, mismatched MST regions, non-vPC shared segments and half-duplex ports.
+The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, non-vPC shared segments and half-duplex ports.
 
 Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
 
@@ -228,8 +238,8 @@ A next hop on a link of a `link-add` layer with no collected ARP row resolves th
 
 ## Limits
 
-- The macro `fail-site` and the layer `ha-active` are refused. The twin has no sites and no HA pair.
+- rsim refuses `fail-site` and `ha-active`. [Imported sites](/RSIM/rsim/collection/#infrahub) group devices in Inventory. They do not define failure targets. Select the affected devices or links explicitly.
 - `link-override` sets only the MTU, and `link-add` takes no attributes.
-- `fail-selector` takes device names only, with no name pattern and no session selector.
-- The sweep fails links only. It does not fail devices or sessions.
-- The base of a scenario in `rsim-api` and `rsim-mcp` is the current or the previous snapshot. Another base is the error `snapshot_replaced`.
+- `fail-selector devices` takes a list of device names. `fail-selector links` takes two device names and selects the links between them. Neither form accepts a name pattern. Use `session-down` to fail a specific session.
+- A sweep tests link failures against a packet set. It cannot run claims or suites. The `--device` option selects the device's links. Use `device-down` to simulate loss of the device itself.
+- The CLI can build a named scenario on an older snapshot in the [retained history](/RSIM/rsim/snapshot-management/#snapshot-retention). Select it with `--base` on `rsim scenario create` or `rsim scenario rebase`. The API and MCP can use only the current or previous snapshot held by the server. An older base returns `snapshot_replaced`.

@@ -308,7 +308,7 @@ fn seed_demo(root: &Path) {
     std::fs::create_dir_all(&data).unwrap();
     let keys = fixture_store::keys(&data);
     let store = rsim_store::Store::open(data.join("store"), keys).unwrap();
-    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/enterprise");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

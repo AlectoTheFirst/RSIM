@@ -19,7 +19,7 @@
 //! | `NXOS_<NAME>_CHANNELS`, `IOSXR_<NAME>_CHANNELS`, `IOSXE_<NAME>_CHANNELS` | The exec channels at one time. The default is 1: one command after the other. |
 //! | `<P>_TIMEOUT`, `<P>_<NAME>_TIMEOUT` | The time for all sections of a device, in whole seconds from 1 to 86400. The default is 45. `<P>` is `VYOS`, `NXOS`, `IOSXR`, `IOSXE`, `UNIFI` or `VELOCLOUD`; UniFi has only the vendor key, and the `<NAME>` of VeloCloud is the orchestrator. |
 //! | `<P>_SECTION_TIMEOUT`, `<P>_<NAME>_SECTION_TIMEOUT` | The time for one section, in whole seconds from 1 to 86400. The default is 20. |
-//! | `<P>_CAPTURE_BGP`, `<P>_<NAME>_CAPTURE_BGP` | The BGP sections of a router: `sessions` (the default) for the session summaries, `all` for the summaries, the neighbour detail and the tables of each neighbour, or `off`. `<P>` is `VYOS`, `NXOS`, `IOSXR` or `IOSXE`. A router with `all` can need a longer `<P>_<NAME>_TIMEOUT`. |
+//! | `<P>_CAPTURE_BGP`, `<P>_<NAME>_CAPTURE_BGP` | The default `all` requests session summaries, neighbour details and peer tables. Use `sessions` for summaries only or `off` to skip BGP. `<P>` is `VYOS`, `NXOS`, `IOSXR` or `IOSXE`. A router with `all` can need a longer `<P>_<NAME>_TIMEOUT`. |
 //! | `UNIFI_CONTROLLER` | The addresses of the UniFi consoles, separated by commas |
 //! | `UNIFI_SITES` | The sites, separated by commas. The default is `default`. |
 //! | `UNIFI_USER`, `UNIFI_PASS` | The credential of the UniFi consoles |

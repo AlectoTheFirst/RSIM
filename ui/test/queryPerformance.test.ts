@@ -1,17 +1,18 @@
-/// <reference types="node" />
-import { readFileSync } from "node:fs";
+/// <reference types="vite/client" />
 import { afterEach, expect, it, vi } from "vitest";
+import drawingJson from "../../crates/rsim-api/tests/golden/leaf-spine.path.json?raw";
+import topologyJson from "../../crates/rsim-api/tests/golden/leaf-spine.topology.json?raw";
+import pathJson from "../../crates/rsim-cli/tests/golden/leaf-spine.json?raw";
 import { queryForMap, runQuery, type TraceResult } from "../src/api/client";
 import type { PathAnswer } from "../src/api/types";
 import type { TopologyOut } from "../src/topology/graph";
 import { overlayOf, pathsOf } from "../src/topology/paths";
 import { MAP_LAYERS, resolveScope, scopeApi } from "../src/topology/scope";
 
-const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
-const path = read<PathAnswer>("../../crates/rsim-cli/tests/golden/leaf-spine.json");
-const drawing = read<TopologyOut>("../../crates/rsim-api/tests/golden/leaf-spine.path.json");
-const topology = read<TopologyOut>("../../crates/rsim-api/tests/golden/leaf-spine.topology.json");
-const twin = path.twin.id;
+const path = JSON.parse(pathJson) as PathAnswer;
+const drawing = JSON.parse(drawingJson) as TopologyOut;
+const topology = JSON.parse(topologyJson) as TopologyOut;
+const twin = "builtin.leaf-spine";
 const qid = "qexample";
 const target = `/v1/twins/${twin}/queries/${qid}`;
 const out = { ...path, drawing };

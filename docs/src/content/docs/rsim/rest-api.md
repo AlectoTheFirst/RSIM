@@ -8,7 +8,7 @@ description: HTTP resources, Streamable HTTP MCP transport, snapshot reloads and
 Give the server read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) for its store.
 
 ```sh
-cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
+cargo run --locked -p rsim-api -- --listen 127.0.0.1:8787 --store "$HOME/rsim-data"
 ```
 
 ## Resources
@@ -50,8 +50,11 @@ The `devices` table lists affected section names in `failed_sections`. A fresh s
 | An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
 | A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
+| Stored configuration, including secrets (`rsim.twin.config`) | `GET /v1/twins/store/config?device=r1&section=config&lines=1-20` |
 
 The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. The twin of a named scenario or of a draft uses `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
+
+Check `config_collected_at` and `failed_sections` in the `devices` table before using a retained configuration. For masked trace evidence, request the source lines with `rsim.twin.sources`.
 
 ## Submit a query
 
@@ -77,6 +80,22 @@ Each group lists the original `packets`, zero-based indexes into `answer.branche
 
 All three forms support this optional field. The server omits it when no branches combine or the branch list is incomplete. Use the summary for the overall result and the listed branches for individual traces.
 
+The [delay fields](/RSIM/rsim/cli/#simulated-delay) describe simulated network time. Each `round_trip` belongs to a reply branch that reached the sender.
+
+## Conditional requests and errors
+
+When a GET returns an `ETag`, send it in `If-None-Match` on the next request for the same resource. HTTP 304 has an empty body. Reuse the cached response.
+
+For errors with `application/problem+json`, use `code` to choose the next action and `detail` for the message.
+
+| Response | Action |
+|---|---|
+| 410 `snapshot_replaced` | Resolve `store` again. Check the new snapshot before repeating the query or rebasing a draft. |
+| 412 `twin_changed` | Fetch the current layer and review the change. Send its new `ETag` in `If-Match` when editing or deleting the layer. |
+| 422 `invalid_query` or `invalid_filter` | Correct the query or filter using the [operation reference](/RSIM/rsim/api-reference/). |
+| 428 `precondition_required` | Include the layer’s `ETag` in `If-Match` when sending `PATCH` or `DELETE` for a scenario or draft layer. |
+| 503 | Wait for the interval in `Retry-After` before retrying a read. |
+
 ## Scenarios, drafts and suites
 
 | Start options | Named scenarios | Guardrail suites |
@@ -87,12 +106,16 @@ All three forms support this optional field. The server omits it when no branche
 
 A draft is a private scenario of one user with the name `d-<16 hex digits>`. A user has a maximum of 8 drafts, and a draft stays for 24 hours after its last use. `POST /v1/drafts/<draft>/promote` changes the draft into a named scenario.
 
-A GitHub source is a repository branch with a scenario folder and a suite folder. A sync writes the scenarios and the suites of the branch and the scenarios of its open pull requests as `<name>--pr-<number>`. A sync runs on a webhook `push` or `pull_request` event, at the poll interval of the source, and on request. The token and the webhook secret are sealed with `RSIM_SECRET_KEY`, and no response returns them.
+### GitHub sources
+
+A source synchronizes the scenarios and suites from a repository branch. By default, `include_prs` also imports scenarios from open pull requests targeting that branch as `<name>--pr-<number>`. Set `include_prs` to `false` to read only the branch. Editing a synchronized scenario returns HTTP 409 `read_only_scenario`. Change the source file and sync again.
+
+The default `poll_seconds` is 300. Set it to 0 to disable polling or choose an interval from 30 to 86400 seconds. An admin can also select Sync in [Settings](/RSIM/rsim/browser-ui/#access-and-settings) or configure a signed webhook for `push` and `pull_request` events. Storing a token or webhook secret requires `RSIM_SECRET_KEY`. The API never returns these secrets.
 
 ## Streamable HTTP MCP and snapshot reload
 
-The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced`. A page of another origin needs `--allow-origin <origin>`.
+The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced` even if [retention](/RSIM/rsim/snapshot-management/#snapshot-retention) keeps the snapshot on disk. A page of another origin needs `--allow-origin <origin>`.
 
 ## Authentication
 
-With no inventory database, the server has no sign-in and accepts only a loopback listen address. With `--inventory <postgres URL>`, the server enables sign-in and accepts any listen address. While no user exists, the UI shows the one-time setup page for the first admin. A request authenticates by the session cookie or by `Authorization: Bearer <API token>`. `--public-origin https://<host>` sets the host behind a proxy, and `--trusted-proxy <address/length>` sets the proxy.
+With no inventory database, the server has no sign-in and accepts only a loopback listen address. With `--inventory <postgres URL>`, the server enables sign-in and accepts any listen address. While no user exists, the UI shows the one-time setup page for the first admin. A request authenticates by the session cookie or by `Authorization: Bearer <API token>`. For cookie-authenticated writes, send the browser's `Origin`. Behind a proxy, set `--public-origin https://<host>` and `--trusted-proxy <address/length>`. Configure user permissions, group mappings and tokens in [Settings](/RSIM/rsim/browser-ui/#access-and-settings).

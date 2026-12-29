@@ -1,0 +1,99 @@
+# Routing convergence
+
+Keep `rsim-routing` deterministic and free of I/O. Preserve the device, VRF, address family and source spans through route selection, installation and [comparison with collected routes](route-comparison.md). Check a changed route and an unaffected prefix in the same VRF. Include a withdrawal and verify the resulting forwarding lookups.
+
+## Route installation
+
+The [installer](../../../crates/rsim-routing/src/install.rs) resolves gateways over installed routes. Start with the lowest [administrative distance](../../../crates/rsim-routing/src/platform.rs) that has a resolved or uncertain candidate. A route cannot resolve through itself. Check recursive dependencies again after a replacement or withdrawal.
+
+When a default route is the longest match, `DefaultRules::of` uses the candidate kind and, for static routes, the destination family. Apply `ThroughDefault::allows` to the actual gateway at each recursive hop. A rule can permit IPv4 gateways and leave IPv6 gateways undecided. Preserve the cause and spans of an unknown route through recursion.
+
+At equal distance, give connected and local routes precedence. FRR compares metrics across the remaining protocols and then prefers the older route. Input order gives no evidence of arrival time. Return an unknown route if the winner depends on an unread metric or arrival order. Preserve equal-cost paths within one source, including a static discard alongside a forwarding path.
+
+## OSPF databases and adjacencies
+
+Rebuild scenario databases from the effective [configuration](../../../crates/rsim-routing/src/ospf/config.rs) and topology. Keep [direct database edits](../../../crates/rsim-routing/src/ospf/change.rs) confined to library tests. Scope each database to a device, process, VRF and OSPF version. Keep the freshest LSA per area, type, link-state ID and advertising router. Exclude expired LSAs from the calculation. Update shared stores through `SharedLsas::lsas_mut` so a changed store gets its own index.
+
+Use the [builder](../../../crates/rsim-routing/src/ospf/build.rs) and [OSPF profile](../../../crates/rsim-routing/src/ospf/mod.rs) for router IDs, costs, default origination and redistribution. Prefer the configured router ID, then the collected ID, then the platform rule. For ordinary interfaces use the configured cost or derive it from the reference bandwidth and the configured or collected bandwidth. Apply the loopback rule even on a point-to-point loopback. A loopback cannot form an adjacency. A missing cost on a passive interface affects its prefixes at other routers. An unknown cost on an ordinary active interface can exclude the process.
+
+- Check adjacencies against collected neighbours in FULL or 2WAY. A contradiction excludes both processes. A direct link to a different device creates a router LSA gap at both ends. A missing direct link record alone proves no contradiction.
+- Pair unnumbered OSPFv2 interfaces only across reciprocal point-to-point links in the same area and area type. Resolve the local interface index through the neighbour table. Keep a gap if the first hop is ambiguous.
+- For an added link, check only the specified endpoints. Exclude passive interfaces, loopbacks and incompatible areas. The end with the smaller MTU rejects the peer unless that end ignores the MTU. A missing MTU needed for the check, unknown cost, network type mismatch or OSPFv2 subnet mismatch leaves the adjacency uncertain. Preserve other adjacencies on the segment.
+
+## Shortest paths and gaps
+
+In the [shortest-path calculation](../../../crates/rsim-routing/src/ospf/spf.rs), require a return link. At equal cost, process networks before routers and combine next hops from all equal-cost parents. OSPFv3 identifies a network by its designated router and interface ID. Read its prefixes from intra-area-prefix LSAs and the neighbour's link-local next hop from its link LSA. Include secondary prefixes on transit networks. Exclude the calculating router's own subnets. When the path count exceeds the configured or profile limit, keep the alternatives and record the installation assumption in `Route::selection`.
+
+With an active backbone, an area border router first reads backbone summaries. A transit area with a reachable virtual-link endpoint can improve a backbone route while preserving its path type. It cannot add a destination. Without an active backbone, read summaries from all attached areas. A virtual link of the calculating router produces a note and a `FromCost` gap at the link cost.
+
+Keep the builder's area border rules separate from summary lookup. An up, addressed passive or loopback backbone interface can count toward FRR OSPFv2 border status. Passing on inter-area routes still requires an active backbone adjacency. Check the NSSA translator election against reachability and router ID. Preserve the profile's forwarding address, P bit and default route rules. An uncertain translator leaves a gap in the affected AS.
+
+Use the narrowest justified [`GapReach`](../../../crates/rsim-routing/src/ospf/mod.rs). Check `Route::unknown` for present routes and `Calculation::absent_gap` for absent ones.
+
+| Evidence | Scope |
+|---|---|
+| Known missing advertisements | Use exact `Prefixes` or the eligible `Import` range. Include external routes whose forwarding address depends on a missing prefix. |
+| Unknown summary or external prefixes | Use `InterArea` or `External`. Both can affect an absent route. |
+| Missing shortest-path vertex | Use `FromCost` at the cost of reaching the vertex. Lower-cost intra-area paths stay known. A hidden intra-area path can beat any inter-area or external route. A missing root router LSA requires `All`. |
+| Uncertain adjacency | Compare routes with and without each possible adjacency in attached areas. Include the databases beyond the link. Check all uncertain links together for changes that require more than one link. If further gaps prevent comparison, minimise the sum of the cost to each reachable endpoint and its link cost. |
+
+The [library test target](../../../crates/rsim-routing/src/lib.rs) includes the [OSPF database](../../../crates/rsim-routing/tests/integration/ospf.rs) and [builder](../../../crates/rsim-routing/tests/integration/ospf_build.rs) suites. The [integration target](../../../crates/rsim-routing/tests/integration/main.rs) registers the BGP suites and the independent OSPF oracles.
+
+## BGP inputs and policy
+
+Declare every object a stage reads in [`RoutingStage::reads`](../../../crates/rsim-routing/src/bgp/stage.rs). Include both session ends, profiles, policies reached through `apply`, referenced lists, IGP routes, candidates and aggregate contributors as applicable. Extend the [stage mutation tests](../../../crates/rsim-routing/tests/integration/bgp_stage_reads.rs) when a stage gains an input. Changing an undeclared object must leave its result unchanged.
+
+Use [process options](../../../crates/rsim-routing/src/bgp/process.rs) for the applicable family and [BGP profile](../../../crates/rsim-routing/src/bgp/profile.rs) defaults. Keep an undefined policy distinct from an absent neighbour policy. On NX-OS the process override for undefined policies leaves defined policies intact.
+
+Preserve [route-map and RPL order](../../../crates/rsim-routing/src/bgp/policy.rs), including `continue` and nested `apply`. Explore both results of an unread match. Reuse the choice for the same predicate on unchanged input. A write can change the next match. If both branches agree on the route and policy effects, retain only spans common to both. Different outcomes or an unsupported action on a reachable branch give `Unknown`. Keep resource limits distinct from unread predicates.
+
+For [session transfers](../../../crates/rsim-routing/src/bgp/session.rs), distinguish received seeds from accepted seeds. Only received seeds still need import policy. Preserve AS, originator and cluster loop checks. Apply export filters to reflected paths even when attribute changes are disabled. FRR requires `allow_reflected_policy` for reflected changes. IOS-XR requires `ibgp_policy_out_enforce_modifications`. Check [propagation](../../../crates/rsim-routing/tests/integration/bgp_propagation.rs) with a deny, a permitted edit and a local advertisement.
+
+## BGP selection
+
+Keep [candidate sources](../../../crates/rsim-routing/src/bgp/propagate.rs) in decision order. An unreachable next hop excludes the candidate. Uncertain reachability produces an unknown offer. In the [decision](../../../crates/rsim-routing/src/bgp/decision.rs), require evidence only when the comparison needs it. A missing attribute on a path eliminated by an earlier step cannot change the winner. Check router IDs when a multipath limit cuts a tie.
+
+Use `med_group` for deterministic MED. IOS-XR and NX-OS put a [leading `AS_SET`](../../../crates/rsim-routing/tests/integration/bgp_decision.rs) in the internal group. Handle leading confederation segments separately. When MED makes the winner depend on arrival order, use `order_winners` to retain every possible winner. The subset calculation for a Smith set with ties stops at `ORDER_WINNERS_LIMIT` (16 candidates). An oversized set gives an unknown selection.
+
+Two eBGP paths equal through IGP cost tie unless router ID comparison applies. Use the collected selection to break a tie only when it marks exactly one tied path. Check collected next hops only in the absence of a marked peer. Collapse equivalent ties only if the installed paths and every outgoing advertisement and leak agree under `same_effect`. Check advertisements before the receiver's import policy. Keep ties that affect an aggregate or a router ID comparison.
+
+## Redistribution and EVPN
+
+[Redistribute](../../../crates/rsim-routing/src/bgp/redistribute.rs) installed routes of the matching VRF, family and source. Apply the profile's OSPF route types and default route rule. Keep unread tags on static and external OSPF routes uncertain until replaced. For OSPF redistribution of BGP, exclude defaults and apply the profile's iBGP rule. Distinguish an empty installed table from missing VRF evidence.
+
+Group each aggregate with its contributors and each EVPN [route key](../../../crates/rsim-routing/src/bgp/mod.rs) with the unicast key of its prefix. A Type 2 key includes the route distinguisher, host prefix, Ethernet tag and MAC. Keep the binding off the unicast key.
+
+- [VRF leaks](../../../crates/rsim-routing/src/bgp/leak.rs) require matching route targets. Resolve the next hop in the exporting VRF. Prevent a second leak or EVPN export of an imported path.
+- Type 5 export requires family activation, a route distinguisher and a known tunnel endpoint. Match imports by family and targets. Exclude a local path with the importing VRF's distinguisher and a path via its own tunnel endpoint. Resolve imported next hops in the configured underlay VRF or the default VRF. Preserve every eligible tunnel endpoint in `overlay_candidates`.
+- A remote [Type 2 advertisement](../../../crates/rsim-routing/tests/integration/bgp_evpn_mac_ip.rs) needs the router MAC community for host route import. Check remote MAC learning separately. Preserve the VNI, targets, source spans and any cause of an unknown tunnel endpoint.
+
+## BGP convergence
+
+The [solver](../../../crates/rsim-routing/src/bgp/converge.rs) starts with no best paths. Read the previous round for every synchronous update. Compare states exactly and retain cycle witnesses per component. A synchronous cycle can coexist with stable assignments. Check uniqueness over possible candidates from distinct sources. When the proof fails, check a collected state or search the remaining assignments. Validate each assignment against simultaneous decisions. Ground unknown selections by replay from no path.
+
+| Result | Evidence |
+|---|---|
+| `Converged` | Preserve timing qualifications and any reliance on observations. `ObservedTie` settles a tie. `CollectedState` requires a stable state consistent with the observations, including installed multipath membership. A best peer alone cannot confirm extra paths. |
+| `MultipleStableOutcomes` | Distinct outcomes differ in installed paths or advertisements. Use `GroupResult::outcome_count()` for the count. Stored examples can be incomplete or empty. Preserve an [identical selection](../../../crates/rsim-routing/src/bgp/converge/tests/stable_effects.rs) across outcomes only with complete evidence, including all multipath members. |
+| `NoConvergence` | A completed search finds no stable assignment and the forward pass has a cycle witness. A dispute wheel alone cannot establish a cycle. |
+| `Unknown` | Distinguish an incomplete search (`StepLimit`) from a limit outside the search (`ResourceLimit`), unresolved inputs and internal inconsistencies. Zero recorded outcomes after a limit proves nothing about stability. |
+
+Keep independent components decidable. For an unresolved component, include possible routes absent from the sampled cycle. Check the [convergence cases](../../../crates/rsim-routing/tests/integration/bgp_convergence.rs) for multiple stable schedules, incomplete searches and effects on forwarding.
+
+## Reuse and withdrawals
+
+For [base result reuse](../../../crates/rsim-routing/src/bgp/converge/tests/reuse.rs) in `compute_on`, compare participating processes, variables, dependencies, origins, seeds, route targets and candidate domains. Compare each predecessor's transfers in candidate order under both IGP views. Equal domains alone can conceal a changed offer. Recompute groups with `GroupResult::used_observed`. If observations differ, allow reuse only when the change removes an unused mark and every component passed the uniqueness check without a qualification.
+
+On IOS-XR and NX-OS, [retaining a tied eBGP winner](../../../crates/rsim-ingest/src/bgp_build/observed.rs) requires an unrestricted calculation first. Check the single incumbent, unchanged attributes, direct session in both directions and consistent sender across all outcomes. Incomplete evidence or router ID comparison prevents retention. Charge the second calculation to the shared budget.
+
+Share a calculation only for groups with one non-default prefix and no aggregate. Match families, key shapes, prefix-list decisions, origins, redistributed routes, seeds, observations and span counts. Recompute when a diagnostic includes the first group's prefix or a span has two possible replacements.
+
+A [Type 2 class](../../../crates/rsim-routing/src/bgp/converge/tests/evpn_classes.rs) requires one known local binding per prefix. Match the originating process, distinguisher, tag, VNI, next hop, targets and router MAC. Restore each host's key, VNI and spans. Map host evidence one-to-one, preserve file name lengths and leave shared configuration spans fixed. Solve received Type 2 seeds, marked Type 2 keys, competing bindings and unresolved hosts individually.
+
+The [first underlay calculation](../../../crates/rsim-routing/src/bgp/converge/underlay.rs) can defer equivalent local hosts only with an unresolved unicast witness for each class. Charge every original group in order on an accepted retry. Use only the full calculation for routes and events. Compare fresh and reused results after a host moves or withdraws, including route keys, spans and event order.
+
+## Cross-protocol rounds
+
+The [estate](../../../crates/rsim-ingest/src/estate.rs) uses installed BGP state to rebuild OSPF and the IGP view for the next BGP calculation. Include next hops, metrics and unknown prefixes when comparing states. The [round runner](../../../crates/rsim-routing/src/rounds.rs) retains the initial state, the two most recent states and one hash per round. Replay older hash matches deterministically from the start. Only exact equality proves a cycle. Keep replay within the logical round bound.
+
+On a cycle, mark oscillating prefixes and their dependants unknown. Include aggregates whose contributing route disappeared. At `MAX_ROUNDS` (64) without a repeat, return `Rounds::NotSettled`. Mark the BGP prefixes of each unsettled component unknown, including changes that have yet to reach every member. Sessions, VRF leaks and OSPF domains connect the component. Check [mutual redistribution](../../../crates/rsim-routing/tests/integration/bgp_redistribution.rs) with and without a policy that breaks the cycle.

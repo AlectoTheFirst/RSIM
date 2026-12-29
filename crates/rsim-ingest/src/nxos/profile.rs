@@ -597,8 +597,9 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 ///   "Guidelines and Limitations for Q-in-Q Tunneling and Layer 2 Protocol
 ///   Tunneling". A trunk keeps the inner tag of such a frame. A trunk whose
 ///   native VLAN is a tunnel VLAN gives `Unknown` for a frame with 2 tags,
-///   section "Native VLAN Hazards". In each other VLAN a frame with 2 tags
-///   is `Unknown`, and so is such a frame in a VLAN with a VNI.
+///   section "Native VLAN Hazards". A transit trunk can switch a frame
+///   with 2 tags by the outer VLAN without a local tunnel port. A VLAN
+///   with a VNI excludes this forwarding mode.
 /// - `switchport vlan mapping <vlan> <translated vlan>` on a trunk puts the
 ///   frames of the tag `<vlan>` in the translated VLAN, and the trunk sends
 ///   the frames of the translated VLAN with the tag `<vlan>`: "On the
@@ -607,8 +608,9 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 ///   `switchport vlan mapping enable`: "VLAN translation is disabled by
 ///   default", section "Configure Port VLAN Mapping on VLANs". No section
 ///   states the handling of a frame with the tag of the translated VLAN,
-///   and it is `Unknown`. The selective forms with `dot1q-tunnel` and the
-///   form with `inner` are not lowered.
+///   and it is `Unknown`. A selective mapping with `dot1q-tunnel` pushes
+///   the service tag on ingress and removes it on egress. The `inner`
+///   form is unsupported.
 /// - The TPID of the pushed tag: "The switch default EtherType is 0x8100
 ///   for 802.1Q and Q-in-Q encapsulations", section "Change the EtherType
 ///   for Q-in-Q". The line `switchport dot1q ethertype` is unhandled.

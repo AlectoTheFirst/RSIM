@@ -41,9 +41,11 @@ flowchart LR
 3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
 4. The executor sends a single packet or a packet set from the resolved ingress function. An ordinary split assigns each input packet to exactly one branch. Forwarding alternatives and flood copies can include the same packet. The partition rule applies separately within each alternative or copy. With replies enabled, the executor attempts a reply for each delivered branch using the sessions and NAT translations in `FlowState`. It reports when a reply cannot start.
 
-## Decisions and assumptions
+<span id="decisions-and-assumptions"></span>
 
-rsim prefers collected operational state over inference, validates computed routes and spanning trees against collected tables before a scenario relies on them, and returns `Unknown` with a cause when evidence or vendor documentation does not settle an outcome. [Decisions and assumptions](/RSIM/rsim/assumptions/) lists the vendor profile rules, unconfirmed profile defaults and fail-closed `Unknown` cases.
+## Simulation assumptions and limitations
+
+rsim prefers collected operational state over inference, validates computed routes and spanning trees against collected tables before a scenario relies on them, and returns `Unknown` with a cause when evidence or vendor documentation does not settle an outcome. [Simulation assumptions and limitations](/RSIM/rsim/assumptions/) lists the vendor profile rules, unconfirmed profile defaults and fail-closed `Unknown` cases.
 
 ## License
 

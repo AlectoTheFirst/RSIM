@@ -15,13 +15,12 @@
 //!
 //! IOS-XE and IOS-XR store text with the line `NEIGHBOR: <vrf> <address>
 //! <direction>` before each answer, or the same line with ` failed`. The
-//! answer is read by the columns of its header (`bgp_table.rs`). A blank
-//! answer, and an answer with no path row and no row-shaped line, is
-//! `CompleteEmpty`. A line that starts with `%` makes the table `Failed`,
-//! and so does a prefix counter (`Total number of prefixes <n>`,
-//! `Processed <n> prefixes, <m> paths`) that does not agree with the
-//! prefixes of the rows, and an answer with row-shaped lines of which none
-//! is read. The text tables hold no communities.
+//! reader uses the columns of the header (`bgp_table.rs`). An empty table
+//! needs a valid zero count for `CompleteEmpty`. A missing counter gives
+//! `Failed` without rows and `Partial` with readable rows. A blank reply,
+//! a line starting with `%`, invalid or inconsistent totals and a table
+//! with only unreadable rows give `Failed`. The text tables hold no
+//! communities.
 
 mod coverage;
 pub use coverage::{Capture, Command, Coverage};

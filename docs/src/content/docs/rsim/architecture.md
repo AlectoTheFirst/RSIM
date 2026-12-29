@@ -1,18 +1,20 @@
 ---
 title: Architecture
-description: Workspace modules, function graph and vendor lowering rules for the 8 supported platforms.
+description: Workspace modules, 9 collection sources and the forwarding functions of 8 platforms.
 ---
 
 ## Modules
 
+The collector reads 8 forwarding platforms and [Infrahub](/RSIM/rsim/collection/#infrahub). Infrahub supplies cabling and patch panel data. The link builder uses it to identify the ports at each end of a connection. An Infrahub branch adds no forwarding device to the twin.
+
 ```mermaid
 flowchart LR
-  D["Devices"]
+  D["Devices and Infrahub"]
   Q["Query"]
   subgraph C["rsim-collect"]
     direction TB
     T["ssh.rs, https.rs, tunnel.rs, path.rs<br/>transports and routes"]
-    SRC["vyos.rs, unifi.rs, nxos.rs, iosxr.rs, iosxe.rs,<br/>velocloud.rs, equinix.rs, pve.rs<br/>vendor sources"]
+    SRC["vyos.rs, unifi.rs, nxos.rs, iosxr.rs, iosxe.rs,<br/>velocloud.rs, equinix.rs, pve.rs, infrahub<br/>collection sources"]
     CL["classify.rs, redact.rs<br/>change hash, extracts"]
     T --> SRC --> CL
   end
@@ -30,7 +32,9 @@ flowchart LR
     CO["collected.rs<br/>table rows"]
     PR["profile.rs<br/>VendorProfile"]
     LW["lower.rs<br/>lowering into functions"]
+    IH["infrahub<br/>cables and patch panels"]
     LK["links.rs<br/>link join"]
+    IH --> LK
     ES["estate.rs, scenario.rs<br/>assembly and what-if scenarios"]
     SZ --> CV --> CF --> LW
     CO --> LW
@@ -63,6 +67,7 @@ flowchart LR
   CL --> ST
   ST --> SZ
   ST --> CF
+  ST --> IH
   TBL --> CO
   TX -.->|"used by"| CF
   FN -.->|"types used by"| LW
@@ -79,7 +84,7 @@ flowchart LR
 
 ## Function graph
 
-All 8 vendors lower directly into typed functions from `rsim-functions` and connect across links in one graph.
+The builder translates the 8 forwarding platforms into typed functions from `rsim-functions` and connects them across links in one graph.
 
 ```mermaid
 flowchart LR

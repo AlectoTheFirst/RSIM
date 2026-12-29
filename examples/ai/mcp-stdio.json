@@ -1,0 +1,19 @@
+{
+  "servers": {
+    "rsim": {
+      "type": "stdio",
+      "command": "rsim-mcp",
+      "args": [
+        "--store",
+        "${input:rsim-store}"
+      ]
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "rsim-store",
+      "description": "Absolute path to the rsim store"
+    }
+  ]
+}

@@ -5,7 +5,8 @@
 //! [`Frozen`] arena that all threads share. A scratch arena reads a frozen
 //! arena and holds the nodes of one query, up to a node budget.
 //!
-//! Each operation returns a `Result`. The engine does not panic.
+//! [`Dd::new`] asserts the level bound. A scratch allocation that exceeds
+//! the node budget returns an error.
 
 mod checked;
 mod dd;

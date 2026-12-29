@@ -133,10 +133,10 @@
 //!   known. No IOS-XE, NX-OS or IOS-XR document states the rule, so the
 //!   advertisement of such a path to an iBGP or a confederation eBGP peer
 //!   is not known on these platforms.
-//! - The MED of a `network` path: FRR `bgpd/bgp_route.c`
-//!   `bgp_static_update` gives the MED 0. IOS-XE, IOS-XR and NX-OS copy the
-//!   IGP metric of the route of the prefix into the MED, an owner decision
-//!   from the BGP origination rules of Cisco.
+//! - For a `network` path, FRR `bgp_static_update` in `bgpd/bgp_route.c`
+//!   sets the MED to 0. For IOS-XE, IOS-XR and NX-OS, rsim assumes the MED
+//!   equals the IGP metric of the route to the prefix, based on the Cisco
+//!   BGP origination rules.
 //! - The next hop of a path to an eBGP peer: the IP Routing: BGP
 //!   Configuration Guide, Cisco IOS XE Everest 16.8, "BGP Next Hop
 //!   Unchanged", states that a next hop in the subnet of the peering

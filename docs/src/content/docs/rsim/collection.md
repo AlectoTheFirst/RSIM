@@ -3,15 +3,15 @@ title: Collection
 description: Device collection with rsim-collect, vendor credentials, PostgreSQL inventory and the synthetic demo estate.
 ---
 
-Provision the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) before running `rsim-collect` or seeding a demo.
+Provision the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) before collecting devices or seeding a demo. For an instance managed through the browser, use the [PostgreSQL inventory](#postgresql-inventory). To collect directly from an env file, leave `RSIM_INVENTORY_URL` unset.
 
 ```sh
-rsim-collect --env <env file> --data <data folder> run --repeat
+rsim-collect --env "$HOME/collect.env" --data "$HOME/rsim-data" run --repeat
 ```
 
-The env file has one `KEY=VALUE` on each line. The doc comment of `crates/rsim-collect/src/bin/rsim-collect.rs` lists each key. Keep the env file and the data folder outside the repository.
+The env file has one `KEY=VALUE` on each line. Keep the file and data folder outside the repository. The module documentation in `crates/rsim-collect/src/bin/rsim-collect.rs` lists the available keys.
 
-If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `partial` even after a complete read. The twin uses the readable rows and returns `Unknown` for lookups that depend on the unreadable paths.
+`rsim-collect --data "$HOME/rsim-data" status` shows the latest published snapshot and its [failed or partial reads](#failed-reads). An unchanged collection or a repeated failure can leave that snapshot unchanged. Check the collector logs for the last attempt.
 
 ## Vendor environment keys
 
@@ -23,62 +23,41 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `pa
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
+Set `<P>_KEY_PASS` for an encrypted SSH private key or `<P>_AGENT=default` to use the agent at `SSH_AUTH_SOCK`. Set `<P>_<NAME>_MODE` for each router.
+
+| SSH mode | Connection use |
+|---|---|
+| `exec` (default) | Commands share one connection. On NX-OS, IOS-XE and IOS-XR, `<P>_<NAME>_CHANNELS` limits concurrent commands. The default is one. |
+| `shell` | Commands run in one interactive shell. Each command waits for the previous prompt. |
+| `connection` | Each command needs a new login. Use this mode if the router closes the connection after each command. |
+
+The default SSH time limits are 45 seconds per device and 20 seconds per section. Set `<P>_TIMEOUT` and `<P>_SECTION_TIMEOUT` in whole seconds from 1 to 86400. A device setting such as `IOSXE_EDGE_TIMEOUT` overrides the vendor setting. Check both limits when [BGP collection](#bgp-collection) includes full neighbour tables.
+
+### HTTPS sources
+
+- For VeloCloud, select enterprise logical IDs from `discover`. The orchestrator release needs three or four numeric components, starting at `5.0.0`. The collector refreshes edge modules every 1800 seconds by default. Set `VELOCLOUD_<NAME>_REFRESH=0` to read them every cycle.
+- For Equinix, enable Network Edge to read devices, device link groups and connections. Inventory bindings map Fabric ports to local device ports and Network Edge devices to local devices.
+- For Proxmox VE, the collector requests interface data for running containers and running QEMU guests with the guest agent enabled. A guest without that data can lack an observed IP address. Even with a known guest IP, a trace can return `Unknown` at the guest NIC. Check whether the firewall options were readable, whether the API denied access and whether rsim can evaluate the enabled policy.
+
+In Inventory, the HTTPS request timeout applies to each request. The retries setting for VeloCloud and Equinix applies to HTTP 429 responses. After a failed device collection, the automatic schedule starts with a 60-second delay and doubles it after each failure up to 900 seconds.
+
+### Equinix bindings
+
+For an account named `equinix-main`, these requests bind Fabric port `port-1` to interface `eth1` on `r1` and Network Edge device `ne-1` to `r2`.
+
+| Request | JSON body |
+|---|---|
+| `PUT /v1/inventory/bindings/fabric-ports/equinix-main/port-1` | `{"device":"r1","port":"eth1"}` |
+| `PUT /v1/inventory/bindings/edge-devices/equinix-main/ne-1` | `{"device":"r2"}` |
+
+Check both mappings with `GET /v1/inventory/bindings`. If the trace still returns `Unknown` at a bound port, compare the circuit’s tag protocol identifier (TPID) with the TPIDs the local port accepts.
+
 ## Remote collection through SSH jump hosts
 
-Run one `rsim-collect` writer per snapshot store. The collector connects to the first jump host over SSH. Each jump host must allow SSH TCP forwarding (`direct-tcpip`) to the next host and port. The last jump host must reach the router's SSH port, normally 22. A shell login alone does not establish that forwarding works.
-
-The jump hosts need no rsim software. A site that can only initiate outbound connections cannot use this route. rsim has no remote agent that sends results back to the central collector.
-
-### Configure a route in Inventory
-
-The Helm chart uses the PostgreSQL inventory. Editing routes requires `rsim.inventory.write`. Requesting a collection requires `rsim.inventory.collect`.
-
-1. In Credentials, add a credential for each jump host and a separate read-only credential for the routers. SSH accepts a password or a private key.
-2. In Routes, select Add jump host. Enter a name, an address (`host` or `host:port`) and the host's credential. Save each host.
-3. Select Add route. Give the route a name and select the jump hosts in order, starting with the one the collector can reach. Leave the proxy empty unless the first connection uses a proxy. Select Save.
-4. In Devices, edit the group. Select the router credential and the route, then save. To test a single router first, open its device panel, select Override group settings and save the route on that device.
-5. Select Collect now on one router. Check the last cycle in Devices and the [collection status](#failed-reads). When it loads the inventory, the collector logs the device address and the jump hosts in connection order.
-
-An empty device setting inherits the group route. For a directly reachable router in a group that uses jump hosts, create a named route with no proxy and no jump hosts. Select that route on the router.
-
-### Env file without PostgreSQL
-
-In this example, the collector reaches `edge` through `gateway` and then `branch`. It connects to `local` directly. The key files must be readable by the collector.
-
-```text
-JUMP_GATEWAY_IP=192.0.2.10
-JUMP_GATEWAY_USER=transit
-JUMP_GATEWAY_KEY_FILE=/run/keys/gateway
-JUMP_BRANCH_IP=198.51.100.10:2222
-JUMP_BRANCH_USER=transit
-JUMP_BRANCH_KEY_FILE=/run/keys/branch
-
-IOSXE_USER=readonly
-IOSXE_KEY_FILE=/run/keys/routers
-IOSXE_EDGE_IP=203.0.113.20
-IOSXE_EDGE_VIA=gateway,branch
-IOSXE_LOCAL_IP=192.0.2.20
-```
-
-`IOSXE_VIA` sets the jump hosts for all IOS-XE routers. A device value takes precedence. An empty `IOSXE_LOCAL_VIA=` skips the jump hosts for `local`. Proxy settings apply independently. The same rules apply to `VYOS`, `NXOS` and `IOSXR`.
-
-After a collection, run `rsim-collect --data <data folder> status` to check the latest snapshot. For a failed section, `old` indicates a retained copy and `missing` indicates no successful read.
-
-With `RSIM_INVENTORY_URL` set, the collector reads the routes from PostgreSQL. Configure the routes in Inventory or [import the env file](#postgresql-inventory).
-
-### SSH host keys
-
-For SSH routers, the collector pins each host key on first contact by default. It rejects a key that differs from its pin. With `run --strict-pins` or Helm `collector.strictPins: true`, provision the verified public host keys in `<data folder>/pins` before starting the collector. The chart uses `/data/rsim/pins`.
-
-Each SSH line has the form `ssh <route> <key type> <base64 public key>`. Use the first two fields of the OpenSSH public key without its comment. The direct router `local` uses `192.0.2.20` as its route. The connection to `edge` needs a pin for each of these routes.
-
-```text
-192.0.2.10
-192.0.2.10>198.51.100.10:2222
-192.0.2.10>198.51.100.10:2222>203.0.113.20
-```
-
-A proxy address precedes the first hop when the route uses a proxy. A change to the path can require new pins even when the router address stays the same.
+- [Collector and jump host requirements](/RSIM/rsim/remote-collection/)
+- <a id="configure-a-route-in-inventory" href="/RSIM/rsim/remote-collection/#configure-a-route-in-inventory">Configure a route in Inventory</a>
+- <a id="env-file-without-postgresql" href="/RSIM/rsim/remote-collection/#env-file-without-postgresql">Env file without PostgreSQL</a>
+- <a id="ssh-host-keys" href="/RSIM/rsim/remote-collection/#ssh-host-keys">SSH host keys</a>
 
 ## UniFi switch uplinks
 
@@ -86,7 +65,7 @@ When a switch reports its parent switch and the parent port but omits its own up
 
 ## UniFi wireless clients
 
-For a wireless client with conflicting network information, collect the client, WLAN, access point and network records along with the connected router's ARP and IPv6 neighbour tables. [Decisions and assumptions](/RSIM/rsim/assumptions/) describes when a neighbour can confirm the client's VLAN.
+For a wireless client with conflicting network information, collect the client, WLAN, access point and network records along with the connected router's ARP and IPv6 neighbour tables. [Simulation assumptions and limitations](/RSIM/rsim/assumptions/) describes when a neighbour can confirm the client's VLAN.
 
 ## VyOS WireGuard
 
@@ -105,8 +84,8 @@ A masquerade can leave the source port unknown. The trace continues until a deci
 | Setting | Sections requested |
 |---|---|
 | `off` | No BGP session or neighbour tables |
-| `sessions` (default) | Session summaries |
-| `all` | Session summaries, neighbour details and the received, accepted and advertised routes of the peers in the summaries |
+| `sessions` | Session summaries |
+| `all` (default for live collection) | Session summaries, neighbour details and the received, accepted and advertised routes of the peers in the summaries |
 
 Use `all` on routers that learn routes from outside the twin. The received table shows the routes before import policy. The accepted table omits rejected paths. If a scenario changes that policy, the accepted table alone cannot establish which routes the new policy would admit.
 
@@ -116,51 +95,83 @@ A successful empty table applies only to its VRF, peer, requested family and dir
 
 ## Failed reads
 
+If NX-OS reports a prefix with unreadable paths, `rsim-collect --data <data folder> status` shows `partial` even after a complete read. The twin uses the readable rows and returns `Unknown` for lookups that depend on the unreadable paths.
+
 Inventory shows a failed or partial collection in the last cycle column. Inspect the status for the affected sections and the last successful configuration time. The `devices` table exposes `collection_state`, `config_collected_at` and `failed_sections`. Each device's `collection` object in `list_devices` also gives the manifest time and the last successful read of each failed section. A stale section has a retained copy. A missing section has never had a successful read.
 
 When configuration collection fails on an NX-OS, IOS-XE, IOS-XR or VyOS device, the twin keeps its identity. Retained interface names can identify an ingress or the far side of a link reported by a current neighbour. Traffic reaching that ingress stops with `Unknown` and reason `not_collected`. Retained addresses prevent an internal gateway from being mistaken for an external exit. The failed device contributes no routes, adjacencies or links from its old configuration. Other paths continue to use their current evidence.
 
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
+For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing.
+
 A failed operational section with a current configuration leaves the other current sections available. A deliberately absent section does not count as a failed read.
 
 ## PostgreSQL inventory
 
-The inventory can also stay in PostgreSQL. Device groups hold the credential, route, SSH settings, TLS trust, collection interval (`interval_seconds`), collection mode (`auto` or `manual`) and collector settings, and a device inherits each setting from its group unless it overrides it. A credential has one of 3 sources: `env` references a prefix in the env file, `env-url` references a key whose URL holds a login, and `managed` holds the kind (`password`, `ssh-key` or `api-key`), the user and the secret in the database sealed with `RSIM_SECRET_KEY`. The Inventory page and `PUT /v1/inventory/credentials/<name>` write a managed secret, and no response returns it. Each change increments the inventory version and writes an audit record, and each snapshot records the inventory version that its cycle read.
+Device groups set credentials, routes, SSH settings, TLS trust, collection intervals and collection mode (`auto` or `manual`). Each device inherits these settings unless it overrides them. Each change increments the inventory version and writes an audit record. Each snapshot records the version used for its cycle.
+
+Set `RSIM_INVENTORY_URL` to the PostgreSQL connection URL in the environment of the inventory command, collector and API. Run `rsim-inventory migrate` once. To import groups, devices and routes from an existing env file, run `rsim-inventory import-env "$HOME/collect.env"`. Otherwise, add them in the browser.
+
+Run the collector and the API as separate processes with the same data folder and [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys). The examples use `$HOME/collect.env` for [credentials](#credentials). In one terminal, run the collector.
 
 ```sh
-export RSIM_INVENTORY_URL=postgres://rsim:<password>@127.0.0.1:5432/rsim
-rsim-inventory migrate
-rsim-inventory import-env <env file>     # the groups, devices and routes of the env file
-rsim-collect --env <env file> --data <data folder> run --repeat
-rsim-api --inventory "$RSIM_INVENTORY_URL" --env <env file>   # GET and PUT /v1/inventory/...
+rsim-collect --env "$HOME/collect.env" --data "$HOME/rsim-data" run --repeat
 ```
 
-With `RSIM_INVENTORY_URL` set, `rsim-collect` checks the inventory version before each cycle and reloads its configuration only when the version changes. The env file is then optional and gives only the secrets of `env` and `env-url` credentials. A device with `collection` set to `manual` runs only on an explicit request from the API ("Collect now"), which wakes the collector through PostgreSQL `NOTIFY rsim_collect`.
+In another terminal, start the API. Open `http://127.0.0.1:8787/` and create the first admin for a new instance.
+
+```sh
+rsim-api --env "$HOME/collect.env" --store "$HOME/rsim-data"
+```
+
+### Credentials
+
+- `env` references a prefix in the collector's env file.
+- `env-url` references a key whose URL contains the login.
+- `managed` stores a password, SSH private key or API key in PostgreSQL. Supply the same `RSIM_SECRET_KEY` to the API and collector through the environment or the env file. The API seals the secret on write and never returns it. Keep the key for [recovery](/RSIM/rsim/snapshot-management/#back-up-and-restore-snapshots).
+
+When all credentials are managed and `RSIM_SECRET_KEY` is in the environment, the collector can run without `--env` unless it needs a UniFi client certificate. For UniFi mutual TLS, supply both `UNIFI_CLIENT_CERT` and `UNIFI_CLIENT_KEY` in the collector env file at startup.
+
+### Collection cycles
+
+The collector checks the inventory version before each cycle and reloads its configuration when the version changes. Devices in `manual` mode run only on request. Select Collect now in Inventory to wake the repeating collector through PostgreSQL `NOTIFY rsim_collect`.
+
+On an existing store, a change to the inventory version or site assignments can publish a snapshot even when no device is due. Check `config_collected_at` for the last successful configuration read.
+
+### Infrahub
+
+Add one Infrahub device per branch in the PostgreSQL inventory. Use the instance URL as its address and an API token as its credential. The default branch is `main` and the default schema profile is `auto`. The collector reads locations, devices, patch panels and cables without writing to Infrahub. Cables can connect ports of existing devices in the twin.
+
+Turn on Import sites to update inventory sites after collection. With `rsim.inventory.write`, Read sites from a source uses the sections marked fresh in the latest stored snapshot. Run Collect now first to fetch changes from Infrahub. A failed schema check or incomplete read leaves the previous snapshot of the branch in place.
+
+If a device stays unassigned, check the import notes for ambiguous matches. An import preserves assignments made manually or by another source. The [topology map](/RSIM/rsim/browser-ui/#topology-layers) uses current Inventory assignments. A snapshot collected through PostgreSQL can omit the router's geographic site.
 
 ## Snapshot retention
 
-In Inventory, open Collection and retention. Under Snapshot retention, enter a whole number from 1 to 3650 days and select Save. The setting applies to the whole store. The default is 30 days. A collector without a PostgreSQL inventory uses the default.
-
-The collector reads the new value at the next inventory reload. It checks for expired snapshots after writing a snapshot, at most once per hour. It always keeps the newest snapshot and preserves snapshots that readers still hold. Shortening the period can delete existing history at the next cleanup. Increasing it cannot recover deleted snapshots.
-
-At one published snapshot per minute, 30 days of history can contain 43,200 snapshots. The [snapshot control](/RSIM/rsim/browser-ui/#snapshot-control) lists the runs the API holds in memory.
+[Snapshot management](/RSIM/rsim/snapshot-management/#snapshot-retention)
 
 ## Demo estate
 
-The demo estate is a synthetic Cisco enterprise of 40 devices in 2 sites, Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. `demo/` holds the command replies of each device across 3 cycles. The seed writes them into a new store through the fake transport of the collector with no network and refuses a store that already has a snapshot. With `--if-empty`, it writes nothing and succeeds:
+The enterprise demo has 40 synthetic Cisco devices across Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. The `demos/enterprise/` folder holds command replies for 3 cycles.
+
+From the repository root, seed a new store with the included replies. The collector uses no network connections. Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset to use separate keys for the demo.
 
 ```sh
-rsim-collect --data <data folder> seed --demo demo
+data="$(mktemp -d)/rsim"
+rsim-collect --data "$data" init-keys
+rsim-collect --data "$data" seed --demo demos/enterprise
 ```
 
-`cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test integration demo::` fails when `demo/` or `demo-global/` does not match its output.
+If a snapshot already exists, `seed` refuses to write. With `--if-empty` it skips the write and succeeds.
 
-The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
+The collector reads `devices.txt` and replays the command replies listed in each device's `commands.txt`. The first cycle supplies all the files. Each subsequent cycle replaces only the files that changed.
+
+The global demo estate in `demos/global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `demos/global/README.md` describes the topology and how to generate a separate copy. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
 
 ### Global demo size
 
-Use `global --endpoints` to generate three collection cycles in a new directory. Its parent must exist. The generator rejects other counts and existing destinations. The count includes the 56 named hosts in the global demo. Without this option, both demo commands keep their fixed sizes. The example uses a new store with its own snapshot keys.
+Use `global --endpoints` to generate three collection cycles in a new directory. Its parent must exist. The generator rejects other counts and existing destinations. The count includes the 56 named hosts in the global demo. The `demo_enterprise` generator writes the fixed enterprise or global network when the endpoint count is omitted. The example uses a new store with its own snapshot keys.
 
 ```sh
 cargo run --release --locked -p rsim-collect --example demo_enterprise -- ../demo-10000 global --endpoints 10000

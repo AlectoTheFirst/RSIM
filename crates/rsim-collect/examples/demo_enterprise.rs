@@ -1,9 +1,12 @@
-//! Writes the command replies of a demo estate into a folder.
-//! `cargo run -p rsim-collect --example demo_enterprise -- demo` writes the
-//! top-level folder `demo/` of the repository, and
-//! `cargo run -p rsim-collect --example demo_enterprise -- demo-global global`
-//! writes the folder `demo-global/` of the global estate.
-//! `rsim-collect seed --demo <folder>` writes a folder into a new store.
+//! Generate device inventories and command replies for the two demo networks.
+//! Run from the repository root to replace the fixed collection cycles.
+//!
+//! ```sh
+//! cargo run --locked -p rsim-collect --example demo_enterprise -- demos/enterprise
+//! cargo run --locked -p rsim-collect --example demo_enterprise -- demos/global global
+//! ```
+//!
+//! `rsim-collect --data <data> seed --demo <folder>` replays the replies into an empty store.
 
 #[path = "demo_enterprise/mod.rs"]
 mod demo_enterprise;

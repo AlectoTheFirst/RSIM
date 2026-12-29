@@ -8,7 +8,7 @@ hero:
   image:
     html: '<img src="/RSIM/rsim-banner1.png" alt="rsim: Your network, compiled. Trace every hop." width="2762" height="902" fetchpriority="high" decoding="async" />'
   actions:
-    - text: Read documentation
+    - text: Overview
       link: /RSIM/rsim/overview/
       icon: right-arrow
     - text: REST API reference
@@ -16,27 +16,17 @@ hero:
       variant: secondary
 ---
 
-import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+import { Card, CardGrid } from '@astrojs/starlight/components';
+import { sections } from '../../navigation.mjs';
 
 <CardGrid>
-  <LinkCard
-    title="Overview"
-    description="Data flow from collection to snapshot store, twin build and query evaluation."
-    href="/RSIM/rsim/overview/"
-  />
-  <LinkCard
-    title="Architecture"
-    description="Module layout, function graph and vendor lowering across 8 network platforms."
-    href="/RSIM/rsim/architecture/"
-  />
-  <LinkCard
-    title="CLI and MCP"
-    description="Path queries, packet-set queries, tables, claims, scenarios and stdio MCP tools."
-    href="/RSIM/rsim/cli/"
-  />
-  <LinkCard
-    title="Deployment"
-    description="Container images, Compose stack, Kubernetes Helm chart and collector setup."
-    href="/RSIM/rsim/deployment/"
-  />
+  {sections.map(({ label, items }) => (
+    <Card title={label}>
+      <ul>
+        {items.map((item) => (
+          <li><a href={`/RSIM/${item.slug}/`}>{item.label}</a></li>
+        ))}
+      </ul>
+    </Card>
+  ))}
 </CardGrid>

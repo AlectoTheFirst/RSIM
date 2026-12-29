@@ -28,6 +28,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check skill discovery and MCP client settings
+        if: github.event_name == 'pull_request'
+        run: python3 tests/agents/test_skills.py Discovery
+      - name: Check contributor guides and source coverage
+        if: github.event_name == 'pull_request'
+        run: python3 tests/agents/check_contributors.py
       - name: Check whether code files changed
         id: diff
         env:
@@ -47,6 +53,7 @@ jobs:
           code=false
           while IFS= read -r path; do
             case "$path" in
+              .agents/skills/rsim/examples/*) code=true; break ;;
               *.md|docs/*) ;;
               *) code=true; break ;;
             esac
@@ -111,6 +118,8 @@ jobs:
         run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
+      - name: Run the agent examples against both demo stores
+        run: python3 tests/agents/test_skills.py Demo
       - name: Verify the EVPN packet path with one host per leaf
         env:
           RSIM_ROUTING_CASE: evpn
