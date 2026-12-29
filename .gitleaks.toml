@@ -11,3 +11,13 @@ condition = "AND"
 paths = ['''^crates/rsim-inventory/src/secret\.rs$''']
 regexTarget = "line"
 regexes = ['''//! secrets: ChaCha20-Poly1305 with a random nonce''']
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "The engineering guide lists the public TLS and SSH key exchange names."
+condition = "AND"
+paths = ['''^docs/contributing/engineering\.md$''']
+regexTarget = "line"
+regexes = ['''^\n?\Q- Keep `ring` disabled in the TLS and SSH dependencies. Pin `russh` exactly. Preserve the first key exchange offers, `X25519MLKEM768` for TLS and `mlkem768x25519-sha256` for SSH. Enable legacy SSH algorithms only for devices that require them.\E$''']
