@@ -65,7 +65,9 @@ Each SSH line has the form `ssh <route> <key type> <base64 public key>`. Use the
 
 A proxy address precedes the first hop when the route uses a proxy. A change to the path can require new pins even when the router address stays the same.
 
-To view pins from the newest snapshot, use `GET /v1/inventory/ssh-pins` with `rsim.inventory.read`. After verifying a host key change, open the pinned device in Inventory and select Replace the pin. This request requires `rsim.inventory.pins`. Inventory write access alone cannot replace a pin.
+`GET /v1/inventory/ssh-pins` lists the pins in the newest snapshot. It requires `rsim.inventory.read`.
+
+To replace a router key, verify the expected fingerprint through a separate trusted channel. Select Replace the pin on the device in Inventory. This requires `rsim.inventory.pins`. The request contains no fingerprint. The collector removes the router’s pin and accepts the next key it sees for that route, even with strict pinning. Jump host pins stay in place. After collection, compare the new pin with the fingerprint you verified.
 
 ## HTTPS through jump hosts
 

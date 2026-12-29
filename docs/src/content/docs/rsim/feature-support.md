@@ -3,6 +3,8 @@ title: Feature support by platform
 description: Compare collection, forwarding, routing and What-If support across Cisco NX-OS, IOS-XE, IOS-XR, VyOS, UniFi, VeloCloud, Equinix, Proxmox VE and Infrahub.
 ---
 
+`No` means rsim lacks the operation. `N/A` marks a technology or device role that does not apply to that column.
+
 ## Collection
 
 | [Router and switch collection](/RSIM/rsim/collection/#vendor-environment-keys) | NX-OS | IOS-XE | IOS-XR | VyOS |
@@ -12,7 +14,7 @@ description: Compare collection, forwarding, routing and What-If support across 
 | [Running configuration](/RSIM/rsim/browser-ui/#device-config) | Yes | Yes | Yes | Yes |
 | [Routing and neighbour tables](/RSIM/rsim/assumptions/#current-and-retained-state) | Yes | Yes | Yes | Yes |
 | [BGP routes per peer with `CAPTURE_BGP=all`](/RSIM/rsim/collection/#bgp-collection) | IPv4, IPv6 | IPv4, IPv6 | IPv4, IPv6 | IPv4 only |
-| [OSPF link-state databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes |
+| [OSPF link-state databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table |
 | [Switch port roles and VLAN membership](/RSIM/rsim/what-if/#spanning-tree-changes) | Yes | Yes | No | No |
 
 | [API collection](/RSIM/rsim/collection/#https-sources) | UniFi | VeloCloud | Equinix | Proxmox VE | Infrahub |
@@ -39,10 +41,10 @@ The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE
 | [Route leaking between VRFs by route target](/RSIM/rsim/assumptions/#routing-between-vrfs) | Yes | Yes | Yes | No | No |
 | [OSPFv2 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
 | [OSPFv3 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
-| [Compare OSPF databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
-| [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
+| [Compare OSPF databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table | No |
+| [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Default VRF | No |
 
-On a VeloCloud segment with a LAN BGP neighbour, rsim can identify the session but lacks the routes learned from that neighbour. Only local and connected routes give a definite result on that segment.
+VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.
 
 ## Switching
 
@@ -52,24 +54,26 @@ On a VeloCloud segment with a LAN BGP neighbour, rsim can identify the session b
 | [MAC lookup and flooding](/RSIM/rsim/architecture/#function-graph) | Yes | Yes | Yes |
 | [Link aggregation](/RSIM/rsim/assumptions/#documented-vendor-rules) | Port channel | Port channel | Aggregate port |
 | [Selective Q-in-Q mapping](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Yes | Yes | No |
-| [vPC member and peer-link forwarding](/RSIM/rsim/assumptions/#scenario-assumptions) | Yes | No | No |
+| [vPC member and peer-link forwarding](/RSIM/rsim/assumptions/#scenario-assumptions) | Yes | N/A | N/A |
 | [Collected spanning tree port state](/RSIM/rsim/what-if/#spanning-tree-changes) | Yes | Yes | Yes |
 | STP recalculation | Yes | Yes | No |
 | RSTP recalculation | Yes | Yes | No |
 | PVST+ recalculation | Yes | Yes | No |
 | Rapid PVST+ recalculation | Yes | Yes | No |
 | MST recalculation | No | No | No |
-| [Wireless client, access point and WLAN VLAN](/RSIM/rsim/collection/#unifi-wireless-clients) | No | No | Yes |
+| [Wireless client, access point and WLAN VLAN](/RSIM/rsim/collection/#unifi-wireless-clients) | N/A | No | Yes |
 
-For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. A change that needs a new MST tree gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
+IOS-XE, IOS-XR and VyOS can receive and send traffic on [routed subinterfaces with two VLAN tags](/RSIM/rsim/cli/#two-vlan-tags). Selective Q-in-Q mapping changes the tags on a switch port.
+
+For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. rsim can read the Cisco MST instance map. A change that needs a new tree for an MST instance gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
 
 ## Gateway redundancy
 
 | Operation | NX-OS | IOS-XE | IOS-XR | VyOS |
 |---|:---:|:---:|:---:|:---:|
-| [Forward through the active HSRP router](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | No |
+| [Forward through the active HSRP router](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | N/A |
 | [Forward through the VRRP master](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | No |
-| [Recalculate HSRP after a failure](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | No |
+| [Recalculate HSRP after a failure](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | N/A |
 | [Recalculate VRRP after a failure](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | IPv4 | IPv4 | IPv4 | No |
 
 If a failure divides a VLAN, each side can elect its own active router. A VyOS VRRP configuration alone cannot establish which router owns the virtual MAC address.
@@ -79,13 +83,14 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | Operation | NX-OS | IOS-XE | IOS-XR | VyOS | VeloCloud |
 |---|:---:|:---:|:---:|:---:|:---:|
 | [Packet filtering](/RSIM/rsim/assumptions/#documented-vendor-rules) | ACLs | ACLs | ACLs | Firewall rules | Edge firewall |
-| [Session lookup on replies](/RSIM/rsim/browser-ui/#tcp-traces) | Yes | Yes | No | Yes | Yes |
+| [Session lookup on replies](/RSIM/rsim/browser-ui/#tcp-traces) | NAT only | NAT only | No | Yes | Yes |
 | [Source NAT](/RSIM/rsim/architecture/#function-graph) | Yes | Yes | No | Yes | Direct internet |
 | [Destination NAT](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | Yes | Yes | No | Yes | Port forwarding and 1:1 NAT |
 | [Reverse NAT on replies](/RSIM/rsim/browser-ui/#tcp-traces) | Yes | Yes | No | Yes | Yes |
-| [Policy-based routing](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | Yes | Business policies |
-| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
+| [Policy-based routing](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | IPv4 table selection | Business policies |
+| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | No | N/A | N/A | N/A | N/A |
 | [Match DSCP in a filter](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | No | Yes |
+| [Match GRE by IP protocol 47](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | Yes | Yes |
 | [Evaluate QoS marking and queue policies](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
 
 ## Overlays and tunnels
@@ -99,8 +104,9 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [VXLAN ingress replication](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Yes | No | No |
 | [VXLAN multicast replication](/RSIM/rsim/assumptions/#routing-between-vrfs) | Collected multicast routes | No | No |
 | [WireGuard peer selection and UDP session lookup](/RSIM/rsim/collection/#vyos-wireguard) | No | Yes | No |
-| [Match GRE by IP protocol 47](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes |
 | [Trace a configured GRE tunnel](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No |
+
+On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path to the tunnel endpoint `Unknown`. For VeloCloud, rsim can follow a VCMP packet through a routed WAN gateway. A gateway on a switched virtual interface (SVI) gives `Unknown`.
 
 ## SD-WAN
 
@@ -133,7 +139,7 @@ A circuit can reach a Network Edge device whose interface has no binding. The tr
 | Port channels | Combine member cables into a logical link when the endpoints agree. |
 | Sites | Import site assignments to group devices in Inventory and [filter the topology map by site](/RSIM/rsim/browser-ui/#views). |
 
-Infrahub supplies inventory and cabling. It adds no forwarding device. A site cannot serve as a [failure target](/RSIM/rsim/what-if/#limits).
+Infrahub supplies inventory and cabling. It adds no forwarding device. The map uses current Inventory assignments even on a pinned snapshot. A site cannot serve as a [failure target](/RSIM/rsim/what-if/#limits).
 
 ## What-If
 

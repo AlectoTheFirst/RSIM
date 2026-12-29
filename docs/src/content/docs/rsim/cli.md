@@ -17,6 +17,8 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |
 | Show one trace step of the reply of branch 0 | Add `--reply-of 0` to `explain` |
 | Show masked source lines of a trace step | Add `--source-lines` to `explain` or `explain-set` |
+| List stored configuration sections | `rsim store:<data folder> config sections <device>` |
+| Read configuration including secrets | `rsim store:<data folder> config show <device> --section <section> --lines 1-20` |
 | Get JSON | Add `--format json`, with optional `--pretty` and `--form summary`, `steps` or `full` |
 | Run a set query | `cargo run -p rsim-cli -- set store:<data folder> --source.ip <source prefix> --destination.ip <destination> --network.transport udp,tcp` |
 | Show one trace step of a set query | Use `explain-set` with the flags of `set`, `--branch` and `--step` |
@@ -33,6 +35,8 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Show all flags | `cargo run -p rsim-cli -- path --help` |
 
 Use `topology --device leaf1,leaf2 --layer physical` to show the links between two devices. If a name is missing from the twin, the command returns `invalid_filter` and exits with code 1. Check the names with `rsim devices`.
+
+After a failed read, `config show` can display a retained configuration. Check `config_collected_at` and `failed_sections` in the `devices` table before using it. For a trace, `--source-lines` shows masked lines.
 
 ## Query flags and semantics
 
@@ -52,6 +56,14 @@ The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, 
 - `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.
 
 When a set query combines exit paths into forwarding groups, the text output lists each group's original packets and branch indexes. The JSON forms include these groups in `answer.forwarding_groups`. To inspect one path, pass its zero-based branch index to `explain-set --branch` with the same query flags and a step number in `--step`.
+
+### Two VLAN tags
+
+To trace a frame on service VLAN 300 and customer VLAN 5, add `--network.vlan.id 300 --network.inner.vlan.id 5`. With connection defaults, the outer TPID is `0x88a8` (`34984` in JSON). With `--unstated all`, specify `--network.vlan.tpid 34984` to keep that outer tag type.
+
+### Simulated delay
+
+`known_ns` sums the known delays in nanoseconds. When `lower_bound` is true, check `missing` for unavailable inputs and `overflow` for a total above the representable range. A lower bound of zero leaves the actual delay unknown. Only reply branches that reach the sender include `round_trip`.
 
 ## Exit codes and JSON format
 

@@ -34,6 +34,12 @@ For a new instance, run these steps from the repository root with Podman Compose
 
 The volume `rsim-data` holds the encrypted store and the pins. The API mounts it read-only. The volume `rsim-db` holds the database. A new instance has no snapshot. The views Trace, Topology, Tables and Coverage show "no snapshot" until the collector writes the first snapshot, and the view Inventory works at once.
 
+## Check the API and snapshot
+
+`GET /healthz` checks that the API responds. `GET /readyz` also checks the inventory database when configured. Both can succeed before the first snapshot loads.
+
+Before running a trace, request `GET /v1/twins`. In the store entry, `held` identifies the loaded snapshot and `newest` identifies the latest snapshot on disk. If `held` is null or differs from `newest`, check `reload_error` and the [snapshot control](/RSIM/rsim/browser-ui/#snapshot-control).
+
 ## Kubernetes
 
 The Helm chart `deploy/helm/rsim` installs one instance. It creates one pod with `rsim-api` and, when `collector.enabled` is true, the collector on one volume with the data folder `/data/rsim`, plus a PostgreSQL StatefulSet for the inventory and sign-in. `rsim-api` applies the database migrations at startup, so the chart has no migration job.
@@ -68,7 +74,7 @@ Open `http://localhost:8787/` and create the first admin before exposing the ser
 | `snapshotKeys.envelopeSecret`, `snapshotKeys.privateKeySecret` | Separate Secret names. Defaults append `-envelope` and `-private` to the full instance name. The API, collector and demo seed mount `envelope.cms` and `private.key` read-only with mode 0440 and the pod group. |
 | `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets and the secrets of a GitHub source. Keep the key across upgrades. |
 | `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |
-| `collector.strictPins` | Rejects unpinned SSH host keys and unpinned certificates when using certificate pins. The default is `false`. |
+| `collector.strictPins` | Rejects unpinned SSH host keys and unpinned certificates when using certificate pins. The default is `false`. [Replacing a router pin](/RSIM/rsim/remote-collection/#ssh-host-keys) allows the next SSH key for that route. |
 | `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/<demo.estate>` when the store is empty |
 | `demo.estate` | The folder of the demo estate in the collector image, `demo` or `demo-global`. The default is `demo` |
 | `ingress.host`, `ingress.tls.secretName`, `api.trustedProxies` | The host behind the ingress. An HTTPS host needs the address of the proxy in `api.trustedProxies`. |

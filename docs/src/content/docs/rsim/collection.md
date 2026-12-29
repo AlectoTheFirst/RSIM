@@ -11,7 +11,7 @@ rsim-collect --env "$HOME/collect.env" --data "$HOME/rsim-data" run --repeat
 
 The env file has one `KEY=VALUE` on each line. Keep the file and data folder outside the repository. The module documentation in `crates/rsim-collect/src/bin/rsim-collect.rs` lists the available keys.
 
-In a second terminal, run `rsim-collect --data "$HOME/rsim-data" status` to check the latest cycle. Inspect any [failed or partial reads](#failed-reads).
+`rsim-collect --data "$HOME/rsim-data" status` shows the latest published snapshot and its [failed or partial reads](#failed-reads). An unchanged collection or a repeated failure can leave that snapshot unchanged. Check the collector logs for the last attempt.
 
 ## Vendor environment keys
 
@@ -23,15 +23,34 @@ In a second terminal, run `rsim-collect --data "$HOME/rsim-data" status` to chec
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
-For SSH, set `<P>_<NAME>_MODE` to `exec` (default), `shell` or `connection`. Set `<P>_KEY_PASS` for an encrypted private key. Set `<P>_AGENT=default` to use the agent at `SSH_AUTH_SOCK`.
+Set `<P>_KEY_PASS` for an encrypted SSH private key or `<P>_AGENT=default` to use the agent at `SSH_AUTH_SOCK`. Set `<P>_<NAME>_MODE` for each router.
+
+| SSH mode | Connection use |
+|---|---|
+| `exec` (default) | Commands share one connection. On NX-OS, IOS-XE and IOS-XR, `<P>_<NAME>_CHANNELS` limits concurrent commands. The default is one. |
+| `shell` | Commands run in one interactive shell. Each command waits for the previous prompt. |
+| `connection` | Each command needs a new login. Use this mode if the router closes the connection after each command. |
 
 The default SSH time limits are 45 seconds per device and 20 seconds per section. Set `<P>_TIMEOUT` and `<P>_SECTION_TIMEOUT` in whole seconds from 1 to 86400. A device setting such as `IOSXE_EDGE_TIMEOUT` overrides the vendor setting. Check both limits when [BGP collection](#bgp-collection) includes full neighbour tables.
 
 ### HTTPS sources
 
-- For VeloCloud, select enterprise logical IDs from `discover` and set the orchestrator release. The collector refreshes edge modules every 1800 seconds by default. Set `VELOCLOUD_<NAME>_REFRESH=0` to read them every cycle.
+- For VeloCloud, select enterprise logical IDs from `discover`. The orchestrator release needs three or four numeric components, starting at `5.0.0`. The collector refreshes edge modules every 1800 seconds by default. Set `VELOCLOUD_<NAME>_REFRESH=0` to read them every cycle.
 - For Equinix, enable Network Edge to read devices, device link groups and connections. Inventory bindings map Fabric ports to local device ports and Network Edge devices to local devices.
-- For Proxmox VE, the collector requests interface data for running containers and running QEMU guests with the guest agent enabled. A guest without that data can lack an observed IP address.
+- For Proxmox VE, the collector requests interface data for running containers and running QEMU guests with the guest agent enabled. A guest without that data can lack an observed IP address. Even with a known guest IP, a trace can return `Unknown` at the guest NIC. Check whether the firewall options were readable, whether the API denied access and whether rsim can evaluate the enabled policy.
+
+In Inventory, the HTTPS request timeout applies to each request. The retries setting for VeloCloud and Equinix applies to HTTP 429 responses. After a failed device collection, the automatic schedule starts with a 60-second delay and doubles it after each failure up to 900 seconds.
+
+### Equinix bindings
+
+For an account named `equinix-main`, these requests bind Fabric port `port-1` to interface `eth1` on `r1` and Network Edge device `ne-1` to `r2`.
+
+| Request | JSON body |
+|---|---|
+| `PUT /v1/inventory/bindings/fabric-ports/equinix-main/port-1` | `{"device":"r1","port":"eth1"}` |
+| `PUT /v1/inventory/bindings/edge-devices/equinix-main/ne-1` | `{"device":"r2"}` |
+
+Check both mappings with `GET /v1/inventory/bindings`. If the trace still returns `Unknown` at a bound port, compare the circuit’s tag protocol identifier (TPID) with the TPIDs the local port accepts.
 
 ## Remote collection through SSH jump hosts
 
@@ -84,6 +103,8 @@ When configuration collection fails on an NX-OS, IOS-XE, IOS-XR or VyOS device, 
 
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
+For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing.
+
 A failed operational section with a current configuration leaves the other current sections available. A deliberately absent section does not count as a failed read.
 
 ## PostgreSQL inventory
@@ -110,17 +131,21 @@ rsim-api --env "$HOME/collect.env" --store "$HOME/rsim-data"
 - `env-url` references a key whose URL contains the login.
 - `managed` stores a password, SSH private key or API key in PostgreSQL. Supply the same `RSIM_SECRET_KEY` to the API and collector through the environment or the env file. The API seals the secret on write and never returns it. Keep the key for [recovery](/RSIM/rsim/snapshot-management/#back-up-and-restore-snapshots).
 
-Omit `--env` from both commands when all credentials are managed and `RSIM_SECRET_KEY` is in the environment.
+When all credentials are managed and `RSIM_SECRET_KEY` is in the environment, the collector can run without `--env` unless it needs a UniFi client certificate. For UniFi mutual TLS, supply both `UNIFI_CLIENT_CERT` and `UNIFI_CLIENT_KEY` in the collector env file at startup.
 
 ### Collection cycles
 
 The collector checks the inventory version before each cycle and reloads its configuration when the version changes. Devices in `manual` mode run only on request. Select Collect now in Inventory to wake the repeating collector through PostgreSQL `NOTIFY rsim_collect`.
 
+On an existing store, a change to the inventory version or site assignments can publish a snapshot even when no device is due. Check `config_collected_at` for the last successful configuration read.
+
 ### Infrahub
 
 Add one Infrahub device per branch in the PostgreSQL inventory. Use the instance URL as its address and an API token as its credential. The default branch is `main` and the default schema profile is `auto`. The collector reads locations, devices, patch panels and cables without writing to Infrahub. Cables can connect ports of existing devices in the twin.
 
-Turn on Import sites to update inventory sites after collection. Users with `rsim.inventory.write` can also select Read sites from a source on that device. A failed schema check or incomplete read leaves the previous snapshot of the branch in place.
+Turn on Import sites to update inventory sites after collection. With `rsim.inventory.write`, Read sites from a source uses the sections marked fresh in the latest stored snapshot. Run Collect now first to fetch changes from Infrahub. A failed schema check or incomplete read leaves the previous snapshot of the branch in place.
+
+If a device stays unassigned, check the import notes for ambiguous matches. An import preserves assignments made manually or by another source. The snapshot records site assignments for VyOS, NX-OS, IOS-XE and IOS-XR. The [topology map](/RSIM/rsim/browser-ui/#topology-layers) uses current Inventory assignments.
 
 ## Snapshot retention
 

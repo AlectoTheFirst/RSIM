@@ -60,7 +60,9 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 
 In Settings, use Access tiers to grant scopes and restrict which tables a tier can read. Assign a tier to a local user in Users. Review [Device config](#device-config) before granting `rsim.twin.config`. It exposes raw configuration, including secrets. The `rsim.twin.sources` scope gives access to masked source lines.
 
-For single sign-on, configure an OIDC or SAML provider in SSO providers and associate its groups with tiers in Group mappings. Matching groups grant their tiers together. A user without a matching group is denied access.
+Open rsim at the URL that users visit to sign in. In Settings, configure the provider under SSO providers. For OIDC, select Copy callback URL and register it as the redirect URI at the identity provider. For SAML, select Copy metadata URL and use it to register the service provider.
+
+In Group mappings, associate the provider’s groups with access tiers. Matching groups grant their tiers together. A user without a matching group is denied access.
 
 Users with permission to manage their own tokens can open My API tokens from the account menu. Each token grants only its assigned scopes. Disabling a user invalidates the user's sessions and tokens.
 
@@ -73,6 +75,10 @@ Open Inventory and select Collection and retention. The Snapshot retention card 
 ## Query defaults
 
 Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Under Packet assumptions, New connection applies defaults to omitted fields. In Trace, expand Applied defaults to inspect them. Select All packet combinations for unrestricted fields. Explicit values apply in both modes.
+
+## Query timing
+
+The round trip in milliseconds measures how long the browser waited for the query. The server reports engine time or a cache hit when available. The step panel shows [simulated network delay](/RSIM/rsim/cli/#simulated-delay) in nanoseconds. “At least 0 ns” means that rsim lacks enough data to calculate the delay.
 
 ## Set traces
 
@@ -95,6 +101,8 @@ Results show flag names. Optional flags can be present or absent in any combinat
 The step panel shows which packets matched a branch under Matched packets. The Rewrite column shows changes to packet headers.
 
 ## Topology layers
+
+The site filter matches device names in the selected snapshot against the site assignments in Inventory. An inventory edit can change the devices shown for a site even when the snapshot is pinned.
 
 | Layer | Lines | Line colour |
 |---|---|---|

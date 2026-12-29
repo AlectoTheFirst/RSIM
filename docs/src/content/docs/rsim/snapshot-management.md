@@ -9,6 +9,8 @@ In Inventory, open Collection and retention. Under Snapshot retention, enter a w
 
 The collector reads the new value at the next inventory reload. It checks for expired snapshots after writing a snapshot, at most once per hour. It always keeps the newest snapshot and preserves snapshots that readers still hold. Shortening the period can delete existing history at the next cleanup. Increasing it cannot recover deleted snapshots.
 
+Check the collector logs for pruning errors. A failed cleanup counts towards the hourly limit. The next attempt requires another snapshot write after that interval.
+
 At one published snapshot per minute, 30 days of history can contain 43,200 snapshots. The API keeps the current twin and at most one previous twin in memory. The [snapshot control](/RSIM/rsim/browser-ui/#snapshot-control) lists only these runs. Extending retention does not make older snapshots selectable in the browser.
 
 ## Offline conversion

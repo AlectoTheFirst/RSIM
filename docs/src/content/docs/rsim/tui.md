@@ -9,6 +9,8 @@ description: The terminal UI client rsim-tui for rsim-api.
 cargo run -p rsim-tui -- --env-file <env file>
 ```
 
+By default, the terminal client reads `.env` in the current directory if it exists. An explicit `--env-file` must exist. Process environment variables override file values. On Unix, the client refuses a file readable by the group or other users. Mode `0600` works.
+
 The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
 
 An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
@@ -20,6 +22,8 @@ RSIM_URL=http://127.0.0.1:8787 cargo run -p rsim-tui
 ```
 
 `--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
+
+If the server returns 410 `snapshot_replaced`, the client refreshes the twin list. Check the selected snapshot and its predecessor before repeating a comparison.
 
 ## Tabs
 

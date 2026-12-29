@@ -50,8 +50,11 @@ The `devices` table lists affected section names in `failed_sections`. A fresh s
 | An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
 | A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
+| Stored configuration, including secrets (`rsim.twin.config`) | `GET /v1/twins/store/config?device=r1&section=config&lines=1-20` |
 
 The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. The twin of a named scenario or of a draft uses `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
+
+Check `config_collected_at` and `failed_sections` in the `devices` table before using a retained configuration. For masked trace evidence, request the source lines with `rsim.twin.sources`.
 
 ## Submit a query
 
@@ -77,6 +80,8 @@ Each group lists the original `packets`, zero-based indexes into `answer.branche
 
 All three forms support this optional field. The server omits it when no branches combine or the branch list is incomplete. Use the summary for the overall result and the listed branches for individual traces.
 
+The [delay fields](/RSIM/rsim/cli/#simulated-delay) describe simulated network time. Each `round_trip` belongs to a reply branch that reached the sender.
+
 ## Conditional requests and errors
 
 When a GET returns an `ETag`, send it in `If-None-Match` on the next request for the same resource. HTTP 304 has an empty body. Reuse the cached response.
@@ -88,6 +93,7 @@ For errors with `application/problem+json`, use `code` to choose the next action
 | 410 `snapshot_replaced` | Resolve `store` again. Check the new snapshot before repeating the query or rebasing a draft. |
 | 412 `twin_changed` | Fetch the current layer and review the change. Send its new `ETag` in `If-Match` when editing or deleting the layer. |
 | 422 `invalid_query` or `invalid_filter` | Correct the query or filter using the [operation reference](/RSIM/rsim/api-reference/). |
+| 428 `precondition_required` | Include the layer’s `ETag` in `If-Match` when sending `PATCH` or `DELETE` for a scenario or draft layer. |
 | 503 | Wait for the interval in `Retry-After` before retrying a read. |
 
 ## Scenarios, drafts and suites

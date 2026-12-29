@@ -35,7 +35,7 @@ Route coverage is per VRF and address family. An explicit empty table has no sel
 
 On NX-OS, IOS-XE and IOS-XR, rsim compares the route targets that a VRF exports with those that another VRF imports. For example, if both use `65000:10`, a selected route can enter the importing VRF. Forwarding still requires a usable next hop. The calculation does not cover every import policy. A separate set of IPv6 route targets can leave IPv6 routes unresolved.
 
-On VyOS, rsim can collect BGP sessions in named VRFs. Packet lookups use the default VRF. A packet entering a named VRF returns `Unknown` at route lookup. A policy route that selects a numbered table in the default VRF can still forward traffic.
+On VyOS, rsim can collect BGP sessions in named VRFs. Packet lookups and route comparisons use the default VRF. A packet entering a named VRF can stop with `Unknown` at ingress, before a route lookup. A policy route can still select a numbered table in the default VRF.
 
 Redistribution into BGP uses installed routes. For example, a static route with an unresolved next hop cannot supply a working path through redistribution.
 
@@ -43,11 +43,13 @@ On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To for
 
 ## Policy and QoS
 
-On VyOS, policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. On NX-OS, rsim does not evaluate `service-policy type pbr` or `service-policy type epbr` on an interface. Affected traffic returns `Unknown` instead of following an assumed service chain.
+On VyOS, IPv4 policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. IPv6 packets on an interface with `policy route6` return `Unknown`.
+
+On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. rsim does not evaluate ePBR service chains bound with `epbr ip policy <name> [reverse]`.
 
 An ACL can match the packet’s existing DSCP value. If rsim cannot evaluate a marking policy, the trace identifies the policy and the resulting marking is unknown. A later rule that depends on the marking can change the verdict to `Unknown`. If a policer could drop the packet and rsim cannot evaluate it, the trace returns `Unknown` at the policer.
 
-A rule can match a GRE packet by IP protocol 47. This match applies to the outer packet. rsim does not encapsulate and decapsulate traffic through a GRE tunnel from a collected configuration.
+A filter can match GRE by IP protocol 47 on the outer packet. rsim does not trace encapsulation and decapsulation through a configured GRE tunnel.
 
 ## VeloCloud hub selection
 

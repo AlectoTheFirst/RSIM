@@ -177,6 +177,8 @@ Both reports and the path queries in guardrail suites use [connection defaults](
 
 The blast radius compares the same packet set before and after the scenario. The report omits changes to MTU or packet markings alone.
 
+In the browser, Summary counts causes, Results counts changed results and Raw paths counts paths. If a switch floods a frame to multiple ports, several paths can end at unused ports for the same reason. Summary groups those copies under one cause.
+
 It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
 
 A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
