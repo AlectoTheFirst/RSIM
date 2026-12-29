@@ -2,8 +2,6 @@
 
 ### Principles
 
-See section 2 of `../rsim-project/BUILD_BRIEF.md`. The [project guide](project.md) maps each area to its design documents.
-
 | Principle | Rule |
 |---|---|
 | No confident wrong answers | Return `Unknown` with a reason when the engine cannot be sure. `Unknown` is a valid result. Do not report it as an error. |
@@ -14,23 +12,23 @@ See section 2 of `../rsim-project/BUILD_BRIEF.md`. The [project guide](project.m
 
 ### Function contract
 
-Section 5 of `../rsim-project/BUILD_BRIEF.md` defines the function contract.
+Check changes to [`NetFunction`](../crates/rsim-core/src/function.rs) against the [engine contract tests](../crates/rsim-engine/tests/integration/contract.rs).
 
-- A function accepts a `PacketSet` and returns one or more branches. The branches partition the input: no packet is lost and no packet is duplicated, in each alternative of a forwarding choice and in each copy of a flood.
-- A function declares the context attributes that it needs and supplies. The compile step of the twin validates the composition; a violation is a build error for that twin.
-- A function reads no context attribute that it does not require. A function changes no context attribute that it does not provide. A function that enters a device clears each attribute that it does not provide and that is not in `ContextAttr::CROSS_DEVICE`.
-- A function declares the objects that it reads. These declarations control delta recompilation.
-- A function declares the QoS header fields that it reads and writes. The context attribute declarations cover the QoS attributes (section 16).
-- `FlowState` goes into a function and comes out of it as a value. Do not hide session state or NAT state in a function.
-- If part of a function came from an unhandled config stanza, the function returns `Unknown` for the affected packets. If only the match set of a predicate is incompletely known, use the match bounds of item 7 of section 5.
-- The delay, the alternative of a forwarding choice and the rate condition are core types. Delay is virtual time. A function does not sleep. An unknown delay stays unknown, and the total is then a lower bound (section 12).
+- Each forwarding alternative and each flood copy must partition the input `PacketSet`. Every input packet must occur exactly once within that alternative or copy.
+- Declare required and optional context reads in `requires` and `optional_reads`. List the attributes the function sets in `provides` and the ones it clears in `clears`. If these sets depend on the next function, specify them per edge in `provides_to` and `clears_to`. The twin builder checks that each required attribute is available.
+- On entry to a device, keep only the attributes the function provides and those in `ContextAttr::CROSS_DEVICE`.
+- Declare the objects the function reads in `reads`. An incremental build uses these dependencies to identify which functions to rebuild.
+- Declare reads and writes of QoS header fields in `qos_reads` and `qos_writes`.
+- Return the resulting `FlowState` on each branch. Keep session and NAT state in that value.
+- Return `Unknown` for packets affected by an unhandled stanza. When only the match is uncertain, use the definite and upper bounds of [`RulePredicate`](../crates/rsim-core/src/predicate.rs).
+- Use [virtual delay](../crates/rsim-core/src/delay.rs). A function must never sleep. If a delay component is missing, identify it and report the known total as a lower bound.
 
 ### Semantics
 
-See sections 4 to 7 of `../rsim-project/BUILD_BRIEF.md` and `../rsim-project/design/step-2-packet-set.md`. Use the result types `Outcome` and `Unknown`. Do not use the result words `open`, `split` and `partly`.
+Use the [`Outcome` variants](../crates/rsim-core/src/outcome.rs) for branch results. Include a reason for `Outcome::Unknown`. Do not use `open`, `split` or `partly` as verdicts.
 
 - **Original request.** A `PacketSet` holds pairs of the original request header and the current header. A rewrite changes only the current header.
-- **Forwarding choice.** The same packets can go to more than one alternative, for example on equal-cost paths. The engine follows each alternative in a fixed order. The answer shows each path with its own result and a summary over all paths (section 7).
+- **Forwarding choice.** The same packets can go to more than one alternative, for example on equal-cost paths. The engine follows each alternative in a fixed order. The answer shows each path with its own result and a summary over all paths.
 - **Candidate.** The alternatives of a decision point have a kind, `AlternativeKind`. `Choice` is a forwarding choice. `Candidate` is a selection that is not collected: the device sends the packets to one or more of the alternatives, and the engine follows each one. Candidates with one result give that result, candidates with one kind of result give that kind, and each other case gives `Unknown` with the reason code `SelectionNotCollected` (`answer::combine_candidates`). A branch has an optional assumption: a statement that the collected data does not prove and on which its result depends. The JSON has `kind` with the value `candidate` on the alternative and `assumption` on the trace step only when they are present.
 - **Exit.** An unlinked routed egress can give `Exit` with the device and interface via PPPoE, an owner mark or an external gateway of the installed main default. The estate checks each forwarding path against the observed default and stores `ExitMark::GatewayEvidence` for that VRF and interface. The packet must use the matching family and immediate next hop. The direct VyOS lowerer supplies `ExitMark::DefaultRoute` before the estate check. An internal peer, a retained physical or virtual address, a link-local gateway, a missing gateway and a WireGuard interface cannot prove a default-route exit. An unresolved handoff gives `Unknown`. An `Exit` refutes isolation and leaves delivery unverified. ECMP paths combine by equality and kind, a flood combines copies under the order `Drop < Exit < Unknown < Deliver`, and an `Exit` branch has no reply. The JSON value of the verdict kind and the outcome kind is `exit`.
 - **Match bounds.** An uncertain match set has a definite set and an upper bound. `Unknown` applies only to packets for which the continuations give different outcomes.
@@ -38,33 +36,25 @@ See sections 4 to 7 of `../rsim-project/BUILD_BRIEF.md` and `../rsim-project/des
 - **Loop.** A loop is a return to the same full state. A second visit to a device is not proof of a loop.
 - **Reply header.** ICMP and ICMPv6 echo requests give echo replies. For TCP, SYN alone gives SYN-ACK and SYN-ACK gives ACK. A reset elicits no automatic reply. An explicit reply flag set models a hypothetical response. Other TCP flags, other ICMP types and codes, DSCP and ECN remain unstated.
 
-### QoS and the 3D function view
+### QoS
 
-Sections 16 and 17 of `../rsim-project/BUILD_BRIEF.md` cover QoS and the 3D function view.
-
-- The QoS fields of the packet and the QoS context attributes are core types, as the delay field is.
-- A function with no declared QoS write passes the marking and the class unchanged.
-- Before step 8, lowering changes a QoS stanza into a function that forwards the packets and makes the marking and the class unknown. The trace step names the stanza as not evaluated.
-- Functions calculate the marking, the traffic class and the selected queue. Do not simulate queues or rates. For a policer, a shaper or a queue drop, record a rate condition on the branch. With no load data, the branch keeps its outcome. Do not follow the exceed continuation.
-- An unhandled QoS stanza does not make a path `Unknown` by itself. The marking becomes unknown, and a later function that reads it uses the match bounds.
-- For a query run, the executor emits the events for the 3D view from the trace. The routing step and the delta step emit their own events. Do not put I/O in a function. Do not put render code in the engine.
-- The anchor positions and the event stream are deterministic.
+- Preserve the marking and class when a function declares no QoS write. The [trace](../crates/rsim-core/src/trace.rs) records the QoS fields after each step.
+- [`QosNotEvaluated`](../crates/rsim-functions/src/qos.rs) forwards the packets and identifies the unevaluated stanza. The markings, traffic class, drop precedence and queue become unknown. A later rule that reads an unknown marking must use match bounds.
+- `PolicerNotEvaluated` returns `Unknown` for packets that reach it. The [IOS-XE tests](../crates/rsim-ingest/tests/integration/iosxe_links.rs) cover a control plane policer that affects only traffic to the switch.
+- A [`RateCondition`](../crates/rsim-core/src/branch.rs) records a decision that depends on traffic rate. Packet headers alone cannot establish that the rate exceeds the limit.
 
 ### Layer 2
 
-Section 18 of `../rsim-project/BUILD_BRIEF.md` defines layer 2.
-
-- The layer 2 fields of the packet and the flood copy are core types.
 - A bridge domain is one flood domain. Do not use the VLAN number as its identity.
-- A flood is a replication. The rule for a forwarding choice does not apply to it. Section 7 gives its verdict rule.
+- A flood sends a copy to each eligible port. Combine the results with [`combine_flood`](../crates/rsim-engine/src/answer.rs). The [Layer 2 tests](../crates/rsim-engine/tests/integration/layer2.rs) cover frame forwarding.
 - The MAC table, the ARP table, the port state and the client attachment are collected state from the snapshot store. For a scenario, validate the base tree against its observations. Recompute stable point-to-point STP and RSTP roles across the common tree, and PVST+ and Rapid PVST+ roles per VLAN. Use scoped `Unknown` where port eligibility cannot be established. MST and multi-chassis election behaviour require separate support.
 
-### Design constraints
+### Component boundaries
 
-- Hide the `PacketSet` representation behind the interface of section 4. The representation is the in-house decision diagram engine `rsim-dd`.
+- Use the [`PacketSet` interface](../crates/rsim-core/src/packet_set.rs) for packet operations. Keep the decision diagram representation behind that interface.
 - The prefix table is in-house, behind a trait.
 - Only `rsim-collect` talks to devices. It writes the snapshot store, and the engine reads only the store.
-- Lowering changes vendor structures directly into function instances. There is no vendor-neutral config model between them (section 9).
+- Lower vendor structures directly into function instances.
 - The structural parsers contain no vendor knowledge. Classify each stanza as handled, known-irrelevant or unhandled. Do not drop a stanza silently.
 - A new handled path needs a handler that reads it.
 - Routing convergence gives one of 3 results: `Converged`, `MultipleStableOutcomes` or `NoConvergence`. Detect the last 2. Do not hide them behind an iteration limit. The rounds of the routing calculation over the protocols stop after `MAX_ROUNDS` (64) rounds with no fixed point and no cycle, and each BGP prefix of each routing component that does not settle is then `Unknown`. In the base twin, and in a BGP calculation of a scenario that reads the input of the same calculation of the base, a component whose stable state the collected selection of the routers confirms is `Converged` with the note "another stable state is possible".

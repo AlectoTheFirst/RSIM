@@ -207,11 +207,13 @@ If the election remains unknown, check the group state, ARP and MAC tables, allo
 
 A snapshot uses the collected port states. A scenario can calculate the stable tree after a link or device failure, a new link or a configuration edit. For example, when a switch loses its uplink, a blocked alternate can start forwarding. Another port that previously forwarded can block.
 
-The calculation supports STP and RSTP with the same links across the member VLANs, PVST+ and Rapid PVST+ per VLAN, and MST per instance within one MST region. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+The calculation supports STP and RSTP with the same links across the member VLANs, and PVST+ and Rapid PVST+ per VLAN. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+
+rsim reads collected MST port states and VLAN assignments. If a change requires a new MST tree, affected paths return `Unknown` even within a single region. For example, pruning one VLAN from a trunk cannot establish a separate tree for that VLAN within a shared MST instance.
 
 A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
 
-The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, mismatched MST regions, non-vPC shared segments and half-duplex ports.
+The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, non-vPC shared segments and half-duplex ports.
 
 Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
 
@@ -234,6 +236,6 @@ A next hop on a link of a `link-add` layer with no collected ARP row resolves th
 
 - rsim refuses `fail-site` and `ha-active`. [Imported sites](/RSIM/rsim/collection/#infrahub) group devices in Inventory. They do not define failure targets. Select the affected devices or links explicitly.
 - `link-override` sets only the MTU, and `link-add` takes no attributes.
-- `fail-selector` takes device names only, with no name pattern and no session selector.
-- The sweep fails links only. It does not fail devices or sessions.
-- The base of a scenario in `rsim-api` and `rsim-mcp` is the current or the previous snapshot. Another base is the error `snapshot_replaced`.
+- `fail-selector devices` takes a list of device names. `fail-selector links` takes two device names and selects the links between them. Neither form accepts a name pattern. Use `session-down` to fail a specific session.
+- A sweep tests link failures against a packet set. The `--device` option selects the device's links. Use `device-down` to simulate loss of the device itself.
+- The CLI can build a named scenario on an older snapshot in the [retained history](/RSIM/rsim/snapshot-management/#snapshot-retention). Select it with `--base` on `rsim scenario create` or `rsim scenario rebase`. The API and MCP can use only the current or previous snapshot held by the server. An older base returns `snapshot_replaced`.

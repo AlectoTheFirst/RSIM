@@ -1,59 +1,27 @@
-# Project references
+# Crate rules and tests
 
-## Required reading for architecture and behaviour changes
+Use the [crate index](../docs/src/content/docs/rsim/crates-and-build.md#crates) and [architecture diagrams](../docs/src/content/docs/rsim/architecture.md) to identify the affected crates. Match each file against the `paths` in the [crate rules](../.claude/rules/).
 
-Resolve the paths below from `../rsim-project/` beside the main rsim checkout. In a linked worktree, the first entry of `git worktree list --porcelain` identifies that checkout.
-
-1. Read the relevant rationale in `PROJECT_SUMMARY.md` first. Use `STATUS.md` in rsim for implementation progress.
-2. Read `BUILD_BRIEF.md` sections 2 and 3, the sections covering the change and the applicable owner decisions in section 15.
-3. Read the relevant design sections below, including decisions and open questions. Follow references across components when a change affects more than one stage.
-4. Check the requirement against the current code and tests. Identify an observable acceptance criterion before editing. Report any conflict as described in `AGENTS.md`.
-
-| Scope | Build brief sections | Related documents |
+| Area | Rules | Tests |
 |---|---|---|
-| Functions, packet sets, NAT and replies | 4 to 7 | `design/step-2-packet-set.md` |
-| VLANs and layer 2 | 18 | `design/vlan-tags.md`, `design/spanning-tree.md` |
-| Collection, storage and ingestion | 9 | `design/step-3-collect.md`, `design/vendors.md` and the relevant vendor document in `design/` |
-| Routing, convergence and RIB guard | 8 and 11 | `design/step-4-routing.md`, `design/bgp.md`, `design/rib-fib.md` |
-| Scenarios, deltas and reload | 10 | `design/step-5-what-if.md`, `design/twin-reload.md`, `design/blast-radius-summary.md` |
-| Delay, QoS and function view | 12, 16 and 17 | Check section 15 for unresolved decisions |
-| CLI, MCP, REST and terminal client | 15 | `design/step-1b-cli-mcp.md`, `design/http-api.md`, `design/rsim-tui.md` |
-| UI, data and deployment | 3 and 15 | `design/ui-design-language.md`, `design/data-layer.md`, `design/deployment.md` |
-| Verification and performance | 14 | `design/test-strategy.md`, `design/scale-plan.md`, `benchmarks.md` |
+| Collection and storage | [Collector](../.claude/rules/collect.md), [store](../.claude/rules/store.md) | [Collector replay](../crates/rsim-collect/tests/integration/replay.rs), [snapshot store](../crates/rsim-store/tests/store.rs) |
+| Packet sets and forwarding | [Core](../.claude/rules/core.md), [function contract](engineering.md#function-contract) | [Set operations](../crates/rsim-dd/tests/integration/oracle.rs), [packet sets](../crates/rsim-core/tests/integration/explicit_oracle.rs), [forwarding and replies](../crates/rsim-engine/tests/integration/forwarding.rs) |
+| Switching | [Ingestion](../.claude/rules/ingest.md), [Layer 2](engineering.md#layer-2) | [Spanning tree](../crates/rsim-ingest/tests/integration/spanning_tree.rs), [frame forwarding](../crates/rsim-engine/tests/integration/layer2.rs) |
+| Routing | [Routing](../.claude/rules/routing.md), [route and OSPF guards](../.claude/rules/guard.md) | [OSPF](../crates/rsim-routing/tests/integration/ospf.rs), [BGP convergence](../crates/rsim-routing/tests/integration/bgp_convergence.rs), [route comparison](../crates/rsim-guard/src/tests.rs) |
+| What-If | [Scenarios](../.claude/rules/scenario.md) | [CLI edits](../crates/rsim-cli/tests/integration/scenario.rs), [revisions](../crates/rsim-api/tests/integration/scenarios.rs), [forwarding after edits](../crates/rsim-ingest/tests/integration/scenario.rs) |
+| CLI, REST and MCP | [Command and response formats](../.claude/rules/contract-cli.md), [API and MCP](../.claude/rules/api.md) | [JSON schemas](../crates/rsim-cli/tests/integration/schema.rs), [HTTP](../crates/rsim-api/tests/integration/api.rs), [MCP over stdio](../crates/rsim-mcp/tests/stdio.rs) |
+| Inventory and access | [Inventory](../.claude/rules/inventory.md) | [Devices](../crates/rsim-api/tests/integration/inventory.rs), [authentication](../crates/rsim-api/tests/integration/auth.rs) |
+| Clients | [Browser](../.claude/rules/ui.md), [terminal](../.claude/rules/tui.md) | [Browser tests](../ui/test/), [terminal tests](../crates/rsim-tui/tests/integration/) |
+| Test networks | [Synthetic topologies](../.claude/rules/topologies.md) | [Test commands and benchmarks](commands.md) |
 
-Check the approval status of individual decisions. A proposal, discussion or benchmark alone does not establish a requirement. Do not read or use `archived_do_not_read_or_use/` or substitute backup copies for missing specifications.
+## Vendor changes
 
-## Work order and documentation
+Read the [ingestion rules](../.claude/rules/ingest.md) and the rules for the affected platform.
 
-- For planned work, consult `roadmap.md` and section 13 of `BUILD_BRIEF.md`. Follow the agreed sequence and the completion criteria for the relevant step.
-- For vendor commands and parsing, consult the tested behaviour in `../HST/` beside the main rsim checkout.
-- Keep public usage docs in rsim's `docs/` and README. Keep design notes, private fixtures, reports and benchmark records in rsim-project. Do not copy private content into public issues, commits or pull requests.
+- Cisco [NX-OS](../.claude/rules/ingest-nxos.md), [IOS-XE](../.claude/rules/ingest-iosxe.md) and [IOS-XR](../.claude/rules/ingest-iosxr.md)
+- [VyOS](../.claude/rules/ingest-vyos.md), [UniFi](../.claude/rules/ingest-unifi.md) and [VeloCloud](../.claude/rules/ingest-velocloud.md)
+- [Equinix Fabric](../.claude/rules/ingest-equinix.md), [Proxmox VE](../.claude/rules/ingest-pve.md) and [Infrahub](../.claude/rules/ingest-infrahub.md)
 
-## Crate rules
+Check the command or API request in the [collector](../crates/rsim-collect/src/) against the [collection fixtures](../crates/rsim-collect/tests/fixtures/). Follow the response through the [parser](../crates/rsim-ingest/src/) and its [integration tests](../crates/rsim-ingest/tests/integration/). Check the resulting routes, packets or inventory records against the [documented assumptions](../docs/src/content/docs/rsim/assumptions.md).
 
-`.claude/rules/` holds the description and the commands of each crate and of the UI. Each file has a `paths` field, and Claude Code loads the file when it reads, writes or edits a file that matches. For a question about a crate, read its rule file first.
-
-| Rule file | Content |
-|---|---|
-| `topologies.md` | `rsim-topologies` |
-| `contract-cli.md` | `rsim-contract` and `rsim-cli` |
-| `core.md` | `rsim-core` |
-| `api.md` | `rsim-api` |
-| `ui.md` | UI |
-| `tui.md` | `rsim-tui` |
-| `inventory.md` | `rsim-inventory` |
-| `store.md` | `rsim-store` |
-| `routing.md` | `rsim-routing` |
-| `guard.md` | `rsim-guard` |
-| `scenario.md` | `rsim-scenario` and the named scenarios |
-| `collect.md` | `rsim-collect` |
-| `ingest.md` | `rsim-ingest` |
-| `ingest-vyos.md` | `rsim-ingest`, VyOS |
-| `ingest-unifi.md` | `rsim-ingest`, UniFi |
-| `ingest-velocloud.md` | `rsim-ingest`, VeloCloud |
-| `ingest-equinix.md` | `rsim-ingest`, Equinix |
-| `ingest-pve.md` | `rsim-ingest`, Proxmox VE |
-| `ingest-infrahub.md` | `rsim-ingest`, Infrahub |
-| `ingest-nxos.md` | `rsim-ingest`, NX-OS |
-| `ingest-iosxr.md` | `rsim-ingest`, IOS-XR |
-| `ingest-iosxe.md` | `rsim-ingest`, IOS-XE |
+If a case is missing, add a synthetic input to the [ingestion fixtures](../crates/rsim-ingest/tests/fixtures/) or the collection fixtures. Keep device captures and credentials outside the checkout.

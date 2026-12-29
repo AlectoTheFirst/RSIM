@@ -1,105 +1,60 @@
-# Status
+# rsim support and limits
 
-`../rsim-project/BUILD_BRIEF.md` section 13 gives the steps. `../rsim-project/roadmap.md` gives the order.
+## Network state
 
-| Step | State |
+| Source | Collection and forwarding |
 |---|---|
-| 1 | Complete |
-| 1b: `rsim-topologies`, `rsim-cli` and `rsim-mcp` | Complete |
-| 2: the packet sets | Complete |
-| 3: collection, the snapshot store, ingestion and the snapshot view | Complete |
-| 4: routing, convergence and the RIB guard | Complete |
-| 5: what-if | Complete, with the items of the list "Not built" |
-| 6 to 9 | Not started |
+| [VyOS, NX-OS, IOS-XR and IOS-XE](docs/src/content/docs/rsim/collection.md#vendor-environment-keys) | The collector reads the running configuration, routes, neighbours and protocol state over SSH. It connects directly or through [jump hosts and proxies](docs/src/content/docs/rsim/remote-collection.md). |
+| [UniFi](docs/src/content/docs/rsim/collection.md#unifi-wireless-clients) | rsim maps clients to switch ports, access points and VLANs. If the client and WLAN disagree on the VLAN, rsim checks the router's neighbour table. Conflicting entries leave the VLAN unknown. |
+| [VeloCloud](docs/src/content/docs/rsim/collection.md#https-sources) | rsim traces SD-WAN traffic between branches and hubs. If the collector times out while reading a branch router's settings, rsim returns `Unknown` for the tunnel to the hub. It can still trace traffic within the branch LAN. |
+| [Equinix](crates/rsim-ingest/tests/integration/equinix_estate.rs) | Inventory maps Fabric ports and Network Edge devices to local ports and devices. A trace across a virtual circuit stops with `Unknown` if the Network Edge device at the far end has no mapping. |
+| [Proxmox VE](crates/rsim-ingest/tests/integration/pve_estate.rs) | rsim traces requests and replies between the physical switch and a guest interface through the Proxmox node's uplink and bridge. |
+| [Infrahub](docs/src/content/docs/rsim/collection.md#infrahub) | rsim connects existing devices using cable and patch panel records. Site assignments, imported or manual, group devices in Inventory and filter the topology map. |
 
-## Step 1b
+[Collection status](docs/src/content/docs/rsim/collection.md#failed-reads) lists which reads failed and when the collector last read the configuration successfully. After a failed read, rsim can identify the device from [saved records](docs/src/content/docs/rsim/assumptions.md#current-and-retained-state). If a routing, MAC or neighbour table read fails, rsim excludes the previous copy of that table from packet traces.
 
-`rsim-cli` and `rsim-mcp` load a twin and run a path query for one packet with its reply. `rsim-mcp` has the tools `list_devices`, `path_query`, `set_query` and `explain_step`. The JSON output is version 2.
+### Snapshot history
 
-## Step 2
+The collector retains snapshots for 30 days by default. Administrators can configure [retention](docs/src/content/docs/rsim/snapshot-management.md#snapshot-retention) from 1 to 3,650 days under Inventory > Collection and retention. This setting requires a PostgreSQL inventory.
 
-The packet-set engine in `rsim-dd`, `PacketSet` on `rsim-dd`, the sessions as relations, set-mode execution, the ingress resolver, JSON version 2, the set input of the query, `rsim set`, `set_query` and the set benchmark.
+The browser provides access to the current and previous snapshots.
 
-## Step 3
+| Interface | Available snapshots |
+|---|---|
+| [CLI](docs/src/content/docs/rsim/cli.md#commands) | Queries use the newest snapshot by default. The `--base` option on `rsim scenario create` and `rsim scenario rebase` selects any snapshot still in the store. |
+| [REST API](docs/src/content/docs/rsim/rest-api.md#streamable-http-mcp-and-snapshot-reload), [browser](docs/src/content/docs/rsim/browser-ui.md#snapshot-control) and [terminal](docs/src/content/docs/rsim/tui.md#tabs) | The server keeps at most two snapshots in memory. Comparisons cover table rows, query results and claims for the current and previous snapshots. |
+| [MCP](docs/src/content/docs/rsim/mcp.md#snapshot-freshness) | Scenarios can use the current or previous snapshot. The `served` field identifies the snapshot used for each query, even during a reload. |
 
-Complete:
+The browser supports search, column filters and CSV or Parquet export for [network tables](docs/src/content/docs/rsim/browser-ui.md#views). The [operation registry](crates/rsim-contract/src/registry.rs) maps CLI commands to HTTP routes and MCP tools.
 
-- the snapshot store `rsim-store` and the collector `rsim-collect` with the SSH and HTTPS transports
-- the collection and the ingestion of VyOS, UniFi, NX-OS, IOS-XR and IOS-XE, with one link join for all vendors
-- the collection and the ingestion of VeloCloud SD-WAN
-- the collection and the ingestion of the Equinix Fabric ports, circuits and Network Edge devices, with the bindings in the link join
-- the collection of Proxmox VE from its API, and the ingestion of its nodes, bridges and guest NICs with the link join of the node uplinks
-- EVPN, VXLAN and the anycast gateway on NX-OS
-- the Rust TextFSM engine `rsim-textfsm`
-- the BGP sessions, the BGP neighbour config and the claims `bgp-peers-up` and `bgp-peers-agree`
-- the collection interval of each device and the retention of the snapshot history
-- the manual collection of a device or a group
-- the snapshot view: the tables of the collected state with their join columns and the frames of each device shared between twins, the table `links` and the claim `path-mtu`, the indexes of the lookups, the export as CSV or Parquet, and the difference of a table, a query and a claim between the 2 held twins
+## Forwarding and routing
 
-## Step 4
+| Analysis | What rsim checks |
+|---|---|
+| [Packet traces](docs/src/content/docs/rsim/browser-ui.md#tcp-traces) | A trace shows ACL matches and NAT translations in both directions. rsim uses the firewall session established by the request to trace the reply. |
+| [Packet sets](docs/src/content/docs/rsim/browser-ui.md#set-traces) | One query can cover IP prefixes and port ranges. rsim groups packets by outcome. For example, a packet may reach its destination over one equal-cost path and hit an ACL on another. |
+| [Topology](docs/src/content/docs/rsim/browser-ui.md#topology-layers) | The map shows physical links, BGP sessions, OSPF adjacencies and tunnels for VXLAN, WireGuard and SD-WAN. On NX-OS, rsim models EVPN routes and anycast gateways. It does not evaluate ePBR service chains. |
+| [Routing](docs/src/content/docs/rsim/assumptions.md#how-rsim-decides) | rsim computes connected, static, OSPFv2, OSPFv3 and BGP routes on VyOS, NX-OS, IOS-XR and IOS-XE. It supports redistribution, route leaking between VRFs and EVPN import. `rib-guard` compares computed routes with the routers' routing tables. `ospf-guard` compares OSPF link-state advertisements with the collected databases. |
+| [Claims](crates/rsim-contract/src/claim.rs) | `reachable` requires delivery on every path. `isolated` requires a drop on every path. `stateful-symmetry` checks that replies reach the sender through the same stateful devices. Other checks cover unknown outcomes, MTU, link speed and duplex, BGP sessions and agreement between computed and collected routes. |
 
-Complete:
+`Deliver` means the packet reached its destination. `Drop` means a device discarded the packet. `Exit` means the packet left the modelled network. rsim cannot verify delivery beyond that point. If rsim cannot determine the outcome on a path, it reports [`Unknown` with the reason](docs/src/content/docs/rsim/assumptions.md#fail-closed-unknown-cases).
 
-- the crate `rsim-routing` with the administrative distances and the install stage with recursive next-hop resolution
-- the connected, local and static routes from the config of VyOS, NX-OS, IOS-XR and IOS-XE
-- OSPFv2 and OSPFv3 from the config: the config readers of the 4 vendors, the database builder of the twin and the shortest-path calculation
-- the collection and the readers of the OSPF databases of the 4 vendors, the reference of the database guard
-- the crate `rsim-guard`: the database guard (the table `ospf-guard`) and the route guard (the table `rib-guard`, the claim `rib-fib-agree` and the guard flag of each route lookup step)
-- the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
-- BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
-- redistribution, VRF leaking and the EVPN import
-- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/benchmarks.md`
+## What-If
 
-## Step 5
+An [unnamed scenario](docs/src/content/docs/rsim/what-if.md#scenario-kinds) simulates link failures only. Named scenarios and [private drafts](docs/src/content/docs/rsim/rest-api.md#scenarios-drafts-and-suites) combine edits in layers. rsim applies the edits in memory and leaves the snapshot unchanged.
 
-Complete:
+| Operation | Behaviour and limits |
+|---|---|
+| [Edit configuration](docs/src/content/docs/rsim/what-if.md#config) | On VyOS, NX-OS, IOS-XR and IOS-XE, a scenario can replace a configuration, merge a snippet, patch a stanza or add a device. The preview lists changed stanzas and lines rsim could not interpret. |
+| [Change routing](docs/src/content/docs/rsim/what-if.md#semantic) | Scenarios support OSPF cost changes, BGP graceful shutdown and device drains. They can inject, modify or withdraw external BGP routes. Static routes and BGP policies require configuration edits. Individual forwarding functions are read-only. |
+| [Simulate failures](docs/src/content/docs/rsim/what-if.md#limits) | `fail-selector` takes a list of device names or selects all links between two devices. It rejects sites and name patterns. `session-down` disables a BGP session or makes an OSPF interface passive. |
+| [Change links](docs/src/content/docs/rsim/what-if.md#state) | `link-add` takes two free ports in `device:interface` form. `link-override` changes the MTU at both ends. Neither edit sets latency or utilisation. |
+| [Spanning tree](docs/src/content/docs/rsim/what-if.md#spanning-tree-changes) | rsim recalculates port roles for STP, RSTP, PVST+ and Rapid PVST+. The original root and port roles must match what the switches reported. If a change requires a new MST tree, rsim returns `Unknown` for the affected paths. |
+| [Gateway elections](docs/src/content/docs/rsim/what-if.md#hsrp-and-vrrp-changes) | rsim calculates which router becomes active in each IPv4 HSRP or VRRP group. If a link failure splits a VLAN, each side can elect its own router. Scenarios cannot set the active router manually with `ha-active`. |
+| [Check a change](docs/src/content/docs/rsim/what-if.md#impact-report) | The impact report flags a regression when a guardrail assertion passes on the original snapshot and fails in the scenario. |
+| [Measure blast radius](docs/src/content/docs/rsim/what-if.md#blast-radius-and-sweep) | For the packet set specified in the query, rsim compares verdicts, paths, reasons and source records before and after the edit. The report omits changes to MTU or packet markings alone. |
+| [Sweep failures](docs/src/content/docs/rsim/what-if.md#blast-radius-and-sweep) | A sweep tests the same packet set with one or two links down at a time. It can test logical links or individual physical members. `--device` selects the device's links. Device and session failures require separate edits. Sweeps cannot run claims or suites. |
 
-- the unnamed scenario of a snapshot with the layer `link-down`, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`
-- part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE
-- part W2: the layers `merge-snippet` and `patch-stanza` on VyOS, NX-OS, IOS-XR and IOS-XE with the stack of the source layers of a device, the preview of each source layer with its impact domains, the layer `link-override` with the MTU, and the filter check of the BGP sessions, the OSPFv2 adjacencies and BFD. The layer `ha-active` is refused, because the twin holds no HA pair.
-- After a link failure, link addition or topology edit, switches flush learned transit MACs in affected bridge domains. Scenarios calculate stable roles for validated point-to-point STP, RSTP, PVST+ and Rapid PVST+ instances. A decision that needs an unsupported MST calculation or lacks proof of port eligibility gives `Unknown`. The vPC link model does not cover multi-chassis spanning tree elections.
-- part W3: the named scenarios in scenario files of a scenario folder, with layers of 1 or more edits, titles, toggles, revisions, the revert, the clone and the rebase with the layer conflict; the routes `/v1/scenarios` and the scenario twins of `rsim-api`; the scenario tools of `rsim-mcp`; the commands `rsim scenario` and the options `--scenario` and `--scenarios` of `rsim-cli`
-- part W4: the control-plane summary of a twin, the query claims `reachable`, `isolated` and `stateful-symmetry`, the guardrail suites with the command `rsim suite`, the routes `/v1/suites` and the tools `list_suites` and `run_suite`, and the impact report with the buckets confirmed, uncertain by cause and unchanged: the command `rsim impact` with its exit code as a gate, the route `/v1/twins/{twin}/impact` and the tool `impact_report`
-- part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with shared functions (including NX-OS VXLAN underlay lookups), per-prefix-group BGP reuse (`compute_on`), base host attachment preservation across uplink failures, coverage reuse, and the benchmark `cargo bench -p rsim-collect --bench delta`
-- part W6, the additive layers: the layer `link-add` with synthesized peer neighbour resolution (tagged with an explicit assumption), and `add-device` for VyOS, NX-OS, IOS-XR and IOS-XE with configured admin state, deterministic synthetic MACs, computed FIBs, and full `link-add` connectivity
-- part W6, the blast radius and the sweep: `rsim blast-radius`, `rsim sweep`, the MCP tools `blast_radius` and `sweep`, and the REST routes `POST /v1/twins/{twin}/blast-radius` and `POST /v1/twins/{twin}/sweep` with a server-side cap of 16 default / 32 max members on HTTP and HTTP-MCP
-- part W6, the semantic patch and the macros: `ospf-cost`, `bgp-graceful-shutdown`, the macro `drain-device` (OSPF cost 65535 on up non-passive interfaces plus RFC 8326 graceful shutdown on active BGP sessions), and `fail-selector devices` / `fail-selector links`
+rsim saves a new revision whenever the layers or base snapshot of a [named scenario](docs/src/content/docs/rsim/what-if.md#revisions) change. A scenario can be cloned, rebased onto another snapshot or reverted to an earlier revision. A [scenario export](docs/src/content/docs/rsim/what-if.md#scenario-files) includes one revision's layers and suite names. It omits the base snapshot and revision history.
 
-A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
-
-Not built:
-
-- the macro `fail-site`, because the twin has no sites
-- the semantic patches of a function, which are the parameter edit, the splice and the bypass
-- a semantic patch of a static route or general BGP policy attributes beyond `bgp-graceful-shutdown`
-- a selector of sessions and a selector with a name pattern in `fail-selector`
-- the latency and the utilisation of the layer `link-override`, and the attributes of the layer `link-add`
-- the scope of a blast radius from the changed stanzas of a scenario, and its MTU and marking changes
-- the sweep of the device failures and the session failures, and a sweep against a claim or a suite
-- the load of an older snapshot from the store for the base of a scenario
-
-## Other parts
-
-Complete:
-
-- the REST server `rsim-api` with the tables, the claims and the MCP tools over HTTP
-- the inventory in PostgreSQL, `rsim-inventory`
-- the sign-in of `rsim-api` and the load of a newer snapshot with no restart
-- the browser UI in `ui/`
-- the named scenarios and the guardrail suites of `rsim-api` in the inventory database or in memory, the change of the description, the suites and the name of a scenario, its removal, and the export and the import of the portable scenario `rsim_scenario_spec: 1`
-- the drafts of `rsim-api` at `/v1/drafts`: the private scenarios of each user with each edit kind, their twins, the limit of 8 drafts, the time of 24 hours after the last use, and the promotion to a shared scenario
-- the GitHub sources of `rsim-api`: the sync of the scenarios and the suites of a branch and of the scenarios of its open pull requests by webhook, by poll and on request, the rebase of these scenarios onto the held snapshot, and the tab GitHub in Settings
-- the second VLAN tag with the TPIDs
-- the container images, the compose file, the Helm chart and the CI image build
-- part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
-- part T2a of `rsim-tui`: the route `GET /v1/twins/{twin}/search`, `tables::search`, the MCP tool `search` and the command `rsim <twin> search <text>`
-- part T3 of `rsim-tui`: the history and the completion of the command line, the commands `path` and `set`, the path list, the hop list with the ladder and the reply, the step panel with the source lines, the packet replay on the hop list, and the part table of a set query
-- part T4 of `rsim-tui`: the claim catalog and the claim view on the twin, the devices and a query, the difference of a table, a query and a claim against the previous snapshot with the fade of the changed rows, and the link-down layers `down` and `up`
-- part T5 of `rsim-tui`: the topology view of a scope and of the paths of a query with their source, their ends and the neighbours of their devices, with the Braille lines on the canvas, the device cards, the links that are down in the link-down layers, the limit of 300 devices with the device field, the packet replay on the map and the move of the view with the mouse
-- part T2b of `rsim-tui`: the search view with `/` in the table list and the command `search <text>`, the table of a filter of a group, and the row of a group in its table
-- part U1 of `rsim-tui`: the tab row with the tabs Trace, Topology, Tables, Claims and Changes, the gauge row with the load and the replay progress, and the command palette
-- part U2 of `rsim-tui`: the query form of the Trace tab with the completion, the popup lists, the validation and the Recent panel, the outcome bars and the Packet panel
-- part U3 of `rsim-tui`: the device panel, the minimap and the keys of the neighbours and the hops of the topology view
-- part U4 of `rsim-tui`: the sidebar of the table groups, the row panel below the table, the bars of `summarize` and `unique`, the claim results with the evidence, and the signs of the changes
-
-The workspace manifest lists 19 crates. The build brief gives the implementation steps.
+[GitHub sync](docs/src/content/docs/rsim/rest-api.md#github-sources) imports scenarios and suites from a branch. It also imports scenarios from open pull requests targeting that branch unless `include_prs` is false.

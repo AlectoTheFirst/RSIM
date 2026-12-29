@@ -10,7 +10,7 @@ rsim compiles device configurations and operational state into a digital twin of
 
 In the [global demo](demo-global/README.md#flows), a firewall change opens TCP port 5432 from development to a production database. The connection still fails. The trace shows that rule `DEV-IN/60` admits the request and the database receives it. On the return path, rule `PROD-IN/50` drops the reply.
 
-[Documentation](https://alectothefirst.github.io/RSIM/) | [How rsim works](https://alectothefirst.github.io/RSIM/rsim/overview/) | [Releases](https://github.com/AlectoTheFirst/RSIM/releases)
+[Documentation](https://alectothefirst.github.io/RSIM/) | [How rsim works](https://alectothefirst.github.io/RSIM/rsim/overview/) | [Support and limits](STATUS.md) | [Releases](https://github.com/AlectoTheFirst/RSIM/releases)
 
 ## Capabilities
 

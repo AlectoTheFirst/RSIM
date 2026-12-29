@@ -7,20 +7,20 @@ rsim compiles collected snapshots into immutable Rust network functions, compute
 - Check `git status -sb` and the current revision. Preserve unrelated changes. For a review, identify the exact revision and keep the checkout unchanged.
 - Read the matching files under `.claude/rules/` before working on a crate. For a vendor, read both `ingest.md` and its `ingest-<vendor>.md`. Match the `paths` in each file.
 - Open the relevant guide below for the task. Paths in the guides are relative to the repository root.
-- Consult `STATUS.md` when a task depends on milestones and `README.md` when it depends on public behaviour. Check claims against the implementation.
+- Use the [README](README.md) for examples and the [user guides](docs/src/content/docs/rsim/) for documented behaviour.
 
 | Task | Guide |
 |---|---|
 | Code changes, reviews, tests, dependencies and API contracts | [.agent-guides/engineering.md](.agent-guides/engineering.md) |
 | Commands, fixtures, benchmarks, UI and deployment | [.agent-guides/commands.md](.agent-guides/commands.md) |
 | Product text, comments, docs, commits and review responses | [.agent-guides/writing.md](.agent-guides/writing.md) |
-| Crate index, spec locations, work order and open decisions | [.agent-guides/project.md](.agent-guides/project.md) |
+| Crate rules, test cases and vendor fixtures | [.agent-guides/project.md](.agent-guides/project.md) |
 
 ## Before changing architecture or behaviour
 
-- Follow the [project reading guide](.agent-guides/project.md). Read the relevant requirements and approved decisions in the sibling `../rsim-project/` repository before editing. In a linked worktree, resolve that path from the main checkout.
-- Compare the intended behaviour with the implementation and tests. Report conflicts with the document section, code location and effect on users. Follow an explicit owner decision when it resolves the conflict.
-- If a required document is missing or a decision remains open, continue independent work. Pause only the affected change and ask the owner for the missing requirement or decision. Keep private design text out of public changes.
+- Use the task and any linked issue to identify the expected result. Find a test that exercises the affected behaviour or describe the input and result for a new test.
+- Compare the documented behaviour with the code and tests. If they disagree, report the relevant section, code location and effect on users.
+- If two interpretations of the task would give users different results, ask the maintainer which result to expect. Continue independent work.
 
 ## Build location and disk
 

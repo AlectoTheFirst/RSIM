@@ -1,8 +1,8 @@
 # Writing for rsim
 
-## Code comments
+## Public material
 
-A comment or a docstring describes the code that it belongs to. Do not write design text, reasons for a decision, build step numbers or section numbers of the specs in the code. Design text goes in `../rsim-project/design/`.
+Keep internal engineering decisions and design notes out of public files, issues and pull requests.
 
 ## Current information only
 
@@ -15,7 +15,7 @@ Apply these rules to all project text, including the following items.
 - the product text: a label, a button, a column head, a section head, a placeholder, a hint, a note, a `title`, an `aria-label`, an option of a select, an empty state
 - the API text: a problem title and detail, a description of a table, a column, a claim, an operation, an argument or a field, an OpenAPI or MCP text, a CLI help text and error
 - the reason text of the engine and the evidence text of a claim
-- the README, `STATUS.md`, the docs, the specs in `../rsim-project/`, the code comments, the docstrings and the test names
+- the README, user and contributor guides, code comments, docstrings and test names
 - the commit messages, the pull request texts, the review comments and the answers to the owner
 
 Use the examples to judge the whole sentence. Keep accurate wording when it already reads clearly.
@@ -56,7 +56,7 @@ Write full, plain sentences: a subject, a verb and an object, with articles. One
 - No key hints, tips, onboarding text or legends that explain the controls.
 - Sentence case, present tense.
 
-### Docs, design notes, STATUS.md and the README
+### Documentation and the README
 
 - State the current design and the current facts only. No plan written as a fact.
 - No introduction, no overview that restates the headings, no closing summary, no sales section, no next steps that nobody asked for.
