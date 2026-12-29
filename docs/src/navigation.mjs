@@ -4,6 +4,7 @@ export const sections = [
   {
     label: 'Using rsim',
     items: [
+      { label: 'Feature support by platform', slug: 'rsim/feature-support' },
       { label: 'Browser UI', slug: 'rsim/browser-ui' },
       { label: 'CLI', slug: 'rsim/cli' },
       { label: 'Terminal UI', slug: 'rsim/tui' },

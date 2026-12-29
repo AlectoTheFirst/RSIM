@@ -31,6 +31,34 @@ A failed read retains the previous observation for history and device identity. 
 
 Route coverage is per VRF and address family. An explicit empty table has no selected route. A missing IOS XE or IOS XR table has a reason in `fib` and contributes no row to `routes`. A successful IPv6 read remains usable when IPv4 fails. VyOS main tables and NX-OS IPv4 can use configured connected and static routes where the profile establishes them. A dynamic default needs an observation in the same family. A configured default alone cannot prove an external handoff.
 
+## Routing between VRFs
+
+On NX-OS, IOS-XE and IOS-XR, rsim compares the route targets that a VRF exports with those that another VRF imports. For example, if both use `65000:10`, a selected route can enter the importing VRF. Forwarding still requires a usable next hop. The calculation does not cover every import policy. A separate set of IPv6 route targets can leave IPv6 routes unresolved.
+
+On VyOS, rsim can collect BGP sessions in named VRFs. Packet lookups use the default VRF. A packet entering a named VRF returns `Unknown` at route lookup. A policy route that selects a numbered table in the default VRF can still forward traffic.
+
+Redistribution into BGP uses installed routes. For example, a static route with an unresolved next hop cannot supply a working path through redistribution.
+
+On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To forward a flooded frame, rsim uses the VNI’s ingress replication list or the collected multicast routes. A known unicast destination alone cannot establish the path for a broadcast.
+
+## Policy and QoS
+
+On VyOS, policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. On NX-OS, rsim does not evaluate `service-policy type pbr` or `service-policy type epbr` on an interface. Affected traffic returns `Unknown` instead of following an assumed service chain.
+
+An ACL can match the packet’s existing DSCP value. If rsim cannot evaluate a marking policy, the trace identifies the policy and the resulting marking is unknown. A later rule that depends on the marking can change the verdict to `Unknown`. If a policer could drop the packet and rsim cannot evaluate it, the trace returns `Unknown` at the policer.
+
+A rule can match a GRE packet by IP protocol 47. This match applies to the outer packet. rsim does not encapsulate and decapsulate traffic through a GRE tunnel from a collected configuration.
+
+## VeloCloud hub selection
+
+When a business policy directs traffic to a hub cluster, rsim checks the branch’s SD-WAN peers for live paths to each hub. If the collector could not read the peers, the HA setting in Inventory determines which hubs rsim tries.
+
+| HA setting | Result without peer records |
+|---|---|
+| `none` (default) | The trace returns `Unknown` for traffic to the cluster. |
+| `all` | rsim considers every hub in the cluster. |
+| `one` | rsim assumes the first hub in order of logical ID and records the assumption in the trace. |
+
 ## Documented vendor rules
 
 The [VeloCloud 7.0.1 firewall guide](https://www.arista.com/en/admin-guide-vc-7-0-1/sd-wan-7-0-1-firewall-overview) distinguishes transit from traffic addressed to an edge. A plain datagram addressed to the edge reaches its network stack even when an unrelated port forward exists. Delivery to that stack makes no claim that an application replied. Edge Access still controls SSH, the web UI, ICMP echo and SNMP. A matching inbound translation uses the destination in the rule. An unmatched packet to an alternate translation address cannot use a local service.

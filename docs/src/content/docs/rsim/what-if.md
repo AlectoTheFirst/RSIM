@@ -62,7 +62,7 @@ A drain leaves links, active BGP sessions, connected routes and static routes av
 
 ### Config
 
-The config edits apply to the section `config` of a VyOS, NX-OS, IOS-XR or IOS-XE device, in the order of the layers.
+rsim applies edits to the `config` section of a VyOS, NX-OS, IOS-XR or IOS-XE device in layer order. To change a static route or a BGP policy, edit the device configuration. Individual forwarding functions are read-only.
 
 | `kind` | Fields | Result |
 |---|---|---|
@@ -175,7 +175,9 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to vary unspecified fields. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
 
-The blast radius compares the same packet set before and after the scenario. It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
+The blast radius compares the same packet set before and after the scenario. The report omits changes to MTU or packet markings alone.
+
+It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
 
 A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
@@ -237,5 +239,5 @@ A next hop on a link of a `link-add` layer with no collected ARP row resolves th
 - rsim refuses `fail-site` and `ha-active`. [Imported sites](/RSIM/rsim/collection/#infrahub) group devices in Inventory. They do not define failure targets. Select the affected devices or links explicitly.
 - `link-override` sets only the MTU, and `link-add` takes no attributes.
 - `fail-selector devices` takes a list of device names. `fail-selector links` takes two device names and selects the links between them. Neither form accepts a name pattern. Use `session-down` to fail a specific session.
-- A sweep tests link failures against a packet set. The `--device` option selects the device's links. Use `device-down` to simulate loss of the device itself.
+- A sweep tests link failures against a packet set. It cannot run claims or suites. The `--device` option selects the device's links. Use `device-down` to simulate loss of the device itself.
 - The CLI can build a named scenario on an older snapshot in the [retained history](/RSIM/rsim/snapshot-management/#snapshot-retention). Select it with `--base` on `rsim scenario create` or `rsim scenario rebase`. The API and MCP can use only the current or previous snapshot held by the server. An older base returns `snapshot_replaced`.

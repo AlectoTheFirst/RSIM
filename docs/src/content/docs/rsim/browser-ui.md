@@ -21,6 +21,8 @@ The top bar also holds the snapshot control, the 6 views, the Preferences menu (
 
 ## Snapshot control
 
+The browser provides access to the current and previous snapshots.
+
 In Live mode the URL has no parameter `twin`. The page shows the newest built snapshot of the store and follows each new snapshot. In Pinned mode the URL has `twin=snapshot-YYYY-MM-DD-HHMMSS`, and the page stays on that snapshot.
 
 A live refresh keeps the open trace on its original snapshot. Select "Run on latest" to repeat the submitted query on the newer snapshot. "Show in topology" opens the snapshot of the answer.
@@ -36,7 +38,7 @@ The control shows the UTC time of the snapshot and one state.
 | `build failed` | Live mode, and the newest snapshot of the store does not build |
 | `HEAD not read` | Live mode, and the server cannot read the `HEAD` of the store |
 
-The menu of the control sets the mode, selects the newest built snapshot or the snapshot before it, and shows the number of changed and removed devices of the newest built snapshot, the snapshot that builds and the detail of a reload error. When the server drops a pinned snapshot, the page goes to Live mode.
+Use the snapshot menu to switch modes or select a snapshot. The menu shows how many devices changed or disappeared, which snapshot is building and why a reload failed. When the server drops a pinned snapshot, the page goes to Live mode.
 
 The page reads the state of the store each 30 s, and each 2 s while a snapshot builds and for 60 s after "Collect now". A hidden browser tab reads no state, and reads it at once when it becomes visible.
 
