@@ -42,12 +42,12 @@ fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
 }
 
 fn seed(folder: &Path, generated: Option<&combined::Estate>, global: bool) {
-    let name = if global { "demo-global" } else { "demo" };
+    let name = if global { "global" } else { "enterprise" };
     let demo = std::env::var_os("RSIM_DELTA_DEMO")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
+                .join("../../demos")
                 .join(name)
         });
     let keys = rsim_test_support::fixture_store::keys(folder);

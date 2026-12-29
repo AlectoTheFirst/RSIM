@@ -47,8 +47,8 @@ VOLUME /data
 
 FROM runtime AS rsim-collect
 COPY --from=build /out/bin/rsim-collect /usr/local/bin/
-COPY demo/ /usr/share/rsim/demo/
-COPY demo-global/ /usr/share/rsim/demo-global/
+COPY demos/enterprise/ /usr/share/rsim/demo/
+COPY demos/global/ /usr/share/rsim/demo-global/
 ENTRYPOINT ["/usr/local/bin/rsim-collect"]
 CMD ["--env", "/run/rsim/collect.env", "--data", "/data", "run", "--repeat"]
 

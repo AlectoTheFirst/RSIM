@@ -8,7 +8,7 @@
 
 rsim compiles device configurations and operational state into a digital twin of a multi-vendor network. Its Rust engine traces packets and replies through the network as collected, then recalculates forwarding after a proposed change. Simulations run entirely in memory without sending test traffic to live devices.
 
-In the [global demo](demo-global/README.md#flows), a firewall change opens TCP port 5432 from development to a production database. The connection still fails. The trace shows that rule `DEV-IN/60` admits the request and the database receives it. On the return path, rule `PROD-IN/50` drops the reply.
+In the [global demo](demos/global/README.md#flows), a [firewall change](demos/global/cycle-2/ams-fw1/config.txt#L137-L154) opens TCP port 5432 from development to a production database. The connection still fails. The trace shows that rule `DEV-IN/60` admits the request and the database receives it. On the return path, rule `PROD-IN/50` drops the reply.
 
 [Documentation](https://alectothefirst.github.io/RSIM/) | [How rsim works](https://alectothefirst.github.io/RSIM/rsim/overview/) | [Feature support by platform](https://alectothefirst.github.io/RSIM/rsim/feature-support/) | [Releases](https://github.com/AlectoTheFirst/RSIM/releases)
 
@@ -28,14 +28,14 @@ A trace can end in `Deliver`, `Drop`, `Exit` or `Unknown`. An `Exit` identifies 
 
 ## Explore the demo network
 
-The [demo](demo/) contains three collection cycles from 40 simulated devices across Frankfurt and Paris. It includes a campus, a VXLAN EVPN fabric and two WAN routers at each site. No device credentials or database are required.
+The [enterprise demo](demos/README.md) contains three collection cycles from 40 simulated devices across Frankfurt and Paris. It includes a campus, a VXLAN EVPN fabric and two WAN routers at each site. No device credentials or database are required.
 
 From the repository root, use Rust 1.99 or later. Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset so the demo uses its own keys. Keep the same shell open for the examples.
 
 ```sh
 data="$(mktemp -d)/rsim"
 cargo run --locked -p rsim-collect -- --data "$data" init-keys
-cargo run --locked -p rsim-collect -- --data "$data" seed --demo demo
+cargo run --locked -p rsim-collect -- --data "$data" seed --demo demos/enterprise
 ```
 
 ### Test a WAN failure

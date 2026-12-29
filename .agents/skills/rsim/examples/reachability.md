@@ -1,6 +1,6 @@
 # A blocked database reply
 
-Use a store seeded from `demo-global`, cycle 3. Check TCP 5432 from the DEV host to the PROD database. Call `path_query`.
+Use cycle 3 of the global demo (`demos/global`). Check TCP 5432 from the DEV host to the PROD database. Call `path_query`.
 
 ```json
 {"topology":"store","source.ip":"10.32.10.11","source.port":40000,"destination.ip":"10.16.30.11","destination.port":5432,"network.transport":"tcp","form":"steps"}

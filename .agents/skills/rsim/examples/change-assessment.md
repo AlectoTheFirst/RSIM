@@ -1,6 +1,6 @@
 # A WAN link failure
 
-Use a store seeded from `demo`, cycle 3. Trace the Paris workstation's HTTPS request to the Frankfurt web shop with `path_query`.
+Use cycle 3 of the Frankfurt and Paris demo (`demos/enterprise`). Trace the Paris workstation's HTTPS request to the Frankfurt web shop with `path_query`.
 
 ```json
 {"topology":"store","source.ip":"10.22.110.21","source.port":40000,"destination.ip":"10.11.10.11","destination.port":443,"network.transport":"tcp","form":"steps"}

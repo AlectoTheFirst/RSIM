@@ -153,25 +153,25 @@ If a device stays unassigned, check the import notes for ambiguous matches. An i
 
 ## Demo estate
 
-The demo estate has 40 synthetic Cisco devices across Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. The `demo/` folder holds command replies for 3 cycles.
+The enterprise demo has 40 synthetic Cisco devices across Frankfurt and Paris. Each site has an NX-OS data centre fabric with EVPN, VXLAN and vPC, an IOS-XE campus, 2 IOS-XR WAN routers and an IOS-XE internet edge. The `demos/enterprise/` folder holds command replies for 3 cycles.
 
 From the repository root, seed a new store with the included replies. The collector uses no network connections. Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset to use separate keys for the demo.
 
 ```sh
 data="$(mktemp -d)/rsim"
 rsim-collect --data "$data" init-keys
-rsim-collect --data "$data" seed --demo demo
+rsim-collect --data "$data" seed --demo demos/enterprise
 ```
 
 If a snapshot already exists, `seed` refuses to write. With `--if-empty` it skips the write and succeeds.
 
-The generator lives in `crates/rsim-collect/examples/demo_enterprise/`. Run `cargo test --locked -p rsim-collect --test integration demo::` to compare the checked-in demo estates with the generator output.
+The collector reads `devices.txt` and replays the command replies listed in each device's `commands.txt`. The first cycle supplies all the files. Each subsequent cycle replaces only the files that changed.
 
-The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `demo-global/README.md` describes the topology and how to generate a separate copy. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
+The global demo estate in `demos/global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `demos/global/README.md` describes the topology and how to generate a separate copy. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
 
 ### Global demo size
 
-Use `global --endpoints` to generate three collection cycles in a new directory. Its parent must exist. The generator rejects other counts and existing destinations. The count includes the 56 named hosts in the global demo. Without this option, both demo commands keep their fixed sizes. The example uses a new store with its own snapshot keys.
+Use `global --endpoints` to generate three collection cycles in a new directory. Its parent must exist. The generator rejects other counts and existing destinations. The count includes the 56 named hosts in the global demo. The `demo_enterprise` generator writes the fixed enterprise or global network when the endpoint count is omitted. The example uses a new store with its own snapshot keys.
 
 ```sh
 cargo run --release --locked -p rsim-collect --example demo_enterprise -- ../demo-10000 global --endpoints 10000

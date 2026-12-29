@@ -14,7 +14,7 @@ Compare the results with the [WAN failure example](../../.agents/skills/rsim/exa
 
 ## Global demo
 
-Seed the [global demo store](../../demo-global/README.md).
+Seed the [global demo store](../../demos/global/README.md).
 
 - Why does the TCP handshake from `10.32.10.11:40000` to `10.16.30.11:5432` fail? Identify the rule for each direction.
 - Which addresses in `10.32.10.0/24` have the same result with those ports? Separate any addresses for which rsim cannot decide.

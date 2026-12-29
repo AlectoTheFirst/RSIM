@@ -1,6 +1,5 @@
-//! The demo estate: the committed folder `demo/` is the output of the
-//! generator, the seed writes its cycles into a new store, and the twin of
-//! the newest snapshot answers the planned path queries between the sites.
+//! Compare both networks under `demos/` with the generator output.
+//! Seed each store and check paths between sites on the newest snapshot.
 
 #[path = "../../examples/demo_enterprise/mod.rs"]
 mod demo_enterprise;
@@ -19,7 +18,7 @@ use rsim_store::{Keys, Store};
 
 /// The committed demo folder.
 fn committed() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/enterprise")
 }
 
 /// The files below a folder, by their path in the folder.
@@ -55,7 +54,7 @@ fn the_committed_demo_folder_is_the_output_of_the_generator() {
         .collect();
     assert!(
         missing.is_empty() && extra.is_empty() && changed.is_empty(),
-        "demo/ is not current; run `cargo run -p rsim-collect --example demo_enterprise -- demo`. \
+        "Regenerate demos/enterprise with `cargo run --locked -p rsim-collect --example demo_enterprise -- demos/enterprise`. \
          missing {missing:?}, extra {extra:?}, changed {changed:?}"
     );
 }
@@ -509,7 +508,7 @@ async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_b
 
 /// The committed folder of the global estate.
 fn committed_global() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo-global")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/global")
 }
 
 #[test]
@@ -528,7 +527,7 @@ fn the_committed_global_folder_is_the_output_of_the_generator() {
         .collect();
     assert!(
         missing.is_empty() && extra.is_empty() && changed.is_empty(),
-        "demo-global/ is not current; run `cargo run -p rsim-collect --example demo_enterprise -- demo-global global`. \
+        "Regenerate demos/global with `cargo run --locked -p rsim-collect --example demo_enterprise -- demos/global global`. \
          missing {missing:?}, extra {extra:?}, changed {changed:?}"
     );
 }

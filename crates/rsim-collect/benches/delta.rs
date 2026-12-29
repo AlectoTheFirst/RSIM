@@ -93,7 +93,7 @@ fn main() {
     // `cargo bench` passes `--bench`; there are no options to parse.
     let demo = std::env::var_os("RSIM_DELTA_DEMO")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo"));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/enterprise"));
     let started = Instant::now();
     let tmp = tempfile::tempdir().expect("a temporary folder");
     let (hash, wrap) = (random(), random());

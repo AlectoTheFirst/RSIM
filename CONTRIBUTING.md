@@ -14,7 +14,7 @@ Paths start at the repository root. `*` matches part of a filename and `**` incl
 
 | Guide | Paths | Tests |
 |---|---|---|
-| [Collection](docs/contributing/components/collection.md) | `crates/rsim-collect/**`, `demo/**`, `demo-global/**` | [Replay](crates/rsim-collect/tests/integration/replay.rs), [demo](crates/rsim-collect/tests/integration/demo.rs) |
+| [Collection](docs/contributing/components/collection.md) | `crates/rsim-collect/**`, `demos/**` | [Replay](crates/rsim-collect/tests/integration/replay.rs), [demo](crates/rsim-collect/tests/integration/demo.rs) |
 | [Snapshot storage](docs/contributing/components/storage.md) | `crates/rsim-store/**` | [Store](crates/rsim-store/tests/store.rs) |
 | [Ingestion](docs/contributing/components/ingestion.md) | `crates/rsim-ingest/**` | [Joined devices](crates/rsim-ingest/tests/integration/estate.rs), [links](crates/rsim-ingest/tests/integration/links.rs) |
 | [TextFSM](docs/contributing/components/textfsm.md) | `crates/rsim-textfsm/**` | [Conformance](crates/rsim-textfsm/tests/integration/conformance.rs) |

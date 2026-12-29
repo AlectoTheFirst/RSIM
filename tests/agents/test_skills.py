@@ -120,7 +120,7 @@ class Demo(unittest.TestCase):
     def test_wan_failure(self):
         baseline, failure = requests("change-assessment")
         self.assertEqual(failure, {**baseline, "down": ["fra-wan2:TenGigE0/0/0/0"]})
-        before, after = self.query("demo", [("path_query", baseline), ("path_query", failure)])
+        before, after = self.query("demos/enterprise", [("path_query", baseline), ("path_query", failure)])
         for response in (before, after):
             self.check_path(response["answer"], "deliver")
         for branch in after["answer"]["branches"]:
@@ -130,7 +130,7 @@ class Demo(unittest.TestCase):
     def test_database_reply(self):
         path, subnet = requests("reachability")
         devices, = requests("failed-collection")
-        inventory, flow, group = self.query("demo-global", [
+        inventory, flow, group = self.query("demos/global", [
             ("list_devices", devices), ("path_query", path), ("set_query", subnet)
         ])
         self.assertTrue(inventory["devices"])

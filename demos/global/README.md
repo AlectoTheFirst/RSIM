@@ -2,15 +2,15 @@
 
 Valdris Logistics is a fictional freight company with a head office in London and data centres in Amsterdam and Ashburn. It has regional offices in Singapore and São Paulo and 4 branches.
 
-The estate has 43 devices in 3 collection cycles. From the repository root, seed a new store with the included snapshots. Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset to create separate [snapshot keys](https://alectothefirst.github.io/RSIM/rsim/deployment/#snapshot-keys) for the demo.
+The estate has 43 devices in 3 collection cycles. From the repository root, seed a new store with the [recorded command replies](../README.md#how-rsim-reads-the-files). Leave `RSIM_STORE_ENVELOPE` and `RSIM_STORE_PRIVATE_KEY` unset to create separate [snapshot keys](https://alectothefirst.github.io/RSIM/rsim/deployment/#snapshot-keys) for the demo.
 
 ```sh
 data="$(mktemp -d)/rsim-global"
 rsim-collect --data "$data" init-keys
-rsim-collect --data "$data" seed --demo demo-global
+rsim-collect --data "$data" seed --demo demos/global
 ```
 
-The seed reads the files in `demo-global/`. To generate another copy of the input files, choose a new destination outside the repository.
+To generate another copy of the input files, choose a new destination outside the repository.
 
 ```sh
 cargo run --locked -p rsim-collect --example demo_enterprise -- ../demo-global-copy global
@@ -160,7 +160,7 @@ The demo test runs these path queries on the snapshot of cycle 3.
 | PROD to internet 198.51.100.80, TCP 443 | Unknown at the internet edge |
 | London to cloud 10.200.1.10, TCP 443 | Unknown at the border leaf |
 
-The change of cycle 2 opens DEV to the PROD database in one direction only. `PROD-IN` has no rule for the reply, so the reply drops.
+In cycle 2, [`DEV-IN/60`](cycle-2/ams-fw1/config.txt#L151) permits the request to the database. [`PROD-IN/50`](cycle-2/ams-fw1/config.txt#L142) drops the reply.
 
 In cycle 3, `ams-edge1` has no provider link, no static default route and no session to ISP A. The default route of Amsterdam comes from `ams-edge2`.
 
