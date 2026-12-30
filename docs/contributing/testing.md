@@ -44,9 +44,14 @@ Run timing and heap accounting in separate processes. For example, run the scale
 | Ingress, rendering and region comparisons | `cargo bench --locked -p rsim-cli --features test-fixtures --bench ingress --bench regions` |
 | Floods, alternatives and reply state | `cargo bench --locked -p rsim-engine --bench admission --bench flow_state` |
 | Ordered edits and shared scenario builds | `cargo bench --locked -p rsim-ingest --features routing-metrics --bench seed_edits --bench scenario_sweep` |
-| Route components and solver work | `cargo bench --locked -p rsim-routing --bench routing --bench ospf_area` |
+| Shared and per-VRF BGP masks | `cargo bench --locked -p rsim-ingest --bench component_masks` |
+| OSPF areas and the EVPN fabric | `cargo bench --locked -p rsim-routing --bench routing --bench ospf_area` |
+| Sparse withdrawals and held calculations | `RSIM_ROUTING_CASE=withdrawal cargo bench --locked -p rsim-routing --features bgp-metrics --bench routing` |
+| Uncertainty propagation in recursive chains | `RSIM_ROUTING_CASE=closure cargo bench --locked -p rsim-routing --features bgp-metrics --bench routing` |
 | First and repeated changes | `cargo bench --locked -p rsim-collect --features delta-routing --bench delta` |
 | Retained revisions and serialized bytes | `cargo bench --locked -p rsim-scenario --bench history` |
+
+Use `RSIM_ROUTING_COUNT=0` for routing timings and `RSIM_MASK_COUNT=1` for mask allocations. Increase `RSIM_ROUTING_ROWS` to vary the number of prefixes in the withdrawal or chain. For the enterprise WAN withdrawal, set `RSIM_DELTA_WAN=1` and `RSIM_DELTA_COUNT=0`. Add `RSIM_ROUTING_PHASES=1` to a separate timing run for the phase split and the decisions on four high-transfer WAN prefixes.
 
 For HTTP contention, build the API and collector with the same profile. The [request runner](../../crates/rsim-api/benches/requests.py) creates a disposable enterprise store, binds to loopback and compares every compact result with the first complete answer. Each wave also requests metadata. Compare handler time with end-to-end time at the same concurrency. The difference includes transport and client scheduling.
 
