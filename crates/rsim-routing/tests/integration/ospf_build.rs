@@ -3059,6 +3059,65 @@ fn an_ospfv3_change_gives_the_routes_of_the_build_of_the_changed_configs() {
     assert!(delta.route(segment_a).is_some_and(|r| r.unknown.is_some()));
 }
 
+// The database edits have less evidence than a configuration build.
+// Require a specific reason for any wider scope than the named prefixes.
+#[derive(Default)]
+struct V3Scope {
+    prefixes: Vec<Prefix>,
+    areas: Vec<AreaId>,
+    unknown_area_type: bool,
+    summaries: bool,
+    externals: bool,
+}
+
+impl V3Scope {
+    fn area_move(remote: bool, external: bool) -> Self {
+        Self {
+            unknown_area_type: remote,
+            summaries: true,
+            externals: remote || external,
+            ..Self::default()
+        }
+    }
+
+    fn check(&self, delta: &Calculation, full: &Calculation) -> Result<(), String> {
+        sound(delta, full)?;
+        for gap in &delta.gaps {
+            let allowed = match &gap.reach {
+                GapReach::Prefixes(ps) => ps.iter().all(|p| self.prefixes.contains(p)),
+                GapReach::InterArea => self.summaries,
+                GapReach::External => self.externals,
+                GapReach::FromCost(0) => gap.area.is_some_and(|a| self.areas.contains(&a)),
+                GapReach::All => {
+                    self.unknown_area_type
+                        && gap.area == Some(AREA1)
+                        && gap.lsa_type == LsaType::Router
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!("unexpected gap {gap:?}"));
+            }
+        }
+        for r in &full.routes {
+            if self.prefixes.contains(&r.prefix)
+                || self.unknown_area_type
+                || !self.areas.is_empty()
+                || (self.summaries && r.path_type != PathType::IntraArea)
+            {
+                continue;
+            }
+            if !delta
+                .route(r.prefix)
+                .is_some_and(|route| route.unknown.is_none())
+            {
+                return Err(format!("{} lost a known route", r.prefix));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The routes of `delta` that are known are the routes of `full`, and each
 /// prefix of `full` with no route in `delta` has a gap in `delta`.
 fn sound(delta: &Calculation, full: &Calculation) -> Result<(), String> {
@@ -3194,11 +3253,93 @@ fn an_ospfv3_change_of_a_prefix_an_area_or_an_adjacency_is_the_build_or_a_gap() 
             checked += 1;
             let delta = compute(&changed, ip(rid), &profile);
             let full = compute(db(edited, device, Version::V3), ip(rid), &profile);
-            if let Err(e) = sound(&delta, &full) {
+
+            let scope = match *name {
+                "transit interface with a secondary prefix in another area" => V3Scope {
+                    areas: if matches!(device, "r2" | "r5") {
+                        vec![BACKBONE, AREA1]
+                    } else {
+                        vec![]
+                    },
+                    ..V3Scope::area_move(true, true)
+                },
+                "interface into an area with other routers" => V3Scope {
+                    areas: vec![BACKBONE],
+                    ..V3Scope::area_move(false, false)
+                },
+                "cost of an interface whose prefix is on a second interface" => V3Scope {
+                    prefixes: vec![pfx("2001:db8:12::/64")],
+                    areas: if matches!(device, "r1" | "r2") {
+                        vec![]
+                    } else {
+                        vec![BACKBONE]
+                    },
+                    ..V3Scope::default()
+                },
+                "loopback into a normal area" => V3Scope::area_move(device != "r1", false),
+                "loopback into a stub area" | "loopback into an NSSA" => {
+                    V3Scope::area_move(device != "r1", true)
+                }
+                _ => V3Scope::default(),
+            };
+            if let Err(e) = scope.check(&delta, &full) {
                 panic!("{name} at {device}: {e}\n{:#?}", delta.gaps);
             }
         }
         assert!(checked > 0, "{name} changes no database");
+    }
+}
+
+#[test]
+fn an_area_move_and_a_withdrawal_keep_other_ospfv3_prefixes_known() {
+    let base = v3_delta_twin_with(|_, _| {}, normal_area1("r1"));
+    let edited = v3_delta_twin_with(
+        |device, iface| {
+            if device == "r1" && iface.name == "lo0" {
+                iface.area = AREA1;
+            }
+            if (device == "r2" && iface.name == "eth1") || (device == "r3" && iface.name == "eth0")
+            {
+                iface.passive = true;
+            }
+        },
+        normal_area1("r1"),
+    );
+    let moved = pfx("2001:db8:ffff::1/128");
+    let control = pfx("2001:db8:ffff::5/128");
+    let profile = OspfProfile::of(Platform::Iosxe);
+    let scope = V3Scope {
+        prefixes: vec![moved],
+        ..V3Scope::area_move(false, false)
+    };
+    for (device, rid) in V3_DEVICES {
+        let mut before = db(&base, device, Version::V3).clone();
+        // Supply the target area type even to remote routers. Its absence
+        // would independently justify a gap for every route.
+        before.area_types.insert(AREA1, AreaType::Normal);
+        let (down, touched) = before.without_adjacency(ip("203.0.113.2"), ip("203.0.113.3"));
+        assert!(touched);
+        let (after, touched) =
+            down.with_v3_interface_in_area(ip("203.0.113.1"), 3, Some(&[moved]), AREA1);
+        assert!(touched);
+        let mut delta = compute(&after, ip(rid), &profile);
+        let full = compute(db(&edited, device, Version::V3), ip(rid), &profile);
+        scope.check(&delta, &full).unwrap();
+        if device != "r5" {
+            assert!(delta.route(control).unwrap().unknown.is_none());
+            let mut gap = delta.gaps.first().unwrap().clone();
+            gap.reach = GapReach::Prefixes(vec![moved, control]);
+            delta.gaps.push(gap);
+            assert!(scope.check(&delta, &full).is_err());
+            delta.gaps.pop();
+            delta
+                .routes
+                .iter_mut()
+                .find(|r| r.prefix == control)
+                .unwrap()
+                .unknown = Some("unrelated gap".into());
+            assert!(scope.check(&delta, &full).is_err());
+        }
     }
 }
 
@@ -3280,7 +3421,17 @@ fn an_ospfv3_move_of_an_interface_whose_prefixes_are_all_on_another_interface_is
             assert!(touched, "the move of the {name} alters nothing at {device}");
             let delta = compute(&changed, ip(rid), &profile);
             let full = compute(db(edited, device, Version::V3), ip(rid), &profile);
-            if let Err(e) = sound(&delta, &full) {
+
+            let (origin, prefixes) = if *name == "stub interface" {
+                ("r2", stub_prefixes.to_vec())
+            } else {
+                ("r1", loopback_prefixes.to_vec())
+            };
+            let scope = V3Scope {
+                prefixes,
+                ..V3Scope::area_move(device != origin, false)
+            };
+            if let Err(e) = scope.check(&delta, &full) {
                 panic!("{name} at {device}: {e}\n{:#?}", delta.gaps);
             }
         }
@@ -3335,7 +3486,12 @@ fn an_ospfv3_move_of_a_loopback_of_another_router_with_no_known_prefixes_is_a_ga
         assert!(touched, "the move alters nothing at {device}");
         let delta = compute(&changed, ip(rid), &profile);
         let full = compute(db(&edited, device, Version::V3), ip(rid), &profile);
-        if let Err(e) = sound(&delta, &full) {
+
+        let scope = V3Scope {
+            areas: vec![BACKBONE, AREA1],
+            ..V3Scope::area_move(true, true)
+        };
+        if let Err(e) = scope.check(&delta, &full) {
             panic!("at {device}: {e}\n{:#?}", delta.gaps);
         }
     }
