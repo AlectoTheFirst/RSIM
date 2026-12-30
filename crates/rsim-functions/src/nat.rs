@@ -532,7 +532,8 @@ fn nat_apply(
                         *i += start;
                     }
                 }
-                let key = format!("{what} rule {rule} group {}", out.len());
+                let key: std::sync::Arc<str> =
+                    format!("{what} rule {rule} group {}", out.len()).into();
                 for (index, action, decided_by, label) in [
                     (0, *action, vec![RuleRef::Rule(*rule)], "matches"),
                     (1, other, decided_by, "does not match"),

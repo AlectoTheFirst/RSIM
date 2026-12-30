@@ -372,6 +372,12 @@ impl AsRef<[HostMac]> for HostMac {
     }
 }
 
+mod owners;
+pub use owners::{HostOwners, SharedHosts};
+
+/// Host resolution backed by an independently owned table.
+pub type HostResolution<H = HostMac> = HostAttachment<TriePrefixTable<H>>;
+
 /// The attachment point of hosts on a port or an SSID. It sets the source
 /// MAC from the source address and the destination MAC from the destination
 /// address: the MAC of a host on a local network, or else the MAC of the
@@ -379,12 +385,12 @@ impl AsRef<[HostMac]> for HostMac {
 /// each gateway as a candidate with the assumption of its MAC. The frame
 /// leaves the host without a tag.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HostResolution<H = HostMac> {
+pub struct HostAttachment<T> {
     pub meta: Meta,
     /// The attachment point, for example `port/15` or `wlan/office`.
     pub interface: InterfaceId,
     /// The MAC of each known host address.
-    pub hosts: TriePrefixTable<H>,
+    pub hosts: T,
     /// The networks of the attachment point.
     pub local: Vec<Prefix>,
     /// The MACs of the gateways of the attachment point, with no 2 of the
@@ -393,7 +399,7 @@ pub struct HostResolution<H = HostMac> {
     pub next: FunctionId,
 }
 
-impl<H: AsRef<[HostMac]>> HostResolution<H> {
+impl<T: HostOwners> HostAttachment<T> {
     fn by_address(
         &self,
         field: AddrField,
@@ -403,12 +409,12 @@ impl<H: AsRef<[HostMac]>> HostResolution<H> {
         out: &mut Vec<Branch>,
     ) -> (Vec<Resolved>, PacketSet, PacketSet) {
         let (unknown, known) = input.by_unknown_address(field);
-        let part = known.partition_by_prefix(field, &self.hosts);
+        let part = known.partition_by_prefix(field, self.hosts.table());
         let mut found = Vec::new();
         for (prefix, entry, packets) in part.matched {
             let owners = entry.as_ref();
             if let [h] = owners {
-                found.push((h.mac, h.spans.clone(), packets));
+                found.push((h.mac, self.hosts.evidence(prefix, h).to_vec(), packets));
                 continue;
             }
             let names = owners
@@ -418,7 +424,7 @@ impl<H: AsRef<[HostMac]>> HostResolution<H> {
                 .join(", ");
             let spans = owners
                 .iter()
-                .flat_map(|h| h.spans.iter().cloned())
+                .flat_map(|h| self.hosts.evidence(prefix, h).iter().cloned())
                 .collect();
             out.push(
                 self.meta
@@ -436,9 +442,9 @@ impl<H: AsRef<[HostMac]>> HostResolution<H> {
     }
 }
 
-impl<H> NetFunction for HostResolution<H>
+impl<T> NetFunction for HostAttachment<T>
 where
-    H: AsRef<[HostMac]> + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+    T: HostOwners + std::fmt::Debug + PartialEq + Send + Sync + 'static,
 {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
@@ -472,8 +478,12 @@ where
         for s in &self.meta.provenance {
             f(s);
         }
-        for (_, h) in self.hosts.entries() {
-            for s in h.as_ref().iter().flat_map(|h| &h.spans) {
+        for (prefix, h) in self.hosts.table().entries() {
+            for s in h
+                .as_ref()
+                .iter()
+                .flat_map(|h| self.hosts.evidence(prefix, h))
+            {
                 f(s);
             }
         }
@@ -498,6 +508,29 @@ where
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        self.apply_with_room(input, ctx, state, usize::MAX)
+    }
+
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let out = self.apply_with_room(input, ctx, state, room);
+        self.meta.bounded(input, ctx, state, room, out)
+    }
+}
+
+impl<T: HostOwners> HostAttachment<T> {
+    fn apply_with_room(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Vec<Branch> {
         let c = ctx.enter_device(self.meta.device.clone(), self.interface.clone());
         with_inner_tag(&self.meta, input, &c, state, |input| {
             let mut out = Vec::new();
@@ -520,6 +553,9 @@ where
                 t
             });
             for (src_mac, src_spans, set) in sources {
+                if out.len() > room {
+                    return out;
+                }
                 let (on_links, unmatched, unc) = match self.local.as_slice() {
                     [] => (Vec::new(), set, input.empty()),
                     [only] => {
@@ -558,12 +594,23 @@ where
                 match self.gateway.as_slice() {
                     [] => unknown(unmatched, "no gateway".into(), &mut out),
                     [g] => targets.push((g.mac, g.spans.clone(), unmatched, "the gateway", None)),
+                    _ if unmatched.is_empty() => {}
+                    many if many.len()
+                        > room.saturating_sub(out.len()).saturating_sub(targets.len()) =>
+                    {
+                        out.push(
+                            self.meta
+                                .over_limit(unmatched, &c, state)
+                                .with_spans(src_spans.clone()),
+                        );
+                    }
                     many => {
+                        let key: std::sync::Arc<str> = format!("gateway from {src_mac:?}").into();
                         for (i, g) in many.iter().enumerate() {
                             let alt = Alternative {
                                 kind: AlternativeKind::Candidate,
                                 choice: self.meta.id.clone(),
-                                key: format!("gateway from {src_mac:?}"),
+                                key: key.clone(),
                                 index: u32::try_from(i).expect("too many gateways"),
                                 count,
                                 label: format!("gateway {:?}", g.mac),
@@ -1516,6 +1563,7 @@ impl NetFunction for Flood {
                 )];
             }
             let count = u32::try_from(ports.len()).expect("too many ports");
+            let key: std::sync::Arc<str> = "".into();
             ports
                 .iter()
                 .enumerate()
@@ -1530,7 +1578,7 @@ impl NetFunction for Flood {
                     );
                     b.flood_copy = Some(FloodCopy {
                         flood: self.meta.id.clone(),
-                        key: String::new(),
+                        key: key.clone(),
                         port: port.clone(),
                         index: u32::try_from(i).expect("too many ports"),
                         count,
@@ -1663,6 +1711,29 @@ impl NetFunction for PortEgress {
         self.peers.iter().map(|p| p.target.clone()).collect()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        self.apply_with_room(input, ctx, state, usize::MAX)
+    }
+
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let out = self.apply_with_room(input, ctx, state, room);
+        self.meta.bounded(input, ctx, state, room, out)
+    }
+}
+
+impl PortEgress {
+    fn apply_with_room(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Vec<Branch> {
         let mut branches =
             in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
                 let Some(bd) = ctx.bridge_domain.known() else {
@@ -1709,10 +1780,14 @@ impl NetFunction for PortEgress {
                     None if pop => "with the outer tag removed".to_string(),
                     None => "untagged".to_string(),
                 };
+                if self.peers.len() > room {
+                    return vec![self.meta.over_limit(input.clone(), ctx, state)];
+                }
                 if !self.peers.is_empty() {
                     let mut peers: Vec<&PortPeer> = self.peers.iter().collect();
                     peers.sort_by(|a, b| a.target.cmp(&b.target));
                     let count = u32::try_from(peers.len()).expect("too many peers");
+                    let key: std::sync::Arc<str> = self.port.as_str().into();
                     let mut out = Vec::new();
                     for (i, p) in peers.into_iter().enumerate() {
                         let facts = p
@@ -1732,7 +1807,7 @@ impl NetFunction for PortEgress {
                             b = b.with_alternative(Alternative {
                                 kind: AlternativeKind::Choice,
                                 choice: self.meta.id.clone(),
-                                key: self.port.to_string(),
+                                key: key.clone(),
                                 index: u32::try_from(i).expect("too many peers"),
                                 count,
                                 label: p.target.to_string(),

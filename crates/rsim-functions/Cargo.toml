@@ -14,5 +14,9 @@ rsim-core.workspace = true
 name = "fib"
 harness = false
 
+[[bench]]
+name = "evidence"
+harness = false
+
 [lints]
 workspace = true

@@ -101,7 +101,7 @@ impl NetFunction for Fan {
                     forward(next).with_alternative(Alternative {
                         kind: AlternativeKind::Choice,
                         choice: self.meta.id.clone(),
-                        key: String::new(),
+                        key: "".into(),
                         index: u32::try_from(i).unwrap_or(u32::MAX),
                         count: u32::try_from(many.len()).unwrap_or(u32::MAX),
                         label: format!("via {next}"),

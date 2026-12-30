@@ -593,7 +593,7 @@ impl FromEngine<Alternative> for AlternativeJson {
     fn new(a: &Alternative) -> Self {
         AlternativeJson {
             choice: a.choice.to_string(),
-            key: a.key.clone(),
+            key: a.key.to_string(),
             index: a.index,
             count: a.count,
             label: a.label.clone(),
@@ -992,6 +992,40 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn shared_choice_keys_keep_the_wire_format() {
+        let alternative = Alternative {
+            choice: "edge/route".into(),
+            kind: AlternativeKind::Choice,
+            key: "default 192.0.2.0/24".into(),
+            index: 1,
+            count: 2,
+            label: "connected on port-2".into(),
+        };
+        let wire = serde_json::to_value(AlternativeJson::new(&alternative)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "choice": "edge/route", "key": "default 192.0.2.0/24",
+                "index": 1, "count": 2, "label": "connected on port-2"
+            })
+        );
+        let copy = FloodCopy {
+            flood: "edge/multicast".into(),
+            key: "group".into(),
+            port: "port-2".into(),
+            index: 1,
+            count: 2,
+        };
+        let wire = serde_json::to_value(FloodCopyJson::new(&copy)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "flood": "edge/multicast", "port": "port-2", "index": 1, "count": 2
+            })
+        );
     }
 
     #[test]

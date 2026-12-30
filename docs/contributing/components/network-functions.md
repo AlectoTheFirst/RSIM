@@ -21,7 +21,9 @@ Check the [partition by original request](execution-engine.md#partition-and-comb
 | `Candidate` | The selection is missing from the snapshot. Record the assumption on each alternative. |
 | `FloodCopy` | The device sends a copy to each eligible output. Keep each copy's flow state separate. |
 
-Use one kind of alternative per choice. Never mark a branch as both an alternative and a copy. If `apply_bounded` cannot fit a flood in the remaining budget, return `None` to leave the entire input unresolved.
+Use one kind of alternative per choice. Never mark a branch as both an alternative and a copy. Check remaining room in `apply_bounded` before building branches for a flood or a forwarding choice. Admit only complete groups. Return `None` when the entire input is unresolved. When independent decisions fit, keep them and return `Unknown` with `StepBudget` for the unresolved requests.
+
+The Rust fields `Alternative::key` and `FloodCopy::key` now hold `Arc<str>`. Convert a string once with `.into()` and clone the reference for each member. The JSON choice key remains a string.
 
 The [executor](../../../crates/rsim-engine/src/exec.rs) checks branch structure, successors and context changes in every build. `ExecOptions::check_contract` also checks the partition and undeclared QoS changes. Debug builds and the `contract-check` feature enable it by default. Exercise both [contract violations](../../../crates/rsim-engine/tests/integration/contract.rs) and [valid partitions](../../../crates/rsim-engine/tests/integration/properties.rs).
 

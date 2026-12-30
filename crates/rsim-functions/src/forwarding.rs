@@ -478,6 +478,7 @@ impl Egress {
             }
         };
         let count = u32::try_from(peered.len()).expect("too many links");
+        let key: std::sync::Arc<str> = self.interface.as_str().into();
         peered
             .into_iter()
             .enumerate()
@@ -503,7 +504,7 @@ impl Egress {
                     b = b.with_alternative(Alternative {
                         kind: AlternativeKind::Choice,
                         choice: self.meta.id.clone(),
-                        key: self.interface.to_string(),
+                        key: key.clone(),
                         index: u32::try_from(i).expect("too many links"),
                         count,
                         label: peer.to_string(),
@@ -611,6 +612,29 @@ impl Egress {
 }
 
 impl NetFunction for Egress {
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let links = matches!(self.mode, EgressMode::Transparent)
+            || matches!(ctx.neighbour, Attr::Known(NeighbourTarget::Link));
+        if links
+            && !input.is_empty()
+            && self
+                .links
+                .iter()
+                .filter(|l| l.peer.is_some())
+                .nth(room)
+                .is_some()
+        {
+            return None;
+        }
+        Some(self.apply(input, ctx, state))
+    }
+
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }

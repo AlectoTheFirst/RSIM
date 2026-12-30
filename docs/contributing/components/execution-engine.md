@@ -6,7 +6,7 @@ Keep the [compiled twin](../../../crates/rsim-engine/src/twin.rs) immutable. Sha
 
 In `validate_composition`, start each ingress and each function without predecessors with an empty context. Intersect the attributes available on all reachable paths. On device entry, retain only `CROSS_DEVICE` attributes before applying the edge's `clears_to` and `provides_to`. Report a missing required attribute as a build error.
 
-An explicit ingress without a registered function gives `ExecError::UnknownIngress`. When the query omits ingress, the [executor](../../../crates/rsim-engine/src/exec.rs) partitions requests by source address. Prefer attachment records. Without a record, consider every covering edge network. A unique interface gives an ingress, but a connected network alone leaves the host unconfirmed. Missing or ambiguous ingress gives `Unknown` for the affected requests. Merge [attachments on one interface](../../../crates/rsim-engine/tests/integration/ingress.rs) at their first position and retain all distinct record spans.
+An explicit ingress without a registered function gives `ExecError::UnknownIngress`. When the query omits ingress, the [executor](../../../crates/rsim-engine/src/exec.rs) partitions requests by source address. Prefer attachment records. Without a record, consider every covering edge network. A unique interface gives an ingress, but a connected network alone leaves the host unconfirmed. Missing or ambiguous ingress gives `Unknown` for the affected requests. Group [attachments on one interface](../../../crates/rsim-engine/tests/integration/ingress.rs) in the prefix walk before materializing packet sets. Keep the first matching prefix position and append distinct spans in prefix order. Keep connected networks and ambiguous candidates separate. A group beyond the run limit retains its ingress, evidence and packet set with a `SetBudget` outcome.
 
 ## Walk the branches
 
@@ -64,6 +64,8 @@ Keep arenas local to each query. Give each walk its own arena and share one aren
 - Check arena faults before interpreting empty sets. Propagate other packet set faults as `ExecError::PacketSet`.
 
 ## Regression tests
+
+Run `cargo bench --locked -p rsim-cli --features test-fixtures --bench ingress` to measure packet construction, execution, replies, summaries and JSON encoding for IPv4 and IPv6. Repeat with `RSIM_INGRESS_COUNT=1` for peak heap and per-arena counts. Compare explicit and inferred ingress separately because their evidence differs.
 
 Start with the affected [contract](../../../crates/rsim-engine/tests/integration/contract.rs) or [forwarding](../../../crates/rsim-engine/tests/integration/forwarding.rs) case. Compare set members and their replies with singleton queries under equivalent ingress, initial state and flow semantics. Check the [packet pair oracle](../../../crates/rsim-core/tests/integration/explicit_oracle.rs) for rewrites. Compare runs just below, at and above the node budget with sweeping off and both slot reuse settings.
 

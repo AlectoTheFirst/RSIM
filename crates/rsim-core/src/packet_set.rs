@@ -1183,35 +1183,65 @@ impl PacketSet {
     where
         T: PrefixTable<V> + ?Sized,
     {
-        let key = |i: usize, _: &V| i;
-        let none = |_: u32| None;
-        let part = self.partition_by_group(field, table, &key, &none);
-        let (no_entry, only, uncertain) = part.uncertain.unknown_by_family::<V, T>(table);
-        let mut groups: BTreeMap<usize, PacketSet> = part
+        let part = self.partition_by_prefix_group(field, table, &|i, _| i);
+        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = part
             .groups
             .into_iter()
-            .map(|g| (g.key, g.packets))
-            .collect();
-        for (i, s) in only {
-            let joined = match groups.remove(&i) {
-                Some(g) => g.union(&s),
-                None => s,
-            };
-            groups.insert(i, joined);
-        }
-        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = groups
-            .into_iter()
-            .map(|(i, packets)| {
-                let (p, v) = table.entry(i);
-                (p, v, packets)
+            .map(|group| {
+                let (p, v) = table.entry(group.key);
+                (p, v, group.packets)
             })
             .collect();
         matched.sort_by_key(|(p, _, _)| *p);
         PrefixPartition {
             matched,
-            unmatched: part.unmatched.union(&no_entry),
-            uncertain,
+            unmatched: part.unmatched,
+            uncertain: part.uncertain,
         }
+    }
+
+    /// Like [`Self::partition_by_prefix`], including its treatment of unknown
+    /// addresses, but materialize one packet set per key. Keep every reached
+    /// entry so callers can collect evidence in prefix order.
+    pub fn partition_by_prefix_group<V, T, K>(
+        &self,
+        field: AddrField,
+        table: &T,
+        key: &dyn Fn(usize, &V) -> K,
+    ) -> GroupPartition<K>
+    where
+        T: PrefixTable<V> + ?Sized,
+        K: Ord + Clone,
+    {
+        let mut part = self.partition_by_group(field, table, key, &|_| None);
+        if part.uncertain.is_empty() {
+            return part;
+        }
+        let (no_entry, only, uncertain) = part.uncertain.unknown_by_family::<V, T>(table);
+        part.unmatched = part.unmatched.union(&no_entry);
+        part.uncertain = uncertain;
+        for (i, packets) in only {
+            let k = key(i, table.entry(i).1);
+            match part.groups.binary_search_by(|g| g.key.cmp(&k)) {
+                Ok(pos) => {
+                    let group = &mut part.groups[pos];
+                    group.packets = group.packets.union(&packets);
+                    if let Err(pos) = group.entries.binary_search(&i) {
+                        group.entries.insert(pos, i);
+                    }
+                }
+                Err(pos) => part.groups.insert(
+                    pos,
+                    GroupPart {
+                        key: k,
+                        entries: vec![i],
+                        subtrees: Vec::new(),
+                        packets,
+                    },
+                ),
+            }
+        }
+        part
     }
 
     /// Partitions the set by the group of the longest-prefix match of an
@@ -2867,6 +2897,68 @@ mod tests {
             dst.fault(),
             Some(DdError::NodeBudget { budget: 1 })
         ));
+    }
+
+    #[test]
+    fn a_session_copy_reuses_only_equal_roots_in_the_current_transfer() {
+        use crate::{FlowState, HoldsSets, Session};
+
+        let session = |set: PacketSet| Session {
+            entry_flow: set.clone(),
+            commit_flow: set,
+            translated: false,
+            vrf: None,
+            ingress_interface: None,
+            created_by: "commit".into(),
+        };
+        let single = |arena: &Arc<SetArena>, address: &str| {
+            PacketSet::single(
+                arena,
+                &Header::request(ip(address), ip("198.51.100.1"), PROTO_TCP),
+            )
+        };
+        for reuse in [false, true] {
+            let a = SetArena::standalone();
+            a.set_slot_reuse(reuse);
+            let b = SetArena::standalone();
+            let x = single(&a, "192.0.2.1");
+            let y = single(&b, "192.0.2.2");
+            let state = |x: &PacketSet, y: &PacketSet| {
+                let mut flow = FlowState::new();
+                for (id, root) in [
+                    ("a", x.clone()),
+                    ("b", y.clone()),
+                    ("c", y.with(y.edge.not())),
+                ] {
+                    flow = flow.with_session(&id.into(), session(root)).0;
+                }
+                flow
+            };
+            let flow = state(&x, &y);
+            let dst = a.scratch(None);
+            let copied = flow.copy_to(&dst);
+            let expected = state(&single(&dst, "192.0.2.1"), &single(&dst, "192.0.2.2"));
+            assert_eq!(copied, expected);
+            a.sweep(|root| flow.each_set(root));
+            dst.release_tables();
+            assert_eq!(flow.copy_to(&dst), expected);
+            assert_eq!(dst.fault(), None);
+
+            let denied = a.scratch(Some(0));
+            flow.copy_to(&denied);
+            assert_eq!(denied.fault(), Some(DdError::NodeBudget { budget: 0 }));
+            assert!(a.sweep(|_| {}) > 0);
+            let fresh = single(&a, "192.0.2.3");
+            let next = state(&fresh, &y).copy_to(&dst);
+            assert_ne!(next, expected);
+            assert_eq!(
+                next,
+                state(&single(&dst, "192.0.2.3"), &single(&dst, "192.0.2.2"))
+            );
+            assert_eq!(dst.fault(), None);
+            flow.copy_to(&dst);
+            assert!(matches!(dst.fault(), Some(DdError::InvariantBroken(_))));
+        }
     }
 
     #[test]

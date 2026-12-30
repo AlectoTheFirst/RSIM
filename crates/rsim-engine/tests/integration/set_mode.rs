@@ -1570,7 +1570,7 @@ impl NetFunction for TestFlood {
         let split = input.split(&dns);
         let copy = |index: u32| FloodCopy {
             flood: self.meta.id.clone(),
-            key: String::new(),
+            key: "".into(),
             port: PortId::new(format!("p{index}")),
             index,
             count: 2,

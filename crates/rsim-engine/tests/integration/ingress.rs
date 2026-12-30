@@ -198,3 +198,134 @@ fn the_ingress_table_has_no_spare_capacity() {
         }
     }
 }
+
+#[path = "../../benches/support/attachments.rs"]
+mod attachments;
+
+#[test]
+fn groups_keep_prefix_order_and_every_attachment_past_the_run_limit() {
+    use rsim_core::{AddrField, Prefix};
+    use rsim_engine::{ExecOptions, RunBody};
+
+    for (width, v6) in [(255, false), (256, true), (257, false), (258, true)] {
+        let t = attachments::builder(512, width, v6).build().unwrap();
+        let q = attachments::query(&t, 512, v6).without_reply();
+        let a = run(&t, &q);
+        assert_eq!(a.runs.len(), width as usize);
+        let mut covered = q.packets.empty();
+        let outcomes: Vec<_> = a.branches().map(|branch| branch.verdict).collect();
+        assert_eq!(outcomes.len(), width as usize);
+        for (i, run) in a.runs.iter().enumerate() {
+            let packets = run.input.copy_to(q.packets.arena());
+            assert!(covered.intersect(&packets).is_empty());
+            covered = covered.union(&packets);
+            let Ingress::Found {
+                interface,
+                basis: IngressBasis::Attachment(spans),
+                ..
+            } = &run.ingress
+            else {
+                panic!("missing attachment")
+            };
+            assert_eq!(interface.to_string(), format!("port-{i}"));
+            let mut expected = Vec::new();
+            for index in (i as u32..512).step_by(width as usize) {
+                let p = Prefix::host(attachments::address(index, v6));
+                assert!(packets.intersects_prefix(AddrField::Src, &p));
+                expected.push(SourceSpan::line("clients", index + 1));
+                if expected.len() == 1 {
+                    expected.push(SourceSpan::line("switch", 1));
+                }
+            }
+            assert_eq!(spans, &expected);
+            if i < ExecOptions::default().max_runs {
+                assert!(matches!(run.body, RunBody::Walked(_)));
+                assert!(matches!(outcomes[i], Verdict::Deliver(_)));
+            } else {
+                let RunBody::Ended(end) = &run.body else {
+                    panic!("walked over limit")
+                };
+                assert!(
+                    matches!(&end.verdict, Verdict::Unknown(r) if r.code == ReasonCode::SetBudget)
+                );
+            }
+        }
+        assert_eq!(covered, q.packets);
+        assert_eq!(q.packets.arena().fault(), None);
+    }
+}
+
+#[test]
+fn grouped_ingress_matches_the_exact_prefix_walk_for_overlaps_and_unknown_addresses() {
+    use rsim_core::{AddrField, FieldValue, Prefix};
+    use rsim_engine::{EdgeInterface, ingress_of};
+
+    for v6 in [false, true] {
+        let origin = attachments::address(0, v6);
+        let host_len = Prefix::host(origin).len();
+        let mut builder = attachments::builder(4, 2, v6);
+        for (i, bits) in [(0, 4), (1, 3)] {
+            builder.edge_interface(EdgeInterface {
+                device: "edge".into(),
+                interface: format!("port-{i}").into(),
+                networks: vec![Prefix::new(origin, host_len - bits)],
+                provenance: vec![SourceSpan::line("network", bits.into())],
+            });
+        }
+        builder.attachment(AttachmentRecord {
+            address: origin,
+            device: "edge".into(),
+            interface: "port-1".into(),
+            kind: AttachmentKind::Neighbour,
+            host: "other".into(),
+            provenance: vec![SourceSpan::line("conflict", 1)],
+        });
+        let t = builder.build().unwrap();
+        let mut q = attachments::query(&t, 32, v6).without_reply();
+        let mut unknown = q.packets.witness().unwrap().original;
+        unknown.src_ip = FieldValue::Unknown;
+        let unknown = PacketSet::single(q.packets.arena(), &unknown);
+        q.packets = q.packets.union(&unknown);
+        let old = q
+            .packets
+            .partition_by_prefix(AddrField::Src, t.ingress_table());
+        let a = run(&t, &q);
+        assert_eq!(a.runs.len(), 7);
+        let mut seen = Vec::new();
+        for (p, candidates, packets) in old.matched {
+            let i = ingress_of(&p, candidates);
+            let (index, selected) = a
+                .runs
+                .iter()
+                .enumerate()
+                .find(|(_, r)| packets.is_subset(&r.input.copy_to(q.packets.arena())))
+                .unwrap();
+            if !seen.contains(&index) {
+                seen.push(index);
+            }
+            if let Ingress::Found {
+                basis: IngressBasis::Attachment(spans),
+                ..
+            } = &i
+            {
+                assert_eq!(interface(&selected.ingress), interface(&i));
+                let Ingress::Found {
+                    basis: IngressBasis::Attachment(all),
+                    ..
+                } = &selected.ingress
+                else {
+                    panic!()
+                };
+                assert!(spans.iter().all(|span| all.contains(span)));
+            } else {
+                assert_eq!(selected.ingress, i);
+                assert_eq!(selected.input.copy_to(q.packets.arena()), packets);
+            }
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+        assert_eq!(a.runs[5].input, old.unmatched);
+        assert_eq!(a.runs[6].input, old.uncertain);
+        assert_eq!(old.uncertain, unknown);
+        assert_eq!(q.packets.arena().fault(), None);
+    }
+}

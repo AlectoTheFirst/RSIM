@@ -1037,8 +1037,8 @@ fn aggregate_node(
     room: &mut usize,
 ) -> Result<Vec<Part>, String> {
     let mut plain = Vec::new();
-    let mut choices: BTreeMap<(FunctionId, String), (AlternativeKind, Groups)> = BTreeMap::new();
-    let mut floods: BTreeMap<(FunctionId, String), Groups> = BTreeMap::new();
+    let mut choices: BTreeMap<(FunctionId, Arc<str>), (AlternativeKind, Groups)> = BTreeMap::new();
+    let mut floods: BTreeMap<(FunctionId, Arc<str>), Groups> = BTreeMap::new();
     for e in &node.edges {
         let ps = match (&e.end, e.next) {
             (Some(end), _) => vec![Part {

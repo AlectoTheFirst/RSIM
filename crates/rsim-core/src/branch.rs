@@ -30,7 +30,7 @@ pub struct Alternative {
     pub choice: FunctionId,
     /// The decision point in the function, for example the route prefix.
     /// The function and the key together identify one forwarding choice.
-    pub key: String,
+    pub key: std::sync::Arc<str>,
     /// The position in the fixed order of the alternatives.
     pub index: u32,
     pub count: u32,
@@ -45,7 +45,7 @@ pub struct FloodCopy {
     pub flood: FunctionId,
     /// The replication point in the function, for example the multicast
     /// route. The function and the key together identify one flood.
-    pub key: String,
+    pub key: std::sync::Arc<str>,
     pub port: PortId,
     pub index: u32,
     pub count: u32,
@@ -86,6 +86,32 @@ pub struct Branch {
 }
 
 impl Branch {
+    /// Preserve completed, independent terminal decisions when an output
+    /// exceeds the available room. Reserve one slot for all other requests.
+    /// A partial alternative or flood cannot establish a decision.
+    pub fn completed(
+        input: &PacketSet,
+        branches: Vec<Branch>,
+        room: usize,
+    ) -> (Vec<Branch>, PacketSet) {
+        let mut retained = Vec::new();
+        let mut rest = input.clone();
+        for b in branches {
+            if retained.len() + 1 >= room {
+                break;
+            }
+            if b.alternative.is_none()
+                && b.flood_copy.is_none()
+                && !matches!(b.outcome, Outcome::Forward(_))
+                && b.reason.code != crate::ReasonCode::StepBudget
+            {
+                rest = rest.difference(&input.filter_original(&b.packets.project_original()));
+                retained.push(b);
+            }
+        }
+        (retained, rest)
+    }
+
     /// A branch with no alternative, flood copy, rate condition, MTU
     /// condition, assumption or spans.
     pub fn new(

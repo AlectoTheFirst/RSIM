@@ -7,18 +7,22 @@ use std::sync::Arc;
 
 use rsim_core::{
     BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, MatchFields, NetFunction,
-    ObjectId, PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
+    ObjectId, PortCond, PortId, Prefix, RulePredicate, SourceSpan,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
+use rsim_functions::layer2::HostAttachment;
 use rsim_functions::{
-    AclMatch, Flood, HostMac, HostPort, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup,
-    Meta, PortEgress, PortIngress, PortPeer, PortState, Rule, RuleAction, Unplaced, VendorProfile,
+    AclMatch, Flood, HostMac, HostPort, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta, PortEgress,
+    PortIngress, PortPeer, PortState, Rule, RuleAction, Unplaced, VendorProfile,
     WirelessAttachment,
 };
 
 use crate::collected::NeighbourRow;
 use crate::links::{External, VlanInfo};
 use crate::unifi::site::{Client, Device, DeviceKind, Forward, Network, Port, Site, Vap, Wlan};
+
+mod owners;
+use owners::{HostDomains, Owners};
 
 /// A router interface on the uplink of the site, found by LLDP.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1203,7 +1207,6 @@ pub fn lower(
     };
 
     // Resolve each address within the network of the sending port.
-    type Owners = BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>>;
     let mut by_network: BTreeMap<usize, Owners> = BTreeMap::new();
     let mut suffixes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for c in &site.clients {
@@ -1217,12 +1220,7 @@ pub fn lower(
             format!("{}-{}", c.name.replace(' ', "_"), c.mac.replace(':', ""))
         }
     };
-    fn insert_owner(
-        owners: &mut BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>>,
-        ip: IpAddr,
-        m: Mac,
-        spans: &[SourceSpan],
-    ) {
+    fn insert_owner(owners: &mut Owners, ip: IpAddr, m: Mac, spans: &[SourceSpan]) {
         let entry = owners
             .entry(Prefix::host(ip))
             .or_default()
@@ -1331,20 +1329,7 @@ pub fn lower(
             insert_owner(owners, a, h.mac, &h.spans);
         }
     }
-    let mut hosts: BTreeMap<usize, TriePrefixTable<Vec<HostMac>>> = BTreeMap::new();
-    let mut vlan_hosts: BTreeMap<usize, TriePrefixTable<HostMac>> = BTreeMap::new();
-    for (net, owners) in by_network {
-        for (p, macs) in owners {
-            let list: Vec<HostMac> = macs
-                .into_iter()
-                .map(|(m, spans)| HostMac { mac: m, spans })
-                .collect();
-            if let [single] = list.as_slice() {
-                vlan_hosts.entry(net).or_default().insert(p, single.clone());
-            }
-            hosts.entry(net).or_default().insert(p, list);
-        }
-    }
+    let hosts = HostDomains::new(by_network);
 
     for &d in &devices {
         let dports = &physical[&d.index];
@@ -2314,10 +2299,10 @@ pub fn lower(
             continue;
         };
         let (local, gateway) = network_facts(router, base_router, net);
-        l.out.functions.push(Arc::new(HostResolution {
+        l.out.functions.push(Arc::new(HostAttachment {
             meta,
             interface: InterfaceId::new(&loc.1),
-            hosts: hosts.get(&net.index).cloned().unwrap_or_default(),
+            hosts: hosts.attachment(net.index),
             local,
             gateway: gateway.into_iter().collect(),
             next: l.id(d, &format!("{}/in", loc.1)),
@@ -2358,7 +2343,7 @@ pub fn lower(
             l.out.segments.insert(
                 (x.name.clone(), port.clone(), tag),
                 VlanInfo {
-                    hosts: vlan_hosts.get(&net.index).cloned().unwrap_or_default(),
+                    hosts: hosts.vlan(net.index),
                     local,
                     gateway,
                 },

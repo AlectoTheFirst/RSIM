@@ -620,17 +620,30 @@ impl FlowState {
 
     /// Copies all session packet sets into `arena`.
     pub fn copy_to(&self, arena: &Arc<SetArena>) -> FlowState {
-        self.map_sets(&|set| set.copy_to(arena))
+        // Identity sessions and the adjoining sides of successive NAT
+        // sessions often refer to the same packet set. Reuse that import
+        // only for consecutive equal roots in this copy.
+        let mut previous: Option<(&PacketSet, PacketSet)> = None;
+        self.map_sets(&mut |set| {
+            if let Some((source, copied)) = &previous
+                && *source == set
+            {
+                return copied.clone();
+            }
+            let copied = set.copy_to(arena);
+            previous = Some((set, copied.clone()));
+            copied
+        })
     }
 
     /// The binding state for a subset of the original forward requests.
     /// Keep session slots and writer identities stable across projections.
     pub fn for_requests(&self, requests: &PacketSet) -> FlowState {
         let keys = requests.flow_keys();
-        self.map_sets(&|set| set.intersect(&keys))
+        self.map_sets(&mut |set| set.intersect(&keys))
     }
 
-    fn map_sets(&self, map: &impl Fn(&PacketSet) -> PacketSet) -> FlowState {
+    fn map_sets<'a>(&'a self, map: &mut impl FnMut(&'a PacketSet) -> PacketSet) -> FlowState {
         let sessions = self
             .sessions
             .iter()

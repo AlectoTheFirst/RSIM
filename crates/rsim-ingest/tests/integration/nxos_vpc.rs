@@ -903,7 +903,7 @@ fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() 
             .find(|s| s.function.as_str() == "acc1/out/port-channel30")
             .expect("the egress step");
         let alt = step.alternative.as_ref().expect("an alternative");
-        alternatives.push((alt.kind, alt.key.clone(), alt.index, alt.count));
+        alternatives.push((alt.kind, alt.key.to_string(), alt.index, alt.count));
         assert!(
             b.steps
                 .iter()

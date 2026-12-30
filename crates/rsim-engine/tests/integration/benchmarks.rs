@@ -5,6 +5,18 @@ use rsim_topologies::{fan_stages, tcp};
 #[path = "../../benches/support/query.rs"]
 mod checks;
 
+#[path = "../../benches/support/sessions.rs"]
+mod sessions;
+
+#[test]
+fn each_alternative_has_only_its_own_session_and_restores_the_original_service() {
+    for width in [1, 4] {
+        let twin = sessions::model(width);
+        let answer = Executor::new(&twin).run(&sessions::query(&twin)).unwrap();
+        sessions::check(&answer, width);
+    }
+}
+
 fn fan(options: ExecOptions) -> Answer {
     let twin = fan_stages(3, 2).build().unwrap();
     let q =

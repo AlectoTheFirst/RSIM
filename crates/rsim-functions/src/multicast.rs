@@ -167,6 +167,29 @@ impl NetFunction for MulticastLookup {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        self.apply_with_room(input, ctx, state, usize::MAX)
+    }
+
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let out = self.apply_with_room(input, ctx, state, room);
+        self.meta.bounded(input, ctx, state, room, out)
+    }
+}
+
+impl MulticastLookup {
+    fn apply_with_room(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Vec<Branch> {
         let mut out = Vec::new();
         let s = input.split(&MULTICAST);
         let unicast = match &self.unicast {
@@ -240,6 +263,9 @@ impl NetFunction for MulticastLookup {
             by_key.entry((row.source, row.group)).or_default().push(row);
         }
         for (i, r) in routes.iter().enumerate() {
+            if out.len() > room {
+                return out;
+            }
             if rest.is_empty() {
                 break;
             }
@@ -319,6 +345,7 @@ impl NetFunction for MulticastLookup {
                 continue;
             }
             let mut seen = std::collections::BTreeSet::new();
+            let left = room.saturating_sub(out.len());
             let oifs: Vec<_> = r
                 .oifs
                 .iter()
@@ -326,7 +353,16 @@ impl NetFunction for MulticastLookup {
                     o.as_ref()
                         .is_none_or(|(i, _)| i != incoming && seen.insert(i))
                 })
+                .take(left.saturating_add(1))
                 .collect();
+            if oifs.len() > left {
+                out.push(
+                    self.meta
+                        .over_limit(m, ctx, state)
+                        .with_spans(r.spans.clone()),
+                );
+                continue;
+            }
             if oifs.is_empty() {
                 out.push(
                     self.meta
@@ -343,7 +379,7 @@ impl NetFunction for MulticastLookup {
             }
             let set = m.multicast_mac(true);
             let count = u32::try_from(oifs.len()).expect("too many interfaces");
-            let key = r.name();
+            let key: std::sync::Arc<str> = r.name().into();
             for (k, output) in oifs.into_iter().enumerate() {
                 let (branch, port) = match output {
                     Some((oif, next)) => {

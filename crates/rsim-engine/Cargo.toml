@@ -39,5 +39,13 @@ harness = false
 name = "memory"
 harness = false
 
+[[bench]]
+name = "flow_state"
+harness = false
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "admission"
+harness = false
