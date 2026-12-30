@@ -1,18 +1,17 @@
 ---
 title: rsim
-description: In-memory network simulation engine built from collected device configs and operational state.
+description: Trace network traffic, inspect forwarding decisions and test changes with rsim.
 tableOfContents: false
 next: false
 hero:
   title: rsim
-  tagline: Reachability queries, guardrail claims and what-if scenarios compiled from live device configs.
+  tagline: Trace a connection through a network snapshot. Check the reply and see how a route change or link failure affects the path.
   image:
     html: '<img src="/RSIM/rsim-banner1.png" alt="rsim: Your network, compiled. Trace every hop." width="2762" height="902" fetchpriority="high" decoding="async" />'
   actions:
-    - text: Overview
+    - text: Get started
       link: /RSIM/rsim/overview/
-      icon: right-arrow
-    - text: REST API reference
+    - text: API reference
       link: /RSIM/rsim/api-reference/
       variant: secondary
 ---
@@ -22,7 +21,7 @@ import { sections } from '../../navigation.mjs';
 
 <nav class="guide-index" aria-label="Guides">
   <CardGrid>
-    {sections.map(({ label, items }) => (
+    {sections.filter((section) => section.items).map(({ label, items }) => (
       <Card title={label}>
         <ul>
           {items.map((item) => (

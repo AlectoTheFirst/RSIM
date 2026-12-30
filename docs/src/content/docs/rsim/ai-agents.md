@@ -31,7 +31,7 @@ If the client lacks that protocol revision, use the [REST API](/RSIM/rsim/rest-a
 
 Call `tools/list`. Check that `path_query` is available and that its input schema includes `store` in `properties.topology.enum`.
 
-On the [Frankfurt and Paris demo](https://github.com/AlectoTheFirst/RSIM#explore-the-demo-network), ask the agent to run this comparison.
+For the [bundled Frankfurt and Paris network](/RSIM/rsim/first-query/#on-the-command-line), use this request.
 
 > Trace TCP from 10.22.110.21 port 40000 to 10.11.10.11 port 443. Check the reply. Repeat with fra-wan2:TenGigE0/0/0/0 down for this query only. Report both snapshot IDs and the surviving WAN path.
 

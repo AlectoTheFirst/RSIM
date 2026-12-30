@@ -1,0 +1,73 @@
+---
+import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro';
+import { apiReference } from './navigation.mjs';
+import schema from '../.astro/openapi.json';
+
+const { id, sidebar } = Astro.locals.starlightRoute;
+const reference = id === apiReference.slug && sidebar.find(item => item.label === apiReference.label);
+const endpoints = new Map<string, string>();
+if (reference) {
+  for (const [path, methods] of Object.entries(schema.paths)) {
+    for (const [method, operation] of Object.entries(methods)) {
+      endpoints.set(operation.summary, method.toUpperCase() + ' ' + path);
+    }
+  }
+}
+---
+
+<MarkdownContent>
+  {reference && reference.type === 'group' ? (
+    <div class="api-index">
+      <p id="overview">
+        The <a href="/RSIM/rsim/rest-api/">REST API guide</a> covers authentication and a first query.
+        For the full schema, request <code>GET /v1/openapi.json</code>.
+      </p>
+      <p>rsim {schema.info.version} uses OpenAPI {schema.openapi}. The license is {schema.info.license.name}.</p>
+      <h2 id="operations">Endpoints by resource</h2>
+      {reference.entries.map(section => section.type === 'group' && (
+        <details>
+          <summary>{section.label}</summary>
+          {section.entries.map(item => item.type === 'link' && (
+            <a href={item.href}>
+              <span>{item.label}</span>
+              <code>{endpoints.get(item.label)}</code>
+            </a>
+          ))}
+        </details>
+      ))}
+      <h2 id="authentication">Authentication</h2>
+      <p id="session">
+        For a browser session, send the <code>{schema.components.securitySchemes.session.name}</code>
+        cookie. Include the browser’s <code>Origin</code> header on writes.
+      </p>
+      <p id="token">
+        For an API token, send <code>Authorization: Bearer &lt;token&gt;</code>.
+        The <a href="/RSIM/rsim/rest-api/#authentication">REST API guide</a> covers sign-in and proxy settings.
+      </p>
+    </div>
+  ) : <slot />}
+</MarkdownContent>
+
+<style>
+  .api-index details a {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+    align-items: baseline;
+    gap: 0.25rem 1rem;
+    padding-block: 0.625rem;
+    border-top: 1px solid var(--sl-color-hairline);
+    text-decoration: none;
+  }
+
+  .api-index a:hover span {
+    text-decoration: underline;
+  }
+
+  .api-index code {
+    color: var(--sl-color-gray-2);
+    background: none;
+    overflow-wrap: anywhere;
+    padding: 0;
+    margin: 0;
+  }
+</style>

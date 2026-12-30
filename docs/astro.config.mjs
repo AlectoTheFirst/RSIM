@@ -29,6 +29,8 @@ export default defineConfig({
         baseUrl: 'https://github.com/AlectoTheFirst/RSIM/edit/main/docs/',
       },
       customCss: ['./src/styles/custom.css'],
+      routeMiddleware: './src/api-navigation.ts',
+      components: { MarkdownContent: './src/MarkdownContent.astro' },
       head: [
         {
           tag: 'link',
@@ -67,16 +69,12 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'rsim',
           description: 'In-memory network digital twin engine for reachability queries, guardrail claims and what-if scenarios.',
-          promote: ['rsim/overview*', 'rsim/ai-agents*', 'rsim/mcp*', 'rsim/architecture*', 'rsim/assumptions*', 'rsim/cli*'],
+          promote: ['rsim/overview*', 'rsim/first-query*', 'rsim/results*', 'rsim/ai-agents*', 'rsim/mcp*', 'rsim/architecture*', 'rsim/assumptions*', 'rsim/cli*'],
         }),
       ],
       sidebar: [
         { label: 'Documentation home', slug: 'index' },
-        'rsim/overview',
-        ...sections.map(({ label, items }) => ({
-          label,
-          items: items.map((item) => item === apiReference ? rsimApiSidebarGroup : item),
-        })),
+        ...sections.map((section) => section === apiReference ? rsimApiSidebarGroup : section),
       ],
     }),
   ],

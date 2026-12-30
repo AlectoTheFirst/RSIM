@@ -1,5 +1,5 @@
 ---
-title: Remote collection through SSH jump hosts
+title: SSH jump hosts
 description: Inventory routes, env files and SSH host keys for remote collection.
 ---
 
