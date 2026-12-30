@@ -7,7 +7,7 @@ Choose a source host and a destination service in the same snapshot. The example
 
 ## In the browser
 
-1. Open Trace and check the snapshot time. Pin the snapshot before comparing two runs.
+1. [Sign in](/RSIM/rsim/browser-ui/#sign-in), open Trace and check the snapshot time. Pin the snapshot before comparing two runs.
 2. Fill in the connection fields. Leave Packet assumptions set to New connection.
 3. Select Run. Check the request outcome, then select a forward path and inspect its replies.
 
@@ -23,11 +23,7 @@ Select Show in topology to see the devices on the path. For a large network, sta
 
 ## On the command line
 
-Use the [local tools](/RSIM/rsim/installation/#build-the-local-tools) in the same shell. Set `data` to a populated store with readable snapshot keys.
-
-```sh
-data="$HOME/rsim-data"
-```
+For an existing store, [verify access to the snapshot keys](/RSIM/rsim/authentication/#open-an-existing-store). Run the query in the same shell so the CLI uses the same `data` directory and key paths. To start without a store, use the [local tools](/RSIM/rsim/installation/#build-the-local-tools) with the optional example below.
 
 <details>
 <summary>Optional example with the bundled demo network</summary>

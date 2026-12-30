@@ -7,13 +7,13 @@ Use the REST API to trace traffic, read network tables and compare scenarios ove
 
 ## Connect to a server
 
-For a running instance, set `base` to the server URL. To start a local server with the store from the [first query](/RSIM/rsim/first-query/#on-the-command-line), give the process read access to both [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) and run this command.
+For a running instance, go to [Authentication](#authentication). To start a local server, use the same shell and store as the [CLI access check](/RSIM/rsim/authentication/#open-an-existing-store).
 
 ```sh
 cargo run --locked -p rsim-api -- --listen 127.0.0.1:8787 --store "$data"
 ```
 
-Run the remaining examples in another terminal. They use a local server without sign-in.
+In another terminal, set the local URL and go to [Choose a snapshot](#choose-a-snapshot). This local server accepts loopback requests without sign-in.
 
 ```sh
 base=http://127.0.0.1:8787
@@ -21,13 +21,28 @@ base=http://127.0.0.1:8787
 
 ## Authentication
 
-Without an inventory database, the server listens only on loopback and accepts requests without sign-in. Starting the server with `--inventory <postgres URL>` enables sign-in. When no users exist, open the UI to create the first admin before granting network access.
+On a shared instance, [create an API token](/RSIM/rsim/authentication/#create-an-api-token) with `rsim.twin.query` for the first trace. Replace the example URL with the HTTPS address of that instance. Load the token from a secret manager into `RSIM_TOKEN`, or use this Bash prompt to enter it without echoing it.
 
-For a shared instance, use an API token or a browser session. Manage permissions, group mappings and tokens in [Settings](/RSIM/rsim/browser-ui/#access-and-settings).
+```bash
+read -rs -p 'API token: ' RSIM_TOKEN
+printf '\n'
+```
 
-- For a token, add `--header "Authorization: Bearer $RSIM_TOKEN"` to each curl command. Load the token from a secure source.
-- For a browser session, send the session cookie and include the browser’s `Origin` on writes.
-- Behind a reverse proxy, set `--public-origin https://<host>` and `--trusted-proxy <address/length>`. Use `--allow-origin <origin>` for a page served from another origin.
+Use this function in the same shell. It passes the bearer header to curl on standard input. For the shared instance, replace `curl` with `rsim_curl` in the examples below.
+
+```sh
+base=https://rsim.example.com
+rsim_curl() {
+  printf 'Authorization: Bearer %s\n' "$RSIM_TOKEN" | curl --header @- "$@"
+}
+rsim_curl -sS "$base/v1/twins"
+```
+
+The response lists the twins available to the client. If the server returns 401 or 403, [check the credentials and token scopes](/RSIM/rsim/authentication/#troubleshooting). Run `unset RSIM_TOKEN` when finished.
+
+For a browser session, send the session cookie and include the browser’s `Origin` on writes. Behind a reverse proxy, set `--public-origin https://<host>` and `--trusted-proxy <address/length>`. Use `--allow-origin <origin>` for a page served from another origin.
+
+Starting the server with `--inventory <postgres URL>` enables sign-in. When no users exist, open the UI to create the first admin before granting network access.
 
 ## Choose a snapshot
 

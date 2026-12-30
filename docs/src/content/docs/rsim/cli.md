@@ -3,14 +3,24 @@ title: Command line
 description: Trace traffic, query network tables and compare scenarios with the rsim CLI.
 ---
 
-The `rsim` command reads the newest snapshot in a local store. It needs read access to the data folder and both [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys). Use the [installation instructions](/RSIM/rsim/installation/#build-the-local-tools) to put the binary on the shell search path.
+## Open a store
+
+The [`rsim` CLI](/RSIM/rsim/installation/#build-the-local-tools) reads the newest snapshot directly. It needs the data directory and both original key files. Replace the paths below with those for the existing store. If the keys are in the [default directory](/RSIM/rsim/authentication/#default-key-locations), skip the two `export` lines and leave both variables unset.
+
+```sh
+data="$HOME/rsim-data"
+export RSIM_STORE_ENVELOPE="$HOME/rsim-keys/envelope.cms"
+export RSIM_STORE_PRIVATE_KEY="$HOME/rsim-keys/private.key"
+rsim devices "store:$data"
+```
+
+Check that the device list matches the expected network. If the command fails, [check the key locations and permissions](/RSIM/rsim/authentication/#troubleshooting). For access with an API token, use the [terminal UI](/RSIM/rsim/tui/#shared-instance).
 
 ## Trace a connection
 
-Set `data` to the store directory from the [first query](/RSIM/rsim/first-query/#on-the-command-line). List the devices, then trace the connection with its reply.
+Keep the same shell and store settings. This example uses the connection from the [first query](/RSIM/rsim/first-query/#on-the-command-line).
 
 ```sh
-rsim devices "store:$data"
 rsim path "store:$data" \
   --source.ip 10.22.110.21 --source.port 40000 \
   --destination.ip 10.11.10.11 --destination.port 443 \

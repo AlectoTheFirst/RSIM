@@ -6,6 +6,7 @@ export const sections = [
     items: [
       { label: 'Introduction', slug: 'rsim/overview' },
       { label: 'Installation', slug: 'rsim/installation' },
+      { label: 'Authentication and access', slug: 'rsim/authentication' },
       { label: 'Run your first query', slug: 'rsim/first-query' },
       { label: 'Understand the results', slug: 'rsim/results' },
     ],

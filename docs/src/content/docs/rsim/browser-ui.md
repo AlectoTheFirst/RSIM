@@ -3,7 +3,11 @@ title: Browser UI
 description: Trace a connection, inspect the network map and check the snapshot behind a result.
 ---
 
-Open the server URL and select Trace. The [first query](/RSIM/rsim/first-query/#in-the-browser) lists the fields for a TCP connection. Select Run to see the forward paths and replies.
+## Sign in
+
+Open the instance URL. Enter the user name and password for a local account and select Sign in, or select the configured single sign-on provider. A [local server without an inventory database](/RSIM/rsim/installation/#add-a-local-browser-ui) opens directly.
+
+Select Trace. The [first query](/RSIM/rsim/first-query/#in-the-browser) lists the fields for a TCP connection. Select Run to see the forward paths and replies.
 
 ## Views
 
@@ -131,7 +135,7 @@ Open rsim at the URL that users visit to sign in. In Settings, configure the pro
 
 In Group mappings, associate the provider’s groups with access tiers. Matching groups grant their tiers together. A user without a matching group is denied access.
 
-Users with permission to manage their own tokens can open My API tokens from the account menu. Each token grants only its assigned scopes. Disabling a user invalidates the user's sessions and tokens.
+To [create or revoke a personal API token](/RSIM/rsim/authentication/#create-an-api-token), open My API tokens from the account menu. Each token grants only its assigned scopes. Disabling a user invalidates the user's sessions and tokens.
 
 In GitHub, choose the repository, branch and folders for scenarios and suites. Select Pull request sync to include scenarios from open pull requests. Save the source and select Sync. Check the last sync and any errors. The [REST API guide](/RSIM/rsim/rest-api/#github-sources) covers polling, webhooks and read-only scenarios.
 
