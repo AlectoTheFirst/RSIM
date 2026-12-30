@@ -173,10 +173,13 @@ fn text_keys_with_the_same_numeric_order_stay_distinct() {
     let prefix = ("192.0.2.1/32", None, "b");
     let before = neighbours(&[prefix, host]);
     let after = neighbours(&[host, prefix]);
+    // The cursor order of rows with the same numeric sort key stays stable.
+    assert_eq!(frame::rows_json(&before, &[0])[0][1], prefix.0);
+    assert_eq!(frame::rows_json(&after, &[0])[0][1], host.0);
     assert!(frame::diff(def, &before, &after, &key_text).is_empty());
     assert_eq!(
         frame::diff(def, &before, &neighbours(&[host]), &key_text),
-        [Change::Removed(1)]
+        [Change::Removed(0)]
     );
     assert_eq!(
         frame::diff(def, &neighbours(&[host]), &neighbours(&[prefix]), &key_text),

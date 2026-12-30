@@ -392,7 +392,7 @@ fn key_ranks(
     key_text: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Vec<u32> {
     let slots = slot_keys(ty, values, key_text, true);
-    let mut ranks = dense_ranks(slots.len(), |a, b| slots[a].cmp(&slots[b]));
+    let mut ranks = dense_ranks(slots.len(), |a, b| slots[a].0.cmp(&slots[b].0));
     ranks.remove(0);
     ranks
 }
@@ -1263,12 +1263,54 @@ pub enum Change {
     Changed(u32, u32),
 }
 
-fn joint_ids<T: Ord>(a: &[T], b: &[T]) -> (Vec<u32>, Vec<u32>) {
+fn joint_ids<'a>(a: &[Slot<'a>], b: &[Slot<'a>], ordered: bool) -> (Vec<u32>, Vec<u32>, bool) {
     let mut all: Vec<_> = a.iter().chain(b).collect();
     all.sort_unstable();
     all.dedup();
-    let id = |t: &T| all.binary_search(&t).expect("slot in combined dictionary") as u32;
-    (a.iter().map(id).collect(), b.iter().map(id).collect())
+    let collision = ordered && all.windows(2).any(|w| w[0].0 == w[1].0);
+    if collision {
+        all.dedup_by(|a, b| a.0 == b.0);
+    }
+    let id = |t: &Slot<'_>| {
+        let found = if collision {
+            all.binary_search_by(|v| v.0.cmp(&t.0))
+        } else {
+            all.binary_search(&t)
+        };
+        found.expect("slot in combined dictionary") as u32
+    };
+    (
+        a.iter().map(id).collect(),
+        b.iter().map(id).collect(),
+        collision,
+    )
+}
+
+fn pair_group(
+    out: &mut Vec<Change>,
+    before: std::ops::Range<usize>,
+    after: std::ops::Range<usize>,
+    row: impl Fn(usize, usize) -> usize,
+    value: impl Fn(usize, usize) -> Vec<u32>,
+) {
+    let (left_a, left_b) = pairing::unmatched(before, after, |side, r| value(side, row(side, r)));
+    if let ([a], [b]) = (left_a.as_slice(), left_b.as_slice()) {
+        out.push(Change::Changed(
+            row(0, *a as usize) as u32,
+            row(1, *b as usize) as u32,
+        ));
+    } else {
+        out.extend(
+            left_a
+                .into_iter()
+                .map(|r| Change::Removed(row(0, r as usize) as u32)),
+        );
+        out.extend(
+            left_b
+                .into_iter()
+                .map(|r| Change::Added(row(1, r as usize) as u32)),
+        );
+    }
 }
 
 /// The changes from the frame `before` to the frame `after`, in key order.
@@ -1293,13 +1335,18 @@ pub fn diff(
         .collect();
     // For each column: its index and the ids of its slots in each frame.
     type Ids = Vec<(usize, Vec<u32>, Vec<u32>)>;
-    let ids = |cols: &[usize], ordered: bool| -> Ids {
+    let mut collisions = Vec::new();
+    let mut ids = |cols: &[usize], ordered: bool| -> Ids {
         cols.iter()
             .map(|i| {
                 let ty = def.columns[*i].kind;
                 let a = slot_keys(ty, before.columns[*i].data.values(), key_text, ordered);
                 let b = slot_keys(ty, after.columns[*i].data.values(), key_text, ordered);
-                let (x, y) = joint_ids(&a, &b);
+                let (x, y, collision) = joint_ids(&a, &b, ordered);
+                if collision {
+                    let (u, v, _) = joint_ids(&a, &b, false);
+                    collisions.push((*i, u, v));
+                }
                 (*i, x, y)
             })
             .collect()
@@ -1348,21 +1395,34 @@ pub fn diff(
                 while je < nb && id(&kid, 1, je) == k {
                     je += 1;
                 }
+                let value = |side, r| id(&vid, side, r);
                 if ie == i + 1 && je == j + 1 {
-                    if id(&vid, 0, i) != id(&vid, 1, j) {
+                    if !collisions.is_empty() && id(&collisions, 0, i) != id(&collisions, 1, j) {
+                        out.push(Change::Removed(i as u32));
+                        out.push(Change::Added(j as u32));
+                    } else if value(0, i) != value(1, j) {
                         out.push(Change::Changed(i as u32, j as u32));
                     }
-                    i = ie;
-                    j = je;
-                    continue;
-                }
-                let (left_a, left_b) =
-                    pairing::unmatched(i..ie, j..je, |side, r| id(&vid, side, r));
-                if let ([a], [b]) = (left_a.as_slice(), left_b.as_slice()) {
-                    out.push(Change::Changed(*a, *b));
+                } else if collisions.is_empty() {
+                    pair_group(&mut out, i..ie, j..je, |_, r| r, value);
                 } else {
-                    out.extend(left_a.into_iter().map(Change::Removed));
-                    out.extend(left_b.into_iter().map(Change::Added));
+                    // Keep the display order of equal sort keys. Only split
+                    // this run by exact identity when pairing its rows.
+                    let mut groups = std::collections::BTreeMap::<_, [Vec<usize>; 2]>::new();
+                    for (side, rows) in [(0, i..ie), (1, j..je)] {
+                        for row in rows {
+                            groups.entry(id(&collisions, side, row)).or_default()[side].push(row);
+                        }
+                    }
+                    for group in groups.values() {
+                        pair_group(
+                            &mut out,
+                            0..group[0].len(),
+                            0..group[1].len(),
+                            |s, r| group[s][r],
+                            value,
+                        );
+                    }
                 }
                 i = ie;
                 j = je;
