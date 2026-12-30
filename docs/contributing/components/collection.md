@@ -18,6 +18,8 @@ In the [pipeline](../../../crates/rsim-collect/src/pipeline.rs), keep manual dev
 
 Keep bounded channels between scheduling, fetching, classification and storage. Hold the global and per-vendor fetch permits until the next stage accepts the capture. Preserve device ID order in the report. Test channel limits, manual requests, backoff and timeouts with paused Tokio time.
 
+The [payload queue](../../../crates/rsim-collect/src/pipeline/payload.rs) allows 256 MiB of raw sections and another 256 MiB of extracted rows. Count buffer capacity and keep the reservation through classification or the store write. If a completed batch cannot fit, stage its bytes in an encrypted anonymous file in the store directory before waiting for capacity. A batch larger than the allowance takes the whole reservation and stays on disk until a worker opens it. Active device reads, that worker's temporary data and section metadata can use additional memory. Run `cargo test --locked -p rsim-collect --lib a_blocked_sink -- --nocapture` to compare queued bytes for different peer counts and table sizes.
+
 ## Classify sections
 
 Define each [`SectionSpec`](../../../crates/rsim-collect/src/source.rs) once per device. Return sections in a fixed order. Derive follow-up commands from the same cycle. Start each serial timeout when the command goes out. The default limits are 20 seconds per section and 45 seconds per device. Equinix and Infrahub use the inventory timeout for paged sections. Keep completed replies when the device deadline expires. In a serial batch, stop on a connection error, 2 consecutive timeouts or the device deadline. Record unsent commands as failures.

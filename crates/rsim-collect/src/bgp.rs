@@ -160,31 +160,56 @@ pub(crate) fn combine_text(line: &str, parts: &[Part], answers: &[RawSection]) -
 /// direction. Each direction is `{"answer": <answer>}`, with an answer that
 /// is not JSON as a string, or `{"failed": <error>}`.
 pub(crate) fn combine_json(peers: &BTreeSet<Peer>, answers: &[RawSection]) -> Vec<u8> {
-    let mut top = serde_json::Map::new();
+    // Keep references in the same lexical key order as serde_json::Map.
+    // Parse and release one answer at a time instead of retaining the
+    // parsed trees of every peer alongside the raw and combined bytes.
+    use std::collections::BTreeMap;
+    let mut top = BTreeMap::new();
     let mut answers = answers.iter();
     for p in peers {
-        let vrf = top
-            .entry(p.vrf.clone())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        let mut tables = serde_json::Map::new();
-        for d in DIRECTIONS {
-            let Some(a) = answers.next() else { break };
-            let v = match &a.result {
-                Ok(bytes) => {
-                    let answer = serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
-                        Value::String(String::from_utf8_lossy(bytes).into_owned())
-                    });
-                    serde_json::json!({ "answer": answer })
-                }
-                Err(e) => serde_json::json!({ "failed": e.to_string() }),
-            };
-            tables.insert(d.to_string(), v);
-        }
-        if let Value::Object(m) = vrf {
-            m.insert(p.address.to_string(), Value::Object(tables));
-        }
+        let vrf = top.entry(p.vrf.as_str()).or_insert_with(BTreeMap::new);
+        let tables = DIRECTIONS
+            .into_iter()
+            .zip(answers.by_ref())
+            .collect::<BTreeMap<_, _>>();
+        vrf.insert(p.address.to_string(), tables);
     }
-    Value::Object(top).to_string().into_bytes()
+    let mut out = Vec::new();
+    object(&mut out, top, |out, vrf| {
+        object(out, vrf, |out, tables| {
+            object(out, tables, |out, section| {
+                let (name, value) = match &section.result {
+                    Ok(bytes) => (
+                        "answer",
+                        serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
+                            Value::String(String::from_utf8_lossy(bytes).into_owned())
+                        }),
+                    ),
+                    Err(e) => ("failed", Value::String(e.to_string())),
+                };
+                serde_json::to_writer(out, &BTreeMap::from([(name, value)]))
+                    .expect("a Vec accepts JSON");
+            });
+        });
+    });
+    out
+}
+
+fn object<K: AsRef<str>, V>(
+    out: &mut Vec<u8>,
+    values: std::collections::BTreeMap<K, V>,
+    write: impl Fn(&mut Vec<u8>, V),
+) {
+    out.push(b'{');
+    for (i, (key, value)) in values.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key.as_ref()).expect("a Vec accepts JSON");
+        out.push(b':');
+        write(out, value);
+    }
+    out.push(b'}');
 }
 
 /// The commands of a section that come from the answers of the sections
@@ -222,12 +247,17 @@ where
     let mut view = out.clone();
     rules.apply(&mut view, false);
     let mut pending = Vec::new();
-    for spec in later {
+    let mut later = later.into_iter().peekable();
+    while let Some(spec) = later.next() {
         let p = plan(&spec, &view);
         let answers = match &p.parts {
             Ok(parts) => fetch_parts(&spec, parts, timeouts, serial, read).await,
             Err(_) => Vec::new(),
         };
+        if later.peek().is_none() {
+            pending.push((spec, p, answers));
+            break;
+        }
         let mut seen = answers.clone();
         rules.apply(&mut seen, false);
         let result = combined(p.parts.as_deref(), p.what, &seen, |parts, a| {
@@ -239,6 +269,7 @@ where
         });
         pending.push((spec, p, answers));
     }
+    drop(view);
     let fixed_len = out.len();
     let lens: Vec<usize> = pending.iter().map(|(_, _, a)| a.len()).collect();
     for (_, _, answers) in &mut pending {
@@ -431,5 +462,69 @@ mod tests {
             l.trim().strip_prefix("address-family ipv4 vrf ")
         });
         assert_eq!(vrfs, ["BLUE", "RED"]);
+    }
+
+    #[test]
+    fn streamed_peer_tables_have_the_same_bytes_as_the_combined_tree() {
+        fn tree(peers: &BTreeSet<Peer>, answers: &[RawSection]) -> Vec<u8> {
+            let mut top = serde_json::Map::new();
+            let mut answers = answers.iter();
+            for p in peers {
+                let vrf = top
+                    .entry(p.vrf.clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                let mut tables = serde_json::Map::new();
+                for d in DIRECTIONS {
+                    let Some(a) = answers.next() else { break };
+                    let v = match &a.result {
+                        Ok(bytes) => {
+                            let answer =
+                                serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
+                                    Value::String(String::from_utf8_lossy(bytes).into_owned())
+                                });
+                            serde_json::json!({ "answer": answer })
+                        }
+                        Err(e) => serde_json::json!({ "failed": e.to_string() }),
+                    };
+                    tables.insert(d.to_string(), v);
+                }
+                if let Value::Object(m) = vrf {
+                    m.insert(p.address.to_string(), Value::Object(tables));
+                }
+            }
+            Value::Object(top).to_string().into_bytes()
+        }
+        let peers = ["192.0.2.2", "192.0.2.10", "2001:db8::1"]
+            .into_iter()
+            .map(|address| Peer {
+                vrf: "blue with a \"quote".into(),
+                address: address.parse().unwrap(),
+            })
+            .collect();
+        let sections = (0..9)
+            .map(|i| RawSection {
+                spec: SectionSpec {
+                    name: ROUTES,
+                    command: String::new(),
+                    class: rsim_store::Class::Observation,
+                    format: rsim_store::Format::Json,
+                    volatile: &[],
+                    extracts: &[],
+                    keep: &[],
+                    optional: true,
+                },
+                result: match i % 3 {
+                    0 => Ok(br#"{ "b" : 10, "a": [] }"#.to_vec()),
+                    1 => Err(TransportError::Command("failed command".into())),
+                    _ => Ok(b"plain text".to_vec()),
+                },
+            })
+            .collect::<Vec<_>>();
+        for n in 0..=sections.len() {
+            assert_eq!(
+                combine_json(&peers, &sections[..n]),
+                tree(&peers, &sections[..n])
+            );
+        }
     }
 }

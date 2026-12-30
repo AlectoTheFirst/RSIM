@@ -30,6 +30,7 @@ mod legacy_tests;
 mod manifest;
 mod offline;
 mod prune;
+mod queued;
 mod segments;
 mod store;
 mod table;
@@ -44,6 +45,7 @@ pub use manifest::{
 };
 pub use offline::{convert_store, restore_store, verify_store};
 pub use prune::Pruned;
+pub use queued::QueuedBytes;
 pub use store::{Cycle, DeviceUpdate, Prepared, Snapshot, Store};
 pub use table::{
     ADDRESSES, CLIENTS, Cell, ColType, Column, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS,
