@@ -14,6 +14,8 @@ Build diagrams from the leaves up with [`Dd::mk_node(level, lo, hi)`](../../../c
 
 Keep all node creation in `mk`. It looks up the normalised node in the frozen and local [unique tables](../../../crates/rsim-dd/src/unique.rs) before allocating a slot. Keep the table at most half full and preserve the saturating capacity checks. Use the evaluator's task and value stacks for walks whose depth can grow with the number of levels.
 
+At the load limit, probe before growing the table. On a miss, check that the arena can accept another node, then resize and recompute the slot. Keeping the smaller table on hits can lengthen probe chains. Compare repeated imports with fresh insertions at and around each threshold using the [retention benchmark](../../../crates/rsim-dd/benches/retention.rs). Set `RSIM_RETENTION_COUNT=1` for a separate heap run.
+
 ## Arena ownership
 
 `Dd::new` panics if the level count reaches or exceeds `FREE_LEVEL - 4`. Build shared functions in a root arena. `freeze` consumes the root and validates its nodes. Each scratch arena can use the frozen edges and add local nodes. A read-only view returns [`DdError::ArenaFrozen`](../../../crates/rsim-dd/src/error.rs) if an operation needs a new node.

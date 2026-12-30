@@ -5,17 +5,25 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
+use rsim_core::{Delay, DelayGap};
 use rsim_engine::{Twin, TwinBuilder};
 use rsim_topologies::*;
+
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
 
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: Each operation delegates the original pointer and layout to System.
+// The counters allocate no memory.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         LIVE.fetch_add(l.size() as isize, Ordering::Relaxed);
         unsafe { System.alloc(l) }
     }
@@ -24,6 +32,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         LIVE.fetch_add(n as isize - l.size() as isize, Ordering::Relaxed);
         unsafe { System.realloc(p, l, n) }
     }
@@ -31,6 +40,37 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static A: Counting = Counting;
+
+fn delay_allocations() {
+    for len in [16, 128, 1024] {
+        for missing in [false, true] {
+            let steps: Vec<_> = (0..len)
+                .map(|i| {
+                    if missing {
+                        Delay::unknown(DelayGap::Processing(fid(&format!("f{i}"))))
+                    } else {
+                        Delay::known(1)
+                    }
+                })
+                .collect();
+            let before = ALLOCS.load(Ordering::Relaxed);
+            let by_prefix = steps.iter().fold(Delay::zero(), |a, b| a.add(b));
+            let between = ALLOCS.load(Ordering::Relaxed);
+            let total = steps.iter().sum::<Delay>();
+            let after = ALLOCS.load(Ordering::Relaxed);
+            assert_eq!(total, by_prefix);
+            let (copies, sum) = (between - before, after - between);
+            if missing {
+                assert!(sum <= len && sum < copies);
+            } else {
+                assert_eq!((copies, sum), (0, 0));
+            }
+            println!(
+                "{len} steps, missing {missing}, allocations for prefix copies {copies}, path sum {sum}"
+            );
+        }
+    }
+}
 
 fn measure(name: &str, make: impl FnOnce() -> TwinBuilder) {
     let before = LIVE.load(Ordering::Relaxed);
@@ -76,6 +116,11 @@ fn held_predicates() {
 }
 
 fn main() {
+    run::report("memory", true, false);
+    if std::env::var_os("RSIM_DELAY_ALLOCATIONS").is_some() {
+        delay_allocations();
+        return;
+    }
     if std::env::var_os("RSIM_HELD_PREDICATES").is_some() {
         held_predicates();
         return;

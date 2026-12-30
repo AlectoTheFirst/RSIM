@@ -2,7 +2,7 @@
 //! query does.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use rsim_core::Header;
+use rsim_core::{Destination, Header, Verdict};
 use rsim_engine::{Answer, ExecOptions, Executor, Query, ReplyResult, Twin};
 use rsim_topologies::*;
 use std::hint::black_box;
@@ -13,32 +13,35 @@ fn query(twin: &Twin, h: &Header, reply: bool) -> Query {
     q
 }
 
-/// Prints the nodes that the run arenas, the reply arenas and the query
-/// arena of an answer made.
-fn report(name: &str, a: &Answer) {
-    let runs = |a: &Answer| -> Vec<usize> {
-        a.runs
-            .iter()
-            .map(|r| r.input.arena().local_nodes())
-            .collect()
-    };
-    let replies: Vec<usize> = a
-        .replies
-        .iter()
-        .filter_map(|r| match &r.result {
-            ReplyResult::Ran(x) => Some(runs(x)),
-            ReplyResult::NotRun(_) => None,
-        })
-        .flatten()
-        .collect();
+#[path = "support/query.rs"]
+mod checks;
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
+
+fn report(name: &str, a: &Answer, recipient: &str, sender: Option<&str>, paths: usize) {
+    let delivery = |id: &str| Verdict::Deliver(Destination::Endpoint(id.into()));
+    let work = checks::preflight(a, sender.is_some());
+    assert_eq!(a.verdict(), Some(&delivery(recipient)));
+    assert_eq!(a.checked_branch_count(), Some(paths));
+    if let Some(sender) = sender {
+        assert_eq!(work.associations, paths);
+        assert_eq!(work.unique_replies, 1);
+        assert_eq!(work.reply_branches, paths);
+        for reply in &a.replies {
+            let ReplyResult::Ran(a) = &reply.result else {
+                unreachable!()
+            };
+            assert_eq!(a.verdict(), Some(&delivery(sender)));
+        }
+    }
     eprintln!(
-        "{name}: run nodes {:?}, reply run nodes {replies:?}, query nodes {}",
-        runs(a),
-        a.input.arena().local_nodes()
+        "{name} paths={paths} reply_edges={} {work:?}",
+        a.replies.len()
     );
 }
 
 fn bench(c: &mut Criterion) {
+    run::report("single_path", false, false);
     if std::env::var_os("RSIM_HELD_PREDICATES").is_some() {
         let base = mini_enterprise(MiniOpts::default()).build().unwrap();
         for changed in [false, true] {
@@ -78,10 +81,16 @@ fn bench(c: &mut Criterion) {
     report(
         "mini-enterprise forward",
         &ex.run(&query(&mini, &h, false)).unwrap(),
+        "fra01-dns",
+        None,
+        1,
     );
     report(
         "mini-enterprise forward+reply",
         &ex.run(&query(&mini, &h, true)).unwrap(),
+        "fra01-dns",
+        Some("guest-client"),
+        1,
     );
     c.bench_function("mini-enterprise guest->dns forward (21 steps)", |b| {
         b.iter(|| black_box(ex.run(&query(&mini, black_box(&h), false)).unwrap()))
@@ -94,6 +103,9 @@ fn bench(c: &mut Criterion) {
     report(
         "mini-enterprise forward+reply, unstated defaults",
         &ex.run(&query(&mini, &stated, true)).unwrap(),
+        "fra01-dns",
+        Some("guest-client"),
+        1,
     );
     c.bench_function(
         "mini-enterprise guest->dns forward, unstated defaults (21 steps)",
@@ -110,6 +122,13 @@ fn bench(c: &mut Criterion) {
             ..ExecOptions::default()
         },
     );
+    report(
+        "mini-enterprise contract checks",
+        &ex_checked.run(&query(&mini, &h, true)).unwrap(),
+        "fra01-dns",
+        Some("guest-client"),
+        1,
+    );
     c.bench_function(
         "mini-enterprise guest->dns forward+reply, contract checks on",
         |b| b.iter(|| black_box(ex_checked.run(&query(&mini, black_box(&h), true)).unwrap())),
@@ -121,6 +140,9 @@ fn bench(c: &mut Criterion) {
     report(
         "chain of 10 routers forward",
         &ex.run(&query(&chain10, &h, false)).unwrap(),
+        "server",
+        None,
+        1,
     );
     c.bench_function("chain of 10 routers forward (60 steps)", |b| {
         b.iter(|| black_box(ex.run(&query(&chain10, black_box(&h), false)).unwrap()))
@@ -131,15 +153,7 @@ fn bench(c: &mut Criterion) {
     let ex = Executor::with_options(&fans, opts);
     let q = || Query::path(&fans, black_box(&h)).with_ingress("r1", "eth0");
     let a = ex.run(&q()).unwrap();
-    let reply = a.reply_of(0).expect("the reply ran");
-    eprintln!(
-        "3 stages of 8-way ECMP: {:?} on {} paths, reply {:?} on {} paths, {} replies",
-        a.verdict(),
-        a.branch_count(),
-        reply.verdict(),
-        reply.branch_count(),
-        a.replies.len()
-    );
+    report("3 stages of 8-way ECMP", &a, "host", Some("host"), 512);
     c.bench_function(
         "3 stages of 8-way ECMP forward+reply (512 paths each way)",
         |b| b.iter(|| black_box(ex.run(&q()).unwrap())),
