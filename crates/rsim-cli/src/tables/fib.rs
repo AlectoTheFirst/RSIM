@@ -161,11 +161,24 @@ pub(super) fn page(
 
 #[test]
 fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
-    use rsim_core::SourceSpan;
-    use rsim_functions::{Meta, RouteKind};
+    use rsim_core::{FunctionId, SourceSpan};
+    use rsim_functions::{Ingress, Meta, RouteKind, VrfSelection};
 
     let mut builder = rsim_engine::TwinBuilder::new();
     for (device, function) in [("r2", "main"), ("r1", "policy"), ("r1", "main")] {
+        let id = format!("{device}/{function}");
+        let meta = |name| Meta::new(name, device, &rsim_topologies::generic_router());
+        builder.add(Ingress {
+            meta: meta(format!("{id}/in")),
+            interface: function.into(),
+            next: FunctionId::new(format!("{id}/vrf")),
+        });
+        builder.add(VrfSelection {
+            meta: meta(format!("{id}/vrf")),
+            by_interface: BTreeMap::new(),
+            default_vrf: Some("red".into()),
+            next: FunctionId::new(&id),
+        });
         let tables = ["red", "blue"]
             .into_iter()
             .map(|vrf| {
@@ -195,11 +208,7 @@ fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
             })
             .collect();
         builder.add(RouteLookup {
-            meta: Meta::new(
-                format!("{device}/{function}"),
-                device,
-                &rsim_topologies::generic_router(),
-            ),
+            meta: meta(id),
             tables,
             fallback: None,
             local: None,

@@ -425,6 +425,8 @@ pub fn of_snapshot(
     store: &Store,
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceFacts>, StoreError> {
+    #[cfg(test)]
+    tests::SNAPSHOT_READS.set(tests::SNAPSHOT_READS.get() + 1);
     let mut out = BTreeMap::new();
     // UniFi labels can also name an inventory device or another switch.
     // Defer their insertion until every competing label is known.
@@ -713,6 +715,104 @@ fn velocloud_edges(store: &str, bytes: &[u8], file: &str) -> Vec<(String, Identi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SNAPSHOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn snapshot_builds_read_facts_once_across_independent_infrahub_branches() {
+        use crate::estate;
+        use rsim_store::{Class, DeviceUpdate, Format, HaSetting, SectionEntry};
+        use rsim_test_support::fixture_store;
+
+        let (_dir, data) = fixture_store::temporary();
+        let store = Store::open(data.join("store"), fixture_store::keys(&data)).unwrap();
+        let mut count = 0;
+        for branches in [0, 1, 4] {
+            if count < branches {
+                let time = fixture_store::TIME + branches * 1000;
+                let mut cycle = store.begin(time).unwrap();
+                for id in count..branches {
+                    let name = format!("branch-{id}");
+                    let blob = store.put_blob(b"[]").unwrap();
+                    let missing = id == 0;
+                    cycle
+                        .add(DeviceUpdate {
+                            device: name.clone(),
+                            vendor: "infrahub".into(),
+                            collected_at: time,
+                            sections: vec![SectionEntry {
+                                name: "cables".into(),
+                                command: "cables".into(),
+                                format: Format::Json,
+                                class: Class::Observation,
+                                blob: (!missing).then_some(blob),
+                                change_hash: (!missing).then_some(blob),
+                                collected_at: (!missing).then_some(time),
+                                status: if missing {
+                                    SectionStatus::Missing {
+                                        error: "timeout".into(),
+                                    }
+                                } else {
+                                    SectionStatus::Fresh
+                                },
+                            }],
+                            tables: BTreeMap::new(),
+                            management_address: Some(format!("198.51.100.{}", id + 1)),
+                            ssh_host_key: None,
+                            other_names: Vec::new(),
+                            ha: HaSetting::None,
+                        })
+                        .unwrap();
+                }
+                cycle.prepare().unwrap().unwrap().publish().unwrap();
+                count = branches;
+            }
+            let snapshot = store.latest().unwrap().unwrap();
+            let expected = of_snapshot(&store, &snapshot).unwrap();
+            SNAPSHOT_READS.set(0);
+            let (inputs, skipped) = estate::inputs(&store, &snapshot).unwrap();
+            assert_eq!(SNAPSHOT_READS.replace(0), usize::from(branches > 0));
+            let mut observed = 0;
+            for input in inputs {
+                let estate::Input::Infrahub {
+                    name,
+                    sections,
+                    facts,
+                } = input
+                else {
+                    continue;
+                };
+                assert_eq!(facts, expected);
+                assert_eq!(facts[&name].store_device, name);
+                if name == "branch-0" {
+                    assert!(!sections.contains_key("cables"));
+                    assert!(skipped.iter().any(|note| note.contains("branch-0/cables")));
+                } else {
+                    assert!(sections["cables"].1.starts_with(&format!("{name}/cables@")));
+                }
+                observed += 1;
+            }
+            assert_eq!(observed, branches);
+            let snapshot_estate = estate::build(&store, &snapshot).unwrap();
+            assert_eq!(snapshot_estate.facts, expected);
+            assert_eq!(SNAPSHOT_READS.replace(0), 1);
+            let twin = snapshot_estate.builder.build().unwrap();
+            let base = estate::base(&store, &snapshot, &twin).unwrap();
+            assert_eq!(SNAPSHOT_READS.replace(0), 1);
+            let held =
+                estate::build_scenario_on(&base, &twin, &store, &snapshot, &[], None).unwrap();
+            assert_eq!(held.facts, expected);
+            assert_eq!(SNAPSHOT_READS.replace(0), 0);
+            let fresh = estate::build_scenario(&store, &snapshot, &[]).unwrap();
+            assert_eq!(fresh.facts, expected);
+            assert_eq!(SNAPSHOT_READS.replace(0), 1);
+            let (combined, _) = estate::build_for_changes(&store, &snapshot).unwrap();
+            assert_eq!(combined.facts, expected);
+            assert_eq!(SNAPSHOT_READS.replace(0), 1);
+        }
+    }
 
     #[test]
     fn a_placeholder_serial_is_not_a_serial() {

@@ -122,7 +122,9 @@ pub fn write_join_snapshot(dir: &Path, failed: Option<&str>) {
 /// two addresses of the first MAC, including a duplicate observation.
 pub fn write_mac_estate(dir: &Path, devices: usize, rows: usize) {
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
-    let config = store.put_blob(b"{}").unwrap();
+    let config = store
+        .put_blob(br#"{"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}}}"#)
+        .unwrap();
     let mac = store.put_blob(b"mac_table").unwrap();
     let neighbours = store.put_blob(b"neighbours").unwrap();
     let mut cycle = store.begin(TIME).unwrap();

@@ -100,7 +100,8 @@ class Suites(unittest.TestCase):
     def test_shared_build_runs_only_frames_and_slow_with_the_original_ignore_flags(self):
         suite = "frames-and-slow"
         tests = self.groups["frames"] | self.groups["slow"]
-        self.assertEqual(len(tests), 13)
+        self.assertEqual(len(tests), 14)
+        self.assertIn(("rsim-api::integration", "github::partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried"), tests)
         data = report(tests, self.ignored)
         with patch.object(sys, "argv", ["suites.py", suite]), \
                 patch.object(suites, "check_sources"), \

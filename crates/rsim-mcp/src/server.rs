@@ -489,7 +489,7 @@ mod response_tests {
         assert_eq!(edited["revision"], "r3");
         change["title"] = json!("conflict");
         assert_eq!(
-            read(&mut server, "change_layer", change)["code"],
+            read(&mut server, "change_layer", change)["error"]["code"],
             "invalid_query"
         );
         let delete = json!({"scenario":"a","layer":1,"etag":edited["layers"][0]["etag"],"idempotency_key":"third","receipt":true});
