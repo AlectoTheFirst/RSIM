@@ -3503,7 +3503,8 @@ impl BaseBgp<'_> {
 
     /// Reconstructing the entire prior network for one isolated prefix
     /// costs more than a forward pass. Keep validation for dense changes
-    /// and for independent groups with a prior search to save.
+    /// and for groups with a prior search to save. Keep unclassified
+    /// groups such as defaults and aggregates on their original path.
     fn validate(&self, units: &[Vec<Member<'_>>], keys: &[BTreeSet<RouteKey>]) -> bool {
         let mut independent = units.iter().filter(|u| u.len() == 1).peekable();
         if independent.peek().is_none() {
@@ -3515,8 +3516,10 @@ impl BaseBgp<'_> {
         }
         independent.clone().count() >= keys.len().div_ceil(2)
             || independent.any(|u| {
-                self.prior(&keys[u[0].0])
-                    .is_some_and(|(_, g)| g.parts.iter().any(|p| p.steps > 0))
+                u[0].1.is_none()
+                    || self
+                        .prior(&keys[u[0].0])
+                        .is_some_and(|(_, g)| g.parts.iter().any(|p| p.steps > 0))
             })
     }
 }

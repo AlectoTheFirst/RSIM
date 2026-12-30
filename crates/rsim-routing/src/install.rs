@@ -2175,7 +2175,12 @@ mod tests {
                             "next hop resolution reached the limit of 64 passes"
                         ))
                     );
-                    assert_eq!(r.spans, span());
+                    let expected: Vec<_> = candidates
+                        .iter()
+                        .filter(|c| c.prefix == prefix.parse::<Prefix>().unwrap())
+                        .flat_map(|c| c.route.spans.iter().cloned())
+                        .collect();
+                    assert_eq!(r.spans, expected);
                 };
                 check(&route(160));
                 check("192.0.2.0/24");

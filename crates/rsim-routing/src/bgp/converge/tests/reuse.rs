@@ -162,8 +162,13 @@ fn indexed_events_match_independent_solves_and_decline_unordered_reports() {
         result: &fresh,
     };
     assert_eq!(keys.len(), 4);
-    let sparse = [vec![(0, None)], vec![(1, None), (2, None), (3, None)]];
-    let dense = [vec![(0, None)], vec![(1, None)], vec![(2, None), (3, None)]];
+    let member = |i: usize| {
+        let (target, _, spans) =
+            pec_signature(&net, &keys[i], &[], 0, &mut ClassBudget::default()).unwrap();
+        (i, Some((target, spans)))
+    };
+    let sparse = [vec![member(0)], vec![member(1), member(2), member(3)]];
+    let dense = [vec![member(0)], vec![member(1)], vec![member(2), member(3)]];
     assert!(!base.validate(&sparse, &keys));
     assert!(base.validate(&dense, &keys));
     let slots = reused(&net, &keys, &base, [0, 2, 3].into_iter());
