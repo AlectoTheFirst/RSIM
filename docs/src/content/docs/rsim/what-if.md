@@ -105,6 +105,8 @@ rsim applies edits to the `config` section of a VyOS, NX-OS, IOS-XR or IOS-XE de
 
 When rsim saves a configuration edit, it returns a preview of the added, changed, removed and unhandled stanzas. The preview identifies the affected areas as `ForwardingOnly`, `Filter`, `L2Topology`, `Igp`, `Bgp` or `LinkAttributes`.
 
+Changing a VyOS JSON object to an array changes the stanza even when both are empty. If later edits restore the original configuration tree, the trace uses its snapshot source lines.
+
 ## Revisions
 
 Changing the layers or base snapshot creates a new revision. Previous revisions remain available.
@@ -125,6 +127,8 @@ rsim builds the new twin before saving the revision. If the build rejects an edi
 A scenario folder holds one `<name>.json` file per named scenario. Names contain 1 to 63 lowercase letters, digits or hyphens. The form `d-` followed by 16 lowercase hexadecimal digits is reserved for drafts. An older shared scenario with that name keeps it. Use its returned twin ID, which includes `~shared.d-…~`, for queries and comparisons. Keep the folder outside the snapshot store. Each file contains the configuration text from its edits and has mode 0600.
 
 The full file includes `rsim_scenario` set to 1, the layers, revision history, optional description and suite names. A portable file contains the layers of one revision and omits the base snapshot and revision history. The REST API and What-If view use this portable format for imports and exports. GitHub sources read the same format.
+
+An import checks every layer, including disabled layers and layers from older revisions. An invalid edit or a layer outside the range of 1 to 256 edits rejects the whole file.
 
 ```json
 {
@@ -185,6 +189,8 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
 
+When a path listing could exceed 4,096 branches, the claim reports abbreviated evidence. An unknown terminal on any forward or reply path refutes `no-unknown`, even if another flood copy delivers the packet. A dropped reply or a return to a different known endpoint still refutes `stateful-symmetry`. Without a decisive counterexample, these abbreviated checks report `unknown`.
+
 A delivered TCP reset requires no automatic reply. Both `stateful-symmetry` and `no-unknown` treat that absence as expected. For a mix of SYN and reset requests the engine checks the SYN-ACK reply. An explicit `reply_tcp_flags` value asks for a hypothetical response even to a reset. If a required reply could not be calculated, both claims retain the uncertainty in suite and impact results.
 
 ## Impact report
@@ -199,7 +205,7 @@ The impact report compares a scenario with its base snapshot. Check the confirme
 
 The cause `W0` means a route depends on a protocol that the scenario cannot recompute. For example, increasing the distance of a static route can make a collected RIP backup competitive. Check the scenario layers and the route lookup in the trace for the changed setting and the backup row.
 
-The cause `routing_budget` means a routing calculation reached its work limit. The route detail identifies the calculation stage and the affected prefix. The cause `routing_internal` identifies an internal inconsistency in the calculation.
+When a routing calculation repeats a verified sequence of states, the affected routes report `routing_cycle`. The impact report groups these routes under `convergence`. A cycle across protocols can leave a session uncertain even when the BGP calculation alone settles.
 
 The cause `routing_budget` means the routing calculation reached a work or storage limit. Narrow the scope before running the comparison again. For `routing_internal`, preserve the snapshot ID, the affected group and the error detail for investigation. Neither result establishes a routing cycle.
 

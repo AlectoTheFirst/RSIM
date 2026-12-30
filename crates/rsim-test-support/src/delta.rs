@@ -21,6 +21,39 @@ pub fn assemble_scenario(
     held_scenario(inputs, sessions, hashes, layers).map(|(e, _)| e)
 }
 
+/// Build an independent snapshot from expected final configuration bytes,
+/// then the full and held scenarios. Supply only changed devices. The
+/// reference retains every observation and bypasses patching and preview.
+/// Use this for source edits where the same runtime state applies.
+pub fn source_scenario(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    changed: BTreeMap<String, Vec<u8>>,
+) -> [Estate; 3] {
+    let mut edited = inputs.clone();
+    let mut expected = BTreeSet::new();
+    for input in &mut edited {
+        let (name, config) = match input {
+            Input::Vyos { name, config, .. }
+            | Input::Nxos { name, config, .. }
+            | Input::Iosxr { name, config, .. }
+            | Input::Iosxe { name, config, .. } => (name, config),
+            _ => continue,
+        };
+        if let Some(bytes) = changed.get(name) {
+            assert!(config != bytes, "unchanged reference source for {name}");
+            config.clone_from(bytes);
+            expected.insert(name.clone());
+        }
+    }
+    assert_eq!(expected.len(), changed.len(), "missing source device");
+    let reference = estate::assemble_with(edited, sessions);
+    let (full, held) = builds(inputs, sessions, hashes, layers, Some(&expected)).unwrap();
+    [reference, full, held]
+}
+
 fn require_snapshot(snapshot: Estate) -> Twin {
     snapshot
         .builder
@@ -37,6 +70,16 @@ pub fn held_scenario(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<(Estate, Option<Reused>), String> {
+    builds(inputs, sessions, hashes, layers, None).map(|(full, held)| (full, Some(held.reused)))
+}
+
+fn builds(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    changed: Option<&BTreeSet<String>>,
+) -> Result<(Estate, Estate), String> {
     let full = estate::assemble_scenario(inputs.clone(), sessions, hashes, layers);
     let snapshot = estate::assemble_with(inputs.clone(), sessions);
     let twin = require_snapshot(snapshot);
@@ -48,12 +91,18 @@ pub fn held_scenario(
             Err(a)
         }
         (Ok(a), Ok(b)) => {
+            let expected = changed.unwrap_or(&a.source_changes);
+            assert_eq!(&a.source_changes, expected, "full source edits");
+            assert_eq!(&b.source_changes, expected, "held source edits");
             assert_eq!(a.reused, Reused::default(), "the reuse of the full build");
-            assert_eq!(b.reused.parsed, held_parse(&inputs, layers, &a));
+            assert_eq!(
+                b.reused.parsed,
+                held_parse(&inputs, layers, expected, &a.notes)
+            );
             assert!(b.reused.summaries.is_subset(&b.reused.parsed));
             assert!(b.reused.lowered.is_subset(&b.reused.parsed));
             same(&a, &b, &twin).expect("both scenario twins must build");
-            Ok((a, Some(b.reused)))
+            Ok((a, b))
         }
         (a, b) => panic!(
             "the full build gives {:?} and the build on a held base gives {:?}",
@@ -66,7 +115,12 @@ pub fn held_scenario(
 /// The VyOS, NX-OS, IOS-XR and IOS-XE devices of `inputs` with a config
 /// that the full build reads unchanged after all layers. An edit followed
 /// by its inverse restores both the source and eligibility for reuse.
-fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<String> {
+fn held_parse(
+    inputs: &[Input],
+    layers: &[Layer],
+    changed: &BTreeSet<String>,
+    notes: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
     let edited: BTreeSet<&str> = layers
         .iter()
         .filter_map(|l| match l {
@@ -74,11 +128,7 @@ fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<Str
             _ => None,
         })
         .collect();
-    assert!(
-        full.source_changes
-            .iter()
-            .all(|d| edited.contains(d.as_str()))
-    );
+    assert!(changed.iter().all(|d| edited.contains(d.as_str())));
     inputs
         .iter()
         .filter_map(|i| match i {
@@ -88,10 +138,9 @@ fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<Str
             | Input::Iosxe { name, .. } => Some(name),
             _ => None,
         })
-        .filter(|d| !full.source_changes.contains(*d))
+        .filter(|d| !changed.contains(*d))
         .filter(|d| {
-            !full
-                .notes
+            !notes
                 .get(*d)
                 .is_some_and(|n| n.iter().any(|t| t.starts_with("config not JSON")))
         })
@@ -208,14 +257,22 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
     Some((on, cost))
 }
 
-/// Compare small path queries from separate builds. Packet equality is
-/// local to one decision diagram arena, even for identical headers.
+/// Compare small path queries from separate builds in a fresh arena.
+/// An import fault would otherwise make distinct packet sets compare empty.
 pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
+    use rsim_core::{SetArena, TraceStep};
     use rsim_engine::{Mode, ReplyResult};
     assert_eq!(full.mode, Mode::Path);
     assert_eq!(full.mode, held.mode);
-    let arena = full.input.arena();
-    assert_eq!(full.input, held.input.copy_to(arena));
+    let arena = &SetArena::standalone();
+    assert_eq!(full.input.copy_to(arena), held.input.copy_to(arena));
+    assert_eq!(full.runs.len(), held.runs.len());
+    for (a, b) in full.runs.iter().zip(&held.runs) {
+        assert_eq!(a.ingress, b.ingress);
+        assert_eq!(a.assumption, b.assumption);
+        assert_eq!(a.input.copy_to(arena), b.input.copy_to(arena));
+        assert_eq!(a.checked_branch_count(), b.checked_branch_count());
+    }
     assert_eq!(full.summary.len(), held.summary.len());
     for (a, b) in full.summary.iter().zip(&held.summary) {
         assert_eq!(a.summary, b.summary);
@@ -224,6 +281,13 @@ pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
     assert_eq!(full.branch_count(), held.branch_count());
     assert_eq!(full.replies.len(), held.replies.len());
     for (a, b) in full.branches().zip(held.branches()) {
+        assert_eq!((a.run, a.index), (b.run, b.index));
+        assert_eq!(
+            full.runs[a.run].return_target(a.end),
+            held.runs[b.run].return_target(b.end),
+            "return target of branch {}",
+            a.index
+        );
         assert_eq!(a.verdict, b.verdict);
         let context = |branch: &rsim_core::Context| {
             use rsim_core::{Attr, SessionMatch};
@@ -241,17 +305,20 @@ pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
         assert_eq!(a.delay, b.delay);
         assert_eq!(a.mtu, b.mtu);
         assert_eq!(a.steps.len(), b.steps.len());
+        let step = |s: &TraceStep| TraceStep {
+            input: s.input.copy_to(arena),
+            output: s.output.copy_to(arena),
+            ..s.clone()
+        };
         for (x, y) in a.steps.iter().zip(&b.steps) {
-            let mut step = (**y).clone();
-            step.input = y.input.copy_to(x.input.arena());
-            step.output = y.output.copy_to(x.output.arena());
-            assert_eq!(**x, step);
+            assert_eq!(step(x), step(y));
         }
         match (full.reply_for(&a), held.reply_for(&b)) {
             (Some(ReplyResult::Ran(x)), Some(ReplyResult::Ran(y))) => same_path(x, y),
             (x, y) => assert_eq!(x, y),
         }
     }
+    assert_eq!(arena.fault(), None, "path comparison fault");
 }
 
 #[cfg(test)]

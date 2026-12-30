@@ -138,15 +138,15 @@ pub(crate) fn title(title: Option<&str>) -> Result<Option<String>, QueryError> {
     Ok(Some(t.to_string()))
 }
 
-/// The edits of a layer. Each edit is a layer of the engine.
-pub(crate) fn edits(edits: &[EditIn]) -> Result<Vec<EditIn>, QueryError> {
+/// Each edit must form a layer of the engine, even in a disabled slot.
+pub(crate) fn check_edits(edits: &[EditIn]) -> Result<(), QueryError> {
     if edits.is_empty() || edits.len() > EDITS {
         return Err(invalid(format!("a layer has 1 to {EDITS} edits")));
     }
     for (k, e) in edits.iter().enumerate() {
         crate::layers::edit(e).map_err(|t| invalid(format!("edit {}: {t}", k + 1)))?;
     }
-    Ok(edits.to_vec())
+    Ok(())
 }
 
 /// The description of a scenario. An empty description is no
@@ -298,10 +298,12 @@ impl File {
 
     /// Adds a layer after the layers of the newest revision.
     pub fn add_layer(&mut self, author: &str, layer: &LayerIn) -> Result<(), QueryError> {
+        let title = title(layer.title.as_deref())?;
+        check_edits(&layer.edits)?;
         let entry = Entry {
-            title: title(layer.title.as_deref())?,
+            title,
             author: author.to_string(),
-            edits: edits(&layer.edits)?,
+            edits: layer.edits.clone(),
         };
         let head = &self.revisions[self.head()];
         let base = head.base.clone();
@@ -333,7 +335,8 @@ impl File {
             entry.title = title(Some(t))?;
         }
         if let Some(e) = &change.edits {
-            entry.edits = edits(e)?;
+            check_edits(e)?;
+            entry.edits.clone_from(e);
         }
         let enabled = change.enabled.unwrap_or(layers[i].enabled);
         let action = if entry != old {

@@ -492,6 +492,30 @@ fn the_reply_starts_at_the_attachment_point_of_the_destination() {
 }
 
 #[test]
+#[should_panic(expected = "return target of branch")]
+fn an_ambiguous_sender_changes_the_path_comparison_even_if_the_reply_is_delivered() {
+    use rsim_engine::{Endpoint, ReturnTarget};
+
+    let mut builder = estate().builder;
+    let query = |t: Twin| run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let known = query(builder.clone().build().unwrap());
+    builder.endpoint(Endpoint {
+        id: "another-host".into(),
+        addresses: vec![ip("192.0.2.70")],
+    });
+    let ambiguous = query(builder.build().unwrap());
+    let target = |a: &Answer| {
+        let reply = a.reply_of(0).unwrap();
+        let branch = reply.branches().next().unwrap();
+        assert!(matches!(branch.verdict, Verdict::Deliver(_)));
+        reply.runs[branch.run].return_target(branch.end)
+    };
+    assert_eq!(target(&known), ReturnTarget::Sender);
+    assert_eq!(target(&ambiguous), ReturnTarget::Unverified);
+    delta::same_path(&known, &ambiguous);
+}
+
+#[test]
 fn each_link_step_shows_the_speed_duplex_and_media_of_both_ends() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);

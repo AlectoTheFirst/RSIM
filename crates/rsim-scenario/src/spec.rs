@@ -7,7 +7,8 @@ use rsim_contract::error::QueryError;
 use rsim_contract::scenario::{SPEC_LAYERS, SPEC_VERSION, ScenarioSpec, SpecLayer};
 
 use crate::file::{
-    Entry, File, Revision, Slot, check_base, check_name, description, edits, invalid, suites, title,
+    Entry, File, Revision, Slot, check_base, check_edits, check_name, description, invalid, suites,
+    title,
 };
 
 /// Refuses a portable scenario that [`File::from_spec`] cannot read.
@@ -29,7 +30,7 @@ pub fn check(spec: &ScenarioSpec) -> Result<(), QueryError> {
     for (n, l) in spec.layers.iter().enumerate() {
         let at = |e: QueryError| invalid(format!("layer {}: {}", n + 1, e.detail));
         title(l.title.as_deref()).map_err(at)?;
-        edits(&l.edits).map_err(at)?;
+        check_edits(&l.edits).map_err(at)?;
     }
     Ok(())
 }
@@ -47,7 +48,7 @@ impl File {
             let key = file.intern(Entry {
                 title: title(l.title.as_deref())?,
                 author: author.to_string(),
-                edits: edits(&l.edits)?,
+                edits: l.edits.clone(),
             });
             layers.push(Slot {
                 key,
@@ -127,6 +128,12 @@ impl File {
     /// idempotency key.
     pub fn imported(mut self, name: Option<&str>) -> Result<File, QueryError> {
         self.check().map_err(invalid)?;
+        // Validate each layer once across all revisions. Stored files retain
+        // their separate readability check in File::check.
+        for entry in self.pool.values() {
+            title(entry.title.as_deref())?;
+            check_edits(&entry.edits)?;
+        }
         if let Some(n) = name {
             check_name(n)?;
             self.name = n.to_string();
@@ -245,6 +252,88 @@ mod tests {
         bad.layers[0].edits.clear();
         assert!(f.sync_spec(&bad, later, "bob", "sync 4").is_err());
         assert_eq!(f.revisions.len(), 3);
+    }
+
+    #[test]
+    fn full_and_portable_imports_check_the_edit_limit_in_every_layer() {
+        for count in [0, 1, 256, 257] {
+            for index in [0, 1] {
+                let mut portable = spec();
+                let mut file = File::from_spec(&portable, BASE, "ann").unwrap();
+                let layer = &mut portable.layers[index];
+                layer.edits = vec![layer.edits[0].clone(); count];
+                let slot = &file.revisions[0].layers[index];
+                let mut entry = file.entry(slot).clone();
+                entry.edits.clone_from(&layer.edits);
+                let key = file.intern(entry);
+                file.revisions[0].layers[index].key = key;
+                let valid = (1..=256).contains(&count);
+                assert_eq!(File::from_spec(&portable, BASE, "ann").is_ok(), valid);
+                assert_eq!(file.clone().imported(None).is_ok(), valid);
+                file.revert("bob", "base").unwrap();
+                assert_eq!(file.clone().imported(None).is_ok(), valid);
+                if valid {
+                    let wire = serde_json::to_vec(&file).unwrap();
+                    let restored = serde_json::from_slice::<File>(&wire)
+                        .unwrap()
+                        .imported(None)
+                        .unwrap();
+                    assert_eq!(restored.to_spec(0), portable);
+                    assert!(restored.to_spec(1).layers.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_historical_layer_leaves_the_store_unchanged() {
+        use crate::{MemoryStore, ScenarioStore};
+
+        let store = MemoryStore::new();
+        let saved = File::from_spec(&spec(), BASE, "ann").unwrap();
+        let name = &saved.name;
+        store
+            .update(name, "ann", &mut |_| Ok(Some(saved.clone())))
+            .unwrap();
+        for invalid_title in [false, true] {
+            let mut file = saved.clone();
+            file.revert("bob", "base").unwrap();
+            let key = &file.revisions[0].layers[1].key;
+            let entry = file.pool.get_mut(key).unwrap();
+            if invalid_title {
+                entry.title = Some("x".repeat(201));
+            } else {
+                entry.edits[0] = EditIn::State {
+                    text: "drain-device wan1".into(),
+                };
+            }
+            let result = store.publish(name, "renamed", "bob", &mut |_| {
+                file.clone().imported(Some("renamed")).map(Some)
+            });
+            assert_eq!(result.unwrap_err().code, ErrorCode::InvalidQuery);
+            assert_eq!(store.read(name).unwrap().file, saved);
+            assert_eq!(store.names().unwrap(), std::slice::from_ref(name));
+        }
+    }
+
+    #[test]
+    fn an_older_version_one_file_keeps_its_original_revision_and_labels() {
+        let mut old = File::from_spec(&spec(), BASE, "ann").unwrap();
+        old.description = None;
+        old.suites.clear();
+        old.revert("bob", "base").unwrap();
+        let wire = serde_json::to_value(&old).unwrap();
+        for field in ["description", "suites", "keys"] {
+            assert!(wire.get(field).is_none());
+        }
+        let file = serde_json::from_value::<File>(wire)
+            .unwrap()
+            .imported(None)
+            .unwrap();
+        assert_eq!(file, old);
+        let plan = crate::Plan::of(&file, &file.revisions[0]).unwrap();
+        assert_eq!(plan.labels, ["1"]);
+        assert!(file.revisions[1].layers.is_empty());
     }
 
     #[test]

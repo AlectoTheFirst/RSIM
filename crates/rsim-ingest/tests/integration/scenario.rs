@@ -19,6 +19,8 @@ use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch
 use rsim_test_support::delta;
 use rsim_test_support::spans;
 
+mod source;
+
 fn inputs(mismatch: bool) -> Vec<Input> {
     inputs_of(triangle::devices(mismatch))
 }
