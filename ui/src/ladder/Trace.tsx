@@ -27,8 +27,7 @@ import {
   destinationOf,
   exitNotice,
   functionLabel,
-  functionNames,
-  functionWidth,
+  answerFunctionWidth,
   ingressHint,
   ladder,
   ladderOf,
@@ -507,7 +506,7 @@ export function TraceView(props: {
     () => (shown && path ? (both && fwd && rep ? ladderOf(shown, level, [fwd, rep], setMode) : ladder(shown, level, path, setMode)) : null),
     [shown, level, path?.branch, path?.replyOf, both, rep?.branch, rep?.replyOf, setMode],
   );
-  const fnWidth = useMemo(() => (answer ? functionWidth(functionNames(answer)) : SIZE.colFunction), [answer]);
+  const fnWidth = useMemo(() => (answer ? answerFunctionWidth(answer) : SIZE.colFunction), [answer]);
   const sites = useInventorySites(canReadInventory);
   const pathDevices = useMemo(() => (path ? (list.find((p) => p.ref.branch === path.branch && p.ref.replyOf === path.replyOf)?.devices ?? []) : []), [list, path?.branch, path?.replyOf]);
   const storeDevices = useStoreDevices(result?.twin ?? twin, pathDevices, sites, canReadDevices);

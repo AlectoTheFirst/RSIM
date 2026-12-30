@@ -1,11 +1,13 @@
 /// <reference types="vite/client" />
 import { afterEach, expect, it, vi } from "vitest";
-import { type ComponentChildren, isValidElement, toChildArray } from "preact";
+import { type ComponentChildren, h, render, isValidElement, toChildArray } from "preact";
 import pathJson from "../../crates/rsim-cli/tests/golden/leaf-spine.json?raw";
 import setJson from "../../crates/rsim-cli/tests/golden/set-mini-enterprise.json?raw";
 import missedRoute from "../../crates/rsim-cli/tests/golden/leaf-spine-no-route.json?raw";
 import routingJson from "../../crates/rsim-cli/tests/integration/routing_reasons.json?raw";
-import { decidingStep, detailSources, ladder } from "../src/ladder/layout";
+import { useMemo } from "preact/hooks";
+import { act } from "preact/test-utils";
+import { answerFunctionWidth, functionNames, functionWidth, ladderOf, decidingStep, detailSources, ladder } from "../src/ladder/layout";
 import { VerdictText } from "../src/ladder/Ladder";
 import { StepPanel } from "../src/ladder/StepPanel";
 import { unknownLabel } from "../src/ladder/setLayout";
@@ -145,4 +147,52 @@ it("discards a late detail read when the user leaves that step", async () => {
   controller.abort();
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
   expect(send.mock.calls[0]![1].signal).toBe(controller.signal);
+});
+
+it("sizes repeated reply steps without expanding unselected paths on a rerender", async () => {
+  const make = (label: string, count: number) => {
+    const c = compact(path);
+    const branch = c.result.answer.branches[0]!;
+    const repeated = Array.from({ length: 50 }, (_, i) => ({ ...c.trace.steps[0]!, index: i + 1, device: "r1", function: "r1/in" }));
+    const reply = { ...repeated[0]!, index: 51, device: "r2", function: `r2/${label}` };
+    c.trace.steps = [...repeated, reply, { ...reply, function: "unused".repeat(100) }];
+    const ids = repeated.map((_, i) => i);
+    const branches = Array.from({ length: count }, (_, index) => ({ ...branch, index }));
+    const response = { ...c.result.answer, branches, replies: [] };
+    c.result.answer = { ...c.result.answer, branches, replies: [{ ...c.result.answer.replies[0]!, forward_branch: 0, answer: response }] };
+    c.trace.branches = [...branches.map(() => ids), ...branches.map(() => [...ids, 50])];
+    return expandTrace(c).answer;
+  };
+  const container = { childNodes: [] } as unknown as HTMLElement;
+  const widths: number[] = [];
+  const keys: string[] = [];
+  const measured = vi.fn(answerFunctionWidth);
+  function Probe(props: { a: Answer; pixels: number; branch: number; level: "function" | "device" }) {
+    const { a, pixels, branch, level } = props;
+    widths.push(useMemo(() => measured(a, pixels), [a, pixels]));
+    const model = ladderOf(a, level, [{ replyOf: null, branch: 0 }, { replyOf: 0, branch }]);
+    keys.push(model.rows.at(-1)!.key);
+    return null;
+  }
+  for (const count of [32, 1024]) {
+    const a = make("x".repeat(26), count);
+    const unselected = vi.spyOn(a.branches[1]!, "steps", "get");
+    measured.mockClear();
+    const draw = async (answer: Answer, pixels: number, branch: number, level: "function" | "device") =>
+      act(() => render(h(Probe, { a: answer, pixels, branch, level }), container));
+    await draw(a, 8, 0, "function");
+    await draw(a, 8, 1, "function");
+    await draw(a, 8, 1, "device");
+    expect(measured).toHaveBeenCalledTimes(1);
+    expect(keys.slice(-3)).toEqual(["r0.0.51", "r0.1.51", "r0.1.51"]);
+    await draw(a, 11, 1, "function");
+    expect(measured).toHaveBeenCalledTimes(2);
+    expect(unselected).not.toHaveBeenCalled();
+    const legacy = functionNames(a);
+    expect(widths.slice(-4)).toEqual([8, 8, 8, 11].map(pixels => functionWidth(legacy, pixels)));
+    const other = make("out", count);
+    await draw(other, 11, 1, "function");
+    expect(widths.at(-1)).toBe(functionWidth(["out"], 11));
+  }
+  await act(() => render(null, container));
 });
