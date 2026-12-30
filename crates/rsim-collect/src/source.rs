@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rsim_store::{Class, Format, Row, TableSchema};
 use tokio::time::Instant;
 
@@ -158,24 +158,46 @@ pub async fn fetch_sections<'a, F>(
 where
     F: Fn(String) -> BoxFuture<'a, Result<Vec<u8>, TransportError>>,
 {
-    let times: Timeouts = timeouts.into();
+    let mut replies = vec![Err(TransportError::Timeout); specs.len()];
+    let commands = specs.iter().map(|s| s.command.clone()).collect();
+    read_commands(commands, timeouts.into(), serial, read, |i, result| {
+        replies[i] = result
+    })
+    .await;
+    specs
+        .into_iter()
+        .zip(replies)
+        .map(|(spec, result)| RawSection { spec, result })
+        .collect()
+}
+
+/// Each reply reaches the consumer as soon as its read completes. The
+/// ordinal identifies the command even when an earlier read is pending.
+/// Parallel reads share the original cut-off, including time spent waiting
+/// for an SSH channel. A serial command starts a fresh section timer.
+pub(crate) async fn read_commands<'a, F>(
+    commands: Vec<String>,
+    times: Timeouts,
+    serial: bool,
+    read: F,
+    mut consume: impl FnMut(usize, Result<Vec<u8>, TransportError>),
+) where
+    F: Fn(String) -> BoxFuture<'a, Result<Vec<u8>, TransportError>>,
+{
+    let commands = commands.into_iter().enumerate();
     if serial {
-        let mut out = Vec::with_capacity(specs.len());
         let mut timeouts = 0;
         let mut stop: Option<String> = None;
-        for spec in specs {
+        for (i, command) in commands {
             let now = Instant::now();
             if stop.is_none() && times.deadline.is_some_and(|d| now >= d) {
                 stop = Some("the time of the device ended".into());
             }
             if let Some(why) = &stop {
-                out.push(RawSection {
-                    spec,
-                    result: Err(TransportError::Connect(format!("not sent: {why}"))),
-                });
+                consume(i, Err(TransportError::Connect(format!("not sent: {why}"))));
                 continue;
             }
-            let result = tokio::time::timeout_at(times.end(now), read(spec.command.clone()))
+            let result = tokio::time::timeout_at(times.end(now), read(command))
                 .await
                 .unwrap_or(Err(TransportError::Timeout));
             match &result {
@@ -188,23 +210,25 @@ where
                 }
                 _ => timeouts = 0,
             }
-            out.push(RawSection { spec, result });
+            consume(i, result);
         }
-        return out;
+        return;
     }
     let end = times.end(Instant::now());
-    let reads = specs.iter().map(|s| {
-        let f = read(s.command.clone());
-        async move {
-            tokio::time::timeout_at(end, f)
-                .await
-                .unwrap_or(Err(TransportError::Timeout))
-        }
-    });
-    let results = join_all(reads).await;
-    specs
-        .into_iter()
-        .zip(results)
-        .map(|(spec, result)| RawSection { spec, result })
-        .collect()
+    let mut pending = commands
+        .map(|(i, command)| {
+            let f = read(command);
+            async move {
+                (
+                    i,
+                    tokio::time::timeout_at(end, f)
+                        .await
+                        .unwrap_or(Err(TransportError::Timeout)),
+                )
+            }
+        })
+        .collect::<FuturesUnordered<_>>();
+    while let Some((i, result)) = pending.next().await {
+        consume(i, result);
+    }
 }

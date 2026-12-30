@@ -638,6 +638,24 @@ export async function getInventory(signal?: AbortSignal): Promise<Inventory> {
   return getJson("/v1/inventory", signal);
 }
 
+/** A page of assigned site names. Versions are decimal strings, independent of the twin. */
+export async function getSiteNames(q: string, offset: number, version: string | null, signal: AbortSignal): Promise<components["schemas"]["SiteNames"]> {
+  const params = new URLSearchParams({ q, offset: String(offset) });
+  if (version !== null) params.set("version", version);
+  return getJson(`/v1/inventory/site-names?${params}`, signal);
+}
+
+export async function getSiteMembers(site: string, signal: AbortSignal): Promise<components["schemas"]["SiteAssignments"]> {
+  return getJson(`/v1/inventory/site-members?${new URLSearchParams({ site })}`, signal);
+}
+
+export async function getDeviceSites(names: string[], version: string | null, signal: AbortSignal): Promise<components["schemas"]["SiteAssignments"]> {
+  const params = new URLSearchParams();
+  for (const name of names) params.append("device", name);
+  if (version !== null) params.set("version", version);
+  return getJson(`/v1/inventory/device-sites?${params}`, signal);
+}
+
 /** The devices of the inventory with the settings of their groups resolved. */
 export async function getResolvedDevices(): Promise<ResolvedDevice[]> {
   const body = await getJson<{ devices: ResolvedDevice[] }>("/v1/inventory/devices");
@@ -820,9 +838,55 @@ export async function cloneScenario(name: string, body: CloneIn): Promise<Scenar
   return sendJson("POST", `/v1/scenarios/${encodeURIComponent(name)}/clone`, body);
 }
 
-/** Appends a layer to a named scenario. */
+/** The write is confirmed, so close the editor even when the scenario cannot be displayed. */
+export class LayerSaved extends Error {}
+
+/** An answer can be lost after the write. A busy server refused the request before the write. */
+function uncertainAdd(e: unknown): boolean {
+  if (!(e instanceof ApiProblem)) return true;
+  if (e.status === 503) return !e.code || e.code === "time_limit" || e.code === "resource_limit";
+  return e.status === 408 || e.status >= 500;
+}
+
+/** Reject an incomplete answer before it can replace the active session. */
+function savedScenario(out: ScenarioOut | null, name: string): out is ScenarioOut {
+  return out?.rsim_json === 2 && out.kind === "scenario" && out.scenario === name &&
+    typeof out.revision === "string" && /^r[1-9]\d*$/.test(out.revision) &&
+    typeof out.twin?.id === "string" && Array.isArray(out.layers) && Array.isArray(out.revisions);
+}
+
+/** Appends once. Only a receipt lookup may follow a lost answer, even on an older server. */
 export async function addScenarioLayer(name: string, body: LayerIn): Promise<ScenarioOut> {
-  return sendJson("POST", `/v1/scenarios/${encodeURIComponent(name)}/layers`, body);
+  const path = `/v1/scenarios/${encodeURIComponent(name)}/layers`;
+  // getRandomValues also works on a local HTTP server.
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("");
+  const headers = { ...JSON_HEADERS, "idempotency-key": key };
+  const layer = JSON.stringify(body);
+  try {
+    const response = await send(path, { method: "POST", headers, body: layer });
+    const out = (await response.json()) as ScenarioOut;
+    if (savedScenario(out, name)) return out;
+  } catch (e) {
+    if (!uncertainAdd(e)) throw e;
+  }
+
+  let revision: string;
+  try {
+    const response = await send(path, { method: "POST", headers, body: `{"receipt_for":${layer}}` });
+    const receipt = (await response.json()) as components["schemas"]["LayerReceipt"];
+    if (receipt.rsim_json !== 2 || receipt.kind !== "layer_receipt" || receipt.scenario !== name ||
+        typeof receipt.revision !== "string" || !/^r[1-9]\d*$/.test(receipt.revision)) {
+      throw new Error("Invalid layer receipt");
+    }
+    revision = receipt.revision;
+  } catch {
+    throw new Error(`Save unconfirmed. Reopen ${name} and check its layers before adding this one again.`);
+  }
+
+  // A later edit may have changed the head. Never show an old revision as current.
+  const current = await getScenario(name).catch(() => null);
+  if (savedScenario(current, name) && current.revision === revision) return current;
+  throw new LayerSaved(`Layer saved to ${name} at ${revision}. Reopen the scenario. Do not add the layer again.`);
 }
 
 /** Updates a layer of a named scenario with its `If-Match` ETag. */

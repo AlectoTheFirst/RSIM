@@ -177,6 +177,25 @@ pub(crate) fn suites(names: &[String]) -> Result<Vec<String>, QueryError> {
     Ok(names.to_vec())
 }
 
+pub(crate) fn revision_index(
+    name: &str,
+    total: usize,
+    revision: &str,
+) -> Result<usize, QueryError> {
+    revision
+        .strip_prefix('r')
+        .filter(|d| !d.starts_with('0') && d.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|d| d.parse::<usize>().ok())
+        .filter(|n| (1..=total).contains(n))
+        .map(|n| n - 1)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{revision:?} is not a revision of {}: r1 to r{}",
+                name, total
+            ))
+        })
+}
+
 impl File {
     /// A scenario with the revision `r1`, which has no layer.
     pub fn create(name: &str, base: &str, author: &str) -> Result<File, QueryError> {
@@ -239,19 +258,7 @@ impl File {
 
     /// The position of the revision `r<n>`.
     pub fn index(&self, revision: &str) -> Result<usize, QueryError> {
-        revision
-            .strip_prefix('r')
-            .filter(|d| !d.starts_with('0') && d.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|d| d.parse::<usize>().ok())
-            .filter(|n| (1..=self.revisions.len()).contains(n))
-            .map(|n| n - 1)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{revision:?} is not a revision of {}: r1 to r{}",
-                    self.name,
-                    self.revisions.len()
-                ))
-            })
+        revision_index(&self.name, self.revisions.len(), revision)
     }
 
     /// The content of a layer of a revision of the file.

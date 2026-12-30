@@ -80,7 +80,7 @@ import {
   summaryResultKind,
   summaryResultText,
 } from "./model";
-import { addLayerOrDraft, downloadJson, exportSessionSpec, sessionOps } from "./ops";
+import { addLayerNoted, downloadJson, exportSessionSpec, sessionOps } from "./ops";
 
 export interface WhatIfProps {
   /** Base snapshot or twin selected in the top bar. */
@@ -92,7 +92,7 @@ export interface WhatIfProps {
   /** Current active what-if session held at the app level. */
   session: WhatIfSession | null;
   /** Updates the active session held at the app level. */
-  onSession: (s: WhatIfSession | null) => void;
+  onSession: (s: WhatIfSession | null, from?: WhatIfSession | null) => void;
   /** Selected suite names held at the app level (shared with CLI copy). */
   suites: SuiteSelection;
   onSuites: (names: SuiteSelection) => void;
@@ -516,11 +516,9 @@ export function WhatIfView(props: WhatIfProps) {
   const handleAddLayer = async (title: string | null, edits: EditIn[]) => {
     setBusy(true);
     try {
-      const out = await addLayerOrDraft(session, canWrite, isSnapshot(twin) ? twin : null, { title, enabled: true, edits });
-      onSession(sessionOf(out.scenario));
+      await addLayerNoted(session, canWrite, isSnapshot(twin) ? twin : null, { title, enabled: true, edits }, (next) => onSession(next, session));
       setEditorOpen(false);
       refreshScenarios();
-      toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added`);
     } catch (ex: unknown) {
       toastProblem(errText(ex));
     } finally {

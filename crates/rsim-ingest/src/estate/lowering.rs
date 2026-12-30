@@ -2,12 +2,128 @@
 use super::*;
 use crate::{bgp_build::VrfBgp, links::External, ospf::DeviceOspf};
 
-/// A bridge has no routed exit to classify. Record this at lowering time
-/// while the gateway pass already has each routed egress in hand.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Inputs external to the device's parsed config, observed routes and
+/// joins. The retained route and egress functions own the source spans.
+#[derive(PartialEq, Eq)]
 pub(super) enum GatewayInput {
     Unused,
+    /// The complete set of reads could not be established.
     Routed,
+    Tracked(Box<GatewayReads>),
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct GatewayReads {
+    addresses: BTreeMap<IpAddr, Address>,
+    ports: BTreeMap<String, Port>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Address {
+    pub member: bool,
+    pub cause: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Port {
+    internal: Option<&'static str>,
+    has_peer: bool,
+    bridged: bool,
+}
+
+impl Port {
+    fn read(
+        name: &str,
+        internal: Option<&BTreeMap<String, &'static str>>,
+        ext: Option<&External>,
+    ) -> Self {
+        Self {
+            internal: internal.and_then(|m| m.get(name)).copied(),
+            has_peer: ext.is_some_and(|e| e.peers.get(name).is_some_and(|v| !v.is_empty())),
+            bridged: ext.is_some_and(|e| e.bridge_links.contains(name)),
+        }
+    }
+
+    fn cause(&self) -> Option<&'static str> {
+        self.internal.or_else(|| {
+            (self.has_peer || self.bridged)
+                .then_some("internal neighbour observed, link unresolved")
+        })
+    }
+}
+
+impl GatewayReads {
+    pub(super) fn address(
+        &mut self,
+        ip: IpAddr,
+        addresses: &BTreeSet<IpAddr>,
+        causes: &BTreeMap<IpAddr, String>,
+    ) -> &Address {
+        self.addresses.entry(ip).or_insert_with(|| Address {
+            member: addresses.contains(&ip),
+            cause: causes.get(&ip).cloned(),
+        })
+    }
+
+    pub(super) fn internal(
+        &mut self,
+        interface: &str,
+        peers: Option<&BTreeMap<String, &'static str>>,
+        ext: Option<&External>,
+    ) -> Option<&'static str> {
+        let mut read = |name: &str| {
+            self.ports
+                .entry(name.to_string())
+                .or_insert_with(|| Port::read(name, peers, ext))
+                .cause()
+        };
+        let direct = read(interface);
+        let parent = interface.split_once('.').and_then(|(name, _)| read(name));
+        direct.or(parent)
+    }
+
+    fn matches(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        causes: &BTreeMap<IpAddr, String>,
+        peers: Option<&BTreeMap<String, &'static str>>,
+        ext: Option<&External>,
+    ) -> bool {
+        self.addresses.iter().all(|(ip, old)| {
+            old.member == addresses.contains(ip) && old.cause.as_ref() == causes.get(ip)
+        }) && self
+            .ports
+            .iter()
+            .all(|(p, old)| old == &Port::read(p, peers, ext))
+    }
+
+    pub(super) fn finish(self, routed: bool, complete: bool) -> GatewayInput {
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| {
+            work.gateway_checks += 1;
+            work.gateway_addresses += self.addresses.len();
+            work.gateway_ports += self.ports.len();
+            if !self.addresses.is_empty() || !self.ports.is_empty() {
+                work.gateway_record_bytes += size_of::<Self>()
+                    + self.addresses.len() * size_of::<(IpAddr, Address)>()
+                    + self.ports.len() * size_of::<(String, Port)>()
+                    + self.ports.keys().map(String::capacity).sum::<usize>()
+                    + self
+                        .addresses
+                        .values()
+                        .filter_map(|a| a.cause.as_ref())
+                        .map(String::capacity)
+                        .sum::<usize>();
+            }
+        });
+        if routed && !complete {
+            GatewayInput::Routed
+        } else if self.addresses.is_empty() && self.ports.is_empty() {
+            GatewayInput::Unused
+        } else {
+            GatewayInput::Tracked(Box::new(self))
+        }
+    }
 }
 
 /// Only NX-OS and IOS XE read spanning tree changes here. NX-OS and
@@ -79,17 +195,36 @@ impl Stage<'_> {
                     .is_some_and(|p| p.get(device) == self.peers.get(device))
     }
 
-    pub(super) fn reuse(&self, e: &mut Estate, device: &str, inputs: Inputs<'_>) -> bool {
+    pub(super) fn reuse(
+        &self,
+        e: &mut Estate,
+        device: &str,
+        inputs: Inputs<'_>,
+        addresses: &BTreeSet<IpAddr>,
+        causes: &BTreeMap<IpAddr, String>,
+    ) -> bool {
         let Some(held) = self.held.and_then(|m| m.get(device)) else {
             return false;
         };
-        if !e.reused.parsed.contains(device)
-            || self.off.contains(device)
-            || !self.same_gateway_evidence(device, held.gateway)
-            || !inputs.matches(held)
-        {
+        if !e.reused.parsed.contains(device) || self.off.contains(device) {
             return false;
         }
+        let same = match &held.gateway {
+            GatewayInput::Unused => true,
+            GatewayInput::Routed => self.same_gateway_evidence(device, GatewayInput::Routed),
+            GatewayInput::Tracked(reads) => {
+                let ext = match &inputs {
+                    Inputs::Vyos { .. } => None,
+                    Inputs::Nxos(ext, _) | Inputs::Iosxr(ext) | Inputs::Iosxe(ext) => Some(*ext),
+                };
+                reads.matches(addresses, causes, self.peers.get(device), ext)
+            }
+        };
+        if !same || !inputs.matches(held) {
+            return false;
+        }
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.gateway_reused += 1);
         e.reused.lowered.insert(device.to_string());
         held.added.clone().put(e, device);
         true
@@ -200,5 +335,41 @@ mod tests {
         assert!(Inputs::Iosxr(&ext).matches(&held));
         assert!(!Inputs::Iosxe(&ext).matches(&held));
         assert!(!Inputs::Nxos(&ext, Some(&ospf)).matches(&held));
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    #[test]
+    fn address_and_interface_lookups_include_absence_and_parent_ports() {
+        let ip = "192.0.2.1".parse().unwrap();
+        let other = "203.0.113.1".parse().unwrap();
+        let mut addresses = BTreeSet::new();
+        let mut causes = BTreeMap::new();
+        let mut ext = External::default();
+        let mut reads = GatewayReads::default();
+        assert!(!reads.address(ip, &addresses, &causes).member);
+        assert!(reads.internal("eth0.10", None, Some(&ext)).is_none());
+        addresses.insert(other);
+        causes.insert(other, "unrelated".to_owned());
+        ext.bridge_links.insert("eth1".to_owned());
+        assert!(reads.matches(&addresses, &causes, None, Some(&ext)));
+        addresses.insert(ip);
+        assert!(!reads.matches(&addresses, &causes, None, Some(&ext)));
+        addresses.remove(&ip);
+        causes.insert(ip, "address was not read".into());
+        assert!(!reads.matches(&addresses, &causes, None, Some(&ext)));
+        causes.remove(&ip);
+        for name in ["eth0", "eth0.10"] {
+            let peers = BTreeMap::from([(name.to_owned(), "unresolved")]);
+            assert!(!reads.matches(&addresses, &causes, Some(&peers), Some(&ext)));
+            ext.bridge_links.insert(name.into());
+            assert!(!reads.matches(&addresses, &causes, None, Some(&ext)));
+            ext.bridge_links.remove(name);
+            assert!(reads.matches(&addresses, &causes, None, Some(&ext)));
+        }
+        assert!(matches!(reads.finish(true, false), GatewayInput::Routed));
     }
 }

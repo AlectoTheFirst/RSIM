@@ -1,13 +1,14 @@
 // The fields Device and Site of the map: a name with the options that match
 // its text, 50 at a time.
+import { problemText } from "../auth/model";
 import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { OptionList, pickerRows, usePicker } from "../page/Picker";
 import { PICKER_CLOSED, PICKER_MAX, type PickerState, pickerKey } from "../page/pick";
-import { type Site, siteLabel } from "../inventory/model";
+import { siteLabel } from "../inventory/model";
 import { SIZE } from "../theme";
 import { devicePickParams, devicePicks } from "./draw";
-import { siteOptions } from "./scope";
+import { sitePages } from "./scope";
 
 interface Options {
   key: string;
@@ -154,24 +155,31 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
   );
 }
 
-/**
- * The field Site: the sites of the inventory, each with the label of its
- * record in `records`. A choice gives the name of the site. Enter on an
- * empty field gives the empty text.
- */
-export function SiteField(props: { sites: readonly string[]; records: ReadonlyMap<string, Site>; site: string; onSite: (site: string) => void; onOpen: (open: boolean) => void }) {
-  const [text, setText] = useState(props.site);
+/** A new query, twin or map scope starts a new site list. */
+export function SiteField(props: { scope: string; onSite: (site: string) => void; onProblem: (text: string | null) => void }) {
+  const [text, setText] = useState("");
   const [pages, setPages] = useState(1);
-
-  useEffect(() => setText(props.site), [props.site]);
-  useEffect(() => setPages(1), [text]);
-
-  const found = siteOptions(props.sites, text, pages, props.records);
-  const label = (s: string) => {
-    const record = props.records.get(s);
-    return record ? siteLabel(record) : s;
-  };
-  const opts: Options = { key: text, list: found.list.map((s) => ({ name: s, label: label(s), detail: "" })), more: found.more };
+  const [open, setOpen] = useState(false);
+  const key = JSON.stringify([props.scope, text.trim()]);
+  useEffect(() => {
+    setPages(1);
+    props.onProblem(null);
+  }, [key, open]);
+  const opts = usePicker<Options["list"][number]>(key, pages, open, async function* (signal) {
+    const list: Options["list"] = [];
+    try {
+      for await (const page of sitePages(text, signal)) {
+        for (const name of page.names) {
+          const site = page.records.get(name);
+          list.push({ name, label: site ? siteLabel(site) : name, detail: "" });
+        }
+        yield { list: [...list], more: page.more };
+      }
+    } catch (e) {
+      if (!signal.aborted) props.onProblem(problemText(e));
+      throw e;
+    }
+  });
 
   return (
     <PickField
@@ -183,10 +191,10 @@ export function SiteField(props: { sites: readonly string[]; records: ReadonlyMa
       columns="one"
       text={text}
       onText={setText}
-      opts={opts}
-      textKey={text}
-      onMore={() => setPages((p) => (p * PICKER_MAX <= found.list.length ? p + 1 : p))}
-      onOpen={props.onOpen}
+      opts={{ key, ...opts }}
+      textKey={key}
+      onMore={() => setPages((p) => (p === opts.pages ? p + 1 : p))}
+      onOpen={setOpen}
       onChoose={props.onSite}
     />
   );

@@ -2,6 +2,7 @@
 // fields in which the part differs from the query, its outcome and the
 // tunnel of an outer packet. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, TraceStep, Verdict } from "../api/types";
+import { compactPath, lastStep } from "../api/compact";
 import { parseIp } from "../page/fields";
 import { type DecidingStep, decidingStep, destinationOf, fieldText, functionLabel, headerField, headerFieldKeys } from "./layout";
 
@@ -87,12 +88,17 @@ function depth(ps: PacketSet): number {
  * encapsulation.
  */
 export function tunnelOf(b: Branch): string | null {
-  const last = b.steps[b.steps.length - 1];
+  const last = lastStep(b);
   if (!last || !encapsulated(last.output.members.length ? last.output : last.input)) return null;
   let at: TraceStep | undefined;
-  for (let i = b.steps.length - 1; i >= 0 && !at; i--) {
-    const s = b.steps[i]!;
-    if (depth(s.output) > depth(s.input)) at = s;
+  const compact = compactPath(b);
+  if (compact) {
+    if (compact.tunnel >= 0) at = compact.at(compact.tunnel);
+  } else {
+    for (let i = b.steps.length - 1; i >= 0 && !at; i--) {
+      const s = b.steps[i]!;
+      if (depth(s.output) > depth(s.input)) at = s;
+    }
   }
   if (!at) return null;
   const e = at.output.members.map((m) => encapOf(m.current)[0]).find((x) => x !== undefined)!;
@@ -322,6 +328,8 @@ function scopeLabel(query: Range[], ranges: Range[]): string {
 }
 
 export function lastPolicy(b: Branch) {
+  const compact = compactPath(b);
+  if (compact) return compact.policy < 0 ? undefined : compact.at(compact.policy);
   for (let i = b.steps.length - 1; i >= 0; i--) {
     const s = b.steps[i]!;
     if (s.kind === "firewall_policy" || s.kind === "acl_match") return s;
@@ -523,9 +531,11 @@ export function decisionParts(a: Answer): PartRow[] {
       continue;
     }
     // A later permit must not hide a different earlier ACL or translation.
-    const decisions = b.steps.filter((s) => s.kind === "firewall_policy" || s.kind === "acl_match"
-      || s.kind === "source_nat" || s.kind === "destination_nat" || s.assumption)
-      .map((s) => [s.kind, s.device, s.function, s.reason, s.assumption]);
+    const path = compactPath(b);
+    const relevant = path ? (path.policySteps ?? []).map(path.at)
+      : b.steps.filter((s) => s.kind === "firewall_policy" || s.kind === "acl_match"
+        || s.kind === "source_nat" || s.kind === "destination_nat" || s.assumption);
+    const decisions = relevant.map((s) => [s.kind, s.device, s.function, s.reason, s.assumption]);
     const key = JSON.stringify([b.verdict, p.at?.step.device, p.at?.step.function, p.tunnel, decisions, compact.keys]);
     let group = groups.get(key);
     if (!group) {

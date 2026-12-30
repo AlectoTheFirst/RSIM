@@ -2,6 +2,7 @@
 //! Set `RSIM_DELTA_MODELS=1` to compare retained model allocations with
 //! request cache charges on a fresh and a prepared scenario base.
 //! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
+//! Set `RSIM_DELTA_FRESH_FIRST=1` to reverse the two measured scenario builds.
 //! `RSIM_DELTA_DEMO` selects a separately checked out demo fixture.
 //! Use `RSIM_DELTA_COUNT=1` for the heap pass in a separate process.
 //! The default timing pass reports all five samples in execution order.
@@ -363,12 +364,22 @@ fn wan(store: &Store, snap: &Snapshot, counting: bool) {
     let base = phase("retained base", || {
         estate::base(store, snap, &twin).unwrap()
     });
-    let held = phase("held", || {
-        estate::build_scenario_on(&base, &twin, store, snap, &layers, None).unwrap()
-    });
-    let full = phase("full", || {
-        estate::build_scenario_as(store, snap, &layers, &["1".into()]).unwrap()
-    });
+    let held = || {
+        phase("held", || {
+            estate::build_scenario_on(&base, &twin, store, snap, &layers, None).unwrap()
+        })
+    };
+    let full = || {
+        phase("full", || {
+            estate::build_scenario_as(store, snap, &layers, &["1".into()]).unwrap()
+        })
+    };
+    let (held, full) = if std::env::var("RSIM_DELTA_FRESH_FIRST").as_deref() == Ok("1") {
+        let fresh = full();
+        (held(), fresh)
+    } else {
+        (held(), full())
+    };
     let (scenario, cost) = phase("compare", || {
         rsim_test_support::delta::same_measured(&full, &held, &twin).expect("both twins must build")
     });

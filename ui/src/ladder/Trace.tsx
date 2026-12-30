@@ -2,11 +2,12 @@
 // the list of the paths or of the parts, the ladder of the selected path
 // and the step panel.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, traceComparison, stepUrl, tableRows } from "../api/client";
+import { ApiProblem, traceComparison, stepUrl } from "../api/client";
 import type { Answer, PathAnswer, SetAnswer, SourceText, Span } from "../api/types";
 import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
 import { Panel } from "../page/Panel";
+import { traceSites } from "./sites";
 import { LEVELS, QueryBar } from "../page/Parts";
 import { Pill, type PillTone } from "../page/Pill";
 import { type Fields, explainReplay, fieldsOf, queryMode, rsimCommand, traceFields } from "../page/query";
@@ -39,7 +40,6 @@ import {
   type PathItem,
   type Strip,
   collapseFloodAnswer,
-  deviceSite,
   forwardPaths,
   pathIndex,
   replyPaths,
@@ -297,51 +297,20 @@ function PathStrip(props: { strip: Strip; dir: Dir }) {
 
 const NO_DEVICES: ReadonlyMap<string, string> = new Map();
 
-/** The sites of the inventory devices by name, or an empty map with no inventory. */
-function useInventorySites(enabled: boolean): ReadonlyMap<string, string> {
-  const [sites, setSites] = useState<ReadonlyMap<string, string>>(NO_DEVICES);
+/** A path change discards pending label reads and hides the previous path's labels. */
+function useInventorySites(twin: string, devices: readonly string[], enabled: boolean): ReadonlyMap<string, string> {
+  const [sites, setSites] = useState<{ twin: string; devices: readonly string[]; labels: ReadonlyMap<string, string> } | null>(null);
   useEffect(() => {
-    if (!enabled) {
-      setSites(NO_DEVICES);
-      return;
-    }
-    let live = true;
-    getInventory()
-      .then((inv) => {
-        if (live) setSites(new Map(inv.devices.flatMap((d) => (d.site ? [[d.name, d.site] as const] : []))));
-      })
+    setSites(null);
+    if (!enabled || !twin || !devices.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    traceSites(twin, devices, signal)
+      .then((labels) => { if (!signal.aborted) setSites({ twin, devices, labels }); })
       .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [enabled]);
-  return sites;
-}
-
-/** The store devices of the twin devices with no inventory device of their name, from the table `devices`. */
-function useStoreDevices(twin: string, devices: readonly string[], sites: ReadonlyMap<string, string>, enabled: boolean): ReadonlyMap<string, string> {
-  const [store, setStore] = useState<{ key: string; map: ReadonlyMap<string, string> }>({ key: "", map: NO_DEVICES });
-  const wanted = enabled && sites.size ? devices.filter((d) => !sites.has(d)) : [];
-  const key = `${twin}\u0000${wanted.join(",")}`;
-  useEffect(() => {
-    if (!enabled || !twin || wanted.length === 0 || store.key === key) return;
-    let live = true;
-    tableRows(twin, "devices", { device: wanted.join(","), columns: "device,store_device", limit: String(wanted.length) })
-      .then((t) => {
-        const d = t.columns.indexOf("device");
-        const s = t.columns.indexOf("store_device");
-        const map = new Map<string, string>();
-        for (const r of t.rows) if (typeof r[d] === "string" && typeof r[s] === "string") map.set(r[d], r[s]);
-        if (live) setStore({ key, map });
-      })
-      .catch(() => {
-        if (live) setStore({ key, map: NO_DEVICES });
-      });
-    return () => {
-      live = false;
-    };
-  }, [enabled, key]);
-  return enabled && store.key === key ? store.map : NO_DEVICES;
+    return () => controller.abort();
+  }, [enabled, twin, devices]);
+  return enabled && sites?.twin === twin && sites.devices === devices ? sites.labels : NO_DEVICES;
 }
 
 /** The view Trace of a path query or a set query. */
@@ -507,12 +476,11 @@ export function TraceView(props: {
     [shown, level, path?.branch, path?.replyOf, both, rep?.branch, rep?.replyOf, setMode],
   );
   const fnWidth = useMemo(() => (answer ? answerFunctionWidth(answer) : SIZE.colFunction), [answer]);
-  const sites = useInventorySites(canReadInventory);
   const pathDevices = useMemo(() => (path ? (list.find((p) => p.ref.branch === path.branch && p.ref.replyOf === path.replyOf)?.devices ?? []) : []), [list, path?.branch, path?.replyOf]);
-  const storeDevices = useStoreDevices(result?.twin ?? twin, pathDevices, sites, canReadDevices);
+  const sites = useInventorySites(result?.twin ?? twin, pathDevices, canReadInventory && canReadDevices);
   const strip = useMemo(
-    () => (shown && path ? stripOf(shown, path, (dev) => deviceSite(dev, sites, storeDevices)) : null),
-    [shown, path?.branch, path?.replyOf, sites, storeDevices],
+    () => (shown && path ? stripOf(shown, path, (dev) => sites.get(dev) ?? null) : null),
+    [shown, path?.branch, path?.replyOf, sites],
   );
   const rows = model?.rows ?? [];
   const at = rows.findIndex((r) => r.key === selected);
@@ -715,7 +683,7 @@ export function TraceView(props: {
     <Results key={result?.qid} answer={answer} dir="forward" filter={filter.forward} onFilter={(k) => setKind("forward", k)} />
   ) : null;
   const replyAnswer = answer?.replies.find((r) => r.forward_branch === fwd?.branch)?.answer;
-  const rs = shown && fwdItem ? replyState(shown, fwdItem.ref.branch, reply) : { kind: "none" as const };
+  const rs = shown && fwdItem ? replyState(shown, fwdItem.ref.branch, reply, repAll) : { kind: "none" as const };
   let replyLine = null;
   const singleReply = !setMode && rs.kind === "paths" && rs.paths.length === 1 && replyAnswer?.summary.length === 1
     && replyAnswer.summary[0]?.result.verdict?.kind === rs.paths[0]?.verdict.kind && !replyAnswer.branches_cut && !replyAnswer.branches_overflow;
@@ -854,7 +822,6 @@ export function TraceView(props: {
           found={answer && !props.busy ? ingressHint(answer, answer.branches.find((b) => b.index === fwd?.branch) ?? null) : null}
           askIngress={askIngress}
           row={props.row}
-          onField={(k, v) => props.onFields({ ...fields, [k]: v })}
           onFields={props.onFields}
           onRun={props.onRun}
           firstInput={firstInput}

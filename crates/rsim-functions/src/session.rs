@@ -671,49 +671,38 @@ impl NetFunction for SessionLookup {
                 } else {
                     self.states.established
                 };
-                let mut matched = match action {
-                    StateAction::Accept => self.meta.forward(
+                if !split.matched.is_empty() {
+                    let (outcome, code) = match action {
+                        StateAction::Accept | StateAction::Continue => {
+                            if action == StateAction::Continue {
+                                detail.push_str(if returning_forward {
+                                    ", forward packet on another ingress"
+                                } else {
+                                    ", no state policy action for established"
+                                });
+                            }
+                            (
+                                rsim_core::Outcome::Forward(self.next.clone()),
+                                ReasonCode::SessionMatched,
+                            )
+                        }
+                        StateAction::Drop => {
+                            detail.push_str(", state policy drops established");
+                            (rsim_core::Outcome::Drop, ReasonCode::Denied)
+                        }
+                        StateAction::Unknown => {
+                            detail.push_str(", state policy action for established not known");
+                            (rsim_core::Outcome::Unknown, ReasonCode::MatchUnknown)
+                        }
+                    };
+                    out.push(Branch::new(
                         split.matched,
-                        &self.next,
-                        ReasonCode::SessionMatched,
-                        detail,
+                        outcome,
+                        rsim_core::Reason::new(code, detail),
                         c,
-                        state,
-                    ),
-                    StateAction::Continue => {
-                        detail.push_str(if returning_forward {
-                            ", forward packet on another ingress"
-                        } else {
-                            ", no state policy action for established"
-                        });
-                        self.meta.forward(
-                            split.matched,
-                            &self.next,
-                            ReasonCode::SessionMatched,
-                            detail,
-                            c,
-                            state,
-                        )
-                    }
-                    StateAction::Drop => {
-                        detail.push_str(", state policy drops established");
-                        self.meta
-                            .drop(split.matched, ReasonCode::Denied, detail, &c, state)
-                    }
-                    StateAction::Unknown => {
-                        detail.push_str(", state policy action for established not known");
-                        self.meta.unknown(
-                            split.matched,
-                            ReasonCode::MatchUnknown,
-                            detail,
-                            &c,
-                            state,
-                        )
-                    }
-                };
-                if !matched.packets.is_empty() {
-                    matched.state = state.matched(dev, index, dir, defer);
-                    out.push(matched);
+                        state.matched(dev, index, dir, defer),
+                        self.meta.delay(),
+                    ));
                 }
                 push_nonempty(
                     &mut out,
@@ -972,16 +961,14 @@ impl<const LOCAL: bool> NetFunction for SessionCommitAt<LOCAL> {
         if input.has_unknown_flow_field() {
             detail.push_str(", translated field not known");
         }
-        let mut b = self.meta.forward(
+        out.push(Branch::new(
             input,
-            &self.next,
-            ReasonCode::SessionCreated,
-            detail,
+            rsim_core::Outcome::Forward(self.next.clone()),
+            rsim_core::Reason::new(ReasonCode::SessionCreated, detail),
             c,
-            state,
-        );
-        b.state = next_state;
-        out.push(b);
+            next_state,
+            self.meta.delay(),
+        ));
         out
     }
 }

@@ -307,7 +307,6 @@ export function QueryBar(props: {
   askIngress: number;
   /** The row height of the preferences, in px. */
   row: number;
-  onField: (k: QueryField, v: string) => void;
   onFields: (f: Fields) => void;
   onRun: () => void;
   firstInput: { current: HTMLInputElement | null };
@@ -372,7 +371,7 @@ export function QueryBar(props: {
             found={k === "ingress" ? props.found : null}
             error={errorOf(k)}
             row={props.row}
-            onInput={(v) => props.onField(k, v)}
+            onInput={(v) => props.onFields({ ...props.fields, [k]: v })}
             onRun={run}
             onBlur={() => {
               if (value(k).trim() !== "") mark(k);

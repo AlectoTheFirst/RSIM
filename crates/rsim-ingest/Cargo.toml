@@ -40,6 +40,11 @@ name = "component_masks"
 harness = false
 
 [[bench]]
+name = "component_storage"
+harness = false
+required-features = ["routing-metrics"]
+
+[[bench]]
 name = "scenario_sweep"
 harness = false
 required-features = ["routing-metrics"]

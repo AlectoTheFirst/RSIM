@@ -684,6 +684,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/device-sites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the site labels of selected devices */
+        get: operations["deviceSites"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/devices": {
         parameters: {
             query?: never;
@@ -946,6 +963,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/site-members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Count site members and list them for sites of up to 300 devices */
+        get: operations["siteMembers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inventory/site-names": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Find assigned sites by name, display name, country or metro */
+        get: operations["siteNames"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/sites": {
         parameters: {
             query?: never;
@@ -1129,7 +1180,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** New layer */
+        /** Add a layer or look up a saved layer */
         post: operations["addLayer"];
         delete?: never;
         options?: never;
@@ -3119,6 +3170,18 @@ export interface components {
             layer: number;
             title?: string | null;
         };
+        /**
+         * LayerReceipt
+         * @description The scenario name and original revision of a saved layer.
+         */
+        LayerReceipt: {
+            /** @constant */
+            kind: "layer_receipt";
+            revision: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            scenario: string;
+        };
         /** @description Line range */
         LineRangeJson: {
             /** Format: uint32 */
@@ -3511,6 +3574,14 @@ export interface components {
         ReasonJson: {
             code: string;
             detail: string;
+        };
+        /**
+         * ReceiptLookup
+         * @description Look up a previous add using its original Idempotency-Key. This body
+         *     cannot create a layer, even on a server that only accepts LayerIn.
+         */
+        ReceiptLookup: {
+            receipt_for: components["schemas"]["LayerIn"];
         };
         /** @description Brief reply */
         ReplyBriefJson: {
@@ -4209,10 +4280,7 @@ export interface components {
             name: string;
             password: string;
         };
-        /**
-         * Site
-         * @description Site
-         */
+        /** @description Site */
         Site: {
             country?: string | null;
             country_code?: string | null;
@@ -4228,6 +4296,21 @@ export interface components {
             /** @description Time zone */
             timezone?: string | null;
         };
+        /** @description The current site of one inventory device. */
+        SiteAssignment: {
+            name: string;
+            site: string;
+        };
+        /**
+         * SiteAssignments
+         * @description Matching inventory devices. Sites over the map limit return only the count.
+         */
+        SiteAssignments: {
+            devices: components["schemas"]["SiteAssignment"][];
+            /** Format: uint64 */
+            total: number;
+            version: string;
+        };
         /**
          * SiteImportOut
          * @description Site import request
@@ -4235,6 +4318,17 @@ export interface components {
         SiteImportOut: {
             /** @description Requested device */
             device: string;
+        };
+        /**
+         * SiteNames
+         * @description Assigned site names in natural order, with the available labels.
+         */
+        SiteNames: {
+            more: boolean;
+            names: string[];
+            sites: components["schemas"]["Site"][];
+            /** @description Decimal inventory version, independent of the selected snapshot. */
+            version: string;
         };
         /**
          * SitesOut
@@ -6878,6 +6972,40 @@ export interface operations {
             };
         };
     };
+    deviceSites: {
+        parameters: {
+            query: {
+                /** @description Inventory device name. Repeat for up to 64 names. */
+                device: string[];
+                /** @description Inventory version returned by the first request */
+                version?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAssignments"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listDevices: {
         parameters: {
             query?: never;
@@ -7564,6 +7692,76 @@ export interface operations {
             };
         };
     };
+    siteMembers: {
+        parameters: {
+            query: {
+                /** @description Exact site name */
+                site: string;
+                /** @description Inventory version returned by the first request */
+                version?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAssignments"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    siteNames: {
+        parameters: {
+            query?: {
+                /** @description Text at the start of a name, country, country code or metro */
+                q?: string;
+                /** @description Number of matching names to skip. Each page holds up to 50. Supply version after the first page. */
+                offset?: string;
+                /** @description Inventory version returned by the first request */
+                version?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteNames"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listSites: {
         parameters: {
             query?: never;
@@ -8020,7 +8218,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Idempotency key */
+                /** @description Unique key for one add. Required for receipt_for. */
                 "Idempotency-Key"?: string;
             };
             path: {
@@ -8030,7 +8228,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["LayerIn"];
+                "application/json": components["schemas"]["LayerIn"] | components["schemas"]["ReceiptLookup"];
             };
         };
         responses: {
@@ -8040,7 +8238,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ScenarioOut"];
+                    "application/json": components["schemas"]["ScenarioOut"] | components["schemas"]["LayerReceipt"];
                 };
             };
             /** @description Problem */

@@ -1,4 +1,5 @@
 // Human-readable summary and flood-collapsed branch diff helpers for Trace Diff vs base.
+import { lastStep } from "../api/compact";
 import type { Answer, Branch, PacketSet } from "../api/types";
 import { type BranchChange, summaryResultKind, summaryResultText } from "../whatif/model";
 
@@ -135,7 +136,7 @@ function branchDetail(b: BranchChange, repBranch: Branch | undefined): string {
     return `step ${b.first_step}`;
   }
   if (repBranch) {
-    const last = repBranch.steps[repBranch.steps.length - 1];
+    const last = lastStep(repBranch);
     const where = last ? (last.device ? `${last.device} ${functionLabel(last)}` : last.function) : "";
     const detail = repBranch.verdict.reason?.detail ?? last?.reason.detail ?? "";
     if (where && detail) return `${where}, ${detail}`;
@@ -207,7 +208,7 @@ export function collapseDiffBranches(
       const best = groupBest.get(repIdx)!;
       const repBranch = collapsedByIdx.get(repIdx);
       const flood = collapsed.floods.get(repIdx);
-      const last = repBranch?.steps[repBranch.steps.length - 1];
+      const last = repBranch && lastStep(repBranch);
       const where = last ? (last.device ? `${last.device} ${functionLabel(last)}` : last.function) : "";
       const detail = flood
         ? where && repBranch?.verdict.reason?.detail

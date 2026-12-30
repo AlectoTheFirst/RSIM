@@ -92,7 +92,9 @@ On the [bundled network](/RSIM/rsim/first-query/#on-the-command-line), select `f
 
 ![Physical links from fra-dc-leaf1 to fra-dc-leaf2 and two Frankfurt spine switches, with port names and 10 Gbit/s links.](/RSIM/physical-links.png)
 
-The site filter matches device names in the selected snapshot against the site assignments in Inventory. An inventory edit can change the devices shown for a site even when the snapshot is pinned.
+The site filter matches device names and store device names in the selected snapshot against current Inventory assignments. Search by the start of a name, display name, country, country code or metro. The list includes assigned names that have no site record. If Inventory changes between pages, reopen the list.
+
+Trace shows the current site of each device on the selected path. If the device has no site, Trace checks its store device on the displayed snapshot. Site lookups require Inventory access and permission to read the devices table. Pinning a snapshot keeps the path fixed while site labels can change.
 
 ### Compare layers
 

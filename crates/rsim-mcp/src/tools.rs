@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use rsim_cli::application::Application;
 use rsim_cli::json::{self, ErrorOut};
-use rsim_cli::scenarios::{Bases, Resolved, Scenarios, Written};
+use rsim_cli::scenarios::{
+    Bases, LayerMutation, LayerReply, LayerRequest, Resolved, Scenarios, Written,
+};
 use rsim_cli::{QueryError, args, commands, tables};
 use rsim_cli::{model::Loaded, service};
 use rsim_contract::args::Form;
@@ -36,11 +39,7 @@ pub use crate::lifecycle::{Cache, CacheStats, Recent, SCENARIOS, STORE, StoreSta
 /// clones of one `Tools` share its cache of twins.
 #[derive(Clone)]
 pub struct Tools {
-    models: Models,
-    /// The named scenarios, if the server has a scenario folder.
-    named: Option<Scenarios>,
-    /// The suites, if the server has a suite folder.
-    suites: Option<rsim_cli::suites::Suites>,
+    application: Application,
     /// The author of the layers and the revisions that a call writes.
     author: String,
     /// False if a call cannot write a scenario.
@@ -67,9 +66,7 @@ pub const AUTHOR: &str = "rsim-mcp";
 impl Default for Tools {
     fn default() -> Self {
         Tools {
-            models: Models::default(),
-            named: None,
-            suites: None,
+            application: Application::default(),
             author: AUTHOR.to_string(),
             write: true,
             scopes: None,
@@ -81,11 +78,11 @@ impl Default for Tools {
 
 impl Bases for Tools {
     fn newest(&self) -> Result<String, QueryError> {
-        self.models.newest()
+        self.application.models.newest()
     }
 
     fn check(&self, base: &str) -> Result<(), QueryError> {
-        self.models.check(base)
+        self.application.models.check(base)
     }
 
     fn build(
@@ -94,45 +91,49 @@ impl Bases for Tools {
         base: &str,
         plan: &rsim_cli::scenarios::Plan,
     ) -> Result<Loaded, QueryError> {
-        self.models.build(name, base, plan)
+        self.application.models.build(name, base, plan)
     }
 }
 
 impl Tools {
     pub fn with_store(folder: String) -> Tools {
+        Self::from_application(Application::with_store(folder))
+    }
+
+    pub fn from_application(application: Application) -> Self {
         Tools {
-            models: Models::with_store(folder),
+            application,
             ..Tools::default()
         }
     }
 
     pub fn reload_store(mut self) -> Tools {
-        self.models = self.models.reload_store();
+        self.application.models = self.application.models.reload_store();
         self
     }
 
     pub fn models(&self) -> &Models {
-        &self.models
+        &self.application.models
     }
 
     pub fn wait_store(&self) {
-        self.models.wait_store()
+        self.application.models.wait_store()
     }
 
     pub fn names(&self) -> Vec<&'static str> {
-        self.models.names()
+        self.application.models.names()
     }
 
     pub fn cold_store(&self) -> bool {
-        self.models.cold_store()
+        self.application.models.cold_store()
     }
 
     pub fn twin(&self, topology: &str) -> Result<Arc<Loaded>, QueryError> {
-        self.models.twin(topology)
+        self.application.models.twin(topology)
     }
 
     pub fn scenario(&self, base: Arc<Loaded>, down: &[String]) -> Result<Arc<Loaded>, QueryError> {
-        self.models.scenario(base, down)
+        self.application.models.scenario(base, down)
     }
 
     /// The twin of a topology name with the layers of `layers`.
@@ -141,7 +142,7 @@ impl Tools {
             let base = if layers.down.is_empty() {
                 self.twin(topology)?
             } else {
-                self.models.for_changes(topology)?
+                self.application.models.for_changes(topology)?
             };
             return self.scenario(base, &layers.down);
         };
@@ -180,7 +181,7 @@ impl Tools {
             }
             None => (
                 if !preview && layers.down.is_empty() {
-                    self.models.for_changes(STORE)?
+                    self.application.models.for_changes(STORE)?
                 } else {
                     self.twin_with(STORE, layers)?
                 },
@@ -200,51 +201,38 @@ impl Tools {
 
     /// The configured store data folder, if any.
     pub fn store_path(&self) -> Option<&str> {
-        self.models.store_path()
+        self.application.models.store_path()
     }
 
     /// The same tools with the named scenarios of a scenario folder.
     pub fn with_scenarios(mut self, scenarios: Scenarios) -> Tools {
-        self.named = Some(scenarios);
+        self.application.named = Some(scenarios);
         self
     }
 
     /// The same tools with the suites of a suite folder.
     pub fn with_suites(mut self, suites: rsim_cli::suites::Suites) -> Tools {
-        self.suites = Some(suites);
+        self.application.suites = Some(suites);
         self
     }
 
-    /// The suites of the server.
     pub fn suites(&self) -> Result<&rsim_cli::suites::Suites, QueryError> {
-        self.suites.as_ref().ok_or_else(|| {
-            QueryError::new(
-                rsim_cli::ErrorCode::UnknownSuite,
-                "the server has no suite folder".to_string(),
-            )
-        })
+        self.application.suites()
     }
 
-    /// True if the server has a suite folder.
     pub fn has_suites(&self) -> bool {
-        self.suites.is_some()
+        self.application.has_suites()
     }
 
-    /// The suites `names` of the server, or each suite with `None`. A
-    /// server with no suite folder has no suite.
     pub fn select_suites(
         &self,
         names: Option<&[String]>,
     ) -> Result<Vec<rsim_contract::suite::SuiteFile>, QueryError> {
-        match (&self.suites, names) {
-            (None, None) => Ok(Vec::new()),
-            (None, Some(_)) => self.suites().map(|_| Vec::new()),
-            (Some(s), names) => s.select(names),
-        }
+        self.application.select_suites(names)
     }
 
     pub fn base_of(&self, twin: &Loaded) -> Result<Arc<Loaded>, QueryError> {
-        self.models.base_of(twin)
+        self.application.models.base_of(twin)
     }
 
     /// The same tools for the calls of `author`. With `write` false, a call
@@ -319,29 +307,23 @@ impl Tools {
 
     /// The named scenarios of the server.
     pub fn scenarios(&self) -> Result<&Scenarios, QueryError> {
-        self.named.as_ref().ok_or_else(|| {
-            QueryError::new(
-                rsim_cli::ErrorCode::UnknownScenario,
-                "the server has no scenario folder".to_string(),
-            )
-        })
+        self.application.scenarios()
     }
 
-    /// True if the server has a scenario folder.
     pub fn has_scenarios(&self) -> bool {
-        self.named.is_some()
+        self.application.has_scenarios()
     }
 
     pub fn named(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {
-        self.models.named(r)
+        self.application.models.named(r)
     }
 
     pub fn forget_scenario(&self, name: &str) {
-        self.models.forget_scenario(name)
+        self.application.models.forget_scenario(name)
     }
 
     pub fn keep(&self, written: Written) -> rsim_contract::scenario::ScenarioOut {
-        self.models.keep(written)
+        self.application.models.keep(written)
     }
 
     /// Calls a tool of the named scenarios. `None` is a name that is not
@@ -351,6 +333,7 @@ impl Tools {
         name: &str,
         arguments: &Map<String, Value>,
         response_limit: usize,
+        preflight: &dyn Fn(&str) -> Result<(), QueryError>,
     ) -> Option<Result<String, QueryError>> {
         let op = registry::by_tool(name).filter(|op| registry::is_scenario(op))?;
         Some((|| {
@@ -369,7 +352,31 @@ impl Tools {
                     .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             }
             let who = self.author.as_str();
-            let mut receipt = false;
+            let layer = |name: &str,
+                         key: Option<&str>,
+                         receipt: Option<bool>,
+                         mutation: LayerMutation<'_>| {
+                let reply = if receipt.unwrap_or(false) {
+                    LayerReply::Receipt
+                } else {
+                    LayerReply::Full
+                };
+                let response = s.layer_json(
+                    self,
+                    who,
+                    LayerRequest {
+                        name,
+                        key,
+                        mutation,
+                        reply,
+                    },
+                    response_limit,
+                    |_| None,
+                    preflight,
+                )?;
+                self.application.models.keep_twin(response.twin);
+                Ok(String::from_utf8(response.bytes).expect("JSON is UTF-8"))
+            };
             let written = match name {
                 "list_scenarios" => {
                     if !arguments.is_empty() {
@@ -402,42 +409,48 @@ impl Tools {
                 }
                 "add_layer" => {
                     let a: AddLayerArgs = read(arguments)?;
-                    receipt = a.receipt.unwrap_or(false);
                     let body = LayerIn {
                         title: a.title,
                         enabled: a.enabled,
                         edits: a.edits,
                     };
-                    s.add_layer(self, who, a.idempotency_key.as_deref(), &a.scenario, &body)
+                    return layer(
+                        &a.scenario,
+                        a.idempotency_key.as_deref(),
+                        a.receipt,
+                        LayerMutation::Add(&body),
+                    );
                 }
                 "change_layer" => {
                     let a: ChangeLayerArgs = read(arguments)?;
-                    receipt = a.receipt.unwrap_or(false);
                     let body = LayerChange {
                         title: a.title,
                         enabled: a.enabled,
                         edits: a.edits,
                     };
-                    s.edit_layer(
-                        self,
-                        who,
-                        a.idempotency_key.as_deref(),
+                    return layer(
                         &a.scenario,
-                        (a.layer, &a.etag),
-                        Some(&body),
-                    )
+                        a.idempotency_key.as_deref(),
+                        a.receipt,
+                        LayerMutation::Edit {
+                            layer: a.layer,
+                            etag: &a.etag,
+                            change: Some(&body),
+                        },
+                    );
                 }
                 "delete_layer" => {
                     let a: DeleteLayerArgs = read(arguments)?;
-                    receipt = a.receipt.unwrap_or(false);
-                    s.edit_layer(
-                        self,
-                        who,
-                        a.idempotency_key.as_deref(),
+                    return layer(
                         &a.scenario,
-                        (a.layer, &a.etag),
-                        None,
-                    )
+                        a.idempotency_key.as_deref(),
+                        a.receipt,
+                        LayerMutation::Edit {
+                            layer: a.layer,
+                            etag: &a.etag,
+                            change: None,
+                        },
+                    );
                 }
                 "rebase_scenario" => {
                     let a: RebaseArgs = read(arguments)?;
@@ -461,37 +474,24 @@ impl Tools {
                     ));
                 }
             };
-            let out = self.keep(written?);
-            if receipt {
-                encode(
-                    &rsim_contract::scenario::LayerReceipt {
-                        rsim_json: out.rsim_json,
-                        kind: "layer_receipt".into(),
-                        scenario: out.scenario,
-                        revision: out.revision,
-                    },
-                    response_limit,
-                )
-            } else {
-                encode(&out, response_limit)
-            }
+            encode(&self.keep(written?), response_limit)
         })())
     }
 
     pub fn store_status(&self) -> Option<StoreStatus> {
-        self.models.store_status()
+        self.application.models.store_status()
     }
 
     pub fn store_snapshot(
         &self,
         second: u64,
     ) -> Result<(Option<Arc<Loaded>>, Arc<Loaded>), QueryError> {
-        self.models.store_snapshot(second)
+        self.application.models.store_snapshot(second)
     }
 
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
-        self.call_bounded(name, arguments, usize::MAX)
+        self.call_bounded(name, arguments, usize::MAX, &|_| Ok(()))
     }
 
     pub(crate) fn call_bounded(
@@ -499,13 +499,14 @@ impl Tools {
         name: &str,
         arguments: &Map<String, Value>,
         response_limit: usize,
+        preflight: &dyn Fn(&str) -> Result<(), QueryError>,
     ) -> Option<Output> {
         if let Some(scope) = Self::required_scope(name)
             && let Err(e) = self.require_scope(scope, &format!("the tool {name}"))
         {
             return Some(error(e));
         }
-        if let Some(r) = self.scenario_call(name, arguments, response_limit) {
+        if let Some(r) = self.scenario_call(name, arguments, response_limit, preflight) {
             return Some(match r {
                 Ok(json) => Output {
                     json,
@@ -531,7 +532,7 @@ impl Tools {
         let (arguments, down) = (&arguments, &layers);
         let freshness = std::cell::OnceCell::new();
         let observe = |twin: &Arc<Loaded>| {
-            if let Some(status) = self.models.freshness(twin) {
+            if let Some(status) = self.application.models.freshness(twin) {
                 let _ = freshness.set(status);
             }
         };
@@ -716,7 +717,8 @@ impl Tools {
                         rsim_contract::blast::MEMBER_LIMIT_MAX,
                     )
                 };
-                self.models
+                self.application
+                    .models
                     .sweep(&base, options.preview, || {
                         rsim_cli::blast::sweep_with_cap(
                             &q, &twin, &base, data, &layers, &select, members, limit, default,

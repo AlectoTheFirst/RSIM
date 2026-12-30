@@ -207,7 +207,7 @@ impl Topology<'_> {
 /// guards and lowerings see the databases of the final transition together.
 pub(super) struct ProtocolState {
     pub routers: BTreeMap<String, Router>,
-    pub switches: BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
+    pub switches: BTreeMap<String, (nxos::Config, Collected, String)>,
     pub ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf>,
     pub ospf_in: BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
     pub ospf_notes: Vec<(String, rsim_routing::ospf::Note)>,
@@ -218,7 +218,7 @@ pub(super) struct RoundInputs<'a> {
     pub bgp_vrfs: &'a BTreeMap<String, BTreeSet<String>>,
     pub ios_names: &'a [(String, rsim_routing::Platform)],
     pub xr: &'a BTreeMap<String, (iosxr::Config, String, Sections)>,
-    pub xe: &'a BTreeMap<String, (iosxe::Config, String, Sections)>,
+    pub xe: &'a BTreeMap<String, (iosxe::Config, String)>,
     pub vendor_states: &'a States,
     pub patches: &'a Patches,
     pub plan: &'a Plan,

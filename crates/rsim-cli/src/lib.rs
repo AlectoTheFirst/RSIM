@@ -3,6 +3,10 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[cfg(test)]
+extern crate self as rsim_cli;
+
+pub mod application;
 pub mod args;
 pub mod blast;
 pub mod claims;
@@ -13,6 +17,7 @@ pub mod error;
 pub mod frame;
 pub mod impact;
 pub mod json;
+pub mod lifecycle;
 pub mod model;
 pub mod query;
 pub mod scenarios;

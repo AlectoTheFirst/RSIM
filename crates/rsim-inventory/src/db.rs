@@ -17,6 +17,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 mod auth;
 pub use auth::*;
 mod queries;
+pub mod site_read;
 mod whatif;
 pub use whatif::*;
 
@@ -114,6 +115,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         19,
         "long_queries",
         include_str!("../migrations/0019_long_queries.sql"),
+    ),
+    (
+        20,
+        "scenario_roots",
+        include_str!("../migrations/0020_scenario_roots.sql"),
     ),
 ];
 

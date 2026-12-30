@@ -1,7 +1,7 @@
 // The layout of the ladder: the lanes, the rows and the content of each
 // cell of one path of a query answer in the full form. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, Qos, Span, TraceStep, Verdict } from "../api/types";
-import { compactNameLength, functionLabel } from "../api/compact";
+import { compactNameLength, compactPath, functionLabel } from "../api/compact";
 import { flagText } from "../page/tcpFlags";
 import { ingressDevice } from "../page/pick";
 import { SIZE } from "../theme";
@@ -369,6 +369,8 @@ export function endOf(v: Verdict): End {
 
 /** The device sequence of a branch, with each run of one device once. */
 export function devicesOf(b: Branch): (string | null)[] {
+  const compact = compactPath(b);
+  if (compact) return compact.devices.slice();
   const out: (string | null)[] = [];
   for (const s of b.steps) {
     const d = s.device ?? null;
@@ -532,7 +534,7 @@ export function ladderOf(a: Answer, level: Level, paths: readonly PathRef[], set
 
 /** The number of route lookups of the answer that no collected RIB checks. */
 export function ribNotChecked(a: Answer): number {
-  return allBranches(a).reduce((n, b) => n + b.steps.filter((s) => s.rib_guard === "not_checked").length, 0);
+  return allBranches(a).reduce((n, b) => n + (compactPath(b)?.unchecked ?? b.steps.filter((s) => s.rib_guard === "not_checked").length), 0);
 }
 
 /** The engine word of a verdict kind, in the case of the engine. */
@@ -718,14 +720,22 @@ export interface DecidingStep {
  * else the reason of the step. A delivered path has no deciding step.
  */
 export function decidingStep(b: Branch, path: PathRef = { replyOf: null, branch: b.index }): DecidingStep | null {
-  if (b.verdict.kind === "deliver" || b.steps.length === 0) return null;
-  let step = b.steps[b.steps.length - 1]!;
-  for (let i = b.steps.length - 1; i >= 0; i--) {
-    if (b.steps[i]!.outcome.kind !== "forward") {
-      step = b.steps[i]!;
-      break;
+  if (b.verdict.kind === "deliver") return null;
+  const compact = compactPath(b);
+  let step: TraceStep | undefined;
+  if (compact) {
+    if (compact.decision < 0) return null;
+    step = compact.at(compact.decision);
+  } else {
+    step = b.steps.at(-1);
+    for (let i = b.steps.length - 1; i >= 0; i--) {
+      if (b.steps[i]!.outcome.kind !== "forward") {
+        step = b.steps[i]!;
+        break;
+      }
     }
   }
+  if (!step) return null;
   return { path, step, reason: b.verdict.reason?.detail ?? step.reason.detail };
 }
 

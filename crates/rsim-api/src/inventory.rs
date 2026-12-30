@@ -7,6 +7,8 @@
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
 
+pub(crate) mod sites;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -973,13 +975,17 @@ pub(crate) fn from_error(e: Error) -> Problem {
 }
 
 pub(crate) fn json_out<T: Serialize>(v: &T) -> Response {
+    json_bytes(rsim_contract::json::to_text(v, false).into_bytes())
+}
+
+pub(crate) fn json_bytes(body: Vec<u8>) -> Response {
     Response {
         status: 200,
         headers: vec![
             ("content-type".into(), "application/json".into()),
             ("cache-control".into(), "no-store".into()),
         ],
-        body: rsim_contract::json::to_text(v, false).into_bytes(),
+        body,
     }
 }
 
@@ -1322,6 +1328,9 @@ pub fn route(
                     edge_device: edge.to_string(),
                 }])
             }
+        }
+        [kind @ ("site-names" | "site-members" | "device-sites")] => {
+            sites::route(h, req, kind, user)
         }
         ["sites"] => {
             allow(req, &["GET"])?;

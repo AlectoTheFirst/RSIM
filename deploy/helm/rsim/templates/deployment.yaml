@@ -24,6 +24,10 @@ spec:
         app.kubernetes.io/component: api
       annotations:
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.verifiedRelease }}
+        rsim.dev/revision: {{ .source | quote }}
+        rsim.dev/tree: {{ .tree | quote }}
+        {{- end }}
         {{- with .Values.api.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

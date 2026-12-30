@@ -10,6 +10,8 @@
 //! for an IPv6 address. A listen range is never a neighbour of a command; a
 //! dynamic peer that a session answer lists is.
 
+pub(crate) mod stream;
+
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -139,6 +141,7 @@ pub(crate) fn combined(
 
 /// The answers as one text: for each part, the line `<line><head>` and its
 /// answer, or the line `<line><head> failed`.
+#[cfg(test)]
 pub(crate) fn combine_text(line: &str, parts: &[Part], answers: &[RawSection]) -> Vec<u8> {
     let mut out = Vec::new();
     for (part, a) in parts.iter().zip(answers) {
@@ -159,7 +162,10 @@ pub(crate) fn combine_text(line: &str, parts: &[Part], answers: &[RawSection]) -
 /// The tables of the neighbours as one JSON object: VRF, then address, then
 /// direction. Each direction is `{"answer": <answer>}`, with an answer that
 /// is not JSON as a string, or `{"failed": <error>}`.
+#[cfg(test)]
 pub(crate) fn combine_json(peers: &BTreeSet<Peer>, answers: &[RawSection]) -> Vec<u8> {
+    #[cfg(all(test, feature = "vyos"))]
+    fetch_tests::observe(answers);
     // Keep references in the same lexical key order as serde_json::Map.
     // Parse and release one answer at a time instead of retaining the
     // parsed trees of every peer alongside the raw and combined bytes.
@@ -195,6 +201,7 @@ pub(crate) fn combine_json(peers: &BTreeSet<Peer>, answers: &[RawSection]) -> Ve
     out
 }
 
+#[cfg(test)]
 fn object<K: AsRef<str>, V>(
     out: &mut Vec<u8>,
     values: std::collections::BTreeMap<K, V>,
@@ -244,46 +251,34 @@ where
     let (fixed, later): (Vec<SectionSpec>, Vec<SectionSpec>) =
         specs.into_iter().partition(|s| !derived.contains(&s.name));
     let mut out = fetch_sections(fixed, timeouts, serial, read).await;
-    let mut view = out.clone();
-    rules.apply(&mut view, false);
-    let mut pending = Vec::new();
-    let mut later = later.into_iter().peekable();
-    while let Some(spec) = later.next() {
-        let p = plan(&spec, &view);
-        let answers = match &p.parts {
-            Ok(parts) => fetch_parts(&spec, parts, timeouts, serial, read).await,
-            Err(_) => Vec::new(),
-        };
-        if later.peek().is_none() {
-            pending.push((spec, p, answers));
-            break;
+    rules.apply(&mut out, false);
+    let mut banner = stream::Banner::new(banner_each && rules.strip_banner);
+    for section in &out {
+        if let Ok(bytes) = &section.result {
+            banner.observe(bytes);
         }
-        let mut seen = answers.clone();
-        rules.apply(&mut seen, false);
-        let result = combined(p.parts.as_deref(), p.what, &seen, |parts, a| {
-            combine_text(p.line, parts, a)
-        });
-        view.push(RawSection {
-            spec: spec.clone(),
-            result,
-        });
-        pending.push((spec, p, answers));
     }
-    drop(view);
-    let fixed_len = out.len();
-    let lens: Vec<usize> = pending.iter().map(|(_, _, a)| a.len()).collect();
-    for (_, _, answers) in &mut pending {
-        out.append(answers);
-    }
-    rules.apply(&mut out, banner_each);
-    let mut answers = out.split_off(fixed_len);
-    for ((spec, p, _), len) in pending.into_iter().zip(lens) {
-        let rest = answers.split_off(len);
-        let result = combined(p.parts.as_deref(), p.what, &answers, |parts, a| {
-            combine_text(p.line, parts, a)
-        });
-        answers = rest;
+    let fixed = out.len();
+    let mut starts = Vec::new();
+    for spec in later {
+        let p = plan(&spec, &out);
+        let (result, offsets) =
+            stream::text(&spec, p, rules, &mut banner, timeouts, serial, read).await;
+        starts.push(offsets);
         out.push(RawSection { spec, result });
+    }
+    let len = banner.len();
+    if len != 0 {
+        for section in &mut out[..fixed] {
+            if let Ok(bytes) = &mut section.result {
+                bytes.drain(..len);
+            }
+        }
+        for (section, offsets) in out[fixed..].iter_mut().zip(starts) {
+            if let Ok(bytes) = &mut section.result {
+                stream::strip(bytes, offsets, len);
+            }
+        }
     }
     out
 }
@@ -528,3 +523,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "vyos"))]
+mod fetch_tests;

@@ -362,27 +362,24 @@ impl Source for VyosSource {
                     .find(|s| s.spec.name == bgp::SESSIONS)
                     .map_or_else(
                         || Err(TransportError::NotFound("the sessions are not read".into())),
-                        |s| s.result.clone(),
+                        |s| s.result.as_deref().map_err(Clone::clone),
                     )
-                    .and_then(|b| session_peers(&b));
-                let parts = match &peers {
-                    Ok(p) => Ok(bgp::route_parts(p, |v, a, d| match a {
+                    .and_then(session_peers);
+                let result = bgp::stream::json(
+                    &spec,
+                    peers,
+                    |v, a, d| match a {
                         std::net::IpAddr::V4(a) => bgp_route_command(v, a, d),
                         std::net::IpAddr::V6(_) => {
                             unreachable!("the session peers are IPv4 neighbours")
                         }
-                    })),
-                    Err(e) => Err(e.clone()),
-                };
-                let mut answers = match &parts {
-                    Ok(parts) => bgp::fetch_parts(&spec, parts, timeouts, serial, read).await,
-                    Err(_) => Vec::new(),
-                };
-                answers.iter_mut().for_each(bgp_answer);
-                let result =
-                    bgp::combined(parts.as_deref(), "the session summary", &answers, |_, a| {
-                        bgp::combine_json(peers.as_ref().expect("the parts have peers"), a)
-                    });
+                    },
+                    timeouts,
+                    serial,
+                    read,
+                    bgp_answer,
+                )
+                .await;
                 out.push(RawSection { spec, result });
             }
             out

@@ -264,6 +264,10 @@ impl<'a> History<'a> {
     }
 }
 
+pub(crate) fn summaries(file: &File, index: usize) -> Result<Vec<RevisionOut>, QueryError> {
+    History::default().revisions(file, index)
+}
+
 /// Find a requested revision without rebuilding each historical plan.
 pub fn revision_for(file: &File, base: &str, hash: &str) -> Result<Option<usize>, QueryError> {
     let id = format!("{base}~{}~{hash}", file.name);

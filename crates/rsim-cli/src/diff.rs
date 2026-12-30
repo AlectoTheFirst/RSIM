@@ -1,6 +1,9 @@
 //! The difference of a query answer and of a claim from the twin `against`
 //! to a twin. The field `provenance` is not compared at any depth.
 
+mod compact;
+pub use compact::compact_query;
+
 use std::collections::BTreeMap;
 
 use rsim_contract::claim::{ClaimOut, Evidence};
@@ -249,10 +252,6 @@ fn legs(a: &AnswerJson) -> Vec<Leg<'_>> {
 /// index in `after`, and then the removed branches in the order of their
 /// index in `before`.
 pub fn answer(before: &AnswerJson, after: &AnswerJson) -> AnswerDiff {
-    let mut added_parts: Vec<_> = after.summary.iter().collect();
-    let mut removed_parts: Vec<_> = before.summary.iter().collect();
-    drop_equal(&mut removed_parts, &mut added_parts, |p| plain(*p));
-
     type Sides<'a> = (Vec<Leg<'a>>, Vec<Leg<'a>>);
     let mut groups: BTreeMap<Vec<Vec<String>>, Sides> = BTreeMap::new();
     for l in legs(before) {
@@ -272,6 +271,19 @@ pub fn answer(before: &AnswerJson, after: &AnswerJson) -> AnswerDiff {
         changes.extend(a[n..].iter().map(|l| one_side(RowChange::Added, l.0)));
         removed.extend(b[n..].iter().map(|l| one_side(RowChange::Removed, l.0)));
     }
+    finish(before, after, changes, removed)
+}
+
+fn finish(
+    before: &AnswerJson,
+    after: &AnswerJson,
+    mut changes: Vec<BranchChange>,
+    mut removed: Vec<BranchChange>,
+) -> AnswerDiff {
+    let mut added_parts: Vec<_> = after.summary.iter().collect();
+    let mut removed_parts: Vec<_> = before.summary.iter().collect();
+    drop_equal(&mut removed_parts, &mut added_parts, |p| plain(*p));
+
     changes.sort_by_key(|c| c.branch.index);
     removed.sort_by_key(|c| c.branch.index);
     changes.extend(removed);

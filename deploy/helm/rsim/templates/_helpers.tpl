@@ -90,7 +90,39 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- toJson $o -}}
 {{- end -}}
 
+{{/* Both image references belong to the same chart version and publication receipt. */}}
+{{- define "rsim.verifyRelease" -}}
+{{- $r := .Values.verifiedRelease -}}
+{{- $api := .Values.image -}}
+{{- $collector := .Values.collector.image -}}
+{{- if or (ne (toString $r.schema) "1") (ne $r.tag (printf "v%s" .Chart.Version)) (ne .Chart.AppVersion .Chart.Version) -}}
+{{- fail "The selected release must match this chart and application version." -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9a-f]{40}$" $r.source)) (not (regexMatch "^[0-9a-f]{40}$" $r.tree)) (not (regexMatch "^[0-9a-f]{64}$" $r.chartSha256)) -}}
+{{- fail "The release needs a source revision, verified tree and chart checksum." -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" $r.repository)) (ne $r.workflow (printf "%s/.github/workflows/release.yml@refs/tags/%s" $r.repository $r.tag)) -}}
+{{- fail "The release workflow must belong to this repository and tag." -}}
+{{- end -}}
+{{- $repo := printf "ghcr.io/%s/rsim" (lower (first (splitList "/" $r.repository))) -}}
+{{- if or (ne $api.repository $repo) (ne $collector.repository (printf "%s-collect" $repo)) $api.tag $collector.tag -}}
+{{- fail "Use both repositories from the release with no tag overrides." -}}
+{{- end -}}
+{{- if or (not (regexMatch "^sha256:[0-9a-f]{64}$" $api.digest)) (not (regexMatch "^sha256:[0-9a-f]{64}$" $collector.digest)) -}}
+{{- fail "Both image digests are required." -}}
+{{- end -}}
+{{- if ne $r.receipt (printf "%s-%s" (trimPrefix "sha256:" $api.digest) (trimPrefix "sha256:" $collector.digest)) -}}
+{{- fail "Image digests differ from the publication receipt." -}}
+{{- end -}}
+{{- if or (hasKey .Values.api.podAnnotations "rsim.dev/revision") (hasKey .Values.api.podAnnotations "rsim.dev/tree") -}}
+{{- fail "Release annotations are set by the selected pair." -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "rsim.validate" -}}
+{{- if hasKey .Values "verifiedRelease" -}}
+{{- include "rsim.verifyRelease" . -}}
+{{- end -}}
 {{- if and .Values.ingress.enabled (not .Values.ingress.host) -}}
 {{- fail "ingress.enabled needs ingress.host" -}}
 {{- end -}}

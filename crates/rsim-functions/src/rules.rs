@@ -409,10 +409,10 @@ fn evaluate_by<'a, A: Clone + Eq>(
         list: &mut Vec<(usize, PacketSet, BTreeSet<RuleRef>)>,
         action: usize,
         set: PacketSet,
-        by: &BTreeSet<RuleRef>,
+        by: BTreeSet<RuleRef>,
     ) {
         if !set.is_empty() {
-            list.push((action, set, by.clone()));
+            list.push((action, set, by));
         }
     }
 
@@ -430,8 +430,8 @@ fn evaluate_by<'a, A: Clone + Eq>(
             }
             Step::UnhandledWithin { outside } => {
                 let mut next_actions = Vec::new();
-                for (a, s, by) in &by_action {
-                    keep(&mut next_actions, *a, s.intersect(&outside), by);
+                for (a, s, by) in by_action {
+                    keep(&mut next_actions, a, s.intersect(&outside), by);
                 }
                 by_action = next_actions;
                 bound_groups(&mut by_action);
@@ -476,28 +476,34 @@ fn evaluate_by<'a, A: Clone + Eq>(
                     }
                 }
                 let mut next_actions = Vec::new();
-                if !u_unmatched.is_empty() {
-                    for (a, s, by) in &by_action {
-                        let part = s.intersect(&u_unmatched);
-                        keep(&mut next_actions, *a, part, by);
+                // Preserve evaluation order. Only an action that can also
+                // agree on the uncertain branch needs two copies of its evidence.
+                let mut candidates = Vec::new();
+                let uncertain = !u_uncertain.is_empty();
+                let unmatched = !u_unmatched.is_empty();
+                for (a, s, by) in by_action {
+                    let part = unmatched
+                        .then(|| s.intersect(&u_unmatched))
+                        .filter(|p| !p.is_empty());
+                    if uncertain && a == id {
+                        if let Some(p) = part {
+                            next_actions.push((a, p, by.clone()))
+                        }
+                        candidates.push((s, by));
+                    } else if let Some(p) = part {
+                        next_actions.push((a, p, by))
                     }
                 }
-                if !u_uncertain.is_empty() {
-                    for (a, suffix_set, suffix_by) in &by_action {
-                        if *a != id {
-                            continue;
-                        }
-                        let part = u_uncertain.intersect(suffix_set);
-                        if !part.is_empty() {
-                            let mut by = BTreeSet::from([RuleRef::Rule(rule)]);
-                            by.extend(suffix_by.iter().copied());
-                            keep(&mut next_actions, id, part, &by);
-                        }
+                for (s, mut by) in candidates {
+                    let part = u_uncertain.intersect(&s);
+                    if !part.is_empty() {
+                        by.insert(RuleRef::Rule(rule));
+                        next_actions.push((id, part, by));
                     }
                 }
                 if !u_matched.is_empty() {
                     let by = BTreeSet::from([RuleRef::Rule(rule)]);
-                    keep(&mut next_actions, id, u_matched, &by);
+                    keep(&mut next_actions, id, u_matched, by);
                 }
                 by_action = next_actions;
                 bound_groups(&mut by_action);

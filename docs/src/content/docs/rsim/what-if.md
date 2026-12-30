@@ -124,7 +124,11 @@ rsim builds the new twin before saving the revision. If the build rejects an edi
 
 ## Scenario files
 
-A scenario folder holds one `<name>.json` file per named scenario. Names contain 1 to 63 lowercase letters, digits or hyphens. The form `d-` followed by 16 lowercase hexadecimal digits is reserved for drafts. An older shared scenario with that name keeps it. Use its returned twin ID, which includes `~shared.d-…~`, for queries and comparisons. Keep the folder outside the snapshot store. Each file contains the configuration text from its edits and has mode 0600.
+Each named scenario starts in `<name>.json`. Once the compact JSON exceeds 4 KiB on a revision edit, rsim moves the history into `.<name>.history`. The JSON file then identifies the current revision and the committed portion of the history. Further edits add records for changed layers and reuse unchanged parts. Undo keeps the older revisions available.
+
+Back up the entire scenario folder, including hidden files, while no one is editing. Copying the JSON file alone can leave a scenario without its history. Use the full scenario export to move a self-contained copy with all revisions. Exports omit retry keys. Use the portable export to share just the selected revision.
+
+Names contain 1 to 63 lowercase letters, digits or hyphens. The form `d-` followed by 16 lowercase hexadecimal digits is reserved for drafts. An older shared scenario with that name keeps it. Use its returned twin ID, which includes `~shared.d-…~`, for queries and comparisons. Keep the folder outside the snapshot store. Scenario data can include configuration text. rsim creates the files with mode 0600 on Unix.
 
 The full file includes `rsim_scenario` set to 1, the layers, revision history, optional description and suite names. A portable file contains the layers of one revision and omits the base snapshot and revision history. The REST API and What-If view use this portable format for imports and exports. GitHub sources read the same format.
 

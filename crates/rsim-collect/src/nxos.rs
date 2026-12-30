@@ -744,7 +744,12 @@ impl Source for NxosSource {
                     let peers = [bgp::SESSIONS, BGP_SESSIONS_DEFAULT]
                         .iter()
                         .filter_map(|n| out.iter().find(|s| s.spec.name == *n))
-                        .map(|s| s.result.clone().and_then(|b| json_peers(&b)))
+                        .map(|s| {
+                            s.result
+                                .as_deref()
+                                .map_err(Clone::clone)
+                                .and_then(json_peers)
+                        })
                         .reduce(|a, b| match (&a, &b) {
                             (Ok(_), _) => a,
                             (_, Ok(_)) => b,
@@ -754,22 +759,23 @@ impl Source for NxosSource {
                         .unwrap_or_else(|| {
                             Err(TransportError::NotFound("the sessions are not read".into()))
                         });
-                    let parts = match &peers {
-                        Ok(p) => Ok(bgp::route_parts(p, |v, a, d| {
+                    bgp::stream::json(
+                        &spec,
+                        peers,
+                        |v, a, d| {
                             let c = bgp_route_command(v, a, d);
                             if native_json { native(&c) } else { c }
-                        })),
-                        Err(e) => Err(e.clone()),
-                    };
-                    let mut answers = match &parts {
-                        Ok(parts) => bgp::fetch_parts(&spec, parts, timeouts, serial, read).await,
-                        Err(_) => Vec::new(),
-                    };
-                    RULES.apply(&mut answers, banner_each);
-                    answers.iter_mut().for_each(shape);
-                    bgp::combined(parts.as_deref(), "the session summary", &answers, |_, a| {
-                        bgp::combine_json(peers.as_ref().expect("the parts have peers"), a)
-                    })
+                        },
+                        timeouts,
+                        serial,
+                        read,
+                        |answer| {
+                            // NX-OS JSON never strips a common head.
+                            RULES.apply(std::slice::from_mut(answer), false);
+                            shape(answer);
+                        },
+                    )
+                    .await
                 };
                 out.push(RawSection { spec, result });
             }

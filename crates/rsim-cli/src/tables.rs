@@ -1138,21 +1138,25 @@ pub fn export_bounded(
     limit: usize,
 ) -> Result<(Vec<u8>, &'static str), QueryError> {
     let d = def(name)?;
-    let f = &*select(t, d, sel)?;
     if !["csv", "parquet"].contains(&format) {
         return Err(QueryError::new(
             ErrorCode::InvalidQuery,
             format!("format {format} is not csv or parquet"),
         ));
     }
-    let e = frame::export(d, f, sel).map_err(invalid)?;
     let mut buffer = crate::service::Buffer::new(limit);
-    let output = if format == "csv" {
-        frame::write_csv(f, &e, &mut buffer)
-            .map(|()| "text/csv; charset=utf-8")
-            .map_err(|e| e.to_string())
+    let output = if name == "fib" {
+        fib::write(t, d, sel, format, &mut buffer)?
     } else {
-        frame::write_parquet(f, &e, &mut buffer).map(|()| "application/vnd.apache.parquet")
+        let f = &*select(t, d, sel)?;
+        let e = frame::export(d, f, sel).map_err(invalid)?;
+        if format == "csv" {
+            frame::write_csv(f, &e, &mut buffer)
+                .map(|()| "text/csv; charset=utf-8")
+                .map_err(|e| e.to_string())
+        } else {
+            frame::write_parquet(f, &e, &mut buffer).map(|()| "application/vnd.apache.parquet")
+        }
     };
     if buffer.exceeded {
         return Err(QueryError::new(
@@ -1172,9 +1176,8 @@ pub fn show(
     sel: &Selection,
 ) -> Result<TableOut, QueryError> {
     let d = def(name)?;
-    if d.name == "fib"
-        && let Some(p) = fib::page(t, d, sel).map_err(invalid)?
-    {
+    if d.name == "fib" {
+        let p = fib::page(t, d, sel).map_err(invalid)?;
         return Ok(rows_out(topology, t, d, p));
     }
     let p = t

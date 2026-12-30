@@ -1,6 +1,7 @@
 // The paths of an answer: one item for each forward branch and each branch
 // of a reply, the outcomes that occur with their counts, and the path strip
 // of one path. No drawing code.
+import { branchStep, compactPath, lastStep } from "../api/compact";
 import type { Answer, Branch, PacketSet, TraceStep, Verdict } from "../api/types";
 import {
   type DecidingStep,
@@ -78,7 +79,7 @@ function meaningfulFloodDrops(group: readonly { fIdx: number; b: Branch }[]): { 
   const out: { who: string; detail: string }[] = [];
   for (const g of group) {
     if (g.b.verdict.kind !== "drop") continue;
-    const last = g.b.steps[g.b.steps.length - 1];
+    const last = lastStep(g.b);
     if (!last || isBystanderFloodDrop(last)) continue;
     const who = last.device ?? last.function;
     const detail = last.reason.detail;
@@ -114,17 +115,38 @@ type Copy = { fIdx: number; b: Branch };
 
 function completeFlood(group: Copy[]): boolean {
   const first = group[0]!;
-  const step = first.b.steps[first.fIdx]!;
+  const step = branchStep(first.b, first.fIdx);
   const count = step.flood_copy!.count;
   if (group.length !== count || !step.input.members.length) return false;
   const domain = originals(step.input);
   const indices = new Set<number>();
   for (const { b, fIdx } of group) {
-    const copy = b.steps[fIdx]!.flood_copy!;
+    const copy = branchStep(b, fIdx).flood_copy!;
     if (copy.count !== count || indices.has(copy.index) || originals(b.packets) !== domain) return false;
     indices.add(copy.index);
   }
   return true;
+}
+
+/** Intern equal steps for this answer alone. Distinct dictionary entries can
+ * still represent the same packets, source spans and forwarding context. */
+function floodKeys() {
+  const seen = new WeakMap<object, number>();
+  const values = new Map<string, number>();
+  function token(value: object): number {
+    const previous = seen.get(value);
+    if (previous !== undefined) return previous;
+    const valueKey = JSON.stringify(value);
+    const id = values.get(valueKey) ?? values.size;
+    values.set(valueKey, id);
+    seen.set(value, id);
+    return id;
+  }
+  return (b: Branch, at: number, step: TraceStep) => {
+    let prefix = "";
+    for (let i = 0; i < at; ++i) prefix += token(branchStep(b, i)) + ",";
+    return JSON.stringify([prefix, step.device, step.function, step.flood_copy!.flood, step.alternative, token(step.input)]);
+  };
 }
 
 /**
@@ -141,16 +163,16 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
   const items: Item[] = [];
   const groupIdx = new Map<string, number>();
   const groups: Copy[][] = [];
+  const keyOf = floodKeys();
 
   for (const b of a.branches) {
-    const fIdx = b.steps.findIndex((s) => s.flood_copy != null && s.flood_copy.count > 1);
+    const fIdx = compactPath(b)?.firstFlood ?? b.steps.findIndex((s) => s.flood_copy != null && s.flood_copy.count > 1);
     if (fIdx < 0 || a.branches_cut || a.branches_overflow) {
       items.push({ kind: "single", b });
       continue;
     }
-    const floodStep = b.steps[fIdx]!;
-    const fc = floodStep.flood_copy!;
-    const key = JSON.stringify([b.steps.slice(0, fIdx), floodStep.device, floodStep.function, fc.flood, floodStep.alternative, floodStep.input]);
+    const floodStep = branchStep(b, fIdx);
+    const key = keyOf(b, fIdx, floodStep);
     const existing = groupIdx.get(key);
     if (existing !== undefined) {
       groups[existing]!.push({ fIdx, b });
@@ -196,9 +218,9 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
       continue;
     }
     const winner = group.find((g) => floodVerdictRank(g.b.verdict.kind) === maxRank) ?? group[0]!;
-    const floodStep = winner.b.steps[winner.fIdx]!;
+    const floodStep = branchStep(winner.b, winner.fIdx);
     const fc = floodStep.flood_copy!;
-    const distinctPorts = new Set(group.map((g) => g.b.steps[g.fIdx]!.flood_copy!.port)).size;
+    const distinctPorts = new Set(group.map((g) => branchStep(g.b, g.fIdx).flood_copy!.port)).size;
     const ports = Math.max(fc.count, distinctPorts);
     const drops = meaningfulFloodDrops(group);
     const floodDetail = floodSummaryDetail(ports, drops);
@@ -265,10 +287,10 @@ function item(b: Branch, ref: PathRef, number: string, session: number | null = 
     ref,
     dir: ref.replyOf === null ? "forward" : "reply",
     number,
-    devices: devicesOf(b).filter((d): d is string => d !== null),
+    devices: (compactPath(b)?.devices ?? devicesOf(b)).filter((d): d is string => d !== null),
     verdict: b.verdict,
-    at: decidingStep(b, ref),
-    tunnel: ends ? tunnelOf(b) : null,
+    get at() { return decidingStep(b, ref); },
+    get tunnel() { return ends ? tunnelOf(b) : null; },
     session,
   };
 }
@@ -307,11 +329,11 @@ export type ReplyState =
  * reply when `asks`: its paths, or the reason why it did not run, or no
  * reply for a path that does not deliver.
  */
-export function replyState(a: Answer, fwd: number, asks: boolean): ReplyState {
+export function replyState(a: Answer, fwd: number, asks: boolean, listed?: PathItem[]): ReplyState {
   if (!asks) return { kind: "none" };
   const r = a.replies.find((x) => x.forward_branch === fwd);
   if (r && !r.ran) return { kind: "not_run", reason: r.not_run_reason ?? "not run" };
-  const paths = replyPaths(a, fwd);
+  const paths = listed ?? replyPaths(a, fwd);
   if (paths.length) return { kind: "paths", paths };
   const b = a.branches.find((x) => x.index === fwd);
   return b && b.verdict.kind !== "deliver" ? { kind: "no_reply" } : { kind: "none" };

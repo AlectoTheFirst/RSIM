@@ -1674,6 +1674,8 @@ pub(crate) struct Group<'n, 'a> {
     pub aggregated: Vec<bool>,
     /// True after the collected selection decides a tie of a variable.
     pub observed_used: Cell<bool>,
+    /// Present only during one residual search over this immutable group.
+    pub(super) transfers: std::cell::RefCell<Option<super::converge::Transfers>>,
     /// Choices that depended on an observed tie, including alternatives
     /// eliminated before the final assignment.
     pub observed_ties: Vec<Cell<bool>>,
@@ -1706,6 +1708,7 @@ impl<'n, 'a> Group<'n, 'a> {
             outleaks: vec![Vec::new(); vars.len()],
             aggregated: vec![false; vars.len()],
             observed_used: Cell::new(false),
+            transfers: Default::default(),
             observed_ties: vec![Cell::new(false); vars.len()],
             vars,
             index,
@@ -2276,6 +2279,16 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     fn received(&self, l: usize, w: usize, best: &BestPath) -> Offer {
+        let policy = || self.transfer_policy(l, w, best);
+        let offer = match self.transfers.borrow_mut().as_mut() {
+            Some(memo) => memo.evaluate(l, w, best, &self.observed_used, policy),
+            None => policy(),
+        };
+        // Query the live IGP view on every logical transfer.
+        self.own_next_hop(self.net.links[l].to, self.vars[w].1.family.is_evpn(), offer)
+    }
+
+    fn transfer_policy(&self, l: usize, w: usize, best: &BestPath) -> Offer {
         let link = &self.net.links[l];
         let receiver = self.net.procs[link.to];
         let sender = self.net.procs[link.from];
@@ -2289,7 +2302,7 @@ impl<'n, 'a> Group<'n, 'a> {
                         SessionKind::Ebgp | SessionKind::ConfedEbgp
                     )
                     && self.observed_from(l, &key, &p);
-                let offer = super::session::receive_with_local(
+                super::session::receive_with_local(
                     receiver,
                     rn,
                     Some(link.from_neighbor),
@@ -2297,8 +2310,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     &key,
                     &p,
                     accepted,
-                );
-                self.own_next_hop(link.to, key.family.is_evpn(), offer)
+                )
             }
             Offer::Unknown(u) => {
                 super::session::receive_unknown(receiver, rn, &key, u, link.import_denied)

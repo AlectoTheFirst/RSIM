@@ -75,3 +75,7 @@ harness = false
 [[bench]]
 name = "regions"
 harness = false
+
+[[bench]]
+name = "compare"
+harness = false

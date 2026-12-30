@@ -769,7 +769,9 @@ pub(super) fn bounded_search(
     // Compare the entire ordered result and both budgets on all test inputs.
     #[cfg(test)]
     let mut baseline = budget.clone();
+    *g.transfers.borrow_mut() = Some(Transfers::new(budget.bytes));
     let result = solve::<true>(g, sub, fixed, dom, limit, budget);
+    g.transfers.borrow_mut().take();
     #[cfg(test)]
     {
         let expected = solve::<false>(g, sub, fixed, dom, limit, &mut baseline);

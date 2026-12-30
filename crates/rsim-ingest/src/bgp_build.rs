@@ -223,10 +223,18 @@ impl IgpTable {
     /// Longest forwarding match, before BGP next-hop policy. An unresolved
     /// BGP default placeholder cannot establish its own session.
     pub fn lookup(&self, addr: IpAddr) -> Option<(Prefix, &Route)> {
+        self.lookup_with(addr, None)
+    }
+
+    fn lookup_with<'a>(
+        &'a self,
+        addr: IpAddr,
+        shared: Option<&'a BTreeMap<Prefix, Route>>,
+    ) -> Option<(Prefix, &'a Route)> {
         let max = if addr.is_ipv4() { 32 } else { 128 };
         (0..=max).rev().find_map(|len| {
             let p = Prefix::new(addr, len);
-            let r = self.routes.get(&p)?;
+            let r = self.routes.get(&p).or_else(|| shared?.get(&p))?;
             (len != 0 || r.kind != BGP || self.bgp_hops.contains_key(&p)).then_some((p, r))
         })
     }
@@ -256,10 +264,15 @@ impl IgpTable {
     /// Evaluate each BGP prefix at most once in this lookup. Always
     /// check the address-specific gaps and default rule before sharing a
     /// prefix cost. Nothing survives a change of table, VRF or round.
-    fn resolve_from(
+    fn resolve_from(&self, addr: IpAddr, default: rsim_routing::ThroughDefault) -> Resolution {
+        self.resolve_with(addr, default, None)
+    }
+
+    fn resolve_with(
         &self,
         mut addr: IpAddr,
         mut default: rsim_routing::ThroughDefault,
+        shared: Option<&BTreeMap<Prefix, Route>>,
     ) -> Resolution {
         use std::collections::btree_map::Entry;
         use std::ops::ControlFlow::{Break, Continue};
@@ -274,7 +287,7 @@ impl IgpTable {
         // None is an active ancestor. Only completed prefixes have a cost.
         let mut seen = BTreeMap::<Prefix, Option<u32>>::new();
         'lookup: loop {
-            let cost = match self.resolve_step(addr, default) {
+            let cost = match self.resolve_step(addr, default, shared) {
                 Break(Resolution::Resolved { cost }) => cost,
                 Break(Resolution::Unresolved) => {
                     return match stack.last() {
@@ -343,9 +356,10 @@ impl IgpTable {
         &self,
         addr: IpAddr,
         default: rsim_routing::ThroughDefault,
+        shared: Option<&BTreeMap<Prefix, Route>>,
     ) -> std::ops::ControlFlow<Resolution, (Prefix, &BTreeSet<IpAddr>, u32)> {
         use std::ops::ControlFlow::{Break, Continue};
-        let found = self.lookup(addr);
+        let found = self.lookup_with(addr, shared);
         if let Some((p, r)) = found
             && p.len() != 0
             && matches!(r.kind, RouteKind::Connected | RouteKind::Local)
@@ -1375,8 +1389,8 @@ fn same_transport(base: &IgpTable, now: &IgpTable, peer: IpAddr) -> bool {
             return false;
         }
         match (
-            base.resolve_step(addr, old_default),
-            now.resolve_step(addr, new_default),
+            base.resolve_step(addr, old_default, None),
+            now.resolve_step(addr, new_default, None),
         ) {
             (Break(old), Break(new)) if old == new => {}
             (Continue((p, hops, m)), Continue((q, current, n))) if p == q && m == n => {
@@ -1581,6 +1595,8 @@ impl Components {
     }
 }
 
+#[cfg(any(test, feature = "routing-metrics"))]
+pub mod component_mask;
 mod edit_index;
 mod imports;
 mod observed;

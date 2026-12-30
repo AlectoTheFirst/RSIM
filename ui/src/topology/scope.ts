@@ -3,7 +3,7 @@
 // with its neighbours. The scopes of the paths and of a device add the
 // neighbours of each expanded device. A scope of more than 300 devices does
 // not draw.
-import { ApiProblem, getInventory, getQuerySteps, getTopology, rowPages, tableRows, tableUnique } from "../api/client";
+import { ApiProblem, getSiteNames, getSiteMembers, getQuerySteps, getTopology, rowPages, tableRows, tableUnique } from "../api/client";
 import { type Site, sitesByName, siteWords } from "../inventory/model";
 import { type OutsideNeighbour, type TopologyOut, countsOf, isTwinDevice, natural, neighboursOf } from "./graph";
 import { type MapPath, pathDevices, pathsOf } from "./paths";
@@ -98,11 +98,27 @@ export function sitesOf(devices: readonly { site?: string | null }[]): string[] 
  * record. Keep assignments only for the site that the map requested. */
 export async function mapSites(site: string | null, open: boolean, allowed: boolean, signal: AbortSignal) {
   if (!allowed || (!open && site === null)) return null;
-  const inv = await getInventory(signal);
-  const names = sitesOf(inv.devices);
-  const records = sitesByName(inv.sites);
-  const devices = site === null ? [] : inv.devices.filter((d) => d.site === site).map((d) => ({ name: d.name, site }));
-  return { site, names, records, devices };
+  const page = site === null ? await getSiteNames("", 0, null, signal) : await getSiteMembers(site, signal);
+  const names = "names" in page ? page.names : sitesOf(page.devices);
+  const records = sitesByName("sites" in page ? page.sites : []);
+  const devices = site !== null && "devices" in page ? page.devices.filter((d) => d.site === site).map((d) => ({ name: d.name, site })) : [];
+  return { site, names, records, devices, total: "total" in page ? page.total : devices.length, version: page.version };
+}
+
+/** A change of inventory invalidates the entire list, including names from earlier pages. */
+export async function* sitePages(q: string, signal: AbortSignal) {
+  let version: string | null = null;
+  let offset = 0;
+  while (true) {
+    const page = await getSiteNames(q.trim(), offset, version, signal);
+    if (!page.version || (version !== null && page.version !== version) || (page.more && !page.names.length)) {
+      throw new Error("Inventory changed. Reopen the site list.");
+    }
+    version = page.version;
+    offset += page.names.length;
+    yield { ...page, records: sitesByName(page.sites) };
+    if (!page.more) return;
+  }
 }
 
 const NO_RECORDS: ReadonlyMap<string, Site> = new Map();
@@ -160,6 +176,7 @@ export function scopeApi(twin: string, signal?: AbortSignal, physical = false): 
     },
     async devicesWhere(column, values, limit) {
       const out = await tableRows(twin, "devices", { [column]: values.join(","), columns: "device", limit: String(limit) }, signal);
+      if (twin !== "store" && out.twin.id !== twin) throw new ApiProblem(410, "snapshot_replaced", "The devices belong to another snapshot.");
       const i = out.columns.indexOf("device");
       return { devices: out.rows.map((r) => r[i]).filter((d): d is string => typeof d === "string"), total: out.total };
     },
@@ -259,6 +276,7 @@ export async function resolveScope(
   inventory: readonly { name: string; site?: string | null }[] | null,
   paths: readonly MapPath[] | null,
   canReadDevices = true,
+  siteTotal?: number,
 ): Promise<ScopeResult> {
   const byList = async (devices: string[]): Promise<ScopeResult> => {
     if (devices.length === 0) return { state: "none" };
@@ -310,6 +328,7 @@ export async function resolveScope(
       }
     }
     case "site": {
+      if (siteTotal !== undefined && siteTotal > MAX_DRAWN) return { state: "too-many", count: siteTotal };
       const names = (inventory ?? []).filter((d) => d.site === scope.site).map((d) => d.name);
       if (names.length === 0) return { state: "none" };
       if (names.length > MAX_DRAWN) return { state: "too-many", count: names.length };

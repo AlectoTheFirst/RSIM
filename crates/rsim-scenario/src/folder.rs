@@ -1,9 +1,13 @@
-//! The scenario folder: one file `<name>.json` for each scenario. A write
+//! The scenario folder. The JSON file commits the current history. A write
 //! holds the lock of the file `.<name>.lock`, writes the file
 //! `.<name>.tmp` and renames it.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod journal;
+use crate::history::{self, Select, View};
+use crate::store::RevisionWrite;
+use journal::StoredFile;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,7 +15,9 @@ use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{ScenarioMeta, is_scenario_name};
 
 use crate::file::File;
-use crate::store::{Change, ScenarioStore, Stored, check_destination, exists, not_a_name, unknown};
+use crate::store::{
+    Change, LayerWrite, ScenarioStore, Stored, check_destination, exists, not_a_name, unknown,
+};
 
 /// A scenario folder.
 #[derive(Clone, Debug)]
@@ -98,24 +104,31 @@ impl Folder {
 
     /// The scenario `name`, or `None` if the folder has no such file.
     fn find(&self, name: &str) -> Result<Option<File>, QueryError> {
-        let path = self.file(name);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io(&path, e)),
-        };
-        let file: File =
-            serde_json::from_str(&text).map_err(|e| error(format!("{}: {e}", path.display())))?;
-        file.check()
-            .map_err(|e| error(format!("{}: {e}", path.display())))?;
-        if file.name != name {
-            return Err(error(format!(
-                "{}: the file holds the scenario {}",
-                path.display(),
-                file.name
-            )));
+        self.stored(name)?
+            .map(|old| match old {
+                StoredFile::Inline(file) => Ok(file),
+                StoredFile::Indexed(mut log) => log.materialize(),
+            })
+            .transpose()
+    }
+
+    fn require_existing(&self, name: &str) -> Result<(), QueryError> {
+        if !is_scenario_name(name) {
+            return Err(unknown(name));
         }
-        Ok(Some(file))
+        let path = self.file(name);
+        if !path.try_exists().map_err(|e| io(&path, e))? {
+            // Recover an interrupted rename before treating its destination
+            // as missing. Avoid creating lock files for unknown names.
+            if !self.path.try_exists().map_err(|e| io(&self.path, e))? {
+                return Err(unknown(name));
+            }
+            let _dir = self.publication_lock()?;
+            if !path.try_exists().map_err(|e| io(&path, e))? {
+                return Err(unknown(name));
+            }
+        }
+        Ok(())
     }
 
     /// Takes the lock of the file `.<name>.lock`. The lock ends when the
@@ -175,6 +188,7 @@ impl Folder {
         self.sync(dir)?;
         self.remove(from)?;
         self.sync(dir)?;
+        self.discard_data(from)?;
         std::fs::remove_file(&journal).map_err(|e| io(&journal, e))?;
         self.sync(dir)
     }
@@ -204,7 +218,8 @@ impl Folder {
             self.sync(dir)?;
             self.recover(dir)?;
         }
-        self.sync(dir)
+        self.sync(dir)?;
+        self.discard_data(to)
     }
 
     /// Removes the file `<name>.json`. False if it does not exist.
@@ -299,6 +314,94 @@ impl ScenarioStore for Folder {
         Ok(ScenarioMeta::default())
     }
 
+    fn select(&self, name: &str, request: Select<'_>) -> Result<View, QueryError> {
+        match self.current(name)? {
+            StoredFile::Inline(file) => {
+                history::legacy_view(&file, request, ScenarioMeta::default())
+            }
+            StoredFile::Indexed(mut log) => log.select(request).map(|p| p.0),
+        }
+    }
+
+    fn summaries(&self) -> Result<Vec<rsim_contract::scenario::ScenarioBrief>, QueryError> {
+        let mut out = vec![];
+        for name in self.names()? {
+            let view = match self.select(&name, Select::default()) {
+                Ok(v) => v,
+                Err(e) if e.code == ErrorCode::UnknownScenario => continue,
+                Err(e) => return Err(e),
+            };
+            let mut brief = crate::layers::brief(&view.file)?;
+            brief.revision = format!("r{}", view.total);
+            out.push(brief);
+        }
+        Ok(out)
+    }
+
+    fn publish_revision(
+        &self,
+        name: &str,
+        to: &str,
+        author: &str,
+        request: Select<'_>,
+        change: &mut RevisionWrite<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        let meta = ScenarioMeta::default();
+        if name != to {
+            // A rename uses the two-name journal and carries all history.
+            return self.publish(name, to, author, &mut |old| {
+                history::legacy_change(
+                    old.ok_or_else(|| unknown(name))?,
+                    request,
+                    meta.clone(),
+                    to,
+                    change,
+                )
+            });
+        }
+        self.require_existing(name)?;
+        let _writer = self.lock(name)?;
+        match self.current(name)? {
+            StoredFile::Inline(file) => {
+                if let Some(next) = history::legacy_change(file, request, meta.clone(), to, change)?
+                {
+                    check_destination(&next, to)?;
+                    let bytes = serde_json::to_vec(&next).map_err(|e| error(e.to_string()))?;
+                    // A stored revision may use retired syntax. Keep it
+                    // intact if we cannot derive all the historical hashes.
+                    let promote = bytes.len() > 4096 && history::can_index(&next);
+                    let dir = self.publication_lock()?;
+                    if promote {
+                        self.promote(&dir, next)?;
+                    } else {
+                        self.write(&dir, name, name, &next)?;
+                    }
+                }
+            }
+            StoredFile::Indexed(mut log) => {
+                let (view, source) = log.select(request)?;
+                if let Some(next) = change(view)? {
+                    let data = source.prepare(next, to)?.parameters();
+                    let dir = self.publication_lock()?;
+                    log.commit(self, &dir, data)?;
+                }
+            }
+        }
+        Ok(meta)
+    }
+
+    fn publish_layer(
+        &self,
+        name: &str,
+        author: &str,
+        change: &mut LayerWrite<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        self.require_existing(name)?;
+        self.publish(name, name, author, &mut |old| {
+            change(old.ok_or_else(|| unknown(name))?, &ScenarioMeta::default())
+        })
+    }
+
     fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
         if !is_scenario_name(name) {
             return Ok(false);
@@ -308,6 +411,7 @@ impl ScenarioStore for Folder {
         let removed = self.remove(name)?;
         if removed {
             self.sync(&dir)?;
+            self.discard_data(name)?;
         }
         Ok(removed)
     }
@@ -345,6 +449,14 @@ mod tests {
                 File::create(name, BASE, "ann").map(Some)
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_folder_checks_the_layer_response_before_writing() {
+        let path = dir("layer-response");
+        let folder = Folder::open(path.to_str().unwrap(), None).unwrap();
+        crate::store::tests::layer_response_precedes_publication(&folder, "a");
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

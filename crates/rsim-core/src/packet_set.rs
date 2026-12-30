@@ -2395,42 +2395,48 @@ impl PacketSet {
         if Arc::ptr_eq(arena, &self.arena) {
             return self.clone();
         }
-        let src_first = (Arc::as_ptr(&self.arena) as usize) < (Arc::as_ptr(arena) as usize);
+        Self::with_copier(&self.arena, arena, |copy| copy(self))
+    }
+
+    /// Run one transfer without relocking or repeating translated subgraphs.
+    /// The callback may only copy roots of this source. It must not perform
+    /// any other arena operations while both locks are held.
+    pub(crate) fn with_copier<R>(
+        source: &Arc<SetArena>,
+        arena: &Arc<SetArena>,
+        f: impl FnOnce(&mut dyn FnMut(&PacketSet) -> PacketSet) -> R,
+    ) -> R {
+        debug_assert!(!Arc::ptr_eq(source, arena));
+        let src_first = (Arc::as_ptr(source) as usize) < (Arc::as_ptr(arena) as usize);
         let (src, mut dst) = if src_first {
-            let s = self.arena.lock();
+            let s = source.lock();
             let d = arena.lock();
             (s, d)
         } else {
             let d = arena.lock();
-            let s = self.arena.lock();
+            let s = source.lock();
             (s, d)
         };
-        if let Some(fault) = &src.fault {
-            if dst.fault.is_none() {
-                dst.fault = Some(fault.clone());
-            }
-            return PacketSet {
-                arena: Arc::clone(arena),
-                edge: Edge::FALSE,
-            };
+        if dst.fault.is_none() {
+            dst.fault.clone_from(&src.fault);
         }
-        if dst.fault.is_some() {
-            return PacketSet {
-                arena: Arc::clone(arena),
-                edge: Edge::FALSE,
-            };
-        }
-        let e = match dst.dd.import(&src.dd, self.edge) {
-            Ok(e) => e,
-            Err(fault) => {
-                dst.fault = Some(fault);
+        let dst = &mut *dst;
+        let mut import = dst.dd.importer(&src.dd);
+        f(&mut |set| {
+            debug_assert!(Arc::ptr_eq(set.arena(), source));
+            let edge = if dst.fault.is_some() {
                 Edge::FALSE
-            }
-        };
-        PacketSet {
-            arena: Arc::clone(arena),
-            edge: e,
-        }
+            } else {
+                match import(set.edge) {
+                    Ok(edge) => edge,
+                    Err(fault) => {
+                        dst.fault = Some(fault);
+                        Edge::FALSE
+                    }
+                }
+            };
+            Self::from_edge(arena, edge)
+        })
     }
 
     /// Splits the set on the first bit of the original request, in the

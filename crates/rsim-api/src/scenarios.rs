@@ -1,10 +1,11 @@
 //! The routes `/v1/scenarios` of the named scenarios. A write changes only
 //! the scenario store of the server.
 
+use rsim_cli::scenarios::{LayerMutation, LayerReply, LayerRequest, Scenarios};
 use rsim_contract::error::QueryError;
 use rsim_contract::scenario::{
-    BaseState, CloneIn, LayerChange, LayerIn, RevertIn, ScenarioImportIn, ScenarioIn, ScenarioOut,
-    ScenarioPatchIn, ScenarioSpec, ScenariosOut,
+    BaseState, CloneIn, LayerChange, LayerIn, LayerReceipt, RevertIn, ScenarioImportIn, ScenarioIn,
+    ScenarioOut, ScenarioPatchIn, ScenarioSpec, ScenariosOut,
 };
 use rsim_contract::schema;
 use rsim_inventory::Principal;
@@ -23,6 +24,23 @@ const EXPORT: &[(&str, &str)] = &[
     ("revision", "Revision"),
     ("format", "spec, or file for rsim_scenario 1"),
 ];
+
+/// Look up a previous add using its original Idempotency-Key. This body
+/// cannot create a layer, even on a server that only accepts LayerIn.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReceiptLookup {
+    receipt_for: LayerIn,
+}
+
+fn receipt_schema() -> serde_json::Value {
+    // All four receipt fields also occur on ScenarioOut.
+    let mut schema = schema::<LayerReceipt>();
+    schema["description"] =
+        serde_json::json!("The scenario name and original revision of a saved layer.");
+    schema["properties"]["kind"]["const"] = serde_json::json!("layer_receipt");
+    schema
+}
 
 /// The routes of the named scenarios.
 pub const ROUTES: &[Route] = &[
@@ -111,10 +129,10 @@ pub const ROUTES: &[Route] = &[
         method: "post",
         path: "/v1/scenarios/{scenario}/layers",
         id: "addLayer",
-        summary: "New layer",
+        summary: "Add a layer or look up a saved layer",
         query: &[],
-        body: &[schema::<LayerIn>],
-        ok: (201, &[schema::<ScenarioOut>]),
+        body: &[schema::<LayerIn>, schema::<ReceiptLookup>],
+        ok: (201, &[schema::<ScenarioOut>, receipt_schema]),
     },
     Route {
         method: "patch",
@@ -152,7 +170,12 @@ pub const HEADERS: &[(&str, &str, bool, &str)] = &[
         "Idempotency key",
     ),
     ("cloneScenario", "Idempotency-Key", false, "Idempotency key"),
-    ("addLayer", "Idempotency-Key", false, "Idempotency key"),
+    (
+        "addLayer",
+        "Idempotency-Key",
+        false,
+        "Unique key for one add. Required for receipt_for.",
+    ),
     ("changeLayer", "If-Match", true, "ETag of the layer"),
     ("deleteLayer", "If-Match", true, "ETag of the layer"),
     ("changeDraftLayer", "If-Match", true, "ETag of the layer"),
@@ -191,7 +214,7 @@ pub(crate) fn layer(seg: &str) -> Result<usize, Problem> {
 /// twin, or a snapshot that the server does not hold. `None` for a server
 /// with no store.
 pub(crate) fn base_state(state: &State, base: &str) -> Option<BaseState> {
-    let st = state.tools().store_status()?;
+    let st = state.models().store_status()?;
     Some(if st.held.as_deref() == Some(base) {
         BaseState::Current
     } else if st.previous.as_deref() == Some(base) {
@@ -210,6 +233,42 @@ pub(crate) fn with_status(out: &ScenarioOut, status: u16, location: Option<Strin
     res
 }
 
+/// Use the bytes checked before publication, including the observed base state.
+pub(crate) fn layer_response(
+    state: &State,
+    scenarios: &Scenarios,
+    author: &str,
+    request: LayerRequest<'_>,
+    collection: &str,
+) -> Result<Response, Problem> {
+    if let Err(response) = crate::server::begin_layer_response(request.reply == LayerReply::Lookup)
+    {
+        return Ok(response);
+    }
+    let name = request.name;
+    let add = matches!(request.mutation, LayerMutation::Add(_));
+    let answer = scenarios
+        .layer_json(
+            state.models(),
+            author,
+            request,
+            crate::server::MAX_RESPONSE_BYTES,
+            |base| base_state(state, base),
+            |_| Ok(()),
+        )
+        .map_err(from_query_error)?;
+    state.models().keep_twin(answer.twin);
+    let mut response = crate::inventory::json_bytes(answer.bytes);
+    if add {
+        response.status = 201;
+        response.headers.push((
+            "location".into(),
+            format!("/v1/{collection}/{name}/layers/{}", answer.layers),
+        ));
+    }
+    Ok(response)
+}
+
 /// The route of the segments after `/v1/scenarios`.
 pub fn route(
     state: &State,
@@ -217,8 +276,8 @@ pub fn route(
     rest: &[&str],
     user: Option<&Principal>,
 ) -> Result<Response, Problem> {
-    let tools = state.tools();
-    let scenarios = tools.scenarios().map_err(from_query_error)?;
+    let tools = state.models();
+    let scenarios = state.application.scenarios().map_err(from_query_error)?;
     let scenarios = user.map_or_else(|| scenarios.clone(), |u| for_user(scenarios, u));
     let author = user.map_or(AUTHOR, |u| u.name.as_str());
     let key = req.headers.get("idempotency-key").map(String::as_str);
@@ -324,22 +383,49 @@ pub fn route(
             Ok(with_status(&out, 201, Some(location)))
         }
         ([name, "layers"], "POST") => {
-            let b: LayerIn = body(req)?;
-            let out = written(scenarios.add_layer(tools, author, key, name, &b))?;
-            let location = format!("/v1/scenarios/{name}/layers/{}", out.layers.len());
-            Ok(with_status(&out, 201, Some(location)))
+            // Preserve the usual field-level errors for malformed adds.
+            let (layer, reply) = match body::<LayerIn>(req) {
+                Ok(layer) => (layer, LayerReply::Full),
+                Err(err) => (
+                    body::<ReceiptLookup>(req).map_err(|_| err)?.receipt_for,
+                    LayerReply::Lookup,
+                ),
+            };
+            layer_response(
+                state,
+                &scenarios,
+                author,
+                LayerRequest {
+                    name,
+                    key,
+                    mutation: LayerMutation::Add(&layer),
+                    reply,
+                },
+                "scenarios",
+            )
         }
         ([_, "revert" | "clone" | "layers"], _) => Err(not_allowed("POST")),
-        ([name, "layers", n], "PATCH") => {
-            let (n, etag) = (layer(n)?, if_match(req)?);
-            let b: LayerChange = body(req)?;
-            let out = written(scenarios.change_layer(tools, author, name, n, etag, &b))?;
-            Ok(with_status(&out, 200, None))
-        }
-        ([name, "layers", n], "DELETE") => {
-            let (n, etag) = (layer(n)?, if_match(req)?);
-            let out = written(scenarios.delete_layer(tools, author, name, n, etag))?;
-            Ok(with_status(&out, 200, None))
+        ([name, "layers", n], "PATCH" | "DELETE") => {
+            let (layer, etag) = (layer(n)?, if_match(req)?);
+            let change = (req.method == "PATCH")
+                .then(|| body::<LayerChange>(req))
+                .transpose()?;
+            layer_response(
+                state,
+                &scenarios,
+                author,
+                LayerRequest {
+                    name,
+                    key: None,
+                    mutation: LayerMutation::Edit {
+                        layer,
+                        etag,
+                        change: change.as_ref(),
+                    },
+                    reply: LayerReply::Full,
+                },
+                "scenarios",
+            )
         }
         ([_, "layers", _], _) => Err(not_allowed("PATCH, DELETE")),
         _ => Err(problem(

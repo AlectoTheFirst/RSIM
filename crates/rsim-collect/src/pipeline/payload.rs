@@ -27,6 +27,7 @@ pub(super) struct Pending<T> {
 pub(super) trait Payload: Send + 'static {
     fn bytes(&self) -> usize;
     fn stage(&mut self, store: &Store) -> Result<QueuedBytes, StoreError>;
+    #[cfg(test)]
     fn restore(&mut self, store: &Store, file: &mut QueuedBytes) -> Result<(), StoreError>;
 }
 
@@ -82,6 +83,11 @@ impl Budget {
 
 impl<T: Payload> Pending<T> {
     /// Hold the permit until the worker has finished with the payload.
+    pub(super) fn into_parts(self) -> (T, Option<QueuedBytes>, OwnedSemaphorePermit) {
+        (self.value, self.staged, self.permit)
+    }
+
+    #[cfg(test)]
     pub(super) fn open(mut self, store: &Store) -> Result<(T, OwnedSemaphorePermit), StoreError> {
         if let Some(mut file) = self.staged {
             self.value.restore(store, &mut file)?;
@@ -119,6 +125,7 @@ impl Payload for Capture {
         )
     }
 
+    #[cfg(test)]
     fn restore(&mut self, store: &Store, file: &mut QueuedBytes) -> Result<(), StoreError> {
         for bytes in self
             .sections
@@ -170,6 +177,7 @@ impl Payload for Classified {
         }))
     }
 
+    #[cfg(test)]
     fn restore(&mut self, store: &Store, file: &mut QueuedBytes) -> Result<(), StoreError> {
         for (_, rows) in self.tables.values_mut().flatten() {
             loop {

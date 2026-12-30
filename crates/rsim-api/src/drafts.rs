@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use rsim_cli::scenarios::{MemoryStore, Scenarios, Written};
+use rsim_cli::scenarios::{
+    LayerMutation, LayerReply, LayerRequest, MemoryStore, Scenarios, Written,
+};
 use rsim_contract::error::QueryError;
 use rsim_contract::scenario::{
     DraftIn, LayerChange, LayerIn, PromoteIn, RevertIn, ScenarioImportIn, ScenarioOut,
@@ -19,7 +21,7 @@ use crate::handler::{Request, Response, State, from_query_error};
 use crate::inventory::{body, json_out};
 use crate::openapi::Route;
 use crate::problem::{Problem, problem};
-use crate::scenarios::{base_state, if_match, layer, with_status};
+use crate::scenarios::{base_state, if_match, layer, layer_response, with_status};
 use crate::whatif_store::PgScenarioStore;
 
 /// The author of a write of a server with no sign-in.
@@ -183,7 +185,7 @@ pub fn route(
         .as_ref()
         .and_then(|d| d.of(user))
         .ok_or_else(|| problem(404, "unknown_scenario", "the server has no drafts".into()))?;
-    let tools = state.tools();
+    let tools = state.models();
     let author = user.map_or(AUTHOR, |u| u.name.as_str());
     let not_allowed = |allowed: &str| {
         problem(
@@ -257,9 +259,18 @@ pub fn route(
         }
         ([id, "layers"], "POST") => {
             let b: LayerIn = body(req)?;
-            let o = written(drafts.add_layer(tools, author, None, id, &b))?;
-            let location = format!("/v1/drafts/{id}/layers/{}", o.layers.len());
-            Ok(with_status(&o, 201, Some(location)))
+            layer_response(
+                state,
+                &drafts,
+                author,
+                LayerRequest {
+                    name: id,
+                    key: None,
+                    mutation: LayerMutation::Add(&b),
+                    reply: LayerReply::Full,
+                },
+                "drafts",
+            )
         }
         ([id, "promote"], "POST") => {
             let b: PromoteIn = body(req)?;
@@ -268,16 +279,27 @@ pub fn route(
             Ok(with_status(&o, 201, Some(location)))
         }
         ([_, "revert" | "layers" | "promote"], _) => Err(not_allowed("POST")),
-        ([id, "layers", n], "PATCH") => {
-            let (n, etag) = (layer(n)?, if_match(req)?);
-            let b: LayerChange = body(req)?;
-            let o = written(drafts.change_layer(tools, author, id, n, etag, &b))?;
-            Ok(with_status(&o, 200, None))
-        }
-        ([id, "layers", n], "DELETE") => {
-            let (n, etag) = (layer(n)?, if_match(req)?);
-            let o = written(drafts.delete_layer(tools, author, id, n, etag))?;
-            Ok(with_status(&o, 200, None))
+        ([id, "layers", n], "PATCH" | "DELETE") => {
+            let (layer, etag) = (layer(n)?, if_match(req)?);
+            let change = (req.method == "PATCH")
+                .then(|| body::<LayerChange>(req))
+                .transpose()?;
+            layer_response(
+                state,
+                &drafts,
+                author,
+                LayerRequest {
+                    name: id,
+                    key: None,
+                    mutation: LayerMutation::Edit {
+                        layer,
+                        etag,
+                        change: change.as_ref(),
+                    },
+                    reply: LayerReply::Full,
+                },
+                "drafts",
+            )
         }
         ([_, "layers", _], _) => Err(not_allowed("PATCH, DELETE")),
         ([id, "export"], "GET") => {
@@ -304,7 +326,7 @@ fn create(
     author: &str,
     b: &DraftIn,
 ) -> Result<ScenarioOut, Problem> {
-    let tools = state.tools();
+    let tools = state.models();
     if let Some(Drafts::Database(p)) = &state.drafts {
         p.call(p.db().0.prune_expired_drafts())
             .map_err(|e| problem(500, "scenario_store", e.to_string()))?;
@@ -313,7 +335,7 @@ fn create(
     let shared = b
         .clone_from
         .as_ref()
-        .map(|_| tools.scenarios())
+        .map(|_| state.application.scenarios())
         .transpose()
         .map_err(from_query_error)?;
     let w = drafts
@@ -336,8 +358,8 @@ fn promote(
     if is_draft_name(name) {
         return Err(invalid("the name of a draft is not a scenario name"));
     }
-    let tools = state.tools();
-    let shared = tools.scenarios().map_err(from_query_error)?;
+    let tools = state.models();
+    let shared = state.application.scenarios().map_err(from_query_error)?;
     match &state.drafts {
         Some(Drafts::Database(p)) => {
             let owner = user.map(|u| u.user_id);

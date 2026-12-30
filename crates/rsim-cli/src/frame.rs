@@ -47,11 +47,11 @@ pub(crate) use paging::Pager;
 
 /// The number of rows of one chunk of a parallel scan.
 #[cfg(not(test))]
-const CHUNK: usize = 1 << 16;
+pub(crate) const CHUNK: usize = 1 << 16;
 /// The number of rows of one chunk of a parallel scan: small in the tests,
 /// so a scan of a test table has many chunks.
 #[cfg(test)]
-const CHUNK: usize = 16;
+pub(crate) const CHUNK: usize = 16;
 
 /// The key of a null value while a column is built.
 const NULL: u32 = u32::MAX;
@@ -859,7 +859,7 @@ fn inside(addr: &str, (n, len, bits): (u128, u32, u32)) -> bool {
 }
 
 /// One condition of a filter on the elements of a value.
-enum Cond<'a> {
+pub(crate) enum Cond<'a> {
     Eq(&'a [String]),
     Contains(&'a str),
     Prefix(&'a str),
@@ -869,7 +869,7 @@ enum Cond<'a> {
 }
 
 impl Cond<'_> {
-    fn holds(&self, t: &str, n: Option<f64>) -> bool {
+    pub(crate) fn holds(&self, t: &str, n: Option<f64>) -> bool {
         match self {
             Cond::Eq(vs) => vs.iter().any(|v| v.as_str() == t),
             Cond::Contains(w) => t.contains(*w),
@@ -927,7 +927,12 @@ fn index(def: &TableDef, name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{name} is not a column of {}", def.name))
 }
 
-fn plan(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Plan, String> {
+pub(crate) struct Criteria<'a> {
+    pub conds: BTreeMap<usize, Vec<Cond<'a>>>,
+    pub sort: Vec<(usize, bool)>,
+}
+
+pub(crate) fn criteria<'a>(def: &TableDef, sel: &'a Selection) -> Result<Criteria<'a>, String> {
     let mut conds: BTreeMap<usize, Vec<Cond>> = BTreeMap::new();
     for (k, vs) in &sel.filters {
         conds.entry(index(def, k)?).or_default().push(Cond::Eq(vs));
@@ -968,6 +973,11 @@ fn plan(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Plan, String> 
         };
         sort.push((index(def, name)?, desc));
     }
+    Ok(Criteria { conds, sort })
+}
+
+fn plan(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Plan, String> {
+    let Criteria { conds, sort } = criteria(def, sel)?;
     let masks: Vec<(usize, Mask)> = conds
         .into_iter()
         .map(|(i, cs)| {
@@ -2080,7 +2090,7 @@ pub fn export(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Export, 
 
 /// Adds a CSV field: a text with a comma, a quote, a CR or an LF, and the
 /// empty text, in quotes with each quote doubled.
-fn csv_field(out: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
+pub(crate) fn csv_field(out: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
     if s.is_empty() || s.contains([',', '"', '\r', '\n']) {
         out.write_all(b"\"")?;
         for (i, piece) in s.split('"').enumerate() {
@@ -2180,22 +2190,24 @@ pub fn parquet(frame: &Frame, e: &Export) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub(crate) fn write_parquet(
-    frame: &Frame,
-    e: &Export,
-    buf: &mut (impl std::io::Write + Send),
-) -> Result<(), String> {
+pub(crate) fn parquet_columns<'a, W: std::io::Write + Send>(
+    buf: W,
+    columns: impl Iterator<Item = (&'a str, ColumnType)>,
+) -> Result<(parquet::arrow::ArrowWriter<W>, Arc<arrow_schema::Schema>), String> {
+    parquet_writer(buf, columns.map(|(n, t)| (n, kind(t))))
+}
+
+fn parquet_writer<'a, W: std::io::Write + Send>(
+    buf: W,
+    columns: impl Iterator<Item = (&'a str, Kind)>,
+) -> Result<(parquet::arrow::ArrowWriter<W>, Arc<arrow_schema::Schema>), String> {
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
-
-    let fields: Vec<Field> = e
-        .index
-        .iter()
-        .zip(&e.columns)
-        .map(|(i, name)| {
-            let t = match frame.columns[*i].kind() {
+    let fields: Vec<_> = columns
+        .map(|(name, k)| {
+            let t = match k {
                 Kind::Text => DataType::Utf8,
                 Kind::Integer => DataType::UInt64,
                 Kind::Boolean => DataType::Boolean,
@@ -2204,13 +2216,29 @@ pub(crate) fn write_parquet(
             Field::new(name, t, true)
         })
         .collect();
-    let schema = Arc::new(Schema::new(fields));
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .set_created_by("rsim".to_string())
         .build();
-    let mut w =
+    let schema = Arc::new(Schema::new(fields));
+    let writer =
         ArrowWriter::try_new(buf, schema.clone(), Some(props)).map_err(|e| e.to_string())?;
+    Ok((writer, schema))
+}
+
+pub(crate) fn write_parquet(
+    frame: &Frame,
+    e: &Export,
+    buf: &mut (impl std::io::Write + Send),
+) -> Result<(), String> {
+    let (mut w, schema) = parquet_writer(
+        buf,
+        e.index
+            .iter()
+            .zip(&e.columns)
+            .map(|(i, name)| (name.as_str(), frame.columns[*i].kind())),
+    )?;
+
     for rows in e.rows.chunks(CHUNK) {
         let columns: Vec<ArrayRef> = e
             .index
