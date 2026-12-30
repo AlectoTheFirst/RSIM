@@ -47,20 +47,27 @@ pub(super) fn read(
 
 /// Parse only unchanged device sections against retained vendor results.
 /// The key includes the section payloads, scope and collected observations.
-/// A patch or an added device always takes the fresh path.
+/// A sweep can supply parsed edits at their pinned input positions.
+/// A candidate parse never authorises reuse of snapshot lowerings.
 pub(super) struct Parser<'a> {
     keep: bool,
     held: Option<&'a HeldParsed>,
+    candidates: Option<&'a sweep::Candidates>,
     pub(super) nxos_tables: NxosTables,
     retained: HeldParsed,
     reused: BTreeSet<String>,
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(keep: bool, held: Option<&'a HeldParsed>) -> Self {
+    pub(super) fn new(
+        keep: bool,
+        held: Option<&'a HeldParsed>,
+        candidates: Option<&'a sweep::Candidates>,
+    ) -> Self {
         Self {
             keep,
             held,
+            candidates,
             nxos_tables: Default::default(),
             retained: Default::default(),
             reused: Default::default(),
@@ -69,10 +76,16 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse(
         &mut self,
+        index: usize,
         input: &Input,
         patches: &Patches,
         own: Option<&str>,
     ) -> Option<Result<std::sync::Arc<Parsed>, String>> {
+        if own.is_none()
+            && let Some(p) = self.candidates.and_then(|m| m.get(&index))
+        {
+            return Some(Ok(p.clone()));
+        }
         let keep = self.keep;
         let held_inputs = self.held;
         let nxos_tables = &mut self.nxos_tables;

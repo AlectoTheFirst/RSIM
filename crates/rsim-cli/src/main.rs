@@ -986,6 +986,12 @@ fn impact_text(o: &ImpactOut) -> String {
     convergence(&mut t, &c.convergence);
     assertions(&mut t, &c.assertions);
     symmetry(&mut t, &c.symmetry);
+    for gap in &c.resolved_unhandled {
+        t.push_str(&format!(
+            "  resolved unhandled {} {} (previously {} stanzas, {} lines)\n",
+            gap.device, gap.path, gap.stanzas, gap.lines
+        ));
+    }
     for u in &o.uncertain {
         t.push_str(&format!("uncertain {}: {}\n", u.cause, u.reason));
         if !u.needs.is_empty() {

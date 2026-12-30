@@ -19,6 +19,7 @@ use rsim_contract::json::{
 use rsim_contract::table::{DiffCounts, RowChange};
 use rsim_core::{FunctionKind, PacketSet, SetArena, TraceStep, VerdictKind};
 use rsim_engine::{Answer, BranchView, ExecOptions, Ingress};
+use rsim_ingest::estate::ScenarioSweep;
 use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
 
@@ -1365,7 +1366,12 @@ pub struct Layers {
 impl Layers {
     /// The twin of the layers with the layer `more` after them, built on
     /// `base`.
-    fn with(&self, more: Vec<Layer>, base: &Loaded, data: &str) -> Result<Loaded, QueryError> {
+    fn with(
+        &self,
+        more: Vec<Layer>,
+        base: &Loaded,
+        sweep: Option<&ScenarioSweep<'_>>,
+    ) -> Result<Loaded, QueryError> {
         match &self.named {
             Some((name, plan)) => {
                 let mut plan = plan.clone();
@@ -1375,12 +1381,12 @@ impl Layers {
                     plan.labels.push("sweep".to_string());
                     plan.origin.push((number, 1));
                 }
-                commands::load_on(base, data, &plan.layers, Some((name, &plan)))
+                crate::model::load_member(base, &plan.layers, Some((name, &plan)), sweep)
             }
             None => {
                 let mut layers = self.layers.clone();
                 layers.extend(more);
-                commands::load_on(base, data, &layers, None)
+                crate::model::load_member(base, &layers, None, sweep)
             }
         }
     }
@@ -1651,7 +1657,7 @@ pub fn sweep_with_cap(
     input: &SetInput,
     twin: &Loaded,
     base: &Loaded,
-    data: &str,
+    _data: &str,
     layers: &Layers,
     select: &Selector,
     members: Option<usize>,
@@ -1685,6 +1691,30 @@ pub fn sweep_with_cap(
     }
     let answer = commands::run_set(input, twin)?;
     let lines = brief(&answer)?;
+    let (prefix, labels) = match &layers.named {
+        Some((_, plan)) => (&plan.layers, Some(plan.labels.as_slice())),
+        None => (&layers.layers, None),
+    };
+    let held;
+    let sweep = if count > 1
+        && prefix.iter().any(|layer| matches!(layer, Layer::Source(_)))
+        && let Some(source) = base
+            .source
+            .as_ref()
+            .filter(|_| base.identity.layers.is_empty())
+    {
+        held = crate::model::prepared_base(base)?;
+        Some(ScenarioSweep::new(
+            &held,
+            &base.twin,
+            &source.store,
+            &source.snapshot,
+            prefix,
+            labels,
+        ))
+    } else {
+        None
+    };
     for selection in combinations(groups.len(), depth) {
         let group = &groups[selection[0]];
         let (device, interface) = group[0].clone();
@@ -1714,25 +1744,27 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = layers.with(failures, base, data).and_then(|member| {
-            let after = commands::run_set(input, &member)?;
-            let (_, changed) = changes(&answer, &after, &arena(&member))?;
-            let (changed, total) = changes_json(&changed, limit)?;
-            let mut paths = path_diff(&lines, &brief(&after)?);
-            if let Some(changes) = forwarding(&answer, &after, &member)? {
-                row.forwarding = changes;
-            } else {
-                paths.incomplete.push("forwarding causes".into());
-            }
-            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
-            Ok((
-                changed,
-                total,
-                paths,
-                symmetry(&answer, &after, limit),
-                count_changed,
-            ))
-        });
+        let run = layers
+            .with(failures, base, sweep.as_ref())
+            .and_then(|member| {
+                let after = commands::run_set(input, &member)?;
+                let (_, changed) = changes(&answer, &after, &arena(&member))?;
+                let (changed, total) = changes_json(&changed, limit)?;
+                let mut paths = path_diff(&lines, &brief(&after)?);
+                if let Some(changes) = forwarding(&answer, &after, &member)? {
+                    row.forwarding = changes;
+                } else {
+                    paths.incomplete.push("forwarding causes".into());
+                }
+                let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+                Ok((
+                    changed,
+                    total,
+                    paths,
+                    symmetry(&answer, &after, limit),
+                    count_changed,
+                ))
+            });
         match run {
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;

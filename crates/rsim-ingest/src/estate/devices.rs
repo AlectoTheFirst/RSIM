@@ -85,7 +85,7 @@ impl DevicePass<'_> {
             out.targets.off.clone_from(&sc.off);
         }
         let mut parsed_of = BTreeMap::new();
-        for input in inputs {
+        for (index, input) in inputs.into_iter().enumerate() {
             if let Input::Vyos {
                 name, collected, ..
             }
@@ -115,7 +115,7 @@ impl DevicePass<'_> {
             let own = input
                 .device()
                 .filter(|d| !self.patches.contains_key(*d) && !self.plan.is_added_device(d));
-            let parsed = self.parser.parse(&input, self.patches, own);
+            let parsed = self.parser.parse(index, &input, self.patches, own);
             if let Some(Ok(p)) = &parsed {
                 parsed_of.insert(p.name.clone(), p.clone());
             }

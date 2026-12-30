@@ -169,7 +169,7 @@ pub(crate) type Membership = Option<BTreeSet<u16>>;
 
 /// Each edge lists the VLANs present at both ends of a bridge link.
 /// A missing membership leaves the VLANs unrestricted at that end.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct StpScope {
     seeds: Vec<(String, bool, Option<u16>, usize)>,
     sources: BTreeMap<String, BTreeSet<usize>>,

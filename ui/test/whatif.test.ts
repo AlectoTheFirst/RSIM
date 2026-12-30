@@ -470,6 +470,17 @@ describe("topology overlay extraction and impact summaries", () => {
     expect(c.confirmedAssertions).toBe(1);
     expect(c.confirmedSymmetry).toBe(1);
     expect(c.confirmedTotal).toBe(3);
+    expect(c.resolvedUnhandled).toBe(0);
+    const resolved = [{ device: "core1", path: "policy", stanzas: 1, lines: 4 }];
+    const confirmed = { ...report.confirmed, resolved_unhandled: resolved };
+    const counted = impactCounts({ ...report, confirmed });
+    expect(counted.resolvedUnhandled).toBe(1);
+    expect(counted.confirmedTotal).toBe(4);
+    expect(counted.regressions).toBe(2);
+    expect(defaultCategory({
+      ...report,
+      confirmed: { ...confirmed, routes: [], routes_total: 0, assertions: [], symmetry: [] },
+    })).toBe("coverage");
     expect(c.regressions).toBe(2);
     expect(c.uncertainCauses).toBe(1);
     expect(c.uncertainItems).toBe(2);

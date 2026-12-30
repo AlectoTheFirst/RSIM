@@ -20,6 +20,7 @@ use rsim_test_support::delta;
 use rsim_test_support::spans;
 
 mod source;
+mod sweep;
 
 fn inputs(mismatch: bool) -> Vec<Input> {
     inputs_of(triangle::devices(mismatch))

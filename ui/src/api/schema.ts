@@ -2422,6 +2422,11 @@ export interface components {
         Confirmed: {
             assertions: components["schemas"]["AssertionChange"][];
             convergence: components["schemas"]["ConvergenceChange"][];
+            /**
+             * @description Previous counts for unhandled paths absent from the candidate
+             *     coverage of a device examined in both models.
+             */
+            resolved_unhandled?: components["schemas"]["UnhandledChange"][];
             /** @description Changed routes with a known route in the twin */
             routes: components["schemas"]["RouteChange"][];
             /**

@@ -2272,6 +2272,13 @@
             },
             "type": "array"
           },
+          "resolved_unhandled": {
+            "description": "Previous counts for unhandled paths absent from the candidate\ncoverage of a device examined in both models.",
+            "items": {
+              "$ref": "#/components/schemas/UnhandledChange"
+            },
+            "type": "array"
+          },
           "routes": {
             "description": "Changed routes with a known route in the twin",
             "items": {

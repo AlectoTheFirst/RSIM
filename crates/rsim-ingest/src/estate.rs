@@ -298,6 +298,7 @@ struct Reuse {
     /// The parsed inputs of the base pass of a held base. A device with no
     /// candidate config and with the input key of the base takes them.
     parsed: Option<std::sync::Arc<HeldParsed>>,
+    candidates: Option<std::sync::Arc<sweep::Candidates>>,
     /// The summaries of the first lowerings of the base pass of a held
     /// base. A device with the parsed input of the base and with no
     /// interface down takes its summary.
@@ -385,6 +386,7 @@ impl BgpCalls<'_> {
 }
 
 /// An OSPF adjacency layer with the 2 ends of its link.
+#[derive(Clone)]
 struct OspfEdit {
     /// The position of the layer in the scenario, from 0. `None` for an
     /// adjacency that the filter check takes down.
@@ -409,6 +411,7 @@ struct CostEdit {
 
 /// An OSPF interface whose adjacencies the filter check, the MTU check or
 /// a port channel make unknown.
+#[derive(Clone)]
 struct OspfGap {
     device: String,
     /// The interface of an OSPF process. `None` for each interface of the
@@ -502,6 +505,7 @@ struct AddedLink {
 
 /// The vendors and the links of a scenario: those of the base, with the
 /// devices and the links that the layers add.
+#[derive(Clone)]
 struct Topology {
     vendors: BTreeMap<String, String>,
     links: BTreeMap<(String, String), Vec<(String, String)>>,
@@ -932,6 +936,8 @@ mod devices;
 mod lowering;
 mod stages;
 mod summaries;
+mod sweep;
+pub use sweep::ScenarioSweep;
 mod unavailable;
 use lowering::{GatewayInput, Inputs};
 use stages::{Read, read};
@@ -1613,6 +1619,13 @@ pub fn assemble_scenario_as(
     assemble_on(inputs, sessions, hashes, layers, labels, None)
 }
 
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    base: &'a Base,
+    twin: &'a Twin,
+    sweep: Option<&'a sweep::Cache>,
+}
+
 /// [`assemble_scenario_as`] on the base `held` with the twin of the base,
 /// or on a base that it builds.
 fn assemble_on(
@@ -1621,7 +1634,7 @@ fn assemble_on(
     hashes: &SectionHashes,
     layers: &[Layer],
     labels: &[String],
-    held: Option<(&Base, &Twin)>,
+    held: Option<Held<'_>>,
 ) -> Result<Estate, Refused> {
     let unique: BTreeSet<&String> = labels.iter().collect();
     if labels.len() != layers.len() || unique.len() != labels.len() {
@@ -1799,6 +1812,7 @@ pub fn assemble_base(
         bgp: None,
         covered: None,
         parsed: None,
+        candidates: None,
         summaries: None,
         join: None,
         lowerings: None,
@@ -1842,6 +1856,18 @@ pub fn build_scenario_on(
     layers: &[Layer],
     labels: Option<&[String]>,
 ) -> Result<Estate, ScenarioError> {
+    build_on(base, twin, store, snap, layers, labels, None)
+}
+
+fn build_on(
+    base: &Base,
+    twin: &Twin,
+    store: &Store,
+    snap: &Snapshot,
+    layers: &[Layer],
+    labels: Option<&[String]>,
+    sweep: Option<&sweep::Cache>,
+) -> Result<Estate, ScenarioError> {
     let positions = positions(layers);
     let labels = labels.unwrap_or(&positions);
     if base.cycle != Some(snap.manifest.cycle) {
@@ -1863,7 +1889,7 @@ pub fn build_scenario_on(
         let skipped = decoded.skipped.iter().cloned();
         let sessions = &decoded.sessions;
         let hashes = section_hashes(snap);
-        let held = Some((base, twin));
+        let held = Some(Held { base, twin, sweep });
         let mut e = assemble_on(inputs, sessions, &hashes, layers, labels, held)
             .map_err(ScenarioError::Layer)?;
         e.facts = base.facts.clone();
@@ -1893,7 +1919,11 @@ pub fn assemble_scenario_on(
         hashes,
         layers,
         &labels,
-        Some((base, twin)),
+        Some(Held {
+            base,
+            twin,
+            sweep: None,
+        }),
     )
     .map_err(|r| r.text)
 }
@@ -1922,11 +1952,14 @@ fn assemble_layers(
     layers: &[Layer],
     labels: &[String],
     at: &std::cell::Cell<Option<usize>>,
-    held: Option<(&Base, &Twin)>,
+    held: Option<Held<'_>>,
 ) -> Result<Estate, String> {
     // The pass of the scenario takes the functions and the BGP results of
     // a held base.
-    let reuse = Reuse {
+    let sweep = held.and_then(|h| h.sweep);
+    let held = held.map(|h| (h.base, h.twin));
+    let mut reuse = Reuse {
+        candidates: None,
         builder: held
             .map(|(_, twin)| twin.held_builder())
             .unwrap_or_default(),
@@ -1969,251 +2002,23 @@ fn assemble_layers(
     let base = parts;
     let expanded = expand(layers, base, at)?;
     let flat: Vec<(usize, &Layer)> = expanded.iter().map(|(n, l)| (*n, l.as_ref())).collect();
-    let mut topo = Topology {
-        vendors: base.vendors.clone(),
-        links: base.links.clone(),
-    };
-    for (near, far) in &base.member_links {
-        topo.links.insert(near.clone(), vec![far.clone()]);
-    }
-    let mut patches = Patches::new();
-    let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
-    let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
-    // The devices with a layer that changes a filter.
-    let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
-    let mut routing_sources = BTreeSet::new();
-    let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
-    let mut fhrp_changed = BTreeSet::new();
-    let mut stp = StpScope::default();
-    let mut opaque_topology = BTreeSet::new();
-    // Each source lookup and final replacement uses the same input
-    // positions. Preserve first-reader and all-writers semantics for aliases.
-    let mut positions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    if layers.iter().any(|l| matches!(l, Layer::Source(_))) {
-        for (index, input) in inputs.iter().enumerate() {
-            if let Some(device) = input.device() {
-                positions.entry(device.to_owned()).or_default().push(index);
-            }
-        }
-    }
-    let mut added_devices: BTreeSet<String> = BTreeSet::new();
-    for (n, l) in layers.iter().enumerate() {
-        at.set(Some(n));
-        let Layer::Source(patch) = l else {
-            continue;
-        };
-        let (device, section) = patch.target();
-        if let SourcePatch::AddDevice { vendor, .. } = patch {
-            if topo.vendors.contains_key(device) {
-                return Err(format!("{l}: the twin has a device {device}"));
-            }
-            let input = new_input(device, vendor, l.file(&labels[n])).ok_or_else(|| {
-                format!("{l}: the vendor {vendor} is not vyos, nxos, iosxr or iosxe")
-            })?;
-            positions
-                .entry(device.to_owned())
-                .or_default()
-                .push(inputs.len());
-            inputs.push(input);
-            topo.vendors.insert(device.to_string(), vendor.clone());
-            added_devices.insert(device.to_string());
-        }
-        device_exists(&topo, l, device)?;
-        if section != CONFIG {
-            return Err(format!(
-                "{l}: a source layer changes only the section {CONFIG}"
-            ));
-        }
-        let stack = match stacks.get_mut(device) {
-            Some(s) => s,
-            None => {
-                let s = positions
-                    .get(device)
-                    .and_then(|v| v.first())
-                    .and_then(|i| Stack::of(&inputs[*i], device))
-                    .ok_or_else(|| format!("{l}: no config of {device}"))?;
-                stacks.entry(device.to_string()).or_insert(s)
-            }
-        };
-        let now = &stack.current;
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        let candidate = match patch {
-            SourcePatch::ReplaceSection {
-                base_blob_hash,
-                text,
-                ..
-            } => {
-                match hashes.get(&(device.to_string(), section.to_string())) {
-                    Some(h) if h == base_blob_hash => {}
-                    Some(_) => {
-                        return Err(format!(
-                            "{l}: the base hash of the layer is not the hash of the section"
-                        ));
-                    }
-                    None => return Err(format!("{l}: no hash of the section")),
-                }
-                if stack.replaced {
-                    return Err(format!("{l}: 2 layers replace the section"));
-                }
-                if !stack.layers.is_empty() {
-                    return Err(format!(
-                        "{l}: a source layer of {device} is before the layer"
-                    ));
-                }
-                stack.replaced = true;
-                text.as_bytes().to_vec()
-            }
-            SourcePatch::AddDevice { text, .. } => text.as_bytes().to_vec(),
-            SourcePatch::MergeSnippet { text: snippet, .. } => match stack.rules {
-                Some((read, rules)) => {
-                    patch::merge_text(&text(now), snippet, read, rules).map(String::into_bytes)
-                }
-                None => patch::merge_json(now, snippet),
-            }
-            .map_err(|e| format!("{l}: {e}"))?,
-            SourcePatch::PatchStanza { path, op, .. } => match stack.rules {
-                Some((read, rules)) => {
-                    patch::patch_text(&text(now), path, op, read, rules).map(String::into_bytes)
-                }
-                None => patch::patch_json(now, path, op),
-            }
-            .map_err(|e| format!("{l}: {e}"))?,
-        };
-        let candidate =
-            rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
-        if matches!(
-            patch,
-            SourcePatch::ReplaceSection { .. } | SourcePatch::AddDevice { .. }
-        ) && let Some((read, rules)) = stack.rules
-        {
-            rules
-                .check_order(&read(now), &read(&candidate))
-                .map_err(|e| format!("{l}: {e}"))?;
-        }
-        let parsed = stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
-        stack.documents.push(Ok(parsed));
-        stack.current = candidate;
-        stack.layers.push((n, l.file(&labels[n])));
-    }
-    at.set(None);
-    let mut bundles_changed = false;
-    for (device, stack) in &stacks {
-        let roots: Vec<&Stanza> = stack
-            .documents
-            .iter()
-            .map(|doc| doc.as_ref().map(|doc| &doc.root))
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("the config of {device}: {e}"))?;
-        let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
-        let last = files.last().expect("a stack has a layer").clone();
-        let final_root = roots[roots.len() - 1];
-        let effective = preview::diff(roots[0], final_root);
-        // A state layer acts on the final source image. Compare the endpoints
-        // of the stack so an edit followed by its inverse does no extra work.
-        bundles_changed |= effective.leaves.iter().any(|path| {
-            path.iter().any(|line| {
-                matches!(
-                    line.split_whitespace().next(),
-                    Some("channel-group" | "bundle" | "lacp" | "port-channel")
-                )
-            })
-        });
-        let affects_routes = added_devices.contains(device)
-            || effective.leaves.iter().any(|path| {
-                let domains = preview::domains(stack.impact, path);
-                domains
-                    .iter()
-                    .any(|d| !matches!(d, ImpactDomain::ForwardingOnly | ImpactDomain::Filter))
-                    && !preview::independent_acl(roots[0], final_root, path)
-            });
-        if affects_routes {
-            routing_sources.insert(device.clone());
-        }
-        let filter_edit = effective
-            .leaves
-            .iter()
-            .any(|path| preview::domains(stack.impact, path).contains(&ImpactDomain::Filter));
-        for (i, (n, _)) in stack.layers.iter().enumerate() {
-            let d = preview::diff(roots[i], roots[i + 1]);
-            let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
-                paths.iter().map(|p| stack.mask.path(p)).collect()
-            };
-            let domains: BTreeSet<ImpactDomain> = d
-                .leaves
-                .iter()
-                .flat_map(|p| preview::domains(stack.impact, p))
-                .collect();
-            if affects_routes && domains.contains(&ImpactDomain::L2Topology) {
-                stp.source(device, *n);
-                if d.leaves.iter().any(|path| {
-                    preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
-                }) {
-                    opaque_topology.insert(*n);
-                }
-            }
-            if let Some(tunnel) = stack.tunnel
-                && d.leaves.iter().any(|p| tunnel(roots[i], roots[i + 1], p))
-            {
-                tunnel_changed.insert(device.clone());
-            }
-            if stack.rules.is_some() {
-                for p in &d.leaves {
-                    fhrp_changed.extend(
-                        crate::scenario::fhrp::changed_keys(roots[i], roots[i + 1], p)
-                            .into_iter()
-                            .map(|k| (device.clone(), k)),
-                    );
-                }
-            }
-            if filter_edit && domains.contains(&ImpactDomain::Filter) {
-                let has =
-                    |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
-                let rules = stack.filters;
-                let own = d
-                    .leaves
-                    .iter()
-                    .any(|leaf| rules.own_packets.iter().any(|p| preview::under(p, leaf)))
-                    && (rules.own_packets_with.is_empty()
-                        || has(rules.own_packets_with, roots[i])
-                        || has(rules.own_packets_with, roots[i + 1]));
-                let c = filters.entry(device.clone()).or_default();
-                c.spans.push(layers[*n].span(&labels[*n]));
-                c.own |= own;
-            }
-            previews.insert(
-                *n,
-                Preview {
-                    layer: n + 1,
-                    device: device.clone(),
-                    stanzas_added: masked(&d.added),
-                    stanzas_modified: masked(&d.modified),
-                    stanzas_removed: masked(&d.removed),
-                    unhandled_lines: Vec::new(),
-                    impact_domains: domains,
-                },
-            );
-        }
-        if effective == preview::Diff::default() && !added_devices.contains(device) {
-            // Keep each preview but restore snapshot spans and observations.
-            tunnel_changed.remove(device);
-            fhrp_changed.retain(|(d, _)| d != device);
-            continue;
-        }
-        patches.insert(
-            device.clone(),
-            crate::source::stacked_map(&stack.file, files, &roots),
-        );
-        for &index in &positions[device] {
-            if let Some((config, file)) = config_of(&mut inputs[index], device) {
-                config.clone_from(&stack.current);
-                *file = last.clone();
-            }
-        }
-    }
-    if filters.is_empty() {
-        // Session checks are the last consumers of parsed source images.
-        stacks.clear();
-    }
+    let sweep::Sources {
+        mut topo,
+        patches,
+        stacks,
+        mut previews,
+        filters,
+        positions,
+        routing_sources,
+        tunnel_changed,
+        fhrp_changed,
+        mut stp,
+        opaque_topology,
+        bundles_changed,
+        added_devices,
+        parsed,
+    } = sweep::sources(&mut inputs, base, hashes, layers, labels, at, sweep)?;
+    reuse.candidates = parsed;
     // Keep the original snapshot for guard comparison. Only membership,
     // thresholds and link placement come from the edited source pass.
     let mut edited = (bundles_changed
@@ -2226,26 +2031,30 @@ fn assemble_layers(
             )
         }))
     .then(|| {
-        BaseParts::of(
-            assemble_pass(
-                inputs.clone(),
-                sessions,
-                Plan::Base(added_devices.clone()),
-                &patches,
-                Reuse {
-                    keep: false,
-                    ..reuse.clone()
-                },
-            )
-            .0,
-        )
+        let build = || {
+            let (now, builder) = BaseParts::of(
+                assemble_pass(
+                    inputs.clone(),
+                    sessions,
+                    Plan::Base(added_devices.clone()),
+                    &patches,
+                    reuse.clone(),
+                )
+                .0,
+            );
+            (std::sync::Arc::new(now), builder)
+        };
+        match sweep {
+            Some(cache) => cache.edited.get_or_init(build).clone(),
+            None => build(),
+        }
     });
     let effective = if let Some((now, _)) = &edited {
         topo.links.clone_from(&now.links);
         for (near, far) in &now.member_links {
             topo.links.insert(near.clone(), vec![far.clone()]);
         }
-        now
+        now.as_ref()
     } else {
         parts
     };
@@ -2453,8 +2262,10 @@ fn assemble_layers(
         added_devices,
         ..ScenarioPlan::default()
     };
-    let mut filter_notes: Vec<(String, String)> = Vec::new();
-    if !filters.is_empty() {
+    let mut checks = sweep::Checks::default();
+    if let Some(saved) = sweep.and_then(|cache| cache.checks.get()) {
+        checks = saved.clone();
+    } else if !filters.is_empty() {
         let build = |b: TwinBuilder, what: &str| {
             b.build().map_err(|errors| {
                 let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -2470,7 +2281,7 @@ fn assemble_layers(
             }
         };
         let (source_bgp, source) = match edited.take() {
-            Some((parts, builder)) => (parts.bgp, builder),
+            Some((parts, builder)) => (parts.bgp.clone(), builder),
             None => {
                 let estate = assemble_pass(
                     inputs.clone(),
@@ -2553,9 +2364,9 @@ fn assemble_layers(
             .collect();
         let (new_checks, cleared) = check.new_sessions(&new);
         checked.extend(new_checks);
-        plan.filters = checked;
-        plan.cleared = cleared;
-        plan.checked = filters
+        checks.filters = checked;
+        checks.cleared = cleared;
+        checks.checked = filters
             .values()
             .find_map(|c| c.spans.first().cloned())
             .map(|span| (span, base.ospf_ports.clone()));
@@ -2572,14 +2383,14 @@ fn assemble_layers(
             for a in adj_checks {
                 if a.down {
                     for (device, interface) in &a.ends {
-                        filter_notes.push((
+                        checks.notes.push((
                             device.clone(),
                             format!(
                                 "ospf adjacency on {interface}: the filters of the scenario take it down"
                             ),
                         ));
                     }
-                    plan.ospf.push(OspfEdit {
+                    checks.ospf.push(OspfEdit {
                         index: None,
                         layer: String::new(),
                         ends: a.ends,
@@ -2592,7 +2403,7 @@ fn assemble_layers(
                     continue;
                 };
                 for (device, interface) in a.ends {
-                    plan.ospf_gaps.push(OspfGap {
+                    checks.ospf_gaps.push(OspfGap {
                         version: Some(version),
                         text: format!(
                             "adjacency on {interface}: session filters not decided: {}",
@@ -2605,7 +2416,16 @@ fn assemble_layers(
                 }
             }
         }
+        if let Some(cache) = sweep {
+            let _ = cache.checks.set(checks.clone());
+        }
     }
+    plan.filters = checks.filters;
+    plan.cleared = checks.cleared;
+    plan.checked = checks.checked;
+    plan.ospf = checks.ospf;
+    plan.ospf_gaps = checks.ospf_gaps;
+    let filter_notes = checks.notes;
     let mut overrides = crate::mtu::Mtus::new();
     for &(n, l) in &flat {
         let span = &spans[n];
@@ -2803,7 +2623,7 @@ fn assemble_layers(
     for (device, note) in filter_notes {
         e.notes.entry(device).or_default().push(note);
     }
-    for (device, stack) in &stacks {
+    for (device, stack) in stacks.iter() {
         let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
             continue;
         };
@@ -2968,6 +2788,8 @@ impl Stack {
     }
 
     fn read(&self, bytes: &[u8]) -> Result<Document, String> {
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.source_parses += 1);
         match self.rules {
             Some((read, rules)) => {
                 let mut doc = read(bytes);
@@ -3888,7 +3710,11 @@ fn assemble_pass(
         plan: &mut plan,
         patches,
         sessions,
-        parser: stages::Parser::new(reuse.keep, reuse.parsed.as_deref()),
+        parser: stages::Parser::new(
+            reuse.keep,
+            reuse.parsed.as_deref(),
+            reuse.candidates.as_deref(),
+        ),
         covered: CoverageReuse {
             held: reuse.covered,
             kept: reuse.keep.then(BTreeMap::new),
@@ -8037,6 +7863,10 @@ impl Parsed {
         patches: &Patches,
         nxos_tables: &mut NxosTables,
     ) -> Option<Result<Parsed, String>> {
+        #[cfg(feature = "routing-metrics")]
+        if input.device().is_some_and(|d| patches.contains_key(d)) {
+            crate::routing_metrics::record(|work| work.candidate_parses += 1);
+        }
         Some(Ok(match input {
             Input::Vyos {
                 name,

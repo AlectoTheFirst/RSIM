@@ -199,9 +199,11 @@ The impact report compares a scenario with its base snapshot. Check the confirme
 
 | Group | Contents |
 |---|---|
-| `confirmed` | Known changes to routes, peer state, convergence, assertion results or stateful symmetry |
+| `confirmed` | Known changes to routes, peer state, convergence, assertion results, stateful symmetry or resolved coverage gaps |
 | `uncertain` | Affected items grouped by cause and reason, with the evidence needed to resolve each group |
 | `unchanged` | Compared items, devices with no differences and VRFs whose forwarding tables stayed the same on changed devices |
+
+When a path disappears from the unhandled stanzas of a device with coverage in both models, `confirmed.resolved_unhandled` shows the previous stanza and line counts. This can happen when an edit removes a stanza or makes it readable. A removed device or missing coverage cannot confirm a resolution. A change to the recorded lines alone marks the device as changed and leaves equal forwarding tables in `unchanged.vrfs`.
 
 The cause `W0` means a route depends on a protocol that the scenario cannot recompute. For example, increasing the distance of a static route can make a collected RIP backup competitive. Check the scenario layers and the route lookup in the trace for the changed setting and the backup row.
 

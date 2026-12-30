@@ -387,6 +387,21 @@ impl Fib {
             .collect()
     }
 
+    /// Whether a current route mentions a source file with this prefix.
+    /// Interned files can outlive a replaced route. A match in the file
+    /// list must still be used by a live entry.
+    pub fn has_source_prefix(&self, prefix: &str) -> bool {
+        (self.files.iter().any(|f| f.starts_with(prefix))
+            && self.entries.iter().any(|e| {
+                e.span.file != NONE && self.files[e.span.file as usize].starts_with(prefix)
+            }))
+            || self
+                .extra_spans
+                .values()
+                .flatten()
+                .any(|s| s.file.starts_with(prefix))
+    }
+
     /// Calls `f` with the provenance of each route.
     pub fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for e in &self.entries {
@@ -1137,6 +1152,26 @@ mod tests {
         assert_eq!(f.spare_capacity(), 0);
         assert_eq!(f.entries(), before);
         assert_eq!(f.len(), 1024);
+    }
+
+    #[test]
+    fn source_search_uses_current_spans_including_secondary_evidence() {
+        let mut table = Fib::new();
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        let base = SourceSpan::line("snapshot", 1);
+        let layer = SourceSpan::line("layer edited", 1);
+        for (spans, expected) in [
+            (vec![layer.clone()], true),
+            (vec![base.clone()], false),
+            (vec![base, layer], true),
+            (vec![], false),
+        ] {
+            table.insert(prefix, Route::new(RouteKind::Null, vec![], spans));
+            let mut found = false;
+            table.each_span(&mut |s| found |= s.file.starts_with("layer "));
+            assert_eq!(found, expected);
+            assert_eq!(table.has_source_prefix("layer "), expected);
+        }
     }
 
     #[test]

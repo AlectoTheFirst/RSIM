@@ -615,6 +615,11 @@ export function WhatIfView(props: WhatIfProps) {
     [impact, query],
   );
 
+  const resolved = useMemo(
+    () => filterByQuery(impact?.confirmed.resolved_unhandled ?? [], query, (r) => [r.device, r.path]),
+    [impact, query],
+  );
+
   const meterTotal = Math.max(1, counts.regressions + counts.uncertainItems + Math.max(0, counts.confirmedTotal - counts.regressions) + counts.unchangedDevices);
 
   const detailPanel = detail ? (
@@ -1128,7 +1133,7 @@ export function WhatIfView(props: WhatIfProps) {
                       <Segmented<ImpactCategory>
                         label="Impact category"
                         value={category}
-                        options={["routes", "sessions", "convergence", "assertions", "symmetry"]}
+                        options={["routes", "sessions", "convergence", "assertions", "symmetry", "coverage"]}
                         text={(c) => {
                           const n =
                             c === "routes"
@@ -1139,7 +1144,9 @@ export function WhatIfView(props: WhatIfProps) {
                                   ? counts.confirmedConvergence
                                   : c === "assertions"
                                     ? counts.confirmedAssertions
-                                    : counts.confirmedSymmetry;
+                                    : c === "symmetry"
+                                      ? counts.confirmedSymmetry
+                                      : counts.resolvedUnhandled;
                           return `${c} (${n})`;
                         }}
                         onChange={(c) => {
@@ -1192,6 +1199,7 @@ export function WhatIfView(props: WhatIfProps) {
                     convergence={convergence}
                     assertions={assertions}
                     symmetry={symmetry}
+                    resolved={resolved}
                     detail={detail}
                     onSelect={setDetail}
                   />
@@ -1273,9 +1281,37 @@ function ConfirmedTable(props: {
   convergence: ConvergenceChange[];
   assertions: AssertionChange[];
   symmetry: SymmetryChange[];
+  resolved: NonNullable<ImpactOut["confirmed"]["resolved_unhandled"]>;
   detail: Detail | null;
   onSelect: (d: Detail) => void;
 }) {
+  if (props.category === "coverage") {
+    if (props.resolved.length === 0) return <Empty>no resolved coverage gaps</Empty>;
+    return (
+      <div class="whatif-table-wrap">
+        <table class="whatif-table">
+          <thead>
+            <tr>
+              <th>device</th>
+              <th>resolved path</th>
+              <th>previous stanzas</th>
+              <th>previous lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.resolved.map((gap, i) => (
+              <tr key={i}>
+                <td class="t-value">{gap.device}</td>
+                <td class="t-value strong">{gap.path}</td>
+                <td class="t-value">{gap.stanzas}</td>
+                <td class="t-value">{gap.lines}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
   if (props.category === "routes") {
     if (props.routes.length === 0) return <Empty>no route changes</Empty>;
     return (

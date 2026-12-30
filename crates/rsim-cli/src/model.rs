@@ -479,16 +479,20 @@ fn mark_edges(builder: &mut rsim_engine::TwinBuilder, edges: &[String]) -> Resul
     Ok(())
 }
 
-/// The twin of [`load_store_at`] or of [`load_scenario_at`] on the
-/// snapshot of the store twin `base`, built on that twin: each function
-/// that the layers do not change is the function of `base`. The scenario
-/// shares the snapshot lock and the store keys of `base`.
-pub fn load_on(
+/// Prepare once on the pinned base. If preparation fails, the next caller
+/// can retry. Read-only requests never acquire the initialization lock.
+pub fn prepared_base(
     base: &Loaded,
-    _folder: &str,
-    layers: &[rsim_ingest::scenario::Layer],
-    named: Option<(&str, &rsim_scenario::Plan)>,
-) -> Result<Loaded, QueryError> {
+) -> Result<std::sync::Arc<rsim_ingest::estate::Base>, QueryError> {
+    prepare_with(base, |_| Ok(()))
+}
+
+/// Register retained inputs while holding the initialization lock. If
+/// admission fails, a subsequent call can retry without a stale charge.
+pub fn prepare_with(
+    base: &Loaded,
+    register: impl FnOnce(std::sync::Weak<dyn Send + Sync>) -> Result<(), QueryError>,
+) -> Result<std::sync::Arc<rsim_ingest::estate::Base>, QueryError> {
     let err = |d: String| QueryError::new(ErrorCode::Store, d);
     let Some(source) = base
         .source
@@ -507,16 +511,56 @@ pub fn load_on(
             .scenario_base
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match slot.as_ref() {
+        let parent = match slot.as_ref() {
             Some(held) => held.clone(),
             None => {
                 let built = rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
                     .map_err(|e| err(e.to_string()))?;
-                slot.insert(std::sync::Arc::new(built)).clone()
+                std::sync::Arc::new(built)
             }
+        };
+        let pin = std::sync::Arc::downgrade(&parent);
+        register(pin)?;
+        if slot.is_none() {
+            *slot = Some(parent.clone());
         }
+        parent
     };
+    Ok(held)
+}
+
+/// The twin of [`load_store_at`] or of [`load_scenario_at`] on the
+/// snapshot of the store twin `base`, built on that twin: each function
+/// that the layers do not change is the function of `base`. The scenario
+/// shares the snapshot lock and the store keys of `base`.
+pub fn load_on(
+    base: &Loaded,
+    _folder: &str,
+    layers: &[rsim_ingest::scenario::Layer],
+    named: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<Loaded, QueryError> {
+    load_member(base, layers, named, None)
+}
+
+pub(crate) fn load_member(
+    base: &Loaded,
+    layers: &[rsim_ingest::scenario::Layer],
+    named: Option<(&str, &rsim_scenario::Plan)>,
+    sweep: Option<&rsim_ingest::estate::ScenarioSweep<'_>>,
+) -> Result<Loaded, QueryError> {
     let labels = named.map(|(_, plan)| plan.labels.as_slice());
+    if let Some(prefix) = sweep {
+        let source = base.source.as_ref().expect("prepared store base");
+        return loaded(
+            prefix.build(layers, labels),
+            source.store.read_handle(),
+            source.snapshot.clone(),
+            layers,
+            named,
+        );
+    }
+    let held = prepared_base(base)?;
+    let source = base.source.as_ref().expect("prepared store base");
     let built = rsim_ingest::estate::build_scenario_on(
         &held,
         &base.twin,
@@ -691,5 +735,14 @@ impl Loaded {
             bytes = bytes.saturating_add(layer.capacity());
         }
         bytes
+    }
+}
+
+impl Loaded {
+    /// Estimated additional bytes for decoded stage inputs, source evidence
+    /// and the prepared routing state. The retained enterprise fixture used
+    /// 2.9 times the snapshot weight. This is a cache weight, not an RSS cap.
+    pub fn preparation_bytes(&self) -> usize {
+        self.cache_bytes().saturating_mul(3)
     }
 }
