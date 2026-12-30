@@ -612,3 +612,101 @@ fn the_guard_compares_selected_discard_alongside_forwarding() {
         );
     }
 }
+
+#[test]
+fn the_ordered_merge_keeps_observation_boundaries_protocols_and_evidence() {
+    // A configured-only local route does not establish local coverage.
+    let mut built = Fib::new();
+    let mut observed = Fib::new();
+    let mut routes = BTreeMap::new();
+    for (prefix, line) in [("192.0.2.1/32", 1), ("2001:db8::1/128", 2)] {
+        built.insert(p(prefix), route(RouteKind::Local, vec![], line));
+        observed.insert(p(prefix), route(RouteKind::Local, vec![], line + 100));
+    }
+    let local = p("192.0.2.2/32");
+    observed.insert(local, route(RouteKind::Local, vec![], 3));
+    routes.insert(local, compared("local"));
+    // A listing without a forwarding entry cannot supply a collected view.
+    routes.insert(p("2001:db8::2/128"), compared("local"));
+    let stale = p("198.51.100.0/24");
+    routes.insert(stale, compared("static"));
+    built.insert(stale, route(RouteKind::Null, vec![], 4));
+    let mixed = p("203.0.113.0/24");
+    let protocol = RouteKind::Learned(rsim_functions::RouteProtocol::Bgp);
+    for (fib, line) in [(&mut built, 11), (&mut observed, 22)] {
+        fib.insert(
+            mixed,
+            Route::new(
+                protocol,
+                vec![hop("e1", None), hop("e2", Some("192.0.2.55"))],
+                vec![
+                    SourceSpan::line("routes", line),
+                    SourceSpan::new("source", line, line + 1),
+                ],
+            )
+            .with_discard(true),
+        );
+    }
+    routes.insert(mixed, compared("bgp"));
+    let unknown = p("2001:db8::/32");
+    built.insert(
+        unknown,
+        Route::unknown(RouteKind::Connected, "partial input", vec![]),
+    );
+    observed.insert(
+        unknown,
+        Route::unknown(RouteKind::Static, "missing route", vec![]),
+    );
+    routes.insert(unknown, compared("static"));
+    let rows = compare("blue", &built, &observed, &routes);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.prefix, r.category))
+            .collect::<Vec<_>>(),
+        [
+            (p("192.0.2.1/32"), Category::OnlyComputed),
+            (local, Category::OnlyCollected),
+            (stale, Category::OnlyComputed),
+            (mixed, Category::Match),
+            (unknown, Category::NotComputed)
+        ]
+    );
+    assert_eq!(rows[0].spans, [SourceSpan::line("r/config", 1)]);
+    assert_eq!(rows[2].protocol, "null");
+    assert_eq!(
+        rows[3].spans,
+        [
+            SourceSpan::line("routes", 22),
+            SourceSpan::new("source", 22, 23),
+            SourceSpan::line("routes", 11),
+            SourceSpan::new("source", 11, 12)
+        ]
+    );
+    let owned = View::of(&built.get(&mixed).unwrap());
+    assert_eq!(owned.kind, "bgp");
+    assert_eq!(owned.next_hops.len(), 3);
+    assert_eq!(rows[3].computed.as_ref(), Some(&owned));
+    assert_eq!(rows[3].collected.as_ref(), Some(&owned));
+    assert_eq!(rows[4].reason, "collected route unknown: missing route");
+    assert_eq!(
+        rows[4].computed.as_ref().unwrap().unknown.as_deref(),
+        Some("partial input")
+    );
+
+    for (class, category, reason) in [
+        (Class::Seeded, Category::Seeded, ""),
+        (
+            Class::NotComputed("outside scope".into()),
+            Category::NotComputed,
+            "outside scope",
+        ),
+    ] {
+        routes.get_mut(&unknown).unwrap().class = class;
+        let after = compare("blue", &built, &observed, &routes);
+        assert_eq!(after[..4], rows[..4]);
+        assert_eq!(
+            (after[4].category, after[4].reason.as_str()),
+            (category, reason)
+        );
+    }
+}

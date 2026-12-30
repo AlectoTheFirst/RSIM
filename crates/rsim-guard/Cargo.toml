@@ -14,3 +14,7 @@ rsim-routing = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "compare"
+harness = false

@@ -8,7 +8,7 @@ pub mod ospf;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::{Prefix, RibGuardFlag, SourceSpan};
-use rsim_functions::{Fib, Route, RouteKind};
+use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, fib::RouteRef};
 
 /// The class of a collected route in the guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,25 +119,39 @@ impl View {
     /// The view of a route. A route with no next hop that is not a local or
     /// a discard route is unknown, with its reason.
     pub fn of(r: &Route) -> View {
-        let unknown = (r.unknown_code().is_some()
-            || r.next_hops().is_empty() && !matches!(r.kind, RouteKind::Local | RouteKind::Null))
-        .then(|| {
-            r.unknown_reason()
-                .unwrap_or("a route with no next hop")
-                .to_string()
+        Self::from_parts(r.kind, r.next_hops(), r.has_discard(), r.unknown_reason())
+    }
+
+    fn borrowed(r: RouteRef<'_>) -> View {
+        Self::from_parts(
+            r.kind,
+            &r.group.next_hops,
+            r.group.discard,
+            r.group.unknown.as_ref().map(|(_, reason)| reason.as_str()),
+        )
+    }
+
+    fn from_parts(
+        kind: RouteKind,
+        hops: &[RouteNextHop],
+        discard: bool,
+        unknown: Option<&str>,
+    ) -> View {
+        let unknown = unknown.or_else(|| {
+            (hops.is_empty() && !matches!(kind, RouteKind::Local | RouteKind::Null))
+                .then_some("a route with no next hop")
         });
         View {
-            kind: r.kind.name().to_string(),
-            next_hops: r
-                .next_hops()
+            kind: kind.name().to_string(),
+            next_hops: hops
                 .iter()
                 .map(|h| match h.gateway {
                     Some(g) => format!("{g}@{}", h.interface),
                     None => h.interface.to_string(),
                 })
-                .chain(r.has_discard().then(|| "discard".to_string()))
+                .chain(discard.then(|| "discard".to_string()))
                 .collect(),
-            unknown,
+            unknown: unknown.map(str::to_string),
         }
     }
 }
@@ -201,134 +215,105 @@ pub fn compare_with(
     routes: &BTreeMap<Prefix, CollectedRoute>,
     sides: &Sides,
 ) -> Vec<Row> {
-    let computed_routes: BTreeMap<Prefix, Route> = computed.entries().into_iter().collect();
-    // The address families whose collected table lists local routes.
-    let lists_local = |v4: bool| {
-        routes.keys().any(|p| {
-            p.addr().is_ipv4() == v4 && collected.get(p).is_some_and(|r| r.kind == RouteKind::Local)
-        })
-    };
-    let (local_v4, local_v6) = (lists_local(true), lists_local(false));
-    let prefixes: BTreeSet<Prefix> = computed_routes
-        .iter()
-        .filter(|(p, r)| {
-            let listed = if p.addr().is_ipv4() {
-                local_v4
-            } else {
-                local_v6
-            };
-            listed || r.kind != RouteKind::Local || routes.contains_key(*p)
-        })
-        .map(|(p, _)| p)
-        .chain(routes.keys())
-        .copied()
-        .filter(|p| !host_scope(p))
-        .collect();
+    // A collected local route in one family says nothing about the other.
+    let mut local = [false; 2];
+    for p in routes.keys() {
+        let listed = &mut local[usize::from(p.is_ipv4())];
+        if !*listed
+            && collected
+                .get_ref(p)
+                .is_some_and(|r| r.kind == RouteKind::Local)
+        {
+            *listed = true;
+        }
+    }
+    let mut built = computed.ordered().peekable();
+    let mut observed = routes.iter().peekable();
     let mut rows = Vec::new();
-    for prefix in prefixes {
-        let mine = computed_routes.get(&prefix);
-        let theirs = routes
-            .get(&prefix)
-            .and_then(|c| collected.get(&prefix).map(|r| (c, r)));
-        let row = |category, protocol: String, fields, reason: String| Row {
+    loop {
+        let prefix = match (built.peek(), observed.peek()) {
+            (None, None) => break,
+            (Some(r), None) => r.prefix,
+            (None, Some((p, _))) => **p,
+            (Some(r), Some((p, _))) => r.prefix.min(**p),
+        };
+        let mine = built.next_if(|r| r.prefix == prefix);
+        let listed = observed.next_if(|(p, _)| **p == prefix);
+        if host_scope(&prefix)
+            || (listed.is_none()
+                && !local[usize::from(prefix.is_ipv4())]
+                && mine.is_some_and(|r| r.kind == RouteKind::Local))
+        {
+            continue;
+        }
+        let theirs = listed.and_then(|(_, c)| collected.get_ref(&prefix).map(|r| (c, r)));
+        let protocol = match (mine, theirs) {
+            (_, Some((c, _))) => c.protocol.clone(),
+            (Some(m), None) => m.kind.name().to_string(),
+            (None, None) => continue,
+        };
+        let mut row = Row {
             vrf: vrf.to_string(),
             prefix,
-            category,
+            category: Category::Match,
             protocol,
-            computed: mine.map(View::of),
-            collected: theirs.as_ref().map(|(_, r)| View::of(r)),
-            fields,
-            reason,
+            computed: mine.map(View::borrowed),
+            collected: theirs.map(|(_, r)| View::borrowed(r)),
+            fields: Vec::new(),
+            reason: String::new(),
             spans: theirs
                 .iter()
-                .flat_map(|(_, r)| r.spans.iter().cloned())
-                .chain(mine.iter().flat_map(|r| r.spans.iter().cloned()))
+                .flat_map(|(_, r)| r.spans())
+                .chain(mine.iter().flat_map(RouteRef::spans))
                 .collect(),
         };
-        let mine_unknown = mine.and_then(|m| View::of(m).unknown);
-        let out = match (mine, theirs.as_ref()) {
-            (None, None) => continue,
-            (Some(m), None) => match mine_unknown {
-                Some(why) => row(
-                    Category::NotComputed,
-                    m.kind.name().to_string(),
-                    Vec::new(),
-                    format!("computed route unknown: {why}"),
-                ),
-                None => row(
-                    Category::OnlyComputed,
-                    m.kind.name().to_string(),
-                    Vec::new(),
-                    String::new(),
-                ),
-            },
-            (_, Some((c, r))) => match &c.class {
-                Class::NotComputed(why) => row(
-                    Category::NotComputed,
-                    c.protocol.clone(),
-                    Vec::new(),
-                    why.clone(),
-                ),
-                Class::Seeded => row(
-                    Category::Seeded,
-                    c.protocol.clone(),
-                    Vec::new(),
-                    String::new(),
-                ),
-                Class::Compared => {
-                    let theirs_view = View::of(r);
-                    if let Some(why) = &theirs_view.unknown {
-                        row(
-                            Category::NotComputed,
-                            c.protocol.clone(),
-                            Vec::new(),
-                            format!("collected route unknown: {why}"),
-                        )
-                    } else if let Some(why) = mine_unknown {
-                        row(
-                            Category::NotComputed,
-                            c.protocol.clone(),
-                            Vec::new(),
-                            format!("computed route unknown: {why}"),
-                        )
-                    } else if let Some(m) = mine {
-                        let mine_view = View::of(m);
-                        let mut fields = Vec::new();
-                        if mine_view.kind != theirs_view.kind {
-                            fields.push("kind");
-                        }
-                        if mine_view.next_hops != theirs_view.next_hops {
-                            fields.push("next_hops");
-                        }
-                        let none = Attrs::default();
-                        let a = sides.computed.get(&prefix).unwrap_or(&none);
-                        let b = sides.collected.get(&prefix).unwrap_or(&none);
-                        if a.distance.differs(&b.distance) {
-                            fields.push("distance");
-                        }
-                        if a.metric.differs(&b.metric) {
-                            fields.push("metric");
-                        }
-                        let category = if fields.is_empty() {
-                            Category::Match
-                        } else {
-                            Category::Differ
-                        };
-                        row(category, c.protocol.clone(), fields, String::new())
-                    } else {
-                        row(
-                            Category::OnlyCollected,
-                            c.protocol.clone(),
-                            Vec::new(),
-                            String::new(),
-                        )
-                    }
-                }
-            },
-        };
-        rows.push(out);
+        row.category = classify(&mut row, theirs.map(|(c, _)| &c.class), sides);
+        rows.push(row);
     }
     rows
+}
+
+fn classify(row: &mut Row, class: Option<&Class>, sides: &Sides) -> Category {
+    match class {
+        Some(Class::NotComputed(why)) => {
+            row.reason.clone_from(why);
+            return Category::NotComputed;
+        }
+        Some(Class::Seeded) => return Category::Seeded,
+        _ => {}
+    }
+    for (which, view) in [("collected", &row.collected), ("computed", &row.computed)] {
+        if let Some(why) = view.as_ref().and_then(|v| v.unknown.as_ref()) {
+            row.reason = format!("{which} route unknown: {why}");
+            return Category::NotComputed;
+        }
+    }
+    let Some(mine) = &row.computed else {
+        return Category::OnlyCollected;
+    };
+    let Some(theirs) = &row.collected else {
+        return Category::OnlyComputed;
+    };
+    if mine.kind != theirs.kind {
+        row.fields.push("kind");
+    }
+    if mine.next_hops != theirs.next_hops {
+        row.fields.push("next_hops");
+    }
+    let none = Attrs::default();
+    let a = sides.computed.get(&row.prefix).unwrap_or(&none);
+    let b = sides.collected.get(&row.prefix).unwrap_or(&none);
+    if a.distance.differs(&b.distance) {
+        row.fields.push("distance");
+    }
+    if a.metric.differs(&b.metric) {
+        row.fields.push("metric");
+    }
+    if row.fields.is_empty() {
+        Category::Match
+    } else {
+        Category::Differ
+    }
 }
 
 /// Sets the guard result of each collected route of `rows` in the route

@@ -77,6 +77,35 @@ pub struct Fib {
     guard_index: OnceLock<TriePrefixTable<bool>>,
 }
 
+/// One route borrowed from a FIB. The kind includes the original protocol
+/// even if several protocols share the forwarding group.
+#[derive(Clone, Copy)]
+pub struct RouteRef<'a> {
+    pub prefix: Prefix,
+    pub kind: RouteKind,
+    pub group: &'a NextHopGroup,
+    table: &'a Fib,
+    id: u32,
+}
+
+impl RouteRef<'_> {
+    /// Expand the compact first span and preserve the order of the rest.
+    pub fn spans(&self) -> impl Iterator<Item = SourceSpan> + '_ {
+        let span = self.table.entries[self.id as usize].span;
+        (span.file != NONE)
+            .then(|| self.table.first_span(span))
+            .into_iter()
+            .chain(
+                self.table
+                    .extra_spans
+                    .get(&self.id)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+    }
+}
+
 impl PartialEq for Fib {
     /// The equality of the routes and of their order of insertion. The
     /// summary is not compared.
@@ -299,6 +328,10 @@ impl Fib {
     /// expanding any routes. Visiting an entry before its zero child puts
     /// the shorter prefix first when the two network addresses coincide.
     pub fn prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.walk().map(|(prefix, _)| prefix)
+    }
+
+    fn walk(&self) -> impl Iterator<Item = (Prefix, u32)> + '_ {
         let mut stack: Vec<_> = [true, false]
             .into_iter()
             .filter_map(|ipv6| self.trie.walk_root(ipv6))
@@ -307,11 +340,33 @@ impl Fib {
             loop {
                 let node = self.trie.walk_node(stack.pop()?);
                 stack.extend(node.children.into_iter().rev().flatten());
-                if let Some((_, p, _)) = node.entry {
-                    return Some(p);
+                if let Some((id, p, _)) = node.entry {
+                    return Some((p, id as u32));
                 }
             }
         })
+    }
+
+    fn borrowed(&self, prefix: Prefix, id: u32) -> RouteRef<'_> {
+        let (kind, group) = self.forwarding(id);
+        RouteRef {
+            prefix,
+            kind,
+            group,
+            table: self,
+            id,
+        }
+    }
+
+    /// The exact route, without copying its forwarding group or spans.
+    pub fn get_ref(&self, prefix: &Prefix) -> Option<RouteRef<'_>> {
+        let id = self.trie.index_of(prefix)?;
+        Some(self.borrowed(*prefix, id as u32))
+    }
+
+    /// Borrow each route in prefix order using only the trie walk stack.
+    pub fn ordered(&self) -> impl Iterator<Item = RouteRef<'_>> {
+        self.walk().map(|(prefix, id)| self.borrowed(prefix, id))
     }
 
     /// The next-hop groups, in the order of their first use.
