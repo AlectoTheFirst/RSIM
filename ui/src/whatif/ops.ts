@@ -1,6 +1,7 @@
 // The writes and reads of the active session on the routes of its kind:
 // `/v1/drafts` for a draft, `/v1/scenarios` for a named scenario.
 import {
+  LayerSaved,
   addDraftLayer,
   addScenarioLayer,
   changeDraftLayer,
@@ -18,7 +19,7 @@ import {
   revertScenario,
 } from "../api/client";
 import type { components } from "../api/schema";
-import { toast } from "../page/notes";
+import { toast, toastProblem } from "../page/notes";
 import { type ScenarioOut, type ScenarioSpec, type WhatIfSession, sessionEditable, sessionOf } from "./model";
 
 type LayerIn = components["schemas"]["LayerIn"];
@@ -90,7 +91,12 @@ export async function addLayerNoted(
   layer: LayerIn,
   apply: (next: WhatIfSession) => void,
 ): Promise<void> {
-  const out = await addLayerOrDraft(session, canWrite, base, layer);
+  const out = await addLayerOrDraft(session, canWrite, base, layer).catch((e: unknown) => {
+    if (!(e instanceof LayerSaved)) throw e;
+    toastProblem(e.message);
+    return null;
+  });
+  if (!out) return;
   apply(sessionOf(out.scenario));
   toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added to ${out.scenario.scenario}`);
 }

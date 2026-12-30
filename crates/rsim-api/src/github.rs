@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::hmac;
-use rsim_cli::scenarios::{Bases, File, Plan};
+use rsim_cli::scenarios::{Bases, File, Plan, Select, Source};
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{ScenarioSpec, is_draft_name, is_scenario_name};
 use rsim_inventory::{
     Db, GithubScenario, GithubScenarioWrite, GithubSecret, GithubSource, GithubSourceInput,
     GithubSync, Principal, SCOPE_ADMIN, SCOPE_WHATIF_READ, SCOPE_WHATIF_WRITE, ScenarioRow,
-    ScenarioWrite, SecretChange,
+    SecretChange,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -30,7 +30,7 @@ use crate::http_client::{self, Call, Policy, Trust};
 use crate::inventory::{InventoryHandle, allow, body, from_error, json_out};
 use crate::openapi::Route;
 use crate::problem::{Problem, problem};
-use crate::whatif_store::Failed;
+use crate::whatif_store::{Failed, PgScenarioStore, replacement, root_write};
 
 /// The most scenario files of the branch of a source.
 pub const MAX_SCENARIO_FILES: usize = 200;
@@ -564,7 +564,7 @@ pub fn route_sources(
                     return Err(no_source(slug));
                 }
                 for r in rows {
-                    state.tools().forget_scenario(&r.name);
+                    state.models().forget_scenario(&r.name);
                 }
                 Ok(no_content())
             }
@@ -1028,7 +1028,7 @@ async fn read_with_history(
 /// `None` for a server with no store.
 fn held(state: &State) -> Option<String> {
     state.settings.store.as_ref()?;
-    state.tools().newest().ok()
+    state.models().newest().ok()
 }
 
 async fn read(gh: &Github<'_>, source: &GithubSource, history: History<'_>) -> Reading {
@@ -1201,7 +1201,7 @@ pub fn parse_scenario(text: &str, stem: &str) -> Result<ScenarioSpec, String> {
 
 /// Refuses a scenario whose newest revision does not build on its base.
 fn build(state: &State, file: &File) -> Result<(), QueryError> {
-    let tools = state.tools();
+    let tools = state.models();
     let head = &file.revisions[file.head()];
     let plan = Plan::of(file, head)?;
     if plan.layers.is_empty() {
@@ -1210,16 +1210,34 @@ fn build(state: &State, file: &File) -> Result<(), QueryError> {
     tools.build(&file.name, &head.base, &plan).map(|_| ())
 }
 
-fn write_of(file: &File, sync_error: Option<String>) -> Result<GithubScenarioWrite, QueryError> {
+fn write_of(
+    file: File,
+    sync_error: Option<String>,
+    prior: Option<Source>,
+    roots: bool,
+) -> Result<GithubScenarioWrite, QueryError> {
+    let write = if let Some(source) = prior {
+        let name = file.name.clone();
+        root_write(source.prepare(file, &name)?.parameters())?
+    } else {
+        replacement(file, roots)?
+    };
     Ok(GithubScenarioWrite {
-        write: ScenarioWrite {
-            body: serde_json::to_value(file)
-                .map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))?,
-            description: file.description.clone().unwrap_or_default(),
-            suites: file.suites.clone(),
-        },
+        write,
         sync_error: sync_error.map(cut),
     })
+}
+
+fn git_head(
+    old: Option<&ScenarioRow>,
+    selected: Option<Value>,
+) -> Result<(Option<File>, Option<Source>), QueryError> {
+    if let (Some(row), Some(selected)) = (old, selected) {
+        let (view, source) = PgScenarioStore::decode_selection(row, Select::default(), selected)?;
+        Ok((Some(view.file), Some(source)))
+    } else {
+        Ok((old.and_then(file_of), None))
+    }
 }
 
 /// The file of a row, or `None` for a body that is not a scenario file of
@@ -1301,9 +1319,9 @@ fn write_scenario(
     let action = format!("sync {short}");
     let spec = f.text.clone().and_then(|t| parse_scenario(&t, &f.stem));
     let r = inv.run_with_work(async |work| {
-        db.sync_scenario(meta, author, |old| {
+        db.sync_revision(meta, author, true, |old, selected, roots| {
             work.measure(|| {
-                let old_file = old.as_ref().and_then(file_of);
+                let (old_file, prior) = git_head(old.as_ref(), selected).map_err(Failed)?;
                 let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
                 let (file, error) = synced_file(
                     old_file.as_ref(),
@@ -1316,14 +1334,17 @@ fn write_scenario(
                     &|file| build(state, file),
                 )
                 .map_err(Failed)?;
-                Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+                Ok::<_, Failed>((
+                    Some(write_of(file, error, prior, roots).map_err(Failed)?),
+                    (),
+                ))
             })
         })
         .await
     });
     match r {
         Ok(()) => {
-            state.tools().forget_scenario(&meta.name);
+            state.models().forget_scenario(&meta.name);
             true
         }
         Err(e) => {
@@ -1463,7 +1484,7 @@ fn apply(
     let mut complete = true;
     let forget = |names: Vec<String>| {
         for n in names {
-            state.tools().forget_scenario(&n);
+            state.models().forget_scenario(&n);
         }
     };
     if let Some(b) = &reading.branch {
@@ -1597,9 +1618,7 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
     else {
         return Ok(());
     };
-    let row = inv
-        .run(inv.db().scenario_for(name, None))
-        .map_err(from_error)?;
+    let row = inv.run(inv.db().github_head(name)).map_err(from_error)?;
     let Some(row) = row.filter(|r| matches!(r.origin.as_str(), "github_branch" | "github_pr"))
     else {
         return Ok(());
@@ -1618,14 +1637,18 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
     }
     let meta = GithubScenario::of(&row);
     let r = inv.run_with_work(async |work| {
-        db.sync_scenario(&meta, AUTHOR, |old| {
+        db.sync_revision(&meta, AUTHOR, true, |old, selected, roots| {
             work.measure(|| {
-                let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
+                let (old_file, prior) = git_head(old.as_ref(), selected).map_err(Failed)?;
+                let Some(mut file) = old_file.filter(|f| older(f)) else {
                     return Ok::<_, Failed>((None, Ok(())));
                 };
                 file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
                 match build(state, &file) {
-                    Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
+                    Ok(()) => Ok((
+                        Some(write_of(file, None, prior, roots).map_err(Failed)?),
+                        Ok(()),
+                    )),
                     Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
                     Err(e) => Err(Failed(e)),
                 }
@@ -1635,7 +1658,7 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
     });
     match r {
         Ok(Ok(())) => {
-            state.tools().forget_scenario(name);
+            state.models().forget_scenario(name);
             Ok(())
         }
         Ok(Err(e)) => {

@@ -99,10 +99,9 @@ export function TopologyView(props: TopologyProps) {
   const down = props.down ?? [];
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
-  const [siteOpen, setSiteOpen] = useState(false);
+  const [pickerProblem, setPickerProblem] = useState<string | null>(null);
   const site = scope.kind === "site" ? scope.site : null;
-  const needSites = siteOpen || site !== null;
-  const [inventory, setInventory] = useState<Awaited<ReturnType<typeof mapSites>>>(null);
+  const [inventory, setInventory] = useState<(Awaited<ReturnType<typeof mapSites>> & { key: string }) | null>(null);
   const [inventoryProblem, setInventoryProblem] = useState<string | null>(null);
   const [paths, setPaths] = useState<{ key: string; list: MapPath[]; listing: ReturnType<typeof pathListing> | null; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
     null,
@@ -131,7 +130,7 @@ export function TopologyView(props: TopologyProps) {
   }, [drawKey]);
 
   useEffect(() => {
-    if (!canReadInventory || !canReadDevices || !needSites) {
+    if (!canReadInventory || !canReadDevices || site === null) {
       setInventory(null);
       setInventoryProblem(!canReadInventory ? "Inventory access denied" : null);
       return;
@@ -139,10 +138,10 @@ export function TopologyView(props: TopologyProps) {
     let live = true;
     const controller = new AbortController();
     setInventory(null);
-    mapSites(site, needSites, canReadInventory && canReadDevices, controller.signal)
+    mapSites(site, false, canReadInventory && canReadDevices, controller.signal)
       .then((inv) => {
         if (!live) return;
-        setInventory(inv);
+        setInventory(inv && { ...inv, key: drawKey });
         setInventoryProblem(null);
       })
       .catch((e: unknown) => {
@@ -154,7 +153,7 @@ export function TopologyView(props: TopologyProps) {
       live = false;
       controller.abort();
     };
-  }, [site, needSites, canReadInventory, canReadDevices, inventoryTry]);
+  }, [drawKey, inventoryTry]);
 
   useEffect(() => {
     if (!twin || !qid) {
@@ -183,14 +182,14 @@ export function TopologyView(props: TopologyProps) {
     : scope.kind === "paths" ? pathsNow?.problem ?? null
     : scope.kind === "site" ? (!canReadDevices || !canReadInventory ? "Site access denied" : inventoryProblem)
     : null;
-  const waiting = !twin || readProblem !== null || (scope.kind === "paths" && pathList === null) || (site !== null && inventory?.site !== site);
+  const waiting = !twin || readProblem !== null || (scope.kind === "paths" && pathList === null) || (site !== null && inventory?.key !== drawKey);
 
   useEffect(() => {
     if (waiting) return;
     const controller = new AbortController();
     const { signal } = controller;
     const draw = async () => {
-      const r = await resolveScope(scope, scopeApi(twin, signal, true), inventory?.devices ?? null, pathList, canReadDevices);
+      const r = await resolveScope(scope, scopeApi(twin, signal, true), inventory?.devices ?? null, pathList, canReadDevices, inventory?.total);
       if (signal.aborted) return;
       if (r.state !== "draw") {
         setShown({ ...r, key: drawKey });
@@ -299,7 +298,7 @@ export function TopologyView(props: TopologyProps) {
   const controls = (
     <span class="map-controls">
       {chips}
-      {canReadDevices && canReadInventory ? <SiteField sites={inventory?.names ?? []} records={inventory?.records ?? new Map()} site="" onOpen={setSiteOpen} onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
+      {canReadDevices && canReadInventory ? <SiteField scope={drawKey} onProblem={setPickerProblem} onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
       {drawn && drawn.layers.length > 1 ? (
         <span class="map-field">
           <span class="t-label">Layer</span>
@@ -454,7 +453,7 @@ export function TopologyView(props: TopologyProps) {
       {drawn && (
         <div class="route-context t-label muted" role="status">
           {drawn.loading && <span>Loading routing layers and device details</span>}
-          {inventoryProblem && <span>Inventory unavailable. {inventoryProblem}</span>}
+          {(inventoryProblem || pickerProblem) && <span>Inventory unavailable. {inventoryProblem || pickerProblem}</span>}
           {pathsNow?.problem && <span>Query path unavailable. {pathsNow.problem}</span>}
           {drawn.gaps.map((gap) => <span>{gap}</span>)}
           {(first > 0 || last < total) && (

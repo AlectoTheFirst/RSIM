@@ -159,7 +159,7 @@ def main():
         source = protected(env["GITHUB_SHA"], tree)
         receipt = published(env["GITHUB_SHA"])
         reuse = not receipt and download(source, directory)
-        result = f"published={receipt}\nreuse={str(reuse).lower()}"
+        result = f"published={receipt}\nreuse={str(reuse).lower()}\nverified_tree={tree}"
     else:
         raise ValueError("Expected record or resolve")
     with Path(env["GITHUB_OUTPUT"]).open("a") as out:

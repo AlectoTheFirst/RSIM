@@ -461,11 +461,14 @@ impl<'t> Executor<'t> {
             } = &mut ingress
                 && group.entries.len() > 1
             {
-                let mut seen: BTreeSet<_> = spans.iter().cloned().collect();
+                // Keep the first attachment exactly as recorded. Borrow its
+                // source spans for membership while appending later evidence.
+                let first = record(group.entries[0]).expect("unique attachment");
+                let mut seen: BTreeSet<_> = first.spans.iter().collect();
                 for &i in &group.entries[1..] {
                     let attachment = record(i).expect("only unique attachments share an ingress");
                     for span in &attachment.spans {
-                        if seen.insert(span.clone()) {
+                        if seen.insert(span) {
                             spans.push(span.clone());
                         }
                     }

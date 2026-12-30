@@ -206,8 +206,22 @@ impl Dd {
 
     /// Copy the function of a live source edge into this arena.
     pub fn import(&mut self, from: &Self, e: Edge) -> Result<Edge, DdError> {
-        let raw = self.inner.import(&from.inner, from.operand(e)?)?;
-        Ok(self.handle(raw))
+        self.importer(from)(e)
+    }
+
+    /// Copy roots in caller order. Both arenas stay borrowed until the
+    /// translation is dropped, so collection cannot invalidate a cached node.
+    pub fn importer<'a>(
+        &'a mut self,
+        from: &'a Self,
+    ) -> impl FnMut(Edge) -> Result<Edge, DdError> + 'a {
+        let mut imports = dd::Imports::default();
+        move |e| {
+            let raw = self
+                .inner
+                .import(&from.inner, from.operand(e)?, &mut imports)?;
+            Ok(self.handle(raw))
+        }
     }
 
     /// Register an injective map of levels in this arena.

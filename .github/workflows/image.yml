@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   workflow_call:
     outputs:
+      verified_tree:
+        value: ${{ jobs.prepare.outputs.verified_tree }}
+      receipt:
+        value: ${{ jobs.push.outputs.receipt }}
       rsim_digest:
         value: ${{ jobs.push.outputs.rsim_digest }}
       rsim_collect_digest:
@@ -24,6 +28,7 @@ jobs:
       actions: read
     outputs:
       published: ${{ steps.evidence.outputs.published }}
+      verified_tree: ${{ steps.evidence.outputs.verified_tree }}
       ready: ${{ steps.save.outputs.artifact-id }}
       digest: ${{ steps.hash.outputs.digest }}
     steps:
@@ -69,6 +74,7 @@ jobs:
       contents: read
       packages: write
     outputs:
+      receipt: ${{ steps.push.outputs.receipt }}
       rsim_digest: ${{ steps.push.outputs.rsim_digest }}
       rsim_collect_digest: ${{ steps.push.outputs.rsim_collect_digest }}
     steps:

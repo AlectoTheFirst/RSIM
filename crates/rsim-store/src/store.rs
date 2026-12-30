@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod blob_segments;
 mod stage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -402,8 +404,29 @@ impl Store {
         self.require_writer()?;
         let name = self.keys.hash(plain);
         let path = self.blob_path(&name);
-        if !path.exists() {
+        if path.exists() {
+            return Ok(name);
+        }
+        if plain.len() <= crate::segments::SEGMENT_SIZE {
             write_once(&path, &blob::seal(&self.keys, &name, plain)?)?;
+        } else {
+            // Write the same authenticated segments as the table writer.
+            // Publish only the complete, synced file under its content name.
+            let io = |e| StoreError::io(&path, e);
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir).map_err(io)?;
+            let mut output = SegmentWriter::new(
+                tmp.as_file_mut(),
+                self.keys.encryption_key(),
+                Context::new("blob", &name.to_string()),
+            )
+            .map_err(io)?;
+            output.write_all(plain).map_err(io)?;
+            output.finish().map_err(io)?.sync_all().map_err(io)?;
+            if let Err(e) = fs::hard_link(tmp.path(), &path)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(io(e));
+            }
         }
         Ok(name)
     }
@@ -765,20 +788,26 @@ impl<'a> Cycle<'a> {
     /// Adds an update with the BGP mode requested for these sections.
     pub fn add_with_bgp(
         &mut self,
-        mut update: DeviceUpdate,
+        update: DeviceUpdate,
         capture_bgp: Option<CaptureBgp>,
     ) -> Result<(), StoreError> {
-        for (name, parts) in &update.tables {
-            let schema = crate::table(name)
-                .ok_or_else(|| StoreError::Invalid("unknown table in device update".into()))?;
-            for (_, rows) in parts {
-                schema.check(rows)?;
-            }
-        }
+        self.add_with_bgp_batches(update, capture_bgp, || Ok(None))
+    }
+
+    /// Like [`Self::add_with_bgp`], with additional batches for each section
+    /// in table and contributor order. Each section ends with `None`, even
+    /// for zero rows. A failed batch leaves the previous update in place.
+    pub fn add_with_bgp_batches(
+        &mut self,
+        mut update: DeviceUpdate,
+        capture_bgp: Option<CaptureBgp>,
+        next: impl FnMut() -> Result<Option<Vec<Row>>, StoreError>,
+    ) -> Result<(), StoreError> {
         self.rows.add(
             self.store,
             &update.device,
             std::mem::take(&mut update.tables),
+            next,
         )?;
         self.removed.remove(&update.device);
         self.updates

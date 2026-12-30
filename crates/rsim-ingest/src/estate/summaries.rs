@@ -114,7 +114,7 @@ impl FirstPass<'_> {
                 kept_summaries.insert(d.clone(), (sum.clone(), hop));
             }
         };
-        for (d, (cfg, col, file, _)) in switches {
+        for (d, (cfg, col, file)) in switches {
             if let Some((sum, hop)) = held_summary(d) {
                 if let Some(x) = self.bgp_devices.get_mut(d) {
                     x.evpn_next_hop = hop;
@@ -172,7 +172,7 @@ impl FirstPass<'_> {
             summaries.insert(d.clone(), sum);
         }
         // The first lowering of each IOS-XE device gives its summary.
-        for (d, (cfg, file, _)) in xe {
+        for (d, (cfg, file)) in xe {
             if let Some((sum, _)) = held_summary(d) {
                 summaries.insert(d.clone(), sum);
                 continue;
@@ -267,7 +267,7 @@ impl Initial {
                 (p.to_string(), t)
             }));
         }
-        for (d, (cfg, col, _, _)) in switches {
+        for (d, (cfg, col, _)) in switches {
             let names = nxos::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
             macs_unknown.extend(
                 unknown_device_macs(d, col, &BTreeSet::new(), |i| (names.resolve(i), None))
@@ -310,7 +310,7 @@ impl Initial {
                 }
             }
         }
-        for (_, col, _, _) in switches.values() {
+        for (_, col, _) in switches.values() {
             device_macs.extend(
                 col.links
                     .iter()

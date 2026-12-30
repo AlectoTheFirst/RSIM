@@ -6,6 +6,17 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
     pub source_parses: usize,
+    /// Borrowed router configuration and section lengths, summed over
+    /// preparation passes. These exclude data copied for source edits.
+    pub borrowed_devices: usize,
+    pub borrowed_config_bytes: usize,
+    pub borrowed_section_bytes: usize,
+    pub gateway_checks: usize,
+    pub gateway_reused: usize,
+    pub gateway_addresses: usize,
+    pub gateway_ports: usize,
+    /// Logical payload including strings. Excludes B-tree node overhead.
+    pub gateway_record_bytes: usize,
     pub candidate_parses: usize,
     pub ospf_runs: usize,
     pub ospf_held: usize,

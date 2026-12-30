@@ -9,6 +9,8 @@ use tokio_postgres::{Row, Transaction};
 
 use super::{Db, Error, Result, check_schema};
 use crate::secret::Sealed;
+mod roots;
+pub use roots::RevisionSelection;
 
 /// The time that a draft lives after its last read or write.
 pub const DRAFT_LIFE: &str = "24 hours";
@@ -20,6 +22,16 @@ const TIME: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
 
 fn time(col: &str) -> String {
     format!("to_char({col} AT TIME ZONE 'UTC', {TIME})")
+}
+
+/// The response was sized using the captured UTC timestamp. Both timestamps
+/// must cost the same in JSON, including when nested in a JSON string.
+fn same_time_size(before: &str, after: &str) -> bool {
+    before.len() == after.len()
+        && before
+            .bytes()
+            .chain(after.bytes())
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z'))
 }
 
 /// A scenario row.
@@ -49,7 +61,7 @@ pub struct ScenarioRow {
 }
 
 fn scenario_columns() -> String {
-    projected_columns("body")
+    projected_columns("scenario_file(scenario_id,body)")
 }
 
 fn projected_columns(body: &str) -> String {
@@ -87,7 +99,8 @@ fn scenario_row(r: &Row) -> ScenarioRow {
 /// so a legitimate read does not invalidate a concurrent edit.
 pub struct ScenarioSnapshot {
     name: String,
-    version: Option<(String, String)>,
+    version: Option<(i64, i64)>,
+    pub incremental: bool,
     pub row: Option<ScenarioRow>,
 }
 
@@ -99,6 +112,12 @@ pub struct ScenarioPublication<'a> {
     pub access: Option<(i64, Option<i64>)>,
     pub scope: &'a NewScenario,
     pub write: &'a ScenarioWrite,
+}
+
+enum ScenarioAction<'a> {
+    Write(&'a ScenarioWrite),
+    Layer(Option<&'a ScenarioWrite>),
+    Roots(&'a ScenarioWrite),
 }
 
 /// Result of the final precondition checks.
@@ -140,7 +159,7 @@ impl NewScenario {
 
 /// The number of revisions of a scenario file, for the audit record.
 fn audit_value(body: &Value) -> Value {
-    json!({"revisions": body["revisions"].as_array().map_or(0, Vec::len)})
+    json!({"revisions": body["head"].as_u64().unwrap_or_else(||body["revisions"].as_array().map_or(0,Vec::len) as u64)})
 }
 
 async fn audit(
@@ -381,20 +400,49 @@ impl Db {
     /// shared scenarios. Neither the old revisions nor their unused layers
     /// cross the database connection.
     pub async fn scenario_heads(&self, owner: Option<i64>) -> Result<Vec<(ScenarioRow, i32)>> {
+        self.project_heads(owner, false).await
+    }
+
+    /// Lists use a saved summary when present. A standalone file still
+    /// provides the newest revision and only its referenced entries.
+    pub async fn scenario_summaries(&self, owner: Option<i64>) -> Result<Vec<(ScenarioRow, i32)>> {
+        self.project_heads(owner, true).await
+    }
+
+    async fn project_heads(
+        &self,
+        owner: Option<i64>,
+        summaries: bool,
+    ) -> Result<Vec<(ScenarioRow, i32)>> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
-        let body = "jsonb_build_object(
+        let root = if summaries {
+            "(SELECT jsonb_build_object('summary',jsonb_build_object(
+                'scenario',s.name,'base',h.header->'base','revision','r'||h.number,
+                'twin',(h.header->>'base')||'~'||s.name||'~'||h.hash,
+                'layers',h.slots,'author',h.header->'author',
+                'description',s.body->'description','suites',coalesce(s.body->'suites','[]'::jsonb)))
+             FROM scenario_revisions h
+             WHERE h.scenario_id=s.scenario_id AND h.number=(s.body->>'head')::integer)"
+        } else {
+            "scenario_selection(scenario_id,body,(body->>'head')::integer,false)->'file'"
+        };
+        let body = format!(
+            "CASE WHEN body->>'format'='roots-v1'
+            THEN coalesce({root},'null'::jsonb)
+            ELSE jsonb_build_object(
             'rsim_scenario', body->'rsim_scenario', 'name', body->'name',
             'description', body->'description', 'suites', COALESCE(body->'suites','[]'::jsonb),
             'pool', COALESCE((SELECT jsonb_object_agg(k, body->'pool'->k)
                 FROM (SELECT DISTINCT e->>'key' AS k FROM jsonb_array_elements(
-                    body->'revisions'->(-1)->'layers') AS e) AS keys), '{}'::jsonb),
-            'revisions', jsonb_build_array(body->'revisions'->(-1)))";
-        let columns = projected_columns(body);
+                    body->'revisions'->(-1)->'layers') AS e) AS keys), '{{}}'::jsonb),
+            'revisions', jsonb_build_array(body->'revisions'->(-1))) END"
+        );
+        let columns = projected_columns(&body);
         let rows = client
             .query(
                 &format!(
-                    "SELECT {columns}, jsonb_array_length(body->'revisions') FROM scenarios
+                    "SELECT {columns}, coalesce((body->>'head')::integer,jsonb_array_length(body->'revisions')) FROM scenarios s
              WHERE (($1::bigint IS NULL AND origin <> 'draft')
                 OR (origin = 'draft' AND owner_user_id = $1 AND expires_at > now()))
              ORDER BY name"
@@ -414,9 +462,32 @@ impl Db {
         name: &str,
         owner: Option<i64>,
     ) -> Result<Option<ScenarioRow>> {
+        self.read_scenario(name, owner, scenario_columns()).await
+    }
+
+    /// The complete set of storage records for a file export. Unconverted
+    /// scenarios already have a self-contained body.
+    pub async fn scenario_archive(
+        &self,
+        name: &str,
+        owner: Option<i64>,
+    ) -> Result<Option<ScenarioRow>> {
+        self.read_scenario(
+            name,
+            owner,
+            projected_columns("scenario_archive(scenario_id,body)"),
+        )
+        .await
+    }
+
+    async fn read_scenario(
+        &self,
+        name: &str,
+        owner: Option<i64>,
+        columns: String,
+    ) -> Result<Option<ScenarioRow>> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
-        let columns = scenario_columns();
         let row = if let Some(user) = owner {
             client
                 .query_opt(
@@ -438,6 +509,20 @@ impl Db {
                 )
                 .await?
         };
+        Ok(row.as_ref().map(scenario_row))
+    }
+
+    /// Look up the base of one Git head without expanding its history.
+    pub async fn github_head(&self, name: &str) -> Result<Option<ScenarioRow>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let columns = projected_columns(
+            "CASE WHEN body->>'format'='roots-v1'
+            THEN coalesce(scenario_selection(scenario_id,body,(body->>'head')::integer,false)->'file','null'::jsonb)
+            ELSE body END",
+        );
+        let row=client.query_opt(&format!("SELECT {columns} FROM scenarios WHERE name=$1
+            AND origin IN ('github_branch','github_pr') AND (expires_at IS NULL OR expires_at>now())"),&[&name]).await?;
         Ok(row.as_ref().map(scenario_row))
     }
 
@@ -465,36 +550,99 @@ impl Db {
 
     /// Capture without renewal, locks or a transaction during validation.
     pub async fn scenario_snapshot(&self, name: &str) -> Result<ScenarioSnapshot> {
+        self.capture_scenario(name, None, false).await
+    }
+
+    /// Keep a compact manifest for projected reads. Only explicit private
+    /// reads renew their owner's unexpired draft, never a speculative edit.
+    pub async fn capture_scenario(
+        &self,
+        name: &str,
+        renew: Option<i64>,
+        projected: bool,
+    ) -> Result<ScenarioSnapshot> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT {}, created_at::text, updated_at::text FROM scenarios
-             WHERE name = $1 AND (expires_at IS NULL OR expires_at > now())",
-                    scenario_columns()
-                ),
-                &[&name],
-            )
-            .await?;
+        let columns = if projected {
+            projected_columns("body")
+        } else {
+            scenario_columns()
+        };
+        let row = if let Some(owner) = renew {
+            client.query_opt(&format!(
+                "UPDATE scenarios SET expires_at=clock_timestamp()+interval '{DRAFT_LIFE}'
+                 WHERE name=$1 AND origin='draft' AND owner_user_id=$2 AND expires_at>clock_timestamp()
+                 RETURNING {columns},scenario_id,mutation_version"),&[&name,&owner]).await?
+        } else {
+            client
+                .query_opt(
+                    &format!(
+                        "SELECT {columns},scenario_id,mutation_version FROM scenarios
+                 WHERE name=$1 AND (expires_at IS NULL OR expires_at>now())"
+                    ),
+                    &[&name],
+                )
+                .await?
+        };
+        let incremental = client
+            .query_one("SELECT enabled FROM scenario_history_mode", &[])
+            .await?
+            .get(0);
         Ok(ScenarioSnapshot {
             name: name.into(),
             version: row.as_ref().map(|r| (r.get(17), r.get(18))),
             row: row.as_ref().map(scenario_row),
+            incremental,
         })
     }
 
     /// Commit only the validated source. The unique constraint arbitrates
     /// simultaneous attempts to claim a free destination.
     pub async fn publish_scenario(&self, p: ScenarioPublication<'_>) -> Result<Publication> {
-        let ScenarioPublication {
+        self.apply_scenario(
+            p.previous,
+            p.destination,
+            p.actor,
+            p.access,
+            p.scope,
+            ScenarioAction::Write(p.write),
+        )
+        .await
+    }
+
+    /// Check the actor and source again after preparing a layer response.
+    /// A replay has no write and must leave the audit log and expiry alone.
+    pub async fn publish_layer(
+        &self,
+        previous: &ScenarioSnapshot,
+        actor: &str,
+        access: Option<(i64, Option<i64>)>,
+        scope: &NewScenario,
+        write: Option<&ScenarioWrite>,
+    ) -> Result<Publication> {
+        if previous.row.is_none() || previous.version.is_none() {
+            return Ok(Publication::Stale);
+        }
+        self.apply_scenario(
             previous,
-            destination: to,
+            &previous.name,
             actor,
             access,
             scope,
-            write: w,
-        } = p;
+            ScenarioAction::Layer(write),
+        )
+        .await
+    }
+
+    async fn apply_scenario(
+        &self,
+        previous: &ScenarioSnapshot,
+        to: &str,
+        actor: &str,
+        access: Option<(i64, Option<i64>)>,
+        scope: &NewScenario,
+        action: ScenarioAction<'_>,
+    ) -> Result<Publication> {
         let from = &previous.name;
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
@@ -520,6 +668,45 @@ impl Db {
                 return Ok(Publication::Forbidden);
             }
         }
+        if let Some(row) = &previous.row
+            && (row.origin != scope.origin
+                || row.owner_user_id != scope.owner_user_id
+                || row.owner_session != scope.owner_session)
+        {
+            return Ok(Publication::Forbidden);
+        }
+        let w = match action {
+            ScenarioAction::Write(w)
+            | ScenarioAction::Layer(Some(w))
+            | ScenarioAction::Roots(w) => w,
+            ScenarioAction::Layer(None) => {
+                let (Some(row), Some((id, version))) = (&previous.row, &previous.version) else {
+                    return Ok(Publication::Stale);
+                };
+                let current = tx
+                    .query_opt(
+                        "SELECT 1 FROM scenarios
+                     WHERE name=$1 AND origin=$2 AND owner_user_id IS NOT DISTINCT FROM $3
+                       AND owner_session IS NOT DISTINCT FROM $4
+                       AND scenario_id=$5 AND mutation_version=$6
+                       AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",
+                        &[
+                            from,
+                            &scope.origin,
+                            &scope.owner_user_id,
+                            &scope.owner_session,
+                            id,
+                            version,
+                        ],
+                    )
+                    .await?;
+                if current.is_none() {
+                    return Ok(Publication::Stale);
+                }
+                tx.commit().await?;
+                return Ok(Publication::Published(row.updated_at.clone()));
+            }
+        };
         if new || to != from {
             tx.execute(
                 "DELETE FROM scenarios WHERE name = $1 AND expires_at <= clock_timestamp()",
@@ -527,16 +714,10 @@ impl Db {
             )
             .await?;
         }
+        let roots = matches!(action, ScenarioAction::Roots(_));
+        let body = if roots { &w.body["manifest"] } else { &w.body };
         let updated = time("updated_at");
-        let timestamp: String = if let (Some(row), Some((created, modified))) =
-            (&previous.row, &previous.version)
-        {
-            if row.origin != scope.origin
-                || row.owner_user_id != scope.owner_user_id
-                || row.owner_session != scope.owner_session
-            {
-                return Ok(Publication::Forbidden);
-            }
+        let changed = if let (Some(row), Some((id, version))) = (&previous.row, &previous.version) {
             let Some(changed) = tx
                 .query_opt(
                     &format!(
@@ -544,39 +725,60 @@ impl Db {
                     updated_at=clock_timestamp(),expires_at=CASE WHEN origin='draft'
                     THEN clock_timestamp()+interval '{DRAFT_LIFE}' ELSE expires_at END
                 WHERE name=$1 AND origin=$7 AND owner_user_id IS NOT DISTINCT FROM $8
-                    AND owner_session IS NOT DISTINCT FROM $9 AND body=$10
-                    AND created_at::text=$11 AND updated_at::text=$12
+                    AND owner_session IS NOT DISTINCT FROM $9
+                    AND scenario_id=$10 AND mutation_version=$11
                     AND (expires_at IS NULL OR expires_at>clock_timestamp())
-                RETURNING {updated}"),
+                RETURNING {updated},scenario_id"),
                     &[
                         from,
                         &to,
-                        &w.body,
+                        body,
                         &w.description,
                         &w.suites,
                         &actor,
                         &row.origin,
                         &row.owner_user_id,
                         &row.owner_session,
-                        &row.body,
-                        created,
-                        modified,
+                        id,
+                        version,
                     ],
                 )
                 .await?
             else {
                 return Ok(Publication::Stale);
             };
-            changed.get(0)
+            let stamp: String = changed.get(0);
+            if (roots || matches!(action, ScenarioAction::Layer(_)))
+                && !same_time_size(&row.updated_at, &stamp)
+            {
+                return Err(Error::Database(
+                    "the scenario publication time changed format".into(),
+                ));
+            }
+            changed
         } else if new && previous.version.is_none() && from == to {
             tx.query_one(&format!(
                 "INSERT INTO scenarios (name,origin,owner_user_id,owner_session,description,suites,body,updated_by,expires_at)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $2='draft'
-                    THEN clock_timestamp()+interval '{DRAFT_LIFE}' END) RETURNING {updated}"),
-                &[&to,&scope.origin,&scope.owner_user_id,&scope.owner_session,&w.description,&w.suites,&w.body,&actor]).await?.get(0)
+                    THEN clock_timestamp()+interval '{DRAFT_LIFE}' END) RETURNING {updated},scenario_id"),
+                &[&to,&scope.origin,&scope.owner_user_id,&scope.owner_session,&w.description,&w.suites,body,&actor]).await?
         } else {
             return Ok(Publication::Stale);
         };
+        let timestamp: String = changed.get(0);
+        // Acquire the mode lock after the scenario lock, in the same
+        // order as the exclusive maintenance operation.
+        if roots
+            && !tx
+                .query_one("SELECT enabled FROM scenario_history_mode FOR SHARE", &[])
+                .await?
+                .get::<_, bool>(0)
+        {
+            return Ok(Publication::Stale);
+        }
+        if roots {
+            roots::install(&tx, changed.get(1), &w.body).await?;
+        }
         if !draft {
             let mut before = previous.row.as_ref().map(|r| audit_value(&r.body));
             if to != from {
@@ -590,7 +792,7 @@ impl Db {
                 to,
                 action,
                 before,
-                Some(audit_value(&w.body)),
+                Some(audit_value(body)),
             )
             .await?;
         }
@@ -981,12 +1183,28 @@ impl Db {
             Option<ScenarioRow>,
         ) -> std::result::Result<(Option<GithubScenarioWrite>, T), E>,
     ) -> std::result::Result<T, E> {
+        self.sync_revision(meta, actor, false, |old, _, _| change(old))
+            .await
+    }
+
+    /// The API sync builds from the current revision. Generic inventory
+    /// callers may still replace a complete interchange file.
+    pub async fn sync_revision<T, E: From<Error>>(
+        &self,
+        meta: &GithubScenario,
+        actor: &str,
+        projected: bool,
+        change: impl FnOnce(
+            Option<ScenarioRow>,
+            Option<Value>,
+            bool,
+        ) -> std::result::Result<(Option<GithubScenarioWrite>, T), E>,
+    ) -> std::result::Result<T, E> {
         if !matches!(meta.origin.as_str(), "github_branch" | "github_pr") {
             return Err(Error::Invalid(format!("the origin {} has no source", meta.origin)).into());
         }
-        let captured = self.scenario_snapshot(&meta.name).await?;
-        let old = captured.row;
-        if let Some(o) = &old
+        let captured = self.capture_scenario(&meta.name, None, projected).await?;
+        if let Some(o) = &captured.row
             && (o.origin != meta.origin || o.source_slug.as_deref() != Some(&meta.source_slug))
         {
             return Err(Error::Conflict(format!(
@@ -995,10 +1213,38 @@ impl Db {
             ))
             .into());
         }
-        let (write, value) = change(old.clone())?;
+        let prior = if projected
+            && captured
+                .row
+                .as_ref()
+                .is_some_and(|r| r.body["format"] == "roots-v1")
+        {
+            Some(
+                self.selected_revision(
+                    &captured,
+                    RevisionSelection {
+                        number: None,
+                        key: None,
+                        history: false,
+                        receipt: false,
+                        revert: false,
+                    },
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::Conflict("the Git scenario changed during selection".into())
+                })?,
+            )
+        } else {
+            None
+        };
+        let incremental = projected && captured.incremental;
+        let old = captured.row.is_some();
+        let (write, value) = change(captured.row, prior, incremental)?;
         let Some(w) = write else {
             return Ok(value);
         };
+        let roots = incremental && w.write.body["manifest"]["format"] == "roots-v1";
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await.map_err(Error::from)?;
@@ -1011,24 +1257,36 @@ impl Db {
         .map_err(Error::from)?;
         let current = tx
             .query_opt(
-                &format!(
-                    "SELECT {} FROM scenarios WHERE name = $1 FOR UPDATE",
-                    scenario_columns()
-                ),
+                "SELECT scenario_id,mutation_version FROM scenarios WHERE name=$1 FOR UPDATE",
                 &[&meta.name],
             )
             .await
             .map_err(Error::from)?
-            .as_ref()
-            .map(scenario_row);
-        if current != old {
+            .map(|r| (r.get(0), r.get(1)));
+        if current != captured.version {
             return Err(Error::Conflict(format!(
                 "the scenario {} changed during synchronization",
                 meta.name
             ))
             .into());
         }
-        let count = tx.execute(
+        if roots
+            && !tx
+                .query_one("SELECT enabled FROM scenario_history_mode FOR SHARE", &[])
+                .await
+                .map_err(Error::from)?
+                .get::<_, bool>(0)
+        {
+            return Err(
+                Error::Conflict("storage mode changed during synchronization".into()).into(),
+            );
+        }
+        let body = if roots {
+            &w.write.body["manifest"]
+        } else {
+            &w.write.body
+        };
+        let saved=tx.query_opt(
             "INSERT INTO scenarios (name, origin, description, suites, body, source_slug,
                  source_path, source_ref, source_sha, pr_number, pr_url, sync_error, updated_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -1038,13 +1296,13 @@ impl Db {
                  source_ref = EXCLUDED.source_ref, source_sha = EXCLUDED.source_sha,
                  pr_number = EXCLUDED.pr_number, pr_url = EXCLUDED.pr_url,
                  sync_error = EXCLUDED.sync_error, updated_by = EXCLUDED.updated_by,
-                 updated_at = now() WHERE $14 AND scenarios.origin=EXCLUDED.origin AND scenarios.source_slug=EXCLUDED.source_slug",
+                 updated_at = now() WHERE $14 AND scenarios.origin=EXCLUDED.origin AND scenarios.source_slug=EXCLUDED.source_slug RETURNING scenario_id",
             &[
                 &meta.name,
                 &meta.origin,
                 &w.write.description,
                 &w.write.suites,
-                &w.write.body,
+                body,
                 &meta.source_slug,
                 &meta.source_path,
                 &meta.source_ref,
@@ -1053,15 +1311,18 @@ impl Db {
                 &meta.pr_url,
                 &w.sync_error,
                 &actor,
-                &old.is_some(),
+                &old,
             ],
         )
         .await
         .map_err(Error::from)?;
-        if count != 1 {
+        let Some(saved) = saved else {
             return Err(
                 Error::Conflict(format!("the scenario {} already exists", meta.name)).into(),
             );
+        };
+        if roots {
+            roots::install(&tx, saved.get(0), &w.write.body).await?;
         }
         tx.commit().await.map_err(Error::from)?;
         Ok(value)
@@ -1369,5 +1630,145 @@ impl Db {
             return Err(Error::NotFound(format!("no Git source {slug}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_timestamps_must_cost_the_same_in_each_json_envelope() {
+        let captured = "2026-01-02T03:04:05Z";
+        assert!(same_time_size(captured, "2026-12-31T23:59:59Z"));
+        for altered in [
+            "2026-01-02T03:04:05.001Z",
+            "2026-01-02T03:04:05\"",
+            "2026-01-02T03:04:05\\",
+        ] {
+            assert!(!same_time_size(captured, altered));
+            assert!(!same_time_size(altered, captured));
+        }
+    }
+
+    #[tokio::test]
+    async fn layer_timestamp_check_rolls_back_the_revision_and_key_before_commit() {
+        let Some(db) = crate::test_database("layer_time").await else {
+            return;
+        };
+        db.batch(
+            "INSERT INTO scenarios (name, origin, body, updated_by, updated_at)
+             VALUES ('a', 'workspace', '{}', 'ann', '2000-01-01T00:00:00Z')",
+        )
+        .await
+        .unwrap();
+        let scope = NewScenario::workspace();
+        let write = ScenarioWrite {
+            body: json!({"revisions":[{}], "keys":{"retry":{"revision":0}}}),
+            description: String::new(),
+            suites: Vec::new(),
+        };
+        let mut captured = db.scenario_snapshot("a").await.unwrap();
+        let before = captured.row.clone();
+        // Simulate a change in the timestamp format between sizing and commit.
+        captured.row.as_mut().unwrap().updated_at.push('0');
+        let refused = db
+            .publish_layer(&captured, "ann", None, &scope, Some(&write))
+            .await;
+        assert!(matches!(refused, Err(Error::Database(_))));
+        let captured = db.scenario_snapshot("a").await.unwrap();
+        assert_eq!(captured.row, before);
+        assert!(db.audit(10, None).await.unwrap().records.is_empty());
+
+        let saved = db
+            .publish_layer(&captured, "ann", None, &scope, Some(&write))
+            .await
+            .unwrap();
+        let after = db.scenario_snapshot("a").await.unwrap();
+        let row = after.row.as_ref().unwrap();
+        assert_ne!(row.updated_at, before.unwrap().updated_at);
+        assert_eq!(saved, Publication::Published(row.updated_at.clone()));
+        assert_eq!(row.body, write.body);
+        assert_eq!(
+            db.publish_layer(&after, "ann", None, &scope, None)
+                .await
+                .unwrap(),
+            saved
+        );
+        for pending in [None, Some(&write)] {
+            let stale = db
+                .publish_layer(&captured, "ann", None, &scope, pending)
+                .await
+                .unwrap();
+            assert_eq!(stale, Publication::Stale);
+        }
+        assert_eq!(db.audit(10, None).await.unwrap().records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn layer_replay_and_write_recheck_the_grant_owner_and_expiry() {
+        let Some(db) = crate::test_database("layer_grant").await else {
+            return;
+        };
+        let hash = crate::hash_password(&crate::new_secret("").unwrap().0).unwrap();
+        let (_, session) = crate::new_secret("").unwrap();
+        let user = db
+            .setup("ann", &hash, &session, "192.0.2.1")
+            .await
+            .unwrap()
+            .user_id;
+        db.batch(
+            "INSERT INTO scenarios (name, origin, body, updated_by, owner_user_id, expires_at)
+             SELECT 'd-0123456789abcdef', 'draft', '{}', name, id, now()+interval '1 hour' FROM users
+             WHERE name='ann'",
+        ).await.unwrap();
+        let scope = NewScenario {
+            origin: "draft".into(),
+            owner_user_id: Some(user),
+            owner_session: None,
+        };
+        let access = Some((user, None));
+        let captured = db.scenario_snapshot("d-0123456789abcdef").await.unwrap();
+        let write = ScenarioWrite {
+            body: json!({"keys":{"retry":{}}}),
+            description: String::new(),
+            suites: Vec::new(),
+        };
+        let replay = db
+            .publish_layer(&captured, "ann", access, &scope, None)
+            .await
+            .unwrap();
+        assert!(matches!(replay, Publication::Published(_)));
+        assert_eq!(
+            db.scenario_snapshot("d-0123456789abcdef")
+                .await
+                .unwrap()
+                .row,
+            captured.row
+        );
+        for (sql, expected) in [
+            (
+                "UPDATE users SET disabled=true WHERE name='ann'",
+                Publication::Forbidden,
+            ),
+            (
+                "UPDATE users SET disabled=false WHERE name='ann';
+              UPDATE scenarios SET owner_session='other'",
+                Publication::Stale,
+            ),
+            (
+                "UPDATE scenarios SET owner_session=NULL, expires_at=now()-interval '1 second'",
+                Publication::Stale,
+            ),
+        ] {
+            db.batch(sql).await.unwrap();
+            for pending in [None, Some(&write)] {
+                let refused = db
+                    .publish_layer(&captured, "ann", access, &scope, pending)
+                    .await
+                    .unwrap();
+                assert_eq!(refused, expected);
+            }
+        }
     }
 }

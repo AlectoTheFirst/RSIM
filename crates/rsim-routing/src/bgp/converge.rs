@@ -1974,7 +1974,9 @@ fn first_wheel(count: usize, mut next: impl FnMut(usize) -> Option<usize>) -> Op
 }
 
 mod search;
+mod transfers;
 use search::*;
+pub(super) use transfers::Transfers;
 #[cfg(feature = "bgp-metrics")]
 pub mod search_metrics;
 

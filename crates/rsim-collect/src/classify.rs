@@ -101,6 +101,44 @@ pub(crate) fn classify_with_reader<E>(
     old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
     put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
 ) -> Result<Classified, E> {
+    classify_sections(keys, capture, prev, forced, old_bytes, put, |bytes| {
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    })
+}
+
+/// Consume resident sections in order or restore just the section being
+/// classified. Keep section metadata for the shared-table pass.
+pub(crate) fn classify_owned<E>(
+    keys: &Keys,
+    mut capture: Capture,
+    prev: Option<&DeviceManifest>,
+    forced: bool,
+    old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
+    put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
+    mut restore: impl FnMut(Vec<u8>) -> Result<Vec<u8>, E>,
+) -> Result<Classified, E> {
+    let mut bodies = capture
+        .sections
+        .iter_mut()
+        .filter_map(|s| s.result.as_mut().ok())
+        .map(std::mem::take)
+        .collect::<Vec<_>>()
+        .into_iter();
+    classify_sections(keys, &capture, prev, forced, old_bytes, put, |_| {
+        let bytes = bodies.next().expect("one body per successful section");
+        restore(bytes).map(std::borrow::Cow::Owned)
+    })
+}
+
+fn classify_sections<'a, E>(
+    keys: &Keys,
+    capture: &'a Capture,
+    prev: Option<&DeviceManifest>,
+    forced: bool,
+    old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
+    put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
+    mut load: impl FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
+) -> Result<Classified, E> {
     let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
     let mut out = Classified {
         device: capture.device.clone(),
@@ -141,6 +179,10 @@ pub(crate) fn classify_with_reader<E>(
             out.sections.push(entry);
             continue;
         }
+        let body = match &raw.result {
+            Ok(bytes) => Ok(load(bytes)?),
+            Err(error) => Err(error),
+        };
         // NX-OS clears the keep list for malformed routing and MAC tables. A retained
         // hash can belong to the same malformed bytes.
         let old = old.filter(|entry| {
@@ -148,8 +190,7 @@ pub(crate) fn classify_with_reader<E>(
                 && matches!(spec.name, "rib" | "rib_ipv6" | "mac_table")
                 && spec.keep.is_empty()
                 && entry.change_hash.is_some()
-                && raw
-                    .result
+                && body
                     .as_ref()
                     .is_ok_and(|b| entry.blob == Some(keys.hash(b))))
         });
@@ -164,8 +205,7 @@ pub(crate) fn classify_with_reader<E>(
         };
         // An incomplete extract has a blob for ingestion but no reusable hash.
         let mut partial = false;
-        let read = raw
-            .result
+        let read = body
             .as_ref()
             .map_err(|e| e.to_string())
             .and_then(|b| {

@@ -937,9 +937,11 @@ struct Router {
 
 mod devices;
 mod lowering;
+mod pass_inputs;
 mod stages;
 mod summaries;
 mod sweep;
+use pass_inputs::PassInputs;
 pub use sweep::ScenarioSweep;
 mod unavailable;
 use lowering::{GatewayInput, Inputs};
@@ -1451,7 +1453,7 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
             ..Default::default()
         };
         let (mut source, _) = assemble_pass(
-            decoded.inputs.clone(),
+            PassInputs::Shared(&decoded.inputs),
             &decoded.sessions,
             Plan::Base(BTreeSet::new()),
             &Patches::new(),
@@ -1631,8 +1633,8 @@ struct Held<'a> {
 
 /// [`assemble_scenario_as`] on the base `held` with the twin of the base,
 /// or on a base that it builds.
-fn assemble_on(
-    inputs: Vec<Input>,
+fn assemble_on<'a>(
+    inputs: impl Into<PassInputs<'a>>,
     sessions: &BTreeMap<String, SessionSections>,
     hashes: &SectionHashes,
     layers: &[Layer],
@@ -1647,7 +1649,7 @@ fn assemble_on(
         });
     }
     let at = std::cell::Cell::new(None);
-    share_span_files(|| assemble_layers(inputs, sessions, hashes, layers, labels, &at, held))
+    share_span_files(|| assemble_layers(inputs.into(), sessions, hashes, layers, labels, &at, held))
         .map_err(|text| Refused {
             layer: at.get(),
             text,
@@ -1795,7 +1797,7 @@ impl BaseParts {
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
         let (decoded, facts) = read(store, snap)?;
-        let mut base = assemble_base(decoded.inputs.clone(), &decoded.sessions, twin);
+        let mut base = base_from(PassInputs::Shared(&decoded.inputs), &decoded.sessions, twin);
         base.cycle = Some(snap.manifest.cycle);
         base.facts = facts;
         base.read = Some(decoded);
@@ -1807,6 +1809,14 @@ pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreEr
 /// [`assemble_with`] on the inputs.
 pub fn assemble_base(
     inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    twin: &Twin,
+) -> Base {
+    base_from(inputs.into(), sessions, twin)
+}
+
+fn base_from(
+    inputs: PassInputs<'_>,
     sessions: &BTreeMap<String, SessionSections>,
     twin: &Twin,
 ) -> Base {
@@ -1888,7 +1898,7 @@ fn build_on(
                 &current
             }
         };
-        let inputs = decoded.inputs.clone();
+        let inputs = PassInputs::Shared(&decoded.inputs);
         let skipped = decoded.skipped.iter().cloned();
         let sessions = &decoded.sessions;
         let hashes = section_hashes(snap);
@@ -1949,7 +1959,7 @@ fn section_hashes(snap: &Snapshot) -> SectionHashes {
 /// The build of [`assemble_scenario_as`]. `at` holds the position of the
 /// layer that the build reads.
 fn assemble_layers(
-    inputs: Vec<Input>,
+    inputs: PassInputs<'_>,
     sessions: &BTreeMap<String, SessionSections>,
     hashes: &SectionHashes,
     layers: &[Layer],
@@ -1984,14 +1994,14 @@ fn assemble_layers(
         l.check()?;
     }
     at.set(None);
-    let mut inputs = inputs;
+    let mut inputs: Vec<_> = inputs.entries().collect();
     let mut own = None;
     let mut own_builder = None;
     let parts: &BaseParts = match held {
         Some((b, _)) => &b.parts,
         None => {
             let pass = assemble_pass(
-                inputs.clone(),
+                PassInputs::Preview(&inputs),
                 sessions,
                 Plan::Base(BTreeSet::new()),
                 &Patches::new(),
@@ -2037,7 +2047,7 @@ fn assemble_layers(
         let build = || {
             let (now, builder) = BaseParts::of(
                 assemble_pass(
-                    inputs.clone(),
+                    PassInputs::Preview(&inputs),
                     sessions,
                     Plan::Base(added_devices.clone()),
                     &patches,
@@ -2287,7 +2297,7 @@ fn assemble_layers(
             Some((parts, builder)) => (parts.bgp.clone(), builder),
             None => {
                 let estate = assemble_pass(
-                    inputs.clone(),
+                    PassInputs::Preview(&inputs),
                     sessions,
                     Plan::Base(plan.added_devices.clone()),
                     &patches,
@@ -2592,7 +2602,7 @@ fn assemble_layers(
     }
     plan.partial = partial;
     let (mut e, missing) = assemble_pass(
-        inputs,
+        PassInputs::Edited(inputs),
         sessions,
         Plan::Scenario(Box::new(plan)),
         &patches,
@@ -3676,8 +3686,8 @@ fn mtu_gaps(
 
 /// Builds the twin of the inputs in a pass. Gives the interfaces of the
 /// layers that no config has.
-fn assemble_pass(
-    inputs: Vec<Input>,
+fn assemble_pass<'a>(
+    inputs: impl Into<PassInputs<'a>>,
     sessions: &BTreeMap<String, SessionSections>,
     mut plan: Plan,
     patches: &Patches,
@@ -3685,16 +3695,17 @@ fn assemble_pass(
 ) -> (Estate, Vec<(Option<usize>, String)>) {
     #[cfg(feature = "routing-metrics")]
     let setup = crate::routing_metrics::phase("estate_inputs");
+    let inputs = inputs.into();
     let mut e = empty_estate(reuse.builder);
     let mut tree = match &plan {
         Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
-            &inputs,
+            inputs.iter(),
             patches,
             None,
             &mut e.spanning_tree,
         )),
         Plan::Scenario(sc) if !sc.stp.is_empty() => Some(crate::stp::Network::read(
-            &inputs,
+            inputs.iter(),
             patches,
             Some(&sc.tree_base),
             &mut e.spanning_tree,
@@ -3725,7 +3736,7 @@ fn assemble_pass(
             kept: reuse.keep.then(BTreeMap::new),
         },
     }
-    .prepare(inputs, &mut e);
+    .prepare(inputs.entries(), &mut e);
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
 
     // The OSPF databases of the twin from the router configs. The collected
@@ -3938,7 +3949,7 @@ fn assemble_pass(
             collected_ospf.insert(device.clone(), o.clone());
         }
     }
-    for (device, (_, col, _, _)) in &local.switches {
+    for (device, (_, col, _)) in &local.switches {
         if let Some(o) = &col.ospf {
             collected_ospf.insert(device.clone(), o.clone());
         }
@@ -4180,7 +4191,7 @@ fn assemble_pass(
             vyos::bgp::update_sources(&r.cfg, &mut sum.bgp_peers, source(patches, d, &r.file));
         }
     }
-    for (d, (cfg, _, file, _)) in &switches {
+    for (d, (cfg, _, file)) in &switches {
         let i = cfg.interfaces.iter().map(|i| {
             let v4 = i.addresses.iter().map(|a| a.prefix.as_str());
             let v6 = i.ipv6.iter().map(|a| a.0.as_str());
@@ -4202,7 +4213,7 @@ fn assemble_pass(
         gone(d, &all);
         peers.add(d, "iosxr", file, &cfg.bgp, all);
     }
-    for (d, (cfg, file, _)) in &xe {
+    for (d, (cfg, file)) in &xe {
         let i = cfg.interfaces.iter().map(|i| {
             let v4 = i.addresses.iter().map(|a| a.prefix.as_str());
             let v6 = i.ipv6.iter().map(|a| a.0.as_str());
@@ -4234,7 +4245,7 @@ fn assemble_pass(
                 b
             }
             ParsedConfig::Nxos(_, _) => {
-                let (_, col, file, _) = &switches[&d];
+                let (_, col, file) = &switches[&d];
                 let mut b =
                     nxos::bgp_config::read(&p.doc, &config, source(patches, &d, file), &mask, read);
                 crate::bgp_config::unread_route_gaps(&mut b, col);
@@ -4279,7 +4290,7 @@ fn assemble_pass(
             s.next_hop_vrfs = hop_vrfs(&r.col);
         }
     }
-    for (d, (_, col, _, _)) in &switches {
+    for (d, (_, col, _)) in &switches {
         if let Some(s) = summaries.get_mut(d) {
             s.next_hop_vrfs = hop_vrfs(col);
         }
@@ -4639,7 +4650,7 @@ fn assemble_pass(
                         fhrp: results.clone(),
                         ..Default::default()
                     };
-                    let fresh = if let Some((cfg, col, file, _)) = switches.get(d) {
+                    let fresh = if let Some((cfg, col, file)) = switches.get(d) {
                         nxos::lower::lower_state(
                             d,
                             source(patches, d, file),
@@ -4660,7 +4671,7 @@ fn assemble_pass(
                             &ext,
                         )
                         .1
-                    } else if let Some((cfg, file, _)) = xe.get(d) {
+                    } else if let Some((cfg, file)) = xe.get(d) {
                         iosxe::lower::lower_state(
                             d,
                             source(patches, d, file),
@@ -5563,7 +5574,7 @@ fn assemble_pass(
         let observations = routers
             .iter()
             .map(|(d, r)| (d, &r.col))
-            .chain(switches.iter().map(|(d, (_, col, _, _))| (d, col)));
+            .chain(switches.iter().map(|(d, (_, col, _))| (d, col)));
         guest_facts.seen = routes.addresses(&guest_links, &parsed, &segments, observations);
         if matches!(plan, Plan::Base(_)) {
             e.pve_seen.clone_from(&guest_facts.seen);
@@ -5638,11 +5649,17 @@ fn assemble_pass(
             }
         }
     }
-    // VyOS and Cisco routers use the same address set to classify exits.
-    let same_addresses = reuse
-        .join
-        .as_deref()
-        .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
+    // Compare the entire estate only when a retained lowering could not
+    // account for its reads of the default gateways.
+    let same_addresses = scenario_pass
+        && reuse
+            .lowerings
+            .as_deref()
+            .is_some_and(|devices| devices.values().any(|d| d.gateway == GatewayInput::Routed))
+        && reuse
+            .join
+            .as_deref()
+            .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
     #[cfg(feature = "routing-metrics")]
     drop(protocols);
     #[cfg(feature = "routing-metrics")]
@@ -5703,7 +5720,7 @@ fn assemble_pass(
             links: &links,
             added: added_neighbours,
         };
-        if stage.reuse(&mut e, device, inputs) {
+        if stage.reuse(&mut e, device, inputs, &twin_addresses, &gateway_causes) {
             continue;
         }
         let mut low = vyos::lower_in(
@@ -5751,7 +5768,7 @@ fn assemble_pass(
     }
 
     // The NX-OS switches, with their links and endpoints.
-    for (device, (cfg, col, file, _)) in switches {
+    for (device, (cfg, col, file)) in switches {
         let (device, cfg, col, file) = (&device, &cfg, &col, &file);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
@@ -5759,7 +5776,13 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
-        if stage.reuse(&mut e, device, Inputs::Nxos(&ext, col.ospf.as_ref())) {
+        if stage.reuse(
+            &mut e,
+            device,
+            Inputs::Nxos(&ext, col.ospf.as_ref()),
+            &twin_addresses,
+            &gateway_causes,
+        ) {
             continue;
         }
         let (mut low, _) = nxos::lower::lower_state(
@@ -5793,7 +5816,13 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
-        if stage.reuse(&mut e, device, Inputs::Iosxr(&ext)) {
+        if stage.reuse(
+            &mut e,
+            device,
+            Inputs::Iosxr(&ext),
+            &twin_addresses,
+            &gateway_causes,
+        ) {
             continue;
         }
         let (mut low, _) = iosxr::lower::lower_state(
@@ -5818,7 +5847,7 @@ fn assemble_pass(
     }
 
     // The IOS-XE routers and switches, with their links and endpoints.
-    for (device, (cfg, file, _)) in xe {
+    for (device, (cfg, file)) in xe {
         let (device, cfg, file) = (&device, &cfg, &file);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.ospf = ios_ospf.remove(device);
@@ -5826,7 +5855,13 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
-        if stage.reuse(&mut e, device, Inputs::Iosxe(&ext)) {
+        if stage.reuse(
+            &mut e,
+            device,
+            Inputs::Iosxe(&ext),
+            &twin_addresses,
+            &gateway_causes,
+        ) {
             continue;
         }
         let (mut low, _) = iosxe::lower::lower_state(
@@ -6242,15 +6277,7 @@ fn pve_host_routes(
     seen: &SeenAddresses,
     base_seen: Option<&SeenAddresses>,
     routers: &BTreeMap<String, Router>,
-    switches: &BTreeMap<
-        String,
-        (
-            nxos::Config,
-            Collected,
-            String,
-            BTreeMap<String, (Vec<u8>, String)>,
-        ),
-    >,
+    switches: &BTreeMap<String, (nxos::Config, Collected, String)>,
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> pve::lower::GuestRoutes {
     let mut out = pve::lower::GuestRoutes::new();
@@ -6299,7 +6326,7 @@ fn pve_host_routes(
                 .into_iter()
                 .map(move |x| (d, x))
         })
-        .chain(switches.iter().flat_map(|(d, (_, col, _, _))| {
+        .chain(switches.iter().flat_map(|(d, (_, col, _))| {
             selected_bgp_rows(col, |p| p.as_str().split('-').next() == Some("bgp"))
                 .into_iter()
                 .map(move |x| (d, x))
@@ -7009,7 +7036,7 @@ fn bgp_routes(
 fn place_ospf(
     databases: BTreeMap<rsim_routing::ospf::build::ProcessKey, rsim_routing::ospf::Database>,
     routers: &mut BTreeMap<String, Router>,
-    switches: &mut BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
+    switches: &mut BTreeMap<String, (nxos::Config, Collected, String)>,
     ios_ospf: &mut BTreeMap<String, crate::ospf::DeviceOspf>,
     ios: &[(String, rsim_routing::Platform)],
 ) {
@@ -7492,7 +7519,9 @@ fn mark_gateways(
     let Some(vrf) = &profile.default_vrf else {
         return GatewayInput::Routed;
     };
-    let mut gateway = GatewayInput::Unused;
+    let mut reads = lowering::GatewayReads::default();
+    let mut routed = false;
+    let mut main = false;
     let mut gateways: BTreeMap<rsim_core::InterfaceId, BTreeSet<IpAddr>> = BTreeMap::new();
     let mut refused: BTreeMap<rsim_core::InterfaceId, BTreeMap<IpAddr, String>> = BTreeMap::new();
     for f in &low.functions {
@@ -7506,6 +7535,7 @@ fn mark_gateways(
         let Some(table) = lookup.tables.get(vrf) else {
             continue;
         };
+        main = true;
         for text in ["0.0.0.0/0", "::/0"] {
             let prefix = text.parse::<Prefix>().expect("default prefix");
             let Some(route) = table.get(&prefix) else {
@@ -7517,10 +7547,16 @@ fn mark_gateways(
                     IpAddr::V4(a) => a.is_link_local(),
                     IpAddr::V6(a) => a.is_unicast_link_local(),
                 };
-                if local || prefix.addr().is_ipv4() != ip.is_ipv4() {
+                if local {
                     continue;
                 }
-                let cause = if let Some(cause) = causes.get(&ip) {
+                // The VyOS edge classifier also tests ownership before
+                // excluding an interface. Retain negative lookups too.
+                let address = reads.address(ip, addresses, causes);
+                if prefix.addr().is_ipv4() != ip.is_ipv4() {
+                    continue;
+                }
+                let cause = if let Some(cause) = &address.cause {
                     Some(cause.clone())
                 } else if col.is_some_and(|c| {
                     !observed_gateway(c, vrf.as_str(), prefix, table, hop, ip, ext.is_some())
@@ -7536,7 +7572,7 @@ fn mark_gateways(
                         .entry(hop.interface.clone())
                         .or_default()
                         .insert(ip, cause);
-                } else if !addresses.contains(&ip) {
+                } else if !address.member {
                     gateways
                         .entry(hop.interface.clone())
                         .or_default()
@@ -7553,7 +7589,7 @@ fn mark_gateways(
         if out.mode != EgressMode::Routed || !out.links.is_empty() {
             continue;
         }
-        gateway = GatewayInput::Routed;
+        routed = true;
         if !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
             && (out.exit.is_some()
                 || gateways.contains_key(&out.interface)
@@ -7563,21 +7599,7 @@ fn mark_gateways(
             let mut external = gateways.get(&out.interface).cloned().unwrap_or_default();
             let mut unavailable = refused.get(&out.interface).cloned().unwrap_or_default();
             let interface = out.interface.as_str();
-            let parent = interface
-                .split_once('.')
-                .map_or(interface, |(port, _)| port);
-            let internal = [interface, parent].into_iter().find_map(|port| {
-                internal_peers
-                    .and_then(|ports| ports.get(port))
-                    .copied()
-                    .or_else(|| {
-                        ext.is_some_and(|e| {
-                            e.peers.get(port).is_some_and(|v| !v.is_empty())
-                                || e.bridge_links.contains(port)
-                        })
-                        .then_some("internal neighbour observed, link unresolved")
-                    })
-            });
+            let internal = reads.internal(interface, internal_peers, ext);
             if let Some(why) = internal {
                 let cause = format!("{interface}: {why}");
                 for ip in std::mem::take(&mut external) {
@@ -7605,7 +7627,7 @@ fn mark_gateways(
             *f = std::sync::Arc::new(out);
         }
     }
-    gateway
+    reads.finish(routed, main)
 }
 
 /// Adds the final lowering `low` of an NX-OS, IOS-XR or IOS-XE device with
@@ -7692,7 +7714,7 @@ impl OspfCalls {
         &mut self,
         input: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
         routers: &mut BTreeMap<String, Router>,
-        switches: &mut BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
+        switches: &mut BTreeMap<String, (nxos::Config, Collected, String)>,
         ios_ospf: &mut BTreeMap<String, crate::ospf::DeviceOspf>,
         ios: &[(String, rsim_routing::Platform)],
     ) -> (
@@ -8144,9 +8166,9 @@ fn input_key(input: &Input) -> [u8; 32] {
 fn bgp_igp(
     bgp_devices: &mut BTreeMap<String, crate::bgp_build::DeviceInput>,
     routers: &BTreeMap<String, Router>,
-    switches: &BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
+    switches: &BTreeMap<String, (nxos::Config, Collected, String)>,
     xr: &BTreeMap<String, (iosxr::Config, String, Sections)>,
-    xe: &BTreeMap<String, (iosxe::Config, String, Sections)>,
+    xe: &BTreeMap<String, (iosxe::Config, String)>,
     states: &States,
     ios_ospf: &BTreeMap<String, crate::ospf::DeviceOspf>,
     ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
@@ -8183,7 +8205,7 @@ fn bgp_igp(
                 ),
                 r.col.ospf.as_ref(),
             )
-        } else if let (Some((cfg, col, file, _)), Some(st)) =
+        } else if let (Some((cfg, col, file)), Some(st)) =
             (switches.get(device), states.nxos.get(device))
         {
             let ext = crate::links::External {
@@ -8213,8 +8235,7 @@ fn bgp_igp(
                 &ext(),
             );
             (fibs, ios_ospf.get(device))
-        } else if let (Some((cfg, file, _)), Some(st)) = (xe.get(device), states.iosxe.get(device))
-        {
+        } else if let (Some((cfg, file)), Some(st)) = (xe.get(device), states.iosxe.get(device)) {
             let fibs = iosxe::lower::igp_tables(
                 device,
                 source(patches, device, file),

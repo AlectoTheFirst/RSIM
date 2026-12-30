@@ -177,10 +177,19 @@ In any form, `set_query` can include `answer.forwarding_groups` for exit paths w
 | `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits as specified by the tool | These operations write to the scenario folder. |
 
 For `add_layer`, `change_layer` and `delete_layer`, send a unique
-`idempotency_key` for each change. If the connection closes or a response
-exceeds the size limit, retry with the same key and arguments, including
-the original ETag. Set `receipt` to `true` to get a small `layer_receipt`
-with the scenario name and revision. You can request the receipt on a
-retry even if you originally requested the full scenario. Use
-`get_scenario` with that revision to read the result. Reusing the key
-for another change in the same scenario fails.
+`idempotency_key` for each change. Set `receipt` to `true` for a small
+`layer_receipt` with the scenario name and saved revision. The server
+validates the change even when you request only a receipt.
+
+If you lose the response and the scenario still has its original name,
+retry with the same key and arguments, including the original ETag.
+You can set `receipt` to `true` on this retry. For a recorded change the
+server returns the original revision without rebuilding the model.
+Use `get_scenario` with that revision to read it. Reusing the key for a
+different change in the same scenario fails.
+
+Renaming a scenario clears its keys. If someone may have renamed or
+replaced it, check the history before sending another write. Also check
+the history after losing a response to a write without a key. For an
+unkeyed layer write over HTTP, the server checks that the full response
+fits the size limit before saving.

@@ -543,15 +543,23 @@ pub fn all_routes() -> impl Iterator<Item = &'static Route> {
         .chain(crate::drafts::ROUTES)
         .chain(crate::github::ROUTES)
         .chain(crate::inventory::ROUTES)
+        .chain(crate::inventory::sites::ROUTES)
         .chain(crate::auth::ROUTES)
 }
 
 /// The security requirement of a gate: none for an open route, a session
 /// for a route of the browser session, else a session or a token with the
 /// scope or with one of the scopes.
-fn security(g: crate::auth::Gate) -> Value {
+fn security(route: &Route) -> Value {
     use crate::auth::Gate;
-    match g {
+    if crate::inventory::sites::ROUTES
+        .iter()
+        .any(|r| r.id == route.id)
+    {
+        let scopes = crate::inventory::sites::SCOPES;
+        return json!([{"session": scopes}, {"token": scopes}]);
+    }
+    match crate::auth::gate_of(route) {
         Gate::Open => json!([]),
         Gate::SessionScope(s) => json!([{"session": [s]}]),
         Gate::SignedIn => json!([{"session": []}, {"token": []}]),
@@ -584,12 +592,15 @@ pub fn document() -> Value {
             })
             .collect();
         params.extend(r.query.iter().map(|(name, d)| {
-            let schema = if r.id == "getTopology" && *name == "around" {
+            let required = matches!((r.id, *name), ("deviceSites", "device") | ("siteMembers", "site"));
+            let schema = if r.id == "deviceSites" && *name == "device" {
+                json!({"type": "array", "items": {"type": "string"}, "minItems":1, "maxItems":64})
+            } else if r.id == "getTopology" && *name == "around" {
                 json!({"type": "array", "items": {"type": "string"}})
             } else {
                 json!({"type": "string"})
             };
-            json!({"name": name, "in": "query", "required": false, "description": d, "schema": schema})
+            json!({"name": name, "in": "query", "required": required, "description": d, "schema": schema})
         }));
         let rest: Vec<&str> = r
             .path
@@ -640,7 +651,7 @@ pub fn document() -> Value {
                     "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
                 }
             },
-            "security": security(crate::auth::gate_of(r))
+            "security": security(r)
         });
         if !r.body.is_empty() {
             op["requestBody"] = json!({

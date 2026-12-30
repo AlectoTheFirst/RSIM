@@ -11,7 +11,13 @@ use rsim_contract::scenario::{
 };
 use rsim_contract::twin::{ScenarioKey, ScenarioRef, TwinJson, snapshot_second};
 use rsim_scenario::file::request_hash;
-pub use rsim_scenario::{File, MemoryStore, ScenarioStore, Stored, store::Change};
+pub use rsim_scenario::{
+    File, MemoryStore, ScenarioStore, Stored,
+    history::{self, History, Root, Select, Source, View},
+    store::{Change, LayerWrite, RevisionWrite},
+};
+mod delivery;
+pub use delivery::{LayerMutation, LayerReply, LayerRequest, LayerResponse};
 use rsim_scenario::{Folder, layers};
 pub use rsim_scenario::{Plan, layers::brief};
 
@@ -87,25 +93,32 @@ fn invalid(detail: impl Into<String>) -> QueryError {
     QueryError::new(ErrorCode::InvalidQuery, detail)
 }
 
-/// The output of the revision at `index` with the previews of its twin,
-/// which `bases` builds. A revision with no enabled layer has no twin to
-/// build.
+/// Validate the enabled edits even when the response contains only a receipt.
+fn validated(
+    file: &File,
+    index: usize,
+    bases: &dyn Bases,
+) -> Result<(Plan, Option<Loaded>), QueryError> {
+    let revision = &file.revisions[index];
+    let plan = Plan::of(file, revision)?;
+    let twin = if plan.layers.is_empty() {
+        None
+    } else {
+        Some(bases.build(&file.name, &revision.base, &plan)?)
+    };
+    // A long build may outlive the snapshot retained by the server.
+    bases.check(&revision.base)?;
+    Ok((plan, twin))
+}
+
 fn built(
     file: &File,
     index: usize,
     bases: &dyn Bases,
 ) -> Result<(ScenarioOut, Option<Loaded>), QueryError> {
-    let revision = &file.revisions[index];
-    let plan = Plan::of(file, revision)?;
-    if plan.layers.is_empty() {
-        bases.check(&revision.base)?;
-        return Ok((layers::out(file, index, None)?, None));
-    }
-    let twin = bases.build(&file.name, &revision.base, &plan)?;
-    // A long build may outlive the snapshot retained by the server.
-    bases.check(&revision.base)?;
-    let previews = plan.previews(&twin.previews);
-    Ok((layers::out(file, index, Some(previews))?, Some(twin)))
+    let (plan, twin) = validated(file, index, bases)?;
+    let previews = twin.as_ref().map(|t| plan.previews(&t.previews));
+    Ok((layers::out(file, index, previews)?, twin))
 }
 
 /// The answer to a request whose idempotency key wrote the revision at
@@ -147,7 +160,16 @@ impl Scenarios {
     /// Refuses a write of a scenario that only the sync of its repository
     /// writes.
     fn writable(&self, name: &str) -> Result<(), QueryError> {
-        let origin = self.store.read(name)?.meta.origin;
+        Self::check_origin(
+            name,
+            self.store.select(name, Select::default())?.meta.origin,
+        )
+    }
+
+    fn check_origin(
+        name: &str,
+        origin: rsim_contract::scenario::ScenarioOrigin,
+    ) -> Result<(), QueryError> {
         if origin.read_only() {
             return Err(QueryError::new(
                 ErrorCode::ReadOnlyScenario,
@@ -247,21 +269,25 @@ impl Scenarios {
     /// The scenario `name` at the revision `revision`, or at its newest
     /// revision with `None`.
     pub fn get(&self, name: &str, revision: Option<&str>) -> Result<ScenarioOut, QueryError> {
-        let Stored { file, meta } = self.store.read(name)?;
-        let index = match revision {
-            Some(r) => file.index(r)?,
-            None => file.head(),
-        };
-        let mut out = layers::out(&file, index, None)?;
-        out.meta = meta;
+        let mut view = self.store.select(
+            name,
+            Select {
+                revision,
+                history: true,
+                ..Select::default()
+            },
+        )?;
+        let mut out = layers::out(&view.file, 0, None)?;
+        view.complete(&mut out)?;
+        out.meta = view.meta;
         self.qualify_output(&mut out);
         Ok(out)
     }
 
     /// The newest revision of the scenario `name`.
     pub fn head(&self, name: &str) -> Result<Resolved, QueryError> {
-        let file = self.read(name)?;
-        resolved(&file, file.head(), &self.key(name).segment())
+        let view = self.store.select(name, Select::default())?;
+        resolved(&view.file, 0, &self.key(name).segment())
     }
 
     /// Removes the scenario `name` as `author`.
@@ -281,12 +307,14 @@ impl Scenarios {
         name: &str,
         revision: Option<&str>,
     ) -> Result<ScenarioSpec, QueryError> {
-        let file = self.read(name)?;
-        let index = match revision {
-            Some(r) => file.index(r)?,
-            None => file.head(),
-        };
-        Ok(file.to_spec(index))
+        let view = self.store.select(
+            name,
+            Select {
+                revision,
+                ..Select::default()
+            },
+        )?;
+        Ok(view.file.to_spec(0))
     }
 
     /// The scenario file of the scenario `name` with no idempotency key.
@@ -345,35 +373,43 @@ impl Scenarios {
         if !rebase && !describe && body.rename.is_none() {
             return Err(invalid("a scenario change has at least one field"));
         }
-        self.writable(name)?;
         if let Some(to) = rename {
             self.check_new_name(to)?;
         }
-        self.update(name, rename.unwrap_or(name), author, |old| {
-            let mut file = old.ok_or_else(|| unknown(name))?;
-            if let Some(to) = rename {
-                file = file.renamed(to)?;
-            }
-            file.describe(body.description.as_deref(), body.suites.as_deref())?;
-            let (out, twin) = if rebase {
-                let base = body
-                    .base
-                    .clone()
-                    .unwrap_or_else(|| file.revisions[file.head()].base.clone());
-                file.rebase(
-                    author,
-                    &base,
-                    body.base_hashes.as_deref().unwrap_or_default(),
-                )?;
-                built(&file, file.head(), bases)?
-            } else {
-                (layers::out(&file, file.head(), None)?, None)
-            };
-            Ok((
-                (rebase || describe || rename.is_some()).then_some(file),
-                Written { out, twin },
-            ))
-        })
+        self.commit_view(
+            name,
+            rename.unwrap_or(name),
+            author,
+            Select {
+                history: true,
+                ..Select::default()
+            },
+            |view| {
+                if let Some(to) = rename {
+                    view.rename(to)?;
+                }
+                let file = &mut view.file;
+                file.describe(body.description.as_deref(), body.suites.as_deref())?;
+                let (out, twin) = if rebase {
+                    let base = body
+                        .base
+                        .clone()
+                        .unwrap_or_else(|| file.revisions[file.head()].base.clone());
+                    file.rebase(
+                        author,
+                        &base,
+                        body.base_hashes.as_deref().unwrap_or_default(),
+                    )?;
+                    built(file, file.head(), bases)?
+                } else {
+                    (layers::out(file, file.head(), None)?, None)
+                };
+                Ok((
+                    rebase || describe || rename.is_some(),
+                    Written { out, twin },
+                ))
+            },
+        )
     }
 
     /// The newest revision of a scenario whose twin has the identifier
@@ -383,21 +419,74 @@ impl Scenarios {
         if key != self.key(key.name()) {
             return Ok(None);
         }
-        let file = match self.read(key.name()) {
-            Ok(f) => f,
+        let select = |revision, history| {
+            self.store.select(
+                key.name(),
+                Select {
+                    revision,
+                    history,
+                    ..Select::default()
+                },
+            )
+        };
+        let view = match select(None, false) {
+            Ok(view) => view,
             Err(e) if e.code == ErrorCode::UnknownScenario => return Ok(None),
             Err(e) => return Err(e),
         };
-        let head = file.head();
-        if file.revisions[head].base == id.base {
-            let latest = resolved(&file, head, &id.scenario)?;
-            if latest.identity.id == format!("{}~{}~{}", id.base, id.scenario, id.hash) {
+        let target = format!("{}~{}~{}", id.base, id.scenario, id.hash);
+        if view.file.revisions[0].base == id.base {
+            let latest = resolved(&view.file, 0, &id.scenario)?;
+            if latest.identity.id == target {
                 return Ok(Some(latest));
             }
         }
-        layers::revision_for(&file, &id.base, &id.hash)?
-            .map(|index| resolved(&file, index, &id.scenario))
-            .transpose()
+        let history = select(None, true)?.history;
+        let stored = format!("{}~{}~{}", id.base, key.name(), id.hash);
+        let Some(r) = history.iter().rev().find(|r| r.twin == stored) else {
+            return Ok(None);
+        };
+        let prior = self.store.select(
+            key.name(),
+            Select {
+                revision: Some(&r.revision),
+                ..Select::default()
+            },
+        )?;
+        let found = resolved(&prior.file, 0, &id.scenario)?;
+        Ok((found.identity.id == target).then_some(found))
+    }
+
+    fn commit_view(
+        &self,
+        name: &str,
+        to: &str,
+        author: &str,
+        select: Select<'_>,
+        edit: impl FnOnce(&mut View) -> Result<(bool, Written), QueryError>,
+    ) -> Result<Written, QueryError> {
+        let mut edit = Some(edit);
+        let mut answer = None;
+        let meta = self
+            .store
+            .publish_revision(name, to, author, select, &mut |mut view| {
+                Self::check_origin(name, view.meta.origin)?;
+                let edit = edit
+                    .take()
+                    .ok_or_else(|| QueryError::new(ErrorCode::Internal, "a second call"))?;
+                let (save, mut written) = edit(&mut view)?;
+                view.complete(&mut written.out)?;
+                answer = Some(written);
+                Ok(save.then_some(view.file))
+            })?;
+        let mut written =
+            answer.ok_or_else(|| QueryError::new(ErrorCode::Internal, "the change did not run"))?;
+        written.out.meta = meta;
+        self.qualify_output(&mut written.out);
+        if let Some(twin) = &mut written.twin {
+            self.qualify(to, &mut twin.identity.id);
+        }
+        Ok(written)
     }
 
     /// Adds a revision to the scenario `name` with `change`, after the
@@ -411,19 +500,45 @@ impl Scenarios {
         request: &str,
         change: impl FnOnce(&mut File) -> Result<(), QueryError>,
     ) -> Result<Written, QueryError> {
-        self.writable(name)?;
-        self.update(name, name, author, |old| {
-            let Some(mut file) = old else {
-                return Err(unknown(name));
-            };
-            if let Some(index) = file.replay(key, request)? {
-                return Ok((None, replayed(&file, index, bases)?));
-            }
-            change(&mut file)?;
-            let (out, twin) = built(&file, file.head(), bases)?;
-            file.remember(key, request);
-            Ok((Some(file), Written { out, twin }))
-        })
+        self.commit_view(
+            name,
+            name,
+            author,
+            Select {
+                key,
+                history: true,
+                ..Select::default()
+            },
+            |view| {
+                let file = &mut view.file;
+                if file.replay(key, request)?.is_some() {
+                    return Ok((false, replayed(file, 0, bases)?));
+                }
+                change(file)?;
+                let (out, twin) = built(file, file.head(), bases)?;
+                file.remember(key, request);
+                Ok((true, Written { out, twin }))
+            },
+        )
+    }
+
+    fn clone_revision(
+        &self,
+        source: &str,
+        revision: Option<&str>,
+        name: &str,
+        author: &str,
+    ) -> Result<File, QueryError> {
+        let view = self.store.select(
+            source,
+            Select {
+                revision,
+                ..Select::default()
+            },
+        )?;
+        let mut file = view.file.clone_as(name, None, author)?;
+        file.revisions[0].action = format!("clone of {source} r{}", view.number);
+        Ok(file)
     }
 
     /// Writes a scenario that the folder does not have.
@@ -473,10 +588,12 @@ impl Scenarios {
                     if body.base.is_some() {
                         return Err(invalid("a copy has the base of its source; give no base"));
                     }
-                    shared
-                        .ok_or_else(|| unknown(source))?
-                        .file(source)?
-                        .clone_as(id, body.revision.as_deref(), author)?
+                    shared.ok_or_else(|| unknown(source))?.clone_revision(
+                        source,
+                        body.revision.as_deref(),
+                        id,
+                        author,
+                    )?
                 }
                 None => {
                     if body.revision.is_some() {
@@ -525,11 +642,9 @@ impl Scenarios {
         name: &str,
         body: &CloneIn,
     ) -> Result<Written, QueryError> {
-        let source = self.read(name)?;
+        let source = self.clone_revision(name, body.revision.as_deref(), &body.name, author)?;
         let request = request_hash("cloneScenario", &(name, body));
-        self.start(&body.name, bases, author, key, &request, || {
-            source.clone_as(&body.name, body.revision.as_deref(), author)
-        })
+        self.start(&body.name, bases, author, key, &request, || Ok(source))
     }
 
     pub fn add_layer(
@@ -540,9 +655,9 @@ impl Scenarios {
         name: &str,
         body: &LayerIn,
     ) -> Result<Written, QueryError> {
-        let request = request_hash("addLayer", body);
-        self.write(name, bases, author, key, &request, |f| {
-            f.add_layer(author, body)
+        let op = LayerMutation::Add(body);
+        self.write(name, bases, author, key, &op.hash(), |f| {
+            op.apply(f, author)
         })
     }
 
@@ -580,15 +695,13 @@ impl Scenarios {
         (layer, etag): (usize, &str),
         change: Option<&LayerChange>,
     ) -> Result<Written, QueryError> {
-        let operation = if change.is_some() {
-            "changeLayer"
-        } else {
-            "deleteLayer"
+        let op = LayerMutation::Edit {
+            layer,
+            etag,
+            change,
         };
-        let request = request_hash(operation, &(layer, etag, change));
-        self.write(name, bases, author, key, &request, |file| match change {
-            Some(body) => file.change_layer(author, layer, etag, body),
-            None => file.delete_layer(author, layer, etag),
+        self.write(name, bases, author, key, &op.hash(), |f| {
+            op.apply(f, author)
         })
     }
 
@@ -614,9 +727,40 @@ impl Scenarios {
         body: &RevertIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("revertScenario", body);
-        self.write(name, bases, author, key, &request, |f| {
-            f.revert(author, &body.revision)
-        })
+        let revision = (body.revision != "base").then_some(body.revision.as_str());
+        self.commit_view(
+            name,
+            name,
+            author,
+            Select {
+                revision,
+                key,
+                history: true,
+                revert: true,
+                ..Select::default()
+            },
+            |view| {
+                let file = &mut view.file;
+                if file.replay(key, &request)?.is_some() {
+                    return Ok((false, replayed(file, 0, bases)?));
+                }
+                if let Some(target) = revision {
+                    if view.number == view.total {
+                        return Err(invalid(format!("{target} is the newest revision")));
+                    }
+                    file.revisions.push(rsim_scenario::Revision {
+                        action: format!("revert to {target}"),
+                        author: author.to_string(),
+                        ..file.revisions[0].clone()
+                    });
+                } else {
+                    file.revert(author, "base")?;
+                }
+                let (out, twin) = built(file, file.head(), bases)?;
+                file.remember(key, &request);
+                Ok((true, Written { out, twin }))
+            },
+        )
     }
 }
 

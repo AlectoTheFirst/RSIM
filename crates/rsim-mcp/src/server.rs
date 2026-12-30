@@ -81,6 +81,43 @@ struct ToolResult<'a> {
     is_error: bool,
 }
 
+impl<'a> ToolResult<'a> {
+    fn new(
+        raw: &'a RawValue,
+        result_type: Option<&'static str>,
+        meta: Option<&'a Value>,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            result_type,
+            content: [TextItem {
+                kind: "text",
+                text: raw.get(),
+            }],
+            structured_content: raw,
+            meta,
+            is_error,
+        }
+    }
+}
+
+/// Run the transport encoder against the remaining capacity without keeping
+/// a second copy of the envelope. The text item escapes the tool JSON.
+struct Remaining(usize);
+
+impl Write for Remaining {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(data.len())
+            .ok_or_else(|| std::io::Error::other("MCP response too large"))?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Keep the tool JSON once and borrow it for both wire representations.
 enum ResultBody {
     Data(Value),
@@ -101,17 +138,7 @@ impl Serialize for ResultBody {
                 result_type,
                 meta,
                 is_error,
-            } => ToolResult {
-                result_type: *result_type,
-                content: [TextItem {
-                    kind: "text",
-                    text: raw.get(),
-                }],
-                structured_content: raw,
-                meta: meta.as_ref(),
-                is_error: *is_error,
-            }
-            .serialize(serializer),
+            } => ToolResult::new(raw, *result_type, meta.as_ref(), *is_error).serialize(serializer),
         }
     }
 }
@@ -264,7 +291,7 @@ impl Server {
             // notifications need no action.
             return Ok(None);
         };
-        let result = match self.request(method, params, limit) {
+        let result = match self.request(method, params, limit, id) {
             Ok(result) => result,
             Err(e) => {
                 eprintln!("rsim-mcp: {method}: error {}: {}", e.code, e.message);
@@ -289,6 +316,7 @@ impl Server {
         method: &str,
         params: Option<&Value>,
         limit: usize,
+        id: &Value,
     ) -> Result<ResultBody, RpcError> {
         if method == "initialize" && self.handshake {
             self.legacy = true;
@@ -304,7 +332,7 @@ impl Server {
                 "tools/list" => Ok(ResultBody::Data(
                     json!({"tools": self.visible_definitions()}),
                 )),
-                "tools/call" => self.tools_call(params, None, limit),
+                "tools/call" => self.tools_call(params, None, limit, id),
                 _ => Err(not_found(method)),
             };
         }
@@ -327,7 +355,7 @@ impl Server {
                 "ttlMs": TTL_MS,
                 "cacheScope": if self.tools.is_scoped() { "private" } else { "public" }
             }))),
-            _ => self.tools_call(params, Some("complete"), limit),
+            _ => self.tools_call(params, Some("complete"), limit, id),
         }
     }
 
@@ -361,6 +389,7 @@ impl Server {
         params: Option<&Value>,
         result_type: Option<&'static str>,
         limit: usize,
+        id: &Value,
     ) -> Result<ResultBody, RpcError> {
         let params = params.and_then(Value::as_object).ok_or_else(|| {
             RpcError::new(INVALID_PARAMS, "Invalid params: params is not an object")
@@ -380,11 +409,34 @@ impl Server {
                 ));
             }
         };
+        // Scenario writes carry no freshness metadata. Use the same response
+        // types as the final encoder, including the actual request ID.
+        let preflight = |json: &str| {
+            if limit == usize::MAX {
+                return Ok(());
+            }
+            let raw = serde_json::from_str::<&RawValue>(json).expect("tool output is JSON");
+            let result = ToolResult::new(raw, result_type, None, false);
+            serde_json::to_writer(
+                Remaining(limit),
+                &Response {
+                    jsonrpc: "2.0",
+                    id,
+                    result,
+                },
+            )
+            .map_err(|_| {
+                rsim_cli::QueryError::new(
+                    rsim_cli::ErrorCode::ResourceLimit,
+                    "the layer response exceeds the MCP byte limit",
+                )
+            })
+        };
         let Some(Output {
             json,
             is_error,
             freshness,
-        }) = self.tools.call_bounded(name, arguments, limit)
+        }) = self.tools.call_bounded(name, arguments, limit, &preflight)
         else {
             return Err(RpcError::new(
                 INVALID_PARAMS,

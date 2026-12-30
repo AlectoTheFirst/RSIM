@@ -43,62 +43,93 @@ impl Source<'_> {
         let route = LazyCell::new(|| self.fib.get(&prefix).expect("prefix of this table"));
         columns
             .iter()
-            .map(|c| match c.as_str() {
-                "device" => json!(self.device),
-                "vrf" => json!(self.vrf),
-                "function" => json!(self.function),
-                "prefix" => json!(prefix.to_string()),
-                "kind" => json!(if route.unknown_reason().is_some() {
-                    "unknown"
-                } else {
-                    route.kind.name()
-                }),
-                "next_hops" => json!(hops(&route)),
-                "provenance" => json!(spans(&route.spans)),
-                "reason" => json!(route.unknown_reason()),
-                _ => unreachable!("validated FIB projection"),
-            })
+            .map(|c| self.value(prefix, c, || &route))
             .collect()
+    }
+
+    fn value<'a>(&self, prefix: Prefix, column: &str, route: impl Fn() -> &'a Route) -> Value {
+        match column {
+            "device" => json!(self.device),
+            "vrf" => json!(self.vrf),
+            "function" => json!(self.function),
+            "prefix" => json!(prefix.to_string()),
+            "kind" => json!(if route().unknown_reason().is_some() {
+                "unknown"
+            } else {
+                route().kind.name()
+            }),
+            "next_hops" => json!(hops(route())),
+            "provenance" => json!(spans(&route().spans)),
+            "reason" => json!(route().unknown_reason()),
+            _ => unreachable!("validated FIB projection"),
+        }
     }
 }
 
-pub(super) fn page(
-    t: &Loaded,
-    def: &TableDef,
-    sel: &Selection,
-) -> Result<Option<frame::Page>, String> {
-    if sel.sort.is_some()
-        || !sel.typed.is_empty()
-        || sel
-            .filters
-            .keys()
-            .any(|k| !matches!(k.as_str(), "device" | "vrf" | "function"))
-    {
-        return Ok(None);
-    }
-    let (columns, _) = frame::projection(def, sel)?;
-    let matches = |name: &str, value: Option<&str>| {
-        sel.filters
-            .get(name)
-            .is_none_or(|vs| value.is_some_and(|v| vs.iter().any(|s| s == v)))
-    };
-    let mut groups = BTreeMap::new();
-    let mut total = 0;
-    for f in t.functions() {
-        let any: &dyn Any = f.as_ref();
-        let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
-            continue;
-        };
-        let device = f.device().map(|d| d.as_str());
-        let function = f.id().as_str();
-        if !matches("device", device) || !matches("function", Some(function)) {
-            continue;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Handle {
+    ordinal: usize,
+    source: usize,
+    prefix: Prefix,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Ascending(Option<String>),
+    Descending(std::cmp::Reverse<Option<String>>),
+}
+
+struct Scan<'a> {
+    sources: Vec<Source<'a>>,
+    groups: Vec<std::ops::Range<usize>>,
+    count: usize,
+    filters: Vec<(&'a str, Vec<frame::Cond<'a>>)>,
+    order: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(t: &'a Loaded, def: &'a TableDef, sel: &'a Selection) -> Result<Self, String> {
+        let criteria = frame::criteria(def, sel)?;
+        let mut filters = Vec::new();
+        let mut scope = Vec::new();
+        for (i, c) in criteria.conds {
+            let k = def.columns[i].name;
+            if matches!(k, "device" | "vrf" | "function") {
+                scope.push((k, c))
+            } else {
+                filters.push((k, c))
+            }
         }
-        for (vrf, fib) in &lookup.tables {
-            let vrf = vrf.as_str();
-            if !fib.is_empty() && matches("vrf", Some(vrf)) {
-                total += fib.len();
-                groups
+        let order = criteria
+            .sort
+            .into_iter()
+            .map(|(i, d)| (def.columns[i].name, d))
+            .collect();
+        let mut tables = BTreeMap::new();
+        let mut count = 0;
+        for f in t.functions() {
+            let any: &dyn Any = f.as_ref();
+            let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
+                continue;
+            };
+            let device = f.device().map(|d| d.as_str());
+            let function = f.id().as_str();
+            for (vrf, fib) in &lookup.tables {
+                let vrf = vrf.as_str();
+                if fib.is_empty()
+                    || !scope.iter().all(|(name, cs)| {
+                        let val = match *name {
+                            "device" => device,
+                            "function" => Some(function),
+                            _ => Some(vrf),
+                        };
+                        val.is_some_and(|s| cs.iter().all(|c| c.holds(s, None)))
+                    })
+                {
+                    continue;
+                }
+                count += fib.len();
+                tables
                     .entry((key(device), key(Some(vrf))))
                     .or_insert_with(Vec::new)
                     .push(Source {
@@ -109,55 +140,214 @@ pub(super) fn page(
                     });
             }
         }
+        let mut groups = Vec::new();
+        let mut sources = Vec::new();
+        for mut group in tables.into_values() {
+            group.sort_by_cached_key(|s| key(Some(s.function)));
+            let start = sources.len();
+            sources.extend(group);
+            groups.push(start..sources.len());
+        }
+        Ok(Self {
+            sources,
+            groups,
+            count,
+            filters,
+            order,
+        })
     }
-    let (start, end) = frame::bounds(sel, total)?;
-    let mut rows = Vec::with_capacity(end - start);
-    let mut skip = start;
-    for mut sources in groups.into_values() {
-        let left = end - start - rows.len();
-        if left == 0 {
-            break;
-        }
-        let count = sources.iter().map(|s| s.fib.len()).sum::<usize>();
-        if skip >= count {
-            skip -= count;
-            continue;
-        }
-        if let [s] = sources.as_slice() {
-            rows.extend(
-                s.fib
-                    .prefixes()
-                    .skip(skip)
-                    .take(left)
-                    .map(|p| s.row(p, &columns)),
-            );
-        } else {
-            sources.sort_by_cached_key(|s| key(Some(s.function)));
-            let mut walks: Vec<_> = sources.iter().map(|s| s.fib.prefixes()).collect();
-            let mut next: BTreeSet<_> = walks
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, w)| Some((w.next()?, i)))
-                .collect();
-            for index in 0..count.min(skip + left) {
-                let (p, i) = next.pop_first().expect("one prefix per route");
-                if index >= skip {
-                    rows.push(sources[i].row(p, &columns));
+
+    fn walk(
+        &self,
+        mut skip: usize,
+        mut take: usize,
+        mut f: impl FnMut(Handle) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut ordinal = skip;
+        for range in &self.groups {
+            if take == 0 {
+                break;
+            }
+            let tables = &self.sources[range.clone()];
+            let count = tables.iter().map(|s| s.fib.len()).sum::<usize>();
+            if skip >= count {
+                skip -= count;
+                continue;
+            }
+            let n = take.min(count - skip);
+            if let [s] = tables {
+                for prefix in s.fib.prefixes().skip(skip).take(n) {
+                    f(Handle {
+                        ordinal,
+                        source: range.start,
+                        prefix,
+                    })?;
+                    ordinal += 1;
                 }
-                if let Some(prefix) = walks[i].next() {
-                    next.insert((prefix, i));
+            } else {
+                let mut walks: Vec<_> = tables.iter().map(|s| s.fib.prefixes()).collect();
+                let mut next: BTreeSet<_> = walks
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(i, w)| Some((w.next()?, i)))
+                    .collect();
+                for index in 0..skip + n {
+                    let (prefix, i) = next.pop_first().expect("one prefix per route");
+                    if index >= skip {
+                        f(Handle {
+                            ordinal,
+                            source: range.start + i,
+                            prefix,
+                        })?;
+                        ordinal += 1;
+                    }
+                    if let Some(p) = walks[i].next() {
+                        next.insert((p, i));
+                    }
                 }
             }
+            take -= n;
+            skip = 0;
         }
-        skip = 0;
+        Ok(())
     }
-    Ok(Some(frame::Page {
+
+    fn matches(&self, h: Handle) -> bool {
+        if self.filters.is_empty() {
+            return true;
+        }
+        let s = &self.sources[h.source];
+        let route = LazyCell::new(|| s.fib.get(&h.prefix).expect("prefix of this table"));
+        self.filters.iter().all(|(name, conds)| {
+            let value = s.value(h.prefix, name, || &route);
+            conds.iter().all(|c| match &value {
+                Value::String(t) => c.holds(t, None),
+                Value::Array(v) => v
+                    .iter()
+                    .any(|t| t.as_str().is_some_and(|s| c.holds(s, None))),
+                _ => false,
+            })
+        })
+    }
+
+    fn ranks(&self, h: Handle) -> Vec<Rank> {
+        let s = &self.sources[h.source];
+        let route = LazyCell::new(|| s.fib.get(&h.prefix).expect("prefix of this table"));
+        self.order
+            .iter()
+            .map(|(name, desc)| {
+                let text = match s.value(h.prefix, name, || &route) {
+                    Value::Null => None,
+                    Value::String(t) => Some(t),
+                    value => Some(value.to_string()),
+                };
+                if *desc {
+                    Rank::Descending(std::cmp::Reverse(text))
+                } else {
+                    Rank::Ascending(text)
+                }
+            })
+            .collect()
+    }
+
+    // Deep offsets and sorted exports keep only coordinates. Never grow
+    // the heap of owned sort values in proportion to an arbitrary cursor.
+    fn ordered(
+        &self,
+        start: usize,
+        end: usize,
+        mut visit: impl FnMut(Handle) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let mut total = 0;
+        if self.order.is_empty() {
+            if self.filters.is_empty() {
+                self.walk(start, end - start, visit)?;
+                return Ok(self.count);
+            }
+            self.walk(0, self.count, |h| {
+                if self.matches(h) {
+                    if (start..end).contains(&total) {
+                        visit(h)?
+                    }
+                    total += 1;
+                }
+                Ok(())
+            })?;
+        } else if end <= frame::MAX_ROWS {
+            let mut best = std::collections::BinaryHeap::new();
+            self.walk(0, self.count, |h| {
+                if self.matches(h) {
+                    total += 1;
+                    let pair = (self.ranks(h), h);
+                    if best.len() < end {
+                        best.push(pair)
+                    } else if let Some(mut worst) = best.peek_mut()
+                        && pair < *worst
+                    {
+                        *worst = pair
+                    }
+                }
+                Ok(())
+            })?;
+            for (_, h) in best.into_sorted_vec().into_iter().skip(start) {
+                visit(h)?
+            }
+        } else {
+            let mut handles = Vec::new();
+            self.walk(0, self.count, |h| {
+                if self.matches(h) {
+                    handles.push(h)
+                }
+                Ok(())
+            })?;
+            total = handles.len();
+            let cmp = |x: &Handle, y: &Handle| {
+                self.ranks(*x)
+                    .cmp(&self.ranks(*y))
+                    .then(x.ordinal.cmp(&y.ordinal))
+            };
+            let (lo, hi) = (start.min(total), end.min(total));
+            if hi < total {
+                handles.select_nth_unstable_by(hi, cmp);
+            }
+            if lo > 0 && lo < hi {
+                handles[..hi].select_nth_unstable_by(lo, cmp);
+            }
+            handles[lo..hi].sort_unstable_by(cmp);
+            for &h in &handles[lo..hi] {
+                visit(h)?
+            }
+        }
+        Ok(total)
+    }
+
+    fn row(&self, h: Handle, columns: &[String]) -> Vec<Value> {
+        self.sources[h.source].row(h.prefix, columns)
+    }
+}
+
+pub(super) fn page(t: &Loaded, def: &TableDef, sel: &Selection) -> Result<frame::Page, String> {
+    let scan = Scan::new(t, def, sel)?;
+    let (columns, _) = frame::projection(def, sel)?;
+    let (start, end) = frame::bounds(sel, scan.count)?;
+    let mut rows = Vec::with_capacity(end - start);
+    let total = scan.ordered(start, end, |h| {
+        rows.push(scan.row(h, &columns));
+        Ok(())
+    })?;
+    let (_, end) = frame::bounds(sel, total)?;
+    Ok(frame::Page {
         columns,
         rows,
         total,
         next: (end < total).then(|| format!("o{end}")),
-    }))
+    })
 }
+
+mod export;
+pub(super) use export::write;
+#[cfg(test)]
+mod tests;
 
 #[test]
 fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {

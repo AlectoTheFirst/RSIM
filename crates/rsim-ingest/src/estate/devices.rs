@@ -3,9 +3,10 @@
 //! observed link status are applied to private copies before topology joins.
 
 use super::*;
+use std::borrow::Cow;
 use std::sync::Arc;
 
-type Switch = (nxos::Config, Collected, String, Sections);
+type Switch = (nxos::Config, Collected, String);
 
 /// All lowerings within a pass share these state records. The collected
 /// OSPF database stays separate from the computed database of the pass.
@@ -14,7 +15,7 @@ pub(super) struct Local {
     pub routers: BTreeMap<String, Router>,
     pub switches: BTreeMap<String, Switch>,
     pub xr: BTreeMap<String, (iosxr::Config, String, Sections)>,
-    pub xe: BTreeMap<String, (iosxe::Config, String, Sections)>,
+    pub xe: BTreeMap<String, (iosxe::Config, String)>,
     pub ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf>,
     pub vendor_states: States,
     /// The first lowering depends only on the parsed input for these
@@ -78,14 +79,96 @@ pub(super) struct DevicePass<'a> {
     pub covered: CoverageReuse,
 }
 
+// The vendor parser has consumed the configuration and the original RIB
+// sections. A pass still mutates the OSPF databases. VyOS and NX-OS also
+// need the rest of their collected rows. Only the IOS-XR base summary
+// reads a raw section again, to compute bundle capacity.
+enum Projection {
+    Vyos(String, String, Collected),
+    Nxos(String, Collected),
+    Ios(String, String, Option<crate::ospf::DeviceOspf>, Sections),
+    Other(Input),
+}
+
+impl Projection {
+    fn from_input(input: Cow<'_, Input>) -> Self {
+        match input {
+            Cow::Owned(Input::Vyos {
+                name,
+                file,
+                collected,
+                ..
+            }) => Self::Vyos(name, file, collected),
+            Cow::Borrowed(Input::Vyos {
+                name,
+                file,
+                collected,
+                ..
+            }) => Self::Vyos(name.clone(), file.clone(), collected.clone()),
+            Cow::Owned(Input::Nxos {
+                file, collected, ..
+            }) => Self::Nxos(file, collected),
+            Cow::Borrowed(Input::Nxos {
+                file, collected, ..
+            }) => Self::Nxos(file.clone(), collected.clone()),
+            Cow::Owned(Input::Iosxe {
+                name,
+                file,
+                collected,
+                ..
+            }) => Self::Ios(name, file, collected.ospf, Sections::new()),
+            Cow::Owned(Input::Iosxr {
+                name,
+                file,
+                collected,
+                mut sections,
+                ..
+            }) => {
+                sections.retain(|name, _| name == "bundle_members");
+                Self::Ios(name, file, collected.ospf, sections)
+            }
+            Cow::Borrowed(Input::Iosxe {
+                name,
+                file,
+                collected,
+                ..
+            }) => Self::Ios(
+                name.clone(),
+                file.clone(),
+                collected.ospf.clone(),
+                Sections::new(),
+            ),
+            Cow::Borrowed(Input::Iosxr {
+                name,
+                file,
+                collected,
+                sections,
+                ..
+            }) => {
+                let members = sections
+                    .get_key_value("bundle_members")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .into_iter()
+                    .collect();
+                Self::Ios(name.clone(), file.clone(), collected.ospf.clone(), members)
+            }
+            other => Self::Other(other.into_owned()),
+        }
+    }
+}
+
 impl DevicePass<'_> {
-    pub(super) fn prepare(mut self, inputs: Vec<Input>, e: &mut Estate) -> Prepared {
+    pub(super) fn prepare<'a>(
+        mut self,
+        inputs: impl Iterator<Item = Cow<'a, Input>>,
+        e: &mut Estate,
+    ) -> Prepared {
         let mut out = Prepared::default();
         if let Plan::Scenario(sc) = &*self.plan {
             out.targets.off.clone_from(&sc.off);
         }
         let mut parsed_of = BTreeMap::new();
-        for (index, input) in inputs.into_iter().enumerate() {
+        for (index, input) in inputs.enumerate() {
             if let Input::Vyos {
                 name, collected, ..
             }
@@ -97,7 +180,7 @@ impl DevicePass<'_> {
             }
             | Input::Iosxe {
                 name, collected, ..
-            } = &input
+            } = input.as_ref()
             {
                 for (interface, m) in &collected.link_mtu {
                     out.evidence
@@ -120,40 +203,21 @@ impl DevicePass<'_> {
                 parsed_of.insert(p.name.clone(), p.clone());
             }
             let original = own.is_some();
-            match input {
-                Input::Vyos {
-                    name,
-                    file,
-                    collected,
-                    ..
-                } => {
+            #[cfg(feature = "routing-metrics")]
+            if let Cow::Borrowed(source) = &input {
+                super::pass_inputs::record_borrowed(source);
+            }
+            match Projection::from_input(input) {
+                Projection::Vyos(name, file, collected) => {
                     self.vyos(&mut out, e, name, file, collected, parsed);
                 }
-                Input::Nxos {
-                    file,
-                    collected,
-                    sections,
-                    ..
-                } => {
+                Projection::Nxos(file, collected) => {
                     if let Some(Ok(p)) = parsed {
-                        self.nxos(&mut out, e, &p, (file, sections), collected, original);
+                        self.nxos(&mut out, e, &p, file, collected, original);
                     }
                 }
-                Input::Iosxr {
-                    name,
-                    file,
-                    sections,
-                    collected,
-                    ..
-                }
-                | Input::Iosxe {
-                    name,
-                    file,
-                    sections,
-                    collected,
-                    ..
-                } => {
-                    if let Some(o) = collected.ospf {
+                Projection::Ios(name, file, ospf, sections) => {
+                    if let Some(o) = ospf {
                         out.local.ios_ospf.insert(name, o);
                     }
                     if let Some(Ok(p)) = parsed {
@@ -161,77 +225,81 @@ impl DevicePass<'_> {
                             ParsedConfig::Iosxr(..) => {
                                 self.iosxr(&mut out, e, &p, file, sections, original)
                             }
-                            ParsedConfig::Iosxe(..) => {
-                                self.iosxe(&mut out, e, &p, file, sections, original)
-                            }
+                            ParsedConfig::Iosxe(..) => self.iosxe(&mut out, e, &p, file, original),
                             _ => unreachable!("IOS input has a matching vendor parser"),
                         }
                     }
                 }
-                Input::Unifi { name, sections } => {
-                    e.vendors.insert(name.clone(), "unifi".into());
-                    out.managed.sites.push((name, sections))
-                }
-                Input::Velocloud { name, sections } => {
-                    e.vendors.insert(name.clone(), "velocloud".into());
-                    out.managed.enterprises.push((name, sections))
-                }
-                Input::Equinix { name, sections } => {
-                    e.vendors.insert(name.clone(), "equinix".into());
-                    out.managed.accounts.push((name, sections))
-                }
-                Input::Pve { name, sections } => {
-                    e.vendors.insert(name.clone(), "pve".into());
-                    out.managed.clusters.push((name, sections))
-                }
-                Input::Infrahub {
-                    name,
-                    sections,
-                    facts,
-                } => out.evidence.branches.push((name, sections, facts)),
-                Input::Site { name, site } => {
-                    out.evidence.inventory_sites.insert(name, site);
-                }
-                Input::Names {
-                    name,
-                    other_names: names,
-                } => {
-                    out.evidence.other_names.insert(name, names);
-                }
-                Input::Ha { name, ha } => {
-                    out.evidence.ha_settings.insert(name, ha);
-                }
-                Input::Unavailable(mut device) => {
-                    let name = device.name.clone();
-                    if !device.groups.is_empty() && !matches!(self.plan, Plan::Snapshot) {
-                        out.evidence.unavailable_gateways.insert(name.clone());
-                        out.evidence
-                            .gateway_groups
-                            .insert(name.clone(), std::mem::take(&mut device.groups));
+                Projection::Other(input) => match input {
+                    Input::Vyos { .. }
+                    | Input::Nxos { .. }
+                    | Input::Iosxr { .. }
+                    | Input::Iosxe { .. } => unreachable!("router inputs have a vendor projection"),
+                    Input::Unifi { name, sections } => {
+                        e.vendors.insert(name.clone(), "unifi".into());
+                        out.managed.sites.push((name, sections))
                     }
-                    out.evidence
-                        .skipped_addresses
-                        .extend(device.addresses.iter().copied());
-                    e.notes
-                        .entry(name.clone())
-                        .or_default()
-                        .push(device.detail.clone());
-                    e.vendors.insert(name.clone(), device.vendor.clone());
-                    for &ip in &device.addresses {
-                        out.evidence
-                            .gateway_causes
-                            .insert(ip, device.detail.clone());
+                    Input::Velocloud { name, sections } => {
+                        e.vendors.insert(name.clone(), "velocloud".into());
+                        out.managed.enterprises.push((name, sections))
                     }
-                    out.evidence.unavailable.insert(name, device);
-                }
-                Input::Skipped { name, addresses } => {
-                    for ip in addresses {
-                        out.evidence.skipped_addresses.insert(ip);
-                        out.evidence
-                            .gateway_causes
-                            .insert(ip, format!("{name}: configuration unavailable"));
+                    Input::Equinix { name, sections } => {
+                        e.vendors.insert(name.clone(), "equinix".into());
+                        out.managed.accounts.push((name, sections))
                     }
-                }
+                    Input::Pve { name, sections } => {
+                        e.vendors.insert(name.clone(), "pve".into());
+                        out.managed.clusters.push((name, sections))
+                    }
+                    Input::Infrahub {
+                        name,
+                        sections,
+                        facts,
+                    } => out.evidence.branches.push((name, sections, facts)),
+                    Input::Site { name, site } => {
+                        out.evidence.inventory_sites.insert(name, site);
+                    }
+                    Input::Names {
+                        name,
+                        other_names: names,
+                    } => {
+                        out.evidence.other_names.insert(name, names);
+                    }
+                    Input::Ha { name, ha } => {
+                        out.evidence.ha_settings.insert(name, ha);
+                    }
+                    Input::Unavailable(mut device) => {
+                        let name = device.name.clone();
+                        if !device.groups.is_empty() && !matches!(self.plan, Plan::Snapshot) {
+                            out.evidence.unavailable_gateways.insert(name.clone());
+                            out.evidence
+                                .gateway_groups
+                                .insert(name.clone(), std::mem::take(&mut device.groups));
+                        }
+                        out.evidence
+                            .skipped_addresses
+                            .extend(device.addresses.iter().copied());
+                        e.notes
+                            .entry(name.clone())
+                            .or_default()
+                            .push(device.detail.clone());
+                        e.vendors.insert(name.clone(), device.vendor.clone());
+                        for &ip in &device.addresses {
+                            out.evidence
+                                .gateway_causes
+                                .insert(ip, device.detail.clone());
+                        }
+                        out.evidence.unavailable.insert(name, device);
+                    }
+                    Input::Skipped { name, addresses } => {
+                        for ip in addresses {
+                            out.evidence.skipped_addresses.insert(ip);
+                            out.evidence
+                                .gateway_causes
+                                .insert(ip, format!("{name}: configuration unavailable"));
+                        }
+                    }
+                },
             }
         }
         (e.parsed, e.reused.parsed) = self.parser.finish();
@@ -491,11 +559,10 @@ impl DevicePass<'_> {
         out: &mut Prepared,
         e: &mut Estate,
         p: &Parsed,
-        source_sections: (String, Sections),
+        file: String,
         col: Collected,
         original: bool,
     ) {
-        let (file, sections) = source_sections;
         let name = p.name.clone();
         let doc = &p.doc;
         let hidden = match self.covered.held(&name, self.parser.reused(&name)) {
@@ -586,7 +653,7 @@ impl DevicePass<'_> {
             ),
         );
         self.report(e, p, "nxos", hidden, &cfg.read, nxos::unread);
-        out.local.switches.insert(name, (cfg, col, file, sections));
+        out.local.switches.insert(name, (cfg, col, file));
     }
 
     fn iosxr(
@@ -675,7 +742,6 @@ impl DevicePass<'_> {
         e: &mut Estate,
         p: &Parsed,
         file: String,
-        sections: Sections,
         original: bool,
     ) {
         let name = p.name.clone();
@@ -768,7 +834,7 @@ impl DevicePass<'_> {
         out.evidence
             .down_ports
             .insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
-        out.local.xe.insert(name, (cfg, file, sections));
+        out.local.xe.insert(name, (cfg, file));
     }
 }
 

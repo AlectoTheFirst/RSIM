@@ -134,6 +134,9 @@ pub struct ApiServer {
 /// The idle connections of a console.
 type Pool = Mutex<Vec<SendRequest<Full<Bytes>>>>;
 
+#[cfg(test)]
+mod pacing;
+
 /// The state that the consoles of one address share.
 struct Server {
     /// The limit of requests in flight to an API server.
@@ -146,7 +149,7 @@ struct Server {
     /// The least time between 2 request starts of an API server.
     interval: Option<Duration>,
     /// The earliest start of the next request.
-    next: Mutex<Instant>,
+    next: tokio::sync::Mutex<Instant>,
     /// The end of the wait after a 429.
     hold: Mutex<Option<Instant>>,
 }
@@ -160,7 +163,7 @@ impl Server {
             pools: Mutex::new(Vec::new()),
             interval: concurrency
                 .map(|c| Duration::from_secs(1) / u32::try_from(c).unwrap_or(u32::MAX)),
-            next: Mutex::new(Instant::now()),
+            next: tokio::sync::Mutex::new(Instant::now()),
             hold: Mutex::new(None),
         }
     }
@@ -209,29 +212,26 @@ impl Server {
         hold.filter(|h| *h > Instant::now())
     }
 
-    /// Waits for the end of the wait after a 429, then for the start time
-    /// of the request. The start time is reserved under the lock, and the
-    /// wait for it is outside the lock.
-    async fn ready(&self) {
-        loop {
-            if let Some(h) = self.held() {
-                tokio::time::sleep_until(h).await;
-                continue;
-            }
-            let Some(interval) = self.interval else {
-                return;
-            };
-            let start = {
-                let mut next = self.next.lock().expect("the lock is not poisoned");
-                let start = (*next).max(Instant::now());
-                *next = start + interval;
-                start
-            };
-            tokio::time::sleep_until(start).await;
-            if self.held().is_none() {
-                return;
-            }
+    async fn wait_for_hold(&self) {
+        while let Some(h) = self.held() {
+            tokio::time::sleep_until(h).await;
         }
+    }
+
+    /// Take one turn immediately before dispatch. A late wake shifts the
+    /// next start forward. A cancelled waiter leaves no reservation behind.
+    async fn ready(&self) {
+        let Some(interval) = self.interval else {
+            self.wait_for_hold().await;
+            return;
+        };
+        let mut next = self.next.lock().await;
+        if *next > Instant::now() {
+            tokio::time::sleep_until(*next).await;
+        }
+        // A 429 may arrive during connection setup or the pacing wait.
+        self.wait_for_hold().await;
+        *next = Instant::now() + interval;
     }
 
     /// Holds each request until `wait` from now.
@@ -756,14 +756,16 @@ impl HttpsTransport {
             .acquire()
             .await
             .expect("the semaphore is not closed");
-        console.server.ready().await;
+        console.server.wait_for_hold().await;
         let (mut sender, reused) = self.sender(console, false).await?;
         let retry = reused.then(|| clone_request(&request));
+        console.server.ready().await;
         let exchange = async {
             let response = match sender.send_request(request).await {
                 Ok(r) => r,
                 Err(_) if retry.is_some() => {
                     (sender, _) = self.sender(console, true).await?;
+                    console.server.ready().await;
                     sender
                         .send_request(retry.expect("the retry request is set"))
                         .await

@@ -15,7 +15,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::handler::{self, Request, Response, State};
 use crate::problem::problem;
@@ -35,40 +35,92 @@ const READ_PAGES: usize = 2 * MAX_RESPONSE_BYTES / PAGE;
 
 thread_local! {
     static ENCODING: std::cell::RefCell<Option<Encoding>> = const { std::cell::RefCell::new(None) };
-    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    static CANCEL: std::cell::RefCell<Option<Arc<Cancellation>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Checked between batch items and before encoding large responses.
+#[derive(Default)]
+struct Cancellation {
+    stopped: AtomicBool,
+    wake: Notify,
+}
+
+impl Cancellation {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
+/// Read-only work checks this flag only between complete engine operations.
+/// The shared producer and the worker's admission permit stay alive.
 pub(crate) fn cancelled() -> bool {
     CANCEL.with_borrow(|flag| {
         flag.as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            .is_some_and(|flag| flag.stopped.load(Ordering::Acquire))
     })
 }
 
-// Scoped to a blocking handler. Only read-only twin resources defer the
-// reservation. Writes reserve before the transaction can publish anything.
 struct Encoding {
     limits: Arc<Limits>,
     kind: Pool,
     pages: Option<OwnedSemaphorePermit>,
 }
 
-/// Obtain response space before allocating the first encoded byte. Direct
-/// calls to the handler have no HTTP page pool.
+/// A direct handler call has no HTTP response budget. Requests that already
+/// hold a complete reservation never need a second traversal.
+pub(crate) fn needs_size() -> bool {
+    #[cfg(test)]
+    if memory_tests::baseline() {
+        return false;
+    }
+    ENCODING.with_borrow(|state| state.as_ref().is_some_and(|s| s.pages.is_none()))
+}
+
 pub(crate) fn begin_encoding() -> Result<(), Response> {
+    reserve_encoding(MAX_RESPONSE_BYTES)
+}
+
+/// A REST lookup receipt contains a scenario name of at most 63 bytes, its
+/// revision number and fixed JSON fields. Its bounded buffer fits one page.
+pub(crate) fn begin_layer_response(lookup: bool) -> Result<(), Response> {
+    reserve_encoding(if lookup { PAGE } else { MAX_RESPONSE_BYTES })
+}
+
+/// Acquire all required pages at once. A blocked worker can leave the queue
+/// when its HTTP request disappears, without interrupting any shared build.
+pub(crate) fn reserve_encoding(bytes: usize) -> Result<(), Response> {
+    let stopped = || problem(503, "time_limit", "request cancelled".into()).response();
     ENCODING.with_borrow_mut(|current| {
         if let Some(state) = current
             && state.pages.is_none()
         {
             if cancelled() {
-                return Err(problem(503, "time_limit", "request cancelled".into()).response());
+                return Err(stopped());
             }
-            state.pages =
-                tokio::runtime::Handle::current().block_on(state.limits.reserve(state.kind))?;
+            let token = CANCEL.with_borrow(Clone::clone);
+            let take = state.limits.reserve_bytes(state.kind, bytes);
+            #[cfg(test)]
+            let start = Instant::now();
+            let held = tokio::runtime::Handle::current().block_on(async {
+                if let Some(token) = token {
+                    tokio::select! {
+                        biased;
+                        _ = token.wake.notified() => Err(stopped()),
+                        result = take => result,
+                    }
+                } else {
+                    take.await
+                }
+            })?;
+            #[cfg(test)]
+            memory_tests::reserved(
+                start.elapsed(),
+                held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits),
+            );
             if cancelled() {
-                return Err(problem(503, "time_limit", "request cancelled".into()).response());
+                return Err(stopped());
             }
+            state.pages = held;
         }
         Ok(())
     })
@@ -76,12 +128,12 @@ pub(crate) fn begin_encoding() -> Result<(), Response> {
 
 struct Running {
     abort: tokio::task::AbortHandle,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Cancellation>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancelled.stop();
         self.abort.abort();
     }
 }
@@ -193,6 +245,20 @@ fn work_pool(req: &Request, cold: bool) -> Pool {
     }
 }
 
+/// A layer add reserves its full response in the handler before the store
+/// can publish. The same endpoint also serves read-only receipt lookups.
+fn defer_reservation(req: &Request) -> bool {
+    let path = req.path.trim_end_matches('/');
+    (req.method == "GET"
+        && (matches!(path, "/v1" | "/v1/tables" | "/v1/claims" | "/v1/twins")
+            || path.starts_with("/v1/twins/")))
+        || (req.method == "POST"
+            && path
+                .strip_prefix("/v1/scenarios/")
+                .and_then(|v| v.strip_suffix("/layers"))
+                .is_some_and(rsim_contract::scenario::is_scenario_name))
+}
+
 /// The time limits of a server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
@@ -272,6 +338,22 @@ impl Limits {
     }
 
     async fn reserve(&self, kind: Pool) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        self.reserve_bytes(kind, MAX_RESPONSE_BYTES).await
+    }
+
+    async fn reserve_bytes(
+        &self,
+        kind: Pool,
+        bytes: usize,
+    ) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        if bytes > MAX_RESPONSE_BYTES {
+            return Err(problem(
+                503,
+                "resource_limit",
+                "response exceeds 64 MiB, narrow the request".into(),
+            )
+            .response());
+        }
         let sem = match kind {
             Pool::Queries => &self.query_pages,
             Pool::Reads => &self.read_pages,
@@ -279,7 +361,7 @@ impl Limits {
         };
         match tokio::time::timeout(
             self.wait,
-            Arc::clone(sem).acquire_many_owned((MAX_RESPONSE_BYTES / PAGE) as u32),
+            Arc::clone(sem).acquire_many_owned(bytes.div_ceil(PAGE).max(1) as u32),
         )
         .await
         {
@@ -313,7 +395,9 @@ fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
 }
 
 fn charged(mut r: Response, permit: Option<OwnedSemaphorePermit>) -> hyper::Response<Full<Bytes>> {
-    if permit.is_some() && r.body.len() > MAX_RESPONSE_BYTES {
+    if let Some(hold) = &permit
+        && (r.body.len() > MAX_RESPONSE_BYTES || r.body.len() > hold.num_permits() * PAGE)
+    {
         r = problem(
             503,
             "resource_limit",
@@ -326,8 +410,8 @@ fn charged(mut r: Response, permit: Option<OwnedSemaphorePermit>) -> hyper::Resp
         b = b.header(k, v);
     }
     let body = if let Some(mut hold) = permit {
-        if r.body.capacity() > MAX_RESPONSE_BYTES {
-            r.body.shrink_to_fit();
+        if r.body.capacity() > hold.num_permits() * PAGE {
+            r.body = r.body.into_boxed_slice().into_vec();
         }
         let pages = r.body.capacity().div_ceil(PAGE);
         // Hyper may retain an unsent slice after dropping the HTTP body.
@@ -485,13 +569,12 @@ async fn serve_one(
         body,
         peer: Some(peer),
     };
-    let kind = work_pool(&request, state.tools().cold_store());
+    let kind = work_pool(&request, state.models().cold_store());
     let permit = match limits.admit(kind).await {
         Ok(p) => p,
         Err(r) => return Ok(to_hyper(r)),
     };
-    let deferred = request.method == "GET"
-        && (request.path == "/v1/twins" || request.path.starts_with("/v1/twins/"));
+    let deferred = defer_reservation(&request);
     let reservation = if deferred {
         None
     } else {
@@ -501,7 +584,7 @@ async fn serve_one(
         }
     };
     let encoding = Arc::clone(&limits);
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(Cancellation::default());
     let flag = Arc::clone(&cancel);
     // A disconnect cannot release permits still in use by the worker.
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -1004,3 +1087,6 @@ mod response_tests {
         assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod memory_tests;

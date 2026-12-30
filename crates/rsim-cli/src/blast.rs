@@ -94,6 +94,25 @@ pub fn changes(
     after: &Answer,
     arena: &Arc<SetArena>,
 ) -> Result<(PacketSet, Vec<Change>), QueryError> {
+    let mut out = Vec::new();
+    let all = visit_changes(before, after, arena, |packets, b, a| {
+        out.push(Change {
+            packets,
+            before: b.clone(),
+            after: a.clone(),
+        });
+    })?;
+    Ok((all, out))
+}
+
+/// Preserve the exact intersection order and arena faults even after the
+/// caller has enough details. Borrow descriptions until the visitor keeps them.
+fn visit_changes(
+    before: &Answer,
+    after: &Answer,
+    arena: &Arc<SetArena>,
+    mut visit: impl FnMut(PacketSet, &Option<SummaryResultJson>, &Option<SummaryResultJson>),
+) -> Result<PacketSet, QueryError> {
     // On a reused arena the operation cache can answer the intersections
     // more cheaply than proving which regions have a single address.
     let fresh = arena.local_nodes() == 0;
@@ -139,16 +158,11 @@ pub fn changes(
         b.iter().map(|g| &g.2).filter(|p| !exact.contains_key(*p)),
         unmatched.iter().map(|g| &g.2),
     );
-    let mut out = Vec::new();
     for (kb, rb, sb) in &b {
         if let Some(&j) = exact.get(sb) {
             let (ka, ra, _) = &a[j];
             if kb != ka {
-                out.push(Change {
-                    packets: sb.clone(),
-                    before: rb.clone(),
-                    after: ra.clone(),
-                });
+                visit(sb.clone(), rb, ra);
             }
             continue;
         }
@@ -160,11 +174,7 @@ pub fn changes(
             let packets = sb.intersect(sa);
             if !packets.is_empty() {
                 let whole = packets == *sb;
-                out.push(Change {
-                    packets,
-                    before: rb.clone(),
-                    after: ra.clone(),
-                });
+                visit(packets, rb, ra);
                 if whole {
                     break;
                 }
@@ -173,8 +183,30 @@ pub fn changes(
     }
     match arena.fault() {
         Some(fault) => Err(QueryError::new(ErrorCode::Internal, fault.to_string())),
-        None => Ok((all, out)),
+        None => Ok(all),
     }
+}
+
+fn visible_changes(
+    before: &Answer,
+    after: &Answer,
+    arena: &Arc<SetArena>,
+    limit: usize,
+) -> Result<(PacketSet, Vec<ResultChange>, usize), QueryError> {
+    let mut first = Vec::new();
+    let mut total = 0;
+    let compared = visit_changes(before, after, arena, |packets, b, a| {
+        total += 1;
+        if first.len() < limit {
+            first.push(Change {
+                packets,
+                before: b.clone(),
+                after: a.clone(),
+            });
+        }
+    })?;
+    let (rows, _) = changes_json(&first, limit)?;
+    Ok((compared, rows, total))
 }
 
 /// The first `limit` changes as JSON, with the count of all changes.
@@ -285,6 +317,14 @@ fn side(b: &BranchBriefJson, at: Option<usize>) -> PathSide {
 /// their index in `after`, and then the removed paths in the order of
 /// their index in `before`.
 pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff {
+    limited_paths(before, after, usize::MAX)
+}
+
+fn limited_paths<'a>(
+    before: &'a AnswerBriefJson,
+    after: &'a AnswerBriefJson,
+    limit: usize,
+) -> PathDiff {
     type Sides<'a> = (Vec<Leg<'a>>, Vec<Leg<'a>>);
     let first = |b: &BranchBriefJson| b.steps.first().map(|s| s.function.clone());
     let mut groups: BTreeMap<Option<String>, Sides> = BTreeMap::new();
@@ -295,11 +335,52 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
         groups.entry(first(l.0)).or_default().1.push(l);
     }
     let value = |l: &Leg| json!([branch_value(l.0), reply_value(l.1)]);
-    let (mut changes, mut removed) = (Vec::new(), Vec::new());
+    // Pair within each group first. Keep only the lowest output positions,
+    // with removals after all changes and additions. A sweep needs counts only.
+    let mut counts = DiffCounts::default();
+    let mut visible = BTreeMap::new();
+    let mut serial = 0;
+    let mut keep = |removed: bool, leg: Leg<'a>, old: Option<Leg<'a>>| {
+        let rank = (removed, leg.0.index, serial);
+        serial += 1;
+        if limit > 0
+            && (visible.len() < limit || visible.last_key_value().is_some_and(|(k, _)| rank < *k))
+        {
+            if visible.len() == limit {
+                visible.pop_last();
+            }
+            visible.insert(rank, (leg, old));
+        }
+    };
     for (_, (mut b, mut a)) in groups {
         crate::diff::drop_equal(&mut b, &mut a, value);
         let n = b.len().min(a.len());
-        for ((x, rx), (y, ry)) in b.iter().zip(&a) {
+        counts.changed += n;
+        counts.added += a.len() - n;
+        counts.removed += b.len() - n;
+        for (i, &leg) in a.iter().enumerate() {
+            keep(false, leg, b.get(i).copied());
+        }
+        for &leg in &b[n..] {
+            keep(true, leg, None);
+        }
+    }
+    let changes = visible
+        .into_iter()
+        .map(|((removed, _, _), ((y, ry), old))| {
+            let Some((x, rx)) = old else {
+                return PathChange {
+                    change: if removed {
+                        RowChange::Removed
+                    } else {
+                        RowChange::Added
+                    },
+                    path: side(y, None),
+                    before: None,
+                    first_step: None,
+                    reply_changed: false,
+                };
+            };
             let step = (0..x.steps.len().max(y.steps.len())).find(|&i| {
                 match (x.steps.get(i), y.steps.get(i)) {
                     (Some(p), Some(q)) => {
@@ -309,35 +390,15 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
                     _ => true,
                 }
             });
-            changes.push(PathChange {
+            PathChange {
                 change: RowChange::Changed,
                 path: side(y, step),
                 before: Some(side(x, step)),
                 first_step: step,
-                reply_changed: reply_value(*rx) != reply_value(*ry),
-            });
-        }
-        let one = |change, b: &BranchBriefJson| PathChange {
-            change,
-            path: side(b, None),
-            before: None,
-            first_step: None,
-            reply_changed: false,
-        };
-        changes.extend(a[n..].iter().map(|l| one(RowChange::Added, l.0)));
-        removed.extend(b[n..].iter().map(|l| one(RowChange::Removed, l.0)));
-    }
-    changes.sort_by_key(|c| c.path.index);
-    removed.sort_by_key(|c| c.path.index);
-    changes.extend(removed);
-    let mut counts = DiffCounts::default();
-    for c in &changes {
-        match c.change {
-            RowChange::Added => counts.added += 1,
-            RowChange::Removed => counts.removed += 1,
-            RowChange::Changed => counts.changed += 1,
-        }
-    }
+                reply_changed: reply_value(rx) != reply_value(ry),
+            }
+        })
+        .collect();
     PathDiff {
         incomplete: crate::diff::coverage([before, after].map(|a| {
             (
@@ -1290,8 +1351,8 @@ pub fn radius(
     let before = commands::run_set(input, against)?;
     let after = commands::run_set(input, twin)?;
     let shared_arena = arena(twin);
-    let (compared, changed) = changes(&before, &after, &shared_arena)?;
-    let (changed, changed_total) = changes_json(&changed, limit)?;
+    let (compared, changed, changed_total) =
+        visible_changes(&before, &after, &shared_arena, limit)?;
     let mut incomplete = Vec::new();
     let (causes, causes_total) = match causes(&before, &after, &shared_arena, limit) {
         Ok(rows) => rows,
@@ -1305,8 +1366,7 @@ pub fn radius(
         return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
     }
     let symmetry = symmetry(&before, &after, limit);
-    let mut paths = path_diff(&brief(&before)?, &brief(&after)?);
-    paths.paths.truncate(limit);
+    let paths = limited_paths(&brief(&before)?, &brief(&after)?, limit);
     incomplete.extend_from_slice(&paths.incomplete);
     incomplete.extend_from_slice(&symmetry.incomplete);
     Ok(BlastRadiusOut {
@@ -1766,9 +1826,8 @@ pub fn sweep_with_cap(
             .with(failures, base, sweep.as_ref())
             .and_then(|member| {
                 let after = commands::run_set(input, &member)?;
-                let (_, changed) = changes(&answer, &after, &arena(&member))?;
-                let (changed, total) = changes_json(&changed, limit)?;
-                let mut paths = path_diff(&lines, &brief(&after)?);
+                let (_, changed, total) = visible_changes(&answer, &after, &arena(&member), limit)?;
+                let mut paths = limited_paths(&lines, &brief(&after)?, 0);
                 if let Some(changes) = forwarding(&answer, &after, &member)? {
                     row.forwarding = changes;
                 } else {
@@ -2827,3 +2886,6 @@ mod tests {
         assert!(result.members[0].detail.is_some());
     }
 }
+
+#[cfg(test)]
+mod visibility;

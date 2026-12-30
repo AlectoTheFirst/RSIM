@@ -6,6 +6,7 @@
 
 pub mod file;
 pub mod folder;
+pub mod history;
 pub mod layers;
 pub mod spec;
 pub mod store;

@@ -1,4 +1,6 @@
 mod payload;
+#[cfg(all(test, feature = "vyos"))]
+mod peer_capture;
 
 use payload::{Budget, Pending, QUEUE_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     Capture, Classified, Device, Due, Inventory, Schedule, Scheduler, Source, Timeouts, TrustStore,
-    Vendor, classify::classify_with_reader,
+    Vendor, classify::classify_owned,
 };
 
 /// The time in milliseconds since the Unix epoch.
@@ -752,16 +754,20 @@ async fn process_stage(
             budget.ready().await;
             let dev_id = capture.value.device.id.clone();
             let c = tokio::task::spawn_blocking(move || {
-                let (capture, _credits) = capture.open(&store)?;
+                let (capture, mut staged, _credits) = capture.into_parts();
                 let prev = state.get(&capture.device.id);
                 let old = |h: &Hash| store.read_blob(h).map(Some);
-                classify_with_reader(
+                classify_owned(
                     store.keys(),
-                    &capture,
+                    capture,
                     prev,
                     attempt.forced,
                     &old,
                     &mut |_, bytes| store.put_blob(bytes).map(|_| ()),
+                    |resident| match &mut staged {
+                        Some(file) => file.read(&store),
+                        None => Ok(resident),
+                    },
                 )
             })
             .await;
@@ -883,7 +889,7 @@ fn store_stage(
     }
     let mut results = BTreeMap::new();
     while let Some((c, attempt)) = rx.blocking_recv() {
-        let (c, _credits) = c?.open(store)?;
+        let (c, mut staged, _credits) = c?.into_parts();
         let unexpected =
             || StoreError::Invalid(format!("unexpected collection result for {}", c.device.id));
         if expected.get(&c.device.id) != Some(&attempt.forced) {
@@ -920,7 +926,7 @@ fn store_stage(
             Vendor::Vyos | Vendor::Nxos | Vendor::Iosxe | Vendor::Iosxr
         )
         .then_some(c.device.capture_bgp);
-        cycle.add_with_bgp(
+        cycle.add_with_bgp_batches(
             DeviceUpdate {
                 device: c.device.id.clone(),
                 vendor: c.device.vendor.name().to_string(),
@@ -933,6 +939,16 @@ fn store_stage(
                 ha: ha_of(&c.device.id),
             },
             capture_bgp,
+            || {
+                let Some(file) = &mut staged else {
+                    return Ok(None);
+                };
+                let bytes = file.read(store)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(serde_json::from_slice(&bytes)?))
+            },
         )?;
         slot.insert(DeviceResult {
             device: c.device,

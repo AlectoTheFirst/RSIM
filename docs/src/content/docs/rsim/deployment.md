@@ -46,6 +46,32 @@ The Helm chart `deploy/helm/rsim` installs one instance. It creates one pod with
 
 For routers outside the pod's network, configure [SSH jump hosts](/RSIM/rsim/remote-collection/) in Inventory. Set [snapshot retention](/RSIM/rsim/snapshot-management/#snapshot-retention) in the same inventory.
 
+### Keep both images on one release
+
+For GitOps, select the API and collector together from a trusted GitHub release. Check out its tag in the source repository and run the following commands there. The GitHub CLI downloads the chart, the two image digests in `release.json` and the checksums. The Python script checks the assets against each other and the tagged commit and tree. The checksums alone cannot establish who published the release.
+
+```sh
+set -eu
+tag=$(git describe --tags --exact-match HEAD)
+assets=$(mktemp -d)
+selected="$assets/selected.json"
+gh release download "$tag" --repo AlectoTheFirst/RSIM --dir "$assets" \
+  --pattern 'rsim-*.tgz' --pattern release.json --pattern SHA256SUMS
+python3 deploy/helm/release_pair.py select --tag "$tag" \
+  --repository AlectoTheFirst/RSIM --assets "$assets" --output "$selected"
+helm template rsim "$assets/rsim-${tag#v}.tgz" -n rsim \
+  --set secrets.existingSecret=rsim-db --set collector.enabled=true \
+  --set-string 'api.publicOrigins[0]=http://localhost:8787' -f "$selected"
+```
+
+Render with your instance settings and the selected file last. Keep the chart archive and the complete selected values file together in one GitOps revision. Avoid any other image overrides. If an asset is missing or validation fails, keep the current revision. A retry of the release workflow accepts only identical assets.
+
+During rollout, first compare the desired Deployment's `rsim.dev/revision` and `rsim.dev/tree` pod annotations with the selected source. Check the API and collector image digests on the running pod. For a seeded demo, check that the `seed` init container ran the selected collector image. Then check pod readiness and `GET /readyz`. To roll back, restore the previous GitOps revision with its chart and both pins and repeat these checks.
+
+### Install with legacy image tags
+
+For older releases without a release record, the two registry tags update separately. An interrupted publication can leave only one image available or a consumer can read tags from different releases. Keep a working pair until both tags are verified. If you expect a release record and it is missing, stop the promotion.
+
 For a new store, use a checkout of the release that matches the images. The example uses `v0.1.28` and the release name `rsim`. The published images run on Linux AMD64. The cluster needs storage for the snapshot and database volumes.
 
 Create a file at `$HOME/rsim-db.env` outside the repository. Set `postgres-password` to the output of `openssl rand -hex 16` and `secret-key` to the output of `openssl rand -hex 32`. Use one `key=value` per line. Keep the file and both [snapshot keys](#snapshot-keys) out of Helm values.

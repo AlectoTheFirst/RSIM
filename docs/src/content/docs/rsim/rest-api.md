@@ -138,6 +138,16 @@ For a topology view, use singular query keys and comma-separated lists, as in `G
 
 Repeat `around` to see several neighbourhoods together. For example, `?around=leaf1&around=leaf2&hops=1` selects both leaves and every device within one physical hop of either. The graph includes links between the two neighbourhoods. A `device` filter further restricts the result.
 
+### Read site labels
+
+To read current site assignments, use `rsim.inventory.read` and `rsim.twin.tables` with access to the `devices` table. Each response gives the inventory `version` as a decimal string. Keep it separate from the twin ID. Pass the same version on later requests and restart the lookup after HTTP 409.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/inventory/site-names?q=lab` | Up to 50 assigned names in natural order with available site labels. The prefix also matches display names, countries, country codes and metros. When `more` is true, send the number already read as `offset` and include `version`. |
+| `GET /v1/inventory/site-members?site=lab` | Device names and the total. Above 300 members, `devices` is empty and `total` still gives the full count. |
+| `GET /v1/inventory/device-sites?device=leaf1&device=leaf2` | Current assignments for up to 64 requested names. A device without a site has no entry. |
+
 ### Check the evidence
 
 Read `config_collected_at` and `failed_sections` in the `devices` table before relying on retained configuration. A fresh section can still be unreadable. The MCP tool `list_devices` marks such sections as `unread`. These records omit collector and parser messages.
@@ -175,6 +185,36 @@ The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impac
 A draft is a private scenario of one user with the name `d-<16 hex digits>`. A user has a maximum of 8 drafts, and a draft stays for 24 hours after its last use. `POST /v1/drafts/<draft>/promote` changes the draft into a named scenario.
 
 Use [Create a scenario](/RSIM/rsim/api-reference/operations/createscenario/) for a shared change or [Create a draft](/RSIM/rsim/api-reference/operations/createdraft/) for private edits. The [what-if guide](/RSIM/rsim/what-if/) covers layers, revision history and guardrail suites.
+
+### Confirm a layer save
+
+Send a unique `Idempotency-Key` header with each new layer on
+`POST /v1/scenarios/{scenario}/layers`. A successful add returns HTTP 201
+with the scenario. If the connection closes or the response is too large,
+you can check whether the server saved the change. Send the same header
+and path with the original layer inside `receipt_for`. For example, to
+check a layer that took down a link, send this body.
+
+```json
+{"receipt_for":{"edits":[{"kind":"state","text":"link-down r1:eth0"}]}}
+```
+
+This request only checks for a saved layer. A match returns HTTP 201
+with the original `Location` and a receipt such as the following.
+
+```json
+{"rsim_json":2,"kind":"layer_receipt","scenario":"failover","revision":"r2"}
+```
+
+HTTP 409 `layer_conflict` can mean the server has no record of that key.
+A missing key header or a different layer under the same key returns
+HTTP 422. Renaming a scenario clears its keys. If you cannot confirm a
+save, check the scenario history before adding the layer again.
+
+For layer adds, changes and removals without a key, the server checks
+the response size before saving. A lost connection can still leave the
+outcome uncertain. Draft layers and edits to existing layers have no
+receipt lookup.
 
 ### GitHub sources
 

@@ -1,6 +1,7 @@
 //! A sweep borrows a single store base and its runtime evidence. Only the
 //! enabled, ordered prefix and its exact labels can supply source images.
 use super::*;
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
@@ -120,7 +121,7 @@ pub(super) struct Sources {
 }
 
 impl Saved {
-    fn new(mut state: Sources, inputs: &mut [Input], original: usize) -> Self {
+    fn new(mut state: Sources, inputs: &mut [Cow<'_, Input>], original: usize) -> Self {
         let mut edits = BTreeMap::new();
         let mut parsed = Candidates::new();
         let mut tables = NxosTables::default();
@@ -128,7 +129,7 @@ impl Saved {
             for &index in &state.positions[device] {
                 if index < original
                     && !edits.contains_key(device)
-                    && let Some((bytes, file)) = config_of(&mut inputs[index], device)
+                    && let Some((bytes, file)) = config_of(inputs[index].to_mut(), device)
                 {
                     edits.insert(device.clone(), (bytes.clone(), file.clone()));
                 }
@@ -143,25 +144,28 @@ impl Saved {
         Self {
             state,
             edits,
-            added: inputs[original..].to_vec(),
+            added: inputs[original..]
+                .iter()
+                .map(|i| i.as_ref().clone())
+                .collect(),
         }
     }
 
-    fn restore(&self, inputs: &mut Vec<Input>) {
+    fn restore(&self, inputs: &mut Vec<Cow<'_, Input>>) {
         for (device, (bytes, file)) in &self.edits {
             for &index in &self.state.positions[device] {
-                if let Some((config, name)) = config_of(&mut inputs[index], device) {
+                if let Some((config, name)) = config_of(inputs[index].to_mut(), device) {
                     config.clone_from(bytes);
                     name.clone_from(file);
                 }
             }
         }
-        inputs.extend_from_slice(&self.added);
+        inputs.extend(self.added.iter().cloned().map(Cow::Owned));
     }
 }
 
 pub(super) fn sources(
-    inputs: &mut Vec<Input>,
+    inputs: &mut Vec<Cow<'_, Input>>,
     base: &BaseParts,
     hashes: &SectionHashes,
     layers: &[Layer],
@@ -197,7 +201,7 @@ pub(super) fn sources(
 }
 
 fn prepare(
-    inputs: &mut Vec<Input>,
+    inputs: &mut Vec<Cow<'_, Input>>,
     base: &BaseParts,
     hashes: &SectionHashes,
     layers: &[Layer],
@@ -249,7 +253,7 @@ fn prepare(
                 .entry(device.to_owned())
                 .or_default()
                 .push(inputs.len());
-            inputs.push(input);
+            inputs.push(Cow::Owned(input));
             topo.vendors.insert(device.to_string(), vendor.clone());
             added_devices.insert(device.to_string());
         }
@@ -439,7 +443,7 @@ fn prepare(
             crate::source::stacked_map(&stack.file, files, &roots),
         );
         for &index in &positions[device] {
-            if let Some((config, file)) = config_of(&mut inputs[index], device) {
+            if let Some((config, file)) = config_of(inputs[index].to_mut(), device) {
                 config.clone_from(&stack.current);
                 *file = last.clone();
             }

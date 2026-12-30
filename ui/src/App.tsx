@@ -192,8 +192,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
    * Sets the active session. A session of another scenario selects the
    * suites that the scenario declares, when it declares any.
    */
-  function applySession(s: WhatIfSession | null) {
+  function applySession(s: WhatIfSession | null, from?: WhatIfSession | null) {
     const prev = sessionRef.current;
+    // A delayed add must not replace a newer edit or another session. A label refresh keeps the layers.
+    if (from !== undefined && from?.scenario.layers !== prev?.scenario.layers) return;
     if (s?.scenario.twin.id !== prev?.scenario.twin.id || (s && requestedMode !== "scenario")) invalidateQuery();
     if (s && (s.kind !== prev?.kind || s.scenario.scenario !== prev?.scenario.scenario)) {
       setWhatIfSuites([...(s.scenario.suites ?? [])]);
@@ -463,8 +465,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
    * problem.
    */
   const onWhatIfEdit = canWhatIfRead && !stale
-    ? (title: string | null, edits: EditIn[]) =>
-        addLayerNoted(sessionRef.current, canWhatIfWrite, isSnapshot(usable) ? usable : null, { title, enabled: true, edits }, applySession)
+    ? (title: string | null, edits: EditIn[]) => {
+        const session = sessionRef.current;
+        return addLayerNoted(session, canWhatIfWrite, isSnapshot(usable) ? usable : null, { title, enabled: true, edits }, (next) => applySession(next, session));
+      }
     : undefined;
 
   const openScenario = (kind: "draft" | "named", name: string) => {

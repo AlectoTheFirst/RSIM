@@ -71,37 +71,64 @@ impl Rows {
         store: &Store,
         device: &str,
         tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>>,
+        mut next: impl FnMut() -> Result<Option<Vec<Row>>, StoreError>,
     ) -> Result<(), StoreError> {
+        let before = self.resident;
+        let staged = self.stage(store, tables, &mut next);
+        match staged {
+            Ok(parts) => {
+                self.devices.insert(device.into(), parts);
+                Ok(())
+            }
+            Err(error) => {
+                self.resident = before;
+                Err(error)
+            }
+        }
+    }
+
+    fn stage(
+        &mut self,
+        store: &Store,
+        tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>>,
+        next: &mut impl FnMut() -> Result<Option<Vec<Row>>, StoreError>,
+    ) -> Result<BTreeMap<String, Vec<Part>>, StoreError> {
         let mut staged = BTreeMap::new();
         for (name, sections) in tables {
+            let schema = crate::table(&name)
+                .ok_or_else(|| StoreError::Invalid("unknown table in device update".into()))?;
             let mut parts = Vec::new();
             for (blob, rows) in sections {
                 let mut offset = 0;
-                let mut rows = rows.into_iter().peekable();
-                while rows.peek().is_some() {
-                    let mut group = Vec::new();
-                    let mut bytes = 0;
-                    while let Some(row) =
-                        rows.next_if(|row| bytes == 0 || bytes + row_bytes(row) <= BATCH)
-                    {
-                        bytes += row_bytes(&row);
-                        group.push(row);
+                let mut batch = Some(rows);
+                while let Some(rows) = batch {
+                    schema.check(&rows)?;
+                    let mut rows = rows.into_iter().peekable();
+                    while rows.peek().is_some() {
+                        let mut group = Vec::new();
+                        let mut bytes = 0;
+                        while let Some(row) =
+                            rows.next_if(|row| bytes == 0 || bytes + row_bytes(row) <= BATCH)
+                        {
+                            bytes += row_bytes(&row);
+                            group.push(row);
+                        }
+                        bytes += (group.capacity() - group.len()) * std::mem::size_of::<Row>();
+                        let count = group.len() as u64;
+                        parts.push(Part {
+                            blob: blob.to_string(),
+                            offset,
+                            count,
+                            data: self.stash(store, group, bytes)?,
+                        });
+                        offset += count;
                     }
-                    bytes += (group.capacity() - group.len()) * std::mem::size_of::<Row>();
-                    let count = group.len() as u64;
-                    parts.push(Part {
-                        blob: blob.to_string(),
-                        offset,
-                        count,
-                        data: self.stash(store, group, bytes)?,
-                    });
-                    offset += count;
+                    batch = next()?;
                 }
             }
             staged.insert(name, parts);
         }
-        self.devices.insert(device.into(), staged);
-        Ok(())
+        Ok(staged)
     }
 
     pub(super) fn write(

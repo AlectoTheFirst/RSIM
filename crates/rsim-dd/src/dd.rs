@@ -7,6 +7,13 @@ use crate::error::DdError;
 use crate::hash::Map;
 use crate::unique::{Probe, Unique, node_hash};
 
+/// Temporary translation of non-base nodes for one pair of locked arenas.
+#[derive(Default)]
+pub(crate) struct Imports {
+    done: Map<u32, Edge>,
+    stack: Vec<u32>,
+}
+
 /// The level of the terminal node: below each variable level.
 pub(crate) const TERMINAL_LEVEL: u32 = u32::MAX;
 /// The level of a free slot that [`Dd::collect`] swept. No edge points to it.
@@ -964,7 +971,12 @@ impl Dd {
     /// The function of `e` in the arena `from`, made in this arena. The two
     /// arenas must have the same number of levels. A node of a frozen arena
     /// that both arenas read stays as it is.
-    pub fn import(&mut self, from: &Dd, e: Edge) -> Result<Edge, DdError> {
+    pub(crate) fn import(
+        &mut self,
+        from: &Dd,
+        e: Edge,
+        imports: &mut Imports,
+    ) -> Result<Edge, DdError> {
         from.check_edges(&[e])?;
         if from.levels != self.levels {
             return Err(broken("the two arenas have different numbers of levels"));
@@ -973,20 +985,22 @@ impl Dd {
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => from.offset,
             _ => 1,
         };
-        let mut done: Map<u32, Edge> = Map::default();
-        let mut stack = vec![e.index()];
+        let Imports { done, stack } = imports;
+        stack.clear();
+        stack.push(e.index());
         while let Some(&i) = stack.last() {
             if i < shared || done.contains_key(&i) {
                 stack.pop();
                 continue;
             }
             let n = from.node(i);
-            let pending: Vec<u32> = [n.lo.index(), n.hi.index()]
-                .into_iter()
-                .filter(|c| *c >= shared && !done.contains_key(c))
-                .collect();
-            if !pending.is_empty() {
-                stack.extend(pending);
+            let depth = stack.len();
+            for c in [n.lo.index(), n.hi.index()] {
+                if c >= shared && !done.contains_key(&c) {
+                    stack.push(c)
+                }
+            }
+            if stack.len() != depth {
                 continue;
             }
             stack.pop();
@@ -2307,5 +2321,25 @@ mod boundaries {
         assert!(!far_above(high - 16, high));
         assert!(far_above(high - 17, high));
         assert!(!far_above(high, high - 1));
+    }
+}
+
+#[cfg(test)]
+mod import_work {
+    use super::*;
+    #[test]
+    fn nonadjacent_complemented_roots_reuse_translated_nodes() {
+        let mut source = Dd::new(128);
+        let mut targets = Dd::new(128);
+        let a = source
+            .literals(&(8..88).map(|i| (i, true)).collect::<Vec<_>>())
+            .unwrap();
+        let b = source.mk_node(1, a, Edge::FALSE).unwrap();
+        let mut saved = Imports::default();
+        for (root, unique) in [(a, 80), (b, 81), (a.not(), 81), (b, 81)] {
+            targets.import(&source, root, &mut saved).unwrap();
+            assert_eq!(saved.done.len(), unique);
+            assert!(saved.stack.is_empty());
+        }
     }
 }

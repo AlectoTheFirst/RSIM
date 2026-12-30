@@ -99,8 +99,8 @@ fn gap(kind: Kind, detail: &'static str, spans: &[SourceSpan]) -> Issue {
 }
 
 impl Network {
-    pub(crate) fn read(
-        inputs: &[Input],
+    pub(crate) fn read<'a>(
+        inputs: impl IntoIterator<Item = &'a Input>,
         patches: &BTreeMap<String, LineMap>,
         base: Option<&Self>,
         counts: &mut Counts,

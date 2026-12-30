@@ -4537,6 +4537,34 @@
         ],
         "type": "object"
       },
+      "LayerReceipt": {
+        "description": "The scenario name and original revision of a saved layer.",
+        "properties": {
+          "kind": {
+            "const": "layer_receipt",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "scenario",
+          "revision"
+        ],
+        "title": "LayerReceipt",
+        "type": "object"
+      },
       "LineRangeJson": {
         "description": "Line range",
         "properties": {
@@ -5811,6 +5839,20 @@
           "code",
           "detail"
         ],
+        "type": "object"
+      },
+      "ReceiptLookup": {
+        "additionalProperties": false,
+        "description": "Look up a previous add using its original Idempotency-Key. This body\ncannot create a layer, even on a server that only accepts LayerIn.",
+        "properties": {
+          "receipt_for": {
+            "$ref": "#/components/schemas/LayerIn"
+          }
+        },
+        "required": [
+          "receipt_for"
+        ],
+        "title": "ReceiptLookup",
         "type": "object"
       },
       "ReplyBriefJson": {
@@ -8191,7 +8233,48 @@
             ]
           }
         },
-        "title": "Site",
+        "type": "object"
+      },
+      "SiteAssignment": {
+        "description": "The current site of one inventory device.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "site": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "site"
+        ],
+        "type": "object"
+      },
+      "SiteAssignments": {
+        "description": "Matching inventory devices. Sites over the map limit return only the count.",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/SiteAssignment"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "total",
+          "devices"
+        ],
+        "title": "SiteAssignments",
         "type": "object"
       },
       "SiteImportOut": {
@@ -8206,6 +8289,38 @@
           "device"
         ],
         "title": "SiteImportOut",
+        "type": "object"
+      },
+      "SiteNames": {
+        "description": "Assigned site names in natural order, with the available labels.",
+        "properties": {
+          "more": {
+            "type": "boolean"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sites": {
+            "items": {
+              "$ref": "#/components/schemas/Site"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Decimal inventory version, independent of the selected snapshot.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "names",
+          "sites",
+          "more"
+        ],
+        "title": "SiteNames",
         "type": "object"
       },
       "SitesOut": {
@@ -13694,6 +13809,73 @@
         "summary": "Put credential"
       }
     },
+    "/v1/inventory/device-sites": {
+      "get": {
+        "operationId": "deviceSites",
+        "parameters": [
+          {
+            "description": "Inventory device name. Repeat for up to 64 names.",
+            "in": "query",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          {
+            "description": "Inventory version returned by the first request",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteAssignments"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          }
+        ],
+        "summary": "Read the site labels of selected devices"
+      }
+    },
     "/v1/inventory/devices": {
       "get": {
         "operationId": "listDevices",
@@ -14766,6 +14948,139 @@
         "summary": "Secret key"
       }
     },
+    "/v1/inventory/site-members": {
+      "get": {
+        "operationId": "siteMembers",
+        "parameters": [
+          {
+            "description": "Exact site name",
+            "in": "query",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inventory version returned by the first request",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteAssignments"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          }
+        ],
+        "summary": "Count site members and list them for sites of up to 300 devices"
+      }
+    },
+    "/v1/inventory/site-names": {
+      "get": {
+        "operationId": "siteNames",
+        "parameters": [
+          {
+            "description": "Text at the start of a name, country, country code or metro",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of matching names to skip. Each page holds up to 50. Supply version after the first page.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inventory version returned by the first request",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteNames"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read",
+              "rsim.twin.tables"
+            ]
+          }
+        ],
+        "summary": "Find assigned sites by name, display name, country or metro"
+      }
+    },
     "/v1/inventory/sites": {
       "get": {
         "operationId": "listSites",
@@ -15493,7 +15808,7 @@
             }
           },
           {
-            "description": "Idempotency key",
+            "description": "Unique key for one add. Required for receipt_for.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -15506,7 +15821,14 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LayerIn"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/LayerIn"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ReceiptLookup"
+                  }
+                ]
               }
             }
           },
@@ -15517,7 +15839,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ScenarioOut"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ScenarioOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LayerReceipt"
+                    }
+                  ]
                 }
               }
             },
@@ -15546,7 +15875,7 @@
             ]
           }
         ],
-        "summary": "New layer"
+        "summary": "Add a layer or look up a saved layer"
       }
     },
     "/v1/scenarios/{scenario}/layers/{n}": {
