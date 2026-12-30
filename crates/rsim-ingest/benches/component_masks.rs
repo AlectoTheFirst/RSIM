@@ -74,10 +74,13 @@ fn main() {
                         "prefixes={prefixes} processes={processes} sample={sample} shared={shared} {cost}"
                     );
                     assert!(tables.iter().all(|(t, _)| t.routes.len() == prefixes + 3));
-                    if let Some(expected) = &reference {
+                    if let Some((expected, retained)) = &reference {
                         assert!(expected == &tables);
+                        if count {
+                            assert_eq!(*retained, held, "different storage for the same masks");
+                        }
                     } else {
-                        reference = Some(tables);
+                        reference = Some((tables, held));
                     }
                 }
             }

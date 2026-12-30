@@ -200,21 +200,24 @@ impl IgpTable {
             })
             .collect();
         let mut all = self.cands.clone();
-        self.routes.clear();
+        let mut isolated = Vec::new();
         for q in bgp {
-            let placeholder = Route::unknown(BGP, format!("bgp route {q}"), Vec::new());
+            let mut reason = format!("bgp route {q}");
             if direct && !self.plain.contains_key(&q) {
-                self.routes.insert(q, placeholder);
+                reason.shrink_to_fit();
+                isolated.push((q, Route::unknown(BGP, reason, Vec::new())));
             } else {
-                all.push(Candidate::new(q, self.bgp_distance, placeholder));
+                all.push(Candidate::new(
+                    q,
+                    self.bgp_distance,
+                    Route::unknown(BGP, reason, Vec::new()),
+                ));
             }
         }
         let masked = rsim_routing::install_with_profile(all, self.through_default, self.platform);
-        if self.routes.is_empty() {
-            self.routes = masked.entries().into_iter().collect();
-        } else {
-            self.routes.extend(masked.entries());
-        }
+        // Bulk construction packs the sorted prefixes. Incremental insertion
+        // would leave partially filled tree nodes in every retained VRF.
+        self.routes = masked.entries().into_iter().chain(isolated).collect();
     }
 
     /// Longest forwarding match, before BGP next-hop policy. An unresolved
