@@ -78,11 +78,11 @@ impl Regions {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rsim_core::{FieldValue, SetArena};
-
     #[test]
     fn exact_addresses_only_exclude_provably_disjoint_packets() {
+        use super::*;
+        use rsim_core::{FieldValue, SetArena};
+
         let arena = SetArena::standalone();
         let packet = |i, port| {
             let mut h = rsim_topologies::udp(&format!("192.0.2.{i}"), port, "198.51.100.1", 53);
