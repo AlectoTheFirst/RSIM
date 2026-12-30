@@ -39,6 +39,18 @@ function text(v: unknown): string | null {
 
 type QueryAnswer = PathBriefOut | SetBriefOut | PathAnswer | SetAnswer;
 
+/** Counts apply to the whole listing, before selecting a branch. */
+export function pathListing({ answer }: QueryAnswer, drawing: { kind: string }, branch: number | null) {
+  const listed = answer.branches.length;
+  const cut = answer.branches_cut;
+  const partial = drawing.kind === "path_drawing_partial" || !!cut || !!answer.branches_overflow;
+  const known = cut && !answer.branches_overflow && Number.isSafeInteger(cut.total) && cut.total > listed;
+  const count = known ? `${listed} of ${cut.total} paths listed` : `${listed} paths listed. Total not known`;
+  const omitted = branch !== null && !answer.branches.some((b) => b.index === branch);
+  const label = branch === null ? (partial ? "Listed paths" : "All paths") : `Forward path ${branch + 1}`;
+  return { label, notice: partial ? count : null, omitted: omitted ? `${label} is outside the path list` : null };
+}
+
 /** The paths of a query, with their original branch indices. */
 export function pathsOf(out: QueryAnswer, branch: number | null = null): MapPath[] {
   const q = out.query as Record<string, unknown>;

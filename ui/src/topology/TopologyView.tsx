@@ -16,7 +16,7 @@ import { LAYERS, PROTOCOLS, type Layer, type PathEndpoint, type OutsideNeighbour
 import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
-import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathsOf, queryText, withPeers } from "./paths";
+import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathListing, pathsOf, queryText, withPeers } from "./paths";
 import { type Scope, collapseScope, enrichment, expandScope, outsideScope, resolveScope, routingLayers, scopeApi, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
 import { type MapIndex, indexLayout } from "./view";
 import type { EditIn, TopologyOverlay } from "../whatif/model";
@@ -98,7 +98,7 @@ export function TopologyView(props: TopologyProps) {
   const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(canReadInventory ? undefined : null);
   const [siteRecords, setSiteRecords] = useState<ReadonlyMap<string, Site>>(new Map());
   const [inventoryProblem, setInventoryProblem] = useState<string | null>(null);
-  const [paths, setPaths] = useState<{ key: string; list: MapPath[]; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
+  const [paths, setPaths] = useState<{ key: string; list: MapPath[]; listing: ReturnType<typeof pathListing> | null; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
     null,
   );
   const [shown, setShown] = useState<Shown | null>(null);
@@ -164,15 +164,16 @@ export function TopologyView(props: TopologyProps) {
       .then(({ trace, drawing }) => {
         if (signal.aborted) return;
         if (trace !== props.trace) props.onTrace?.(trace);
-        setPaths({ key: pathKey, list: withPeers(pathsOf(trace.out, branch), drawing), text: queryText(trace.out), overlay: overlayOf(drawing), problem: null });
+        setPaths({ key: pathKey, listing: pathListing(trace.out, drawing, branch), list: withPeers(pathsOf(trace.out, branch), drawing), text: queryText(trace.out), overlay: overlayOf(drawing), problem: null });
       })
       .catch((e: unknown) => {
-        if (!signal.aborted) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });
+        if (!signal.aborted) setPaths({ key: pathKey, list: [], listing: null, text: "", overlay: new Map(), problem: problemText(e) });
       });
     return () => controller.abort();
   }, [pathKey, pathsTry]);
 
   const pathsNow = paths && paths.key === pathKey ? paths : null;
+  const listing = pathsNow?.listing;
   const pathList = pathsNow ? pathsNow.list : null;
   const readProblem = !twin ? (props.problem ?? null)
     : scope.kind === "paths" ? pathsNow?.problem ?? null
@@ -283,7 +284,7 @@ export function TopologyView(props: TopologyProps) {
   const noTunnel = single && shownLayer === "overlay" && !pathsNow?.overlay.has(single.index);
   const chips = (
     <>
-      {qid && pathsNow?.text ? <Chip column={branch === null ? "All paths" : `Forward path ${branch + 1}`} value={pathsNow.text} onRemove={() => props.navigate(withoutQuery(props.search))} /> : null}
+      {qid && pathsNow?.text && listing ? <Chip column={listing.label} value={pathsNow.text} onRemove={() => props.navigate(withoutQuery(props.search))} /> : null}
       {scope.kind === "device" ? <Chip column="device" value={scope.device} onRemove={() => setScope(wide)} /> : null}
       {scope.kind === "site" ? <Chip column="site" value={scope.site} onRemove={() => setScope(wide)} /> : null}
       {scope.kind === "device" || scope.kind === "paths"
@@ -384,7 +385,7 @@ export function TopologyView(props: TopologyProps) {
   } else if (current.state === "none") {
     body = (
       <div class="map-state">
-        <Empty>no device</Empty>
+        <Empty>{listing?.omitted ?? "no device"}</Empty>
       </div>
     );
   } else if (current.state === "problem") {
@@ -441,6 +442,12 @@ export function TopologyView(props: TopologyProps) {
   return (
     <>
       <PageHead tabs={controls} actions={exportMenu} />
+      {(listing?.notice || (listing?.omitted && current?.state !== "none")) && (
+        <div class="route-context t-label muted" role="status">
+          {listing.notice && <span>{listing.notice}</span>}
+          {listing.omitted && current?.state !== "none" && <span>{listing.omitted}</span>}
+        </div>
+      )}
       {drawn && (
         <div class="route-context t-label muted" role="status">
           {drawn.loading && <span>Loading routing layers and device details</span>}

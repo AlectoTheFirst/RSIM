@@ -82,6 +82,8 @@ The round trip in milliseconds measures how long the browser waited for the quer
 
 On a large network, start with Show in topology from a trace or select one device in the Device field. The map can display up to 300 devices. A path view includes neighbours when they fit. Use Focus path to fit the selected route and Fit the map to return to the wider view.
 
+The map uses the first 1,024 forward paths. For a partial drawing, it shows the listed count and the total when available. It identifies a selected path outside the list.
+
 The physical map can appear before device facts, endpoints or routing layers arrive. A message identifies missing access or a failed read. When more than 300 outside neighbours connect to the displayed devices, use Previous neighbours and Next neighbours to inspect each group. The counts show how many neighbours and links are visible.
 
 ### Inspect a switch
