@@ -4,14 +4,14 @@ import { type ComponentChildren, isValidElement, toChildArray } from "preact";
 import pathJson from "../../crates/rsim-cli/tests/golden/leaf-spine.json?raw";
 import setJson from "../../crates/rsim-cli/tests/golden/set-mini-enterprise.json?raw";
 import missedRoute from "../../crates/rsim-cli/tests/golden/leaf-spine-no-route.json?raw";
-import routingReasons from "../../crates/rsim-cli/tests/integration/routing_reasons.json";
+import routingJson from "../../crates/rsim-cli/tests/integration/routing_reasons.json?raw";
 import { decidingStep, detailSources, ladder } from "../src/ladder/layout";
 import { VerdictText } from "../src/ladder/Ladder";
 import { StepPanel } from "../src/ladder/StepPanel";
 import { unknownLabel } from "../src/ladder/setLayout";
 import { expandTrace, type CompactTrace } from "../src/api/compact";
 import { getQuery, traceComparison } from "../src/api/client";
-import type { Answer, PathAnswer, SetAnswer } from "../src/api/types";
+import type { Answer, PathAnswer, SetAnswer, Span, Verdict } from "../src/api/types";
 
 function compact(original: PathAnswer | SetAnswer): CompactTrace {
   const result = structuredClone(original);
@@ -34,6 +34,8 @@ function compact(original: PathAnswer | SetAnswer): CompactTrace {
 }
 
 const path = JSON.parse(pathJson) as PathAnswer;
+const routingReasons: { reason: NonNullable<Verdict["reason"]>; provenance: Span[] }[] =
+  JSON.parse(routingJson);
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([["path", pathJson], ["set", setJson]])("restores every listed %s field, including reply evidence in order", (_, raw) => {
