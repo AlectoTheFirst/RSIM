@@ -34,11 +34,11 @@ class Suites(unittest.TestCase):
     def test_expanded_properties_and_ignored_tests_are_accounted_for(self):
         suites.check_sources(self.groups, ROOT / "crates")
         self.assertEqual({name: len(tests) for name, tests in self.groups.items()}, {
-            "properties": 57, "sweep": 13, "frames": 2, "standard": 1, "slow": 11, "evpn": 1,
+            "properties": 58, "sweep": 14, "frames": 2, "standard": 1, "slow": 12, "evpn": 1,
         })
         counts = Counter(binary.split("::")[0] for binary, _ in self.groups["properties"])
-        self.assertEqual(counts, {"rsim-dd": 17, "rsim-core": 27, "rsim-engine": 13})
-        self.assertEqual(sum(len(self.groups[k]) * int(n) for k, n in suites.CASES.items()), 127000)
+        self.assertEqual(counts, {"rsim-dd": 17, "rsim-core": 27, "rsim-engine": 14})
+        self.assertEqual(sum(len(self.groups[k]) * int(n) for k, n in suites.CASES.items()), 130000)
 
     def test_duplicate_and_empty_registrations_are_rejected(self):
         data = tomllib.loads(suites.MANIFEST.read_text())

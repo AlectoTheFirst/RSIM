@@ -1295,3 +1295,63 @@ async fn a_sync_writes_the_scenarios_and_suites_of_its_source_only() {
     .await;
     assert_eq!(db.due_github_sources().await.unwrap(), ["infra"]);
 }
+
+#[tokio::test]
+async fn overlapping_collections_keep_the_first_actor_and_reject_missing_names_atomically() {
+    let name = "collection_batch";
+    let Some(db) = test_database(name).await else {
+        return;
+    };
+    db.apply("tester", &base()).await.unwrap();
+    raw_sql(
+        name,
+        "INSERT INTO devices (name, device_group, address)
+        SELECT 'n'||lpad(i::text,5,'0'), 'core', '192.0.2.2' FROM generate_series(1,20000) i;
+        CREATE TABLE batches (n int);
+        CREATE FUNCTION count_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO batches SELECT count(*) FROM added; RETURN NULL; END $$;
+        CREATE TRIGGER count_batch AFTER INSERT ON collection_requests
+            REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION count_batch()",
+    )
+    .await;
+    let devices = (1..=20_000).map(|i| format!("n{i:05}")).collect::<Vec<_>>();
+    let mut bad = devices.clone();
+    bad.extend(["missing".into(), "absent".into()]);
+    assert!(
+        matches!(db.request_collection("test",&bad).await,Err(Error::NotFound(reason)) if reason.ends_with("missing"))
+    );
+    assert!(db.take_collection_requests().await.unwrap().is_empty());
+    let first = vec![devices[1].clone(), devices[0].clone(), devices[1].clone()];
+    assert_eq!(
+        db.request_collection("first", &first).await.unwrap(),
+        devices[..2]
+    );
+    let other = db.reopen();
+    let start = std::time::Instant::now();
+    let (a, b, version) = tokio::join!(
+        db.request_collection("second", &devices),
+        other.request_collection("third", &devices[10_000..]),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let wait = std::time::Instant::now();
+            let version = db.version().await.unwrap();
+            eprintln!("competing version wait {:?}", wait.elapsed());
+            version
+        }
+    );
+    eprintln!("overlapping requests {:?}", start.elapsed());
+    assert_eq!(a.unwrap(), devices);
+    assert_eq!(b.unwrap(), devices[10_000..]);
+    assert!(version > 0);
+    raw_sql(
+        name,
+        "DO $$ BEGIN
+        ASSERT (SELECT count(*) FROM batches) = 3;
+        ASSERT (SELECT sum(n) FROM batches) = 20000;
+        ASSERT (SELECT count(*) FROM collection_requests WHERE actor = 'first') = 2;
+    END $$",
+    )
+    .await;
+    assert_eq!(db.take_collection_requests().await.unwrap(), devices);
+    assert!(db.take_collection_requests().await.unwrap().is_empty());
+}

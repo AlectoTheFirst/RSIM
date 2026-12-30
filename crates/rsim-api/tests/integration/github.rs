@@ -56,6 +56,7 @@ struct Repo {
     /// The files of the branch: path and text.
     files: BTreeMap<String, String>,
     pulls: Vec<MockPull>,
+    failures: BTreeMap<String, u16>,
     /// path and query, If-None-Match, Authorization, status
     log: Vec<(String, Option<String>, Option<String>, u16)>,
 }
@@ -94,96 +95,122 @@ fn serve(repo: &Mutex<Repo>, req: &hyper::Request<Incoming>) -> hyper::Response<
     let prefix = format!("/repos/{REPO}/");
     let rest = path.strip_prefix(&prefix).unwrap_or_default().to_string();
     let json = |v: Value| (200, Vec::new(), v.to_string().into_bytes());
-    let (status, headers, body): (u16, Vec<(&str, String)>, Vec<u8>) = if rest == "commits/main" {
-        if header("if-none-match").as_deref() == Some(r.etag.as_str()) {
-            (304, vec![("etag", r.etag.clone())], Vec::new())
-        } else {
-            let v = json!({"sha": r.sha, "author": {"login": r.author}});
-            (
-                200,
-                vec![("etag", r.etag.clone())],
-                v.to_string().into_bytes(),
-            )
-        }
-    } else if let Some(p) = rest.strip_prefix("contents/") {
-        let files: BTreeMap<String, String> = if reference == r.sha {
-            r.files.clone()
-        } else {
-            r.pulls
-                .iter()
-                .find(|x| x.head_sha == reference)
-                .map(|x| {
-                    let mut f = r.files.clone();
-                    for (path, status, text) in &x.files {
-                        if status == "removed" {
-                            f.remove(path);
-                        } else {
-                            f.insert(path.clone(), text.clone());
-                        }
-                    }
-                    f
-                })
-                .unwrap_or_default()
-        };
-        if raw {
-            match files.get(p) {
-                Some(t) => (200, Vec::new(), t.clone().into_bytes()),
-                None => (404, Vec::new(), b"{}".to_vec()),
-            }
-        } else {
-            let items: Vec<Value> = files
-                .iter()
-                .filter_map(|(path, text)| {
-                    let name = path.strip_prefix(&format!("{p}/"))?;
-                    (!name.contains('/')).then(
-                        || json!({"name": name, "path": path, "type": "file", "size": text.len()}),
-                    )
-                })
-                .collect();
-            if items.is_empty() {
-                (404, Vec::new(), b"{}".to_vec())
-            } else {
-                json(Value::Array(items))
-            }
-        }
-    } else if rest == "pulls" {
-        let list: Vec<Value> = r
-            .pulls
-            .iter()
-            .map(|p| {
-                json!({
-                    "number": p.number,
-                    "html_url": format!("https://github.example.com/{REPO}/pull/{}", p.number),
-                    "head": {"ref": p.head_ref, "sha": p.head_sha},
-                    "base": {"ref": "main"},
-                    "user": {"login": p.author}
-                })
-            })
-            .collect();
-        json(Value::Array(list))
-    } else if let Some(n) = rest
-        .strip_prefix("pulls/")
-        .and_then(|x| x.strip_suffix("/files"))
-    {
-        match r.pulls.iter().find(|p| p.number.to_string() == n) {
-            Some(p) => json(Value::Array(
-                p.files
-                    .iter()
-                    .map(|(f, s, _)| json!({"filename": f, "status": s}))
-                    .collect(),
-            )),
-            None => (404, Vec::new(), b"{}".to_vec()),
-        }
-    } else {
-        (404, Vec::new(), b"{}".to_vec())
-    };
-    let logged = if query.is_empty() {
-        rest
+    let request = if query.is_empty() {
+        rest.clone()
     } else {
         format!("{rest}?{query}")
     };
+    let (status, headers, body): (u16, Vec<(&str, String)>, Vec<u8>) =
+        if let Some(status) = r.failures.get(&request) {
+            (*status, Vec::new(), b"{}".to_vec())
+        } else if rest == "commits/main" {
+            if header("if-none-match").as_deref() == Some(r.etag.as_str()) {
+                (304, vec![("etag", r.etag.clone())], Vec::new())
+            } else {
+                let v = json!({"sha": r.sha, "author": {"login": r.author}});
+                (
+                    200,
+                    vec![("etag", r.etag.clone())],
+                    v.to_string().into_bytes(),
+                )
+            }
+        } else if rest == "contents" {
+            let folders: std::collections::BTreeSet<_> = r
+                .files
+                .keys()
+                .filter_map(|path| path.split_once('/').map(|(dir, _)| dir))
+                .collect();
+            json(Value::Array(
+                folders
+                    .iter()
+                    .map(|name| json!({"name": name, "type":"dir"}))
+                    .collect(),
+            ))
+        } else if let Some(p) = rest.strip_prefix("contents/") {
+            let files: BTreeMap<String, String> = if reference == r.sha {
+                r.files.clone()
+            } else {
+                r.pulls
+                    .iter()
+                    .find(|x| x.head_sha == reference)
+                    .map(|x| {
+                        let mut f = r.files.clone();
+                        for (path, status, text) in &x.files {
+                            if status == "removed" {
+                                f.remove(path);
+                            } else {
+                                f.insert(path.clone(), text.clone());
+                            }
+                        }
+                        f
+                    })
+                    .unwrap_or_default()
+            };
+            if raw {
+                match files.get(p) {
+                    Some(t) => (200, Vec::new(), t.clone().into_bytes()),
+                    None => (404, Vec::new(), b"{}".to_vec()),
+                }
+            } else {
+                let items: Vec<Value> = files
+                    .iter()
+                    .filter_map(|(path, text)| {
+                        let name = path.strip_prefix(&format!("{p}/"))?;
+                        (!name.contains('/')).then(
+                        || json!({"name": name, "path": path, "type": "file", "size": text.len()}),
+                    )
+                    })
+                    .collect();
+                if items.is_empty() {
+                    (404, Vec::new(), b"{}".to_vec())
+                } else {
+                    json(Value::Array(items))
+                }
+            }
+        } else if rest == "pulls" {
+            let list: Vec<Value> = r
+                .pulls
+                .iter()
+                .map(|p| {
+                    json!({
+                        "number": p.number,
+                        "html_url": format!("https://github.example.com/{REPO}/pull/{}", p.number),
+                        "head": {"ref": p.head_ref, "sha": p.head_sha},
+                        "base": {"ref": "main"},
+                        "user": {"login": p.author}
+                    })
+                })
+                .collect();
+            json(Value::Array(list))
+        } else if let Some(n) = rest
+            .strip_prefix("pulls/")
+            .and_then(|x| x.strip_suffix("/files"))
+        {
+            match r.pulls.iter().find(|p| p.number.to_string() == n) {
+                Some(p) => json(Value::Array(
+                    p.files
+                        .iter()
+                        .skip(
+                            100 * (query
+                                .rsplit("&page=")
+                                .next()
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap()
+                                - 1),
+                        )
+                        .take(100)
+                        .map(|(f, s, _)| json!({"filename": f, "status": s}))
+                        .collect(),
+                )),
+                None => (404, Vec::new(), b"{}".to_vec()),
+            }
+        } else {
+            (404, Vec::new(), b"{}".to_vec())
+        };
+
     r.log.push((
-        logged,
+        request,
         header("if-none-match"),
         header("authorization"),
         status,
@@ -865,4 +892,140 @@ fn a_server_with_no_inventory_has_no_git_source() {
     let r = send(&s, "POST", "/v1/webhooks/github/infra", Some(b"{}"), &[]);
     assert_eq!(expect(r, 404)["code"], "no_inventory");
     assert!(rsim_api::github::run_due(&s).is_empty());
+}
+
+#[test]
+#[ignore = "slow-e2e"]
+fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried() {
+    let data = data("partial");
+    let Some((s, rt)) = with_db("api_github_partial", &data, true) else {
+        return;
+    };
+    let repo = Arc::new(Mutex::new(repo()));
+    let api = rt.block_on(start_mock(repo.clone()));
+    let admin = setup(&s);
+    let put = json!({"repo": REPO, "api_base": api, "poll_seconds": 0});
+    expect(
+        call(&s, "PUT", "/v1/github-sources/infra", Some(&put), &admin),
+        201,
+    );
+    let files = |count: usize| {
+        (0..count)
+            .map(|i| {
+                let name = if i + 1 == count {
+                    "zz".to_string()
+                } else {
+                    format!("f{i:03}")
+                };
+                let text = json!({"rsim_scenario_spec":1,"name":name,"layers":[]}).to_string();
+                (format!("scenarios/{name}.json"), "added".to_string(), text)
+            })
+            .collect()
+    };
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+    let third = "c".repeat(40);
+    repo.lock().unwrap().pulls.push(MockPull {
+        number: 7,
+        head_sha: first.clone(),
+        head_ref: "topic".into(),
+        author: "bob".into(),
+        files: files(199),
+    });
+    let sync_now = || sync(&s, &admin);
+    let head = || scenario(&s, "zz--pr-7", &admin)["source_sha"].clone();
+    let listed =
+        |name: &str| call(&s, "GET", &format!("/v1/scenarios/{name}"), None, &admin).status;
+    let suite_present = || {
+        expect(call(&s, "GET", "/v1/suites", None, &admin), 200)
+            .to_string()
+            .contains("\"edge\"")
+    };
+    let original = sync_now()["last_sha"].clone();
+    assert_eq!(head(), first);
+    assert_eq!(listed("f197--pr-7"), 200);
+    {
+        let mut r = repo.lock().unwrap();
+        r.pulls[0].head_sha = second.clone();
+        r.pulls[0].files = files(200);
+    }
+    sync_now();
+    assert_eq!(head(), second);
+    assert_eq!(listed("f198--pr-7"), 200);
+    {
+        let mut r = repo.lock().unwrap();
+        r.pulls[0].head_sha = third.clone();
+        r.pulls[0].files = files(201);
+    }
+    for _ in 0..2 {
+        assert!(sync_now()["last_error"].as_str().unwrap().contains("200"));
+        assert_eq!(head(), second);
+        assert_eq!(listed("f199--pr-7"), 404);
+    }
+    repo.lock().unwrap().pulls[0].files = files(200);
+    for (resource, status) in [
+        ("pulls/7/files?per_page=100&page=2", 500),
+        ("pulls/7/files?per_page=100&page=2", 404),
+        ("pulls/7/files?per_page=100&page=1", 404),
+        ("pulls?state=open&base=main&per_page=100", 404),
+    ] {
+        repo.lock()
+            .unwrap()
+            .failures
+            .insert(resource.into(), status);
+        assert!(
+            sync_now()["last_error"]
+                .as_str()
+                .unwrap()
+                .contains(&status.to_string())
+        );
+        assert_eq!(head(), second);
+        assert!(suite_present());
+        assert_eq!(listed("wan1"), 200);
+        repo.lock().unwrap().failures.clear();
+    }
+    repo.lock().unwrap().log.clear();
+    sync_now();
+    assert_eq!(head(), third);
+    assert!(
+        repo.lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|entry| entry.0.ends_with("page=3"))
+    );
+    // An interrupted earlier sync can leave a subset of rows at this head.
+    repo.lock().unwrap().pulls[0].files = files(199);
+    sync_now();
+    assert_eq!(listed("f198--pr-7"), 404);
+    repo.lock().unwrap().pulls[0].files = files(200);
+    sync_now();
+    assert_eq!(listed("f198--pr-7"), 200);
+    let new_branch = "d".repeat(40);
+    {
+        let mut r = repo.lock().unwrap();
+        r.commit(&new_branch);
+        for folder in ["scenarios", "suites"] {
+            r.failures
+                .insert(format!("contents/{folder}?ref={new_branch}"), 404);
+        }
+    }
+    let partial = sync_now();
+    assert_eq!(partial["last_sha"], original);
+    assert!(partial["last_error"].as_str().unwrap().contains("404"));
+    assert_eq!(listed("wan1"), 200);
+    assert_eq!(head(), third);
+    assert!(suite_present());
+    repo.lock().unwrap().failures.clear();
+    assert_eq!(sync_now()["last_sha"], new_branch);
+    {
+        let mut r = repo.lock().unwrap();
+        r.commit(&"e".repeat(40));
+        r.files.clear();
+        r.pulls[0].files = vec![("scenarios/zz.json".into(), "removed".into(), String::new())];
+    }
+    sync_now();
+    assert_eq!(listed("zz--pr-7"), 404);
+    assert_eq!(listed("wan1"), 404);
+    assert!(!suite_present());
 }

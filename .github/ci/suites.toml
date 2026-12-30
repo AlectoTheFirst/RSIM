@@ -67,6 +67,7 @@
     "set_mode::concrete_mode_and_set_mode_agree_on_the_session_loop",
     "set_mode::concrete_mode_and_set_mode_agree_on_the_shared_subtrees_of_the_fan",
     "set_mode::concrete_mode_and_set_mode_agree_on_the_tags_of_a_circuit",
+    "set_mode::every_generated_packet_keeps_its_ordered_paths_and_replies",
 ]
 
 # This masking property runs in the workspace suite at its normal case count.
@@ -85,6 +86,7 @@
 "rsim-api::integration" = [
     "blast::a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_store",
     "blast::rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios",
+    "github::partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried",
     "impact::one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change",
     "impact::two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply",
 ]

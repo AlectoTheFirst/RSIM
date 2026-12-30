@@ -108,7 +108,10 @@ fn measure(label: &str, f: impl FnOnce() -> BgpResult) -> BgpResult {
     drain();
     let start = reset_peak();
     let t = Instant::now();
-    let (r, workers) = search_metrics::with_workers(super::env_num("RSIM_ROUTING_WORKERS", 8), f);
+    let (r, workers) = search_metrics::with_workers(
+        usize::try_from(super::env_num("RSIM_ROUTING_WORKERS", 8)).expect("worker count"),
+        f,
+    );
     let us = t.elapsed().as_micros();
     let peak = PEAK.load(Ordering::Relaxed) - start;
     let (reports, (budgets, visits, bytes, rejected)) = drain();

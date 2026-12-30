@@ -7,9 +7,10 @@
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rsim_contract::schema;
@@ -90,75 +91,51 @@ pub fn statement_limit(config: &mut tokio_postgres::Config, limit: Duration) {
     config.options(options.trim_start());
 }
 
-/// The time limit of the calls on one connection of the inventory
-/// database, and the time of the work that ran inside these calls.
+/// A handle shares the configured duration, never the running clock.
 #[derive(Clone, Debug)]
 pub(crate) struct CallLimit {
     limit: Duration,
-    work: Arc<Mutex<Work>>,
 }
 
-/// The time of the ended work, and the start of the work that runs.
-#[derive(Debug, Default)]
-struct Work {
-    done: Duration,
-    since: Option<Instant>,
-}
+/// Synchronous computation performed between statements of a single call.
+#[derive(Default)]
+pub(crate) struct Work(Cell<Duration>);
 
-/// Ends the running work of a [`CallLimit`] when it is dropped.
-struct Working<'a>(&'a CallLimit);
-
-impl Drop for Working<'_> {
-    fn drop(&mut self) {
-        let mut w = self.0.lock();
-        if let Some(since) = w.since.take() {
-            w.done += since.elapsed();
-        }
+impl Work {
+    pub(crate) fn measure<T>(&self, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let value = f();
+        self.0.set(self.0.get() + start.elapsed());
+        value
     }
 }
 
 impl CallLimit {
     pub(crate) fn new(limit: Duration) -> Self {
-        CallLimit {
-            limit,
-            work: Arc::default(),
-        }
+        CallLimit { limit }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Work> {
-        self.work.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// The time of the work up to now. It does not decrease.
-    fn worked(&self) -> Duration {
-        let w = self.lock();
-        w.done + w.since.map_or(Duration::ZERO, |s| s.elapsed())
-    }
-
-    /// Runs `f`, the work of a call between its statements, such as the
-    /// build of a twin in a scenario write. The connection has one call
-    /// at a time, so one work runs at a time. Its time does not count for
-    /// the limit of a call on the connection.
-    pub(crate) fn work<T>(&self, f: impl FnOnce() -> T) -> T {
-        self.lock().since = Some(Instant::now());
-        let _end = Working(self);
-        f()
-    }
-
-    /// Waits on the runtime `rt` for one call of the inventory database:
-    /// the wait for the connection, the connect and the statements. After
-    /// the limit plus the time of the work on the connection since the
-    /// start of the call, the call is dropped, which frees the connection
-    /// for the next call, and the result is [`Error::Database`].
     pub(crate) fn call<T, E: From<Error>>(
         &self,
         rt: &tokio::runtime::Handle,
         f: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
+        self.call_with_work(rt, async |_| f.await)
+    }
+
+    /// The budget includes connection acquisition and each statement. A
+    /// timeout drops the future and releases its connection guard. Only the
+    /// caller performing the computation can extend its own deadline.
+    fn call_with_work<T, E: From<Error>>(
+        &self,
+        rt: &tokio::runtime::Handle,
+        call: impl AsyncFnOnce(&Work) -> Result<T, E>,
+    ) -> Result<T, E> {
         rt.block_on(async {
             let start = Instant::now();
-            let base = self.worked();
-            let end = || start + self.limit + self.worked().saturating_sub(base);
+            let work = Work::default();
+            let end = || start + self.limit + work.0.get();
+            let f = call(&work);
             tokio::pin!(f);
             loop {
                 if let Ok(r) = tokio::time::timeout_at(end(), &mut f).await {
@@ -220,10 +197,11 @@ impl InventoryHandle {
         self.limit.call(&self.rt, f)
     }
 
-    /// Runs the work of a call of [`InventoryHandle::run`] between its
-    /// statements ([`CallLimit::work`]).
-    pub(crate) fn work<T>(&self, f: impl FnOnce() -> T) -> T {
-        self.limit.work(f)
+    pub(crate) fn run_with_work<T, E: From<Error>>(
+        &self,
+        call: impl AsyncFnOnce(&Work) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.limit.call_with_work(&self.rt, call)
     }
 
     /// Waits for a future that is no call of the inventory database, such
@@ -1401,5 +1379,52 @@ pub fn route(
             "not_found",
             format!("{} is not a resource", req.path),
         )),
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn computation_extends_only_its_own_call_and_a_timeout_releases_the_slot() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt = runtime.handle();
+        let limit = CallLimit::new(Duration::from_millis(45));
+        let slot = tokio::sync::Mutex::new(());
+        let (ready, computing) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let original = limit.clone();
+            let task = scope.spawn(move || {
+                original.call_with_work(rt, async |work| {
+                    work.measure(|| {
+                        ready.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    });
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    Ok::<_, Error>(42)
+                })
+            });
+            computing.recv().unwrap();
+            let wait = limit.call(rt, async {
+                let _guard = slot.lock().await;
+                tokio::time::sleep(Duration::from_millis(95)).await;
+                Ok::<_, Error>(())
+            });
+            let recovered = limit.call(rt, async {
+                let _guard = slot.lock().await;
+                Ok::<_, Error>(())
+            });
+            finish.send(()).unwrap();
+            assert!(matches!(wait, Err(Error::Database(_))));
+            recovered.unwrap();
+            assert_eq!(task.join().unwrap().unwrap(), 42);
+        });
     }
 }

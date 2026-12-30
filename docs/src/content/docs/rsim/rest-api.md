@@ -88,6 +88,8 @@ With `compact=true`, read `answer.result` for the query, twin, decisions and rep
 
 Pass the baseline’s immutable twin ID in `against` to include `comparison`. The server checks access to both twins. Use the returned snapshot and revision for subsequent step reads. If that identity expires, start a new query before displaying more evidence. A step from a later snapshot can have a different decision at the same position.
 
+A changed reply can include `before_not_run_reason` for the baseline and `not_run_reason` for the selected twin. Check these fields even if neither reply ran. A change to ingress attribution sets `ingress_changed` on the forward or reply difference, even when the path counts and outcomes stay the same. A change to source spans alone does not count.
+
 The [delay fields](/RSIM/rsim/cli/#simulated-delay) describe simulated network time. Each `round_trip` belongs to a reply branch that reached the sender.
 
 ### Trace a packet set
@@ -177,6 +179,8 @@ Use [Create a scenario](/RSIM/rsim/api-reference/operations/createscenario/) for
 ### GitHub sources
 
 A source synchronizes the scenarios and suites from a repository branch. By default, `include_prs` also imports scenarios from open pull requests targeting that branch as `<name>--pr-<number>`. Set `include_prs` to `false` to read only the branch. Editing a synchronized scenario returns HTTP 409 `read_only_scenario`. Change the source file and sync again.
+
+Each branch folder and pull request can supply up to 200 matching files of up to 256 KiB each. A sync reads at most 100 MiB of file contents. When a listing is incomplete, the server keeps the rows it cannot verify and reports the error. A later sync retries unfinished work even if the commit has stayed the same. A missing folder requires confirmation from its parent at the same commit before the server removes files.
 
 The default `poll_seconds` is 300. Set it to 0 to disable polling or choose an interval from 30 to 86400 seconds. An admin can also select Sync in [Settings](/RSIM/rsim/browser-ui/#access-and-settings) or configure a signed webhook for `push` and `pull_request` events. Storing a token or webhook secret requires `RSIM_SECRET_KEY`. The API never returns these secrets.
 
