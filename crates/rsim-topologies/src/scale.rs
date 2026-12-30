@@ -595,6 +595,21 @@ fn rules(site: usize, g: &mut Lcg, fw: &mut Node) -> Vec<(ZoneScope, Rule<RuleAc
 ///
 /// Panics if `opts.sites` is not between 2 and 1,024.
 pub fn scale_estate(opts: ScaleOpts) -> ScaleEstate {
+    generate(opts, false)
+}
+
+/// Build one arm of a full-table comparison. A separate random stream
+/// keeps later sites, their routing tables and policies identical when
+/// the number of full tables changes.
+///
+/// # Panics
+///
+/// Panics if `opts.sites` is not between 2 and 1,024.
+pub fn scale_estate_control(opts: ScaleOpts) -> ScaleEstate {
+    generate(opts, true)
+}
+
+fn generate(opts: ScaleOpts, separate_stream: bool) -> ScaleEstate {
     let sites = opts.sites;
     assert!((2..=1024).contains(&sites), "2 to 1,024 sites");
     let hubs = sites.div_ceil(SITES_PER_HUB).max(2);
@@ -941,7 +956,9 @@ pub fn scale_estate(opts: ScaleOpts) -> ScaleEstate {
                 fill(&mut n, &mut g, t, &|k| vec![ways[k % ways.len()]]);
                 if h < full {
                     let before = n.fib.len();
-                    full_table(&mut n, &mut g, opts.full_table, up, up_gw);
+                    let mut extra = Lcg(g.0);
+                    let stream = if separate_stream { &mut extra } else { &mut g };
+                    full_table(&mut n, stream, opts.full_table, up, up_gw);
                     counts.full_table_routes += n.fib.len() - before;
                 }
             }
@@ -992,6 +1009,25 @@ mod tests {
             full_table: (2000, 400),
             full_table_routers: 1,
         }
+    }
+
+    #[test]
+    fn full_table_controls_change_only_the_count_of_added_routes() {
+        let empty = scale_estate_control(ScaleOpts {
+            full_table_routers: 0,
+            ..small()
+        });
+        let filled = scale_estate_control(small());
+        assert!(filled.counts.full_table_routes > 0);
+        assert_eq!(
+            filled.counts,
+            ScaleCounts {
+                routes: empty.counts.routes + filled.counts.full_table_routes,
+                full_table_routers: 1,
+                full_table_routes: filled.counts.full_table_routes,
+                ..empty.counts
+            }
+        );
     }
 
     #[test]

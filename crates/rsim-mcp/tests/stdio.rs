@@ -912,6 +912,16 @@ fn safe_section_and_rule_diagnostics_reach_stdio() {
             }),
             true,
         ),
+        call(
+            4,
+            "path_query",
+            json!({
+                "topology":"store","ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
+                "destination.ip":"203.0.113.65","network.transport":"udp","source.port":40000,
+                "destination.port":22,"reply":false,"form":"full",
+            }),
+            true,
+        ),
     ];
     let r = session_with(&dir, &["--store", &data.display().to_string()], &messages);
     assert!(
@@ -932,6 +942,35 @@ fn safe_section_and_rule_diagnostics_reach_stdio() {
     let answer = &by_id(&r, 3)["result"]["structuredContent"];
     assert!(answer.to_string().contains("address group OFFICE"));
     assert!(answer.to_string().contains("r1/config@"));
+    for (id, detail) in [(3, "address group OFFICE"), (4, "CLIENT-IN/20")] {
+        let response = &by_id(&r, id)["result"]["structuredContent"];
+        assert_eq!(response["twin"]["id"], answer["twin"]["id"]);
+        let branches = response["answer"]["branches"].as_array().unwrap();
+        assert!(!branches.is_empty());
+        for branch in branches {
+            let acl = branch["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["function"] == "r1/acl-in/Ethernet1/3")
+                .unwrap();
+            assert!(acl["reason"]["detail"].as_str().unwrap().contains(detail));
+            assert!(
+                acl["provenance"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|span| span["file"].as_str().unwrap().starts_with("r1/config@"))
+            );
+            if id == 3 {
+                assert_eq!(acl["reason"]["code"], "match_unknown");
+                assert_eq!(branch["verdict"]["kind"], "unknown");
+            } else {
+                assert_ne!(acl["reason"]["code"], "match_unknown");
+                assert_eq!(branch["verdict"]["kind"], "deliver");
+            }
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1935,4 +1974,53 @@ fn a_store_with_no_new_snapshot_starts_no_build() {
         "the server wrote a file"
     );
     remove_dir(&dir);
+}
+
+#[test]
+fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
+    let (_root, dir) = fixture_store::temporary();
+    let cwd = empty_dir("mac-joins");
+    let folder = dir.display().to_string();
+    for failed in [None, Some("neighbours"), None] {
+        fixture_store::write_join_snapshot(&dir, failed);
+        let messages = [call(
+            1,
+            "table_query",
+            json!({"topology":"store","table":"mac","verb":"show"}),
+            true,
+        )];
+        let replies = session_with(&cwd, &["--store", &folder], &messages);
+        let result = &by_id(&replies, 1)["result"]["structuredContent"];
+        let col = |field: &str| {
+            result["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|v| v == field)
+                .unwrap()
+        };
+        let row = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[col("mac")] == "02:00:00:00:00:10")
+            .unwrap();
+        assert_eq!(
+            row[col("ip")],
+            if failed.is_some() {
+                Value::Null
+            } else {
+                json!(["198.51.100.10"])
+            }
+        );
+        assert_eq!(
+            row[col("ip_reason")],
+            if failed.is_some() {
+                json!("not_found")
+            } else {
+                Value::Null
+            }
+        );
+    }
+    remove_dir(&cwd);
 }

@@ -620,6 +620,17 @@ impl FlowState {
 
     /// Copies all session packet sets into `arena`.
     pub fn copy_to(&self, arena: &Arc<SetArena>) -> FlowState {
+        self.map_sets(&|set| set.copy_to(arena))
+    }
+
+    /// The binding state for a subset of the original forward requests.
+    /// Keep session slots and writer identities stable across projections.
+    pub fn for_requests(&self, requests: &PacketSet) -> FlowState {
+        let keys = requests.flow_keys();
+        self.map_sets(&|set| set.intersect(&keys))
+    }
+
+    fn map_sets(&self, map: &impl Fn(&PacketSet) -> PacketSet) -> FlowState {
         let sessions = self
             .sessions
             .iter()
@@ -627,8 +638,8 @@ impl FlowState {
                 let copied = list
                     .iter()
                     .map(|s| Session {
-                        entry_flow: s.entry_flow.copy_to(arena),
-                        commit_flow: s.commit_flow.copy_to(arena),
+                        entry_flow: map(&s.entry_flow),
+                        commit_flow: map(&s.commit_flow),
                         translated: s.translated,
                         vrf: s.vrf.clone(),
                         ingress_interface: s.ingress_interface.clone(),
@@ -644,7 +655,7 @@ impl FlowState {
             inactive: Arc::new(
                 self.inactive
                     .iter()
-                    .map(|(key, state)| (key.clone(), Arc::new(state.copy_to(arena))))
+                    .map(|(key, state)| (key.clone(), Arc::new(state.map_sets(map))))
                     .collect(),
             ),
             sessions,
@@ -653,7 +664,7 @@ impl FlowState {
             rebound: Arc::new(
                 self.rebound
                     .iter()
-                    .map(|(slot, keys)| (slot.clone(), keys.copy_to(arena)))
+                    .map(|(slot, keys)| (slot.clone(), map(keys)))
                     .collect(),
             ),
             writes: self.writes.clone(),

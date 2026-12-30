@@ -39,6 +39,34 @@ fn report(name: &str, a: &Answer) {
 }
 
 fn bench(c: &mut Criterion) {
+    if std::env::var_os("RSIM_HELD_PREDICATES").is_some() {
+        let base = mini_enterprise(MiniOpts::default()).build().unwrap();
+        for changed in [false, true] {
+            for held in [false, true] {
+                let name = format!("predicate base changed {changed} held {held}");
+                c.bench_function(&name, |b| {
+                    b.iter(|| {
+                        let mut builder = mini_enterprise(MiniOpts {
+                            unhandled_policy_rule: changed,
+                            ..Default::default()
+                        });
+                        if held {
+                            builder.share_twin(&base);
+                        } else {
+                            builder.share(base.shared_functions());
+                        }
+                        let twin = builder.build().unwrap();
+                        assert_eq!(
+                            std::sync::Arc::ptr_eq(twin.set_base(), base.set_base()),
+                            held && !changed
+                        );
+                        black_box(twin)
+                    })
+                });
+            }
+        }
+        return;
+    }
     let opts = ExecOptions {
         check_contract: false,
         ..ExecOptions::default()

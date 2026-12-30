@@ -2,7 +2,7 @@
 
 ## Build the twin and resolve ingress
 
-Keep the [compiled twin](../../../crates/rsim-engine/src/twin.rs) immutable. Share a function across builds only when its identifier and content agree. Check [declared readers and sharing](../../../crates/rsim-engine/tests/integration/share.rs) against a full build and compare the resulting traces.
+Keep the [compiled twin](../../../crates/rsim-engine/src/twin.rs) immutable. Share a function across builds only when its identifier and content agree. Use `Twin::held_builder` to share a frozen predicate base when every producer is unchanged. The builder keeps a weak reference to the base. Each query owns its mutable arena. Check [declared readers and sharing](../../../crates/rsim-engine/tests/integration/share.rs) against a full build and compare the resulting traces.
 
 In `validate_composition`, start each ingress and each function without predecessors with an empty context. Intersect the attributes available on all reachable paths. On device entry, retain only `CROSS_DEVICE` attributes before applying the edge's `clears_to` and `provides_to`. Report a missing required attribute as a build error.
 
@@ -22,7 +22,7 @@ Check branch shape, declared successors and context changes in every build. Reje
 
 Check coverage by original request. Each alternative or copy must partition the same subset exactly once. Count that subset once alongside the other decisions and plain branches. Together they must cover the input without overlap. `ExecOptions::check_contract` enables per-step partition and QoS checks by default in debug builds and with `contract-check`. Always check the partitions of each run and the final answer.
 
-Combine [summaries](../../../crates/rsim-engine/src/answer.rs) from the ends back to the root. Intersect the parts of each alternative or copy before combining their results. Merge equal summaries in order of first occurrence.
+Combine [summaries](../../../crates/rsim-engine/src/answer.rs) from the ends back to the root. Intersect the parts of each alternative or copy before combining their results. Merge equal summaries in order of first occurrence. Share unchanged partitions through single-successor chains. A run can spend up to 1,000,000 intersections combining partitions. On exhaustion preserve completed parts and report `SetBudget` for the unresolved requests.
 
 | Decision | Result for the same requests |
 |---|---|
@@ -60,7 +60,7 @@ Keep arenas local to each query. Give each walk its own arena and share one aren
 
 - `max_steps` applies per path. `max_branches` covers forward and reply walks together. Count a branch entering a shared subtree once. Preserve completed results and mark unresolved traffic `Unknown` with `StepBudget`.
 - Freed nodes still count against `node_budget`. If a walk exceeds the budget after freeing nodes, retry in a fresh arena with `Sweep::Off`. Avoid charging twice for the same attempt.
-- If a forward run still exceeds the budget, split on the first varying original bit, zero first. Reserve room for both parts and pending runs. An unsplittable or run-limited part gets `Unknown` with `SetBudget`. Apply `max_runs` separately to replies. A reply over its run or node limit gives `NotRun` with the cause.
+- If a forward run still exceeds the budget, split on the first varying original bit, zero first. Reserve room for both parts and pending runs. An unsplittable or run-limited part gets `Unknown` with `SetBudget`. Apply `max_runs` separately to replies. Charge before preparing a distinct reply, including a failed start. Reusing an identical reply consumes no further run. Check `ReplyStats` for the number of preparations and reuses. A reply over its run or node limit gives `NotRun` with the cause.
 - Check arena faults before interpreting empty sets. Propagate other packet set faults as `ExecError::PacketSet`.
 
 ## Regression tests

@@ -181,6 +181,7 @@ export function scenarioNameError(name: string): string | null {
   if (!s) return "name is required";
   if (s.length > 63) return "at most 63 characters";
   if (!/^[a-z0-9-]+$/.test(s)) return "lowercase letters, digits and - only";
+  if (/^d-[0-9a-f]{16}$/.test(s)) return "this name is reserved for drafts";
   return null;
 }
 

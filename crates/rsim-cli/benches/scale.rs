@@ -9,8 +9,9 @@
 //! the build of the columns and the heap that the columns hold, a page of
 //! 100 rows, a page of the rows of one device, a page sorted by prefix, and
 //! all rows as JSON. `RSIM_SCALE_PHASES` selects the parts, a list of `twin`,
-//! `path`, `set`, `table` and `fulltable` (the heap of one full table
-//! alone); the default is all. `RSIM_SCALE_FILL=0` builds the route tables
+//! `path`, `set`, `table` and `fulltable`. The default is all. Compare
+//! `fulltable` with `RSIM_SCALE_FULL_ROUTERS=0` and `1` in fresh processes
+//! for the heap of one full table. `RSIM_SCALE_FILL=0` builds the route tables
 //! with only the routes of the estate. When the live heap passes
 //! `RSIM_SCALE_CAP_GIB` GiB (default 12), the process stops.
 
@@ -138,40 +139,34 @@ fn main() {
     out(format!("scale {percent} %: {opts:?}"));
 
     if on("fulltable") {
+        // A single arm per process keeps allocator and worker startup symmetric.
+        let routers = match env("RSIM_SCALE_FULL_ROUTERS").as_deref() {
+            None | Some("1") => 1,
+            Some("0") => 0,
+            _ => panic!("RSIM_SCALE_FULL_ROUTERS must be 0 or 1"),
+        };
         let before = reset_peak();
-        let t = Instant::now();
-        let one = scale_estate(ScaleOpts {
+        let start = Instant::now();
+        let estate = rsim_topologies::scale_estate_control(ScaleOpts {
             sites: 2,
             fill_tables: true,
-            full_table_routers: 1,
+            full_table_routers: routers,
             ..opts
         });
-        let twin = one.builder.build().unwrap();
+        let twin = estate.builder.build().unwrap();
         let bytes = live() - before;
+        let peak = PEAK.load(Ordering::Relaxed) - before;
+        std::hint::black_box((&twin, &estate.counts));
         out(format!(
-            "estate of 2 sites with 1 full table: {} routes, {} in the full table, heap {:.1} MiB, {:.2} s",
-            one.counts.routes,
-            one.counts.full_table_routes,
-            mib(bytes),
-            t.elapsed().as_secs_f64()
+            "full table control {routers}, {} routes, {} full table routes, live heap {bytes} B, peak heap {peak} B, {:?}",
+            estate.counts.routes,
+            estate.counts.full_table_routes,
+            start.elapsed()
         ));
         drop(twin);
-        let none = scale_estate(ScaleOpts {
-            sites: 2,
-            fill_tables: true,
-            full_table_routers: 0,
-            ..opts
-        });
-        let before = live();
-        let twin = none.builder.build().unwrap();
-        let rest = live() - before;
-        drop(twin);
-        out(format!(
-            "estate of 2 sites with no full table: heap {:.1} MiB; one full table {:.1} MiB, {:.0} B per route",
-            mib(rest),
-            mib(bytes - rest),
-            (bytes - rest) as f64 / one.counts.full_table_routes as f64
-        ));
+        if phases.len() == 1 {
+            return;
+        }
     }
 
     let start = reset_peak();

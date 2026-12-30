@@ -1,12 +1,12 @@
 //! The tools of the server: their definitions and their calls.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
-use rsim_cli::commands::Loaded;
 use rsim_cli::json::{self, ErrorOut};
 use rsim_cli::scenarios::{Bases, Resolved, Scenarios, Written};
 use rsim_cli::{QueryError, args, commands, tables};
+use rsim_cli::{model::Loaded, service};
 use rsim_contract::args::Form;
 use rsim_contract::args::{TableQueryArgs, TableVerb};
 use rsim_contract::claim::ClaimArgs;
@@ -71,11 +71,63 @@ impl<T> Cache<T> {
 /// The number of scenario twins that the tools hold.
 pub const SCENARIOS: usize = 4;
 
+const BUILD_LIMIT: usize = 4;
+const REQUEST_LIMIT: usize = 16;
+const CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Admission is separate from slot ownership. Completed values remain
+/// charged through the last external Arc, including after invalidation.
+struct Accounting<T> {
+    active: usize,
+    waiting: usize,
+    calls: usize,
+    builds: u64,
+    coalesced: u64,
+    pins: Vec<(Weak<T>, usize)>,
+}
+
+struct Lease<'a, T> {
+    cache: &'a Recent<T>,
+    building: bool,
+}
+impl<T> Drop for Lease<'_, T> {
+    fn drop(&mut self) {
+        let mut state = self.cache.account();
+        if self.building {
+            state.active -= 1;
+            self.cache.available.notify_one();
+        } else {
+            state.calls -= 1;
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub active: usize,
+    pub waiting: usize,
+    pub completed: usize,
+    pub builds: u64,
+    pub coalesced: u64,
+    pub live_bytes: usize,
+    pub retired_pins: usize,
+}
+
+fn busy() -> QueryError {
+    QueryError::new(
+        rsim_cli::ErrorCode::ResourceLimit,
+        "scenario model capacity reached, retry after active requests finish",
+    )
+}
+
 /// A cache of the values of the last `cap` keys that a call named. The
 /// build of a value holds only the slot of its key, and the calls for one
 /// key build its value once. A failed build is not kept.
 pub struct Recent<T> {
     cap: usize,
+    byte_limit: usize,
+    accounting: Mutex<Accounting<T>>,
+    available: Condvar,
     /// The keys with their slots, the key of the newest call last.
     slots: Mutex<VecDeque<RecentEntry<T>>>,
 }
@@ -90,12 +142,113 @@ impl<T> Recent<T> {
     pub fn new(cap: usize) -> Self {
         Recent {
             cap,
+            byte_limit: CACHE_BYTES,
+            accounting: Mutex::new(Accounting {
+                active: 0,
+                waiting: 0,
+                calls: 0,
+                builds: 0,
+                coalesced: 0,
+                pins: Vec::new(),
+            }),
+            available: Condvar::new(),
             slots: Mutex::new(VecDeque::new()),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<RecentEntry<T>>> {
         self.slots.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn account(&self) -> MutexGuard<'_, Accounting<T>> {
+        self.accounting.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let completed = self.lock().iter().filter(|e| e.ready).count();
+        let mut state = self.account();
+        state.pins.retain(|(pin, _)| pin.strong_count() > 0);
+        CacheStats {
+            active: state.active,
+            waiting: state.waiting,
+            completed,
+            builds: state.builds,
+            coalesced: state.coalesced,
+            live_bytes: state.pins.iter().map(|(_, n)| *n).sum(),
+            retired_pins: state.pins.len().saturating_sub(completed),
+        }
+    }
+
+    fn build_lease(&self) -> Result<Lease<'_, T>, QueryError> {
+        let mut state = self.account();
+        state.waiting += 1;
+        let (mut state, _) = self
+            .available
+            .wait_timeout_while(state, std::time::Duration::from_secs(5), |s| {
+                s.active >= BUILD_LIMIT
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        state.waiting -= 1;
+        if state.active >= BUILD_LIMIT {
+            return Err(busy());
+        }
+        state.active += 1;
+        state.builds += 1;
+        Ok(Lease {
+            cache: self,
+            building: true,
+        })
+    }
+
+    fn charge(&self, value: &Arc<T>, bytes: usize) -> Result<(), QueryError> {
+        if bytes > self.byte_limit {
+            return Err(busy());
+        }
+        loop {
+            let mut state = self.account();
+            state.pins.retain(|(pin, _)| pin.strong_count() > 0);
+            let held: usize = state.pins.iter().map(|(_, n)| *n).sum();
+            if held <= self.byte_limit - bytes {
+                state.pins.push((Arc::downgrade(value), bytes));
+                return Ok(());
+            }
+            drop(state);
+            // Never drop a value under either lock. A reader can keep an
+            // evicted value alive, so check the ledger again after eviction.
+            let retired = {
+                let mut slots = self.lock();
+                let Some(i) = slots.iter().position(|e| e.ready) else {
+                    return Err(busy());
+                };
+                slots.remove(i)
+            };
+            drop(retired);
+        }
+    }
+
+    fn bounded(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<T, QueryError>,
+        weight: impl FnOnce(&T) -> usize,
+    ) -> Result<Arc<T>, QueryError> {
+        {
+            let mut state = self.account();
+            if state.calls >= REQUEST_LIMIT {
+                return Err(busy());
+            }
+            state.calls += 1;
+        }
+        let _request = Lease {
+            cache: self,
+            building: false,
+        };
+        self.load_arc(key, || {
+            let _builder = self.build_lease()?;
+            let value = Arc::new(load()?);
+            self.charge(&value, weight(&value))?;
+            Ok(value)
+        })
     }
 
     /// Releases each key for which `release` is true.
@@ -120,6 +273,14 @@ impl<T> Recent<T> {
         key: &str,
         load: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E> {
+        self.load_arc(key, || load().map(Arc::new))
+    }
+
+    fn load_arc<E>(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<Arc<T>, E>,
+    ) -> Result<Arc<T>, E> {
         let slot = {
             let mut slots = self.lock();
             let entry = slots
@@ -135,7 +296,14 @@ impl<T> Recent<T> {
             slots.push_back(entry);
             slot
         };
-        let mut value = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut value = match slot.try_lock() {
+            Ok(value) => value,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.account().coalesced += 1;
+                slot.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        };
         if let Some(v) = &*value {
             return Ok(Arc::clone(v));
         }
@@ -143,7 +311,6 @@ impl<T> Recent<T> {
         // ordinary error. Resume the panic after releasing both locks.
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
             Ok(Ok(v)) => {
-                let v = Arc::new(v);
                 *value = Some(Arc::clone(&v));
                 // Track completion under the directory lock. A cache hit
                 // holding a slot lock must still count against the cap.
@@ -176,7 +343,7 @@ impl<T> Recent<T> {
                 drop(slot);
                 drop(slots);
                 match failed {
-                    Ok(result) => result.map(Arc::new),
+                    Ok(result) => result,
                     Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
@@ -625,6 +792,13 @@ impl Tools {
         v
     }
 
+    /// Admission hint only. The handler still resolves and authorizes the snapshot.
+    pub fn cold_store(&self) -> bool {
+        self.reload
+            .as_ref()
+            .is_some_and(|r| r.lock().current.is_none())
+    }
+
     /// The twin of a topology name: `store` for the store of the server, or
     /// a hand-built topology of the tests. Only the names of `names` go into
     /// the cache.
@@ -678,12 +852,16 @@ impl Tools {
         let manifest = &source.snapshot.manifest;
         let id = TwinJson::scenario(manifest.time, texts.clone()).id;
         let load = || commands::load_on(&base, folder, &layers, None);
-        let twin = self.scenarios.get_or_load(&id, load)?;
+        let twin = self.scenarios.bounded(&id, load, Loaded::cache_bytes)?;
         if twin.identity.layers == texts {
             return Ok(twin);
         }
         // Another list of layers with the same twin ID is held.
-        load().map(Arc::new)
+        self.scenarios.bounded(
+            &format!("{}:{:?}", twin.identity.id, texts),
+            load,
+            Loaded::cache_bytes,
+        )
     }
 
     /// The twin of a topology name with the layers of `layers`.
@@ -907,18 +1085,29 @@ impl Tools {
     pub fn named(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {
         self.held(&r.base)?;
         let load = || self.build(&r.name, &r.base, &r.plan);
-        let twin = self.scenarios.get_or_load(&r.identity.id, load)?;
+        let twin = self
+            .scenarios
+            .bounded(&r.identity.id, load, Loaded::cache_bytes)?;
         if twin.identity.layers == r.identity.layers {
             return Ok(twin);
         }
         // Another list of layers with the same twin ID is held.
-        load().map(Arc::new)
+        self.scenarios.bounded(
+            &format!("{}:{:?}", twin.identity.id, r.identity.layers),
+            load,
+            Loaded::cache_bytes,
+        )
     }
 
     /// Releases the held twins of the revisions of the scenario `name`.
     pub fn forget_scenario(&self, name: &str) {
         let infix = format!("~{name}~");
-        self.scenarios.forget(|id| id.contains(&infix));
+        let shared = format!(
+            "~{}~",
+            rsim_contract::twin::ScenarioKey::Shared(name).segment()
+        );
+        self.scenarios
+            .forget(|id| id.contains(&infix) || id.contains(&shared));
     }
 
     /// Holds the twin that a write built with the scenario twins.
@@ -927,7 +1116,7 @@ impl Tools {
             let id = twin.identity.id.clone();
             let _ = self
                 .scenarios
-                .get_or_load(&id, || Ok::<_, QueryError>(twin));
+                .bounded(&id, || Ok(twin), Loaded::cache_bytes);
         }
         written.out
     }
@@ -1104,6 +1293,15 @@ impl Tools {
 
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
+        self.call_bounded(name, arguments, usize::MAX)
+    }
+
+    pub(crate) fn call_bounded(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        response_limit: usize,
+    ) -> Option<Output> {
         if let Some(scope) = Self::required_scope(name)
             && let Err(e) = self.require_scope(scope, &format!("the tool {name}"))
         {
@@ -1147,22 +1345,54 @@ impl Tools {
                         .inspect(observe)
                         .map(|twin| commands::devices(&t, &twin))
                 })
-                .map(|o| answer(&o, freshness.get())),
+                .and_then(|o| answer(&o, freshness.get(), response_limit)),
             "path_query" => args::form(arguments).and_then(|form| {
-                args::query(arguments, &["form"]).and_then(|q| {
+                args::query(arguments, &["form", "compact"]).and_then(|q| {
+                    let compact = match arguments.get("compact") {
+                        None | Some(Value::Bool(false)) => false,
+                        Some(Value::Bool(true)) if form == Form::Full => true,
+                        _ => {
+                            return Err(QueryError::new(
+                                rsim_cli::ErrorCode::InvalidQuery,
+                                "compact must be boolean and requires form full when true",
+                            ));
+                        }
+                    };
                     let t = with_layers(&q.topology)?;
+                    if compact {
+                        let full = service::Request::Path(&q).execute(&t)?.full()?;
+                        return answer(&json::compact(full)?, freshness.get(), response_limit);
+                    }
                     match form {
-                        Form::Full => commands::path(&q, &t).map(|o| answer(&o, freshness.get())),
-                        f => commands::path_brief(&q, &t, f).map(|o| answer(&o, freshness.get())),
+                        Form::Full => commands::path(&q, &t)
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
+                        f => commands::path_brief(&q, &t, f)
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
                     }
                 })
             }),
             "set_query" => args::form(arguments).and_then(|form| {
-                args::set_query(arguments, &["form"]).and_then(|q| {
+                args::set_query(arguments, &["form", "compact"]).and_then(|q| {
+                    let compact = match arguments.get("compact") {
+                        None | Some(Value::Bool(false)) => false,
+                        Some(Value::Bool(true)) if form == Form::Full => true,
+                        _ => {
+                            return Err(QueryError::new(
+                                rsim_cli::ErrorCode::InvalidQuery,
+                                "compact must be boolean and requires form full when true",
+                            ));
+                        }
+                    };
                     let t = with_layers(&q.topology)?;
+                    if compact {
+                        let full = service::Request::Set(&q).execute(&t)?.full()?;
+                        return answer(&json::compact(full)?, freshness.get(), response_limit);
+                    }
                     match form {
-                        Form::Full => commands::set(&q, &t).map(|o| answer(&o, freshness.get())),
-                        f => commands::set_brief(&q, &t, f).map(|o| answer(&o, freshness.get())),
+                        Form::Full => commands::set(&q, &t)
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
+                        f => commands::set_brief(&q, &t, f)
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
                     }
                 })
             }),
@@ -1174,16 +1404,16 @@ impl Tools {
                     if lines {
                         rsim_cli::sources::attach(&mut o, t);
                     }
-                    answer(&o, freshness.get())
+                    answer(&o, freshness.get(), response_limit)
                 };
                 match args::mode(arguments) {
                     Ok(false) => args::step(arguments).and_then(|(q, at)| {
                         let t = with_layers(&q.topology)?;
-                        commands::explain(&q, at, &t).map(|o| with_lines(o, &t))
+                        commands::explain(&q, at, &t).and_then(|o| with_lines(o, &t))
                     }),
                     Ok(true) => args::set_step(arguments).and_then(|(q, at)| {
                         let t = with_layers(&q.topology)?;
-                        commands::explain_set(&q, at, &t).map(|o| with_lines(o, &t))
+                        commands::explain_set(&q, at, &t).and_then(|o| with_lines(o, &t))
                     }),
                     Err(e) => Err(e),
                 }
@@ -1223,18 +1453,14 @@ impl Tools {
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let twin = with_layers(&a.topology)?;
-                tables::search(&a.topology, &twin, &a.q).map(|mut o| {
-                    if self.allowed_tables.is_some() {
-                        o.groups.retain(|g| self.allows_table(&g.table));
-                    }
-                    answer(&o, freshness.get())
-                })
+                tables::search_permitted(&a.topology, &twin, &a.q, |name| self.allows_table(name))
+                    .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
             "list_suites" => self
                 .suites()
                 .and_then(|s| s.list())
-                .map(|o| answer(&o, freshness.get())),
+                .and_then(|o| answer(&o, freshness.get(), response_limit)),
             "run_suite" => serde_json::from_value::<rsim_contract::suite::SuiteArgs>(
                 Value::Object(arguments.clone()),
             )
@@ -1243,7 +1469,7 @@ impl Tools {
                 let suite = self.suites()?.read(&a.suite)?;
                 let twin = with_layers(&a.topology)?;
                 rsim_cli::suites::run(&a.topology, &twin, &suite)
-                    .map(|o| answer(&o, freshness.get()))
+                    .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "impact_report" => serde_json::from_value::<rsim_contract::impact::ImpactArgs>(
                 Value::Object(arguments.clone()),
@@ -1254,14 +1480,14 @@ impl Tools {
                 let twin = with_layers(&a.topology)?;
                 let base = self.base_of(&twin)?;
                 rsim_cli::impact::report(&a.topology, &twin, &base, &suites, a.limit)
-                    .map(|o| answer(&o, freshness.get()))
+                    .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "blast_radius" => args::set_query(arguments, &["limit"]).and_then(|q| {
                 let limit = args::count(arguments, "limit")?;
                 let twin = with_layers(&q.topology)?;
                 let base = self.base_of(&twin)?;
                 rsim_cli::blast::radius(&q, &twin, &base, limit)
-                    .map(|o| answer(&o, freshness.get()))
+                    .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "sweep" => args::set_query(arguments, &args::SWEEP_FIELDS).and_then(|q| {
                 let select = args::selector(arguments)?;
@@ -1304,7 +1530,7 @@ impl Tools {
                     maximum,
                     args::sweep_options(arguments)?,
                 )
-                .map(|o| answer(&o, freshness.get()))
+                .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
                 Value::Object(arguments.clone()),
@@ -1313,14 +1539,16 @@ impl Tools {
             .and_then(|a| {
                 let t = a.topology.clone();
                 let twin = self.twin(&t).inspect(observe)?;
-                rsim_cli::topology::topology(&t, &twin, &a).map(|o| answer(&o, freshness.get()))
+                rsim_cli::topology::topology(&t, &twin, &a)
+                    .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "run_claim" => serde_json::from_value::<ClaimArgs>(Value::Object(arguments.clone()))
                 .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
                 .and_then(|a| {
                     let t = a.topology.clone();
                     let twin = with_layers(&t)?;
-                    rsim_cli::claims::run(&t, &twin, &a).map(|o| answer(&o, freshness.get()))
+                    rsim_cli::claims::run(&t, &twin, &a)
+                        .and_then(|o| answer(&o, freshness.get(), response_limit))
                 }),
             "table_query" => {
                 serde_json::from_value::<TableQueryArgs>(Value::Object(arguments.clone()))
@@ -1338,7 +1566,7 @@ impl Tools {
                         }
                         match a.verb.unwrap_or_default() {
                             TableVerb::Show => tables::show(&t, &twin, name, s)
-                                .map(|o| answer(&o, freshness.get())),
+                                .and_then(|o| answer(&o, freshness.get(), response_limit)),
                             TableVerb::Top => tables::top(
                                 &t,
                                 &twin,
@@ -1348,7 +1576,7 @@ impl Tools {
                                 a.ascending.unwrap_or(false),
                                 s,
                             )
-                            .map(|o| answer(&o, freshness.get())),
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
                             TableVerb::Lpm => tables::lpm(
                                 &t,
                                 &twin,
@@ -1357,15 +1585,15 @@ impl Tools {
                                 a.address.as_deref().unwrap_or_default(),
                                 s,
                             )
-                            .map(|o| answer(&o, freshness.get())),
+                            .and_then(|o| answer(&o, freshness.get(), response_limit)),
                             TableVerb::Unique => {
                                 let mut sel = s.clone();
                                 let columns = sel.columns.take().unwrap_or_default();
                                 tables::unique(&t, &twin, name, &columns, &sel)
-                                    .map(|o| answer(&o, freshness.get()))
+                                    .and_then(|o| answer(&o, freshness.get(), response_limit))
                             }
                             TableVerb::Summarize => tables::summarize(&t, &twin, name, s)
-                                .map(|o| answer(&o, freshness.get())),
+                                .and_then(|o| answer(&o, freshness.get(), response_limit)),
                         }
                     })
             }
@@ -1440,7 +1668,11 @@ fn take_down(arguments: &mut Map<String, Value>) -> Result<Vec<String>, QueryErr
 }
 
 /// Include warnings in the result itself for clients that omit MCP metadata.
-fn answer<T: Serialize>(value: &T, status: Option<&Freshness>) -> String {
+fn answer<T: Serialize>(
+    value: &T,
+    status: Option<&Freshness>,
+    limit: usize,
+) -> Result<String, QueryError> {
     #[derive(Serialize)]
     struct WithStatus<'a, T> {
         #[serde(flatten)]
@@ -1453,9 +1685,27 @@ fn answer<T: Serialize>(value: &T, status: Option<&Freshness>) -> String {
             || freshness.reload_error.is_some()
             || freshness.newest.as_ref() != Some(&freshness.served))
     {
-        return text(&WithStatus { value, freshness });
+        return encode(&WithStatus { value, freshness }, limit);
     }
-    text(value)
+    encode(value, limit)
+}
+
+fn encode<T: Serialize>(value: &T, limit: usize) -> Result<String, QueryError> {
+    let mut buffer = rsim_cli::service::Buffer::new(limit);
+    if serde_json::to_writer(&mut buffer, value).is_err() {
+        return Err(if buffer.exceeded {
+            QueryError::new(
+                rsim_cli::ErrorCode::ResourceLimit,
+                "tool result exceeds response capacity, narrow the request",
+            )
+        } else {
+            QueryError::new(
+                rsim_cli::ErrorCode::Internal,
+                "could not encode the tool result",
+            )
+        });
+    }
+    Ok(String::from_utf8(buffer.into_bytes()).expect("JSON is UTF-8"))
 }
 
 fn text<T: Serialize>(v: &T) -> String {
@@ -2013,6 +2263,28 @@ mod tests {
     }
 
     #[test]
+    fn search_chooses_exact_or_substring_matching_within_the_allowlist() {
+        for allowed in [vec!["functions".to_owned()], vec![]] {
+            let client = super::Tools::default().with_access(super::ToolAccess {
+                author: "reader".into(),
+                scopes: Some(vec!["rsim.twin.tables".into()]),
+                allowed_tables: Some(allowed.clone()),
+            });
+            let args = serde_json::json!({"topology":"leaf-spine","q":"eth9"});
+            let response = client.call("search", args.as_object().unwrap()).unwrap();
+            assert!(!response.is_error, "{}", response.json);
+            let result: serde_json::Value = serde_json::from_str(&response.json).unwrap();
+            let names: Vec<_> = result["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["table"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, allowed);
+        }
+    }
+
+    #[test]
     fn scoped_tools_enforce_domain_scopes_and_table_allowlists() {
         let base = super::Tools::default();
         let scoped = base.with_access(super::ToolAccess {
@@ -2079,5 +2351,78 @@ mod tests {
                 .unwrap();
             assert_eq!(op.tool, None, "{id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    #[test]
+    fn externally_pinned_models_stay_charged_until_the_last_reader_releases_them() {
+        let mut cache = Recent::new(1);
+        cache.byte_limit = 10;
+        let load = |k: &str, n: usize| cache.bounded(k, || Ok(n), |v| *v);
+        let first = load("a", 6).unwrap();
+        let second = load("b", 4).unwrap();
+        assert_eq!(cache.stats().live_bytes, 10);
+        assert_eq!(cache.stats().retired_pins, 1);
+        assert_eq!(
+            load("c", 8).unwrap_err().code,
+            rsim_cli::ErrorCode::ResourceLimit
+        );
+        assert_eq!((*first, *second), (6, 4));
+        drop((first, second));
+        assert_eq!(cache.stats().live_bytes, 0);
+        assert_eq!(*load("c", 8).unwrap(), 8);
+        assert_eq!(cache.stats().active, 0);
+        assert!(load("d", 11).is_err());
+        assert_eq!(cache.keys(), ["c"]);
+    }
+
+    #[test]
+    fn different_builds_and_waiters_are_bounded_and_failures_release_capacity() {
+        let cache = Recent::new(4);
+        let gate = std::sync::Barrier::new(BUILD_LIMIT + 1);
+        let end = std::sync::Barrier::new(BUILD_LIMIT + 1);
+        std::thread::scope(|scope| {
+            for n in 0..REQUEST_LIMIT {
+                let (cache, gate, end) = (&cache, &gate, &end);
+                scope.spawn(move || {
+                    cache.bounded(
+                        &n.to_string(),
+                        || {
+                            if n < BUILD_LIMIT {
+                                gate.wait();
+                                end.wait();
+                            }
+                            Ok(n)
+                        },
+                        |_| 1,
+                    )
+                });
+                if n + 1 == BUILD_LIMIT {
+                    gate.wait();
+                }
+            }
+            let start = std::time::Instant::now();
+            while cache.stats().waiting != REQUEST_LIMIT - BUILD_LIMIT
+                && start.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
+            let stats = cache.stats();
+            let refused = cache.bounded("extra", || Ok(100), |_| 1);
+            end.wait();
+            assert_eq!(stats.active, BUILD_LIMIT);
+            assert_eq!(stats.waiting, REQUEST_LIMIT - BUILD_LIMIT);
+            assert_eq!(
+                refused.unwrap_err().code,
+                rsim_cli::ErrorCode::ResourceLimit
+            );
+        });
+        assert_eq!(cache.stats().active, 0);
+        assert_eq!(cache.stats().waiting, 0);
+        assert_eq!(cache.stats().completed, 4);
+        assert_eq!(cache.stats().builds, REQUEST_LIMIT as u64);
     }
 }

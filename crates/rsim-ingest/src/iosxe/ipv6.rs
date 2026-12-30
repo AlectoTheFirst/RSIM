@@ -56,6 +56,8 @@ fn path(text: &str, names: &Names) -> Option<(Option<IpAddr>, Option<String>)> {
 /// table with no header is the global table. A route line, and each path of
 /// it, that is not read is an unread line with its prefix.
 pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
+    #[cfg(test)]
+    crate::iosxr::state::decode_counts::record(super::profile::PLATFORM, file);
     let multicast = Prefix::new(IpAddr::V6(MULTICAST), MULTICAST_LENGTH);
     let lines: Vec<&str> = rsim_textfsm::split_lines(text).collect();
     let mut out = Ipv6Rib::default();

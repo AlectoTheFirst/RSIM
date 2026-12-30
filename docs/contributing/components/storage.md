@@ -31,11 +31,17 @@ When adding columns to a [table schema](../../../crates/rsim-store/src/table.rs)
 
 Keep the parent check and the atomic replacement of `HEAD` under the `PUBLISH` lock. If the prepared parent differs from `HEAD`, return `StoreError::Conflict` and leave the published snapshot intact.
 
+Each cycle takes a separate shared lock on `LOCK` from `begin` through publication or abandonment. This also protects staged dependencies from pruning on the same store handle. Before advancing `HEAD`, check the parent and dependencies, reopen the staged snapshot and sync the directories that hold its files.
+
+Keep row staging bounded. The writer groups rows in batches targeting 1 MiB and retains up to 8 MiB of row buffers across devices. A larger row forms its own batch. Overflow goes to an encrypted temporary file owned by the cycle. Preserve the section-relative row index across batches, including when a later update replaces a device.
+
 ## Readers and pruning
 
 Keep the store free of network code. The reader uses no clock or randomness. `Store::open_read` writes nothing. Read handles cannot prune.
 
 `Store::pinned_snapshot` holds a shared lock on `LOCK` until it locks the selected snapshot. Each copy from `read_handle` retains that pin. If a parent disappears during a read, retry the walk at most twice. When replacing a pinned manifest with a checkpoint, preserve its original inode with a hard link at `pins/<cycle>`.
+
+Group table references by cycle file. Check the version and row bounds before selecting the union of live ranges. Decode each range once and return the device slices in device order. Offline verification checks the entire file.
 
 A writer holds a shared lock on `LOCK`. [Pruning](../../../crates/rsim-store/src/prune.rs) skips the lock upgrade when no older snapshot qualifies. Otherwise, it needs the exclusive lock and returns `StoreError::Conflict` on contention. Restore the shared lock after the attempt.
 

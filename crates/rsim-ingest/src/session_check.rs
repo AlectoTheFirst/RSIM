@@ -66,7 +66,7 @@ const BFD_SOURCE: (u16, u16) = (49152, 65535);
 const NOT_KNOWN: &str = "the result of the filters is not known";
 
 /// The session or interface whose BFD configuration is queried.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BfdScope {
     BgpNeighbor(IpAddr),
     OspfInterface { name: String, ipv4: bool },

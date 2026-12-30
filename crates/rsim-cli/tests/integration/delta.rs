@@ -453,6 +453,36 @@ fn check_route_edits(
         let impact = report(&on);
         assert_eq!(text(&report(&full)), text(&impact));
         assert_eq!(
+            impact.twin.layers,
+            layers.iter().map(Layer::text).collect::<Vec<_>>()
+        );
+        if expected == ReasonCode::IncompleteTable {
+            let group = impact.uncertain.iter().find(|g| g.cause == "W0").unwrap();
+            assert_eq!(group.reason, NOT_RECOMPUTED);
+            let route = group.routes.iter().find(|r| r.prefix == prefix).unwrap();
+            assert!(
+                route
+                    .after
+                    .as_ref()
+                    .unwrap()
+                    .unknown
+                    .as_deref()
+                    .unwrap()
+                    .contains(NOT_RECOMPUTED)
+            );
+        } else if prefix == PREFIX && expected == ReasonCode::Routed {
+            let route = impact
+                .confirmed
+                .routes
+                .iter()
+                .find(|r| r.prefix == prefix)
+                .unwrap();
+            let after = route.after.as_ref().unwrap();
+            assert_eq!(after.kind, "static");
+            assert_eq!(after.next_hops, ["192.0.2.130@eth2"]);
+            assert!(after.unknown.is_none());
+        }
+        assert_eq!(
             impact
                 .uncertain
                 .iter()
@@ -492,6 +522,89 @@ fn check_route_edits(
         }
     }
     delta::same_path(&original, &path(&snapshot, target));
+}
+
+#[test]
+fn recursive_discard_compares_the_winning_distance_and_rechecks_rip() {
+    use ReasonCode::{IncompleteTable, NullRoute};
+    for gateway_route in ["0.0.0.0/0", "203.0.113.0/24"] {
+        for observed in [Some(1), None, Some(222)] {
+            let mut input = backup_router("rip", Some("eth2"), None);
+            let Input::Vyos {
+                config, collected, ..
+            } = &mut input
+            else {
+                unreachable!()
+            };
+            let mut cfg: Value = serde_json::from_slice(config).unwrap();
+            let target = |d: &str| json!({"next-hop":{"203.0.113.5":{"distance":d}}});
+            cfg["protocols"]["static"]["route"] = json!({
+                (PREFIX): target("1"),
+                (gateway_route): {"blackhole":{"distance":"1"}}
+            });
+            *config = serde_json::to_vec(&cfg).unwrap();
+            let selected = &mut collected.routes[3];
+            selected.kind = Some("blackhole".into());
+            selected.interface = None;
+            selected.distance = observed;
+            collected.routes[4].next_hop = Some("192.0.2.130".into());
+            let gateway = &mut collected.routes[5];
+            gateway.protocol = "static".into();
+            gateway.distance = Some(1);
+            gateway.prefix = gateway_route.into();
+            if observed == Some(222) {
+                let snapshot = estate::assemble(vec![input]);
+                let row = snapshot.guard["edge"]
+                    .iter()
+                    .find(|row| row.prefix.to_string() == PREFIX)
+                    .unwrap();
+                assert_eq!(row.category, rsim_guard::Category::Differ);
+                assert_eq!(row.fields, ["distance"]);
+                continue;
+            }
+            let edit = |d: &str| vec![static_edit(json!({(PREFIX):target(d)}))];
+            check_route_edits(
+                input.clone(),
+                PREFIX,
+                "198.51.100.9",
+                vec![
+                    (edit("1"), NullRoute),
+                    (edit("100"), NullRoute),
+                    (edit("250"), IncompleteTable),
+                    (vec![], NullRoute),
+                    (edit("250"), IncompleteTable),
+                ],
+            );
+            // RIP at the same distance with no metric is still uncertain
+            // under FRR. A separate static backup has no such competitor.
+            let alternate = static_edit(json!({(PREFIX): {"next-hop": {
+                "203.0.113.5": {"distance": "250"},
+                "192.0.2.130": {"distance": "120"}
+            }}}));
+            check_route_edits(
+                input.clone(),
+                PREFIX,
+                "198.51.100.9",
+                vec![(vec![alternate.clone()], IncompleteTable)],
+            );
+            let Input::Vyos {
+                config, collected, ..
+            } = &mut input
+            else {
+                unreachable!()
+            };
+            collected.routes[4].protocol = "static".into();
+            cfg["protocols"]["static"]["route"][PREFIX]["next-hop"]["192.0.2.130"] =
+                json!({"distance":"120"});
+            *config = serde_json::to_vec(&cfg).unwrap();
+            check_route_edits(
+                input,
+                PREFIX,
+                "198.51.100.9",
+                vec![(vec![alternate], ReasonCode::Routed), (vec![], NullRoute)],
+            );
+        }
+    }
 }
 
 #[test]
@@ -582,4 +695,23 @@ fn distance_edit_with_missing_selected_distance() {
             (edit("250"), IncompleteTable),
         ],
     );
+}
+
+#[test]
+fn a_prepared_comparison_matches_lazy_loading_and_complete_rebuilds() {
+    let folder = store("delta-prepared");
+    let top = format!("store:{folder}");
+    let lazy = commands::load_store(&folder).unwrap();
+    assert!(lazy.scenario_base.lock().unwrap().is_none());
+    let prepared = commands::load_for_changes(&folder, None).unwrap();
+    assert!(prepared.scenario_base.lock().unwrap().is_some());
+    assert_eq!(answers(&top, &lazy), answers(&top, &prepared));
+    let edits = [Layer::link_down("r1:Ethernet1/1").unwrap()];
+    for layers in [&edits[..], &[][..], &edits[..]] {
+        let held = commands::load_on(&prepared, &folder, layers, None).unwrap();
+        let complete = commands::load_store_at(&folder, None, layers).unwrap();
+        assert_eq!(held.identity.id, complete.identity.id);
+        assert_eq!(answers(&top, &held), answers(&top, &complete));
+    }
+    assert!(lazy.scenario_base.lock().unwrap().is_none());
 }

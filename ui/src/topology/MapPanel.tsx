@@ -2,7 +2,7 @@
 // links and its endpoints, and the actions of the device.
 import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
-import { tableRows } from "../api/client";
+import { useRowPages } from "../page/rowPages";
 import { HatchText } from "../page/Hatch";
 import { Pill } from "../page/Pill";
 import { Panel } from "../page/Panel";
@@ -13,7 +13,7 @@ import { SIZE } from "../theme";
 import { ConfigDialog } from "../whatif/ConfigDialog";
 import { LayerEditor } from "../whatif/LayerEditor";
 import type { EditIn } from "../whatif/model";
-import { type EndpointRow, FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
+import { FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
 import { usePanelEdit } from "./panelEdit";
 import { useDeviceFacts } from "./panelFacts";
@@ -154,33 +154,19 @@ function Sessions(props: { rows: PanelSession[]; resetKey: string; onShow: (id: 
   );
 }
 
-interface Page {
-  device: string;
-  rows: EndpointRow[];
-  cursor: string | null;
-  busy: boolean;
-}
-
 function Endpoints(props: { twin: string; device: string }) {
-  const [page, setPage] = useState<Page>({ device: "", rows: [], cursor: null, busy: false });
   const [current, setCurrent] = useState<number | null>(null);
   const [query, setQuery] = useState("");
-
-  const load = (device: string, cursor: string | null, rows: EndpointRow[]) => {
-    setPage({ device, rows, cursor, busy: true });
-    tableRows(props.twin, "attachments", { ...endpointsParams(device, PAGE, cursor), columns: "host,address,interface", sort: "interface,host,address" })
-      .then((t) => setPage((p) => (p.device === device ? { device, rows: [...rows, ...endpointRowsOf(t)], cursor: t.next_cursor ?? null, busy: false } : p)))
-      .catch(() => setPage((p) => (p.device === device ? { ...p, cursor: null, busy: false } : p)));
-  };
-
-  useEffect(() => {
-    setCurrent(null);
-    setQuery("");
-    load(props.device, null, []);
-  }, [props.twin, props.device]);
-
-  const rows = page.device === props.device ? page.rows : [];
+  const page = useRowPages(props.twin, "attachments", {
+    ...endpointsParams(props.device, PAGE, null), columns: "host,address,interface", sort: "interface,host,address",
+  });
   const needle = query.trim().toLowerCase();
+  useEffect(() => setQuery(""), [props.twin, props.device]);
+  useEffect(() => setCurrent(null), [props.twin, props.device, needle]);
+  useEffect(() => {
+    if (needle && page.more && !page.busy) page.load();
+  }, [needle, page.more, page.busy, page.rows]);
+  const rows = endpointRowsOf(page);
   const filtered = needle
     ? rows.filter((r) => [r.host, r.address, r.interface].some((v) => v !== null && v.toLowerCase().includes(needle)))
     : rows;
@@ -188,6 +174,8 @@ function Endpoints(props: { twin: string; device: string }) {
   return (
     <section class="map-section fill">
       <h3 class="t-section">Endpoints</h3>
+      {page.problem && <div class="c-drop t-body">{page.problem}</div>}
+      {needle && (page.more || page.busy) && <div role="status">Searching beyond {page.rows.length} rows</div>}
       <input {...NO_FILL}
         type="search"
         class="t-value map-endpoints-filter"
@@ -204,8 +192,8 @@ function Endpoints(props: { twin: string; device: string }) {
         estimate={SIZE.button}
         current={current}
         onCurrent={setCurrent}
-        resetKey={`${props.device}\u0000${needle}`}
-        onEnd={page.cursor && !page.busy ? () => load(page.device, page.cursor, page.rows) : undefined}
+        resetKey={`${props.twin}\u0000${props.device}\u0000${needle}`}
+        onEnd={page.more && !page.busy ? page.load : undefined}
         headHeight={SIZE.button}
         head={
           <div class="map-row map-endpoint head">

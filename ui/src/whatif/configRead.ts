@@ -5,7 +5,7 @@
 // text files from the provenance spans of the table `functions`, and the
 // masked lines of one file from `/v1/twins/{twin}/sources`.
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
-import { ApiProblem, allRows, getConfigText, getSourceLines, listConfigSections } from "../api/client";
+import { ApiProblem, allRows, getConfigText, getSourceLines, configSections } from "../api/client";
 import { hasScope, problemText } from "../auth/model";
 import { UserContext } from "../auth/user";
 import { type ConfigFileSpans, type ConfigLine, chunkSpanRanges, extractConfigFiles, sectionFiles } from "./sources";
@@ -52,14 +52,22 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   const [error, setError] = useState<string | null>(null);
   // The number of the newest read: the answer of an older read is dropped.
   const read = useRef(0);
+  const served = useRef(twin);
+  const controller = useRef<AbortController | null>(null);
+  const begin = () => {
+    controller.current?.abort();
+    controller.current = new AbortController();
+    return ++read.current;
+  };
 
   /** The lines of the windows of the spans of `f`, at most `MAX_WINDOWS` windows. */
   const spanLines = async (f: ConfigFileSpans): Promise<{ lines: ConfigLine[]; truncated: boolean }> => {
     const windows = chunkSpanRanges(f.ranges);
+    const signal = controller.current?.signal;
     const byNum = new Map<number, string>();
     for (const [first_line, last_line] of windows.slice(0, MAX_WINDOWS)) {
       try {
-        const out = await getSourceLines(twin, { file: f.file, first_line, last_line });
+        const out = await getSourceLines(served.current, { file: f.file, first_line, last_line }, signal);
         for (const line of out.lines) byNum.set(line.number, line.text);
       } catch (e: unknown) {
         if (e instanceof ApiProblem && e.code === "not_a_source_span") continue;
@@ -77,7 +85,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
     const out: ConfigLine[] = [];
     let first: number | null = 1;
     while (first !== null && id === read.current) {
-      const page = await getConfigText(twin, device.trim(), f.section, first);
+      const page = await getConfigText(served.current, device.trim(), f.section, first, controller.current?.signal);
       if (page.file !== f.file) throw new Error(`${f.section} changed during the read`);
       for (const l of page.lines) out.push({ number: l.number, text: l.text });
       const next: number | null = page.next_line ?? null;
@@ -106,13 +114,16 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   };
 
   /** The files of the device. A device with no source text has no file. */
-  const readFiles = async (): Promise<ConfigFileSpans[]> => {
+  const readFiles = async (id: number): Promise<ConfigFileSpans[]> => {
     if (!full) {
-      const table = await allRows(twin, "functions", { device: device.trim(), columns: "provenance" });
+      const table = await allRows(twin, "functions", { device: device.trim(), columns: "provenance" }, controller.current?.signal);
+      if (id === read.current) served.current = table.twin;
       return extractConfigFiles(table.columns, table.rows);
     }
     try {
-      return sectionFiles(await listConfigSections(twin, device.trim()));
+      const sections = await configSections(twin, device.trim(), controller.current?.signal);
+      if (id === read.current) served.current = sections.twin;
+      return sectionFiles(sections.sections);
     } catch (e: unknown) {
       if (e instanceof ApiProblem && e.code === "no_source_text") return [];
       throw e;
@@ -120,13 +131,13 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   };
 
   const discover = async () => {
-    const id = ++read.current;
+    const id = begin();
     setBusy(true);
     setError(null);
     setLines([]);
     setWhole(false);
     try {
-      const found = await readFiles();
+      const found = await readFiles(id);
       if (id !== read.current) return;
       setFiles(found);
       const first = found[0];
@@ -151,6 +162,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
     setSelectedFile("");
     void discover();
     return () => {
+      controller.current?.abort();
       read.current++;
     };
   }, [twin, device, full]);
@@ -168,7 +180,7 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
       const next = files?.find((f) => f.file === file);
       if (!next) return;
       setSelectedFile(next.file);
-      void loadFileLines(next, ++read.current);
+      void loadFileLines(next, begin());
     },
   };
 }

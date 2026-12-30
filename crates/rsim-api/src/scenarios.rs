@@ -219,6 +219,7 @@ pub fn route(
 ) -> Result<Response, Problem> {
     let tools = state.tools();
     let scenarios = tools.scenarios().map_err(from_query_error)?;
+    let scenarios = user.map_or_else(|| scenarios.clone(), |u| for_user(scenarios, u));
     let author = user.map_or(AUTHOR, |u| u.name.as_str());
     let key = req.headers.get("idempotency-key").map(String::as_str);
     let not_allowed = |allowed: &str| {
@@ -353,4 +354,18 @@ pub fn route(
 /// user with the scope.
 pub fn can_write(user: Option<&Principal>) -> bool {
     user.is_none_or(|u| u.has(rsim_inventory::SCOPE_WHATIF_WRITE))
+}
+
+/// Keep the actor and token identifiers with the write through publication.
+pub(crate) fn for_user(
+    s: &rsim_cli::scenarios::Scenarios,
+    u: &Principal,
+) -> rsim_cli::scenarios::Scenarios {
+    s.for_user(
+        u.user_id,
+        match u.via {
+            rsim_inventory::Via::Session => None,
+            rsim_inventory::Via::Token(id) => Some(id),
+        },
+    )
 }

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, share_span_files};
-use rsim_engine::{Functions, Twin, TwinBuilder};
+use rsim_engine::{Twin, TwinBuilder};
 use rsim_store::{Format, HaSetting, Hash, SectionStatus, Snapshot, Store, StoreError};
 use serde_json::Value;
 
@@ -238,30 +238,26 @@ struct CoverageReuse {
 type Unread = fn(&Document, &Table, &BTreeSet<u32>) -> Vec<String>;
 
 impl CoverageReuse {
-    /// The results of the held base for a device with no candidate config.
-    fn held(&self, patches: &Patches, device: &str) -> Option<&Covered> {
-        if patches.contains_key(device) {
+    /// Coverage depends on the same document, route tables and profile
+    /// as the parsed device. A matching name alone cannot authorize reuse.
+    fn held(&self, device: &str, reused: bool) -> Option<&Covered> {
+        if !reused {
             return None;
         }
         self.held.as_ref()?.get(device)
     }
 
-    /// The coverage and the unread stanzas of the config `doc` of a device
-    /// with the coverage table `table` and the read lines `read`: the
-    /// results of the held base, or the results of `classify` and
-    /// `unread`.
-    #[allow(clippy::too_many_arguments)]
     fn of(
         &mut self,
-        device: &str,
-        patches: &Patches,
+        parsed: &Parsed,
+        reused: bool,
         hidden: bool,
-        doc: &Document,
-        table: &Table,
         read: &BTreeSet<u32>,
         unread: Unread,
     ) -> (Coverage, Vec<String>) {
-        let held = self.held(patches, device);
+        let device = &parsed.name;
+        let (doc, table) = (&parsed.doc, &parsed.table);
+        let held = self.held(device, reused);
         let coverage = match held {
             Some(c) => c.coverage.clone(),
             None => classify(doc, table),
@@ -291,7 +287,7 @@ impl CoverageReuse {
 struct Reuse {
     /// The functions of the twin of the base. A function of the pass with
     /// the identifier and the content of one of them gives place to it.
-    share: Option<std::sync::Arc<Functions>>,
+    builder: TwinBuilder,
     /// The BGP calculation of a held base. A BGP calculation of the pass
     /// takes the result of the calculation at the same position that read
     /// the same input.
@@ -932,7 +928,11 @@ struct Router {
     file: String,
 }
 
+mod devices;
+mod stages;
+mod summaries;
 mod unavailable;
+use stages::{Read, read};
 pub use unavailable::Unavailable;
 
 mod bfd;
@@ -1362,10 +1362,127 @@ pub fn session_inputs(
     Ok(out)
 }
 
+fn empty_estate(builder: TwinBuilder) -> Estate {
+    Estate {
+        builder,
+        coverage: BTreeMap::new(),
+        previews: Vec::new(),
+        source_changes: BTreeSet::new(),
+        unread: BTreeMap::new(),
+        unread_sections: BTreeMap::new(),
+        notes: BTreeMap::new(),
+        bgp: BTreeMap::new(),
+        bgp_coverage: BTreeMap::new(),
+        facts: BTreeMap::new(),
+        seen: Vec::new(),
+        cable_guard: Vec::new(),
+        fabric: BTreeMap::new(),
+        guests: Vec::new(),
+        mtu: BTreeMap::new(),
+        guard: BTreeMap::new(),
+        unguarded: BTreeMap::new(),
+        ospf_guard: BTreeMap::new(),
+        links: BTreeMap::new(),
+        ospf_ports: Vec::new(),
+        ospf_active: BTreeSet::new(),
+        ospf_contradicted: BTreeSet::new(),
+        bridge_ports: BTreeMap::new(),
+        access_ports: BTreeMap::new(),
+        channels: BTreeMap::new(),
+        member_links: BTreeMap::new(),
+        capacities: BTreeMap::new(),
+        channel_min_links: BTreeMap::new(),
+        endpoints: BTreeMap::new(),
+        unifi_routers: BTreeMap::new(),
+        unifi_behind: BTreeMap::new(),
+        pve_segments: BTreeMap::new(),
+        pve_seen: BTreeMap::new(),
+        vendors: BTreeMap::new(),
+        base: BTreeMap::new(),
+        covered: BTreeMap::new(),
+        parsed: BTreeMap::new(),
+        summaries: BTreeMap::new(),
+        join: None,
+        lowerings: BTreeMap::new(),
+        ospf_differs: BTreeMap::new(),
+        ospf_builds: Vec::new(),
+        reused: Reused::default(),
+        spanning_tree: Default::default(),
+        tree_base: Default::default(),
+        gateways: Default::default(),
+        bgp_routing: None,
+        control: Default::default(),
+    }
+}
+
+/// Assemble the snapshot and the retained inputs for an operation that
+/// already requested a comparison. Ordinary snapshot loads retain none of
+/// the scenario work. The snapshot projection owns its builder and facts.
+/// Only the metadata read by both the service and the next pass is copied.
+pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base), StoreError> {
+    share_span_files(|| {
+        let decoded = read(store, snap)?;
+        let reuse = Reuse {
+            keep: true,
+            ..Default::default()
+        };
+        let (mut source, _) = assemble_pass(
+            decoded.inputs.clone(),
+            &decoded.sessions,
+            Plan::Base(BTreeSet::new()),
+            &Patches::new(),
+            reuse,
+        );
+        let mut snapshot = empty_estate(std::mem::take(&mut source.builder));
+        snapshot.coverage = std::mem::take(&mut source.coverage);
+        snapshot.unread = std::mem::take(&mut source.unread);
+        snapshot.unread_sections = std::mem::take(&mut source.unread_sections);
+        snapshot.notes = std::mem::take(&mut source.notes);
+        snapshot.bgp = std::mem::take(&mut source.bgp);
+        snapshot.bgp_coverage = std::mem::take(&mut source.bgp_coverage);
+        snapshot.cable_guard = std::mem::take(&mut source.cable_guard);
+        snapshot.seen = std::mem::take(&mut source.seen);
+        snapshot.fabric = std::mem::take(&mut source.fabric);
+        snapshot.guests = std::mem::take(&mut source.guests);
+        snapshot.mtu = std::mem::take(&mut source.mtu);
+        snapshot.spanning_tree = std::mem::take(&mut source.spanning_tree);
+        snapshot.control = std::mem::take(&mut source.control);
+        snapshot.facts = facts::of_snapshot(store, snap)?;
+        snapshot.guard = source.guard.clone();
+        snapshot.unguarded = source.unguarded.clone();
+        snapshot.ospf_guard = source.ospf_guard.clone();
+        snapshot.ospf_contradicted = source.ospf_contradicted.clone();
+        snapshot.links = source.links.clone();
+        snapshot.channels = source.channels.clone();
+        snapshot.member_links = source.member_links.clone();
+        snapshot.channel_min_links = source.channel_min_links.clone();
+        snapshot.vendors = source.vendors.clone();
+        for detail in &decoded.skipped {
+            snapshot
+                .notes
+                .entry("estate".into())
+                .or_default()
+                .push(detail.clone());
+        }
+        let (parts, _) = BaseParts::of(source);
+        let base = Base {
+            cycle: Some(snap.manifest.cycle),
+            parts,
+            facts: snapshot.facts.clone(),
+            read: Some(decoded),
+        };
+        Ok((snapshot, base))
+    })
+}
+
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
-        let (inputs, skipped, sessions) = read(store, snap)?;
+        let Read {
+            inputs,
+            skipped,
+            sessions,
+        } = read(store, snap)?;
         let mut e = assemble_with(inputs, &sessions);
         e.facts = facts::of_snapshot(store, snap)?;
         for s in skipped {
@@ -1400,7 +1517,11 @@ pub fn build_scenario_as(
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
     share_span_files(|| {
-        let (inputs, skipped, sessions) = read(store, snap)?;
+        let Read {
+            inputs,
+            skipped,
+            sessions,
+        } = read(store, snap)?;
         let hashes = section_hashes(snap);
         let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
             .map_err(ScenarioError::Layer)?;
@@ -1413,32 +1534,6 @@ pub fn build_scenario_as(
 }
 
 /// The inputs of the devices of a snapshot with their OSPF databases, the
-/// devices that are not lowered, and the BGP session sections.
-#[allow(clippy::type_complexity)]
-fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
-    let (mut inputs, skipped) = inputs(store, snap)?;
-    let mut ospf = crate::ospf::of_snapshot(store, snap)?;
-    for i in &mut inputs {
-        match i {
-            Input::Vyos {
-                name, collected, ..
-            }
-            | Input::Nxos {
-                name, collected, ..
-            }
-            | Input::Iosxr {
-                name, collected, ..
-            }
-            | Input::Iosxe {
-                name, collected, ..
-            } => collected.ospf = ospf.remove(name.as_str()),
-            _ => {}
-        }
-    }
-    let sessions = session_inputs(store, snap)?;
-    Ok((inputs, skipped, sessions))
-}
-
 /// Builds the twin of the inputs with no BGP session section.
 pub fn assemble(inputs: Vec<Input>) -> Estate {
     assemble_with(inputs, &BTreeMap::new())
@@ -1559,10 +1654,6 @@ impl Base {
     }
 }
 
-/// The inputs of the devices of a snapshot, the notes of the skipped
-/// devices and the BGP session sections of each device.
-type Read = (Vec<Input>, Vec<String>, BTreeMap<String, SessionSections>);
-
 /// The parts of the base pass of a scenario that a scenario build reads.
 struct BaseParts {
     tree_base: std::sync::Arc<crate::stp::Network>,
@@ -1679,11 +1770,19 @@ impl BaseParts {
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
-        let (inputs, skipped, sessions) = read(store, snap)?;
+        let Read {
+            inputs,
+            skipped,
+            sessions,
+        } = read(store, snap)?;
         let mut base = assemble_base(inputs.clone(), &sessions, twin);
         base.cycle = Some(snap.manifest.cycle);
         base.facts = facts::of_snapshot(store, snap)?;
-        base.read = Some((inputs, skipped, sessions));
+        base.read = Some(Read {
+            inputs,
+            skipped,
+            sessions,
+        });
         Ok(base)
     })
 }
@@ -1696,7 +1795,7 @@ pub fn assemble_base(
     twin: &Twin,
 ) -> Base {
     let reuse = Reuse {
-        share: Some(twin.shared_functions()),
+        builder: twin.held_builder(),
         bgp: None,
         covered: None,
         parsed: None,
@@ -1752,13 +1851,20 @@ pub fn build_scenario_on(
         }));
     }
     share_span_files(|| {
-        let (inputs, skipped, sessions) = match &base.read {
-            Some(r) => r.clone(),
-            None => read(store, snap)?,
+        let current;
+        let decoded = match &base.read {
+            Some(held) => held,
+            None => {
+                current = read(store, snap)?;
+                &current
+            }
         };
+        let inputs = decoded.inputs.clone();
+        let skipped = decoded.skipped.iter().cloned();
+        let sessions = &decoded.sessions;
         let hashes = section_hashes(snap);
         let held = Some((base, twin));
-        let mut e = assemble_on(inputs, &sessions, &hashes, layers, labels, held)
+        let mut e = assemble_on(inputs, sessions, &hashes, layers, labels, held)
             .map_err(ScenarioError::Layer)?;
         e.facts = base.facts.clone();
         for s in skipped {
@@ -1821,7 +1927,9 @@ fn assemble_layers(
     // The pass of the scenario takes the functions and the BGP results of
     // a held base.
     let reuse = Reuse {
-        share: held.map(|(_, twin)| twin.shared_functions()),
+        builder: held
+            .map(|(_, twin)| twin.held_builder())
+            .unwrap_or_default(),
         bgp: held.and_then(|(b, _)| b.parts.bgp.clone()),
         covered: held.map(|(b, _)| b.parts.covered.clone()),
         parsed: held.map(|(b, _)| b.parts.parsed.clone()),
@@ -1878,6 +1986,16 @@ fn assemble_layers(
     let mut fhrp_changed = BTreeSet::new();
     let mut stp = StpScope::default();
     let mut opaque_topology = BTreeSet::new();
+    // Each source lookup and final replacement uses the same input
+    // positions. Preserve first-reader and all-writers semantics for aliases.
+    let mut positions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    if layers.iter().any(|l| matches!(l, Layer::Source(_))) {
+        for (index, input) in inputs.iter().enumerate() {
+            if let Some(device) = input.device() {
+                positions.entry(device.to_owned()).or_default().push(index);
+            }
+        }
+    }
     let mut added_devices: BTreeSet<String> = BTreeSet::new();
     for (n, l) in layers.iter().enumerate() {
         at.set(Some(n));
@@ -1892,6 +2010,10 @@ fn assemble_layers(
             let input = new_input(device, vendor, l.file(&labels[n])).ok_or_else(|| {
                 format!("{l}: the vendor {vendor} is not vyos, nxos, iosxr or iosxe")
             })?;
+            positions
+                .entry(device.to_owned())
+                .or_default()
+                .push(inputs.len());
             inputs.push(input);
             topo.vendors.insert(device.to_string(), vendor.clone());
             added_devices.insert(device.to_string());
@@ -1905,14 +2027,15 @@ fn assemble_layers(
         let stack = match stacks.get_mut(device) {
             Some(s) => s,
             None => {
-                let s = inputs
-                    .iter()
-                    .find_map(|i| Stack::of(i, device))
+                let s = positions
+                    .get(device)
+                    .and_then(|v| v.first())
+                    .and_then(|i| Stack::of(&inputs[*i], device))
                     .ok_or_else(|| format!("{l}: no config of {device}"))?;
                 stacks.entry(device.to_string()).or_insert(s)
             }
         };
-        let now = stack.texts.last().expect("a stack has the base config");
+        let now = &stack.current;
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let candidate = match patch {
             SourcePatch::ReplaceSection {
@@ -1967,20 +2090,20 @@ fn assemble_layers(
                 .check_order(&read(now), &read(&candidate))
                 .map_err(|e| format!("{l}: {e}"))?;
         }
-        stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
-        stack.texts.push(candidate);
+        let parsed = stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
+        stack.documents.push(Ok(parsed));
+        stack.current = candidate;
         stack.layers.push((n, l.file(&labels[n])));
     }
     at.set(None);
     let mut bundles_changed = false;
     for (device, stack) in &stacks {
-        let docs: Vec<Document> = stack
-            .texts
+        let roots: Vec<&Stanza> = stack
+            .documents
             .iter()
-            .map(|t| stack.read(t))
+            .map(|doc| doc.as_ref().map(|doc| &doc.root))
             .collect::<Result<_, _>>()
             .map_err(|e| format!("the config of {device}: {e}"))?;
-        let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
         let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
         let last = files.last().expect("a stack has a layer").clone();
         let final_root = roots[roots.len() - 1];
@@ -2080,12 +2203,16 @@ fn assemble_layers(
             device.clone(),
             crate::source::stacked_map(&stack.file, files, &roots),
         );
-        for i in inputs.iter_mut() {
-            if let Some((config, file)) = config_of(i, device) {
-                *config = stack.texts.last().expect("a stack has a config").clone();
+        for &index in &positions[device] {
+            if let Some((config, file)) = config_of(&mut inputs[index], device) {
+                config.clone_from(&stack.current);
                 *file = last.clone();
             }
         }
+    }
+    if filters.is_empty() {
+        // Session checks are the last consumers of parsed source images.
+        stacks.clear();
     }
     // Keep the original snapshot for guard comparison. Only membership,
     // thresholds and link placement come from the edited source pass.
@@ -2361,35 +2488,44 @@ fn assemble_layers(
         };
         let now = build(source, "with the source layers")?;
         let rules = |d: &str| topo.vendors.get(d).and_then(|v| filter_rules(v));
-        // True if the base config or a config after a layer of the device
-        // has the word, or a config is not read.
-        let word = |d: &str, word: &str| {
-            let texts = |s: &Stack| {
-                s.texts
-                    .iter()
-                    .any(|t| !matches!(s.read(t), Ok(doc) if !preview::has_word(&doc.root, word)))
-            };
-            match stacks.get(d) {
-                Some(s) => texts(s),
-                None => inputs
-                    .iter()
-                    .find_map(|i| Stack::of(i, d))
-                    .is_none_or(|s| texts(&s)),
+        // A session can inspect the same device many times. Reuse its
+        // parsed images and cache negative results as well as matches.
+        let untouched: Vec<std::cell::OnceCell<Option<Stack>>> =
+            (0..inputs.len()).map(|_| Default::default()).collect();
+        let images = |device: &str| {
+            if let Some(stack) = stacks.get(device) {
+                return Some(stack);
             }
+            let index = *positions.get(device)?.first()?;
+            untouched[index]
+                .get_or_init(|| Stack::of(&inputs[index], device))
+                .as_ref()
         };
+        let words = std::cell::RefCell::new(BTreeMap::new());
+        let word = |d: &str, word: &str| {
+            *words
+                .borrow_mut()
+                .entry((d.to_owned(), word.to_owned()))
+                .or_insert_with(|| {
+                    images(d).is_none_or(|s| {
+                        s.documents
+                            .iter()
+                            .any(|doc| !matches!(doc,Ok(doc) if !preview::has_word(&doc.root,word)))
+                    })
+                })
+        };
+        let scopes = std::cell::RefCell::new(BTreeMap::new());
         let bfd = |d: &str, scope: &crate::session_check::BfdScope| {
-            let texts = |s: &Stack| {
-                s.texts
-                    .iter()
-                    .any(|t| matches!(s.read(t), Ok(doc) if stanza_has_bfd(&doc.root, scope)))
-            };
-            match stacks.get(d) {
-                Some(s) => texts(s),
-                None => inputs
-                    .iter()
-                    .find_map(|i| Stack::of(i, d))
-                    .is_some_and(|s| texts(&s)),
-            }
+            *scopes
+                .borrow_mut()
+                .entry((d.to_owned(), scope.clone()))
+                .or_insert_with(|| {
+                    images(d).is_some_and(|s| {
+                        s.documents
+                            .iter()
+                            .any(|doc| matches!(doc,Ok(doc) if stanza_has_bfd(&doc.root,scope)))
+                    })
+                })
         };
         let no_tables = BTreeMap::new();
         let check = crate::session_check::Check {
@@ -2408,10 +2544,11 @@ fn assemble_layers(
             .map(|b| &b.input.sessions[..])
             .unwrap_or_default();
         let mut checked = check.sessions(sessions);
+        let known_sessions: BTreeSet<_> = sessions.iter().collect();
         let new: Vec<rsim_routing::bgp::Session> = source_bgp
             .iter()
             .flat_map(|b| &b.input.sessions)
-            .filter(|s| !sessions.contains(s))
+            .filter(|s| !known_sessions.contains(*s))
             .cloned()
             .collect();
         let (new_checks, cleared) = check.new_sessions(&new);
@@ -2751,8 +2888,10 @@ struct Stack {
     tunnel: Option<TunnelTest>,
     /// The file of the base config.
     file: String,
-    /// The base config, then the config after each layer.
-    texts: Vec<Vec<u8>>,
+    /// Only the latest bytes are needed to apply the next edit.
+    current: Vec<u8>,
+    /// Parse each canonical candidate once for previews, spans and sessions.
+    documents: Vec<Result<Document, String>>,
     /// The position in the scenario, from 0, and the file of each layer.
     layers: Vec<(usize, String)>,
     /// True after a replace-section layer.
@@ -2811,7 +2950,7 @@ impl Stack {
             ),
             _ => return None,
         };
-        Some(Stack {
+        let mut stack = Stack {
             format,
             rules,
             mask,
@@ -2819,10 +2958,13 @@ impl Stack {
             filters,
             tunnel,
             file: file.clone(),
-            texts: vec![config.clone()],
+            current: config.clone(),
+            documents: Vec::new(),
             layers: Vec::new(),
             replaced: false,
-        })
+        };
+        stack.documents.push(stack.read(config));
+        Some(stack)
     }
 
     fn read(&self, bytes: &[u8]) -> Result<Document, String> {
@@ -2910,6 +3052,26 @@ fn expand<'a>(
     at: &std::cell::Cell<Option<usize>>,
 ) -> Result<Vec<(usize, std::borrow::Cow<'a, Layer>)>, String> {
     use std::borrow::Cow;
+    // Macro conflicts depend on the complete list, including later
+    // edits. Index their targets once, then expand in request order.
+    let mut sources = BTreeSet::new();
+    let mut joins = BTreeSet::new();
+    let mut session_up = false;
+    for layer in layers {
+        match layer {
+            Layer::Source(p) => {
+                sources.insert(p.target().0);
+            }
+            Layer::State(StateOp::LinkAdd {
+                device, far_device, ..
+            }) => {
+                joins.insert((device, far_device));
+            }
+            Layer::State(StateOp::SessionUp(_)) => session_up = true,
+            _ => {}
+        }
+    }
+    let links = std::cell::OnceCell::new();
     let mut out: Vec<(usize, Cow<Layer>)> = Vec::new();
     for (n, l) in layers.iter().enumerate() {
         let Layer::Macro(m) = l else {
@@ -2928,14 +3090,12 @@ fn expand<'a>(
         match m {
             Macro::DrainDevice { device } => {
                 known(device)?;
-                let source = |x: &Layer| matches!(x, Layer::Source(p) if p.target().0 == device);
-                if layers.iter().any(source) {
+                if sources.contains(device.as_str()) {
                     return Err(format!(
                         "{l}: a source layer of the scenario changes the config of {device}"
                     ));
                 }
-                let up = |x: &Layer| matches!(x, Layer::State(StateOp::SessionUp(_)));
-                if layers.iter().any(up) {
+                if session_up {
                     return Err(format!("{l}: the scenario has a session-up layer"));
                 }
                 let Some(bgp) = &base.bgp else {
@@ -2988,33 +3148,27 @@ fn expand<'a>(
             Macro::FailLinks { a, b } => {
                 known(a)?;
                 known(b)?;
-                let joins = |x: &Layer| {
-                    let Layer::State(StateOp::LinkAdd {
-                        device, far_device, ..
-                    }) = x
-                    else {
-                        return false;
-                    };
-                    (device == a && far_device == b) || (device == b && far_device == a)
-                };
-                if layers.iter().any(joins) {
+                if joins.contains(&(a, b)) || joins.contains(&(b, a)) {
                     return Err(format!(
                         "{l}: a link-add layer of the scenario joins {a} and {b}"
                     ));
                 }
-                let mut ports: BTreeSet<&String> = BTreeSet::new();
-                for (end, ends) in &base.links {
-                    if &end.0 == a && ends.iter().any(|e| &e.0 == b) {
-                        ports.insert(&end.1);
+                let ports = links.get_or_init(|| {
+                    let mut by_pair = BTreeMap::<(&String, &String), BTreeSet<&String>>::new();
+                    for (end, ends) in &base.links {
+                        for far in ends {
+                            by_pair.entry((&end.0, &far.0)).or_default().insert(&end.1);
+                            if end.0 != far.0 {
+                                by_pair.entry((&far.0, &end.0)).or_default().insert(&far.1);
+                            }
+                        }
                     }
-                    if &end.0 == b {
-                        ports.extend(ends.iter().filter(|e| &e.0 == a).map(|e| &e.1));
-                    }
-                }
-                if ports.is_empty() {
+                    by_pair
+                });
+                let Some(ports) = ports.get(&(a, b)) else {
                     return Err(format!("{l}: no link between {a} and {b} in the base"));
-                }
-                for interface in ports {
+                };
+                for &interface in ports {
                     add(Layer::State(StateOp::LinkDown {
                         device: a.clone(),
                         interface: interface.clone(),
@@ -3704,163 +3858,7 @@ fn assemble_pass(
     patches: &Patches,
     reuse: Reuse,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
-    // The devices that a layer takes down.
-    let mut off: BTreeSet<String> = match &plan {
-        Plan::Scenario(sc) => sc.off.clone(),
-        _ => BTreeSet::new(),
-    };
-    // The interfaces of the layers that a config has.
-    let mut found: BTreeSet<(String, String)> = BTreeSet::new();
-    // The ends of the OSPF adjacency layers that a config has, with true
-    // for an interface that was passive.
-    let mut ospf_seen: BTreeMap<(String, String), bool> = BTreeMap::new();
-    let mut cost_seen: BTreeSet<(String, String)> = BTreeSet::new();
-    // The OSPF databases of each IOS-XR and IOS-XE device, for its final
-    // lowering.
-    let mut ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
-    let mut builder = TwinBuilder::new();
-    if let Some(functions) = reuse.share {
-        builder.share(functions);
-    }
-    let mut e = Estate {
-        builder,
-        coverage: BTreeMap::new(),
-        previews: Vec::new(),
-        source_changes: BTreeSet::new(),
-        unread: BTreeMap::new(),
-        unread_sections: BTreeMap::new(),
-        notes: BTreeMap::new(),
-        bgp: BTreeMap::new(),
-        bgp_coverage: BTreeMap::new(),
-        facts: BTreeMap::new(),
-        seen: Vec::new(),
-        cable_guard: Vec::new(),
-        fabric: BTreeMap::new(),
-        guests: Vec::new(),
-        mtu: BTreeMap::new(),
-        guard: BTreeMap::new(),
-        unguarded: BTreeMap::new(),
-        ospf_guard: BTreeMap::new(),
-        links: BTreeMap::new(),
-        ospf_ports: Vec::new(),
-        ospf_active: BTreeSet::new(),
-        ospf_contradicted: BTreeSet::new(),
-        bridge_ports: BTreeMap::new(),
-        access_ports: BTreeMap::new(),
-        channels: BTreeMap::new(),
-        member_links: BTreeMap::new(),
-        capacities: BTreeMap::new(),
-        channel_min_links: BTreeMap::new(),
-        endpoints: BTreeMap::new(),
-        unifi_routers: BTreeMap::new(),
-        unifi_behind: BTreeMap::new(),
-        pve_segments: BTreeMap::new(),
-        pve_seen: BTreeMap::new(),
-        vendors: BTreeMap::new(),
-        base: BTreeMap::new(),
-        covered: BTreeMap::new(),
-        parsed: BTreeMap::new(),
-        summaries: BTreeMap::new(),
-        join: None,
-        lowerings: BTreeMap::new(),
-        ospf_differs: BTreeMap::new(),
-        ospf_builds: Vec::new(),
-        reused: Reused::default(),
-        spanning_tree: Default::default(),
-        tree_base: Default::default(),
-        gateways: Default::default(),
-        bgp_routing: None,
-        control: Default::default(),
-    };
-    let mut covered = CoverageReuse {
-        held: reuse.covered,
-        kept: reuse.keep.then(BTreeMap::new),
-    };
-    let mut routers: BTreeMap<String, Router> = BTreeMap::new();
-    let mut parsed_of: BTreeMap<String, std::sync::Arc<Parsed>> = BTreeMap::new();
-    // The NX-OS, IOS-XR and IOS-XE devices with no candidate config, not
-    // added by a layer, with no interface down and with no port of an added
-    // link. The first lowering of each reads only its input.
-    let mut gateway_groups = BTreeMap::new();
-    let mut unavailable_gateways = BTreeSet::new();
-    let mut pristine: BTreeSet<String> = BTreeSet::new();
-    #[allow(clippy::type_complexity)]
-    let mut switches: BTreeMap<
-        String,
-        (
-            nxos::Config,
-            Collected,
-            String,
-            BTreeMap<String, (Vec<u8>, String)>,
-        ),
-    > = BTreeMap::new();
-    let mut xr: BTreeMap<String, (iosxr::Config, String, Sections)> = BTreeMap::new();
-    let mut xe: BTreeMap<String, (iosxe::Config, String, Sections)> = BTreeMap::new();
-    let mut inventory_sites = BTreeMap::new();
-    let mut sites = Vec::new();
-    let mut enterprises: Vec<(String, Sections)> = Vec::new();
-    let mut accounts: Vec<(String, Sections)> = Vec::new();
-    let mut clusters: Vec<(String, Sections)> = Vec::new();
-    // The Infrahub branches, each with the facts of the devices of the
-    // snapshot.
-    let mut branches: Vec<(String, Sections, BTreeMap<String, DeviceFacts>)> = Vec::new();
-    // The other names of each device.
-    let mut other_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // The HA setting of each device with a setting other than `none`.
-    let mut ha_settings: BTreeMap<String, HaSetting> = BTreeMap::new();
-    // Devices skipped from lowering (missing config or unlowered vendor) and
-    // any addresses known for them.
-    let mut skipped_addresses: BTreeSet<IpAddr> = BTreeSet::new();
-    let mut gateway_causes = BTreeMap::new();
-    let mut unavailable = BTreeMap::new();
-    // The interfaces of each device that are administratively or
-    // operationally down: of a VyOS router and an NX-OS switch from the
-    // config and the collected state, of an IOS-XR and an IOS-XE device from
-    // the config.
-    let mut down_ports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // True for each device with a BGP stanza that can hold a neighbour and
-    // that is not handled when no route rows are collected.
-    let mut bgp_hidden: BTreeMap<String, bool> = BTreeMap::new();
-    // The input of the OSPF database builder of each router.
-    let mut ospf_in: BTreeMap<String, rsim_routing::ospf::build::RouterInput> = BTreeMap::new();
-    // The BGP config and the collected BGP routes of each VyOS router,
-    // NX-OS switch and IOS-XR and IOS-XE device.
-    #[allow(clippy::type_complexity)]
-    let mut bgp_in: BTreeMap<
-        String,
-        (
-            rsim_routing::Platform,
-            crate::bgp_config::DeviceBgp,
-            Vec<crate::bgp_build::CollectedBgp>,
-        ),
-    > = BTreeMap::new();
-    // The MTU of the collected `links` rows, by device and interface.
-    let mut link_mtu: BTreeMap<(String, String), u64> = BTreeMap::new();
-    for input in &inputs {
-        if let Input::Vyos {
-            name, collected, ..
-        }
-        | Input::Nxos {
-            name, collected, ..
-        }
-        | Input::Iosxr {
-            name, collected, ..
-        }
-        | Input::Iosxe {
-            name, collected, ..
-        } = input
-        {
-            for (interface, m) in &collected.link_mtu {
-                link_mtu.insert((name.clone(), interface.clone()), *m);
-            }
-            if matches!(collected.lldp, Some(Err(_))) {
-                e.unread_sections
-                    .entry(name.clone())
-                    .or_default()
-                    .insert("lldp".into());
-            }
-        }
-    }
+    let mut e = empty_estate(reuse.builder);
     let mut tree = match &plan {
         Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
             &inputs,
@@ -3876,602 +3874,28 @@ fn assemble_pass(
         )),
         _ => None,
     };
-    let mut nxos_tables = NxosTables::default();
-    for input in inputs {
-        let own = input
-            .device()
-            .filter(|d| !patches.contains_key(*d) && !plan.is_added_device(d))
-            .map(str::to_string);
-        let key = own
-            .as_ref()
-            .filter(|_| reuse.keep || reuse.parsed.is_some())
-            .map(|_| input_key(&input));
-        let held = match (&reuse.parsed, &own, key) {
-            (Some(h), Some(d), Some(k)) => h.get(d).filter(|(at, _)| *at == k),
-            _ => None,
-        };
-        let parsed = match held {
-            Some((_, p)) => {
-                e.reused.parsed.extend(own.clone());
-                Some(Ok(p.clone()))
-            }
-            None => {
-                Parsed::of(&input, patches, &mut nxos_tables).map(|r| r.map(std::sync::Arc::new))
-            }
-        };
-        if let (true, Some(d), Some(k), Some(Ok(p))) = (reuse.keep, &own, key, &parsed) {
-            e.parsed.insert(d.clone(), (k, p.clone()));
-        }
-        if let Some(Ok(p)) = &parsed {
-            parsed_of.insert(p.name.clone(), p.clone());
-        }
-        match input {
-            Input::Vyos {
-                name,
-                file,
-                collected: mut col,
-                ..
-            } => {
-                // A fresh kernel address can be a DHCP lease absent from
-                // the config. Even a port without enough state to forward
-                // still identifies an internal next hop.
-                skipped_addresses.extend(
-                    col.addresses
-                        .iter()
-                        .filter_map(|row| address_of(&row.prefix)),
-                );
-                for &ip in &col.retained_addresses {
-                    skipped_addresses.insert(ip);
-                    gateway_causes.insert(ip, format!("{name}: address observation is stale"));
-                }
-                let p = match parsed {
-                    Some(Ok(p)) => p,
-                    Some(Err(_)) => {
-                        let failed = Unavailable::malformed(&name, &col);
-                        for &ip in &failed.addresses {
-                            skipped_addresses.insert(ip);
-                            gateway_causes.insert(ip, failed.detail.clone());
-                        }
-                        e.notes
-                            .entry(name.clone())
-                            .or_default()
-                            .push(failed.detail.clone());
-                        e.vendors.insert(name.clone(), failed.vendor.clone());
-                        unavailable.insert(name, failed);
-                        continue;
-                    }
-                    None => continue,
-                };
-                let (doc, table) = (&p.doc, &p.table);
-                skipped_addresses.extend(unavailable::vrrp_addresses(&doc.root));
-                let hidden = match covered.held(patches, &name) {
-                    Some(c) => c.hidden,
-                    None => {
-                        let vrfs = RouteTables::uniform(false, vyos::dynamic_vrfs(doc));
-                        peers_hidden(doc, &vyos::table(&vrfs))
-                    }
-                };
-                bgp_hidden.insert(name.clone(), hidden);
-                let ParsedConfig::Vyos(cfg) = &p.config else {
-                    continue;
-                };
-                let mut cfg = cfg.clone();
-                if !patches.contains_key(&name)
-                    && let Some(observed) = sessions
-                        .get(&name)
-                        .and_then(|s| s.get(rsim_store::transport::WIREGUARD))
-                {
-                    let notes = vyos::wireguard::apply(&mut cfg, observed.answer());
-                    e.notes.entry(name.clone()).or_default().extend(notes);
-                }
-                e.notes
-                    .entry(name.clone())
-                    .or_default()
-                    .extend(col.unread_notes());
-                if plan.is_added_device(&name) && col.links.is_empty() {
-                    let src = source(patches, &name, &file);
-                    for i in &cfg.interfaces {
-                        if i.disabled
-                            || i.kind != vyos::config::Kind::Ethernet
-                            || i.name.contains('.')
-                        {
-                            continue;
-                        }
-                        col.links.push(collected::LinkRow {
-                            interface: i.name.as_str().into(),
-                            mac: Some(Typed::new(&format!(
-                                "{:?}",
-                                crate::scenario::synthetic_mac(&name, &i.name)
-                            ))),
-                            admin_up: None,
-                            oper_state: None,
-                            parent: None,
-                            vlan: None,
-                            span: src
-                                .span(i.lines.first.max(1), i.lines.last.max(i.lines.first).max(1)),
-                        });
-                    }
-                }
-                for i in vyos::lower::disable_down_links(&mut cfg, &col.links) {
-                    e.notes.entry(name.clone()).or_default().push(format!(
-                        "{i}: the link is not up, interface lowered as disabled"
-                    ));
-                }
-                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
-                let down = plan.down(&name);
-                if let Some(down) = &down {
-                    // A PPPoE interface goes down with its underlay.
-                    let mut gone = BTreeSet::new();
-                    for i in &mut cfg.interfaces {
-                        let under = i
-                            .source_interface
-                            .as_deref()
-                            .is_some_and(|s| is_down(down, s));
-                        if is_down(down, &i.name) || under {
-                            i.disabled = true;
-                            found.insert((name.clone(), i.name.clone()));
-                            gone.insert(i.name.clone());
-                        }
-                    }
-                    plan.add_down(&name, gone);
-                }
-                let down = plan.down(&name);
-                let mut ospf_cfg = p.ospf.clone();
-                if let Some(down) = &down {
-                    crate::scenario::down_ospf(&mut ospf_cfg, down);
-                }
-                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
-                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
-                let ifaces: Vec<ospf_inputs::Iface> = cfg
-                    .interfaces
-                    .iter()
-                    .map(|i| ospf_inputs::Iface {
-                        name: i.name.clone(),
-                        vrf: i.vrf.clone().unwrap_or_else(|| "default".into()),
-                        up: !i.disabled,
-                        loopback: matches!(
-                            i.kind,
-                            vyos::config::Kind::Loopback | vyos::config::Kind::Dummy
-                        ),
-                        addresses: i
-                            .addresses
-                            .iter()
-                            .filter_map(|a| ospf_inputs::address(a))
-                            .collect(),
-                    })
-                    .collect();
-                let statics = vyos_statics(&cfg.static_routes);
-                let mut input = ospf_inputs::router_input(
-                    ospf_cfg,
-                    rsim_routing::Platform::FrrTraditional,
-                    &ifaces,
-                    &statics,
-                    p.default_seeds(&plan),
-                    p.bandwidths.clone(),
-                );
-                vyos::ospf_config::apply_timers(doc, &mut input);
-                input
-                    .default_route_unknown
-                    .extend(p.defaults_unknown.iter().cloned());
-                ospf_in.insert(name.clone(), input);
-                let (coverage, unread) =
-                    covered.of(&name, patches, hidden, doc, table, &cfg.read, vyos::unread);
-                vyos::config::set_unhandled(&mut cfg, &coverage.at);
-                e.coverage.insert(name.clone(), coverage);
-                e.unread.insert(name.clone(), unread);
-                e.vendors.insert(name.clone(), "vyos".into());
-                let bgp = plan.bgp(&name, p.bgp.clone());
-                // Every VyOS VRF uses the same system profile. Both FRR
-                // profiles use the same distance for an unresolved route.
-                let platform = bgp
-                    .processes
-                    .first()
-                    .and_then(|p| p.platform)
-                    .unwrap_or(rsim_routing::Platform::FrrTraditional);
-                bgp_in.insert(name.clone(), (platform, bgp, p.collected_bgp.clone()));
-                let not_up = cfg.interfaces.iter().filter(|i| i.disabled);
-                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
-                routers.insert(name, Router { cfg, col, file });
-            }
-            Input::Nxos {
-                name,
-                file,
-                collected: col,
-                sections,
-                ..
-            } => {
-                let Some(Ok(p)) = parsed else {
-                    continue;
-                };
-                let (doc, table) = (&p.doc, &p.table);
-                let hidden = match covered.held(patches, &name) {
-                    Some(c) => c.hidden,
-                    None => {
-                        // Without collected rows, every named VRF and every
-                        // shared routing line has the same unhandled state.
-                        peers_hidden(doc, &nxos_tables.get(RouteTables::default()))
-                    }
-                };
-                bgp_hidden.insert(name.clone(), hidden);
-                let ParsedConfig::Nxos(cfg, st) = &p.config else {
-                    continue;
-                };
-                let mut cfg = cfg.clone();
-                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
-                    for i in &cfg.interfaces {
-                        plan.added_switch_port(
-                            &name,
-                            &i.name,
-                            i.mode,
-                            i.access_vlan,
-                            i.allowed.as_deref(),
-                        );
-                    }
-                }
-                e.notes
-                    .entry(name.clone())
-                    .or_default()
-                    .extend(col.unread_notes());
-                plan.svi_down(
-                    &name,
-                    doc,
-                    cfg.interfaces.iter().map(|i| &i.name),
-                    cfg.default_autostate.unwrap_or(true),
-                    |v| cfg.segments.contains_key(&v),
-                );
-                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
-                let down = plan.down(&name);
-                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
-                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
-                    pristine.insert(name.clone());
-                }
-                if let Some(down) = &down {
-                    for i in &mut cfg.interfaces {
-                        if down.contains(&i.name) {
-                            found.insert((name.clone(), i.name.clone()));
-                        }
-                        if is_down(down, &i.name) {
-                            i.admin_up = Some(false);
-                        }
-                    }
-                }
-                let not_up = cfg.interfaces.iter().filter(|i| {
-                    let s = st.interfaces.get(&i.name);
-                    i.admin_up.or(s.and_then(|s| s.admin_up)) == Some(false)
-                        || s.and_then(|s| s.oper_up) == Some(false)
-                });
-                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
-                let mut ospf_cfg = match &down {
-                    Some(_) => nxos::ospf_config::read(doc, &cfg, source(patches, &name, &file)),
-                    None => p.ospf.clone(),
-                };
-                if let Some(down) = &down {
-                    crate::scenario::down_ospf(&mut ospf_cfg, down);
-                }
-                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
-                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
-                let mut input = ospf_inputs::router_input(
-                    ospf_cfg,
-                    rsim_routing::Platform::Nxos,
-                    &cisco_ifaces(cfg.interfaces.iter().map(|i| {
-                        (
-                            i.name.as_str(),
-                            i.vrf.clone(),
-                            !down_ports[&name].contains(&i.name),
-                            i.addresses.iter().map(|a| a.prefix.as_str()).collect(),
-                            i.ipv6.iter().map(|(a, _)| a.as_str()).collect(),
-                        )
-                    })),
-                    &cisco_statics(&cfg.static_routes),
-                    p.default_seeds(&plan),
-                    p.bandwidths.clone(),
-                );
-                input
-                    .default_route_unknown
-                    .extend(p.defaults_unknown.iter().cloned());
-                ospf_in.insert(name.clone(), input);
-                bgp_in.insert(
-                    name.clone(),
-                    (
-                        rsim_routing::Platform::Nxos,
-                        plan.bgp(&name, p.bgp.clone()),
-                        p.collected_bgp.clone(),
-                    ),
-                );
-                let (coverage, unread) =
-                    covered.of(&name, patches, hidden, doc, table, &cfg.read, nxos::unread);
-                e.coverage.insert(name.clone(), coverage);
-                e.unread.insert(name.clone(), unread);
-                e.vendors.insert(name.clone(), "nxos".into());
-                switches.insert(name, (cfg, col, file, sections));
-            }
-            Input::Iosxr {
-                name,
-                file,
-                sections,
-                collected,
-                ..
-            } => {
-                if let Some(o) = collected.ospf {
-                    ios_ospf.insert(name.clone(), o);
-                }
-                let Some(Ok(p)) = parsed else {
-                    continue;
-                };
-                let (doc, table) = (&p.doc, &p.table);
-                let hidden = match covered.held(patches, &name) {
-                    Some(c) => c.hidden,
-                    None => {
-                        let vrfs = RouteTables::uniform(false, iosxr::dynamic_vrfs(doc));
-                        peers_hidden(doc, &iosxr::table(&vrfs))
-                    }
-                };
-                bgp_hidden.insert(name.clone(), hidden);
-                let ParsedConfig::Iosxr(cfg, st) = &p.config else {
-                    continue;
-                };
-                let mut cfg = cfg.clone();
-                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
-                let down = plan.down(&name);
-                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
-                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
-                    pristine.insert(name.clone());
-                }
-                if let Some(down) = &down {
-                    for i in &mut cfg.interfaces {
-                        if down.contains(&i.name) {
-                            found.insert((name.clone(), i.name.clone()));
-                        }
-                        if is_down(down, &i.name) {
-                            i.shutdown = true;
-                        }
-                    }
-                }
-                let mut ospf_cfg = match &down {
-                    Some(_) => iosxr::ospf_router_config(&cfg, source(patches, &name, &file)),
-                    None => p.ospf.clone(),
-                };
-                if let Some(down) = &down {
-                    crate::scenario::down_ospf(&mut ospf_cfg, down);
-                }
-                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
-                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
-                let states = st.interfaces.as_ref().and_then(|rows| rows.as_ref().ok());
-                let up = |interface: &str| {
-                    states
-                        .and_then(|rows| rows.get(interface))
-                        .is_none_or(|row| row.oper_up != Some(false) && !row.admin_down)
-                };
-                ospf_in.insert(
-                    name.clone(),
-                    ospf_inputs::router_input(
-                        ospf_cfg,
-                        rsim_routing::Platform::Iosxr,
-                        &cisco_ifaces(cfg.interfaces.iter().map(|i| {
-                            (
-                                i.name.as_str(),
-                                i.vrf.as_ref().map(|v| v.0.clone()),
-                                !i.shutdown && up(&i.name),
-                                i.addresses.iter().map(|a| a.prefix.as_str()).collect(),
-                                i.ipv6.iter().map(|(a, _)| a.as_str()).collect(),
-                            )
-                        })),
-                        &cisco_statics(&cfg.static_routes),
-                        p.default_seeds(&plan),
-                        p.bandwidths.clone(),
-                    ),
-                );
-                bgp_in.insert(
-                    name.clone(),
-                    (
-                        rsim_routing::Platform::Iosxr,
-                        plan.bgp(&name, p.bgp.clone()),
-                        p.collected_bgp.clone(),
-                    ),
-                );
-                let (coverage, unread) =
-                    covered.of(&name, patches, hidden, doc, table, &cfg.read, iosxr::unread);
-                e.coverage.insert(name.clone(), coverage);
-                e.unread.insert(name.clone(), unread);
-                e.vendors.insert(name.clone(), "iosxr".into());
-                let not_up = cfg.interfaces.iter().filter(|i| i.shutdown);
-                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
-                xr.insert(name, (cfg, file, sections));
-            }
-            Input::Iosxe {
-                name,
-                file,
-                sections,
-                collected,
-                ..
-            } => {
-                if let Some(o) = collected.ospf {
-                    ios_ospf.insert(name.clone(), o);
-                }
-                let Some(Ok(p)) = parsed else {
-                    continue;
-                };
-                let (doc, table) = (&p.doc, &p.table);
-                let hidden = match covered.held(patches, &name) {
-                    Some(c) => c.hidden,
-                    None => {
-                        let vrfs = RouteTables::uniform(false, iosxe::dynamic_vrfs(doc));
-                        peers_hidden(doc, &iosxe::table(&vrfs))
-                    }
-                };
-                bgp_hidden.insert(name.clone(), hidden);
-                let ParsedConfig::Iosxe(cfg, st) = &p.config else {
-                    continue;
-                };
-                let mut cfg = cfg.clone();
-                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
-                    for i in &cfg.interfaces {
-                        plan.added_switch_port(
-                            &name,
-                            &i.name,
-                            i.mode,
-                            i.access_vlan,
-                            i.allowed.as_deref(),
-                        );
-                    }
-                }
-                plan.svi_down(
-                    &name,
-                    doc,
-                    cfg.interfaces.iter().map(|i| &i.name),
-                    true,
-                    |_| false,
-                );
-                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
-                let down = plan.down(&name);
-                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
-                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
-                    pristine.insert(name.clone());
-                }
-                if let Some(down) = &down {
-                    for i in &mut cfg.interfaces {
-                        if down.contains(&i.name) {
-                            found.insert((name.clone(), i.name.clone()));
-                        }
-                        if is_down(down, &i.name) {
-                            i.admin_up = Some(false);
-                        }
-                    }
-                }
-                let mut ospf_cfg = match &down {
-                    Some(_) => {
-                        iosxe::router_config(source(patches, &name, &file), doc, &cfg, table)
-                    }
-                    None => p.ospf.clone(),
-                };
-                if let Some(down) = &down {
-                    crate::scenario::down_ospf(&mut ospf_cfg, down);
-                }
-                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
-                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
-                let states = st
-                    .l3
-                    .interfaces
-                    .as_ref()
-                    .and_then(|rows| rows.as_ref().ok());
-                let up = |interface: &str| {
-                    states
-                        .and_then(|rows| rows.get(interface))
-                        .is_none_or(|row| row.oper_up != Some(false) && !row.admin_down)
-                };
-                ospf_in.insert(
-                    name.clone(),
-                    ospf_inputs::router_input(
-                        ospf_cfg,
-                        rsim_routing::Platform::Iosxe,
-                        &cisco_ifaces(cfg.interfaces.iter().map(|i| {
-                            (
-                                i.name.as_str(),
-                                i.vrf.as_ref().map(|v| v.0.clone()),
-                                i.admin_up != Some(false) && up(&i.name),
-                                i.addresses.iter().map(|a| a.prefix.as_str()).collect(),
-                                i.ipv6.iter().map(|(a, _)| a.as_str()).collect(),
-                            )
-                        })),
-                        &cisco_statics(&cfg.static_routes),
-                        p.default_seeds(&plan),
-                        p.bandwidths.clone(),
-                    ),
-                );
-                let (coverage, unread) =
-                    covered.of(&name, patches, hidden, doc, table, &cfg.read, iosxe::unread);
-                e.coverage.insert(name.clone(), coverage);
-                e.unread.insert(name.clone(), unread);
-                e.vendors.insert(name.clone(), "iosxe".into());
-                bgp_in.insert(
-                    name.clone(),
-                    (
-                        rsim_routing::Platform::Iosxe,
-                        plan.bgp(&name, p.bgp.clone()),
-                        p.collected_bgp.clone(),
-                    ),
-                );
-                let not_up = cfg.interfaces.iter().filter(|i| i.admin_up == Some(false));
-                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
-                xe.insert(name, (cfg, file, sections));
-            }
-            Input::Unifi { name, sections } => {
-                e.vendors.insert(name.clone(), "unifi".into());
-                sites.push((name, sections))
-            }
-            Input::Velocloud { name, sections } => {
-                e.vendors.insert(name.clone(), "velocloud".into());
-                enterprises.push((name, sections))
-            }
-            Input::Equinix { name, sections } => {
-                e.vendors.insert(name.clone(), "equinix".into());
-                accounts.push((name, sections))
-            }
-            Input::Pve { name, sections } => {
-                e.vendors.insert(name.clone(), "pve".into());
-                clusters.push((name, sections))
-            }
-            Input::Infrahub {
-                name,
-                sections,
-                facts,
-            } => branches.push((name, sections, facts)),
-            Input::Site { name, site } => {
-                inventory_sites.insert(name, site);
-            }
-            Input::Names {
-                name,
-                other_names: names,
-            } => {
-                other_names.insert(name, names);
-            }
-            Input::Ha { name, ha } => {
-                ha_settings.insert(name, ha);
-            }
-            Input::Unavailable(mut device) => {
-                let name = device.name.clone();
-                if !device.groups.is_empty() && !matches!(plan, Plan::Snapshot) {
-                    unavailable_gateways.insert(name.clone());
-                    gateway_groups.insert(name.clone(), std::mem::take(&mut device.groups));
-                }
-                skipped_addresses.extend(device.addresses.iter().copied());
-                e.notes
-                    .entry(name.clone())
-                    .or_default()
-                    .push(device.detail.clone());
-                e.vendors.insert(name.clone(), device.vendor.clone());
-                for &ip in &device.addresses {
-                    gateway_causes.insert(ip, device.detail.clone());
-                }
-                unavailable.insert(name, device);
-            }
-            Input::Skipped { name, addresses } => {
-                for ip in addresses {
-                    skipped_addresses.insert(ip);
-                    gateway_causes.insert(ip, format!("{name}: configuration unavailable"));
-                }
-            }
-        }
+
+    let devices::Prepared {
+        local,
+        managed,
+        mut evidence,
+        mut targets,
+        listeners,
+        bgp_hidden,
+        mut ospf_in,
+        bgp_in,
+    } = devices::DevicePass {
+        plan: &mut plan,
+        patches,
+        sessions,
+        parser: stages::Parser::new(reuse.keep, reuse.parsed.as_deref()),
+        covered: CoverageReuse {
+            held: reuse.covered,
+            kept: reuse.keep.then(BTreeMap::new),
+        },
     }
-    drop(nxos_tables);
-    e.covered = covered.kept.unwrap_or_default();
+    .prepare(inputs, &mut e);
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
-    // The parsed sections of each NX-OS, IOS-XR and IOS-XE device, for each
-    // of its lowerings in the pass.
-    let mut vendor_states = States::default();
-    let mut listeners = BTreeMap::new();
-    for (d, p) in std::mem::take(&mut parsed_of) {
-        if p.peer_config().has_listeners() && !plan.off(&d) {
-            listeners.insert(d.clone(), p.clone());
-        }
-        match &p.config {
-            ParsedConfig::Vyos(_) => {}
-            ParsedConfig::Nxos(_, st) => _ = vendor_states.nxos.insert(d, st.clone()),
-            ParsedConfig::Iosxr(_, st) => _ = vendor_states.iosxr.insert(d, st.clone()),
-            ParsedConfig::Iosxe(_, st) => _ = vendor_states.iosxe.insert(d, st.clone()),
-        }
-    }
-    vendor_states.unread_sections(&mut e.unread_sections);
 
     // The OSPF databases of the twin from the router configs. The collected
     // database of each device is the reference of the database guard, and
@@ -4533,10 +3957,10 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
                 };
-                if let Some((cfg, ..)) = switches.get(device)
+                if let Some((cfg, ..)) = local.switches.get(device)
                     && let Some(rate) = nxos::state::surviving_rate(
                         cfg,
-                        &vendor_states.nxos[device],
+                        &local.vendor_states.nxos[device],
                         &input.bandwidths,
                         channel,
                         &sc.devices[device].down,
@@ -4599,7 +4023,8 @@ fn assemble_pass(
                     .collect();
                 for name in if_names {
                     let key = (d.clone(), name.clone());
-                    let collected = link_mtu
+                    let collected = evidence
+                        .link_mtu
                         .get(&key)
                         .copied()
                         .or_else(|| e.mtu.get(&key).map(|m| m.bytes))
@@ -4677,22 +4102,25 @@ fn assemble_pass(
         }
     }
     let mut collected_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
-    for (device, r) in &routers {
+    for (device, r) in &local.routers {
         if let Some(o) = &r.col.ospf {
             collected_ospf.insert(device.clone(), o.clone());
         }
     }
-    for (device, (_, col, _, _)) in &switches {
+    for (device, (_, col, _, _)) in &local.switches {
         if let Some(o) = &col.ospf {
             collected_ospf.insert(device.clone(), o.clone());
         }
     }
-    collected_ospf.extend(ios_ospf.iter().map(|(d, o)| (d.clone(), o.clone())));
-    let ios_names: Vec<(String, rsim_routing::Platform)> = xr
+    collected_ospf.extend(local.ios_ospf.iter().map(|(d, o)| (d.clone(), o.clone())));
+    let ios_names: Vec<(String, rsim_routing::Platform)> = local
+        .xr
         .keys()
         .map(|d| (d.clone(), rsim_routing::Platform::Iosxr))
         .chain(
-            xe.keys()
+            local
+                .xe
+                .keys()
                 .map(|d| (d.clone(), rsim_routing::Platform::Iosxe)),
         )
         .collect();
@@ -4768,520 +4196,64 @@ fn assemble_pass(
     }
     // The devices with BGP with the tables of the neighbours of the section
     // `bgp_routes` and the router IDs of the neighbour detail.
-    let mut bgp_devices: BTreeMap<String, crate::bgp_build::DeviceInput> = BTreeMap::new();
-    for (device, (platform, bgp, collected)) in bgp_in {
-        let vendor = e.vendors.get(&device).map_or("", String::as_str);
-        let none = SessionSections::new();
-        let device_sections = sessions.get(&device).unwrap_or(&none);
-        let answer = device_sections
-            .get(crate::bgp_routes::ROUTES)
-            .map_or(bgp::Answer::NotCollected, bgp::Collected::answer);
-        let tables = crate::bgp_routes::read(vendor, answer);
-        let coverage = crate::bgp_routes::Coverage::new(device_sections, &tables);
-        let observation = crate::bgp_build::ObservationTime {
-            snapshot: coverage.cycle,
-            collected_at: coverage.collected_at,
-        };
-        e.bgp_coverage.insert(device.clone(), coverage);
-        let router_ids = crate::bgp_neighbors::router_ids(vendor, device_sections);
-        bgp_devices.insert(
-            device,
-            crate::bgp_build::DeviceInput {
-                platform,
-                bgp,
-                igp: BTreeMap::new(),
-                collected,
-                evpn_next_hop: None,
-                evpn_hosts: Vec::new(),
-                tables,
-                observation,
-                router_ids,
-            },
-        );
-    }
+    let (mut bgp_devices, observations) = stages::protocol_inputs(bgp_in, sessions, &e.vendors);
+    e.bgp_coverage = observations;
 
-    // The next hops of the routes of the routers: the collected route table
-    // and the static routes.
-    let mut next_hops: BTreeSet<IpAddr> = BTreeSet::new();
-    for r in routers.values() {
-        next_hops.extend(
-            r.col
-                .routes
-                .iter()
-                .filter_map(|x| x.next_hop.as_ref()?.value()),
-        );
-        next_hops.extend(
-            r.cfg
-                .static_routes
-                .iter()
-                .flat_map(|x| x.gateways.iter())
-                .filter_map(|g| g.parse::<IpAddr>().ok()),
-        );
-        // A neighbour address in a VRF with an unread route row is a next
-        // hop.
-        next_hops.extend(r.col.gated_neighbours(|name| {
-            r.cfg.interfaces.iter().find(|i| i.name == name).map(|i| {
-                i.vrf
-                    .clone()
-                    .unwrap_or_else(|| vyos::lower::VRF.to_string())
-            })
-        }));
+    let profiles = summaries::Profiles::new();
+    let summaries::Initial {
+        mut summaries,
+        mut next_hops,
+        mut device_macs,
+        macs_unknown,
+        mut ents,
+        fabric_accounts,
+        fabric_macs,
+        parsed,
+        pve_clusters,
+        guest_links,
+    } = summaries::FirstPass {
+        plan: &mut plan,
+        patches,
+        profiles: &profiles,
+        held: reuse.summaries.as_deref(),
+        keep: reuse.keep,
+        bgp_devices: &mut bgp_devices,
     }
-
-    // The first lowering of each NX-OS, IOS-XR and IOS-XE device runs on the
-    // collected OSPF databases and gives its summary. The next hops of an
-    // NX-OS switch join the set, and the summaries give the links and the
-    // places of the endpoints.
-    let nx_profile = nxos::profile();
-    let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
-    let held_summaries = reuse.summaries.as_deref();
-    // The summary of the base for a device whose parsed input is the input
-    // of the base. Gateway ownership is applied after the port join.
-    let mut held_summary = |d: &String| {
-        let held = held_summaries?.get(d)?;
-        (pristine.contains(d) && e.reused.parsed.contains(d)).then(|| {
-            e.reused.summaries.insert(d.clone());
-            held.clone()
-        })
-    };
-    let mut kept_summaries: HeldSummaries = BTreeMap::new();
-    let mut keep_summary = |d: &String, sum: &Summary, hop: Option<IpAddr>| {
-        if reuse.keep && pristine.contains(d) {
-            kept_summaries.insert(d.clone(), (sum.clone(), hop));
-        }
-    };
-    for (d, (cfg, col, file, _)) in &switches {
-        if let Some((sum, hop)) = held_summary(d) {
-            if let Some(x) = bgp_devices.get_mut(d) {
-                x.evpn_next_hop = hop;
-            }
-            summaries.insert(d.clone(), sum);
-            continue;
-        }
-        let ext = crate::links::External {
-            pass: plan.summary_pass(d),
-            added_ports: plan.added_ports(d),
-            ..Default::default()
-        };
-        let (low, sum) = nxos::lower::lower_state(
-            d,
-            source(patches, d, file),
-            &nx_profile,
-            cfg,
-            col,
-            vendor_states.nxos[d].clone(),
-            &ext,
-        );
-        if let Some(x) = bgp_devices.get_mut(d) {
-            x.evpn_next_hop = low.evpn_next_hop;
-        }
-        keep_summary(d, &sum, low.evpn_next_hop);
-        summaries.insert(d.clone(), sum);
-    }
-    // The first lowering of each IOS-XR router gives its summary.
-    let xr_profile = iosxr::profile();
-    for (d, (cfg, file, sections)) in &xr {
-        if matches!(plan, Plan::Base(_)) {
-            for (name, cap) in
-                iosxr::state::bundle_capacities(cfg, &vendor_states.iosxr[d], sections)
-            {
-                e.capacities.insert((d.clone(), name), cap);
-            }
-        }
-        if let Some((sum, _)) = held_summary(d) {
-            summaries.insert(d.clone(), sum);
-            continue;
-        }
-        let ext = crate::links::External {
-            ospf: ios_ospf.get(d).cloned(),
-            pass: plan.summary_pass(d),
-            ..Default::default()
-        };
-        let (_, sum) = iosxr::lower::lower_state(
-            d,
-            source(patches, d, file),
-            &xr_profile,
-            cfg,
-            vendor_states.iosxr[d].clone(),
-            &ext,
-        );
-        keep_summary(d, &sum, None);
-        summaries.insert(d.clone(), sum);
-    }
-    // The first lowering of each IOS-XE device gives its summary.
-    let xe_profile = iosxe::profile();
-    for (d, (cfg, file, _)) in &xe {
-        if let Some((sum, _)) = held_summary(d) {
-            summaries.insert(d.clone(), sum);
-            continue;
-        }
-        let ext = crate::links::External {
-            ospf: ios_ospf.get(d).cloned(),
-            pass: plan.summary_pass(d),
-            ..Default::default()
-        };
-        let (_, sum) = iosxe::lower::lower_state(
-            d,
-            source(patches, d, file),
-            &xe_profile,
-            cfg,
-            vendor_states.iosxe[d].clone(),
-            &ext,
-        );
-        keep_summary(d, &sum, None);
-        summaries.insert(d.clone(), sum);
-    }
-    e.summaries = kept_summaries;
-    // The VeloCloud enterprises: the coverage of the shared stanzas and of
-    // each edge, and the summary of each edge, whose ports the join links by
-    // address.
-    let mut ents: Vec<velocloud::Enterprise> = Vec::new();
-    for (device, sections) in &enterprises {
-        let p = velocloud::Parsed::new(sections);
-        let ent = velocloud::read(device, &velocloud::enterprise_of(device, &p), &p, &[]);
-        e.coverage.insert(
-            device.clone(),
-            velocloud::coverage::classify_part(&p, velocloud::coverage::Part::Shared),
-        );
-        let ent_off = plan.off(device);
-        for edge in &ent.edges {
-            e.vendors.insert(edge.device.clone(), "velocloud".into());
-            e.coverage.insert(
-                edge.device.clone(),
-                velocloud::coverage::classify_part(
-                    &p,
-                    velocloud::coverage::Part::Edge(&edge.logical_id),
-                ),
-            );
-            let names = velocloud::port_names(edge);
-            if ent_off {
-                off.insert(edge.device.clone());
-                plan.add_down(&edge.device, names.iter().cloned().collect());
-            } else {
-                plan.all_down(&edge.device, names.iter());
-            }
-            if let Some(down) = plan.down(&edge.device) {
-                for name in &names {
-                    if down.contains(name) {
-                        found.insert((edge.device.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        summaries.extend(velocloud::summaries(&ent));
-        e.mtu.extend(velocloud::mtus(&ent));
-        ents.push(ent);
-    }
-    // The Equinix accounts: the coverage, the summary of the gates and the
-    // bindings of the Fabric ports and the Network Edge interfaces, and the
-    // summary of each Network Edge device that no binding names.
-    let mut fabric_accounts: Vec<(String, equinix::Account)> = Vec::new();
-    let mut fabric_macs: Vec<(String, Vec<equinix::MacBinding>)> = Vec::new();
-    for (device, sections) in &accounts {
-        let p = velocloud::Parsed::new(sections);
-        let account = equinix::read(device, &p);
-        e.coverage
-            .insert(device.clone(), equinix::coverage::classify(&p));
-        let sums = equinix::summary(&account);
-        let n = e.notes.entry(device.clone()).or_default();
-        n.extend(p.notes);
-        n.extend(sums.notes);
-        let acct_off = plan.off(device);
-        let acct_ports: Vec<String> = sums.account.entries.keys().cloned().collect();
-        plan.all_down(device, acct_ports.iter());
-        if let Some(down) = plan.down(device) {
-            for name in &acct_ports {
-                if down.contains(name) {
-                    found.insert((device.clone(), name.clone()));
-                }
-            }
-        }
-        summaries.insert(device.clone(), sums.account);
-        for (d, sum) in &sums.devices {
-            e.vendors.insert(d.clone(), "equinix".into());
-            let d_ports: Vec<String> = sum.entries.keys().cloned().collect();
-            if acct_off {
-                off.insert(d.clone());
-                plan.add_down(d, d_ports.iter().cloned().collect());
-            } else {
-                plan.all_down(d, d_ports.iter());
-            }
-            if let Some(down) = plan.down(d) {
-                for name in &d_ports {
-                    if down.contains(name) {
-                        found.insert((d.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        summaries.extend(sums.devices);
-        fabric_macs.push((device.clone(), sums.macs));
-        fabric_accounts.push((device.clone(), account));
-    }
-    for s in summaries.values() {
-        next_hops.extend(s.next_hops.iter().copied());
-    }
-    // The VyOS routers give their summaries too: the ports that can end a
-    // link.
-    for (d, r) in &routers {
-        summaries.insert(
-            d.clone(),
-            vyos::link_summary(d, source(patches, d, &r.file), &r.cfg, &r.col),
-        );
-    }
-    // The MACs of the collected devices: the interfaces of the routers and
-    // of the switches, and the UniFi devices. None of them is an endpoint.
-    let mut device_macs: BTreeSet<rsim_core::Mac> = BTreeSet::new();
-    let mut macs_unknown: Vec<crate::links::UnknownMac> = Vec::new();
-    for (d, r) in &routers {
-        let ethernet: BTreeSet<&str> = r
-            .cfg
-            .interfaces
-            .iter()
-            .filter(|i| i.kind == vyos::config::Kind::Ethernet)
-            .map(|i| i.name.as_str())
-            .collect();
-        macs_unknown.extend(unknown_device_macs(d, &r.col, &ethernet, |i| {
-            let (p, t) = vyos::lower::physical(i);
-            (p.to_string(), t)
-        }));
-    }
-    for (d, (cfg, col, _, _)) in &switches {
-        let names = nxos::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
-        macs_unknown.extend(
-            unknown_device_macs(d, col, &BTreeSet::new(), |i| (names.resolve(i), None))
-                .into_iter()
-                .map(|u| crate::links::UnknownMac {
-                    svi: u.port.as_deref().and_then(nxos::layer2::svi_vlan),
-                    ..u
-                }),
-        );
-    }
-    for r in routers.values() {
-        device_macs.extend(
-            r.col
-                .links
-                .iter()
-                .filter_map(|l| nxos::state::mac(&l.mac.as_ref()?.text())),
-        );
-    }
-    let ios = xr
-        .iter()
-        .map(|(d, (cfg, _, sections))| (d, iosxr::interface_states(cfg, sections)))
-        .chain(
-            xe.iter()
-                .map(|(d, (cfg, _, sections))| (d, iosxe::interface_states(cfg, sections))),
-        );
-    for (device, states) in ios {
-        for (name, s) in states {
-            device_macs.extend(s.mac);
-            if let Some(bytes) = s.mtu {
-                e.mtu.insert(
-                    (device.clone(), name),
-                    crate::mtu::InterfaceMtu {
-                        bytes,
-                        span: s.span,
-                        layer: false,
-                    },
-                );
-            }
-        }
-    }
-    for (_, col, _, _) in switches.values() {
-        device_macs.extend(
-            col.links
-                .iter()
-                .filter_map(|l| nxos::state::mac(&l.mac.as_ref()?.text())),
-        );
-    }
-    for (_, sections) in &sites {
-        let devices = sections
-            .get("devices")
-            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
-            .unwrap_or(Value::Null);
-        let site = unifi::read(
-            &Value::Null,
-            &Value::Null,
-            &devices,
-            &Value::Null,
-            &Value::Null,
-        );
-        device_macs.extend(site.devices.iter().filter_map(|d| nxos::state::mac(&d.mac)));
-    }
-    // The UniFi sites: their coverage, and the summaries of their devices
-    // for the join.
-    let mut parsed: Vec<(String, unifi::Site, unifi::Files)> = Vec::new();
-    for (device, sections) in &sites {
-        let mut cov = Coverage::default();
-        let mut docs: BTreeMap<&str, (Value, String)> = BTreeMap::new();
-        for (name, (bytes, file)) in sections {
-            let v: Value = match serde_json::from_slice(bytes) {
-                Ok(v) => {
-                    if !unifi::site::has_items(&v) {
-                        e.notes.entry(device.clone()).or_default().push(format!(
-                            "{file}: unexpected JSON shape (expected array or data array)"
-                        ));
-                    }
-                    v
-                }
-                Err(err) => {
-                    e.notes
-                        .entry(device.clone())
-                        .or_default()
-                        .push(format!("{file}: invalid JSON: {err}"));
-                    Value::Null
-                }
-            };
-            if let Ok(doc) = read_json(bytes) {
-                let rules = match name.as_str() {
-                    "networks" => Some(&unifi::coverage::NETWORKS),
-                    "wlans" => Some(&unifi::coverage::WLANS),
-                    "port_profiles" => Some(&unifi::coverage::PORT_PROFILES),
-                    _ => None,
-                };
-                if let Some(r) = rules {
-                    unifi::coverage::classify(&doc, name, r, &mut cov);
-                }
-            }
-            docs.insert(name.as_str(), (v, file.clone()));
-        }
-        for name in ["networks", "wlans", "devices", "clients", "port_profiles"] {
-            if !docs.contains_key(name) {
-                e.notes
-                    .entry(device.clone())
-                    .or_default()
-                    .push(format!("{device}/{name}: section not collected"));
-            }
-        }
-        e.coverage.insert(device.clone(), cov);
-        let get = |n: &str| docs.get(n).map_or(Value::Null, |x| x.0.clone());
-        let file = |n: &str| {
-            docs.get(n)
-                .map_or_else(|| format!("{device}/{n}"), |x| x.1.clone())
-        };
-        let site = unifi::read(
-            &get("networks"),
-            &get("wlans"),
-            &get("devices"),
-            &get("clients"),
-            &get("port_profiles"),
-        );
-        let files = unifi::Files {
-            port_profiles: file("port_profiles"),
-            devices: file("devices"),
-            clients: file("clients"),
-            networks: file("networks"),
-            wlans: file("wlans"),
-        };
-        parsed.push((device.clone(), site, files));
-    }
-    let mut labels = BTreeMap::<String, usize>::new();
-    for (_, site, _) in &parsed {
-        for d in &site.devices {
-            *labels.entry(d.name.clone()).or_default() += 1;
-        }
-    }
-    for (site_device, site, _) in &mut parsed {
-        for d in &mut site.devices {
-            if labels[&d.name] > 1
-                || e.vendors.contains_key(&d.name)
-                || summaries.contains_key(&d.name)
-            {
-                let name = unifi::site::scoped_name(site_device, &d.mac);
-                e.notes
-                    .entry(site_device.clone())
-                    .or_default()
-                    .push(format!("duplicate device label {}, using {name}", d.name));
-                d.name = name;
-            }
-        }
-    }
-    for (site_device, site, files) in &parsed {
-        let site_off = plan.off(site_device);
-        for d in &site.devices {
-            e.vendors.insert(d.name.clone(), "unifi".into());
-            if d.kind == unifi::site::DeviceKind::Other {
-                continue;
-            }
-            let names = unifi::port_names(site, d);
-            if site_off {
-                off.insert(d.name.clone());
-                plan.add_down(&d.name, names.iter().cloned().collect());
-            } else {
-                plan.all_down(&d.name, names.iter());
-            }
-            if let Some(down) = plan.down(&d.name) {
-                for name in &names {
-                    if down.contains(name) {
-                        found.insert((d.name.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        summaries.extend(unifi::link_summary(site, files));
-        if !gateway_groups.is_empty() {
-            unifi::lower::gateway_bridges(site, files, &mut summaries);
-        }
-        e.mtu.extend(unifi::mtus(site, files));
-    }
-    // The Proxmox VE clusters: their coverage, and the summaries of their
-    // nodes for the join.
-    let pve_profile = pve::profile();
-    let mut pve_clusters: Vec<pve::Cluster> = Vec::new();
-    let mut guest_links = pve::lower::GuestLinks::new();
-    for (device, sections) in &clusters {
-        let p = velocloud::Parsed::new(sections);
-        e.coverage
-            .insert(device.clone(), pve::coverage::classify(&p));
-        let cluster = pve::read(device, &p);
-        let cluster_off = plan.off(&cluster.device);
-        for node in &cluster.nodes {
-            let dev = pve::device_name(&cluster.device, &node.name);
-            e.vendors.insert(dev.clone(), "pve".into());
-            let names = pve::port_names(&cluster, node, &pve_profile);
-            if cluster_off {
-                off.insert(dev.clone());
-                plan.add_down(&dev, names.iter().cloned().collect());
-            } else {
-                plan.all_down(&dev, names.iter());
-            }
-            if let Some(down) = plan.down(&dev) {
-                for name in &names {
-                    if down.contains(name) {
-                        found.insert((dev.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        summaries.extend(pve::lower::guest_links(
-            &cluster,
-            &pve_profile,
-            &mut guest_links,
-        ));
-        pve_clusters.push(cluster);
-    }
-    // A current discovery row can supply the far port even at cold start.
-    // These are terminal ingresses only. Normal join ambiguity checks apply.
-    if !unavailable.is_empty() {
-        for row in summaries.values().flat_map(|s| &s.neighbours) {
-            if let (Some(name), Some(port)) = (&row.name, &row.remote_port)
-                && let Some(device) = unavailable.get_mut(name)
-                && !port.is_empty()
-            {
-                device.port(port, row.span.clone());
-            }
-        }
-        for (name, device) in unavailable {
-            let summary = device.lower(&mut e.builder);
-            found.extend(
-                summary
-                    .entries
-                    .keys()
-                    .map(|port| (name.clone(), port.clone())),
-            );
-            summaries.insert(name, summary);
-        }
-    }
+    .lower(&mut e, &local, managed, &mut evidence, &mut targets);
+    let summaries::Profiles {
+        nx_profile,
+        xr_profile,
+        xe_profile,
+        pve_profile,
+    } = profiles;
+    let devices::Local {
+        mut routers,
+        mut switches,
+        xr,
+        xe,
+        mut ios_ospf,
+        mut vendor_states,
+        ..
+    } = local;
+    let devices::Evidence {
+        branches,
+        inventory_sites,
+        other_names,
+        ha_settings,
+        link_mtu,
+        gateway_groups,
+        unavailable_gateways,
+        skipped_addresses,
+        mut gateway_causes,
+        mut down_ports,
+        ..
+    } = evidence;
+    let devices::Targets {
+        off,
+        found,
+        ospf_seen,
+        cost_seen,
+    } = targets;
     if let Plan::Scenario(sc) = &plan {
         for (d, s) in &sc.devices {
             for i in &s.down {
@@ -5694,23 +4666,19 @@ fn assemble_pass(
         }
         _ => false,
     };
-    let held_join = reuse.join.as_deref().filter(|h| {
-        !gateway_work
-            && scenario_pass
-            && h.next_hops == next_hops
-            && h.device_macs == device_macs
-            && h.macs_unknown == macs_unknown
-            && h.summaries == summaries
-    });
-    let mut placement = None;
-    let mut joined = if let Some(h) = held_join {
-        e.reused.joined = true;
-        h.result.clone()
-    } else {
-        let (j, p) = crate::links::join_ports(&summaries);
-        placement = Some(p);
-        j
+    let topology = stages::Topology {
+        summaries: &summaries,
+        next_hops: &next_hops,
+        device_macs: &device_macs,
+        macs_unknown: &macs_unknown,
     };
+    let (mut joined, mut placement) = topology.resolve(
+        reuse
+            .join
+            .as_deref()
+            .filter(|_| scenario_pass && !gateway_work),
+    );
+    e.reused.joined = placement.is_none();
     // A switch port of a link that only the cables give is not an edge
     // port.
     for row in &joined.cable_guard {
@@ -6324,7 +5292,7 @@ fn assemble_pass(
         call: 0,
         reused: 0,
     };
-    let (mut ospf_notes, contradicted) = ospf_calls.run(
+    let (ospf_notes, contradicted) = ospf_calls.run(
         &ospf_in,
         &mut routers,
         &mut switches,
@@ -6364,166 +5332,44 @@ fn assemble_pass(
         call: 0,
         reused: 0,
     };
-    let mut resolving = crate::bgp_build::Rounds::new();
-    let mut first = match calls.calculate(&bgp_devices, &e.bgp, &resolving) {
-        std::ops::ControlFlow::Continue(full) => full,
-        std::ops::ControlFlow::Break(next) => {
-            resolving = next;
-            calls.build(&bgp_devices, &e.bgp, &resolving)
-        }
+    let inputs = stages::ProtocolState {
+        routers,
+        switches,
+        ios_ospf,
+        ospf_in,
+        ospf_notes,
     };
-    // The first round with an unknown route runs again with the routes of
-    // the calculation before that resolve a next hop, until these routes do
-    // not change.
-    for _ in calls.call..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
-        let next = crate::bgp_build::resolving(&first.installed);
-        if next == resolving || first.installed.values().all(|i| i.unknown.is_empty()) {
-            break;
-        }
-        drop(first);
-        first = calls.build(&bgp_devices, &e.bgp, &next);
-        resolving = next;
+    let stages::Converged {
+        state:
+            stages::ProtocolState {
+                routers,
+                switches,
+                mut ios_ospf,
+                ospf_in,
+                ospf_notes,
+            },
+        mut bgp_build,
+        round_note,
+    } = inputs.converge(
+        &mut calls,
+        &mut ospf_calls,
+        bgp_devices,
+        stages::RoundInputs {
+            peers: &e.bgp,
+            bgp_vrfs: &bgp_vrfs,
+            ios_names: &ios_names,
+            xr: &xr,
+            xe: &xe,
+            vendor_states: &vendor_states,
+            patches,
+            plan: &plan,
+        },
+    );
+    if let Some(note) = round_note {
+        e.notes.entry("estate".into()).or_default().push(note);
     }
-    let mut bgp_build = Some(first);
-    // The rounds of the routing calculation: OSPF with the BGP routes that
-    // the round before installs, the IGP views of the devices with BGP, and
-    // BGP over them, until a round installs the BGP routes of the round
-    // before. A cycle marks the oscillating prefixes and their dependents
-    // unknown. A stop at the round limit marks each prefix of each routing
-    // component with a changed prefix unknown.
-    if let Some(first) = bgp_build.take() {
-        let start = first.installed.clone();
-        let mut last = first;
-        let mut changed: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
-        let rounds = rsim_routing::rounds::run(start, rsim_routing::rounds::MAX_ROUNDS, |state| {
-            for (d, input) in ospf_in.iter_mut() {
-                input.bgp = bgp_routes(state, d, bgp_vrfs.get(d), last.vrfs.get(d));
-            }
-            ospf_notes = ospf_calls
-                .run(
-                    &ospf_in,
-                    &mut routers,
-                    &mut switches,
-                    &mut ios_ospf,
-                    &ios_names,
-                )
-                .0;
-            bgp_igp(
-                &mut bgp_devices,
-                &routers,
-                &switches,
-                &xr,
-                &xe,
-                &vendor_states,
-                &ios_ospf,
-                &ospf_in,
-                patches,
-                &plan,
-            );
-            last = calls.build(&bgp_devices, &e.bgp, state);
-            let next = last.installed.clone();
-            add_changed(&mut changed, state, &next);
-            next
-        });
-        let note = match rounds {
-            rsim_routing::rounds::Rounds::Converged { rounds, .. } => {
-                format!("routing rounds: {} rounds", rounds + 1)
-            }
-            rsim_routing::rounds::Rounds::Cycle { first, states } => {
-                let why = format!(
-                    "routing rounds: a cycle of {} rounds from round {}",
-                    states.len(),
-                    first + 1
-                );
-                let oscillating = oscillating_prefixes(&states);
-                let settled = settled_with_unknown(&states[0], &oscillating);
-                for (d, input) in ospf_in.iter_mut() {
-                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), last.vrfs.get(d));
-                }
-                ospf_notes = ospf_calls
-                    .run(
-                        &ospf_in,
-                        &mut routers,
-                        &mut switches,
-                        &mut ios_ospf,
-                        &ios_names,
-                    )
-                    .0;
-                bgp_igp(
-                    &mut bgp_devices,
-                    &routers,
-                    &switches,
-                    &xr,
-                    &xe,
-                    &vendor_states,
-                    &ios_ospf,
-                    &ospf_in,
-                    patches,
-                    &plan,
-                );
-                last = calls.build(&bgp_devices, &e.bgp, &settled);
-                mark_oscillating(
-                    &mut last,
-                    &bgp_devices,
-                    &e.bgp,
-                    &ospf_in,
-                    &oscillating,
-                    &why,
-                    rsim_routing::bgp::ConvergenceKind::NoConvergence,
-                );
-                why
-            }
-            rsim_routing::rounds::Rounds::NotSettled {
-                rounds,
-                last: last_state,
-                prev,
-            } => {
-                let why = format!("routing rounds: did not settle in {rounds} rounds");
-                add_changed(&mut changed, &prev, &last_state);
-                let mut adj = bgp_adjacency(&bgp_devices, &e.bgp);
-                connect_igp(&mut adj, &bgp_devices, &ospf_in);
-                let oscillating = unsettled_components(&changed, &[&prev, &last_state], &adj);
-                let settled = settled_with_unknown(&prev, &oscillating);
-                for (d, input) in ospf_in.iter_mut() {
-                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), last.vrfs.get(d));
-                }
-                ospf_notes = ospf_calls
-                    .run(
-                        &ospf_in,
-                        &mut routers,
-                        &mut switches,
-                        &mut ios_ospf,
-                        &ios_names,
-                    )
-                    .0;
-                bgp_igp(
-                    &mut bgp_devices,
-                    &routers,
-                    &switches,
-                    &xr,
-                    &xe,
-                    &vendor_states,
-                    &ios_ospf,
-                    &ospf_in,
-                    patches,
-                    &plan,
-                );
-                last = calls.build(&bgp_devices, &e.bgp, &settled);
-                mark_oscillating(
-                    &mut last,
-                    &bgp_devices,
-                    &e.bgp,
-                    &ospf_in,
-                    &oscillating,
-                    &why,
-                    rsim_routing::bgp::ConvergenceKind::Unknown,
-                );
-                why
-            }
-        };
-        e.notes.entry("estate".to_string()).or_default().push(note);
-        last.reads = std::mem::take(&mut calls.reads);
-        bgp_build = Some(last);
+    if let Some(error) = calls.budget.storage_error() {
+        e.builder.reject_routing_limit(error.to_string());
     }
     e.reused.ospf = ospf_calls.reused;
     e.reused.bgp = calls.reused;
@@ -6913,10 +5759,6 @@ fn assemble_pass(
         }
     }
 
-    // The raw sections of the sites, enterprises, accounts and clusters are
-    // not read after this point.
-    drop((sites, enterprises, accounts, clusters));
-
     // The final lowerings of the base for a scenario pass, and the final
     // lowerings that a base pass keeps.
     let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
@@ -7222,65 +6064,15 @@ fn assemble_pass(
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
 
-    // The Equinix accounts: the gate and the circuits of each Fabric port,
-    // with the peer of each bound Fabric port.
-    let eq_profile = equinix::profile();
-    for (device, account) in &fabric_accounts {
-        let ext = joined.devices.remove(device).unwrap_or_default();
-        let peers: BTreeMap<String, rsim_core::FunctionId> = ext
-            .peers
-            .iter()
-            .filter_map(|(port, list)| Some((port.clone(), list.first()?.target.clone())))
-            .collect();
-        let low = equinix::lower_with(
-            account,
-            &eq_profile,
-            &peers,
-            match &plan {
-                Plan::Scenario(sc) => Some(equinix::Scenario {
-                    down: &scenario_down,
-                    off: &off,
-                    spans: &sc.spans,
-                }),
-                _ => None,
-            },
-        );
-        e.fabric.insert(device.clone(), low.circuits);
-        e.notes.entry(device.clone()).or_default().extend(low.notes);
-        for f in low.functions {
-            e.builder.add_arc(plan.function(f));
-        }
+    stages::ExternalNetworks {
+        fabric_accounts: &fabric_accounts,
+        ents: &mut ents,
+        ha_settings: &ha_settings,
+        scenario_down: &scenario_down,
+        off: &off,
+        twin_addresses: &twin_addresses,
     }
-
-    // The VeloCloud edges, with their links, and the transport networks.
-    let vc_profile = velocloud::profile();
-    for ent in &mut ents {
-        if let Plan::Scenario(sc) = &plan {
-            velocloud::apply_down(ent, &scenario_down, &off, &sc.spans);
-        }
-        let low = velocloud::lower(
-            ent,
-            &vc_profile,
-            ha_settings
-                .get(&ent.store_device)
-                .copied()
-                .unwrap_or_default()
-                .into(),
-            &joined.devices,
-            &twin_addresses,
-            true,
-        );
-        for (d, notes) in low.notes {
-            e.notes.entry(d).or_default().extend(notes);
-        }
-        e.unguarded.extend(low.unguarded);
-        for f in low.functions {
-            e.builder.add_arc(f);
-        }
-        for x in low.edges {
-            e.builder.edge_interface(x);
-        }
-    }
+    .lower(&mut e, &mut joined, &plan);
     // The Proxmox VE clusters: the functions of each node, with the links
     // of the join, the segments of the far ends and the BGP host routes.
     for cluster in &pve_clusters {
@@ -8302,6 +7094,36 @@ fn mark_oscillating(
     }
 }
 
+type VrfImports = BTreeMap<String, std::sync::Arc<[rsim_routing::ospf::ImportRange]>>;
+
+/// All mutable BGP inputs to the next OSPF and IGP projections. Move the
+/// installed rows into the history and share the immutable import evidence.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RoutingRound {
+    installed: crate::bgp_build::Rounds,
+    imports: BTreeMap<String, VrfImports>,
+}
+
+impl RoutingRound {
+    fn take(build: &mut crate::bgp_build::BgpBuild) -> Self {
+        let mut imports = BTreeMap::<String, VrfImports>::new();
+        for (device, vrfs) in &build.vrfs {
+            for (vrf, view) in vrfs {
+                if !view.imports.is_empty() {
+                    imports
+                        .entry(device.clone())
+                        .or_default()
+                        .insert(vrf.clone(), view.imports.clone());
+                }
+            }
+        }
+        Self {
+            installed: std::mem::take(&mut build.installed),
+            imports,
+        }
+    }
+}
+
 /// The installed BGP routes of `state` of each VRF of `vrfs` of `device`,
 /// the VRFs with a BGP process of the device. A VRF with no BGP process has
 /// no entry.
@@ -8309,7 +7131,7 @@ fn bgp_routes(
     state: &crate::bgp_build::Rounds,
     device: &str,
     vrfs: Option<&BTreeSet<String>>,
-    previous: Option<&BTreeMap<String, crate::bgp_build::VrfBgp>>,
+    previous: Option<&VrfImports>,
 ) -> BTreeMap<String, rsim_routing::ospf::build::BgpRoutes> {
     vrfs.into_iter()
         .flatten()
@@ -8318,10 +7140,7 @@ fn bgp_routes(
             (
                 v.clone(),
                 rsim_routing::ospf::build::BgpRoutes {
-                    imports: previous
-                        .and_then(|m| m.get(v))
-                        .map(|view| view.imports.clone())
-                        .unwrap_or_default(),
+                    imports: previous.and_then(|m| m.get(v)).cloned().unwrap_or_default(),
                     routes: i.map(|x| x.routes.clone()).unwrap_or_default(),
                     unknown: i.map(|x| x.unknown.clone()).unwrap_or_default(),
                     next_hops: i.map(|x| x.next_hops.clone()).unwrap_or_default(),
@@ -8994,6 +7813,15 @@ struct OspfCalls {
 }
 
 impl OspfCalls {
+    fn repeat(&mut self) {
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.ospf_repeated += 1);
+        self.call += 1;
+        if let Some(kept) = &mut self.kept {
+            kept.push(kept.last().expect("initial OSPF calculation").clone());
+        }
+    }
+
     /// Builds the OSPF databases of `input` and places them in each router,
     /// switch and IOS device of `ios`, or places the databases of the build
     /// of the held base at the same position with the same input. Gives the
@@ -9036,9 +7864,13 @@ impl OspfCalls {
                     ios_ospf.insert(d.clone(), o.clone());
                 }
             }
+            #[cfg(feature = "routing-metrics")]
+            crate::routing_metrics::record(|work| work.ospf_held += 1);
             self.reused += 1;
             return (h.notes.clone(), BTreeSet::new());
         }
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.ospf_runs += 1);
         let built = rsim_routing::ospf::build::build(input);
         place_ospf(built.databases, routers, switches, ios_ospf, ios);
         if let Some(kept) = &mut self.kept {
@@ -9288,7 +8120,12 @@ impl Parsed {
                 ..
             } => {
                 let doc = iosxr::read_text(config);
-                let tables = RouteTables::new(iosxr::rib_vrfs(sections), iosxr::dynamic_vrfs(&doc));
+                let routes = iosxr::state::rib_section(sections, &Default::default());
+                let (vrfs, defaults) = match &routes {
+                    Some(Ok(rib)) => (iosxr::state::vrfs_of(rib), iosxr::state::defaults_of(rib)),
+                    _ => Default::default(),
+                };
+                let tables = RouteTables::new(vrfs, iosxr::dynamic_vrfs(&doc));
                 let table = std::sync::Arc::new(iosxr::table(&tables));
                 let cfg = iosxr::read(&doc, &table);
                 let src = source(patches, name, file);
@@ -9300,7 +8137,7 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxr::lower::state_of(&cfg, sections);
+                let st = iosxr::state::read_with_routes(sections, &iosxr::names(&cfg), routes);
                 let collected_bgp = match &st.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),
@@ -9310,7 +8147,7 @@ impl Parsed {
                     ospf,
                     bgp,
                     collected_bgp,
-                    defaults: iosxr::rib_defaults(sections),
+                    defaults,
                     defaults_unknown: BTreeSet::new(),
                     bandwidths: known(iosxr::interface_bandwidths(sections)),
                     config: ParsedConfig::Iosxr(cfg, st),
@@ -9326,7 +8163,12 @@ impl Parsed {
                 ..
             } => {
                 let doc = iosxe::read_text(config);
-                let tables = RouteTables::new(iosxe::rib_vrfs(sections), iosxe::dynamic_vrfs(&doc));
+                let routes = iosxe::state::routes(sections, &Default::default());
+                let (vrfs, defaults) = match &routes {
+                    Some(Ok(rib)) => (iosxr::state::vrfs_of(rib), iosxr::state::defaults_of(rib)),
+                    _ => Default::default(),
+                };
+                let tables = RouteTables::new(vrfs, iosxe::dynamic_vrfs(&doc));
                 let table = std::sync::Arc::new(iosxe::table(&tables));
                 let cfg = iosxe::read(&doc, &table);
                 let src = source(patches, name, file);
@@ -9338,7 +8180,7 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxe::lower::state_of(&cfg, sections);
+                let st = iosxe::state::read_with_routes(sections, &iosxe::names(&cfg), routes);
                 let collected_bgp = match &st.l3.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),
@@ -9348,7 +8190,7 @@ impl Parsed {
                     ospf,
                     bgp,
                     collected_bgp,
-                    defaults: iosxe::rib_defaults(sections),
+                    defaults,
                     defaults_unknown: BTreeSet::new(),
                     bandwidths: known(iosxe::interface_bandwidths(sections)),
                     config: ParsedConfig::Iosxe(cfg, st),

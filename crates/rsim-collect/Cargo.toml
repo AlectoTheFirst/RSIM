@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+delta-metrics = ["rsim-routing/bgp-metrics"]
+delta-routing = ["delta-metrics", "rsim-ingest/routing-metrics"]
 default = ["vyos", "unifi", "nxos", "iosxr", "iosxe", "velocloud", "equinix", "pve", "infrahub"]
 vyos = ["ssh"]
 nxos = ["ssh"]

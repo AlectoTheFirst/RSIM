@@ -1948,6 +1948,156 @@
           }
         ]
       },
+      "CompactStepJson": {
+        "description": "Input and output index packets. Each provenance entry indexes sources.",
+        "properties": {
+          "alternative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlternativeJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assumption": {
+            "description": "Assumption",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delay": {
+            "$ref": "#/components/schemas/DelayJson"
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flood_copy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FloodCopyJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "function": {
+            "type": "string"
+          },
+          "index": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "input": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mtu": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MtuConditionJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "MTU condition"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/OutcomeJson"
+          },
+          "output": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provenance": {
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "qos": {
+            "$ref": "#/components/schemas/QosJson"
+          },
+          "rate_condition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RateConditionJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ReasonJson"
+          },
+          "rib_guard": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "function",
+          "kind",
+          "input",
+          "output",
+          "outcome",
+          "reason",
+          "provenance",
+          "delay",
+          "qos",
+          "rib_guard"
+        ],
+        "type": "object"
+      },
+      "CompactTraceOut": {
+        "description": "A compact result preserves every listed branch and the full cutoffs.\nIts branch steps are stored in the trace dictionary for this answer.",
+        "properties": {
+          "comparison": {
+            "$ref": "#/components/schemas/QueryDiffOut"
+          },
+          "drawing": {
+            "$ref": "#/components/schemas/TopologyOut"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/FullResult"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "trace": {
+            "$ref": "#/components/schemas/TraceDictionary"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "result",
+          "trace"
+        ],
+        "title": "CompactTraceOut",
+        "type": "object"
+      },
       "ConfigSectionJson": {
         "description": "Config section",
         "properties": {
@@ -2925,6 +3075,11 @@
             "type": "string"
           },
           {
+            "const": "resource_limit",
+            "description": "An admitted work or memory limit prevents this request.",
+            "type": "string"
+          },
+          {
             "const": "store",
             "description": "Store not readable",
             "type": "string"
@@ -3353,6 +3508,17 @@
           "later"
         ],
         "type": "string"
+      },
+      "FullResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/PathAnswerOut"
+          },
+          {
+            "$ref": "#/components/schemas/SetAnswerOut"
+          }
+        ],
+        "description": "A complete path or set result. Only the compact representation carries\nthe trace separately from the other branch fields."
       },
       "GithubSourceOut": {
         "description": "Git source",
@@ -4645,6 +4811,9 @@
         "properties": {
           "answer": {
             "$ref": "#/components/schemas/AnswerJson"
+          },
+          "comparison": {
+            "$ref": "#/components/schemas/QueryDiffOut"
           },
           "drawing": {
             "$ref": "#/components/schemas/TopologyOut"
@@ -7094,6 +7263,9 @@
         "properties": {
           "answer": {
             "$ref": "#/components/schemas/AnswerJson"
+          },
+          "comparison": {
+            "$ref": "#/components/schemas/QueryDiffOut"
           },
           "drawing": {
             "$ref": "#/components/schemas/TopologyOut"
@@ -10051,6 +10223,48 @@
         "title": "TopologyOut",
         "type": "object"
       },
+      "TraceDictionary": {
+        "description": "All indices are zero-based and local to this response.",
+        "properties": {
+          "branches": {
+            "description": "Step IDs for each forward branch in listing order, then recursively\nfor each reply answer in reply order. An empty trace still has a row.",
+            "items": {
+              "items": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "packets": {
+            "items": {
+              "$ref": "#/components/schemas/PacketSetJson"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/SpanJson"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/CompactStepJson"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "packets",
+          "sources",
+          "steps",
+          "branches"
+        ],
+        "type": "object"
+      },
       "TraceStepJson": {
         "properties": {
           "alternative": {
@@ -10214,7 +10428,7 @@
             "type": "array"
           },
           "cause": {
-            "description": "U15, U16, U17, W0, S4, unhandled-stanza, convergence, session or other",
+            "description": "U15, U16, U17, W0, S4, unhandled-stanza, convergence, routing_budget, routing_internal, session or other",
             "type": "string"
           },
           "convergence": {
@@ -16424,6 +16638,24 @@
             }
           },
           {
+            "description": "Compare a full answer with this twin",
+            "in": "query",
+            "name": "against",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use a response-local trace dictionary with form=full",
+            "in": "query",
+            "name": "compact",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Include the path drawing with form=full (requires rsim.twin.topology)",
             "in": "query",
             "name": "drawing",
@@ -16529,6 +16761,24 @@
             }
           },
           {
+            "description": "Compare a full answer with this twin",
+            "in": "query",
+            "name": "against",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use a response-local trace dictionary with form=full",
+            "in": "query",
+            "name": "compact",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Include the path drawing with form=full (requires rsim.twin.topology)",
             "in": "query",
             "name": "drawing",
@@ -16561,6 +16811,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/SetBriefOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CompactTraceOut"
                     },
                     {
                       "$ref": "#/components/schemas/PathAnswerOut"

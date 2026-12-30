@@ -1,7 +1,7 @@
 // The Coverage view: the config lines of each device that the ingestion
 // handles, that have no effect on the twin and that it does not handle, in
 // a table card, with the unhandled paths of the selected device in the panel.
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiProblem, getCoverage, getUnhandled } from "../api/client";
 import type { TableOut } from "../api/types";
 import { Card, Empty, PanelLayout } from "../page/Card";
@@ -58,11 +58,13 @@ function Paths(props: { twin: string; device: string; onClose: () => void; onTab
   const [current, setCurrent] = useState<number | null>(null);
   const want = st.want;
   useEffect(() => {
+    const controller = new AbortController();
     let live = true;
-    getUnhandled(props.twin, props.device, PATHS_LIMIT, want.cursor)
+    getUnhandled(props.twin, props.device, PATHS_LIMIT, want.cursor, controller.signal)
       .then((out) => live && setSt((s) => pathsStep(s, { kind: "done", at: want, out })))
       .catch((e: unknown) => live && setSt((s) => pathsStep(s, { kind: "failed", at: want, problem: e instanceof ApiProblem ? e.detail : String(e) })));
     return () => {
+      controller.abort();
       live = false;
     };
   }, [props.twin, props.device, want]);
@@ -182,12 +184,21 @@ export function CoverageView(props: {
     setPages((p) => syncPages(p, st.cursor, st.limit));
   }, [st.cursor, st.limit]);
 
+  const priorTwin = useRef(twin);
   useEffect(() => {
     setSelected(null);
     setOpen(false);
+    const changed = priorTwin.current && twin && priorTwin.current !== twin;
+    if (twin) priorTwin.current = twin;
+    if (changed && st.cursor !== null) {
+      setPages(syncPages(null, null, st.limit));
+      go(null, null);
+      return;
+    }
     if (!twin) return;
+    const controller = new AbortController();
     let live = true;
-    getCoverage(twin, st.limit, st.cursor)
+    getCoverage(twin, st.limit, st.cursor, controller.signal)
       .then((o) => {
         if (!live) return;
         setAnswer({ key, value: o });
@@ -200,6 +211,7 @@ export function CoverageView(props: {
         setRefusal({ key, value: e instanceof ApiProblem ? `request refused: ${e.detail}` : String(e) });
       });
     return () => {
+      controller.abort();
       live = false;
     };
   }, [key]);

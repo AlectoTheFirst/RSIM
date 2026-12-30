@@ -1477,3 +1477,165 @@ fn an_inventory_site_change_survives_without_new_device_data() {
     assert!(store.snapshot(2).unwrap().manifest.sites.is_empty());
     assert_eq!(store.snapshot(1).unwrap().manifest.sites["r1"], "ktw-1");
 }
+
+#[test]
+fn active_cycles_prevent_pruning_until_publication_or_abandonment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    commit(&store, 1, vec![update(&store, "r1", "first", None)]).unwrap();
+    let second = commit(&store, 2, vec![update(&store, "r1", "second", None)]).unwrap();
+    let mut next = store.begin(3000).unwrap();
+    next.add(update(&store, "r1", "third", Some(&[("eth0", 10)])))
+        .unwrap();
+    assert!(matches!(
+        store.prune(u64::MAX),
+        Err(StoreError::Conflict(_))
+    ));
+    let pending = next.prepare().unwrap().unwrap();
+    assert!(matches!(
+        store.prune(u64::MAX),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.latest().unwrap().unwrap(), second);
+    let third = pending.publish().unwrap();
+    drop(store.begin(4000).unwrap());
+    store.prune(u64::MAX).unwrap();
+    drop(store);
+    let reopened = Store::open_read(dir.path(), keys()).unwrap();
+    let checkpoint = reopened.latest().unwrap().unwrap();
+    let mut expected = third.clone();
+    expected.manifest.checkpoint = true;
+    expected.manifest.parent = None;
+    assert_eq!(checkpoint, expected);
+    assert_eq!(
+        reopened.read_blob(&keys().hash(b"third")).unwrap(),
+        b"third"
+    );
+    assert_eq!(speeds(&reopened, &third).len(), 1);
+}
+
+#[test]
+fn an_unreferenced_blob_pruned_before_begin_cannot_reach_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    commit(&store, 1, vec![update(&store, "r1", "first", None)]).unwrap();
+    commit(&store, 2, vec![update(&store, "r1", "second", None)]).unwrap();
+    let orphan = update(&store, "r1", "orphan", None);
+    store.prune(u64::MAX).unwrap();
+    let before = store.latest().unwrap();
+    let mut cycle = store.begin(3000).unwrap();
+    cycle.add(orphan).unwrap();
+    assert!(cycle.prepare().unwrap().unwrap().publish().is_err());
+    assert_eq!(store.latest().unwrap(), before);
+}
+
+#[test]
+fn sparse_table_selection_orders_devices_across_cycles_and_drops_unused_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    for i in (0..5).rev() {
+        let mut updates = vec![update(
+            &store,
+            &format!("r{i}"),
+            "cfg",
+            Some(&[("eth0", 10 + i)]),
+        )];
+        let filler = vec![("eth1", 100); 4096];
+        updates.push(update(&store, "bulk", "fill", Some(&filler)));
+        commit(&store, 10 - i, updates).unwrap();
+    }
+    let snap = store.latest().unwrap().unwrap();
+    let table = rsim_store::table("link_speeds").unwrap();
+    let rows = store
+        .read_table_of(&snap, table, |d| d.starts_with('r'))
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+        ["r0", "r1", "r2", "r3", "r4"]
+    );
+    for (_, batch) in rows {
+        assert_eq!(batch.num_rows(), 1);
+        assert!(batch.get_array_memory_size() < 64 * 1024);
+    }
+}
+
+#[test]
+fn encrypted_spill_preserves_section_ordinals_and_replacement_across_restart() {
+    use arrow_array::UInt64Array;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let names: Vec<_> = (0..10000)
+        .map(|i| format!("eth{i}-{}", "a".repeat(900)))
+        .collect();
+    let values: Vec<_> = names.iter().map(|n| (n.as_str(), 1000)).collect();
+    let mut cycle = store.begin(1000).unwrap();
+    cycle.add(update(&store, "z", "{}", Some(&values))).unwrap();
+    cycle
+        .add(update(&store, "b", "old", Some(&[("old", 1)])))
+        .unwrap();
+    cycle
+        .add(update(&store, "b", "new", Some(&[("eth2", 2)])))
+        .unwrap();
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    drop(store);
+    let reopened = Store::open(dir.path(), keys()).unwrap();
+    let snapshot = reopened.latest().unwrap().unwrap();
+    let batches = reopened.read_table(&snapshot, &LINK_SPEEDS).unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].0, "b");
+    assert_eq!(column_text(&batches[0].1, "interface"), ["eth2"]);
+    assert_eq!(batches[1].0, "z");
+    let rows = &batches[1].1;
+    let indices = rows
+        .column_by_name("index")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    let interface = rows
+        .column_by_name("interface")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(rows.num_rows(), names.len());
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(indices.value(i), i as u64);
+        assert_eq!(interface.value(i), name);
+    }
+}
+
+#[test]
+fn sparse_table_reads_reopen_and_report_a_missing_or_damaged_required_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    commit(
+        &store,
+        0,
+        vec![
+            update(&store, "a", "cfg", Some(&[("a", 10)])),
+            update(&store, "b", "cfg", Some(&[("b", 20); 4096])),
+            update(&store, "c", "cfg", Some(&[("c", 30)])),
+        ],
+    )
+    .unwrap();
+    drop(store);
+    let store = Store::open_read(dir.path(), keys()).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let read = || store.read_table_of(&snap, &LINK_SPEEDS, |device| device != "b");
+    let batches = read().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(column_text(&batches[0].1, "interface"), ["a"]);
+    assert_eq!(column_text(&batches[1].1, "interface"), ["c"]);
+    let path = dir.path().join("tables/link_speeds").join(table_file(0));
+    let bytes = fs::read(&path).unwrap();
+    let moved = path.with_extension("isolated");
+    fs::rename(&path, &moved).unwrap();
+    assert!(read().is_err());
+    let mut broken = bytes.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&path, broken).unwrap();
+    assert!(read().is_err());
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(read().unwrap(), batches);
+}

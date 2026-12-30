@@ -19,6 +19,8 @@ use super::{LIVE, PEAK, neighbor, out, reset_peak, v4};
 mod evpn;
 #[path = "calibration/fabric.rs"]
 mod fabric;
+#[path = "calibration/guard.rs"]
+mod guard;
 #[path = "calibration/limits.rs"]
 mod limits;
 #[path = "calibration/med.rs"]
@@ -201,6 +203,7 @@ pub(super) fn run(case: &str) {
     ));
     match case {
         "fabric" | "withdrawal" => fabric::run(case),
+        "guard" => guard::run(),
         "limits" => limits::run(),
         "med" => med::run(),
         "memory" => memory::run(),

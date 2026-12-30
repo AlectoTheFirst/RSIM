@@ -304,7 +304,9 @@ impl File {
             edits: edits(&layer.edits)?,
         };
         let head = &self.revisions[self.head()];
-        let (base, mut layers) = (head.base.clone(), head.layers.clone());
+        let base = head.base.clone();
+        let mut layers = Vec::with_capacity(head.layers.len() + 1);
+        layers.extend_from_slice(&head.layers);
         let key = self.intern(entry);
         layers.push(Slot {
             key,

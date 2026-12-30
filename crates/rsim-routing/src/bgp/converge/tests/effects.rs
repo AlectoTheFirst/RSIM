@@ -578,7 +578,12 @@ fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
             &keys,
             &ComputeOptions::default(),
             &mut vec![],
-            (usize::MAX, DomainBudget::default(), DOMAIN_BYTES),
+            (
+                usize::MAX,
+                DomainBudget::default(),
+                DOMAIN_BYTES,
+                &mut BTreeSet::new(),
+            ),
             (
                 |fixed: &mut [Option<BestPath>]| match mode {
                     0 => fixed.fill(None),
@@ -2141,6 +2146,14 @@ fn residual_ties_share_the_original_component_step_limit() {
                 matches!(result.routes.route("r1",DEFAULT_VRF,&key).as_deref(),
                 Some(RouteState::Unknown(u)) if u.reason == Reason::ConvergenceNotDetermined)
             );
+            let installed = installation(&result, &input, false);
+            let route = installed.unicast[&("r1".into(), DEFAULT_VRF.into())]
+                .iter()
+                .find(|c| c.prefix == key.prefix)
+                .unwrap();
+            let (code, detail) = route.route.unknown_code().unwrap();
+            assert_eq!(code, rsim_core::ReasonCode::RoutingBudget);
+            assert!(detail.contains(&format!("limit of {limit} steps")));
         } else {
             assert_eq!(g, solved);
         }

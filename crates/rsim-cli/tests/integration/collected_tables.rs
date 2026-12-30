@@ -92,6 +92,18 @@ fn the_collected_tables_of_a_store_twin() {
     let topology = format!("store:{}", dir.display());
     let t = commands::load(&topology).unwrap();
 
+    for format in ["csv", "parquet"] {
+        let selection = Selection::default();
+        let (bytes, _) = rsim_cli::tables::export(&t, "interfaces", format, &selection).unwrap();
+        let (exact, _) =
+            rsim_cli::tables::export_bounded(&t, "interfaces", format, &selection, bytes.len())
+                .unwrap();
+        assert_eq!(exact, bytes);
+        let err =
+            rsim_cli::tables::export_bounded(&t, "interfaces", format, &selection, bytes.len() - 1)
+                .unwrap_err();
+        assert_eq!(err.code.as_str(), "resource_limit");
+    }
     // The interfaces of r1: the 3 rows of `links` and the interface of the
     // row of `addresses`.
     let interfaces = rows(&topology, &t, "interfaces");
@@ -440,6 +452,20 @@ fn stale_routes_mac_and_arp_disappear_only_from_the_affected_table() {
                 assert_eq!(before.len(), after.len(), "{table}");
             }
         }
+        let joined = |table, field, reason| {
+            let result =
+                rsim_cli::tables::show(&topology, &stale, table, &Selection::default()).unwrap();
+            assert!(!result.rows.is_empty());
+            for row in &result.rows {
+                assert!(cell(&result.columns, row, field).is_null());
+                assert_eq!(*cell(&result.columns, row, reason), "not_found");
+            }
+        };
+        match name {
+            "neighbours" => joined("mac", "ip", "ip_reason"),
+            "mac_table" => joined("arp", "access_port", "access_device_reason"),
+            _ => {}
+        }
         let inventory = commands::devices(&topology, &stale);
         let health = inventory
             .devices
@@ -526,4 +552,160 @@ fn missing_route_tables_are_distinct_from_installed_static_defaults() {
     }
     drop(t);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn projections_then_join_filters_and_full_reads_agree_on_every_cell() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-projected-joins");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_l2(&dir);
+    let topology = format!("store:{}", dir.display());
+    let partial = commands::load(&topology).unwrap();
+    let reference = commands::load(&topology).unwrap();
+    for (name, columns) in rsim_cli::tables::JOINED {
+        let full =
+            rsim_cli::tables::show(&topology, &reference, name, &Selection::default()).unwrap();
+        let show = |s: &Selection| rsim_cli::tables::show(&topology, &partial, name, s).unwrap();
+        let device = Selection {
+            columns: Some(vec!["device".into()]),
+            ..Default::default()
+        };
+        let base = show(&device);
+        assert_eq!(base.total, full.total);
+        for col in *columns {
+            let at = full.columns.iter().position(|c| c == col).unwrap();
+            let projected = Selection {
+                columns: Some(vec![col.to_string()]),
+                ..Default::default()
+            };
+            let page = show(&projected);
+            assert_eq!(
+                page.rows,
+                full.rows
+                    .iter()
+                    .map(|r| vec![r[at].clone()])
+                    .collect::<Vec<_>>(),
+                "{name} {col}"
+            );
+            let filtered = Selection {
+                sort: Some(vec![format!("-{col}")]),
+                ..device.clone()
+            };
+            assert_eq!(
+                show(&filtered).rows,
+                rsim_cli::tables::show(&topology, &reference, name, &filtered)
+                    .unwrap()
+                    .rows
+            );
+        }
+        assert_eq!(show(&Selection::default()).rows, full.rows);
+    }
+}
+
+#[test]
+fn joined_pages_stay_on_their_snapshot_while_the_neighbour_table_changes() {
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("rollover");
+    fixture_store::write_l2(&dir);
+    let topology = format!("store:{}", dir.display());
+    let load = |stale| {
+        let mut t = commands::load(&topology).unwrap();
+        if stale {
+            let source = t.source.as_mut().unwrap();
+            let d = source.snapshot.devices.get_mut("r1").unwrap();
+            let section = d
+                .sections
+                .iter_mut()
+                .find(|s| s.name == "neighbours")
+                .unwrap();
+            section.status = rsim_store::SectionStatus::Old {
+                error: "timeout".into(),
+            };
+        }
+        t
+    };
+    let snapshots = [load(false), load(true)];
+    let query = Selection {
+        columns: Some(vec![
+            "device".into(),
+            "mac".into(),
+            "ip".into(),
+            "ip_reason".into(),
+        ]),
+        sort: Some(vec!["-ip".into()]),
+        ..Default::default()
+    };
+    let show = |t: &commands::Loaded, sel: &Selection| {
+        rsim_cli::tables::show(&topology, t, "mac", sel).unwrap()
+    };
+    let expected = [
+        show(&load(false), &query).rows,
+        show(&load(true), &query).rows,
+    ];
+    assert_ne!(expected[0], expected[1]);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for i in [0, 1, 0, 1] {
+            let (t, want, barrier) = (&snapshots[i], &expected[i], &barrier);
+            let mut page = Selection {
+                limit: Some(1),
+                ..query.clone()
+            };
+            scope.spawn(move || {
+                barrier.wait();
+                let first = show(t, &page);
+                assert_eq!(first.rows, want[..1]);
+                page.cursor = Some(first.next_cursor.unwrap());
+                let last = show(t, &page);
+                assert!(last.next_cursor.is_none());
+                assert_eq!(last.rows, want[1..]);
+                assert_eq!(show(t, &page).rows, last.rows);
+            });
+        }
+    });
+}
+
+#[test]
+fn route_ownership_requires_a_fresh_address_on_the_same_device() {
+    let (_root, dir) = fixture_store::temporary();
+    fixture_store::write_join_snapshot(&dir, None);
+    let topology = format!("store:{}", dir.display());
+    let check = |t: &commands::Loaded, fresh: bool| {
+        let routes = rsim_cli::tables::show(&topology, t, "routes", &Selection::default()).unwrap();
+        let route = routes
+            .rows
+            .iter()
+            .find(|r| cell(&routes.columns, r, "next_hop") == "203.0.113.10")
+            .unwrap();
+        assert_eq!(
+            cell(&routes.columns, route, "next_hop_device"),
+            &if fresh { json!("r1") } else { Value::Null }
+        );
+        assert_eq!(
+            cell(&routes.columns, route, "next_hop_device_reason"),
+            &if fresh {
+                Value::Null
+            } else {
+                json!("not_found")
+            }
+        );
+    };
+    let original = commands::load(&topology).unwrap();
+    check(&original, true);
+    fixture_store::write_join_snapshot(&dir, Some("addresses"));
+    let old = commands::load(&topology).unwrap();
+    check(&old, false);
+    let mut shared = commands::load(&topology).unwrap();
+    let source = shared.source.as_mut().unwrap();
+    let device = source.snapshot.devices.get_mut("r1").unwrap();
+    let mut same = device.section("addresses").unwrap().clone();
+    same.status = rsim_store::SectionStatus::Fresh;
+    same.name = "same-capture".into();
+    device.sections.push(same);
+    check(&shared, true);
+    fixture_store::write_join_snapshot(&dir, None);
+    check(&commands::load(&topology).unwrap(), true);
+    check(&old, false);
+    check(&original, true);
 }

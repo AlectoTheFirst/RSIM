@@ -42,7 +42,7 @@ export function WhatIfBar(props: {
   onDiscard: () => void;
   onClose: () => void;
   onCopy: (text: string, what: string) => void;
-  suites?: readonly string[];
+  suites: readonly string[] | "all";
 }) {
   const sc = props.session.scenario;
   const isDraft = props.session.kind === "draft";
@@ -50,7 +50,7 @@ export function WhatIfBar(props: {
   const total = totalLayerCount(props.session);
   const countText = `${enabled} of ${total} ${total === 1 ? "layer" : "layers"}`;
   const fresh = freshnessLabel(sc.base_state);
-  const command = rsimCommand(props.session, props.suites ?? []);
+  const command = props.suites.length ? rsimCommand(props.session, props.suites === "all" ? [] : props.suites) : "";
 
   const [scenarios, setScenarios] = useState<ScenarioBrief[]>([]);
   const [drafts, setDrafts] = useState<ScenarioBrief[]>([]);

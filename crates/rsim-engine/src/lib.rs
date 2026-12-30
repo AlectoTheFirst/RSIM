@@ -10,8 +10,8 @@ pub use answer::{
     ReplyResult, ReturnTarget, Run, RunBody, RunBranches, Summary,
 };
 pub use exec::{
-    ExecError, ExecOptions, Executor, Query, Sweep, check_contract, check_partition, check_shape,
-    check_structure,
+    ExecError, ExecOptions, Executor, Query, ReplyStats, Sweep, check_contract, check_partition,
+    check_shape, check_structure,
 };
 pub use twin::{
     AttachmentKind, AttachmentRecord, BuildError, Candidate, EdgeInterface, Endpoint, Functions,

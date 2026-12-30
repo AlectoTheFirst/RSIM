@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -284,7 +284,7 @@ impl Collector {
                 old.address != d.address
                     || old.vendor != d.vendor
                     || old.credential != d.credential
-                    || old.site != d.site
+                    || (!d.vendor.ssh() && old.site != d.site)
                     || old.route != d.route
             }) {
                 self.scheduler.forget(&d.id);
@@ -439,27 +439,29 @@ impl Collector {
             .filter(|d| !self.manual.contains(&d.id))
             .cloned()
             .collect();
-        let mut due = self.scheduler.due(now, &scheduled);
-        let requested = std::mem::take(&mut self.requested);
-        for d in devices.iter().filter(|d| requested.contains(&d.id)) {
-            match due.iter_mut().find(|x| x.device.id == d.id) {
-                Some(x) => x.forced = true,
-                None => due.push(Due {
+        let mut due: BTreeMap<_, _> = self
+            .scheduler
+            .due(now, &scheduled)
+            .into_iter()
+            .map(|job| (job.device.id.clone(), job))
+            .collect();
+        // Keep manual requests pending until the cycle commits. A cancelled
+        // or failed cycle must retry them even outside the normal schedule.
+        for d in devices.iter().filter(|d| self.requested.contains(&d.id)) {
+            due.entry(d.id.clone())
+                .or_insert_with(|| Due {
                     device: d.clone(),
                     forced: true,
-                }),
-            }
+                })
+                .forced = true;
         }
-        due.sort_by(|a, b| a.device.id.cmp(&b.device.id));
         // A manual replacement has no manifest until its first request.
         for d in &devices {
             if self
                 .state
                 .get(&d.id)
                 .is_some_and(|m| m.vendor != d.vendor.name())
-                && due
-                    .binary_search_by(|job| job.device.id.cmp(&d.id))
-                    .is_err()
+                && !due.contains_key(&d.id)
             {
                 ids.remove(&d.id);
             }
@@ -483,6 +485,7 @@ impl Collector {
             .head_manifest()?
             .is_some_and(|m| m.inventory_version != inventory_version || m.sites != sites);
         if idle && !inventory_changed {
+            self.requested.clear();
             return Ok(CycleReport {
                 time: now,
                 ..CycleReport::default()
@@ -503,32 +506,29 @@ impl Collector {
         }
 
         let cap = self.limits.channel;
-        let (job_tx, job_rx) = mpsc::channel::<Due>(cap);
+        let expected = due
+            .iter()
+            .map(|(id, job)| (id.clone(), job.forced))
+            .collect();
+        let (approve, approval) = tokio::sync::oneshot::channel();
         let (cap_tx, cap_rx) = mpsc::channel::<(Capture, bool)>(cap);
         let (cls_tx, cls_rx) = mpsc::channel::<(Result<Classified, StoreError>, bool)>(cap);
 
-        let feeder = tokio::spawn(async move {
-            for d in due {
-                if job_tx.send(d).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let fetch = tokio::spawn(fetch_stage(
-            job_rx,
+        let fetch = fetch_stage(
+            due.into_values(),
             cap_tx,
             self.sources.clone(),
             self.limits,
             self.times.clone(),
             self.clock.clone(),
-        ));
-        let process = tokio::spawn(process_stage(
+        );
+        let process = process_stage(
             cap_rx,
             cls_tx,
             self.store.clone(),
             self.state.clone(),
             self.limits.workers,
-        ));
+        );
         // The store stage runs on its own thread for the whole cycle.
         let store = self.store.clone();
         let prune_interval = u64::try_from(PRUNE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
@@ -547,6 +547,8 @@ impl Collector {
             .spawn(move || {
                 let _ = done_tx.send(store_stage(
                     cls_rx,
+                    expected,
+                    approval,
                     &store,
                     parent,
                     now,
@@ -562,19 +564,19 @@ impl Collector {
             })
             .map_err(|e| CollectError::Stage(e.to_string()))?;
 
-        let stage = |e: tokio::task::JoinError| CollectError::Stage(e.to_string());
+        // The writer drains the bounded channel concurrently, but may
+        // publish only after both supervisors have joined every worker.
+        let (fetched, processed) = tokio::join!(fetch, process);
+        let _ = approve.send(fetched.and(processed));
         let Stored {
             snapshot,
-            mut results,
+            results,
             removed,
             pruned,
         } = done_rx
             .await
             .map_err(|_| CollectError::Stage("the store stage stopped".into()))??;
-        results.sort_by(|a, b| a.device.id.cmp(&b.device.id));
-        feeder.await.map_err(stage)?;
-        fetch.await.map_err(stage)?;
-        process.await.map_err(stage)?;
+        self.requested.clear();
 
         for r in &results {
             self.scheduler.record(&r.device.id, now, r.forced, r.failed);
@@ -627,26 +629,46 @@ impl Collector {
 /// own time limits. A fetch keeps its permits until the next stage takes
 /// its capture, so a full channel stops new fetches.
 pub(crate) async fn fetch_stage(
-    mut jobs: mpsc::Receiver<Due>,
+    jobs: impl IntoIterator<Item = Due>,
     out: mpsc::Sender<(Capture, bool)>,
     sources: BTreeMap<Vendor, Arc<dyn Source>>,
     limits: Limits,
     times: Arc<BTreeMap<String, TimeLimits>>,
     clock: Arc<dyn Clock>,
-) {
-    let global = Arc::new(Semaphore::new(limits.devices));
-    let per: BTreeMap<Vendor, Arc<Semaphore>> = Vendor::ALL
-        .into_iter()
-        .map(|v| (v, Arc::new(Semaphore::new(limits.per_vendor))))
-        .collect();
-    let mut tasks = JoinSet::new();
-    while let Some(job) = jobs.recv().await {
-        let Ok(g) = global.clone().acquire_owned().await else {
-            break;
-        };
-        let Ok(v) = per[&job.device.vendor].clone().acquire_owned().await else {
-            break;
-        };
+) -> Result<(), CollectError> {
+    // Move the existing due list into FIFO queues. A vendor is ready
+    // exactly once while it has both jobs and capacity.
+    let mut pending = BTreeMap::<Vendor, VecDeque<Due>>::new();
+    let mut active = BTreeMap::<Vendor, usize>::new();
+    for job in jobs {
+        pending.entry(job.device.vendor).or_default().push_back(job);
+    }
+    let mut ready: VecDeque<_> = pending.keys().copied().collect();
+    let mut tasks: JoinSet<Result<Vendor, CollectError>> = JoinSet::new();
+    while !ready.is_empty() || !tasks.is_empty() {
+        if tasks.len() >= limits.devices || ready.is_empty() {
+            let vendor = tasks
+                .join_next()
+                .await
+                .expect("a fetch is active")
+                .map_err(worker_error)??;
+            let count = active
+                .get_mut(&vendor)
+                .expect("a vendor has an active fetch");
+            if *count == limits.per_vendor && !pending[&vendor].is_empty() {
+                ready.push_back(vendor);
+            }
+            *count -= 1;
+            continue;
+        }
+        let vendor = ready.pop_front().unwrap();
+        let jobs = pending.get_mut(&vendor).unwrap();
+        let job = jobs.pop_front().unwrap();
+        let count = active.entry(vendor).or_default();
+        *count += 1;
+        if *count < limits.per_vendor && !jobs.is_empty() {
+            ready.push_back(vendor);
+        }
         let source = sources.get(&job.device.vendor).cloned();
         let out = out.clone();
         let clock = clock.clone();
@@ -671,12 +693,17 @@ pub(crate) async fn fetch_stage(
                 collected_at,
                 sections,
             };
-            let _ = out.send((capture, job.forced)).await;
-            drop((g, v));
+            out.send((capture, job.forced))
+                .await
+                .map_err(|_| CollectError::Stage("classification stopped".into()))?;
+            Ok::<_, CollectError>(vendor)
         });
-        while tasks.try_join_next().is_some() {}
     }
-    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+fn worker_error(error: tokio::task::JoinError) -> CollectError {
+    CollectError::Stage(format!("collection worker {} stopped", error.id()))
 }
 
 /// Classifies the captures and stores their new blobs, with up to
@@ -688,7 +715,7 @@ async fn process_stage(
     store: Arc<Store>,
     state: Arc<BTreeMap<String, DeviceManifest>>,
     workers: usize,
-) {
+) -> Result<(), CollectError> {
     let permits = Arc::new(Semaphore::new(workers));
     let mut tasks = JoinSet::new();
     while let Some((capture, forced)) = captures.recv().await {
@@ -703,33 +730,33 @@ async fn process_stage(
             let c = tokio::task::spawn_blocking(move || {
                 let prev = state.get(&capture.device.id);
                 let old = |h: &Hash| store.read_blob(h).map(Some);
-                let c = classify_with_reader(store.keys(), &capture, prev, forced, &old)?;
-                for (_, bytes) in &c.blobs {
-                    store.put_blob(bytes)?;
-                }
-                Ok(c)
+                classify_with_reader(
+                    store.keys(),
+                    &capture,
+                    prev,
+                    forced,
+                    &old,
+                    &mut |_, bytes| store.put_blob(bytes).map(|_| ()),
+                )
             })
             .await;
-            match c {
-                Ok(c) => {
-                    let _ = out.send((c, forced)).await;
-                }
-                Err(e) => {
-                    let _ = out
-                        .send((
-                            Err(StoreError::Invalid(format!(
-                                "device {dev_id}: classification worker panicked: {e}"
-                            ))),
-                            forced,
-                        ))
-                        .await;
-                }
-            }
+            let classified = c.unwrap_or_else(|_| {
+                Err(StoreError::Invalid(format!(
+                    "device {dev_id}: classification worker panicked"
+                )))
+            });
+            let sent = out.send((classified, forced)).await;
             drop(permit);
+            sent.map_err(|_| CollectError::Stage("storage stopped".into()))
         });
-        while tasks.try_join_next().is_some() {}
+        while let Some(joined) = tasks.try_join_next() {
+            joined.map_err(worker_error)??;
+        }
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(joined) = tasks.join_next().await {
+        joined.map_err(worker_error)??;
+    }
+    Ok(())
 }
 
 struct DeviceResult {
@@ -781,6 +808,8 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 #[allow(clippy::too_many_arguments)]
 fn store_stage(
     mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
+    expected: BTreeMap<String, bool>,
+    approval: tokio::sync::oneshot::Receiver<Result<(), CollectError>>,
     store: &Store,
     parent: Option<u64>,
     time: u64,
@@ -792,14 +821,12 @@ fn store_stage(
     trust: Option<&TrustStore>,
     other_names: &BTreeMap<String, Vec<String>>,
     ha: &BTreeMap<String, HaSetting>,
-) -> Result<Stored, StoreError> {
+) -> Result<Stored, CollectError> {
     let names_of = |d: &str| other_names.get(d).cloned().unwrap_or_default();
     let ha_of = |d: &str| ha.get(d).copied().unwrap_or_default();
     let mut cycle = store.begin(time)?;
     if cycle.base().map(|s| s.manifest.cycle) != parent {
-        return Err(StoreError::Conflict(
-            "snapshot changed during collection".into(),
-        ));
+        return Err(StoreError::Conflict("snapshot changed during collection".into()).into());
     }
     cycle.set_inventory_version(inventory_version);
     cycle.set_sites(sites);
@@ -819,18 +846,27 @@ fn store_stage(
     for d in &removed {
         cycle.remove(d);
     }
-    let mut results = Vec::new();
+    let mut results = BTreeMap::new();
     while let Some((c, forced)) = rx.blocking_recv() {
         let c = c?;
+        let unexpected =
+            || StoreError::Invalid(format!("unexpected collection result for {}", c.device.id));
+        if expected.get(&c.device.id) != Some(&forced) {
+            return Err(unexpected().into());
+        }
+        let std::collections::btree_map::Entry::Vacant(slot) = results.entry(c.device.id.clone())
+        else {
+            return Err(unexpected().into());
+        };
         let tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>> = c
             .tables
-            .iter()
+            .into_iter()
             .map(|(t, parts)| {
                 let parts = parts
-                    .iter()
-                    .filter_map(|(i, rows)| c.sections[*i].blob.map(|b| (b, rows.clone())))
+                    .into_iter()
+                    .filter_map(|(i, rows)| c.sections[i].blob.map(|b| (b, rows)))
                     .collect();
-                (t.clone(), parts)
+                (t, parts)
             })
             .collect();
         // A device that the collector did not reach keeps the address of
@@ -863,13 +899,24 @@ fn store_stage(
             },
             capture_bgp,
         )?;
-        results.push(DeviceResult {
+        slot.insert(DeviceResult {
             device: c.device,
             forced,
             failed: c.failed,
             changed: c.changed.into_iter().collect(),
             extract_errors: c.extract_errors,
         });
+    }
+    approval
+        .blocking_recv()
+        .map_err(|_| CollectError::Stage("collection cancelled".into()))??;
+    if expected.len() != results.len() {
+        return Err(StoreError::Invalid(format!(
+            "received {} of {} scheduled collection results",
+            results.len(),
+            expected.len()
+        ))
+        .into());
     }
     let restated: Vec<(String, DeviceManifest)> = cycle
         .base()
@@ -878,7 +925,7 @@ fn store_stage(
                 .iter()
                 .filter(|(d, m)| {
                     inventory.contains(*d)
-                        && !results.iter().any(|r: &DeviceResult| &r.device.id == *d)
+                        && !results.contains_key(*d)
                         && (m.other_names != names_of(d.as_str()) || m.ha != ha_of(d.as_str()))
                 })
                 .map(|(d, m)| (d.clone(), m.clone()))
@@ -910,7 +957,7 @@ fn store_stage(
         .map(|c| store.prune(c));
     Ok(Stored {
         snapshot,
-        results,
+        results: results.into_values().collect(),
         removed,
         pruned,
     })
@@ -971,30 +1018,26 @@ mod tests {
             channel: 1,
             ..Limits::default()
         };
-        let (job_tx, job_rx) = mpsc::channel(100);
+        let mut jobs = Vec::new();
         // The test does not read the output channel.
         let (out_tx, mut out_rx) = mpsc::channel(1);
         for i in 0..20 {
-            job_tx
-                .send(Due {
-                    device: Device {
-                        id: format!("r{i:02}"),
-                        vendor: Vendor::Vyos,
-                        address: "192.0.2.1".into(),
-                        credential: "lab".into(),
-                        site: None,
-                        capture_bgp: Default::default(),
-                        route: Default::default(),
-                        interval: crate::DEFAULT_INTERVAL,
-                    },
-                    forced: false,
-                })
-                .await
-                .unwrap();
+            jobs.push(Due {
+                device: Device {
+                    id: format!("r{i:02}"),
+                    vendor: Vendor::Vyos,
+                    address: "192.0.2.1".into(),
+                    credential: "lab".into(),
+                    site: None,
+                    capture_bgp: Default::default(),
+                    route: Default::default(),
+                    interval: crate::DEFAULT_INTERVAL,
+                },
+                forced: false,
+            });
         }
-        drop(job_tx);
         let stage = tokio::spawn(fetch_stage(
-            job_rx,
+            jobs,
             out_tx,
             sources,
             limits,
@@ -1009,7 +1052,7 @@ mod tests {
         while out_rx.recv().await.is_some() {
             n += 1;
         }
-        stage.await.unwrap();
+        stage.await.unwrap().unwrap();
         assert_eq!((n, t.calls()), (20, 20));
     }
 
@@ -1024,6 +1067,317 @@ mod tests {
             route: Default::default(),
             interval: crate::DEFAULT_INTERVAL,
         }
+    }
+
+    struct CycleSource {
+        vendor: Vendor,
+        attempt: Arc<std::sync::atomic::AtomicUsize>,
+        starts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Source for CycleSource {
+        fn vendor(&self) -> Vendor {
+            self.vendor
+        }
+        fn sections(&self, _: &Device) -> Vec<SectionSpec> {
+            vec![SectionSpec {
+                name: "config",
+                command: "show".into(),
+                class: Class::Configuration,
+                format: Format::Text,
+                volatile: &[],
+                extracts: &[],
+                keep: &[],
+                optional: false,
+            }]
+        }
+        fn fetch<'a>(
+            &'a self,
+            device: &'a Device,
+            _: Timeouts,
+        ) -> crate::BoxFuture<'a, Vec<RawSection>> {
+            Box::pin(async move {
+                let attempt = self.attempt.load(std::sync::atomic::Ordering::Relaxed);
+                self.starts.lock().unwrap().push(device.id.clone());
+                if device.id == "a" {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    self.starts.lock().unwrap().push("finished a".into());
+                }
+                assert!(device.id != "b" || attempt != 2, "synthetic fetch failure");
+                vec![RawSection {
+                    spec: self.sections(device).remove(0),
+                    result: Ok(format!("cycle {attempt}").into_bytes()),
+                }]
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_fetch_preserves_head_and_retries_every_requested_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let mut third = vyos("c");
+        third.vendor = Vendor::Nxos;
+        let mut collector = Collector::new(
+            store,
+            Box::new(vec![vyos("a"), vyos("b"), third]),
+            Schedule::default(),
+            Limits {
+                devices: 3,
+                per_vendor: 1,
+                channel: 1,
+                ..Limits::default()
+            },
+            Arc::new(TokioClock::new(0)),
+        )
+        .unwrap();
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for vendor in [Vendor::Vyos, Vendor::Nxos] {
+            collector = collector.with_source(Arc::new(CycleSource {
+                vendor,
+                attempt: attempt.clone(),
+                starts: starts.clone(),
+            }));
+        }
+        let first = collector.run_cycle().await.unwrap();
+        assert_eq!(first.collected, ["a", "b", "c"]);
+        {
+            let log = starts.lock().unwrap();
+            let position = |name| log.iter().position(|v| v == name).unwrap();
+            assert!(position("c") < position("finished a"));
+            assert!(position("b") > position("finished a"));
+        }
+        let saved = collector.store().latest().unwrap();
+        attempt.store(2, std::sync::atomic::Ordering::Relaxed);
+        collector.request(first.collected);
+        assert!(matches!(
+            collector.run_cycle().await,
+            Err(CollectError::Stage(_))
+        ));
+        assert_eq!(collector.store().latest().unwrap(), saved);
+        attempt.store(3, std::sync::atomic::Ordering::Relaxed);
+        let retry = collector.run_cycle().await.unwrap();
+        assert_eq!(retry.due, 3);
+        assert_eq!(retry.collected, ["a", "b", "c"]);
+        let restored = collector.store().latest().unwrap().unwrap();
+        for m in restored.devices.values() {
+            assert_eq!(
+                collector
+                    .store()
+                    .read_blob(&m.sections[0].blob.unwrap())
+                    .unwrap(),
+                b"cycle 3"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_retries_forced_work_without_publishing_a_partial_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut col = Collector::new(
+            store,
+            Box::new(vec![vyos("a"), vyos("b")]),
+            Schedule::default(),
+            Limits::default(),
+            Arc::new(TokioClock::new(0)),
+        )
+        .unwrap()
+        .with_source(Arc::new(CycleSource {
+            vendor: Vendor::Vyos,
+            attempt: attempt.clone(),
+            starts: starts.clone(),
+        }));
+        let first = col.run_cycle().await.unwrap();
+        col.request(first.collected);
+        attempt.store(3, std::sync::atomic::Ordering::Relaxed);
+        starts.lock().unwrap().clear();
+        // Cross the snapshot's one-second publication boundary first.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // One fetch can finish. The other sleeps for 100 ms.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), col.run_cycle())
+                .await
+                .is_err()
+        );
+        assert_eq!(starts.lock().unwrap().len(), 2);
+        assert_eq!(col.store().head().unwrap(), first.snapshot);
+        attempt.store(4, std::sync::atomic::Ordering::Relaxed);
+        let recovered = col.run_cycle().await.unwrap();
+        assert_eq!(recovered.collected, ["a", "b"]);
+        let snapshot = col.store().latest().unwrap().unwrap();
+        assert_eq!(snapshot.manifest.parent, first.snapshot);
+        for manifest in snapshot.devices.values() {
+            assert_eq!(
+                col.store()
+                    .read_blob(&manifest.sections[0].blob.unwrap())
+                    .unwrap(),
+                b"cycle 4"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_stage_and_a_cancelled_worker_are_errors() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let closed = fetch_stage(
+            [Due {
+                device: vyos("a"),
+                forced: true,
+            }],
+            tx,
+            BTreeMap::new(),
+            Limits::default(),
+            Arc::new(BTreeMap::new()),
+            Arc::new(TokioClock::new(0)),
+        )
+        .await;
+        assert!(matches!(closed, Err(CollectError::Stage(_))));
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        assert!(matches!(
+            worker_error(task.await.unwrap_err()),
+            CollectError::Stage(_)
+        ));
+        let panicked = tokio::spawn(async { panic!("synthetic process failure") });
+        assert!(matches!(
+            worker_error(panicked.await.unwrap_err()),
+            CollectError::Stage(_)
+        ));
+    }
+
+    #[test]
+    fn the_writer_requires_approval_and_exactly_one_valid_result_per_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let stage =
+            |items: &[&str], approval: Option<Result<(), CollectError>>, invalid_table: bool| {
+                let (tx, rx) = mpsc::channel(3);
+                let (approve, approved) = tokio::sync::oneshot::channel();
+                for id in items {
+                    let mut result = Classified {
+                        device: vyos(id),
+                        collected_at: 1,
+                        sections: Vec::new(),
+                        blobs: Vec::new(),
+                        tables: BTreeMap::new(),
+                        changed: BTreeSet::new(),
+                        failed: true,
+                        extract_errors: Vec::new(),
+                    };
+                    if invalid_table {
+                        result.tables.insert("absent-table".into(), Vec::new());
+                    }
+                    tx.blocking_send((Ok(result), true)).unwrap();
+                }
+                drop(tx);
+                if let Some(value) = approval {
+                    approve.send(value).unwrap();
+                } else {
+                    drop(approve);
+                }
+                store_stage(
+                    rx,
+                    BTreeMap::from([("a".into(), true), ("b".into(), true)]),
+                    approved,
+                    &store,
+                    None,
+                    1000,
+                    &BTreeSet::from(["a".into(), "b".into()]),
+                    BTreeMap::new(),
+                    None,
+                    false,
+                    None,
+                    None,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
+            };
+        let both = ["a", "b"];
+        assert!(stage(&["a"], Some(Ok(())), false).is_err());
+        assert!(stage(&["a", "a"], Some(Ok(())), false).is_err());
+        assert!(stage(&["a", "c"], Some(Ok(())), false).is_err());
+        assert!(stage(&both, None, false).is_err());
+        assert!(
+            stage(
+                &both,
+                Some(Err(CollectError::Stage("worker failed".into()))),
+                false
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            stage(&both, Some(Ok(())), true),
+            Err(CollectError::Store(_))
+        ));
+        assert_eq!(store.head().unwrap(), None);
+        let committed = stage(&["b", "a"], Some(Ok(())), false).unwrap();
+        assert_eq!(
+            committed
+                .results
+                .iter()
+                .map(|r| r.device.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(store.latest().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn duplicate_inventory_ids_never_schedule_or_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let mut col = Collector::new(
+            store,
+            Box::new(vec![vyos("a"), vyos("a")]),
+            Schedule::default(),
+            Limits::default(),
+            Arc::new(TokioClock::new(0)),
+        )
+        .unwrap();
+        assert!(matches!(
+            col.run_cycle().await,
+            Err(CollectError::Inventory(_))
+        ));
+        assert!(col.store().head().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_site_only_edit_keeps_the_ssh_schedule_and_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = || rsim_store::Keys::new([1; 32], [2; 32]);
+        let store = Store::open(dir.path(), keys()).unwrap();
+        let t = Arc::new(FakeTransport::new(Duration::ZERO));
+        t.reply("r1", "show", Ok(b"config".to_vec()));
+        let mut device = vyos("r1");
+        let mut collector = Collector::new(
+            store,
+            Box::new(vec![device.clone()]),
+            Schedule {
+                spread: false,
+                ..Schedule::default()
+            },
+            Limits::default(),
+            Arc::new(TokioClock::new(0)),
+        )
+        .unwrap()
+        .with_source(Arc::new(OneSection(t)));
+        collector.run_cycle().await.unwrap();
+        let first = collector.store().latest().unwrap().unwrap();
+        device.site = Some("fra-1".into());
+        collector.reconfigure(Box::new(vec![device]), vec![], BTreeMap::new());
+        assert_eq!(collector.run_cycle().await.unwrap().due, 0);
+        let next = Store::open_read(dir.path(), keys())
+            .unwrap()
+            .latest()
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.manifest.sites["r1"], "fra-1");
+        assert_eq!(next.devices, first.devices);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1175,28 +1529,24 @@ mod tests {
             device_timeout: Duration::from_secs(5),
             ..Limits::default()
         };
-        let (job_tx, job_rx) = mpsc::channel(1);
+        let mut jobs = Vec::new();
         let (out_tx, mut out_rx) = mpsc::channel(1);
-        job_tx
-            .send(Due {
-                device: Device {
-                    id: "r1".into(),
-                    vendor: Vendor::Vyos,
-                    address: "192.0.2.1".into(),
-                    credential: "lab".into(),
-                    site: None,
-                    capture_bgp: Default::default(),
-                    route: Default::default(),
-                    interval: crate::DEFAULT_INTERVAL,
-                },
-                forced: false,
-            })
-            .await
-            .unwrap();
-        drop(job_tx);
+        jobs.push(Due {
+            device: Device {
+                id: "r1".into(),
+                vendor: Vendor::Vyos,
+                address: "192.0.2.1".into(),
+                credential: "lab".into(),
+                site: None,
+                capture_bgp: Default::default(),
+                route: Default::default(),
+                interval: crate::DEFAULT_INTERVAL,
+            },
+            forced: false,
+        });
         let start = tokio::time::Instant::now();
         let stage = tokio::spawn(fetch_stage(
-            job_rx,
+            jobs,
             out_tx,
             sources,
             limits,
@@ -1204,7 +1554,7 @@ mod tests {
             Arc::new(TokioClock::new(0)),
         ));
         let (capture, _) = out_rx.recv().await.unwrap();
-        stage.await.unwrap();
+        stage.await.unwrap().unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(5));
         let results: Vec<_> = capture.sections.iter().map(|s| s.result.clone()).collect();
         let not_sent = Err(TransportError::Connect(

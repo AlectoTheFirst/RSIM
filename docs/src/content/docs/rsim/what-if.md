@@ -29,7 +29,7 @@ On the bundled network the request still reaches the web server and the reply re
 
 Drafts and named scenarios group edits into layers. Each layer holds 1 to 256 edits and can be enabled or disabled. The twin ID `<snapshot>~<scenario>~<hash>` selects the resulting state for queries, tables, claims and comparisons.
 
-Use a draft to try edits privately. If the API drops the base snapshot, open What-If and select Rebase to apply the layers to the newest built snapshot. Review the result before promotion. Promotion creates a shared named scenario and requires `rsim.whatif.write` when sign-in is enabled.
+Use a draft to try edits privately. Each user can have eight drafts. A database draft expires 24 hours after its last individual read or write. Listing drafts leaves the deadline unchanged. If the API drops the base snapshot, open What-If and select Rebase to apply the layers to the newest built snapshot. Review the result before promotion. Promotion creates a shared named scenario and requires `rsim.whatif.write` when sign-in is enabled.
 
 Scenarios synchronized from a [GitHub source](/RSIM/rsim/rest-api/#github-sources) are read-only in rsim. Edit them in the repository and sync the source.
 
@@ -122,7 +122,7 @@ rsim builds the new twin before saving the revision. If the build rejects an edi
 
 ## Scenario files
 
-A scenario folder holds one `<name>.json` file per named scenario. Names contain 1 to 63 lowercase letters, digits or hyphens. Keep the folder outside the snapshot store. Each file contains the configuration text from its edits and has mode 0600.
+A scenario folder holds one `<name>.json` file per named scenario. Names contain 1 to 63 lowercase letters, digits or hyphens. The form `d-` followed by 16 lowercase hexadecimal digits is reserved for drafts. An older shared scenario with that name keeps it. Use its returned twin ID, which includes `~shared.d-…~`, for queries and comparisons. Keep the folder outside the snapshot store. Each file contains the configuration text from its edits and has mode 0600.
 
 The full file includes `rsim_scenario` set to 1, the layers, revision history, optional description and suite names. A portable file contains the layers of one revision and omits the base snapshot and revision history. The REST API and What-If view use this portable format for imports and exports. GitHub sources read the same format.
 
@@ -197,6 +197,12 @@ The impact report compares a scenario with its base snapshot. Check the confirme
 | `uncertain` | Affected items grouped by cause and reason, with the evidence needed to resolve each group |
 | `unchanged` | Compared items, devices with no differences and VRFs whose forwarding tables stayed the same on changed devices |
 
+The cause `W0` means a route depends on a protocol that the scenario cannot recompute. For example, increasing the distance of a static route can make a collected RIP backup competitive. Check the scenario layers and the route lookup in the trace for the changed setting and the backup row.
+
+The cause `routing_budget` means a routing calculation reached its work limit. The route detail identifies the calculation stage and the affected prefix. The cause `routing_internal` identifies an internal inconsistency in the calculation.
+
+The cause `routing_budget` means the routing calculation reached a work or storage limit. Narrow the scope before running the comparison again. For `routing_internal`, preserve the snapshot ID, the affected group and the error detail for investigation. Neither result establishes a routing cycle.
+
 The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
@@ -230,11 +236,13 @@ In the browser, Summary counts causes, Results counts changed results and Raw pa
 
 A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
+If a device or interface name contains a colon, quote that component inside the selector. For example, `--link '"edge:blue":"xe:0,1"'` selects the named port. A selector that could identify more than one port needs an explicit pair of names.
+
 The default depth is 1. Use `--depth 2` for every distinct pair of selected targets. Add `--preview` to count the scenarios without building them. A sweep that exceeds `--members` is refused in full. The CLI allows 64 scenarios by default and up to 1,024. HTTP and HTTP MCP allow 16 by default and up to 32. The JSON request fields are `unit`, `depth`, `preview` and `members`. A multi-failure result lists every applied layer in `layers`.
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. For example, a report limited to 10 rows can still count 25 changes. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
-A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
+A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A refused layer reports `refused` with its cause. A store failure, internal error or contract violation stops the sweep.
 
 ## Routing after a change
 
@@ -243,6 +251,8 @@ A link failure can split a VLAN while both switched virtual interfaces (SVIs) or
 A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
 
 For directly connected VyOS eBGP peers, rsim can verify local equal-cost forwarding even when accepted routes omit communities or local preference. Each path must be valid and marked as multipath, with exactly one best path. The peers must match the complete set of installed gateways and fit within the configured path limit. A policy that needs a missing attribute still returns unknown.
+
+A change in administrative distance can change which route wins even when the next hop stays the same. For example, a recursive static route can resolve to a discard. If its distance rises from 1 to 250, a collected RIP backup at 120 could win. Because rsim cannot recompute that RIP route, the affected prefix becomes `Unknown`. A static route that still wins at 100 keeps its discard decision.
 
 The route guard skips IPv6 link-local prefixes. A scenario keeps an unchanged connected link-local route while its outgoing interface stays up. On VyOS, rsim can also use a collected kernel IPv6 default with a single link-local gateway on a PPPoE interface when no computed route competes for that prefix. Loss of the underlying link invalidates that path.
 

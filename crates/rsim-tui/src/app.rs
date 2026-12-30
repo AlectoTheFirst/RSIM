@@ -63,6 +63,14 @@ pub enum Job {
     },
 }
 
+impl Job {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Json { id, .. } | Self::Post { id, .. } | Self::Download { id, .. } => *id,
+        }
+    }
+}
+
 /// The result of a job.
 #[derive(Clone, Debug)]
 pub enum Done {
@@ -451,7 +459,7 @@ pub struct App {
     pub note: Option<String>,
     pub error: Option<String>,
     pub(crate) pending: BTreeMap<u64, Want>,
-    next_id: u64,
+    pub(crate) next_id: u64,
     generation: u64,
     /// The time since the oldest running request started.
     pub busy: Duration,
@@ -575,6 +583,9 @@ impl App {
     }
 
     pub(crate) fn json(&mut self, want: Want, path: String, query: Vec<(String, String)>) -> Job {
+        if matches!(want, Want::Twins { .. }) {
+            self.pending.retain(|_, w| !matches!(w, Want::Twins { .. }));
+        }
         self.next_id += 1;
         self.pending.insert(self.next_id, want);
         Job::Json {
@@ -676,6 +687,52 @@ impl App {
         out
     }
 
+    /// The same identity check applies before dispatch and on success or failure.
+    fn current(&self, id: u64, want: &Want) -> bool {
+        match want {
+            Want::Page { generation } | Want::Source { generation, .. } => {
+                *generation == self.generation
+            }
+            Want::Query { generation, stage } => {
+                *generation == self.query_gen
+                    && self
+                        .query
+                        .as_ref()
+                        .is_some_and(|q| q.current(id, *stage, self.pinned.as_deref()))
+            }
+            Want::Claim { generation, .. } => *generation == self.claim_gen,
+            Want::Diff { generation } => *generation == self.diff_gen,
+            Want::Topology { generation, piece } => {
+                *generation == self.topo_gen
+                    && self
+                        .topology
+                        .as_ref()
+                        .is_some_and(|v| v.current(id, *piece))
+            }
+            Want::Search { generation } => *generation == self.search_gen,
+            Want::Complete { generation, field } => {
+                *generation == self.form.generation
+                    && self.form.item == crate::form::Item::Field(*field)
+            }
+            _ => true,
+        }
+    }
+
+    /// Discard a superseded job while it still waits for a worker.
+    pub fn keep_job(&mut self, job: &Job) -> bool {
+        let id = job.id();
+        if self.pending.get(&id).is_some_and(|w| self.current(id, w)) {
+            return true;
+        }
+        self.pending.remove(&id);
+        false
+    }
+
+    pub fn refuse_job(&mut self, job: &Job) {
+        self.pending.remove(&job.id());
+        self.error = Some("The request queue is full. Retry the request.".into());
+    }
+
     // The answers.
 
     pub fn done(&mut self, d: Done) -> Vec<Job> {
@@ -694,21 +751,22 @@ impl App {
         let Some(want) = self.pending.remove(&id) else {
             return Vec::new();
         };
+        if !self.current(id, &want) {
+            return Vec::new();
+        }
         let value = match result {
             Ok(v) => v,
             Err(e) => return self.request_failed(want, e),
         };
-        let current = match &want {
-            Want::Page { generation } => *generation == self.generation,
-            Want::Query { generation, .. } => *generation == self.query_gen,
-            Want::Claim { generation, .. } => *generation == self.claim_gen,
-            Want::Diff { generation } => *generation == self.diff_gen,
-            Want::Topology { generation, .. } => *generation == self.topo_gen,
-            Want::Search { generation } => *generation == self.search_gen,
-            _ => false,
-        };
-        if current
-            && !self.layers.is_empty()
+        if matches!(
+            want,
+            Want::Page { .. }
+                | Want::Query { .. }
+                | Want::Claim { .. }
+                | Want::Diff { .. }
+                | Want::Topology { .. }
+                | Want::Search { .. }
+        ) && !self.layers.is_empty()
             && let Some(id) = scenario_id(&value)
         {
             self.scenario = Some(id);
@@ -790,14 +848,9 @@ impl App {
             Want::Topology {
                 piece: Piece::Twin, ..
             } if crate::topology::node_count(&e).is_some() => self.topology_too_many(&e),
-            Want::Topology {
-                piece: Piece::Around,
-                ..
-            } if crate::topology::node_count(&e).is_some() => self.around_refused(),
-            Want::Topology {
-                piece: Piece::Hosts,
-                ..
-            } => Vec::new(),
+            Want::Topology { piece, .. } if !matches!(e, ApiError::Unauthorized { .. }) => {
+                self.topology_failed(piece, &e)
+            }
             Want::Search { generation } if generation != self.search_gen => Vec::new(),
             Want::Complete { .. } => Vec::new(),
             Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
@@ -1011,6 +1064,15 @@ impl App {
     }
 
     fn mark_other_views_stale(&mut self) {
+        // Even a hidden view can still have an in-flight response from
+        // the previous model. Catalogues and explicit exports are independent.
+        self.pending
+            .retain(|_, w| matches!(w, Want::Catalog | Want::Claims | Want::Export { .. }));
+        self.form.generation += 1;
+        self.form.pending = None;
+        self.form.popup = None;
+        self.claim_results.clear();
+        self.scenario = None;
         self.stale_views = [
             self.view.is_some(),
             self.query.is_some(),
@@ -1103,6 +1165,7 @@ impl App {
         if self.focus == Focus::Panel {
             self.focus = Focus::Main;
         }
+        self.error = None;
         self.mark_other_views_stale();
         match self.screen {
             Screen::Table => self.request_page(),
@@ -1137,8 +1200,6 @@ impl App {
 
     /// Reloads the current view after a change of the link-down layers.
     fn layers_changed(&mut self) -> Vec<Job> {
-        self.scenario = None;
-        self.generation += 1;
         self.reload()
     }
 

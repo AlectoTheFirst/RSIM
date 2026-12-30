@@ -100,7 +100,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [catalog, setCatalog] = useState<TableDef[] | null>(null);
   const [openedSession, setWhatIfSession] = useState<WhatIfSession | null>(null);
   const [requestedMode, setWhatIfMode] = useState<WhatIfMode>("scenario");
-  const [whatIfSuites, setWhatIfSuites] = useState<string[]>([]);
+  const [whatIfSuites, setWhatIfSuites] = useState<string[] | "all">([]);
   // Whether the read of the draft of the URL or of the session storage is done.
   const [draftRestored, setDraftRestored] = useState(false);
   const [replacedScenario, setReplacedScenario] = useState<string | null>(null);
@@ -193,7 +193,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
    */
   function applySession(s: WhatIfSession | null) {
     const prev = sessionRef.current;
-    if (s && s.scenario.scenario !== prev?.scenario.scenario && (s.scenario.suites ?? []).length > 0) {
+    if (s && (s.kind !== prev?.kind || s.scenario.scenario !== prev?.scenario.scenario)) {
       setWhatIfSuites([...(s.scenario.suites ?? [])]);
     }
     sessionRef.current = s;
@@ -239,17 +239,25 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     if (!refresh) setFields(traceEcho(trace.out.query as unknown as Record<string, unknown>));
   }
 
+  function comparisonBase(t: string, down: readonly string[] = []) {
+    if (t === "store") return null;
+    if (down.length) return t;
+    const scenario = sessionRef.current?.scenario;
+    return scenario?.twin.id === t ? scenario.base : null;
+  }
+
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = [], refresh = false) {
     if (!canQuery) return;
     const current = requests.start(t);
+    const liveRead = !pinRef.current && !down.length && !sessionRef.current;
     setBusy(true);
     setProblem(null);
     try {
-      const { out, timing } = await getQuery(t, qid, down, canTopology);
+      const { out, timing, comparison } = await getQuery(t, qid, down, canTopology, comparisonBase(t, down));
       if (!current()) return;
       // A twin with `down` is addressed by its base snapshot plus `down`.
       const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
-      showTrace({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] }, refresh);
+      showTrace({ twin: resultTwin, qid, out, comparison, ms: performance.now() - since, timing, down: [...down] }, refresh);
       // An answer of another snapshot than the requested twin reads the twin list again.
       if (resultTwin !== t) void refreshTwins();
     } catch (e) {
@@ -258,7 +266,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         toastProblem(e instanceof ApiProblem ? e.detail : String(e));
         return;
       }
-      if (replaced(e) && isSnapshot(t)) {
+      if (liveRead && replaced(e) && isSnapshot(t)) {
         await rerun(t, qid, since, down);
         return;
       }
@@ -304,6 +312,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       void refreshTwins();
       if (requested === sessionRef.current?.scenario.twin.id) setReplacedScenario(requested);
       if (pinRef.current !== requested) return;
+      toastProblem(`${requested} expired. The view is live.`);
       setPin(null);
       const next = requested.includes("~") ? withTwin(window.location.search, null) : withPin(window.location.search, null);
       window.history.replaceState(null, "", next || "/");
@@ -385,7 +394,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await runQuery(targetTwin, requestBody(traceFields(fields)), canTopology);
+      const made = await runQuery(targetTwin, requestBody(traceFields(fields)), canTopology, [], comparisonBase(targetTwin));
       if (!current()) return;
       if (targetTwin !== made.out.twin.id) void refreshTwins();
       // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
@@ -414,8 +423,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const sourceLines = useMemo(
     () =>
       canSources && sourceTwin && result
-        ? (span: Span) =>
-            getSourceLines(sourceTwin, span).catch((e: unknown) => {
+        ? (span: Span, signal?: AbortSignal) =>
+            getSourceLines(sourceTwin, span, signal).catch((e: unknown) => {
               if (replaced(e) && isSnapshot(sourceTwin)) toastProblem("Source snapshot expired. Run the trace on the latest snapshot to inspect its sources.");
               throw e;
             })
@@ -550,6 +559,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           qid={expiredLink ? null : queryOf(search)}
           trace={canQuery && !expiredTrace ? result : null}
           onTrace={showTrace}
+          against={traceBaseTwin}
           search={search}
           navigate={navigate}
           onFunctions={canFunctions ? (device) => navigate(functionsSearch(linkTwin, device)) : undefined}
@@ -567,6 +577,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           canReadDevices={canDevices}
           canReadGuests={canGuests}
           canReadAttachments={canAttachments}
+          canReadNeighbours={canNeighbours}
           whatIf={whatIfOverlay}
           onWhatIfEdit={onWhatIfEdit}
           problem={evalTwin ? null : twinsProblem}

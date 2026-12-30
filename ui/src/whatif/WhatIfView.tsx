@@ -17,10 +17,10 @@ import {
   importScenario,
   listDrafts,
   listScenarios,
-  listSuites,
   runBlastRadius,
   runSweep,
 } from "../api/client";
+import { type SuiteSelection, useSuiteCatalog } from "./suites";
 import { DeleteButton } from "../inventory/parts";
 import { Card, Empty, PanelLayout } from "../page/Card";
 import { Hatch } from "../page/Hatch";
@@ -51,7 +51,6 @@ import {
   type ScenarioBrief,
   type ScenarioOut,
   type SessionChange,
-  type SuiteBrief,
   type SweepMember,
   type SweepOut,
   type SymmetryChange,
@@ -95,8 +94,8 @@ export interface WhatIfProps {
   /** Updates the active session held at the app level. */
   onSession: (s: WhatIfSession | null) => void;
   /** Selected suite names held at the app level (shared with CLI copy). */
-  suites: string[];
-  onSuites: (names: string[]) => void;
+  suites: SuiteSelection;
+  onSuites: (names: SuiteSelection) => void;
   /** Opens Trace with a pre-filled destination prefix on the evaluated twin. */
   onTracePrefix?: (prefix: string) => void;
   /** Opens Topology focused on a device on the evaluated twin. */
@@ -197,12 +196,12 @@ export function WhatIfView(props: WhatIfProps) {
   const [scenarios, setScenarios] = useState<ScenarioBrief[] | null>(null);
   const [drafts, setDrafts] = useState<ScenarioBrief[]>([]);
   const [listQuery, setListQuery] = useState("");
-  const [availableSuites, setAvailableSuites] = useState<SuiteBrief[] | null>(null);
+  const suites = useSuiteCatalog(props.suites);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<WhatIfTab>("impact");
 
   const [impactBusy, setImpactBusy] = useState(false);
-  const evalKey = impactKey(session, props.suites);
+  const evalKey = suites.ready ? impactKey(session, suites.names) : null;
   const [report, setReport] = useState<{ key: string; value: ImpactOut } | null>(null);
   const impact = report?.key === evalKey ? report.value : null;
   const [impactErr, setImpactErr] = useState<string | null>(null);
@@ -244,7 +243,7 @@ export function WhatIfView(props: WhatIfProps) {
       .catch(() => setDrafts([]));
   };
 
-  // Load the suites once on mount and open the scenario of the URL.
+  // Open the scenario of the URL.
   useEffect(() => {
     let live = true;
     if (!session && props.initialScenario) {
@@ -252,13 +251,6 @@ export function WhatIfView(props: WhatIfProps) {
         .then((s) => live && onSession(sessionOf(s)))
         .catch(() => undefined);
     }
-    listSuites()
-      .then((res) => {
-        if (live) setAvailableSuites(res.suites);
-      })
-      .catch(() => {
-        if (live) setAvailableSuites([]);
-      });
     return () => {
       live = false;
     };
@@ -271,18 +263,14 @@ export function WhatIfView(props: WhatIfProps) {
 
   useEffect(refreshScenarios, [sc?.scenario, props.held, stale]);
 
-  // The selected suites keep only the suites of the server.
-  useEffect(() => {
-    if (availableSuites === null) return;
-    const known = props.suites.filter((name) => availableSuites.some((s) => s.suite === name));
-    if (known.length !== props.suites.length) props.onSuites(known);
-  }, [availableSuites, props.suites]);
-
-  const impactRequest = useRef(0);
-  const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
-    const request = ++impactRequest.current;
-    const key = impactKey(target, suiteNames);
-    if (!target || !key || target.scenario.base_state === "stale") {
+  const impactRequest = useRef<AbortController | null>(null);
+  const runImpact = async () => {
+    impactRequest.current?.abort();
+    const controller = new AbortController();
+    impactRequest.current = controller;
+    const { signal } = controller;
+    const key = evalKey;
+    if (!session || !key || stale) {
       setImpactBusy(false);
       setReport((last) => last?.key === key ? last : null);
       setImpactErr(null);
@@ -291,29 +279,29 @@ export function WhatIfView(props: WhatIfProps) {
     setImpactBusy(true);
     setImpactErr(null);
     try {
-      const out = await getImpact(target.scenario.twin.id, {
-        against: target.scenario.base,
-        suites: suiteNames.length > 0 ? suiteNames : undefined,
+      const out = await getImpact(session.scenario.twin.id, {
+        against: session.scenario.base,
+        suites: suites.request,
+        signal,
       });
-      if (request !== impactRequest.current) return;
+      if (signal.aborted) return;
+      if (out.twin.id !== session.scenario.twin.id || out.against.id !== session.scenario.base) {
+        throw new Error("This impact report belongs to another scenario or base snapshot.");
+      }
+      const evaluated = new Set(out.suites);
+      if (suites.request && (evaluated.size !== suites.request.length || suites.request.some(s => !evaluated.has(s)))) {
+        throw new Error("This impact report covers different suites.");
+      }
       setReport({ key, value: out });
       setCategory(defaultCategory(out));
-      if (
-        out.confirmed.routes_total === 0 &&
-        out.confirmed.sessions.length === 0 &&
-        out.confirmed.assertions.length === 0 &&
-        out.confirmed.symmetry.length === 0 &&
-        out.confirmed.convergence.length === 0 &&
-        out.uncertain.length > 0
-      ) {
-        setBucket("uncertain");
-      }
+      const counts = impactCounts(out);
+      setBucket(counts.confirmedTotal === 0 && out.uncertain.length > 0 ? "uncertain" : "confirmed");
     } catch (e: unknown) {
-      if (request !== impactRequest.current) return;
+      if (signal.aborted) return;
       if (!(e instanceof ApiProblem && e.code === "snapshot_replaced")) setReport(null);
       setImpactErr(errText(e));
     } finally {
-      if (request === impactRequest.current) setImpactBusy(false);
+      if (!signal.aborted) setImpactBusy(false);
     }
   };
 
@@ -378,7 +366,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   // Re-run impact whenever the active session twin or the selected suites change.
-  const baseTwin = evalKey === null ? twin : null;
+  const baseTwin = session?.scenario.twin.id ?? twin;
 
   useEffect(() => {
     blastRequest.current += 1;
@@ -390,7 +378,8 @@ export function WhatIfView(props: WhatIfProps) {
     setBlastErr(null);
     setSweep(null);
     setSweepErr(null);
-    void runImpact(session, props.suites);
+    void runImpact();
+    return () => impactRequest.current?.abort();
   }, [evalKey, baseTwin, stale]);
 
   /** Runs a write that gives the new state of a scenario, sets it as the session and shows `note`. */
@@ -585,7 +574,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const toggleSuite = (name: string) => {
-    const next = props.suites.includes(name) ? props.suites.filter((s) => s !== name) : [...props.suites, name];
+    const next = suites.names.includes(name) ? suites.names.filter((s) => s !== name) : [...suites.names, name];
     props.onSuites(next);
   };
 
@@ -994,21 +983,43 @@ export function WhatIfView(props: WhatIfProps) {
           </div>
         </Card>
 
-        {availableSuites && availableSuites.length > 0 ? (
-          <Card title="Evaluated against">
-            <div class="whatif-section">
-              {availableSuites.map((s) => (
-                <label key={s.suite} class="whatif-check-row">
+        <Card title="Evaluated against">
+          <div class="whatif-section">
+            {suites.problem !== null ? (
+              <>
+                <Empty problem>Suites unavailable. {suites.problem}</Empty>
+                <button type="button" onClick={suites.retry}>Retry</button>
+              </>
+            ) : !suites.catalog ? <Empty>loading suites</Empty> : (
+              <>
+                {suites.catalog.length === 0 && <Empty>no suites configured</Empty>}
+                <label class="whatif-check-row">
                   <span class="whatif-check-left">
-                    <input type="checkbox" checked={props.suites.includes(s.suite)} onChange={() => toggleSuite(s.suite)} />
-                    <span class="t-value">{s.suite}</span>
+                    <input type="checkbox" checked={props.suites === "all"} onChange={() => props.onSuites(props.suites === "all" ? [] : "all")} />
+                    <span>All suites</span>
                   </span>
-                  <span class="t-index muted">{s.assertions}</span>
                 </label>
-              ))}
-            </div>
-          </Card>
-        ) : null}
+                {suites.missing.map((name) => (
+                  <label key={name} class="whatif-check-row">
+                    <span class="whatif-check-left">
+                      <input type="checkbox" checked onChange={() => toggleSuite(name)} />
+                      <span class="c-drop">{name} unavailable</span>
+                    </span>
+                  </label>
+                ))}
+                {suites.catalog.map((s) => (
+                  <label key={s.suite} class="whatif-check-row">
+                    <span class="whatif-check-left">
+                      <input type="checkbox" checked={suites.names.includes(s.suite)} onChange={() => toggleSuite(s.suite)} />
+                      <span class="t-value">{s.suite}</span>
+                    </span>
+                    <span class="t-index muted">{s.assertions}</span>
+                  </label>
+                ))}
+              </>
+            )}
+          </div>
+        </Card>
 
         {impact ? (
           <Card title="Scope">
@@ -1060,7 +1071,7 @@ export function WhatIfView(props: WhatIfProps) {
             <Empty>The server keeps the latest two snapshots for evaluation. Rebase to run this scenario again.</Empty>
           ) : tab === "impact" ? (
             <>
-              <Card label="Impact summary">
+              {impact && <Card label="Impact summary">
                 <div class="whatif-summary">
                   <div class="whatif-counts">
                     <button type="button" class="whatif-count-btn" aria-pressed={bucket === "confirmed"} onClick={() => setBucket("confirmed")}>
@@ -1105,7 +1116,7 @@ export function WhatIfView(props: WhatIfProps) {
                     ) : null}
                   </div>
                 </div>
-              </Card>
+              </Card>}
 
               <Card
                 flush
@@ -1113,7 +1124,7 @@ export function WhatIfView(props: WhatIfProps) {
                 label="Impact report"
                 head={
                   <div class="whatif-toolbar">
-                    {bucket === "confirmed" ? (
+                    {!impact ? null : bucket === "confirmed" ? (
                       <Segmented<ImpactCategory>
                         label="Impact category"
                         value={category}
@@ -1148,7 +1159,7 @@ export function WhatIfView(props: WhatIfProps) {
                       onInput={(e) => setQuery(e.currentTarget.value)}
                     />
                     <span class="whatif-toolbar-end group">
-                      <button type="button" class="primary" disabled={stale || impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
+                      <button type="button" class="primary" disabled={!suites.ready || stale || impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
                         {impactBusy ? "Running" : "Run impact"}
                       </button>
                       {canExport && impact ? (
@@ -1168,7 +1179,11 @@ export function WhatIfView(props: WhatIfProps) {
                 ) : impactBusy && !impact ? (
                   <Empty>evaluating impact</Empty>
                 ) : !impact ? (
-                  <Empty>{activeLayers === 0 ? "enable or add a change to evaluate impact" : "no impact report"}</Empty>
+                  <Empty>{activeLayers === 0 ? "enable or add a change to evaluate impact"
+                    : suites.problem ? "Retry loading suites to run impact"
+                    : !suites.catalog ? "loading suites"
+                    : !suites.ready ? "Select suites or choose All suites to run impact"
+                    : "no impact report"}</Empty>
                 ) : bucket === "confirmed" ? (
                   <ConfirmedTable
                     category={category}

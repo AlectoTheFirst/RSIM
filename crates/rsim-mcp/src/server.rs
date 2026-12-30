@@ -76,9 +76,44 @@ struct ToolResult<'a> {
     #[serde(rename = "structuredContent")]
     structured_content: &'a RawValue,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    meta: Option<Value>,
+    meta: Option<&'a Value>,
     #[serde(rename = "isError")]
     is_error: bool,
+}
+
+/// Keep the tool JSON once and borrow it for both wire representations.
+enum ResultBody {
+    Data(Value),
+    Tool {
+        raw: Box<RawValue>,
+        result_type: Option<&'static str>,
+        meta: Option<Value>,
+        is_error: bool,
+    },
+}
+
+impl Serialize for ResultBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Data(data) => data.serialize(serializer),
+            Self::Tool {
+                raw,
+                result_type,
+                meta,
+                is_error,
+            } => ToolResult {
+                result_type: *result_type,
+                content: [TextItem {
+                    kind: "text",
+                    text: raw.get(),
+                }],
+                structured_content: raw,
+                meta: meta.as_ref(),
+                is_error: *is_error,
+            }
+            .serialize(serializer),
+        }
+    }
 }
 
 /// The state of one server process.
@@ -166,21 +201,39 @@ impl Server {
     /// The response to one line, or `None` for a notification, a response
     /// or an empty line.
     pub fn handle_line(&mut self, line: &[u8]) -> Option<String> {
+        self.handle_line_bounded(line, usize::MAX)
+            .expect("an unrestricted MCP response serializes")
+            .map(|bytes| String::from_utf8(bytes).expect("JSON is UTF-8"))
+    }
+
+    /// The HTTP transport reserves space for the entire JSON-RPC envelope.
+    /// No part of a failed encoding is passed to the socket.
+    pub fn handle_line_bounded(
+        &mut self,
+        line: &[u8],
+        limit: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let bounded_error = |line: String| {
+            if line.len() > limit {
+                return Err(std::io::Error::other("MCP response too large"));
+            }
+            Ok(Some(line.into_bytes()))
+        };
         if line.trim_ascii().is_empty() {
-            return None;
+            return Ok(None);
         }
         let msg: Value = match serde_json::from_slice(line) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rsim-mcp: a line is not JSON: {e}");
-                return Some(error_line(
+                return bounded_error(error_line(
                     &Value::Null,
                     RpcError::new(PARSE_ERROR, "Parse error"),
                 ));
             }
         };
         let Some(obj) = msg.as_object() else {
-            return Some(error_line(
+            return bounded_error(error_line(
                 &Value::Null,
                 RpcError::new(INVALID_REQUEST, "Invalid Request: not an object"),
             ));
@@ -193,14 +246,14 @@ impl Server {
         {
             // A response from the client. The server sends no request, so
             // there is nothing to match.
-            return None;
+            return Ok(None);
         }
         let valid_id = matches!(id, None | Some(Value::String(_)) | Some(Value::Number(_)));
         let (Some(method), true, Some("2.0")) =
             (method, valid_id, obj.get("jsonrpc").and_then(Value::as_str))
         else {
             let id = id.filter(|_| valid_id).unwrap_or(&Value::Null);
-            return Some(error_line(
+            return bounded_error(error_line(
                 id,
                 RpcError::new(INVALID_REQUEST, "Invalid Request"),
             ));
@@ -209,32 +262,37 @@ impl Server {
         let Some(id) = id else {
             // A notification. `notifications/initialized` and all other
             // notifications need no action.
-            return None;
+            return Ok(None);
         };
-        Some(match self.request(method, params) {
-            Ok(result) => {
-                let result = match RawValue::from_string(result) {
-                    Ok(r) => r,
-                    Err(e) => unreachable!("a result is JSON: {e}"),
-                };
-                to_line(&Response {
-                    jsonrpc: "2.0",
-                    id,
-                    result: &result,
-                })
-            }
+        let result = match self.request(method, params, limit) {
+            Ok(result) => result,
             Err(e) => {
                 eprintln!("rsim-mcp: {method}: error {}: {}", e.code, e.message);
-                error_line(id, e)
+                return bounded_error(error_line(id, e));
             }
-        })
+        };
+        let mut bytes = rsim_cli::service::Buffer::new(limit);
+        serde_json::to_writer(
+            &mut bytes,
+            &Response {
+                jsonrpc: "2.0",
+                id,
+                result,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(Some(bytes.into_bytes()))
     }
 
-    /// The result of a request as JSON text.
-    fn request(&mut self, method: &str, params: Option<&Value>) -> Result<String, RpcError> {
+    fn request(
+        &mut self,
+        method: &str,
+        params: Option<&Value>,
+        limit: usize,
+    ) -> Result<ResultBody, RpcError> {
         if method == "initialize" && self.handshake {
             self.legacy = true;
-            return Ok(to_line(&json!({
+            return Ok(ResultBody::Data(json!({
                 "protocolVersion": LEGACY,
                 "capabilities": capabilities(),
                 "serverInfo": server_info()
@@ -242,9 +300,11 @@ impl Server {
         }
         if self.legacy {
             return match method {
-                "ping" => Ok("{}".to_string()),
-                "tools/list" => Ok(to_line(&json!({"tools": self.visible_definitions()}))),
-                "tools/call" => self.tools_call(params, None),
+                "ping" => Ok(ResultBody::Data(json!({}))),
+                "tools/list" => Ok(ResultBody::Data(
+                    json!({"tools": self.visible_definitions()}),
+                )),
+                "tools/call" => self.tools_call(params, None, limit),
                 _ => Err(not_found(method)),
             };
         }
@@ -253,7 +313,7 @@ impl Server {
         }
         check_meta(params)?;
         match method {
-            "server/discover" => Ok(to_line(&json!({
+            "server/discover" => Ok(ResultBody::Data(json!({
                 "resultType": "complete",
                 "supportedVersions": SUPPORTED,
                 "capabilities": capabilities(),
@@ -261,13 +321,13 @@ impl Server {
                 "ttlMs": TTL_MS,
                 "cacheScope": "public"
             }))),
-            "tools/list" => Ok(to_line(&json!({
+            "tools/list" => Ok(ResultBody::Data(json!({
                 "resultType": "complete",
                 "tools": self.visible_definitions(),
                 "ttlMs": TTL_MS,
                 "cacheScope": if self.tools.is_scoped() { "private" } else { "public" }
             }))),
-            _ => self.tools_call(params, Some("complete")),
+            _ => self.tools_call(params, Some("complete"), limit),
         }
     }
 
@@ -300,7 +360,8 @@ impl Server {
         &mut self,
         params: Option<&Value>,
         result_type: Option<&'static str>,
-    ) -> Result<String, RpcError> {
+        limit: usize,
+    ) -> Result<ResultBody, RpcError> {
         let params = params.and_then(Value::as_object).ok_or_else(|| {
             RpcError::new(INVALID_PARAMS, "Invalid params: params is not an object")
         })?;
@@ -323,27 +384,20 @@ impl Server {
             json,
             is_error,
             freshness,
-        }) = self.tools.call(name, arguments)
+        }) = self.tools.call_bounded(name, arguments, limit)
         else {
             return Err(RpcError::new(
                 INVALID_PARAMS,
                 format!("Unknown tool: {name}"),
             ));
         };
-        let raw = match RawValue::from_string(json.clone()) {
-            Ok(r) => r,
-            Err(e) => unreachable!("the tool output is JSON: {e}"),
-        };
-        Ok(to_line(&ToolResult {
+        let raw = RawValue::from_string(json).expect("tool output is JSON");
+        Ok(ResultBody::Tool {
+            raw,
             result_type,
-            content: [TextItem {
-                kind: "text",
-                text: &json,
-            }],
-            structured_content: &raw,
             meta: freshness.map(|f| json!({"rsim/freshness": f})),
             is_error,
-        }))
+        })
     }
 }
 
@@ -377,4 +431,31 @@ fn check_meta(params: Option<&Value>) -> Result<(), RpcError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[test]
+    fn bounded_responses_include_the_entire_envelope_and_keep_legacy_bytes() {
+        let mut server = Server::default();
+        server
+            .handle_line(br#"{"jsonrpc":"2.0","method":"initialize","id":0}"#)
+            .unwrap();
+        let request=br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_claims","arguments":{}}}"#;
+        let expected = server.handle_line(request).unwrap();
+        assert!(expected.contains("structuredContent"));
+        assert!(
+            server
+                .handle_line_bounded(request, expected.len() - 1)
+                .is_err()
+        );
+        assert_eq!(
+            server
+                .handle_line_bounded(request, expected.len())
+                .unwrap()
+                .unwrap(),
+            expected.into_bytes()
+        );
+    }
 }

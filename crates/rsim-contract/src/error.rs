@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    /// An admitted work or memory limit prevents this request.
+    ResourceLimit,
     UnknownTopology,
     UnknownIngress,
     InvalidQuery,
@@ -48,6 +50,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
+            ErrorCode::ResourceLimit => "resource_limit",
             ErrorCode::UnknownTopology => "unknown_topology",
             ErrorCode::UnknownIngress => "unknown_ingress",
             ErrorCode::InvalidQuery => "invalid_query",

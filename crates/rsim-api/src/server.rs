@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,6 +25,48 @@ pub const MAX_PARALLEL: usize = 16;
 
 /// The number of requests of [`Pool::Reads`] that run at the same time.
 pub const MAX_READS: usize = 64;
+
+/// A query reserves room for a complete atomic response. The smaller
+/// read pool remains available while clients drain large query results.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const PAGE: usize = 4096;
+const QUERY_PAGES: usize = 8 * MAX_RESPONSE_BYTES / PAGE;
+const READ_PAGES: usize = 2 * MAX_RESPONSE_BYTES / PAGE;
+
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Checked between batch items and before encoding large responses.
+pub(crate) fn cancelled() -> bool {
+    CANCEL.with_borrow(|flag| {
+        flag.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
+struct Running {
+    abort: tokio::task::AbortHandle,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.abort.abort();
+    }
+}
+
+struct BodyOwner {
+    bytes: Vec<u8>,
+    _charge: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BodyOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// The longest wait of a request for a permit of its pool. After it, the
 /// request gets 503 with `Retry-After`.
@@ -84,6 +127,29 @@ pub fn pool(method: &str, path: &str) -> Pool {
     }
 }
 
+/// A cold load, a comparison or an edit can run convergence even on
+/// a metadata endpoint. Classify them before starting the blocking task.
+fn work_pool(req: &Request, cold: bool) -> Pool {
+    let kind = pool(&req.method, &req.path);
+    if kind != Pool::Reads {
+        return kind;
+    }
+    let path = req.path.trim_end_matches('/');
+    let builds = (path.starts_with("/v1/twins/") || path == "/v1/twins")
+        && (cold
+            || path.contains('~')
+            || path.to_ascii_lowercase().contains("%7e")
+            || req
+                .query
+                .iter()
+                .any(|(key, _)| matches!(key.as_str(), "down" | "against")));
+    if builds || (path.starts_with("/v1/scenarios") && req.method != "GET") {
+        Pool::Queries
+    } else {
+        kind
+    }
+}
+
 /// The time limits of a server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
@@ -109,6 +175,8 @@ impl Default for Timing {
 struct Limits {
     queries: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    query_pages: Arc<Semaphore>,
+    read_pages: Arc<Semaphore>,
     /// The longest wait for a permit of `queries` or `reads`.
     wait: Duration,
     /// The longest wait for the handler of a request.
@@ -123,6 +191,8 @@ impl Limits {
         Limits {
             queries: Arc::new(Semaphore::new(queries)),
             reads: Arc::new(Semaphore::new(reads)),
+            query_pages: Arc::new(Semaphore::new(QUERY_PAGES)),
+            read_pages: Arc::new(Semaphore::new(READ_PAGES)),
             wait,
             request: REQUEST_LIMIT,
             probes: Arc::new(Semaphore::new(MAX_PROBES)),
@@ -158,6 +228,28 @@ impl Limits {
         }
     }
 
+    async fn reserve(&self, kind: Pool) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        let sem = match kind {
+            Pool::Queries => &self.query_pages,
+            Pool::Reads => &self.read_pages,
+            Pool::Files => return Ok(None),
+        };
+        match tokio::time::timeout(
+            self.wait,
+            Arc::clone(sem).acquire_many_owned((MAX_RESPONSE_BYTES / PAGE) as u32),
+        )
+        .await
+        {
+            Ok(Ok(p)) => Ok(Some(p)),
+            _ => Err(problem(
+                503,
+                "resource_limit",
+                "buffered responses are at capacity".into(),
+            )
+            .response()),
+        }
+    }
+
     /// A permit of the pool `pool`, or none for [`Pool::Files`]. With no
     /// free permit in `wait`, the response 503 `too_many_queries`.
     async fn admit(&self, pool: Pool) -> Result<Option<OwnedSemaphorePermit>, Response> {
@@ -174,11 +266,38 @@ impl Limits {
 }
 
 fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
+    charged(r, None)
+}
+
+fn charged(mut r: Response, permit: Option<OwnedSemaphorePermit>) -> hyper::Response<Full<Bytes>> {
+    if permit.is_some() && r.body.len() > MAX_RESPONSE_BYTES {
+        r = problem(
+            503,
+            "resource_limit",
+            "response exceeds 64 MiB, narrow the request".into(),
+        )
+        .response();
+    }
     let mut b = hyper::Response::builder().status(r.status);
     for (k, v) in &r.headers {
         b = b.header(k, v);
     }
-    b.body(Full::new(Bytes::from(r.body)))
+    let body = if let Some(mut hold) = permit {
+        if r.body.capacity() > MAX_RESPONSE_BYTES {
+            r.body.shrink_to_fit();
+        }
+        let pages = r.body.capacity().div_ceil(PAGE);
+        // Hyper may retain an unsent slice after dropping the HTTP body.
+        // The last Bytes reference owns the actual reservation.
+        let charge = hold.split(pages).expect("reserved complete response");
+        Bytes::from_owner(BodyOwner {
+            bytes: r.body,
+            _charge: charge,
+        })
+    } else {
+        Bytes::from(r.body)
+    };
+    b.body(Full::new(body))
         .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
 }
 
@@ -305,11 +424,6 @@ async fn serve_one(
         });
         return Ok(to_hyper(limits.answer(work).await));
     }
-    let kind = pool(parts.method.as_str(), parts.uri.path());
-    let permit = match limits.admit(kind).await {
-        Ok(p) => p,
-        Err(r) => return Ok(to_hyper(r)),
-    };
     let headers: BTreeMap<String, String> = parts
         .headers
         .iter()
@@ -328,14 +442,45 @@ async fn serve_one(
         body,
         peer: Some(peer),
     };
+    let kind = work_pool(&request, state.tools().cold_store());
+    let permit = match limits.admit(kind).await {
+        Ok(p) => p,
+        Err(r) => return Ok(to_hyper(r)),
+    };
+    let reservation = match limits.reserve(kind).await {
+        Ok(p) => p,
+        Err(r) => return Ok(to_hyper(r)),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    // Keep the reservation with the worker until computation ends even
+    // when the client disconnects or the handler hits the time limit.
+    let (send, receive) = tokio::sync::oneshot::channel();
     let work = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
+        CANCEL.set(Some(flag));
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                CANCEL.set(None);
+            }
+        }
+        let _clear = Clear;
         let mut r = handler::handle(&state, &request);
         add_server_timing(&request, &mut r, start.elapsed());
         drop(permit);
+        let _ = send.send(reservation);
         r
     });
-    Ok(to_hyper(limits.answer(work).await))
+    let _running = Running {
+        abort: work.abort_handle(),
+        cancelled: cancel,
+    };
+    let response = limits.answer(work).await;
+    // A timeout or panic returns its small problem immediately. The
+    // unfinished worker continues to own the reserved pages.
+    let mut receive = receive;
+    Ok(charged(response, receive.try_recv().ok().flatten()))
 }
 
 /// True for an accept error of one connection. The next accept follows at
@@ -643,5 +788,60 @@ mod tests {
         assert_eq!(limits.queries.available_permits(), 0);
         drop(end);
         assert!(limits.admit(Pool::Queries).await.unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[test]
+    fn admission_includes_implicit_builds() {
+        let mut request = Request {
+            method: "GET".into(),
+            path: "/v1/twins/store/topology".into(),
+            ..Default::default()
+        };
+        assert_eq!(work_pool(&request, true), Pool::Queries);
+        assert_eq!(work_pool(&request, false), Pool::Reads);
+        request.query.push(("down".into(), "a:eth0".into()));
+        assert_eq!(work_pool(&request, false), Pool::Queries);
+        request.query.clear();
+        request.path = "/v1/twins/base~edit~1/tables/devices/rows".into();
+        assert_eq!(work_pool(&request, false), Pool::Queries);
+    }
+
+    #[tokio::test]
+    async fn slow_readers_hold_only_unsent_body_allocations_and_release_on_disconnect() {
+        let limits = Limits::new(16, 64, Duration::from_millis(5));
+        let mut stalled = Vec::new();
+        for _ in 0..18 {
+            let permits = limits.reserve(Pool::Queries).await.unwrap();
+            let response = charged(
+                Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: vec![7; PAGE + 1],
+                },
+                permits,
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            stalled.push(bytes.slice(PAGE..));
+        }
+        assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES - 36);
+        stalled.truncate(9);
+        assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES - 18);
+        let hold = limits
+            .query_pages
+            .clone()
+            .acquire_many_owned((QUERY_PAGES - 18) as u32)
+            .await
+            .unwrap();
+        let err = limits.reserve(Pool::Queries).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.header("retry-after"), Some("1"));
+        assert!(limits.reserve(Pool::Reads).await.is_ok());
+        drop(hold);
+        drop(stalled);
+        assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES);
     }
 }

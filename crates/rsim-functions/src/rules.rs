@@ -13,7 +13,7 @@
 //! A rule from an unhandled stanza can change the action or the rule order,
 //! so every packet that can reach it gets `Unknown`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::{PacketSet, ReasonCode, RulePredicate, SourceSpan, Tri};
 
@@ -118,17 +118,20 @@ pub const MAX_SUFFIX_GROUPS: usize = 64;
 
 /// Merges the groups of each action into 1 group, in the order of the first
 /// group of each action, when there are more than [`MAX_SUFFIX_GROUPS`].
-fn bound_groups<A: Clone + Eq>(list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>) {
+fn bound_groups(list: &mut Vec<(usize, PacketSet, BTreeSet<RuleRef>)>) {
     if list.len() <= MAX_SUFFIX_GROUPS {
         return;
     }
-    let mut merged: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+    let mut merged: Vec<(usize, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+    let mut index = BTreeMap::<usize, usize>::new();
     for (a, set, by) in list.drain(..) {
-        if let Some((_, s, rules)) = merged.iter_mut().find(|(x, _, _)| *x == a) {
+        if let Some(&i) = index.get(&a) {
+            let (_, s, rules) = &mut merged[i];
             *s = s.union(&set);
             rules.extend(by);
             rules.insert(RuleRef::Aggregate);
         } else {
+            index.insert(a, merged.len());
             merged.push((a, set, by));
         }
     }
@@ -136,14 +139,14 @@ fn bound_groups<A: Clone + Eq>(list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>
 }
 
 /// Refine uncertain first matches only for ports written by this flow.
-pub(crate) fn evaluate_flow<A: Clone + Eq>(
+pub(crate) fn evaluate_flow<A: Clone + Ord>(
     state: &rsim_core::FlowState,
     rules: &[Rule<A>],
     default: &A,
     input: &PacketSet,
     scope: &dyn Fn(usize) -> Tri,
 ) -> Vec<(PacketSet, Decision<A>)> {
-    let parts = evaluate(rules, default, input, scope);
+    let parts = ordered(rules, default, input, scope);
     if !state.has_port_writer(true) && !state.has_port_writer(false) {
         return parts;
     }
@@ -186,13 +189,15 @@ pub(crate) fn evaluate_flow<A: Clone + Eq>(
                 };
                 let expanded = part.rewrite(&ports(rsim_core::FieldValue::Unstated));
                 let restore = ports(rsim_core::FieldValue::Unknown);
-                let decisions = evaluate(rules, default, &expanded, scope);
+                let decisions = ordered(rules, default, &expanded, scope);
                 let mut actions: Vec<(A, PacketSet)> = Vec::new();
+                let mut index = BTreeMap::<&A, usize>::new();
                 for (members, d) in &decisions {
                     if let Decision::Action { action, .. } = d {
-                        if let Some((_, covered)) = actions.iter_mut().find(|(a, _)| a == action) {
-                            *covered = covered.union(members);
+                        if let Some(&i) = index.get(action) {
+                            actions[i].1 = actions[i].1.union(members);
                         } else {
+                            index.insert(action, actions.len());
                             actions.push((action.clone(), members.clone()));
                         }
                     }
@@ -245,6 +250,39 @@ pub fn evaluate<A: Clone + Eq>(
     default: &A,
     input: &PacketSet,
     scope: &dyn Fn(usize) -> Tri,
+) -> Vec<(PacketSet, Decision<A>)> {
+    // External rule types need only equality. Intern each action once per
+    // rule, independently of how many packet groups reach the suffix.
+    let mut actions = Vec::new();
+    evaluate_by(rules, default, input, scope, |action| {
+        if let Some(i) = actions.iter().position(|a| *a == action) {
+            i
+        } else {
+            actions.push(action);
+            actions.len() - 1
+        }
+    })
+}
+
+fn ordered<A: Clone + Ord>(
+    rules: &[Rule<A>],
+    default: &A,
+    input: &PacketSet,
+    scope: &dyn Fn(usize) -> Tri,
+) -> Vec<(PacketSet, Decision<A>)> {
+    let mut actions = BTreeMap::new();
+    evaluate_by(rules, default, input, scope, |action| {
+        let next = actions.len();
+        *actions.entry(action).or_insert(next)
+    })
+}
+
+fn evaluate_by<'a, A: Clone + Eq>(
+    rules: &'a [Rule<A>],
+    default: &'a A,
+    input: &PacketSet,
+    scope: &dyn Fn(usize) -> Tri,
+    mut key: impl FnMut(&'a A) -> usize,
 ) -> Vec<(PacketSet, Decision<A>)> {
     enum Step<'a, A> {
         Handled {
@@ -364,29 +402,24 @@ pub fn evaluate<A: Clone + Eq>(
         return out;
     }
 
-    fn merge_action<A: Clone + Eq>(
-        list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>,
-        action: &A,
+    // The groups have distinct evidence sets. An unmatched continuation
+    // keeps its references. A matched continuation adds this rule, which
+    // no later suffix contains. The first match alone has no later rules.
+    fn keep(
+        list: &mut Vec<(usize, PacketSet, BTreeSet<RuleRef>)>,
+        action: usize,
         set: PacketSet,
         by: &BTreeSet<RuleRef>,
     ) {
-        if set.is_empty() {
-            return;
-        }
-        if let Some((_, existing, _)) = list
-            .iter_mut()
-            .find(|(a, _, rules)| a == action && rules == by)
-        {
-            *existing = existing.union(&set);
-        } else {
-            list.push((action.clone(), set, by.clone()));
+        if !set.is_empty() {
+            list.push((action, set, by.clone()));
         }
     }
 
-    let mut by_action: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+    let mut by_action = Vec::new();
     let u_tail = reach.difference(&definite);
     if !u_tail.is_empty() {
-        by_action.push((default.clone(), u_tail, BTreeSet::from([RuleRef::Default])));
+        by_action.push((key(default), u_tail, BTreeSet::from([RuleRef::Default])));
     }
 
     let mut emitted_uncertain: Vec<(PacketSet, Decision<A>)> = Vec::new();
@@ -396,9 +429,9 @@ pub fn evaluate<A: Clone + Eq>(
                 by_action.clear();
             }
             Step::UnhandledWithin { outside } => {
-                let mut next_actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+                let mut next_actions = Vec::new();
                 for (a, s, by) in &by_action {
-                    merge_action(&mut next_actions, a, s.intersect(&outside), by);
+                    keep(&mut next_actions, *a, s.intersect(&outside), by);
                 }
                 by_action = next_actions;
                 bound_groups(&mut by_action);
@@ -411,10 +444,11 @@ pub fn evaluate<A: Clone + Eq>(
                 u_unmatched,
                 action,
             } => {
+                let id = key(action);
                 if !def_uncertain.is_empty() {
                     let mut agreed = def_uncertain.empty();
                     for (a, suffix_set, suffix_by) in &by_action {
-                        if a != action {
+                        if *a != id {
                             continue;
                         }
                         let part = def_uncertain.intersect(suffix_set);
@@ -441,29 +475,29 @@ pub fn evaluate<A: Clone + Eq>(
                         ));
                     }
                 }
-                let mut next_actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+                let mut next_actions = Vec::new();
                 if !u_unmatched.is_empty() {
                     for (a, s, by) in &by_action {
                         let part = s.intersect(&u_unmatched);
-                        merge_action(&mut next_actions, a, part, by);
+                        keep(&mut next_actions, *a, part, by);
                     }
                 }
                 if !u_uncertain.is_empty() {
                     for (a, suffix_set, suffix_by) in &by_action {
-                        if a != action {
+                        if *a != id {
                             continue;
                         }
                         let part = u_uncertain.intersect(suffix_set);
                         if !part.is_empty() {
                             let mut by = BTreeSet::from([RuleRef::Rule(rule)]);
                             by.extend(suffix_by.iter().copied());
-                            merge_action(&mut next_actions, action, part, &by);
+                            keep(&mut next_actions, id, part, &by);
                         }
                     }
                 }
                 if !u_matched.is_empty() {
                     let by = BTreeSet::from([RuleRef::Rule(rule)]);
-                    merge_action(&mut next_actions, action, u_matched, &by);
+                    keep(&mut next_actions, id, u_matched, &by);
                 }
                 by_action = next_actions;
                 bound_groups(&mut by_action);
@@ -699,6 +733,70 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ordered_suffixes_index_every_action_once_per_rule_and_keep_deciding_spans() {
+        let n = 96u16;
+        let arena = SetArena::standalone();
+        let input = PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+                dst_ip: Some(vec!["198.51.100.1/32".parse().unwrap()]),
+                protocol: Some(vec![(PROTO_UDP, PROTO_UDP)]),
+                dst_port: Some(vec![(1, n)]),
+                fragment: Some(vec![rsim_core::Fragment::Unfragmented]),
+                ..Default::default()
+            },
+        );
+        let mut rules = Vec::new();
+        let predicate = |port| {
+            RulePredicate::exact(MatchFields {
+                dst_port: PortCond::one(port),
+                ..MatchFields::any()
+            })
+        };
+        for pass in 0..2 {
+            for port in 1..=n {
+                let line = u32::from(pass * n + port);
+                rules.push(
+                    Rule::new(line.to_string(), predicate(port), (true, port))
+                        .with_span(SourceSpan::line("policy", line)),
+                );
+            }
+        }
+        let scope = |i| {
+            if i < usize::from(n) {
+                Tri::Unknown
+            } else {
+                Tri::True
+            }
+        };
+        let default = (false, 0);
+        let mut calls = 0usize;
+        let measured = evaluate_by(&rules, &default, &input, &scope, |action| {
+            calls += 1;
+            usize::from(action.1)
+        });
+        assert_eq!(calls, rules.len());
+        let parts = ordered(&rules, &default, &input, &scope);
+        assert_eq!(parts, measured);
+        for port in 1..=n {
+            let member = input.split(&predicate(port)).matched;
+            let (_, decision) = parts.iter().find(|(set, _)| member.is_subset(set)).unwrap();
+            let Decision::Action { action, decided_by } = decision else {
+                panic!()
+            };
+            assert_eq!(*action, (true, port));
+            assert_eq!(
+                spans_of(&rules, decided_by),
+                [
+                    SourceSpan::line("policy", port.into()),
+                    SourceSpan::line("policy", (n + port).into())
+                ]
+            );
         }
     }
 

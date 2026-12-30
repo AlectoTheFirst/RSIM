@@ -2,8 +2,7 @@
 // its text, 50 at a time.
 import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
-import { tableRows } from "../api/client";
-import { OptionList } from "../page/Picker";
+import { OptionList, pickerRows } from "../page/Picker";
 import { PICKER_CLOSED, PICKER_MAX, type PickerState, hasMore, pickerKey, pickerLimit } from "../page/pick";
 import { type Site, siteLabel } from "../inventory/model";
 import { SIZE } from "../theme";
@@ -130,19 +129,19 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
 
   useEffect(() => {
     if (!open || !props.twin) return;
-    let live = true;
+    const controller = new AbortController();
     const limit = pickerLimit(pages);
     const timer = setTimeout(() => {
-      tableRows(props.twin, "devices", devicePickParams(text, limit))
+      pickerRows(props.twin, "devices", devicePickParams(text, limit), controller.signal)
         .then((t) => {
-          if (live) setOpts({ key, list: devicePicks(t).map((d) => ({ name: d.name, detail: d.vendor ?? "" })), more: hasMore(t, limit) });
+          if (!controller.signal.aborted) setOpts({ key, list: devicePicks(t).map((d) => ({ name: d.name, detail: d.vendor ?? "" })), more: hasMore(t, limit) });
         })
         .catch(() => {
-          if (live) setOpts({ key, list: [], more: false });
+          if (!controller.signal.aborted) setOpts({ key, list: [], more: false });
         });
     }, WAIT_MS);
     return () => {
-      live = false;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [key, open, pages]);

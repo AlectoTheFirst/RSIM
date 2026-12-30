@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rsim_core::{
     ContextAttr, DdError, Dependency, DeviceId, EndpointId, FunctionId, InterfaceId, NetFunction,
@@ -140,6 +140,8 @@ pub enum BuildError {
     },
     /// The frozen base of the packet sets does not build.
     SetBase(String),
+    /// A routing calculation cannot represent all its results.
+    RoutingBudget(String),
     /// A function requires a context attribute that a path to it does not
     /// provide. `via` is a predecessor on such a path, or `None` if the
     /// function has no predecessor.
@@ -163,6 +165,9 @@ impl fmt::Display for BuildError {
             }
             BuildError::DuplicateIngress { device, interface } => {
                 write!(f, "{device}/{interface} has two ingress functions")
+            }
+            BuildError::RoutingBudget(e) => {
+                write!(f, "routing calculation exceeds its storage limit: {e}")
             }
             BuildError::SetBase(e) => write!(f, "the packet set base does not build: {e}"),
             BuildError::MissingContext {
@@ -196,6 +201,8 @@ pub struct TwinBuilder {
     edges: Vec<EdgeInterface>,
     /// The functions of another twin, for [`TwinBuilder::share`].
     shared: Option<Arc<Functions>>,
+    shared_base: Weak<SetBase>,
+    routing_limit: Option<String>,
 }
 
 impl TwinBuilder {
@@ -212,7 +219,16 @@ impl TwinBuilder {
                 *f = old.clone();
             }
         }
+        self.shared_base = Weak::new();
         self.shared = Some(functions);
+        self
+    }
+
+    /// Reuse an immutable predicate base while the source twin is alive.
+    /// Each run still creates its own scratch arena with its own limits.
+    pub fn share_twin(&mut self, twin: &Twin) -> &mut Self {
+        self.share(twin.shared_functions());
+        self.shared_base = Arc::downgrade(twin.set_base());
         self
     }
 
@@ -280,8 +296,17 @@ impl TwinBuilder {
         self
     }
 
-    /// Builds the twin. All errors are reported, in a fixed order.
+    /// Refuse a partial routing table when even its unknown rows cannot fit.
+    pub fn reject_routing_limit(&mut self, reason: impl Into<String>) {
+        self.routing_limit = Some(reason.into());
+    }
+
+    /// Builds the twin. Reject missing routing results before allocating a
+    /// packet set base. Report validation errors in a fixed order.
     pub fn build(self) -> Result<Twin, Vec<BuildError>> {
+        if let Some(reason) = self.routing_limit {
+            return Err(vec![BuildError::RoutingBudget(reason)]);
+        }
         let mut errors = Vec::new();
         let mut functions = Functions::new();
         for f in self.functions {
@@ -346,7 +371,26 @@ impl TwinBuilder {
             successors.insert(id.clone(), s);
         }
         errors.extend(validate_composition(&functions, &successors));
-        let base = match SetBase::build(functions.values().flat_map(|f| f.predicates())) {
+        // Predicate order follows function ID. A changed, added or removed
+        // predicate producer (including a profile change) forces compilation.
+        // Bit layout and predicate semantics are fixed by this executable.
+        let held = self.shared_base.upgrade().filter(|_| {
+            let Some(shared) = &self.shared else {
+                return false;
+            };
+            let compatible = |a: &Functions, b: &Functions| {
+                a.iter().all(|(id, f)| {
+                    b.get(id).is_some_and(|other| Arc::ptr_eq(f, other))
+                        || f.predicates().is_empty()
+                })
+            };
+            compatible(shared, &functions) && compatible(&functions, shared)
+        });
+        let compiled = held.map_or_else(
+            || SetBase::build(functions.values().flat_map(|f| f.predicates())),
+            Ok,
+        );
+        let base = match compiled {
             Ok(b) => Some(b),
             Err(e) => {
                 errors.push(BuildError::SetBase(e.to_string()));
@@ -401,9 +445,11 @@ fn validate_composition(
     for (from, tos) in successors {
         let u = index_of[from];
         let f = &functions[from];
+        let mut indexed = f.provided_by_successor();
         for to in tos {
             let v = index_of[to];
-            succs[u].push((v, mask(f.provides_to(to)), mask(f.clears_to(to))));
+            let provides = indexed.remove(to).unwrap_or_else(|| f.provides_to(to));
+            succs[u].push((v, mask(provides), mask(f.clears_to(to))));
             preds[v].push(u);
         }
     }
@@ -617,6 +663,13 @@ fn ingress_table(
 }
 
 impl Twin {
+    /// An empty builder that can reuse this twin's unchanged functions and predicates.
+    pub fn held_builder(&self) -> TwinBuilder {
+        let mut builder = TwinBuilder::new();
+        builder.share_twin(self);
+        builder
+    }
+
     /// The ingress candidates by source prefix.
     pub fn ingress_table(&self) -> &TriePrefixTable<Vec<Candidate>> {
         &self.ingress_table

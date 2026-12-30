@@ -1078,6 +1078,18 @@ fn ecmp_alternatives_with_different_source_nat_share_one_summary_part() {
             |p| p.packets.copy_to(&arena) == dns && Some(&p.summary) == single.single_summary()
         ));
         assert!(mixed.summary.iter().any(|p| p.packets.copy_to(&arena) == other && matches!(&p.summary, Summary::Same(Verdict::Drop(reason)) if reason.code == ReasonCode::NoRoute)));
+        let mut swapped = mixed.clone();
+        let (a, b) = swapped.replies.split_at_mut(1);
+        std::mem::swap(&mut a[0].end, &mut b[0].end);
+        let normalize = |a| super::determinism::normalized(a, &arena);
+        assert_ne!(normalize(&mixed), normalize(&swapped));
+        let input = dns.clone();
+        let mut missing = normalize(&mixed);
+        missing.replies.pop();
+        assert_ne!(
+            project(&missing, &input, &input),
+            project(&normalize(&mixed), &input, &input)
+        );
         for answer in [&mixed, &single] {
             let mut seen = BTreeSet::new();
             for branch in answer
@@ -2611,5 +2623,383 @@ proptest! {
         sweep in 0..SWEEPS.len(),
     ) {
         modes_agree(5, &h, sweep)?;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectedAnswer {
+    input: PacketSet,
+    parts: Vec<rsim_engine::Part>,
+    paths: Vec<ProjectedPath>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectedPath {
+    ingress: rsim_engine::Ingress,
+    assumption: Option<String>,
+    steps: Vec<rsim_core::TraceStep>,
+    verdict: Verdict,
+    packets: PacketSet,
+    ctx: Context,
+    state: FlowState,
+    delay: rsim_core::Delay,
+    mtu: Option<rsim_core::PathMtu>,
+    target: rsim_engine::ReturnTarget,
+    reply: Option<Result<ProjectedAnswer, String>>,
+}
+
+/// Match paths by the ordered decisions that created them. DAG node
+/// indices can change when a disjoint packet takes an earlier exit.
+fn project(a: &Answer, input: &PacketSet, forward: &PacketSet) -> ProjectedAnswer {
+    use rsim_core::{Attr, SessionMatch};
+    let select = |set: &PacketSet| set.filter_original(input);
+    let mut parts = Vec::new();
+    let mut covered = input.empty();
+    for p in &a.summary {
+        let packets = select(&p.packets);
+        if packets.is_empty() {
+            continue;
+        }
+        assert!(covered.intersect(&packets).is_empty());
+        covered = covered.union(&packets);
+        parts.push(rsim_engine::Part {
+            packets,
+            summary: p.summary.clone(),
+        });
+    }
+    assert_eq!(covered, input.project_original());
+    let mut paths = Vec::new();
+    for branch in a.branches() {
+        let packets = select(branch.packets);
+        if packets.is_empty() {
+            continue;
+        }
+        let run = &a.runs[branch.run];
+        let mut ctx = branch.ctx.clone();
+        if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
+            &mut ctx.session
+        {
+            *entry = select(entry);
+        }
+        let steps = branch
+            .steps
+            .iter()
+            .map(|step| {
+                let mut s = (**step).clone();
+                s.input = select(&s.input);
+                s.output = select(&s.output);
+                // Two local /32s in one forwarding group cite both routes.
+                // Verify the group before projecting its evidence.
+                if s.function == fid("r/route")
+                    && s.reason.detail == "2 routes (192.0.2.10/32, 192.0.2.11/32), address of r"
+                {
+                    assert_eq!(
+                        s.provenance,
+                        [
+                            SourceSpan::new("r.conf", 3, 6),
+                            SourceSpan::line("r.conf", 3),
+                            SourceSpan::line("r.conf", 5)
+                        ]
+                    );
+                    let destination = s.output.single_address(rsim_core::AddrField::Dst).unwrap();
+                    let line = if destination == ip("192.0.2.10") {
+                        3
+                    } else {
+                        5
+                    };
+                    s.provenance.retain(|span| {
+                        span.first_line != span.last_line || span.first_line == line
+                    });
+                    s.reason.detail = format!("{destination}/32, address of r");
+                }
+                s
+            })
+            .collect();
+        let reply = a.reply_for(&branch).map(|result| match result {
+            ReplyResult::Ran(r) => Ok(project(r, &packets.trace_reply(None), forward)),
+            ReplyResult::NotRun(why) => Err(why.clone()),
+        });
+        paths.push(ProjectedPath {
+            ingress: run.ingress.clone(),
+            assumption: run.assumption.clone(),
+            steps,
+            verdict: branch.verdict.clone(),
+            packets,
+            ctx,
+            state: branch.state.for_requests(forward),
+            delay: branch.delay,
+            mtu: branch.mtu,
+            target: run.return_target(branch.end),
+            reply,
+        });
+    }
+    let identity = |path: &ProjectedPath| {
+        path.steps
+            .iter()
+            .filter(|s| s.alternative.is_some() || s.flood_copy.is_some())
+            .map(|s| (s.alternative.clone(), s.flood_copy.clone()))
+            .collect::<Vec<_>>()
+    };
+    paths.sort_by_key(identity);
+    assert!(!paths.is_empty());
+    for adjacent in paths.windows(2) {
+        assert_ne!(
+            identity(&adjacent[0]),
+            identity(&adjacent[1]),
+            "duplicate packet in a copy"
+        );
+    }
+    assert_eq!(input.arena().fault(), None);
+    ProjectedAnswer {
+        input: select(&a.input),
+        parts,
+        paths,
+    }
+}
+
+fn exhaustive(twin: &Twin, ingress: Option<(&str, &str)>, headers: &[Header]) -> Answer {
+    use super::determinism::normalized;
+    assert!((2..=64).contains(&headers.len()));
+    let ex = Executor::with_options(
+        twin,
+        ExecOptions {
+            check_contract: true,
+            ..Default::default()
+        },
+    );
+    let arena = twin.arena(None);
+    let packets: Vec<_> = headers
+        .iter()
+        .map(|h| {
+            let mut h = h.clone();
+            h.apply_defaults();
+            PacketSet::single(&arena, &h)
+        })
+        .collect();
+    let run = |p: PacketSet| {
+        let mut q = Query::set(p);
+        if let Some((d, i)) = ingress {
+            q = q.with_ingress(d, i);
+        }
+        ex.run(&q).unwrap()
+    };
+    let answer = run(packets.iter().cloned().reduce(|a, b| a.union(&b)).unwrap());
+    let set = normalized(&answer, &arena);
+    for one in packets {
+        let singleton = normalized(&run(one.clone()), &arena);
+        let expected = project(&singleton, &one, &one);
+        let actual = project(&set, &one, &one);
+        assert_eq!(actual, expected, "input {:?}", one.witness());
+    }
+    answer
+}
+
+#[test]
+fn every_request_keeps_its_copies_tunnels_sessions_and_replies() {
+    let requests = |src, dst, ports: &[u16]| {
+        [40000, 40001, 40123]
+            .into_iter()
+            .flat_map(|sport| ports.iter().map(move |dport| udp(src, sport, dst, *dport)))
+            .collect::<Vec<_>>()
+    };
+    exhaustive(
+        mini_twin(),
+        None,
+        &requests("172.31.10.20", "10.20.0.53", &[53, 54, 123]),
+    );
+    exhaustive(
+        ecmp_twin(),
+        None,
+        &requests("10.1.0.10", "10.4.0.10", &[22, 80]),
+    );
+    exhaustive(
+        &flood_twin(),
+        Some(("sw", "p9")),
+        &requests("10.0.0.1", "10.0.0.2", &[53, 80]),
+    );
+    let dns = requests("192.0.2.1", "203.0.113.1", &[53]);
+    let tunnel = pool_tunnel(
+        false,
+        "198.51.100.10",
+        "198.51.100.11",
+        "198.51.100.10/32",
+        false,
+    );
+    exhaustive(&tunnel, Some(("r", "in")), &dns);
+    let pooled = pool_router("198.51.100.11", true, true, true);
+    exhaustive(&pooled, Some(("r", "in")), &dns);
+}
+
+fn local_nat(action: rsim_functions::NatAction, separate: bool, first_only: bool) -> Twin {
+    use rsim_functions::{Rule, SourceNat};
+    let mut b = TwinBuilder::new();
+    let r = Dev::new("r", generic_router());
+    b.add(r.ingress("in", "vrf", 1));
+    b.add(r.vrf(&[], "session-lookup", 2));
+    b.add(r.session_lookup("route"));
+    let local = if separate {
+        "192.0.2.10/32"
+    } else {
+        "192.0.2.10/31"
+    };
+    let mut routes = vec![
+        (local, RouteKind::Local, &[][..]),
+        (
+            "203.0.113.99/32",
+            RouteKind::Connected,
+            &[("in", None, "snat")][..],
+        ),
+    ];
+    if separate {
+        routes.push(("192.0.2.11/32", RouteKind::Local, &[]));
+    }
+    b.add(r.routes("default", &routes, 3));
+    let mut nat = SourceNat::new(
+        r.meta("snat", 7, 8),
+        "source".into(),
+        vec![(
+            None,
+            Rule::new("local", RulePredicate::exact(MatchFields::any()), action)
+                .with_span(r.span(8, 8)),
+        )],
+        r.id("nexthop"),
+    );
+    nat.first_packet_only = first_only;
+    b.add(nat);
+    b.add(r.nexthop(
+        &[("203.0.113.99", "in", Target::Endpoint("client"))],
+        &["in"],
+        10,
+    ));
+    b.add(r.egress("in", EgressMode::Routed, None, 11));
+    add_host(&mut b, endpoint("client", "203.0.113.99", fid("r/in/in")));
+    b.build().unwrap()
+}
+
+#[test]
+fn local_nat_preserves_identity_replies_within_a_mixed_set() {
+    use rsim_functions::{NatAction::*, PortTranslation::*};
+    let addr = ip("192.0.2.10");
+    let headers: Vec<_> = ["192.0.2.10", "192.0.2.11"]
+        .into_iter()
+        .flat_map(|dst| [53, 54, 123].map(|port| udp("203.0.113.99", 40000, dst, port)))
+        .collect();
+    let port = Preserve;
+    for (action, first_only) in [
+        (Translate { addr, port }, false),
+        (
+            TranslatePrefix {
+                prefix: Prefix::host(addr),
+                port,
+            },
+            false,
+        ),
+        (
+            TranslatePool {
+                start: addr,
+                end: addr,
+                port,
+            },
+            false,
+        ),
+        (
+            TranslatePrefix {
+                prefix: pfx("192.0.2.10/31"),
+                port,
+            },
+            false,
+        ),
+        (
+            TranslatePool {
+                start: addr,
+                end: ip("192.0.2.11"),
+                port,
+            },
+            false,
+        ),
+        (Translate { addr, port: To(53) }, false),
+        (
+            Translate {
+                addr,
+                port: Allocate,
+            },
+            false,
+        ),
+        (Translate { addr, port }, true),
+        (NoTranslate, false),
+    ] {
+        for separate in [false, true] {
+            let twin = local_nat(action, separate, first_only);
+            let answer = exhaustive(&twin, None, &headers);
+            let arena = twin.arena(None);
+            let normalized = super::determinism::normalized(&answer, &arena);
+            if !first_only
+                && action
+                    == (Translate {
+                        addr,
+                        port: Preserve,
+                    })
+            {
+                let mut merged = normalized.clone();
+                let ReplyResult::Ran(reply) = &mut merged.replies[0].result else {
+                    panic!()
+                };
+                let reply = Arc::make_mut(reply);
+                let unknown = reply
+                    .summary
+                    .iter()
+                    .find(|p| matches!(&p.summary, Summary::Same(Verdict::Unknown(_))))
+                    .unwrap();
+                reply.summary = vec![rsim_engine::Part {
+                    packets: reply.input.project_original(),
+                    summary: unknown.summary.clone(),
+                }];
+                let mut h = headers[0].clone();
+                h.apply_defaults();
+                let one = PacketSet::single(&arena, &h);
+                assert_ne!(
+                    project(&merged, &one, &one),
+                    project(&normalized, &one, &one)
+                );
+            }
+            for h in &headers {
+                let mut h = h.clone();
+                h.apply_defaults();
+                let one = PacketSet::single(&arena, &h);
+                let paths = project(&normalized, &one, &one).paths;
+                assert_eq!(paths.len(), 1);
+                assert_eq!(
+                    paths[0].verdict,
+                    Verdict::Deliver(Destination::Device("r".into()))
+                );
+                let reply = paths[0].reply.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(reply.paths.len(), 1);
+                let path = &reply.paths[0];
+                let identity = first_only
+                    || match action {
+                        NoTranslate => true,
+                        Translate { port, .. } => {
+                            h.dst_ip == FieldValue::Known(addr)
+                                && (port == Preserve
+                                    || (port == To(53) && h.dst_port == FieldValue::Known(53)))
+                        }
+                        TranslatePrefix { prefix, .. } => {
+                            prefix.len() == 31 || h.dst_ip == FieldValue::Known(addr)
+                        }
+                        TranslatePool { start, end, .. } => {
+                            start == end && h.dst_ip == FieldValue::Known(addr)
+                        }
+                        Deny => false,
+                    };
+                if identity {
+                    assert_eq!(path.verdict, deliver("client"));
+                    assert_eq!(path.target, rsim_engine::ReturnTarget::Sender);
+                } else {
+                    assert!(
+                        matches!(&path.verdict,Verdict::Unknown(r) if r.code==ReasonCode::UnknownAttribute)
+                    );
+                }
+            }
+        }
     }
 }

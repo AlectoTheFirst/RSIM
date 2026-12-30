@@ -120,13 +120,61 @@ pub fn sides(
             (p, attrs)
         })
         .collect();
+    rsim_guard::Sides {
+        computed,
+        collected: collected_attributes(rows),
+    }
+}
+
+/// Project the winning attributes while the installer still has its exact
+/// selection. A recursive route's forwarding action can differ from its origin.
+pub(crate) fn install_for_guard(
+    candidates: Vec<Candidate>,
+    rules: rsim_routing::DefaultRules,
+    platform: Platform,
+    rows: impl IntoIterator<Item = (Prefix, Option<u64>, Option<u64>)>,
+) -> (Fib, rsim_guard::Sides) {
+    use rsim_guard::{Attrs, Value};
+    let (fib, winners) =
+        rsim_routing::install::install_with_profile_attributes(candidates, rules, platform);
+    let computed = winners
+        .map(|(p, w)| {
+            let metric = match w.mixed {
+                Some(values) => {
+                    Value::Mixed(values.into_iter().map(|m| m.map(u64::from)).collect())
+                }
+                None => w
+                    .metric
+                    .map_or(Value::NotKnown, |m| Value::One(u64::from(m))),
+            };
+            (
+                p,
+                Attrs {
+                    distance: Value::One(u64::from(w.distance)),
+                    metric,
+                },
+            )
+        })
+        .collect();
+    (
+        fib,
+        rsim_guard::Sides {
+            computed,
+            collected: collected_attributes(rows),
+        },
+    )
+}
+
+fn collected_attributes(
+    rows: impl IntoIterator<Item = (Prefix, Option<u64>, Option<u64>)>,
+) -> BTreeMap<Prefix, rsim_guard::Attrs> {
+    use rsim_guard::{Attrs, Value};
     type Values = Vec<(Option<u64>, Option<u64>)>;
     let mut seen: BTreeMap<Prefix, Values> = BTreeMap::new();
     for (p, d, m) in rows {
         seen.entry(p).or_default().push((d, m));
     }
-    let collected = seen
-        .into_iter()
+    seen.into_iter()
         .map(|(p, list)| {
             let attrs = Attrs {
                 distance: Value::of(list.iter().map(|x| x.0)),
@@ -134,11 +182,7 @@ pub fn sides(
             };
             (p, attrs)
         })
-        .collect();
-    rsim_guard::Sides {
-        computed,
-        collected,
-    }
+        .collect()
 }
 
 /// The candidates of the computed route table of a VRF for the IGP view of

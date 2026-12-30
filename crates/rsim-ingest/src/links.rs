@@ -1278,13 +1278,17 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     let mut member_rows = BTreeMap::<End, BTreeMap<Option<End>, Vec<SourceSpan>>>::new();
     let mut vpc_named: BTreeMap<End, (Vec<End>, VpcProof)> = BTreeMap::new();
     // The ports with a neighbour record.
+    let mut neighbour_rows = BTreeMap::<End, Vec<&Neighbour>>::new();
+    let mut uplinks = BTreeSet::new();
     let mut with_rows: BTreeSet<End> = BTreeSet::new();
     for (d, s) in switches {
         let mut rows: BTreeMap<String, Vec<&Neighbour>> = BTreeMap::new();
         for n in &s.neighbours {
             rows.entry(s.port(&n.port)).or_default().push(n);
         }
+        uplinks.extend(s.uplink_records.iter().map(|p| End(d.clone(), s.port(p))));
         for (port, list) in rows {
+            neighbour_rows.insert(End(d.clone(), port.clone()), list.clone());
             let mut router_notes: Vec<String> = Vec::new();
             let mut far: BTreeMap<Option<End>, Vec<SourceSpan>> = BTreeMap::new();
             for n in &list {
@@ -1487,13 +1491,11 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                 Some((Some(back), _)) => back == here,
                 _ => {
                     let s = &switches[&here.0];
-                    let f = &switches[&far.0];
-                    let rows: Vec<&Neighbour> = f
-                        .neighbours
-                        .iter()
-                        .filter(|n| f.port(&n.port) == far.1)
-                        .collect();
-                    s.uplink_records.iter().any(|p| s.port(p) == here.1)
+                    let rows = neighbour_rows
+                        .get(far)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    uplinks.contains(here)
                         && (rows.is_empty()
                             || (s.chassis.is_some() && rows.iter().all(|n| n.chassis == s.chassis)))
                 }
@@ -1608,6 +1610,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     // link with no such port and 2 lowered ports is a link.
     let mut matched: BTreeSet<(End, End)> = BTreeSet::new();
     let mut cable_only: BTreeSet<(End, End)> = BTreeSet::new();
+    // First match in observed order, even when parallel evidence exists.
+    let mut pair_at = BTreeMap::new();
+    for (is_bound, group) in [(false, &links), (true, &bound)] {
+        for (i, (a, b, _)) in group.iter().enumerate() {
+            pair_at
+                .entry(ordered(a.clone(), b.clone()))
+                .or_insert((is_bound, i));
+        }
+    }
+    let observations = ObservationIndex::new(&links, &bound, &[], &vpc_named, &cable_only);
     let mut differ: BTreeSet<End> = BTreeSet::new();
     for c in &cables {
         let [b] = c.far.as_slice() else {
@@ -1615,11 +1627,12 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         };
         let a = &c.here;
         let key = (a.clone(), b.clone());
-        if let Some((_, _, spans)) = links
-            .iter_mut()
-            .chain(bound.iter_mut())
-            .find(|(x, y, _)| (x == a && y == b) || (x == b && y == a))
-        {
+        if let Some(&(is_bound, i)) = pair_at.get(&key) {
+            let spans = if is_bound {
+                &mut bound[i].2
+            } else {
+                &mut links[i].2
+            };
             let row = guard_row(
                 CableStatus::Match,
                 a,
@@ -1645,7 +1658,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             vpc_named: &vpc_named,
             candidates: &candidates,
             with_rows: &with_rows,
-            cable_only: &cable_only,
+            observations: &observations,
         };
         let found: Vec<(&End, &End, Observed)> = [(a, b), (b, a)]
             .into_iter()
@@ -1807,6 +1820,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     // vPC, by the rules of the cable links to 1 far port. Such a cable link
     // is a vPC link only when its 2 far ports are the member ports of 1 vPC
     // on the 2 switches of a pair.
+    // Folding a pair into a vPC changes the link ordinals.
+    let observations = ObservationIndex::new(&links, &bound, &vpc_links, &vpc_named, &cable_only);
+    let mut vpc_at = BTreeMap::new();
+    for (i, (here, ends, _)) in vpc_links.iter().enumerate() {
+        if let [a, b] = ends.as_slice() {
+            vpc_at
+                .entry((here.clone(), ordered(a.clone(), b.clone())))
+                .or_insert(i);
+        }
+    }
     let mut vpc_guarded: BTreeSet<End> = BTreeSet::new();
     let mut cabled_vpc: Vec<(End, Vec<End>, VpcProof)> = Vec::new();
     for c in &cables {
@@ -1814,9 +1837,8 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             continue;
         };
         let a = &c.here;
-        if let Some((_, _, spans)) = vpc_links.iter_mut().find(|(here, ends, _)| {
-            here == a && ends.len() == 2 && ends.contains(x) && ends.contains(y)
-        }) {
+        if let Some(&i) = vpc_at.get(&(a.clone(), ordered(x.clone(), y.clone()))) {
+            let spans = &mut vpc_links[i].2;
             let row = guard_row(CableStatus::Match, a, &c.far, Some(c), &c.far, &spans.all);
             out.cable_guard.push(row);
             for sp in &c.spans {
@@ -1833,7 +1855,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             vpc_named: &vpc_named,
             candidates: &candidates,
             with_rows: &with_rows,
-            cable_only: &cable_only,
+            observations: &observations,
         };
         let found: Vec<(&End, Vec<End>, Observed)> = std::iter::once(a)
             .chain(&c.far)
@@ -2460,13 +2482,20 @@ struct Cabled {
 
 /// Adds a cable link to `list`, or its cable ids and its spans to the same
 /// link of `list`.
-fn add_cabled(list: &mut Vec<Cabled>, mut c: Cabled) {
+fn add_cabled(
+    list: &mut Vec<Cabled>,
+    positions: &mut BTreeMap<(End, Vec<End>), usize>,
+    mut c: Cabled,
+) {
     if let [one] = c.far.as_slice() {
         let (a, b) = ordered(c.here.clone(), one.clone());
         c.here = a;
         c.far = vec![b];
     }
-    match list.iter_mut().find(|x| x.here == c.here && x.far == c.far) {
+    let index = *positions
+        .entry((c.here.clone(), c.far.clone()))
+        .or_insert(list.len());
+    match list.get_mut(index) {
         Some(x) => {
             for id in c.cables {
                 if !x.cables.contains(&id) {
@@ -2490,6 +2519,7 @@ fn add_cabled(list: &mut Vec<Cabled>, mut c: Cabled) {
 /// `Summary::down_ports` gives a `CableDown` row, and the link keeps its
 /// other far end.
 fn cable_links(switches: &BTreeMap<String, Summary>, out: &mut Joined) -> Vec<Cabled> {
+    let mut positions = BTreeMap::new();
     let mut all: Vec<Cabled> = Vec::new();
     for (d, s) in switches {
         for c in &s.cables {
@@ -2526,6 +2556,7 @@ fn cable_links(switches: &BTreeMap<String, Summary>, out: &mut Joined) -> Vec<Ca
             let here = End(d.clone(), c.port.clone());
             add_cabled(
                 &mut all,
+                &mut positions,
                 Cabled {
                     here,
                     far,
@@ -2536,6 +2567,7 @@ fn cable_links(switches: &BTreeMap<String, Summary>, out: &mut Joined) -> Vec<Ca
         }
     }
     let down = |e: &End| switches[&e.0].down_ports.contains(&e.1);
+    positions.clear();
     let mut up: Vec<Cabled> = Vec::new();
     for mut c in all {
         let gone: Vec<End> = if down(&c.here) {
@@ -2549,7 +2581,7 @@ fn cable_links(switches: &BTreeMap<String, Summary>, out: &mut Joined) -> Vec<Ca
             c.far.retain(|e| !gone.contains(e));
         }
         if !c.far.is_empty() {
-            add_cabled(&mut up, c);
+            add_cabled(&mut up, &mut positions, c);
         }
     }
     up
@@ -2591,6 +2623,99 @@ struct Observed {
     text: String,
 }
 
+/// The first observation at either end of each link in source order.
+/// Cable-only links never count as independent neighbour evidence.
+#[derive(Default)]
+struct ObservationIndex {
+    links: BTreeMap<End, usize>,
+    bound: BTreeMap<End, usize>,
+    vpc: BTreeMap<End, usize>,
+    named: BTreeMap<End, End>,
+}
+
+impl ObservationIndex {
+    fn new(
+        links: &[LinkSpans],
+        bound: &[LinkSpans],
+        vpc: &[(End, Vec<End>, VpcProof)],
+        named: &BTreeMap<End, (Vec<End>, VpcProof)>,
+        cable_only: &BTreeSet<(End, End)>,
+    ) -> Self {
+        let mut out = Self::default();
+        for (i, (a, b, _)) in links.iter().enumerate() {
+            if !cable_only.contains(&ordered(a.clone(), b.clone())) {
+                for e in [a, b] {
+                    out.links.entry(e.clone()).or_insert(i);
+                }
+            }
+        }
+        for (i, (a, b, _)) in bound.iter().enumerate() {
+            for e in [a, b] {
+                out.bound.entry(e.clone()).or_insert(i);
+            }
+        }
+        for (i, (here, ends, _)) in vpc.iter().enumerate() {
+            for e in std::iter::once(here).chain(ends) {
+                out.vpc.entry(e.clone()).or_insert(i);
+            }
+        }
+        for (here, (ends, _)) in named {
+            for e in std::iter::once(here).chain(ends) {
+                out.named.entry(e.clone()).or_insert_with(|| here.clone());
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn indexed_observations_keep_the_first_non_cable_evidence_in_both_directions() {
+    // Compare the index with a source-order scan on sparse and dense
+    // fabrics. Ports, including two parallel legs, are separate identities.
+    for width in [1, 15] {
+        let mut links = Vec::new();
+        let mut cable_only = BTreeSet::new();
+        for src in 0..16 {
+            for delta in 1..=width {
+                let dst = (src + delta) % 16;
+                for leg in 0..2 {
+                    let a = End(format!("s{src}"), format!("to-{dst}-{leg}"));
+                    let b = End(format!("s{dst}"), format!("to-{src}-{leg}"));
+                    if (src + dst) % 5 == 0 && leg == 0 {
+                        cable_only.insert(ordered(a.clone(), b.clone()));
+                    }
+                    links.push((
+                        a.clone(),
+                        b.clone(),
+                        vec![SourceSpan::line("observed", links.len() as u32 + 1)],
+                    ));
+                    links.push((
+                        b,
+                        a,
+                        vec![SourceSpan::line("duplicate", links.len() as u32 + 1)],
+                    ));
+                }
+            }
+        }
+        let index = ObservationIndex::new(&links, &[], &[], &BTreeMap::new(), &cable_only);
+        let mut scans = 0;
+        let mut probes = 0;
+        for (a, b, _) in &links {
+            for endpoint in [a, b] {
+                let first = links.iter().position(|(near, far, _)| {
+                    scans += 1;
+                    (endpoint == near || endpoint == far)
+                        && !cable_only.contains(&ordered(near.clone(), far.clone()))
+                });
+                probes += 1;
+                assert_eq!(index.links.get(endpoint).copied(), first);
+            }
+        }
+        assert_eq!(probes, links.len() * 2);
+        assert!(scans > probes * 10);
+    }
+}
+
 /// The sources of the join other than the cables, for the cable guard.
 struct Seen<'a> {
     /// The links of the neighbour records and the links that only the
@@ -2604,8 +2729,7 @@ struct Seen<'a> {
     candidates: &'a BTreeSet<End>,
     /// The ports with a neighbour record.
     with_rows: &'a BTreeSet<End>,
-    /// The 2 ends of each link of `links` that only the cables give.
-    cable_only: &'a BTreeSet<(End, End)>,
+    observations: &'a ObservationIndex,
 }
 
 impl Seen<'_> {
@@ -2633,7 +2757,12 @@ impl Seen<'_> {
                 None
             }
         };
-        if let Some((far, spans)) = self.bound.iter().find_map(other) {
+        if let Some((far, spans)) = self
+            .observations
+            .bound
+            .get(e)
+            .and_then(|&i| other(&self.bound[i]))
+        {
             let text = format!("a binding names {}", end_names(&far));
             return Some(Observed { far, spans, text });
         }
@@ -2645,19 +2774,18 @@ impl Seen<'_> {
             });
         }
         let found = self
+            .observations
             .links
-            .iter()
-            .filter(|(a, b, _)| !self.cable_only.contains(&ordered(a.clone(), b.clone())))
-            .find_map(other)
+            .get(e)
+            .and_then(|&i| other(&self.links[i]))
             .or_else(|| {
-                self.vpc_links
-                    .iter()
-                    .find_map(|(here, ends, spans)| of_vpc(here, ends, spans))
+                let (here, ends, spans) = &self.vpc_links[*self.observations.vpc.get(e)?];
+                of_vpc(here, ends, spans)
             })
             .or_else(|| {
-                self.vpc_named
-                    .iter()
-                    .find_map(|(here, (ends, spans))| of_vpc(here, ends, spans))
+                let here = self.observations.named.get(e)?;
+                let (ends, spans) = self.vpc_named.get(here)?;
+                of_vpc(here, ends, spans)
             })
             .or_else(|| {
                 let (far, spans) = self.named.get(e)?;
@@ -2753,6 +2881,7 @@ fn behind_links(
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> (Vec<(End, End, Vec<SourceSpan>)>, SeenElsewhere) {
     let mut out = Vec::new();
+    let edge = EdgeEvidence::new(switches, cabled);
     let mut elsewhere: SeenElsewhere = BTreeMap::new();
     for (d, s) in switches {
         for (uplink, b) in &s.behind {
@@ -2761,20 +2890,17 @@ fn behind_links(
             let macs: BTreeSet<Mac> = if addrs.is_empty() {
                 declared.clone()
             } else {
-                switches
+                addrs
                     .iter()
-                    .filter(|(x, _)| *x != d)
-                    .flat_map(|(_, xs)| {
-                        xs.arp
-                            .iter()
-                            .filter(|(_, ip, _, _)| addrs.contains(ip))
-                            .map(|(_, _, m, _)| *m)
-                    })
+                    .flat_map(|ip| edge.arp.get(ip).into_iter().flatten())
+                    .filter(|(x, _)| x != d)
+                    .map(|(_, m)| *m)
                     .collect()
             };
-            let found = edge_ports(switches, cabled, d, |m, a| {
-                macs.contains(&m) || a.is_some_and(|a| addrs.contains(&a))
-            });
+            let mut found = BTreeMap::<End, Vec<SourceSpan>>::new();
+            for (_, end, span) in edge.rows(d, &macs, &addrs) {
+                found.entry(end).or_default().push(span);
+            }
             match found.len() {
                 1 => {
                     let (far, mut spans) = found.into_iter().next().expect("1 port");
@@ -2783,7 +2909,7 @@ fn behind_links(
                             spans.push(sp.clone());
                         }
                     }
-                    let seen = edge_rows(switches, cabled, d, |m| declared.contains(&m));
+                    let seen = edge.rows(d, &declared, &BTreeSet::new());
                     for (m, end, span) in seen.into_iter().filter(|(_, e, _)| *e != far) {
                         let End(x, p) = end;
                         add_note(
@@ -2839,62 +2965,68 @@ fn behind_links(
     (out, elsewhere)
 }
 
-/// The edge ports of the devices other than `near` with a sighting or a
-/// MAC table row that `hit` accepts, with the spans of the rows. `hit`
-/// takes the MAC and the address of a sighting, and the MAC of a MAC table
-/// row with no address. A port of `cabled`, the ends of the links that only
-/// the cables give, is no edge port.
-fn edge_ports(
-    switches: &BTreeMap<String, Summary>,
-    cabled: &BTreeSet<End>,
-    near: &str,
-    hit: impl Fn(Mac, Option<IpAddr>) -> bool,
-) -> BTreeMap<End, Vec<SourceSpan>> {
-    let mut found: BTreeMap<End, Vec<SourceSpan>> = BTreeMap::new();
-    for (x, xs) in switches.iter().filter(|(x, _)| *x != near) {
-        for sg in xs.sightings.iter().filter(|sg| sg.edge) {
-            let end = End(x.clone(), xs.port(&sg.port));
-            if hit(sg.mac, sg.address) && !cabled.contains(&end) {
-                found.entry(end).or_default().push(sg.span.clone());
-            }
-        }
-        for ((_, m), (port, span)) in &xs.macs {
-            let edge = matches!(xs.ports.get(port), Some(Some(pv)) if pv.edge);
-            let end = End(x.clone(), port.clone());
-            if edge && hit(*m, None) && !cabled.contains(&end) {
-                found.entry(end).or_default().push(span.clone());
-            }
-        }
-    }
-    found
+/// Ordinals keep the scan order and count a row matched by both address
+/// and MAC once. Independent rows with identical text remain separate.
+#[derive(Default)]
+struct EdgeEvidence {
+    arp: BTreeMap<IpAddr, Vec<(String, Mac)>>,
+    by_mac: BTreeMap<Mac, Vec<usize>>,
+    by_ip: BTreeMap<IpAddr, Vec<usize>>,
+    evidence: Vec<(Mac, End, SourceSpan)>,
 }
-
-/// Each sighting and MAC table row on an edge port of a device other than
-/// `near` whose MAC `hit` accepts, with its MAC, its port and its span. A
-/// port of `cabled` is no edge port.
-fn edge_rows(
-    switches: &BTreeMap<String, Summary>,
-    cabled: &BTreeSet<End>,
-    near: &str,
-    hit: impl Fn(Mac) -> bool,
-) -> Vec<(Mac, End, SourceSpan)> {
-    let mut rows = Vec::new();
-    for (x, xs) in switches.iter().filter(|(x, _)| *x != near) {
-        for sg in xs.sightings.iter().filter(|sg| sg.edge && hit(sg.mac)) {
-            let end = End(x.clone(), xs.port(&sg.port));
-            if !cabled.contains(&end) {
-                rows.push((sg.mac, end, sg.span.clone()));
+impl EdgeEvidence {
+    fn new(switches: &BTreeMap<String, Summary>, cabled: &BTreeSet<End>) -> Self {
+        let mut index = Self::default();
+        if switches.values().all(|s| s.behind.is_empty()) {
+            return index;
+        }
+        for (x, xs) in switches {
+            for (_, ip, m, _) in &xs.arp {
+                index.arp.entry(*ip).or_default().push((x.clone(), *m));
+            }
+            let mut add = |mac: Mac, ip: Option<IpAddr>, port: String, span: &SourceSpan| {
+                let end = End(x.clone(), port);
+                if cabled.contains(&end) {
+                    return;
+                }
+                let i = index.evidence.len();
+                index.by_mac.entry(mac).or_default().push(i);
+                if let Some(ip) = ip {
+                    index.by_ip.entry(ip).or_default().push(i);
+                }
+                index.evidence.push((mac, end, span.clone()));
+            };
+            for sg in xs.sightings.iter().filter(|sg| sg.edge) {
+                add(sg.mac, sg.address, xs.port(&sg.port), &sg.span);
+            }
+            for ((_, mac), (port, span)) in &xs.macs {
+                if matches!(xs.ports.get(port),Some(Some(pv)) if pv.edge) {
+                    add(*mac, None, port.clone(), span);
+                }
             }
         }
-        for ((_, m), (port, span)) in &xs.macs {
-            let edge = matches!(xs.ports.get(port), Some(Some(pv)) if pv.edge);
-            let end = End(x.clone(), port.clone());
-            if edge && hit(*m) && !cabled.contains(&end) {
-                rows.push((*m, end, span.clone()));
-            }
-        }
+        index
     }
-    rows
+
+    fn rows(
+        &self,
+        near: &str,
+        macs: &BTreeSet<Mac>,
+        addresses: &BTreeSet<IpAddr>,
+    ) -> Vec<(Mac, End, SourceSpan)> {
+        let ids: BTreeSet<_> = macs
+            .iter()
+            .filter_map(|m| self.by_mac.get(m))
+            .chain(addresses.iter().filter_map(|ip| self.by_ip.get(ip)))
+            .flatten()
+            .copied()
+            .collect();
+        ids.into_iter()
+            .map(|i| &self.evidence[i])
+            .filter(|(_, end, _)| end.0 != near)
+            .cloned()
+            .collect()
+    }
 }
 
 /// The links of the description rule: a port whose description names one

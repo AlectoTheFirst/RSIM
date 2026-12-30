@@ -82,6 +82,10 @@ impl Store {
                 "a store opened to read is not pruned".into(),
             ));
         };
+        let _prune = self
+            .pruning
+            .try_lock()
+            .map_err(|_| StoreError::Conflict("a prune is in progress".into()))?;
         if !self.has_old_snapshot(cutoff)? {
             return Ok(Pruned::default());
         }

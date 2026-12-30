@@ -210,6 +210,9 @@ impl App {
                 Line::styled(format!(" {scope} "), Style::new().fg(t.parameter)).right_aligned(),
             );
         }
+        if !v.issues.is_empty() {
+            block = block.title_bottom(Line::styled(v.issues.join(". "), Style::new().fg(t.drop)));
+        }
         let inner = block.inner(area);
         block.render(area, buf);
         if let Some(view) = &mut self.topology {
@@ -357,7 +360,11 @@ impl App {
         let right = inner.right() - 1;
         let muted = Style::new().fg(t.ink_muted);
         let head = Style::new().fg(t.ink).add_modifier(Modifier::BOLD);
-        let mut lines: Vec<Vec<(String, Style)>> = Vec::new();
+        let mut lines: Vec<Vec<(String, Style)>> = card
+            .issues
+            .iter()
+            .map(|message| vec![(message.clone(), Style::new().fg(t.drop))])
+            .collect();
         if let Some(facts) = &card.facts {
             let w = facts.iter().map(|(k, _)| width(k)).max().unwrap_or(0);
             for (k, v) in facts {

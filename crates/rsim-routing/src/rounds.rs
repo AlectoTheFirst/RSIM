@@ -103,6 +103,42 @@ pub fn run<S: Clone + Eq + Hash>(
     }
 }
 
+/// Run a transition that consumes observations or a pass-wide budget exactly
+/// once per logical round. Retain the bounded history so a cycle witness never
+/// calls the transition again. Hash collisions still require exact equality.
+pub fn run_recorded<S: Eq + Hash>(start: S, mut step: impl FnMut(&S) -> S) -> Rounds<S> {
+    let mut hashes = vec![hash_of(&start)];
+    let mut states = vec![start];
+    for rounds in 1..=MAX_ROUNDS {
+        let current = &states[rounds - 1];
+        let next = step(current);
+        if next == *current {
+            return Rounds::Converged {
+                state: next,
+                rounds,
+            };
+        }
+        let hash = hash_of(&next);
+        if let Some(first) = hashes
+            .iter()
+            .zip(&states)
+            .position(|(&h, state)| h == hash && *state == next)
+        {
+            return Rounds::Cycle {
+                first,
+                states: states.split_off(first),
+            };
+        }
+        hashes.push(hash);
+        states.push(next);
+    }
+    Rounds::NotSettled {
+        rounds: MAX_ROUNDS,
+        last: states.pop().expect("final round"),
+        prev: states.pop().expect("initial state"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +343,28 @@ mod tests {
                         "pre {pre}, len {len}, max {max}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_rounds_never_replay_observations_or_charge_the_budget_twice() {
+        for transient in 0..=3 {
+            for period in [1, 2, 3, 4, 64, 65] {
+                let expected = |s: u32| {
+                    if s + 1 == transient + period {
+                        transient
+                    } else {
+                        s + 1
+                    }
+                };
+                let mut observations = 0..(transient + period).min(MAX_ROUNDS as u32);
+                let actual = run_recorded(0, |s| {
+                    assert_eq!(observations.next(), Some(*s));
+                    expected(*s)
+                });
+                assert_eq!(actual, model(0, MAX_ROUNDS, expected));
+                assert!(observations.next().is_none());
             }
         }
     }

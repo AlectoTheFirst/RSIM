@@ -96,6 +96,10 @@ pub enum ReasonCode {
     /// The branch used more steps than the budget of the query. The
     /// executor reports this; it is not a verdict on the packets.
     StepBudget,
+    /// Routing exhausted a deterministic work or storage limit.
+    RoutingBudget,
+    /// The routing calculation failed an internal consistency check.
+    RoutingInternal,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

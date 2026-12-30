@@ -38,7 +38,7 @@ A live refresh keeps the open trace on its original snapshot. Select Run on late
 | `build failed` | Live mode, and the newest snapshot of the store does not build |
 | `HEAD not read` | Live mode, and the server cannot read the `HEAD` of the store |
 
-The server holds the current and previous snapshots. When it drops a pinned snapshot, the browser returns to Live mode.
+The server holds the current and previous snapshots. When it drops a pinned snapshot, the browser reports the expiry and returns to Live mode. A live table read starts again from the first page when its snapshot changes. An expired evidence or comparison request reports the problem so you can select a new snapshot.
 
 The browser checks for updates every 30 seconds. It checks every 2 seconds during a build and for 60 seconds after Collect now. A hidden tab pauses these checks and refreshes when it becomes visible.
 
@@ -56,6 +56,8 @@ Results show flag names. Optional flags can be present or absent in any combinat
 
 The step panel shows which packets matched a branch under Matched packets. The Rewrite column shows changes to packet headers.
 
+For an unknown step, inspect the reason code and detail. For example, `routing_budget` identifies [a calculation limit](/RSIM/rsim/assumptions/). The detail names the affected routing calculation. If source lines are unavailable, the panel keeps the reference and reports the failed read.
+
 ## Set traces
 
 The headline reports the engine's outcome for the query. Select Packet sets to see the engine summary, filter by outcome and inspect the original packets. A partial path listing may cover only some of those packets.
@@ -68,6 +70,10 @@ The reply summary applies to the selected forward path. Select it to see the rep
 
 A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic. A firewall can permit a packet even when the router lacks a neighbour entry for the next hop. The delivery outcome then remains unknown. A client with unresolved placement can stop at ingress before any policy runs. Expand Reasons by path in the packet sets panel to see the evidence for the listed paths in that direction.
 
+## Guardrail suites
+
+In What-If, select the suites under Evaluated against or choose All suites. Impact runs only when the catalog is available and the selection is valid. If the catalog request fails, Retry keeps your selection. Remove or replace any unavailable suites before running impact.
+
 ## Query timing
 
 The round trip in milliseconds measures how long the browser waited for the query. The server reports engine time or a cache hit when available. The step panel shows [simulated network delay](/RSIM/rsim/cli/#simulated-delay) in nanoseconds. “At least 0 ns” means that rsim lacks enough data to calculate the delay.
@@ -75,6 +81,8 @@ The round trip in milliseconds measures how long the browser waited for the quer
 ## Topology layers
 
 On a large network, start with Show in topology from a trace or select one device in the Device field. The map can display up to 300 devices. A path view includes neighbours when they fit. Use Focus path to fit the selected route and Fit the map to return to the wider view.
+
+The physical map can appear before device facts, endpoints or routing layers arrive. A message identifies missing access or a failed read. When more than 300 outside neighbours connect to the displayed devices, use Previous neighbours and Next neighbours to inspect each group. The counts show how many neighbours and links are visible.
 
 ### Inspect a switch
 
@@ -108,7 +116,7 @@ Select a device or point to its card to highlight its lines. Underlay lines keep
 
 Use the BGP and OSPF filters when both protocols are present. For BGP, choose a Family to restrict sessions to one address family. Open Sessions in the device panel for the peer, protocol, addresses or OSPF interfaces and state.
 
-A BGP session must report `up`. An OSPF adjacency counts as up when both sides report `FULL` or both report `2WAY/DROTHER` on a broadcast segment.
+A BGP session must report `up`. An OSPF adjacency counts as up when both sides report `FULL` or both report `2WAY/DROTHER` on a broadcast segment. If one side reports `FULL` and the other reports `2WAY/DROTHER`, the map marks the pair down and shows both states.
 
 | Line state | Condition | Appearance |
 |---|---|---|

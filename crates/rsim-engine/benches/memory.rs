@@ -47,8 +47,39 @@ fn measure(name: &str, make: impl FnOnce() -> TwinBuilder) {
     drop(twin);
 }
 
+fn held_predicates() {
+    let base = mini_enterprise(MiniOpts::default()).build().unwrap();
+    for changed in [false, true] {
+        for trial in 0..6 {
+            for held in [trial % 2 == 0, trial % 2 != 0] {
+                let before = LIVE.load(Ordering::Relaxed);
+                let mut builder = mini_enterprise(MiniOpts {
+                    unhandled_policy_rule: changed,
+                    ..Default::default()
+                });
+                if held {
+                    builder.share_twin(&base);
+                } else {
+                    builder.share(base.shared_functions());
+                }
+                let twin = builder.build().unwrap();
+                let bytes = LIVE.load(Ordering::Relaxed) - before;
+                let shared = std::sync::Arc::ptr_eq(twin.set_base(), base.set_base());
+                assert_eq!(shared, held && !changed);
+                println!(
+                    "trial {trial} changed {changed} held {held} shared {shared} nodes {} incremental heap bytes {bytes}",
+                    twin.set_base().node_count()
+                );
+            }
+        }
+    }
+}
+
 fn main() {
-    // `cargo bench` passes `--bench`; there are no options to parse.
+    if std::env::var_os("RSIM_HELD_PREDICATES").is_some() {
+        held_predicates();
+        return;
+    }
     println!("live heap bytes after the twin build, counted by the global allocator");
     measure("mini-enterprise (3 devices)", || {
         mini_enterprise(MiniOpts::default())

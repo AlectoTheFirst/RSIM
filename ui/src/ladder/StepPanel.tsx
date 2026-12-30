@@ -27,7 +27,7 @@ export interface StepActions {
   copyExplain: (row: StepRow) => void;
   copyUrl: (row: StepRow) => void;
   /** The masked lines of a span; absent for a twin with no source text. */
-  sourceLines?: (span: Span) => Promise<SourceText>;
+  sourceLines?: (span: Span, signal?: AbortSignal) => Promise<SourceText>;
 }
 
 /** A value: plain if the twin knows it, else with the hatch and no colour. */
@@ -84,8 +84,7 @@ function CodeLines(props: { t: SourceText; mark: [number, number] | null }) {
  * The source spans of the row by file: the lines of the open span, first
  * the smallest span that holds the most specific span, with the lines of
  * the most specific span marked, and the other spans as buttons that open
- * their lines. A row span, a span whose lines the API refuses, or a twin
- * with no source text, shows the label only.
+ * their lines. A refusal keeps the label with a visible error.
  */
 function SourceLines(props: { steps: readonly TraceStep[]; load: StepActions["sourceLines"] }) {
   const { load } = props;
@@ -99,20 +98,35 @@ function SourceLines(props: { steps: readonly TraceStep[]; load: StepActions["so
   }
   const [open, setOpen] = useState<string | null>(openSpan(sources)?.key ?? null);
   const [text, setText] = useState<Record<string, SourceText | null>>({});
+  const [unavailable, setUnavailable] = useState<Record<string, string>>({});
   const asked = useRef(new Set<string>());
+  useEffect(() => {
+    setText({});
+    setUnavailable({});
+    asked.current = new Set();
+  }, [load]);
   useEffect(() => {
     const s = sources.find((e) => e.key === open);
     if (!load || !s || asked.current.has(s.key)) return;
-    asked.current.add(s.key);
-    load(s.span).then(
-      (t) => setText((m) => ({ ...m, [s.key]: t })),
-      () => setText((m) => ({ ...m, [s.key]: null })),
+    const controller = new AbortController();
+    const { signal } = controller;
+    load(s.span, signal).then(
+      (t) => {
+        if (signal.aborted) return;
+        asked.current.add(s.key);
+        setText((m) => ({ ...m, [s.key]: t }));
+      },
+      (e: unknown) => {
+        if (!signal.aborted) setUnavailable((m) => ({ ...m, [s.key]: e instanceof Error ? e.message : String(e) }));
+      },
     );
+    return () => controller.abort();
   }, [open, load]);
   if (sources.length === 0) return null;
   return (
     <section class="step-part">
       <h3 class="t-section">Source</h3>
+      {open && !text[open] && unavailable[open] && <span role="alert">Source unavailable. {unavailable[open]}</span>}
       {files.map(([file, spans]) => (
         <>
           <span class="t-value muted file">{file}</span>
@@ -207,6 +221,7 @@ export function StepPanel(props: {
       returnFocus={props.returnFocus}
     >
       <p class="t-body step-reason">{last.reason.detail}</p>
+      {last.outcome.kind === "unknown" && <span class="t-value muted">Reason code {last.reason.code}</span>}
       {matches.length ? (
         <section class="step-part">
           <h3 class="t-section">Matched packets</h3>

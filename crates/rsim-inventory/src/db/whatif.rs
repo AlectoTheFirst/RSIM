@@ -49,8 +49,12 @@ pub struct ScenarioRow {
 }
 
 fn scenario_columns() -> String {
+    projected_columns("body")
+}
+
+fn projected_columns(body: &str) -> String {
     format!(
-        "name, origin, owner_user_id, owner_session, description, suites, body, source_slug, \
+        "name, origin, owner_user_id, owner_session, description, suites, {body}, source_slug, \
          source_path, source_ref, source_sha, pr_number, pr_url, sync_error, {}, {}, updated_by",
         time("expires_at"),
         time("updated_at")
@@ -77,6 +81,33 @@ fn scenario_row(r: &Row) -> ScenarioRow {
         updated_at: r.get(15),
         updated_by: r.get(16),
     }
+}
+
+/// A short-lived precondition. Reading a draft extends only its deadline,
+/// so a legitimate read does not invalidate a concurrent edit.
+pub struct ScenarioSnapshot {
+    name: String,
+    version: Option<(String, String)>,
+    pub row: Option<ScenarioRow>,
+}
+
+/// A validated edit of an immutable scenario snapshot.
+pub struct ScenarioPublication<'a> {
+    pub previous: &'a ScenarioSnapshot,
+    pub destination: &'a str,
+    pub actor: &'a str,
+    pub access: Option<(i64, Option<i64>)>,
+    pub scope: &'a NewScenario,
+    pub write: &'a ScenarioWrite,
+}
+
+/// Result of the final precondition checks.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Publication {
+    Published(String),
+    Stale,
+    DraftLimit,
+    Forbidden,
 }
 
 /// The content of a scenario write.
@@ -305,6 +336,24 @@ fn sealed(bytes: Option<Vec<u8>>, key_id: Option<String>) -> Option<Sealed> {
     })
 }
 
+/// The owner exists before the first draft. Locking this stable row also
+/// serializes a count of zero across independent database connections.
+async fn draft_slot(tx: &Transaction<'_>, owner: Option<i64>) -> Result<bool> {
+    let Some(owner) = owner else { return Ok(true) };
+    tx.query_opt("SELECT id FROM users WHERE id=$1 FOR UPDATE", &[&owner])
+        .await?
+        .ok_or_else(|| Error::NotFound("no draft owner".into()))?;
+    let count: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM scenarios WHERE owner_user_id=$1 AND origin='draft'
+         AND expires_at > clock_timestamp()",
+            &[&owner],
+        )
+        .await?
+        .get(0);
+    Ok(count < MAX_DRAFTS_PER_USER)
+}
+
 impl Db {
     /// The scenarios of the origins `origins`, or of each origin with an
     /// empty list, in name order. A draft whose time has passed is not
@@ -328,21 +377,85 @@ impl Db {
         Ok(rows.iter().map(scenario_row).collect())
     }
 
-    /// The scenario `name`, or `None`. A draft whose time has passed is
-    /// `None`. A read of a draft sets its time again.
+    /// One passive query for the heads of a user's live drafts, or the
+    /// shared scenarios. Neither the old revisions nor their unused layers
+    /// cross the database connection.
+    pub async fn scenario_heads(&self, owner: Option<i64>) -> Result<Vec<(ScenarioRow, i32)>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let body = "jsonb_build_object(
+            'rsim_scenario', body->'rsim_scenario', 'name', body->'name',
+            'description', body->'description', 'suites', COALESCE(body->'suites','[]'::jsonb),
+            'pool', COALESCE((SELECT jsonb_object_agg(k, body->'pool'->k)
+                FROM (SELECT DISTINCT e->>'key' AS k FROM jsonb_array_elements(
+                    body->'revisions'->(-1)->'layers') AS e) AS keys), '{}'::jsonb),
+            'revisions', jsonb_build_array(body->'revisions'->(-1)))";
+        let columns = projected_columns(body);
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {columns}, jsonb_array_length(body->'revisions') FROM scenarios
+             WHERE (($1::bigint IS NULL AND origin <> 'draft')
+                OR (origin = 'draft' AND owner_user_id = $1 AND expires_at > now()))
+             ORDER BY name"
+                ),
+                &[&owner],
+            )
+            .await?;
+        rows.iter()
+            .map(|r| Ok((scenario_row(r), r.try_get(17)?)))
+            .collect()
+    }
+
+    /// Passive shared lookup. An explicit private read can renew only
+    /// the named user's unexpired draft.
+    pub async fn scenario_for(
+        &self,
+        name: &str,
+        owner: Option<i64>,
+    ) -> Result<Option<ScenarioRow>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let columns = scenario_columns();
+        let row = if let Some(user) = owner {
+            client
+                .query_opt(
+                    &format!(
+                "UPDATE scenarios SET expires_at = clock_timestamp() + interval '{DRAFT_LIFE}'
+                 WHERE name = $1 AND origin = 'draft' AND owner_user_id = $2
+                   AND expires_at > clock_timestamp() RETURNING {columns}"),
+                    &[&name, &user],
+                )
+                .await?
+        } else {
+            client
+                .query_opt(
+                    &format!(
+                        "SELECT {columns} FROM scenarios WHERE name = $1 AND origin <> 'draft'
+                 AND (expires_at IS NULL OR expires_at > now())"
+                    ),
+                    &[&name],
+                )
+                .await?
+        };
+        Ok(row.as_ref().map(scenario_row))
+    }
+
+    /// Unscoped inventory read. Service callers use `scenario_for`.
     pub async fn get_scenario(&self, name: &str) -> Result<Option<ScenarioRow>> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
+        let columns = scenario_columns();
         let row = client
             .query_opt(
                 &format!(
-                    "UPDATE scenarios
-                     SET expires_at = CASE WHEN origin = 'draft'
-                                           THEN now() + interval '{DRAFT_LIFE}'
-                                           ELSE expires_at END
-                     WHERE name = $1 AND (expires_at IS NULL OR expires_at > now())
-                     RETURNING {}",
-                    scenario_columns()
+                    "WITH renewed AS (
+                UPDATE scenarios SET expires_at = clock_timestamp() + interval '{DRAFT_LIFE}'
+                WHERE name = $1 AND origin = 'draft' AND expires_at > clock_timestamp()
+                RETURNING {columns})
+             SELECT * FROM renewed UNION ALL
+             SELECT {columns} FROM scenarios WHERE name = $1 AND origin <> 'draft'
+                AND (expires_at IS NULL OR expires_at > now())"
                 ),
                 &[&name],
             )
@@ -350,6 +463,145 @@ impl Db {
         Ok(row.as_ref().map(scenario_row))
     }
 
+    /// Capture without renewal, locks or a transaction during validation.
+    pub async fn scenario_snapshot(&self, name: &str) -> Result<ScenarioSnapshot> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let row = client
+            .query_opt(
+                &format!(
+                    "SELECT {}, created_at::text, updated_at::text FROM scenarios
+             WHERE name = $1 AND (expires_at IS NULL OR expires_at > now())",
+                    scenario_columns()
+                ),
+                &[&name],
+            )
+            .await?;
+        Ok(ScenarioSnapshot {
+            name: name.into(),
+            version: row.as_ref().map(|r| (r.get(17), r.get(18))),
+            row: row.as_ref().map(scenario_row),
+        })
+    }
+
+    /// Commit only the validated source. The unique constraint arbitrates
+    /// simultaneous attempts to claim a free destination.
+    pub async fn publish_scenario(&self, p: ScenarioPublication<'_>) -> Result<Publication> {
+        let ScenarioPublication {
+            previous,
+            destination: to,
+            actor,
+            access,
+            scope,
+            write: w,
+        } = p;
+        let from = &previous.name;
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        check_schema(&tx).await?;
+        let draft = scope.origin == "draft";
+        if draft && to != from || !matches!(scope.origin.as_str(), "draft" | "workspace") {
+            return Ok(Publication::Forbidden);
+        }
+        let new = previous.row.is_none();
+        if new && draft && !draft_slot(&tx, scope.owner_user_id).await? {
+            return Ok(Publication::DraftLimit);
+        }
+        if let Some((user, token)) = access {
+            let required = if draft {
+                super::SCOPE_WHATIF_READ
+            } else {
+                super::SCOPE_WHATIF_WRITE
+            };
+            if (draft && scope.owner_user_id != Some(user))
+                || !super::auth::can_publish(&tx, user, token, actor, required).await?
+            {
+                return Ok(Publication::Forbidden);
+            }
+        }
+        if new || to != from {
+            tx.execute(
+                "DELETE FROM scenarios WHERE name = $1 AND expires_at <= clock_timestamp()",
+                &[&to],
+            )
+            .await?;
+        }
+        let updated = time("updated_at");
+        let timestamp: String = if let (Some(row), Some((created, modified))) =
+            (&previous.row, &previous.version)
+        {
+            if row.origin != scope.origin
+                || row.owner_user_id != scope.owner_user_id
+                || row.owner_session != scope.owner_session
+            {
+                return Ok(Publication::Forbidden);
+            }
+            let Some(changed) = tx
+                .query_opt(
+                    &format!(
+                "UPDATE scenarios SET name=$2,body=$3,description=$4,suites=$5,updated_by=$6,
+                    updated_at=clock_timestamp(),expires_at=CASE WHEN origin='draft'
+                    THEN clock_timestamp()+interval '{DRAFT_LIFE}' ELSE expires_at END
+                WHERE name=$1 AND origin=$7 AND owner_user_id IS NOT DISTINCT FROM $8
+                    AND owner_session IS NOT DISTINCT FROM $9 AND body=$10
+                    AND created_at::text=$11 AND updated_at::text=$12
+                    AND (expires_at IS NULL OR expires_at>clock_timestamp())
+                RETURNING {updated}"),
+                    &[
+                        from,
+                        &to,
+                        &w.body,
+                        &w.description,
+                        &w.suites,
+                        &actor,
+                        &row.origin,
+                        &row.owner_user_id,
+                        &row.owner_session,
+                        &row.body,
+                        created,
+                        modified,
+                    ],
+                )
+                .await?
+            else {
+                return Ok(Publication::Stale);
+            };
+            changed.get(0)
+        } else if new && previous.version.is_none() && from == to {
+            tx.query_one(&format!(
+                "INSERT INTO scenarios (name,origin,owner_user_id,owner_session,description,suites,body,updated_by,expires_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $2='draft'
+                    THEN clock_timestamp()+interval '{DRAFT_LIFE}' END) RETURNING {updated}"),
+                &[&to,&scope.origin,&scope.owner_user_id,&scope.owner_session,&w.description,&w.suites,&w.body,&actor]).await?.get(0)
+        } else {
+            return Ok(Publication::Stale);
+        };
+        if !draft {
+            let mut before = previous.row.as_ref().map(|r| audit_value(&r.body));
+            if to != from {
+                audit(&tx, actor, "scenario", from, "delete", before.take(), None).await?;
+            }
+            let action = if before.is_some() { "update" } else { "create" };
+            audit(
+                &tx,
+                actor,
+                "scenario",
+                to,
+                action,
+                before,
+                Some(audit_value(&w.body)),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Publication::Published(timestamp))
+    }
+
+    /// A short, serialized read-modify-write for inventory clients. Never
+    /// build a model here. Use `scenario_snapshot` and `publish_scenario`
+    /// for validation outside the transaction.
+    ///
     /// Runs `change` on the scenario `name` in one transaction that holds
     /// the lock of its row, and writes the scenario that it gives. A new
     /// scenario gets the origin and the owner of `new`, and a new draft
@@ -406,6 +658,9 @@ impl Db {
                 origin.clone()
             }
             None => {
+                if new.origin == "draft" && !draft_slot(&tx, new.owner_user_id).await? {
+                    return Err(Error::Conflict("draft limit reached".into()).into());
+                }
                 // A draft whose time has passed keeps its row until the prune.
                 tx.execute(
                     "DELETE FROM scenarios WHERE name = $1 AND expires_at <= now()",
@@ -448,8 +703,28 @@ impl Db {
         Ok(value)
     }
 
+    /// Removes a workspace scenario, or a live draft of this owner.
+    pub async fn delete_scenario_for(
+        &self,
+        name: &str,
+        actor: &str,
+        owner: Option<i64>,
+    ) -> Result<bool> {
+        self.remove_scenario(name, actor, owner, true).await
+    }
+
     /// Removes the scenario `name`. False if there is no such scenario.
     pub async fn delete_scenario(&self, name: &str, actor: &str) -> Result<bool> {
+        self.remove_scenario(name, actor, None, false).await
+    }
+
+    async fn remove_scenario(
+        &self,
+        name: &str,
+        actor: &str,
+        owner: Option<i64>,
+        scoped: bool,
+    ) -> Result<bool> {
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await?;
@@ -458,8 +733,10 @@ impl Db {
             .query_opt(
                 "DELETE FROM scenarios
                  WHERE name = $1 AND (expires_at IS NULL OR expires_at > now())
+                 AND (NOT $2 OR ($3::bigint IS NULL AND origin='workspace')
+                     OR (origin='draft' AND owner_user_id=$3))
                  RETURNING origin, body",
-                &[&name],
+                &[&name, &scoped, &owner],
             )
             .await?
         else {
@@ -693,10 +970,8 @@ impl Db {
         Ok(true)
     }
 
-    /// Runs `change` on the scenario `meta.name` of a Git source in one
-    /// transaction that holds the lock of its row, and writes the scenario
-    /// that it gives with the origin and the source of `meta`. `Conflict`
-    /// if the name has a scenario of another origin or of another source.
+    /// Build a Git revision without holding a connection, then publish
+    /// only against the captured row. Refuse changes of origin or source.
     /// A change that gives `None` writes nothing.
     pub async fn sync_scenario<T, E: From<Error>>(
         &self,
@@ -709,6 +984,21 @@ impl Db {
         if !matches!(meta.origin.as_str(), "github_branch" | "github_pr") {
             return Err(Error::Invalid(format!("the origin {} has no source", meta.origin)).into());
         }
+        let captured = self.scenario_snapshot(&meta.name).await?;
+        let old = captured.row;
+        if let Some(o) = &old
+            && (o.origin != meta.origin || o.source_slug.as_deref() != Some(&meta.source_slug))
+        {
+            return Err(Error::Conflict(format!(
+                "the scenario {} exists with the origin {}",
+                meta.name, o.origin
+            ))
+            .into());
+        }
+        let (write, value) = change(old.clone())?;
+        let Some(w) = write else {
+            return Ok(value);
+        };
         let mut slot = self.client.lock().await;
         let client = self.client(&mut slot).await?;
         let tx = client.transaction().await.map_err(Error::from)?;
@@ -719,7 +1009,7 @@ impl Db {
         )
         .await
         .map_err(Error::from)?;
-        let old = tx
+        let current = tx
             .query_opt(
                 &format!(
                     "SELECT {} FROM scenarios WHERE name = $1 FOR UPDATE",
@@ -731,20 +1021,14 @@ impl Db {
             .map_err(Error::from)?
             .as_ref()
             .map(scenario_row);
-        if let Some(o) = &old
-            && (o.origin != meta.origin || o.source_slug.as_deref() != Some(&meta.source_slug))
-        {
+        if current != old {
             return Err(Error::Conflict(format!(
-                "the scenario {} exists with the origin {}",
-                meta.name, o.origin
+                "the scenario {} changed during synchronization",
+                meta.name
             ))
             .into());
         }
-        let (write, value) = change(old)?;
-        let Some(w) = write else {
-            return Ok(value);
-        };
-        tx.execute(
+        let count = tx.execute(
             "INSERT INTO scenarios (name, origin, description, suites, body, source_slug,
                  source_path, source_ref, source_sha, pr_number, pr_url, sync_error, updated_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -754,7 +1038,7 @@ impl Db {
                  source_ref = EXCLUDED.source_ref, source_sha = EXCLUDED.source_sha,
                  pr_number = EXCLUDED.pr_number, pr_url = EXCLUDED.pr_url,
                  sync_error = EXCLUDED.sync_error, updated_by = EXCLUDED.updated_by,
-                 updated_at = now()",
+                 updated_at = now() WHERE $14 AND scenarios.origin=EXCLUDED.origin AND scenarios.source_slug=EXCLUDED.source_slug",
             &[
                 &meta.name,
                 &meta.origin,
@@ -769,10 +1053,16 @@ impl Db {
                 &meta.pr_url,
                 &w.sync_error,
                 &actor,
+                &old.is_some(),
             ],
         )
         .await
         .map_err(Error::from)?;
+        if count != 1 {
+            return Err(
+                Error::Conflict(format!("the scenario {} already exists", meta.name)).into(),
+            );
+        }
         tx.commit().await.map_err(Error::from)?;
         Ok(value)
     }

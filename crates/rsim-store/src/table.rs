@@ -54,7 +54,7 @@ pub struct OlderSchema {
 }
 
 /// The value of a cell.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Cell {
     Null,
     Str(String),
@@ -410,6 +410,16 @@ impl TableSchema {
         &self,
         parts: impl Iterator<Item = (&'a str, &'a str, &'a [Row])> + Clone,
     ) -> Result<RecordBatch, StoreError> {
+        self.batch_at(parts, 0)
+    }
+
+    /// The index counts from the beginning of each source section, even
+    /// when a large section spans multiple record batches.
+    pub(crate) fn batch_at<'a>(
+        &self,
+        parts: impl Iterator<Item = (&'a str, &'a str, &'a [Row])> + Clone,
+        offset: u64,
+    ) -> Result<RecordBatch, StoreError> {
         let n: usize = parts.clone().map(|p| p.2.len()).sum();
         let mut device = StringBuilder::new();
         let mut blob = StringBuilder::new();
@@ -418,7 +428,7 @@ impl TableSchema {
             for i in 0..rows.len() {
                 device.append_value(d);
                 blob.append_value(b);
-                index.append_value(i as u64);
+                index.append_value(offset + i as u64);
             }
         }
         let mut cols: Vec<ArrayRef> = vec![

@@ -499,3 +499,68 @@ fn the_map_of_a_group_member_marks_only_its_raw_path() {
     assert!(paths.contains(&link("leaf1", "spine2", LinkKind::Path)));
     assert!(!paths.contains(&link("leaf1", "spine1", LinkKind::Path)));
 }
+
+#[test]
+fn changing_device_discards_old_facts_and_reports_partial_interfaces() {
+    use rsim_tui::app::{Done, run};
+    let (mut a, api) = after(false, "topology");
+    press_run(&mut a, &api, KeyCode::Down);
+    let late = a.tick(Duration::from_millis(250));
+    assert_eq!(late.len(), 2);
+    press_run(&mut a, &api, KeyCode::Down);
+    assert!(a.topology.as_ref().unwrap().card.is_none());
+    let jobs = a.tick(Duration::from_millis(250));
+    assert_eq!(jobs.len(), 2);
+    for job in jobs {
+        let partial = matches!(&job, Job::Json { path, .. } if path.contains("/interfaces/"));
+        let mut response = run(&api, job);
+        if partial && let Done::Json { result: Ok(v), .. } = &mut response {
+            v["total"] = json!(101);
+            v["next_cursor"] = json!("next");
+        }
+        a.done(response);
+    }
+    let current = a.topology.as_ref().unwrap().card.clone().unwrap();
+    assert_eq!(current.device, "spine2");
+    assert!(current.facts.is_some());
+    assert!(current.issues[0].contains("of 101 rows"));
+    for job in late {
+        a.done(run(&api, job));
+    }
+    assert_eq!(a.topology.as_ref().unwrap().card.as_ref(), Some(&current));
+}
+
+#[test]
+fn an_optional_topology_failure_is_visible_and_a_late_one_is_ignored() {
+    use rsim_tui::app::Done;
+    let (mut a, api) = started(false);
+    let first = a.command("topology");
+    let next = a.command("topology");
+    for job in next {
+        if let Job::Json { id, path, .. } = &job
+            && path.contains("/devices/")
+        {
+            a.done(Done::Json {
+                id: *id,
+                result: Err(rsim_tui::client::ApiError::Failed("refused".into())),
+            });
+        } else {
+            run(&mut a, &api, vec![job]);
+        }
+    }
+    for job in first {
+        let Job::Json { id, .. } = job else {
+            panic!("expected topology")
+        };
+        a.done(Done::Json {
+            id,
+            result: Err(rsim_tui::client::ApiError::Failed("late".into())),
+        });
+    }
+    let view = a.topology.as_ref().unwrap();
+    assert!(view.layout.is_some());
+    assert_eq!(view.issues.len(), 1);
+    assert!(view.issues[0].contains("Hosts unavailable"));
+    assert!(view.issues[0].contains("refused"));
+    assert!(a.error.is_none());
+}

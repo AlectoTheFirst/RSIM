@@ -65,6 +65,23 @@ fn redirect_selects_the_full_answer_and_drawing_without_changing_the_query_id() 
         let full = get(&s, &format!("{plain}?form=full"));
         assert_eq!(both, json(&full));
         assert_ne!(combined.header("etag"), full.header("etag"));
+        let against = "builtin.leaf-spine";
+        let views = post(&format!("?form=full&drawing=true&against={against}"));
+        let mut all = json(&get(&s, &views));
+        assert_eq!(
+            all.as_object_mut().unwrap().remove("comparison").unwrap(),
+            json(&get(&s, &format!("{plain}/diff?against={against}")))
+        );
+        assert_eq!(all, json(&combined));
+        let compact = get(&s, &post("?form=full&compact=true"));
+        assert_ne!(compact.header("etag"), full.header("etag"));
+        let compact = json(&compact);
+        assert_eq!(compact["kind"], "compact_trace");
+        let mut full_result = compact["result"].clone();
+        let mut ids = compact["trace"]["branches"].as_array().unwrap().iter();
+        expand_trace(&mut full_result["answer"], &compact["trace"], &mut ids);
+        assert!(ids.next().is_none());
+        assert_eq!(full_result, json(&full));
         let mut again = request(&url);
         again.headers.insert(
             "if-none-match".into(),
@@ -126,4 +143,52 @@ fn one_neighbourhood_matches_the_induced_graph_including_cross_links() {
     );
     let bad = request(&format!("{root}&around=missing&around=leaf2"));
     assert_eq!(handle(&s, &bad).status, 422);
+}
+
+fn expand_trace(answer: &mut Value, trace: &Value, rows: &mut std::slice::Iter<'_, Value>) {
+    for branch in answer["branches"].as_array_mut().unwrap() {
+        assert_eq!(branch["steps"], json!([]));
+        for id in rows.next().unwrap().as_array().unwrap() {
+            let mut step = trace["steps"][id.as_u64().unwrap() as usize].clone();
+            for field in ["input", "output"] {
+                step[field] = trace["packets"][step[field].as_u64().unwrap() as usize].clone();
+            }
+            for source in step["provenance"].as_array_mut().unwrap() {
+                *source = trace["sources"][source.as_u64().unwrap() as usize].clone();
+            }
+            branch["steps"].as_array_mut().unwrap().push(step);
+        }
+    }
+    for reply in answer["replies"].as_array_mut().unwrap() {
+        if !reply["answer"].is_null() {
+            expand_trace(&mut reply["answer"], trace, rows);
+        }
+    }
+}
+
+#[test]
+fn hidden_exact_matches_cannot_change_visible_search_results_or_validate_a_cache() {
+    let s = state();
+    let user = Principal {
+        user_id: 1,
+        name: "tables".into(),
+        auth_source: rsim_inventory::AuthSource::Local,
+        tiers: vec![],
+        scopes: vec!["rsim.twin.tables".into()],
+        allowed_tables: Some(vec!["functions".into()]),
+        via: rsim_inventory::Via::Session,
+    };
+    let mut r = request("/v1/twins/builtin.leaf-spine/search?q=eth9");
+    let full = get(&s, "/v1/twins/builtin.leaf-spine/search?q=eth9");
+    assert_eq!(json(&full)["groups"].as_array().unwrap().len(), 2);
+    r.headers
+        .insert("if-none-match".into(), full.header("etag").unwrap().into());
+    let parts: Vec<_> = r.path.trim_start_matches('/').split('/').collect();
+    let response = route(&s, &r, &parts, Some(&user)).unwrap();
+    assert_eq!(response.status, 200);
+    assert!(response.header("etag").is_none());
+    let groups = json(&response)["groups"].clone();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["table"], "functions");
+    assert!(!groups[0]["rows"].as_array().unwrap().is_empty());
 }

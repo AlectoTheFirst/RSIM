@@ -2,9 +2,10 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,8 +94,8 @@ fn main() -> ExitCode {
 /// Starts the threads of the requests and runs the event loop on the
 /// terminal.
 fn run(app: &mut App, api: Api) -> std::io::Result<()> {
-    let (job_tx, job_rx) = mpsc::channel::<Job>();
-    let (done_tx, done_rx) = mpsc::channel::<Done>();
+    let (job_tx, job_rx) = mpsc::sync_channel::<Job>(WORKERS);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Done>(WORKERS);
     let job_rx = Arc::new(Mutex::new(job_rx));
     for _ in 0..WORKERS {
         let (rx, tx, api) = (Arc::clone(&job_rx), done_tx.clone(), api.clone());
@@ -121,20 +122,46 @@ fn run(app: &mut App, api: Api) -> std::io::Result<()> {
     out
 }
 
+// A path map can ask for one neighbourhood per drawn device.
+const QUEUE_LIMIT: usize = rsim_tui::topology::MAX_DRAWN + 32;
+
+#[derive(Default)]
+struct Requests {
+    queued: VecDeque<Job>,
+    running: usize,
+}
+
+impl Requests {
+    fn dispatch(&mut self, app: &mut App, jobs: &SyncSender<Job>) -> std::io::Result<()> {
+        self.queued.retain(|job| app.keep_job(job));
+        while self.queued.len() > QUEUE_LIMIT {
+            if let Some(job) = self.queued.pop_back() {
+                app.refuse_job(&job);
+            }
+        }
+        while self.running < WORKERS {
+            let Some(job) = self.queued.pop_front() else {
+                break;
+            };
+            jobs.send(job)
+                .map_err(|_| std::io::Error::other("The request workers stopped."))?;
+            self.running += 1;
+        }
+        Ok(())
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    jobs: &Sender<Job>,
+    jobs: &SyncSender<Job>,
     done: &Receiver<Done>,
 ) -> std::io::Result<()> {
-    let send = |list: Vec<Job>| {
-        for j in list {
-            let _ = jobs.send(j);
-        }
-    };
-    send(app.start());
+    let mut requests = Requests::default();
+    requests.queued.extend(app.start());
     let mut last = Instant::now();
     loop {
+        requests.dispatch(app, jobs)?;
         terminal.draw(|f| app.draw(f))?;
         let wait = if app.loading() || app.animating() || app.waiting() {
             FRAME
@@ -143,19 +170,68 @@ fn event_loop(
         };
         if event::poll(wait)? {
             match event::read()? {
-                Event::Key(k) => send(app.key(k)),
-                Event::Mouse(m) => send(app.mouse(m)),
+                Event::Key(k) => requests.queued.extend(app.key(k)),
+                Event::Mouse(m) => requests.queued.extend(app.mouse(m)),
                 _ => {}
             }
         }
         while let Ok(d) = done.try_recv() {
-            send(app.done(d));
+            requests.running -= 1;
+            requests.queued.extend(app.done(d));
         }
         let now = Instant::now();
-        send(app.tick(now - last));
+        requests.queued.extend(app.tick(now - last));
         last = now;
         if app.quit {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_busy_workers_only_receive_the_latest_waiting_query() {
+        let mut app = App::new(Options {
+            theme: Theme::new(Scheme::Dark, Depth::True),
+            motion: false,
+            instance: "http://127.0.0.1:8787".into(),
+            twin: None,
+        });
+        app.pinned = Some("builtin.ecmp".into());
+        app.catalog = Some(rsim_tui::catalog::Catalog { tables: Vec::new() });
+        let mut requests = Requests::default();
+        let (jobs, worker) = mpsc::sync_channel(WORKERS);
+        for n in 1..=200 {
+            requests.queued.extend(app.command(&format!(
+                "path --source.ip 192.0.2.{n} --destination.ip 198.51.100.1"
+            )));
+            requests.dispatch(&mut app, &jobs).unwrap();
+            assert_eq!(requests.queued.len(), usize::from(n > WORKERS));
+        }
+        let busy: Vec<_> = worker.try_iter().collect();
+        assert_eq!(busy.len(), WORKERS);
+        for job in busy.into_iter().rev() {
+            let Job::Post { id, .. } = job else {
+                panic!("expected POST")
+            };
+            assert!(
+                app.done(Done::Json {
+                    id,
+                    result: Err(rsim_tui::client::ApiError::Failed("late".into()))
+                })
+                .is_empty()
+            );
+            requests.running -= 1;
+            requests.dispatch(&mut app, &jobs).unwrap();
+        }
+        assert!(app.error.is_none());
+        let Job::Post { body, .. } = worker.try_recv().unwrap() else {
+            panic!("expected POST")
+        };
+        assert_eq!(body["source.ip"], "192.0.2.200");
+        assert!(worker.try_recv().is_err());
     }
 }

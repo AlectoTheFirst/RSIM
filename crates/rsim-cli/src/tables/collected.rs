@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arrow_array::RecordBatch;
 use rayon::prelude::*;
-use rsim_contract::table::TableDef;
+use rsim_contract::table::{Selection, TableDef};
 use rsim_functions::{Egress, Ingress, PortEgress, PortIngress};
 use rsim_ingest::nxos::names::{Names, vendor_types};
 
@@ -43,6 +43,72 @@ struct PartKey {
 /// the store table.
 type StoreRows = Vec<(&'static str, Vec<(String, RecordBatch)>)>;
 
+#[cfg(test)]
+thread_local! {
+    static BATCH_PROBES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+}
+
+/// Keep empty tables and multiple batches in their original schema and
+/// row order. Index only the devices missing from this snapshot's cache.
+fn index_batches<'a>(
+    missing: &BTreeSet<&'a str>,
+    tables: StoreRows,
+) -> BTreeMap<&'a str, StoreRows> {
+    let mut by_device: BTreeMap<&str, StoreRows> = missing
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                tables.iter().map(|(name, _)| (*name, Vec::new())).collect(),
+            )
+        })
+        .collect();
+    for (index, (_, batches)) in tables.into_iter().enumerate() {
+        for (device, batch) in batches {
+            #[cfg(test)]
+            BATCH_PROBES.set(BATCH_PROBES.get() + 1);
+            if let Some(own) = by_device.get_mut(device.as_str()) {
+                own[index].1.push((device, batch));
+            }
+        }
+    }
+    by_device
+}
+
+#[test]
+fn indexing_cold_batches_probes_once_per_batch_including_duplicates_and_missing_devices() {
+    let ids: Vec<_> = (0..10_000).map(|id| format!("device-{id:05}")).collect();
+    let missing = ids.iter().map(String::as_str).collect();
+    let empty = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+    let mut batches: Vec<_> = ids
+        .iter()
+        .skip(1)
+        .rev()
+        .map(|d| (d.clone(), empty.clone()))
+        .collect();
+    batches.push((ids[1].clone(), empty.clone()));
+    batches.push(("outside".into(), empty));
+    BATCH_PROBES.set(0);
+    let out = index_batches(&missing, vec![("links", batches), ("addresses", vec![])]);
+    assert_eq!(BATCH_PROBES.get(), 10_001);
+    assert_eq!(out.len(), 10_000);
+    for ((id, tables), want) in out.iter().zip(&ids) {
+        assert_eq!(*id, want);
+        assert_eq!(tables[0].0, "links");
+        let count = if want == &ids[0] {
+            0
+        } else if want == &ids[1] {
+            2
+        } else {
+            1
+        };
+        assert_eq!(tables[0].1.len(), count);
+        assert!(tables[0].1.iter().all(|(device, _)| device == want));
+        assert_eq!(tables[1].0, "addresses");
+        assert!(tables[1].1.is_empty());
+    }
+}
+
 /// The far ends of the links of the twin, by device and interface: the
 /// peer device and the peer interface, if the far end has one.
 type Peers = HashMap<(String, String), BTreeSet<(String, Option<String>)>>;
@@ -61,7 +127,7 @@ pub(super) fn build(
 ) -> Result<(Frame, Vec<Arc<Frame>>), String> {
     let Some(src) = &t.source else {
         let mut f = FrameBuilder::new(def).finish(&key_text);
-        fill_joins(t, def, &mut f)?;
+        defer_joins(def, &mut f);
         return Ok((f, Vec::new()));
     };
     let schemas = def
@@ -112,7 +178,7 @@ pub(super) fn build(
         let mut b = FrameBuilder::new(def);
         rows_of(&src.snapshot, def, &read(&|_| true)?, &mut b);
         let mut f = b.finish(&key_text);
-        fill_joins(t, def, &mut f)?;
+        defer_joins(def, &mut f);
         return Ok((f, Vec::new()));
     }
     let mut held: Vec<Option<Arc<Frame>>> = {
@@ -130,23 +196,13 @@ pub(super) fn build(
         .collect();
     if !missing.is_empty() {
         let tables = read(&|d| missing.contains(d))?;
-        let built: BTreeMap<&str, Arc<Frame>> = missing
-            .par_iter()
-            .map(|d| {
-                let own: StoreRows = tables
-                    .iter()
-                    .map(|(n, batches)| {
-                        let rows = batches
-                            .iter()
-                            .filter(|(x, _)| x.as_str() == *d)
-                            .cloned()
-                            .collect();
-                        (*n, rows)
-                    })
-                    .collect();
+        let by_device = index_batches(&missing, tables);
+        let built: BTreeMap<&str, Arc<Frame>> = by_device
+            .into_par_iter()
+            .map(|(d, own)| {
                 let mut b = FrameBuilder::new(def);
                 rows_of(&src.snapshot, def, &own, &mut b);
-                (*d, Arc::new(b.finish(&key_text)))
+                (d, Arc::new(b.finish(&key_text)))
             })
             .collect();
         let mut map = parts().lock().unwrap_or_else(|e| e.into_inner());
@@ -160,9 +216,8 @@ pub(super) fn build(
         }
     }
     let held: Vec<Arc<Frame>> = held.into_iter().flatten().collect();
-    let refs: Vec<&Frame> = held.iter().map(AsRef::as_ref).collect();
-    let mut f = frame::concat(def, &refs);
-    fill_joins(t, def, &mut f)?;
+    let mut f = frame::shared(def, &held);
+    defer_joins(def, &mut f);
     Ok((f, held))
 }
 
@@ -180,31 +235,31 @@ fn one<T: Clone + Ord>(set: Option<&BTreeSet<T>>) -> Result<T, &'static str> {
     }
 }
 
-/// The facts of the twin that the join columns read.
+type Lookup<K, V = String> = HashMap<K, BTreeSet<V>>;
+type Lazy<T> = OnceLock<Result<T, String>>;
+
 #[derive(Default)]
-pub struct Joins {
-    /// The devices with an interface that has the MAC address, from the
-    /// store table `links`, by the MAC address in lower case.
-    mac_devices: HashMap<String, BTreeSet<String>>,
-    /// The devices with the address, from the store table `addresses`.
-    address_devices: HashMap<IpAddr, BTreeSet<String>>,
-    /// The hosts of the attachments of the twin with the address.
-    address_hosts: HashMap<IpAddr, BTreeSet<String>>,
-    /// The addresses of the ARP and neighbour rows of each MAC address.
-    mac_addresses: HashMap<String, BTreeSet<String>>,
-    /// The far end of each link of the twin, by device and interface.
+struct Ports {
     peers: Peers,
-    /// The device and the port of each MAC table row on a port with no
-    /// link, by the MAC address.
-    access: HashMap<String, BTreeSet<(String, String)>>,
-    /// The VLAN of each interface of the store table `links`.
-    vlans: HashMap<(String, String), BTreeSet<u64>>,
-    /// The bridge domains of the tag of each VLAN of the switch ports of a
-    /// device.
-    domains: HashMap<(String, u64), BTreeSet<String>>,
-    /// The resolver of the short interface names of each device of a
-    /// vendor with short names, over the interfaces of its functions.
     names: HashMap<String, Names>,
+}
+
+#[derive(Default)]
+struct Links {
+    devices: Lookup<String>,
+    vlans: Lookup<(String, String), u64>,
+}
+
+/// Each index is local to one snapshot and built only for a requested join.
+#[derive(Default)]
+pub(super) struct Joins {
+    ports: OnceLock<Ports>,
+    hosts: OnceLock<Lookup<IpAddr>>,
+    domains: OnceLock<Lookup<(String, u64)>>,
+    links: Lazy<Links>,
+    addresses: Lazy<Lookup<IpAddr>>,
+    neighbours: Lazy<Lookup<String>>,
+    access: Lazy<Lookup<String, (String, String)>>,
 }
 
 /// The address of an `<address>/<length>` or of an address.
@@ -219,9 +274,9 @@ fn text(v: Owned) -> Option<String> {
     }
 }
 
-impl Joins {
-    fn build(t: &Loaded) -> Result<Joins, String> {
-        let mut j = Joins::default();
+impl Ports {
+    fn build(t: &Loaded) -> Self {
+        let mut j = Self::default();
         for l in twin_links(t) {
             if let (Some(d), Some(pd)) = (l.device, l.peer_device) {
                 j.peers
@@ -230,25 +285,8 @@ impl Joins {
                     .insert((pd, l.peer_interface));
             }
         }
-        for a in t.attachments() {
-            j.address_hosts
-                .entry(a.address)
-                .or_default()
-                .insert(a.host.clone());
-        }
-        for f in t.functions() {
-            let any: &dyn std::any::Any = f.as_ref();
-            if let (Some(p), Some(d)) = (any.downcast_ref::<PortIngress>(), f.device()) {
-                for (vlan, bd) in &p.tagged {
-                    j.domains
-                        .entry((d.to_string(), u64::from(*vlan)))
-                        .or_default()
-                        .insert(bd.to_string());
-                }
-            }
-        }
         let Some(src) = &t.source else {
-            return Ok(j);
+            return j;
         };
         let mut interfaces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in t.functions() {
@@ -276,106 +314,162 @@ impl Joins {
                 );
             }
         }
-        let read = |name: &str| -> Result<Vec<(String, RecordBatch)>, String> {
-            let schema =
-                rsim_store::table(name).ok_or_else(|| format!("{name} is not a store table"))?;
-            src.store
-                .read_table(&src.snapshot, schema)
-                .map_err(|e| e.to_string())
-        };
-        for (device, b) in read("links")? {
-            for r in 0..b.num_rows() {
-                let interface = text(store_value(&b, "interface", r)).unwrap_or_default();
-                if let Some(mac) = text(store_value(&b, "mac", r)) {
-                    j.mac_devices
-                        .entry(mac.to_ascii_lowercase())
-                        .or_default()
-                        .insert(device.clone());
-                }
-                if let Owned::Integer(v) = store_value(&b, "vlan", r) {
-                    j.vlans
-                        .entry((device.clone(), interface))
-                        .or_default()
-                        .insert(v);
-                }
-            }
-        }
-        for (device, b) in read("addresses")? {
-            for r in 0..b.num_rows() {
-                if let Some(a) = text(store_value(&b, "prefix", r))
-                    .as_deref()
-                    .and_then(address_of)
-                {
-                    j.address_devices
-                        .entry(a)
-                        .or_default()
-                        .insert(device.clone());
-                }
-            }
-        }
-        for (_, b) in read("neighbours")? {
-            for r in 0..b.num_rows() {
-                if let (Some(ip), Some(mac)) = (
-                    text(store_value(&b, "ip", r)),
-                    text(store_value(&b, "mac", r)),
-                ) {
-                    j.mac_addresses
-                        .entry(mac.to_ascii_lowercase())
-                        .or_default()
-                        .insert(ip);
-                }
-            }
-        }
-        for (device, b) in read("mac_table")? {
-            for r in 0..b.num_rows() {
-                if let (Some(mac), Some(port)) = (
-                    text(store_value(&b, "mac", r)),
-                    text(store_value(&b, "port", r)),
-                ) {
-                    let port = j.interface(&device, &port);
-                    if j.peers.contains_key(&(device.clone(), port.clone())) {
-                        continue;
-                    }
-                    j.access
-                        .entry(mac.to_ascii_lowercase())
-                        .or_default()
-                        .insert((device.clone(), port));
-                }
-            }
-        }
-        Ok(j)
+        j
     }
 
-    /// The name of an interface of a device in the twin: the short name of a
-    /// vendor with short names resolved to the one interface of the same
-    /// type and number, else the name.
     fn interface(&self, device: &str, name: &str) -> String {
         self.names
             .get(device)
             .map_or_else(|| name.to_string(), |n| n.resolve(name))
     }
+}
 
-    /// The device or the host that has the address or the MAC address.
-    fn host(&self, ip: Option<IpAddr>, mac: Option<&str>) -> Result<String, &'static str> {
-        let mut all = BTreeSet::new();
-        if let Some(ip) = ip {
-            all.extend(self.address_devices.get(&ip).into_iter().flatten().cloned());
-            all.extend(self.address_hosts.get(&ip).into_iter().flatten().cloned());
+fn collect<T: Default>(
+    t: &Loaded,
+    table: &str,
+    mut add: impl FnMut(&mut T, &str, &RecordBatch, usize),
+) -> Result<T, String> {
+    let mut out = T::default();
+    let Some(src) = &t.source else {
+        return Ok(out);
+    };
+    let schema = rsim_store::table(table).ok_or_else(|| format!("{table} is not a store table"))?;
+    for (device, batch) in src
+        .store
+        .read_table(&src.snapshot, schema)
+        .map_err(|e| e.to_string())?
+    {
+        let stale = rsim_ingest::collected::stale_blobs(&src.snapshot, &device);
+        for row in 0..batch.num_rows() {
+            if !super::stale_row(&stale, &batch, row) {
+                add(&mut out, &device, &batch, row);
+            }
         }
-        if let Some(mac) = mac {
-            all.extend(self.mac_devices.get(mac).into_iter().flatten().cloned());
-        }
-        one(Some(&all))
+    }
+    Ok(out)
+}
+
+impl Joins {
+    fn ports(&self, t: &Loaded) -> &Ports {
+        self.ports.get_or_init(|| Ports::build(t))
+    }
+
+    fn hosts(&self, t: &Loaded) -> &Lookup<IpAddr> {
+        self.hosts.get_or_init(|| {
+            let mut hosts = Lookup::new();
+            for a in t.attachments() {
+                hosts.entry(a.address).or_default().insert(a.host.clone());
+            }
+            hosts
+        })
+    }
+
+    fn domains(&self, t: &Loaded) -> &Lookup<(String, u64)> {
+        self.domains.get_or_init(|| {
+            let mut domains = Lookup::new();
+            for f in t.functions() {
+                let any: &dyn std::any::Any = f.as_ref();
+                if let (Some(p), Some(d)) = (any.downcast_ref::<PortIngress>(), f.device()) {
+                    for (vlan, bd) in &p.tagged {
+                        domains
+                            .entry((d.to_string(), u64::from(*vlan)))
+                            .or_default()
+                            .insert(bd.to_string());
+                    }
+                }
+            }
+            domains
+        })
+    }
+
+    fn links(&self, t: &Loaded) -> Result<&Links, String> {
+        self.links
+            .get_or_init(|| {
+                collect(t, "links", |out: &mut Links, device, b, r| {
+                    if let Some(mac) = text(store_value(b, "mac", r)) {
+                        out.devices
+                            .entry(mac.to_ascii_lowercase())
+                            .or_default()
+                            .insert(device.into());
+                    }
+                    if let Owned::Integer(v) = store_value(b, "vlan", r) {
+                        let interface = text(store_value(b, "interface", r)).unwrap_or_default();
+                        out.vlans
+                            .entry((device.into(), interface))
+                            .or_default()
+                            .insert(v);
+                    }
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn addresses(&self, t: &Loaded) -> Result<&Lookup<IpAddr>, String> {
+        self.addresses
+            .get_or_init(|| {
+                collect(t, "addresses", |out: &mut Lookup<IpAddr>, device, b, r| {
+                    if let Some(a) = text(store_value(b, "prefix", r))
+                        .as_deref()
+                        .and_then(address_of)
+                    {
+                        out.entry(a).or_default().insert(device.into());
+                    }
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn neighbours(&self, t: &Loaded) -> Result<&Lookup<String>, String> {
+        self.neighbours
+            .get_or_init(|| {
+                collect(t, "neighbours", |out: &mut Lookup<String>, _, b, r| {
+                    if let (Some(ip), Some(mac)) = (
+                        text(store_value(b, "ip", r)),
+                        text(store_value(b, "mac", r)),
+                    ) {
+                        out.entry(mac.to_ascii_lowercase()).or_default().insert(ip);
+                    }
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn access(&self, t: &Loaded) -> Result<&Lookup<String, (String, String)>, String> {
+        self.access
+            .get_or_init(|| {
+                let ports = self.ports(t);
+                collect(
+                    t,
+                    "mac_table",
+                    |out: &mut Lookup<String, (String, String)>, device, b, r| {
+                        if let (Some(mac), Some(port)) = (
+                            text(store_value(b, "mac", r)),
+                            text(store_value(b, "port", r)),
+                        ) {
+                            let key = (device.to_string(), ports.interface(device, &port));
+                            if !ports.peers.contains_key(&key) {
+                                out.entry(mac.to_ascii_lowercase()).or_default().insert(key);
+                            }
+                        }
+                    },
+                )
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
-/// The joins of a twin, built at the first table that needs them.
-pub(super) fn joins(t: &Loaded) -> Result<&Joins, String> {
-    t.tables
-        .joins
-        .get_or_init(|| Joins::build(t))
-        .as_ref()
-        .map_err(Clone::clone)
+fn defer_joins(def: &TableDef, f: &mut Frame) {
+    if let Some((_, names)) = super::JOINED.iter().find(|(n, _)| *n == def.name) {
+        for (i, c) in def.columns.iter().enumerate() {
+            if names.contains(&c.name) {
+                f.defer_join(i);
+            }
+        }
+    }
 }
 
 /// The value of a join for a row, or its reason; none for a row with no
@@ -392,7 +486,7 @@ fn reason<'a>(v: &'a Result<String, &'static str>) -> Cell<'a> {
 
 /// Fills the columns `value` and `reason` of a frame from 1 join for each
 /// row; a row with no input to the join has both null.
-fn fill2(f: &mut Frame, def: &TableDef, value: &str, why: &str, rows: &[Join]) {
+fn fill2(f: &Frame, def: &TableDef, value: &str, why: &str, rows: &[Join]) {
     let (v, w) = (
         def.columns.iter().position(|c| c.name == value),
         def.columns.iter().position(|c| c.name == why),
@@ -400,28 +494,63 @@ fn fill2(f: &mut Frame, def: &TableDef, value: &str, why: &str, rows: &[Join]) {
     let (Some(v), Some(w)) = (v, w) else {
         return;
     };
-    f.fill(def, v, |r| rows[r].as_ref().map_or(Cell::Null, cell));
-    f.fill(def, w, |r| rows[r].as_ref().map_or(Cell::Null, reason));
+    f.join(def, v, |r| rows[r].as_ref().map_or(Cell::Null, cell));
+    f.join(def, w, |r| rows[r].as_ref().map_or(Cell::Null, reason));
 }
 
 /// Fills the join columns of a frame of a collected table.
-fn fill_joins(t: &Loaded, def: &'static TableDef, f: &mut Frame) -> Result<(), String> {
-    if !super::JOINED.iter().any(|(n, _)| *n == def.name) {
+pub(super) fn fill_joins(
+    t: &Loaded,
+    def: &'static TableDef,
+    f: &Frame,
+    selection: Option<&Selection>,
+) -> Result<(), String> {
+    let Some((_, joined)) = super::JOINED.iter().find(|(n, _)| *n == def.name) else {
+        return Ok(());
+    };
+    let j = &t.tables.joins;
+    let col = |name: &str| def.columns.iter().position(|c| c.name == name);
+    let needed = |columns: &[&str]| {
+        columns.iter().any(|&name| {
+            col(name).is_some_and(|i| f.needs_join(i))
+                && selection.is_none_or(|sel| {
+                    sel.columns
+                        .as_ref()
+                        .is_none_or(|cs| cs.iter().any(|c| c == name))
+                        || sel.filters.contains_key(name)
+                        || sel
+                            .typed
+                            .keys()
+                            .any(|k| k.rsplit_once('.').is_some_and(|(c, _)| c == name))
+                        || sel
+                            .sort
+                            .iter()
+                            .flatten()
+                            .any(|c| c.strip_prefix('-').unwrap_or(c) == name)
+                })
+        })
+    };
+    if !needed(joined) {
         return Ok(());
     }
-    let j = joins(t)?;
-    let col = |name: &str| def.columns.iter().position(|c| c.name == name);
+    if f.is_empty() {
+        for name in *joined {
+            if let Some(i) = col(name) {
+                f.join(def, i, |_| Cell::Null);
+            }
+        }
+        return Ok(());
+    }
     let text_of =
         |f: &Frame, name: &str, r: usize| col(name).and_then(|c| f.text(r, c)).map(str::to_string);
     let n = f.len();
-    let device: Vec<String> = (0..n)
-        .map(|r| text_of(f, "device", r).unwrap_or_default())
-        .collect();
+    let device = |r| text_of(f, "device", r).unwrap_or_default();
     let peer = |f: &Frame, port: &str| -> (Vec<Join>, Vec<Join>) {
+        let j = j.ports(t);
         let found: Vec<Join<(String, Option<String>)>> = (0..n)
             .map(|r| {
-                let p = j.interface(&device[r], &text_of(f, port, r)?);
-                Some(one(j.peers.get(&(device[r].clone(), p))))
+                let p = j.interface(&device(r), &text_of(f, port, r)?);
+                Some(one(j.peers.get(&(device(r), p))))
             })
             .collect();
         let devices = found
@@ -441,7 +570,9 @@ fn fill_joins(t: &Loaded, def: &'static TableDef, f: &mut Frame) -> Result<(), S
         (devices, interfaces)
     };
     match def.name {
-        "interfaces" | "mac" => {
+        "interfaces" | "mac"
+            if needed(&["peer_device", "peer_interface", "peer_device_reason"]) =>
+        {
             let port = if def.name == "mac" {
                 "port"
             } else {
@@ -458,107 +589,141 @@ fn fill_joins(t: &Loaded, def: &'static TableDef, f: &mut Frame) -> Result<(), S
             let mac: Vec<Option<String>> = (0..n)
                 .map(|r| text_of(f, "mac", r).map(|m| m.to_ascii_lowercase()))
                 .collect();
-            let host: Vec<Join> = (0..n)
-                .map(|r| {
-                    let m = mac[r].as_deref()?;
-                    let by_mac = one(j.mac_devices.get(m));
-                    if by_mac != Err(NOT_FOUND) {
-                        return Some(by_mac);
-                    }
-                    let mut hosts = BTreeSet::new();
-                    for a in j.mac_addresses.get(m).into_iter().flatten() {
-                        if let Some(ip) = address_of(a) {
-                            hosts.extend(j.address_devices.get(&ip).into_iter().flatten().cloned());
-                            hosts.extend(j.address_hosts.get(&ip).into_iter().flatten().cloned());
+            if needed(&["host", "host_reason"]) {
+                let mac_devices = &j.links(t)?.devices;
+                let mac_addresses = j.neighbours(t)?;
+                let address_devices = j.addresses(t)?;
+                let address_hosts = j.hosts(t);
+                let host: Vec<Join> = (0..n)
+                    .map(|r| {
+                        let m = mac[r].as_deref()?;
+                        let by_mac = one(mac_devices.get(m));
+                        if by_mac != Err(NOT_FOUND) {
+                            return Some(by_mac);
                         }
-                    }
-                    Some(one(Some(&hosts)))
-                })
-                .collect();
-            fill2(f, def, "host", "host_reason", &host);
-            let ips: Vec<Option<Vec<String>>> = mac
-                .iter()
-                .map(|m| {
-                    let s = j.mac_addresses.get(m.as_deref()?)?;
-                    Some(s.iter().cloned().collect())
-                })
-                .collect();
-            if let (Some(c), Some(w)) = (col("ip"), col("ip_reason")) {
-                f.fill(def, c, |r| ips[r].as_deref().map_or(Cell::Null, Cell::List));
-                f.fill(def, w, |r| {
-                    if mac[r].is_some() && ips[r].is_none() {
-                        Cell::Text(NOT_FOUND)
-                    } else {
-                        Cell::Null
-                    }
-                });
+                        let mut hosts = BTreeSet::new();
+                        for a in mac_addresses.get(m).into_iter().flatten() {
+                            if let Some(ip) = address_of(a) {
+                                hosts.extend(
+                                    address_devices.get(&ip).into_iter().flatten().cloned(),
+                                );
+                                hosts.extend(address_hosts.get(&ip).into_iter().flatten().cloned());
+                            }
+                        }
+                        Some(one(Some(&hosts)))
+                    })
+                    .collect();
+                fill2(f, def, "host", "host_reason", &host);
             }
-            let domain: Vec<Join> = (0..n)
-                .map(|r| {
-                    let v = f.integer(r, vlan?)?;
-                    Some(one(j.domains.get(&(device[r].clone(), v))))
-                })
-                .collect();
-            fill2(f, def, "bridge_domain", "bridge_domain_reason", &domain);
+            if needed(&["ip", "ip_reason"]) {
+                let mac_addresses = j.neighbours(t)?;
+                let ips: Vec<Option<Vec<String>>> = mac
+                    .iter()
+                    .map(|m| {
+                        let s = mac_addresses.get(m.as_deref()?)?;
+                        Some(s.iter().cloned().collect())
+                    })
+                    .collect();
+                if let (Some(c), Some(w)) = (col("ip"), col("ip_reason")) {
+                    f.join(def, c, |r| ips[r].as_deref().map_or(Cell::Null, Cell::List));
+                    f.join(def, w, |r| {
+                        if mac[r].is_some() && ips[r].is_none() {
+                            Cell::Text(NOT_FOUND)
+                        } else {
+                            Cell::Null
+                        }
+                    });
+                }
+            }
+            if needed(&["bridge_domain", "bridge_domain_reason"]) {
+                let domains = j.domains(t);
+                let domain: Vec<Join> = (0..n)
+                    .map(|r| {
+                        let v = f.integer(r, vlan?)?;
+                        Some(one(domains.get(&(device(r), v))))
+                    })
+                    .collect();
+                fill2(f, def, "bridge_domain", "bridge_domain_reason", &domain);
+            }
         }
         "arp" => {
-            let host: Vec<Join> = (0..n)
-                .map(|r| {
-                    let ip = text_of(f, "ip", r).as_deref().and_then(address_of);
-                    let mac = text_of(f, "mac", r).map(|m| m.to_ascii_lowercase());
-                    if ip.is_none() && mac.is_none() {
-                        return None;
-                    }
-                    Some(j.host(ip, mac.as_deref()))
-                })
-                .collect();
-            fill2(f, def, "host", "host_reason", &host);
-            let vlan: Vec<Join<u64>> = (0..n)
-                .map(|r| {
-                    let i = text_of(f, "interface", r)?;
-                    Some(one(j.vlans.get(&(device[r].clone(), i))))
-                })
-                .collect();
-            if let (Some(c), Some(w)) = (col("vlan"), col("vlan_reason")) {
-                f.fill(def, c, |r| match &vlan[r] {
-                    Some(Ok(v)) => Cell::Integer(*v),
-                    _ => Cell::Null,
-                });
-                f.fill(def, w, |r| match &vlan[r] {
-                    Some(Err(e)) => Cell::Text(e),
-                    _ => Cell::Null,
-                });
+            if needed(&["host", "host_reason"]) {
+                let mac_devices = &j.links(t)?.devices;
+                let address_devices = j.addresses(t)?;
+                let address_hosts = j.hosts(t);
+                let host: Vec<Join> = (0..n)
+                    .map(|r| {
+                        let ip = text_of(f, "ip", r).as_deref().and_then(address_of);
+                        let mac = text_of(f, "mac", r).map(|m| m.to_ascii_lowercase());
+                        if ip.is_none() && mac.is_none() {
+                            return None;
+                        }
+                        let mut all = BTreeSet::new();
+                        if let Some(ip) = ip {
+                            all.extend(address_devices.get(&ip).into_iter().flatten().cloned());
+                            all.extend(address_hosts.get(&ip).into_iter().flatten().cloned());
+                        }
+                        if let Some(mac) = mac {
+                            all.extend(mac_devices.get(&mac).into_iter().flatten().cloned());
+                        }
+                        Some(one(Some(&all)))
+                    })
+                    .collect();
+                fill2(f, def, "host", "host_reason", &host);
             }
-            let access: Vec<Join<(String, String)>> = (0..n)
-                .map(|r| {
-                    let m = text_of(f, "mac", r)?.to_ascii_lowercase();
-                    Some(one(j.access.get(&m)))
-                })
-                .collect();
-            if let (Some(d), Some(p), Some(w)) = (
-                col("access_device"),
-                col("access_port"),
-                col("access_device_reason"),
-            ) {
-                f.fill(def, d, |r| match &access[r] {
-                    Some(Ok((d, _))) => Cell::Text(d),
-                    _ => Cell::Null,
-                });
-                f.fill(def, p, |r| match &access[r] {
-                    Some(Ok((_, p))) => Cell::Text(p),
-                    _ => Cell::Null,
-                });
-                f.fill(def, w, |r| match &access[r] {
-                    Some(Err(e)) => Cell::Text(e),
-                    _ => Cell::Null,
-                });
+            if needed(&["vlan", "vlan_reason"]) {
+                let vlans = &j.links(t)?.vlans;
+                let vlan: Vec<Join<u64>> = (0..n)
+                    .map(|r| {
+                        let i = text_of(f, "interface", r)?;
+                        Some(one(vlans.get(&(device(r), i))))
+                    })
+                    .collect();
+                if let (Some(c), Some(w)) = (col("vlan"), col("vlan_reason")) {
+                    f.join(def, c, |r| match &vlan[r] {
+                        Some(Ok(v)) => Cell::Integer(*v),
+                        _ => Cell::Null,
+                    });
+                    f.join(def, w, |r| match &vlan[r] {
+                        Some(Err(e)) => Cell::Text(e),
+                        _ => Cell::Null,
+                    });
+                }
+            }
+            if needed(&["access_device", "access_port", "access_device_reason"]) {
+                let ports = j.access(t)?;
+                let access: Vec<Join<(String, String)>> = (0..n)
+                    .map(|r| {
+                        let m = text_of(f, "mac", r)?.to_ascii_lowercase();
+                        Some(one(ports.get(&m)))
+                    })
+                    .collect();
+                if let (Some(d), Some(p), Some(w)) = (
+                    col("access_device"),
+                    col("access_port"),
+                    col("access_device_reason"),
+                ) {
+                    f.join(def, d, |r| match &access[r] {
+                        Some(Ok((d, _))) => Cell::Text(d),
+                        _ => Cell::Null,
+                    });
+                    f.join(def, p, |r| match &access[r] {
+                        Some(Ok((_, p))) => Cell::Text(p),
+                        _ => Cell::Null,
+                    });
+                    f.join(def, w, |r| match &access[r] {
+                        Some(Err(e)) => Cell::Text(e),
+                        _ => Cell::Null,
+                    });
+                }
             }
         }
         "routes" => {
+            let address_devices = j.addresses(t)?;
             let hop: Vec<Join> = (0..n)
                 .map(|r| {
                     let ip = address_of(&text_of(f, "next_hop", r)?)?;
-                    Some(one(j.address_devices.get(&ip)))
+                    Some(one(address_devices.get(&ip)))
                 })
                 .collect();
             fill2(f, def, "next_hop_device", "next_hop_device_reason", &hop);
@@ -569,7 +734,7 @@ fn fill_joins(t: &Loaded, def: &'static TableDef, f: &mut Frame) -> Result<(), S
 }
 
 /// Fills the columns `peer_device`, `peer_interface` and `peer_device_reason`.
-fn fill_peer(f: &mut Frame, def: &TableDef, devices: &[Join], interfaces: &[Join]) {
+fn fill_peer(f: &Frame, def: &TableDef, devices: &[Join], interfaces: &[Join]) {
     let col = |name: &str| def.columns.iter().position(|c| c.name == name);
     let (Some(d), Some(i), Some(w)) = (
         col("peer_device"),
@@ -578,10 +743,10 @@ fn fill_peer(f: &mut Frame, def: &TableDef, devices: &[Join], interfaces: &[Join
     ) else {
         return;
     };
-    f.fill(def, d, |r| devices[r].as_ref().map_or(Cell::Null, cell));
-    f.fill(def, i, |r| match &devices[r] {
+    f.join(def, d, |r| devices[r].as_ref().map_or(Cell::Null, cell));
+    f.join(def, i, |r| match &devices[r] {
         Some(Ok(_)) => interfaces[r].as_ref().map_or(Cell::Null, cell),
         _ => Cell::Null,
     });
-    f.fill(def, w, |r| devices[r].as_ref().map_or(Cell::Null, reason));
+    f.join(def, w, |r| devices[r].as_ref().map_or(Cell::Null, reason));
 }

@@ -122,7 +122,8 @@ type Built = Result<(Frame, Vec<Arc<Frame>>), String>;
 /// Columns and indexes built on first use and owned by one immutable twin.
 pub struct TableCache {
     frames: Vec<OnceLock<Built>>,
-    joins: OnceLock<Result<collected::Joins, String>>,
+    joins: collected::Joins,
+    pager: frame::Pager,
     pub(crate) topology: crate::topology::Indexes,
 }
 
@@ -130,7 +131,8 @@ impl Default for TableCache {
     fn default() -> Self {
         TableCache {
             frames: table::TABLES.iter().map(|_| OnceLock::new()).collect(),
-            joins: OnceLock::new(),
+            joins: Default::default(),
+            pager: Default::default(),
             topology: Default::default(),
         }
     }
@@ -139,15 +141,26 @@ impl Default for TableCache {
 /// The columns of a table of a loaded twin, or the error `store` if a
 /// store table of the table is not readable.
 pub fn frame<'a>(t: &'a Loaded, def: &'static TableDef) -> Result<&'a Frame, QueryError> {
+    selected_frame(t, def, None)
+}
+
+fn selected_frame<'a>(
+    t: &'a Loaded,
+    def: &'static TableDef,
+    selection: Option<&Selection>,
+) -> Result<&'a Frame, QueryError> {
     let i = table::TABLES
         .iter()
         .position(|d| d.name == def.name)
         .expect("a table of the catalog");
-    t.tables.frames[i]
+    let f = t.tables.frames[i]
         .get_or_init(|| build(t, def))
         .as_ref()
         .map(|(f, _)| f)
-        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))
+        .map_err(|e| QueryError::new(ErrorCode::Store, e.clone()))?;
+    collected::fill_joins(t, def, f, selection)
+        .map_err(|e| QueryError::new(ErrorCode::Store, e))?;
+    Ok(f)
 }
 
 /// The text by which a prefix sorts in the key order: its family, its
@@ -1029,8 +1042,15 @@ pub fn diff(
     sel: &Selection,
 ) -> Result<TableDiffOut, QueryError> {
     let d = def(name)?;
-    let p =
-        frame::diff_page(d, frame(against, d)?, frame(t, d)?, sel, &key_text).map_err(invalid)?;
+    let p = frame::diff_page_with(
+        d,
+        frame(against, d)?,
+        frame(t, d)?,
+        sel,
+        &key_text,
+        Some((&against.tables.pager, &t.tables.pager)),
+    )
+    .map_err(invalid)?;
     Ok(TableDiffOut {
         rsim_json: VERSION,
         kind: "table_diff".into(),
@@ -1054,8 +1074,19 @@ pub fn export(
     format: &str,
     sel: &Selection,
 ) -> Result<(Vec<u8>, &'static str), QueryError> {
+    export_bounded(t, name, format, sel, usize::MAX)
+}
+
+/// Write into a bounded buffer. An oversized export never sends a partial file.
+pub fn export_bounded(
+    t: &Loaded,
+    name: &str,
+    format: &str,
+    sel: &Selection,
+    limit: usize,
+) -> Result<(Vec<u8>, &'static str), QueryError> {
     let d = def(name)?;
-    let f = frame(t, d)?;
+    let f = selected_frame(t, d, Some(sel))?;
     if !["csv", "parquet"].contains(&format) {
         return Err(QueryError::new(
             ErrorCode::InvalidQuery,
@@ -1063,11 +1094,22 @@ pub fn export(
         ));
     }
     let e = frame::export(d, f, sel).map_err(invalid)?;
-    if format == "csv" {
-        return Ok((frame::csv(f, &e), "text/csv; charset=utf-8"));
+    let mut buffer = crate::service::Buffer::new(limit);
+    let output = if format == "csv" {
+        frame::write_csv(f, &e, &mut buffer)
+            .map(|()| "text/csv; charset=utf-8")
+            .map_err(|e| e.to_string())
+    } else {
+        frame::write_parquet(f, &e, &mut buffer).map(|()| "application/vnd.apache.parquet")
+    };
+    if buffer.exceeded {
+        return Err(QueryError::new(
+            ErrorCode::ResourceLimit,
+            format!("export exceeds {limit} bytes, narrow the selection"),
+        ));
     }
-    let bytes = frame::parquet(f, &e).map_err(|e| QueryError::new(ErrorCode::Internal, e))?;
-    Ok((bytes, "application/vnd.apache.parquet"))
+    let kind = output.map_err(|e| QueryError::new(ErrorCode::Internal, e))?;
+    Ok((buffer.into_bytes(), kind))
 }
 
 /// The verb `show`: the selected rows.
@@ -1078,7 +1120,11 @@ pub fn show(
     sel: &Selection,
 ) -> Result<TableOut, QueryError> {
     let d = def(name)?;
-    let p = frame::show(d, frame(t, d)?, sel).map_err(invalid)?;
+    let p = t
+        .tables
+        .pager
+        .page(d, selected_frame(t, d, Some(sel))?, sel, None)
+        .map_err(invalid)?;
     Ok(rows_out(topology, t, d, p))
 }
 
@@ -1115,7 +1161,16 @@ pub fn lpm(
     sel: &Selection,
 ) -> Result<TableOut, QueryError> {
     let d = def(name)?;
-    let p = frame::lpm(d, frame(t, d)?, sel, column, address).map_err(invalid)?;
+    let p = t
+        .tables
+        .pager
+        .page(
+            d,
+            selected_frame(t, d, Some(sel))?,
+            sel,
+            Some((column, address)),
+        )
+        .map_err(invalid)?;
     Ok(rows_out(topology, t, d, p))
 }
 
@@ -1128,7 +1183,12 @@ pub fn unique(
     sel: &Selection,
 ) -> Result<UniqueOut, QueryError> {
     let d = def(name)?;
-    let rows = frame::unique(d, frame(t, d)?, sel, columns).map_err(invalid)?;
+    let projected = Selection {
+        columns: Some(columns.to_vec()),
+        ..sel.clone()
+    };
+    let rows =
+        frame::unique(d, selected_frame(t, d, Some(&projected))?, sel, columns).map_err(invalid)?;
     let mut cols = columns.to_vec();
     cols.push("count".into());
     Ok(UniqueOut {
@@ -1283,9 +1343,13 @@ fn search_groups(
     value: &str,
     contains: bool,
     devices: &[String],
+    allowed: &impl Fn(&str) -> bool,
 ) -> Result<Vec<SearchGroup>, QueryError> {
     let mut groups = Vec::new();
     for d in table::TABLES {
+        if !allowed(d.name) {
+            continue;
+        }
         let mut filters = search_filters(d, kind, value, contains);
         for device in devices {
             for f in search_filters(d, SearchKind::Device, device, false) {
@@ -1370,14 +1434,24 @@ fn other_name_devices(t: &Loaded, name: &str) -> Vec<String> {
 /// device of the store snapshot also compares the device columns with the
 /// name of that device.
 pub fn search(topology: &str, t: &Loaded, q: &str) -> Result<SearchOut, QueryError> {
+    search_permitted(topology, t, q, |_| true)
+}
+
+/// Match exact values and then substrings within the visible catalogue.
+pub fn search_permitted(
+    topology: &str,
+    t: &Loaded,
+    q: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<SearchOut, QueryError> {
     let (kind, value) = search_kind(q)?;
     let devices = match kind {
         SearchKind::Device | SearchKind::Text => other_name_devices(t, &value),
         _ => Vec::new(),
     };
-    let mut groups = search_groups(t, kind, &value, false, &devices)?;
+    let mut groups = search_groups(t, kind, &value, false, &devices, &allowed)?;
     if groups.is_empty() && matches!(kind, SearchKind::Device | SearchKind::Text) {
-        groups = search_groups(t, kind, &value, true, &devices)?;
+        groups = search_groups(t, kind, &value, true, &devices, &allowed)?;
     }
     Ok(SearchOut {
         rsim_json: VERSION,

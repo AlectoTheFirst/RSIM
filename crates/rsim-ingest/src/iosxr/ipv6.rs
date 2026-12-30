@@ -142,6 +142,8 @@ fn path(text: &str, names: &Names) -> Option<Path> {
 /// first VRF line are the routes of the default VRF. A route line, and each
 /// path of it, that is not read is an unread line with its prefix.
 pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
+    #[cfg(test)]
+    crate::iosxr::state::decode_counts::record(super::profile::PLATFORM, file);
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Ipv6Rib::default();
     let mut vrf: Option<String> = None;

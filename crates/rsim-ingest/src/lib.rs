@@ -30,6 +30,8 @@ pub mod ospf;
 pub mod pve;
 pub mod resolve;
 pub mod route_tables;
+#[cfg(feature = "routing-metrics")]
+pub mod routing_metrics;
 pub mod scenario;
 pub mod session_check;
 pub mod source;

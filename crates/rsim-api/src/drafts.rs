@@ -1,6 +1,6 @@
 //! The routes `/v1/drafts` of the drafts: private scenarios of one user,
 //! each with the name `d-<16 hex digits>`. A user has at most
-//! [`MAX_DRAFTS`] drafts. In the inventory database a draft lives 24 hours
+//! [`rsim_contract::scenario::MAX_DRAFTS`] drafts. In the inventory database a draft lives 24 hours
 //! after its last read or write. A server with no sign-in keeps its drafts
 //! in memory with one owner.
 
@@ -9,8 +9,8 @@ use std::sync::Arc;
 use rsim_cli::scenarios::{MemoryStore, Scenarios, Written};
 use rsim_contract::error::QueryError;
 use rsim_contract::scenario::{
-    DraftIn, LayerChange, LayerIn, MAX_DRAFTS, PromoteIn, RevertIn, ScenarioImportIn, ScenarioIn,
-    ScenarioOut, ScenarioPatchIn, ScenarioSpec, ScenariosOut, is_draft_name,
+    DraftIn, LayerChange, LayerIn, PromoteIn, RevertIn, ScenarioImportIn, ScenarioOut,
+    ScenarioPatchIn, ScenarioSpec, ScenariosOut, is_draft_name,
 };
 use rsim_contract::schema;
 use rsim_inventory::Principal;
@@ -145,9 +145,10 @@ impl Drafts {
     pub fn of(&self, user: Option<&Principal>) -> Option<Scenarios> {
         match (self, user) {
             (Drafts::Memory(m), _) => Some(Scenarios::with_store(Arc::new(m.clone()))),
-            (Drafts::Database(p), Some(u)) => {
-                Some(Scenarios::with_store(Arc::new(p.drafts(u.user_id))))
-            }
+            (Drafts::Database(p), Some(u)) => Some(crate::scenarios::for_user(
+                &Scenarios::with_store(Arc::new(p.drafts(u.user_id))),
+                u,
+            )),
             (Drafts::Database(_), None) => None,
         }
     }
@@ -295,8 +296,8 @@ pub fn route(
 }
 
 /// A new draft on the base of `b`, or on the newest snapshot, or a copy of
-/// a shared scenario, with the first layer of `b`. A draft whose first
-/// layer the base refuses is removed.
+/// a shared scenario, with the first layer of `b`. Publish only after the
+/// complete first revision and optional layer have been validated.
 fn create(
     state: &State,
     drafts: &Scenarios,
@@ -308,54 +309,16 @@ fn create(
         p.call(p.db().0.prune_expired_drafts())
             .map_err(|e| problem(500, "scenario_store", e.to_string()))?;
     }
-    if drafts.list().map_err(from_query_error)?.scenarios.len() >= MAX_DRAFTS {
-        return Err(problem(
-            409,
-            "draft_limit",
-            format!("a user has at most {MAX_DRAFTS} drafts"),
-        ));
-    }
     let id = new_name()?;
-    let first = match &b.clone_from {
-        Some(source) => {
-            if b.base.is_some() {
-                return Err(invalid("a copy has the base of its source; give no base"));
-            }
-            let shared = tools.scenarios().map_err(from_query_error)?;
-            let copy = shared
-                .file(source)
-                .and_then(|f| f.clone_as(&id, b.revision.as_deref(), author))
-                .map_err(from_query_error)?;
-            let file =
-                serde_json::to_value(&copy).map_err(|e| problem(500, "internal", e.to_string()))?;
-            let import = ScenarioImportIn {
-                file: Some(file),
-                ..ScenarioImportIn::default()
-            };
-            drafts.import(tools, author, &import)
-        }
-        None => {
-            if b.revision.is_some() {
-                return Err(invalid("a revision needs clone_from"));
-            }
-            let new = ScenarioIn {
-                name: id.clone(),
-                base: b.base.clone(),
-            };
-            drafts.create(tools, author, None, &new)
-        }
-    }
-    .map_err(from_query_error)?;
-    let w = match &b.layer {
-        Some(l) => match drafts.add_layer(tools, author, None, &id, l) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = drafts.delete(&id, author);
-                return Err(from_query_error(e));
-            }
-        },
-        None => first,
-    };
+    let shared = b
+        .clone_from
+        .as_ref()
+        .map(|_| tools.scenarios())
+        .transpose()
+        .map_err(from_query_error)?;
+    let w = drafts
+        .create_draft(tools, author, &id, b, shared)
+        .map_err(from_query_error)?;
     let mut o = tools.keep(w);
     o.base_state = base_state(state, &o.base);
     Ok(o)

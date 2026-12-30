@@ -4,7 +4,7 @@
 // panel, the requests of the Device field and of Export, and the keys and
 // the wheel of the map.
 import { SIZE, TYPE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, type Pair, adjacencyState, natural, ospfState, pairState, sessionState, speedText } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, adjacencyState, downWords, natural, pairState, sessionState, speedText } from "./graph";
 import type { Line, LineEnd, MapLayout } from "./layout";
 import { linksOf } from "./select";
 import type { Scope } from "./scope";
@@ -250,7 +250,7 @@ export function panelSessions(g: MapGraph, id: string): PanelSession[] {
     for (const j of c.pair.adjacencies) {
       const [n, f] = near ? [j.a, j.b] : [j.b, j.a];
       const state = adjacencyState(j);
-      const words = state === "down" ? [n.state, f.state].filter((w) => ospfState(w) === "down") : [state === "up" ? n.state : "unknown"];
+      const words = state === "down" ? downWords(n.state, f.state) : [state === "up" ? n.state : "unknown"];
       out.push({ far: c.far, farLabel, protocol: "OSPF", families: [], near: known(n.interface), farEnd: known(f.interface), state, words: [...new Set(words)].join(", ") });
     }
   }

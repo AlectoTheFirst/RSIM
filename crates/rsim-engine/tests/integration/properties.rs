@@ -134,6 +134,8 @@ proptest! {
                 .collect()
         };
         prop_assert_eq!(verdicts(&a), verdicts(&again));
+        let common = twin.arena(None);
+        prop_assert_eq!(super::determinism::normalized(&a,&common),super::determinism::normalized(&again,&common));
         prop_assert!(branch_counts_agree(&a));
 
         // Only the tunnel ends of these twins write QoS fields: the outer

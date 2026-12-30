@@ -1145,6 +1145,12 @@ fn synced_file(
     action: &str,
     build: &dyn Fn(&File) -> Result<(), QueryError>,
 ) -> Result<(File, Option<String>), QueryError> {
+    if old.is_none() && is_draft_name(name) {
+        return Err(QueryError::new(
+            ErrorCode::InvalidQuery,
+            "this name is reserved for drafts",
+        ));
+    }
     let fresh = || File::create(name, base, author);
     let spec = match spec {
         Ok(s) => s,
@@ -1491,14 +1497,16 @@ pub fn run_due(state: &State) -> Vec<(String, Result<(), String>)> {
 /// conflict is the sync error of the scenario and a 409 `layer_conflict`.
 /// A scenario of another origin does not change.
 pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
-    if is_draft_name(name) || !is_scenario_name(name) {
+    if !is_scenario_name(name) {
         return Ok(());
     }
     let (Some(inv), Some(db)) = (state.inventory.as_ref(), state.github.rebase_db.as_deref())
     else {
         return Ok(());
     };
-    let row = inv.run(inv.db().get_scenario(name)).map_err(from_error)?;
+    let row = inv
+        .run(inv.db().scenario_for(name, None))
+        .map_err(from_error)?;
     let Some(row) = row.filter(|r| matches!(r.origin.as_str(), "github_branch" | "github_pr"))
     else {
         return Ok(());

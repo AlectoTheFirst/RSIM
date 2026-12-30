@@ -29,9 +29,9 @@ use rsim_core::{Prefix, SourceSpan};
 
 pub use converge::{
     BaseBgp, BgpResult, ComputeOptions, Convergence, ConvergenceKind, CycleWitness, Event,
-    GroupResult, Method, Note, Outcome, OverlayCandidate, PartResult, RemoteMac, RoundBudget,
-    RouteAt, RouteIndexError, RoutePosition, RouteState, Routes, WheelSpoke, compute, compute_on,
-    compute_with, install_candidates, overlay_candidates, remote_macs,
+    GroupResult, Installation, Method, Note, Outcome, OverlayCandidate, PartResult, RemoteMac,
+    RoundBudget, RouteAt, RouteIndexError, RoutePosition, RouteState, Routes, WheelSpoke, compute,
+    compute_on, compute_with, install_candidates, installation, overlay_candidates, remote_macs,
 };
 pub use decision::{
     Decision, DecisionStage, DecisionStep, ORDER_WINNERS_LIMIT, decide, med_group, order_winners,

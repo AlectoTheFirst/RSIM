@@ -39,6 +39,9 @@ use rsim_core::addr::addr_bit;
 use rsim_core::prefix_table::{PrefixTable, TriePrefixTable};
 use serde_json::Value;
 
+mod paging;
+pub(crate) use paging::Pager;
+
 /// The number of rows of one chunk of a parallel scan.
 #[cfg(not(test))]
 const CHUNK: usize = 1 << 16;
@@ -277,6 +280,7 @@ impl FrameBuilder {
                     trie: OnceLock::new(),
                     sorted: OnceLock::new(),
                 }
+                .into()
             })
             .collect();
         let device = (def.key.first() == Some(&"device"))
@@ -287,6 +291,10 @@ impl FrameBuilder {
             columns,
             device,
             ranges: OnceLock::new(),
+            #[cfg(test)]
+            scanned: Default::default(),
+            #[cfg(test)]
+            comparisons: Default::default(),
         }
     }
 }
@@ -622,10 +630,103 @@ impl FrameColumn {
     }
 }
 
+// A projected read can address a device column directly. Only an operation
+// needing global slot identities (filter, sort or aggregate) materializes a
+// combined dictionary, and only for the corresponding columns.
+struct Chunks {
+    def: &'static TableDef,
+    parts: Vec<Arc<Frame>>,
+    ends: Vec<usize>,
+}
+
+struct Column {
+    global: OnceLock<FrameColumn>,
+    chunks: Option<(Arc<Chunks>, usize)>,
+}
+
+impl From<FrameColumn> for Column {
+    fn from(value: FrameColumn) -> Self {
+        Self {
+            global: OnceLock::from(value),
+            chunks: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Column {
+    type Target = FrameColumn;
+
+    fn deref(&self) -> &FrameColumn {
+        if let Some((chunks, j)) = &self.chunks
+            && let [only] = chunks.parts.as_slice()
+        {
+            return &only.columns[*j];
+        }
+        self.global.get_or_init(|| {
+            let (chunks, column) = self.chunks.as_ref().expect("requested joins are ready");
+            let refs: Vec<_> = chunks.parts.iter().map(AsRef::as_ref).collect();
+            concat_column(chunks.def, &refs, *column)
+        })
+    }
+}
+
+impl Column {
+    fn at(&self, row: usize) -> (&FrameColumn, usize) {
+        if let Some((chunks, j)) = &self.chunks {
+            let part = chunks.ends.partition_point(|end| *end <= row);
+            let start = if part == 0 { 0 } else { chunks.ends[part - 1] };
+            return (&chunks.parts[part].columns[*j], row - start);
+        }
+        (self, row)
+    }
+}
+
+/// A table with a single owning copy of each device's rows. Global slot
+/// indexes and snapshot-specific joins start empty.
+pub(crate) fn shared(def: &'static TableDef, parts: &[Arc<Frame>]) -> Frame {
+    let mut rows = 0;
+    let ends = parts
+        .iter()
+        .map(|p| {
+            rows += p.rows;
+            rows
+        })
+        .collect();
+    assert!(u32::try_from(rows).is_ok(), "fewer than 2^32 rows");
+    let chunks = Arc::new(Chunks {
+        def,
+        ends,
+        parts: parts.to_vec(),
+    });
+    let columns = (0..def.columns.len())
+        .map(|j| Column {
+            global: OnceLock::new(),
+            chunks: Some((chunks.clone(), j)),
+        })
+        .collect();
+    let device = (def.key.first() == Some(&"device"))
+        .then(|| def.columns.iter().position(|c| c.name == "device"))
+        .flatten();
+    Frame {
+        rows,
+        columns,
+        device,
+        ranges: OnceLock::new(),
+        #[cfg(test)]
+        scanned: Default::default(),
+        #[cfg(test)]
+        comparisons: Default::default(),
+    }
+}
+
 /// The rows of one table as columns, in key order.
 pub struct Frame {
     rows: usize,
-    columns: Vec<FrameColumn>,
+    #[cfg(test)]
+    scanned: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    comparisons: std::sync::atomic::AtomicUsize,
+    columns: Vec<Column>,
     /// The column `device` of a table whose first key column is `device`.
     device: Option<usize>,
     /// The rows of each slot of the column `device`, as 1 range for each
@@ -672,7 +773,7 @@ impl Frame {
 
     /// The JSON value of a column of a row.
     pub fn value(&self, row: usize, column: usize) -> Value {
-        let c = &self.columns[column];
+        let (c, row) = self.columns[column].at(row);
         c.json(c.slot(row))
     }
 }
@@ -964,6 +1065,13 @@ impl Plan {
 
     /// The matching rows, in key order.
     fn rows(&self, frame: &Frame) -> Vec<u32> {
+        #[cfg(test)]
+        frame.scanned.fetch_add(
+            self.candidates.as_ref().map_or(frame.rows, |c| {
+                c.iter().map(|(a, b)| (b - a) as usize).sum()
+            }),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if self.masks.is_empty() {
             return (0..frame.rows as u32).collect();
         }
@@ -1005,11 +1113,15 @@ impl Plan {
             .sort
             .iter()
             .map(|(i, desc)| {
-                let c = &frame.columns[*i];
+                let c: &FrameColumn = &frame.columns[*i];
                 (c, c.order(), *desc)
             })
             .collect();
         let cmp = |a: &u32, b: &u32| {
+            #[cfg(test)]
+            frame
+                .comparisons
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             keys.iter()
                 .map(|(c, r, desc)| {
                     let o = r[c.slot(*a as usize)].cmp(&r[c.slot(*b as usize)]);
@@ -1260,10 +1372,33 @@ pub fn diff_page(
     sel: &Selection,
     key_text: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<DiffPage, String> {
+    diff_page_with(def, before, after, sel, key_text, None)
+}
+
+pub(crate) fn diff_page_with(
+    def: &TableDef,
+    before: &Frame,
+    after: &Frame,
+    sel: &Selection,
+    key_text: &(dyn Fn(&str) -> Option<String> + Sync),
+    pagers: Option<(&Pager, &Pager)>,
+) -> Result<DiffPage, String> {
     if !sel.filters.is_empty() || !sel.typed.is_empty() || sel.sort.is_some() {
         return Err("a difference takes only columns, limit and cursor".into());
     }
     let (names, idx) = projection(def, sel)?;
+    if let Some((changes, counts)) = pagers.and_then(|(old, current)| current.changes(def, old)) {
+        let (start, end) = bounds(sel, changes.len())?;
+        return Ok(changes_page(
+            before,
+            after,
+            (names, idx),
+            &changes,
+            counts,
+            start,
+            end,
+        ));
+    }
     let changes = diff(def, before, after, key_text);
     let mut counts = DiffCounts::default();
     for c in &changes {
@@ -1273,8 +1408,26 @@ pub fn diff_page(
             Change::Changed(..) => counts.changed += 1,
         }
     }
+    let (start, end) = bounds(sel, changes.len())?;
+    let page = changes_page(before, after, (names, idx), &changes, counts, start, end);
+    if let Some((old, current)) = pagers
+        && (start > 0 || end < changes.len())
+    {
+        current.save_changes(def, old, changes, counts);
+    }
+    Ok(page)
+}
+
+fn changes_page(
+    before: &Frame,
+    after: &Frame,
+    (names, idx): (Vec<String>, Vec<usize>),
+    changes: &[Change],
+    counts: DiffCounts,
+    start: usize,
+    end: usize,
+) -> DiffPage {
     let total = changes.len();
-    let (start, end) = bounds(sel, total)?;
     let row =
         |f: &Frame, r: u32| -> Vec<Value> { idx.iter().map(|i| f.value(r as usize, *i)).collect() };
     let rows = changes[start..end]
@@ -1297,13 +1450,13 @@ pub fn diff_page(
             },
         })
         .collect();
-    Ok(DiffPage {
+    DiffPage {
         columns: names,
         rows,
         counts,
         total,
         next: (end < total).then(|| format!("o{end}")),
-    })
+    }
 }
 
 /// The page of the rows that match the filters, in the order of the
@@ -1633,6 +1786,110 @@ fn frame_column(kind: Kind, t: ColumnType, keys: UInt32Array, values: ArrayRef) 
 /// order of `parts`. Each part is a frame of the table in key order, and a
 /// part holds only rows whose keys come after the keys of the parts before
 /// it, so the frame is in key order with no sort.
+fn concat_column(def: &TableDef, parts: &[&Frame], j: usize) -> FrameColumn {
+    let c = &def.columns[j];
+    let k = kind(c.kind);
+    // The global key of each distinct value of each part.
+    let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
+    let values: ArrayRef = match k {
+        Kind::Text => {
+            let mut m: HashMap<&str, u32> = HashMap::new();
+            let mut order: Vec<&str> = Vec::new();
+            for p in parts {
+                let col = &p.columns[j];
+                remaps.push(
+                    (0..col.slots() - 1)
+                        .map(|e| {
+                            let v = col.text(e);
+                            *m.entry(v).or_insert_with(|| {
+                                order.push(v);
+                                (order.len() - 1) as u32
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Arc::new(StringArray::from_iter_values(order))
+        }
+        Kind::Integer => {
+            let mut m: HashMap<u64, u32> = HashMap::new();
+            let mut order: Vec<u64> = Vec::new();
+            for p in parts {
+                let col = &p.columns[j];
+                remaps.push(
+                    (0..col.slots() - 1)
+                        .map(|e| {
+                            let v = col.integer(e);
+                            *m.entry(v).or_insert_with(|| {
+                                order.push(v);
+                                (order.len() - 1) as u32
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Arc::new(UInt64Array::from(order))
+        }
+        Kind::Boolean => {
+            let mut m: HashMap<bool, u32> = HashMap::new();
+            let mut order: Vec<bool> = Vec::new();
+            for p in parts {
+                let col = &p.columns[j];
+                remaps.push(
+                    (0..col.slots() - 1)
+                        .map(|e| {
+                            let v = col.boolean(e);
+                            *m.entry(v).or_insert_with(|| {
+                                order.push(v);
+                                (order.len() - 1) as u32
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Arc::new(BooleanArray::from(order))
+        }
+        Kind::List => {
+            let mut m: HashMap<Vec<&str>, u32> = HashMap::new();
+            let mut order: Vec<Vec<&str>> = Vec::new();
+            for p in parts {
+                let col = &p.columns[j];
+                remaps.push(
+                    (0..col.slots() - 1)
+                        .map(|e| {
+                            let v = col.list(e);
+                            if let Some(k) = m.get(&v) {
+                                return *k;
+                            }
+                            order.push(v.clone());
+                            let k = (order.len() - 1) as u32;
+                            m.insert(v, k);
+                            k
+                        })
+                        .collect(),
+                );
+            }
+            let mut b = ListBuilder::new(StringBuilder::new());
+            for l in order {
+                for v in l {
+                    b.values().append_value(v);
+                }
+                b.append(true);
+            }
+            Arc::new(b.finish())
+        }
+    };
+    let keys: UInt32Array = parts
+        .iter()
+        .zip(&remaps)
+        .flat_map(|(p, remap)| {
+            let col = &p.columns[j];
+            (0..p.rows).map(move |r| col.slot(r).checked_sub(1).map(|e| remap[e]))
+        })
+        .collect();
+    frame_column(k, c.kind, keys, values)
+}
+
 pub fn concat(def: &'static TableDef, parts: &[&Frame]) -> Frame {
     let rows: usize = parts.iter().map(|p| p.rows).sum();
     assert!(u32::try_from(rows).is_ok(), "fewer than 2^32 rows");
@@ -1640,108 +1897,7 @@ pub fn concat(def: &'static TableDef, parts: &[&Frame]) -> Frame {
         .columns
         .par_iter()
         .enumerate()
-        .map(|(j, c)| {
-            let k = kind(c.kind);
-            // The global key of each distinct value of each part.
-            let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
-            let values: ArrayRef = match k {
-                Kind::Text => {
-                    let mut m: HashMap<&str, u32> = HashMap::new();
-                    let mut order: Vec<&str> = Vec::new();
-                    for p in parts {
-                        let col = &p.columns[j];
-                        remaps.push(
-                            (0..col.slots() - 1)
-                                .map(|e| {
-                                    let v = col.text(e);
-                                    *m.entry(v).or_insert_with(|| {
-                                        order.push(v);
-                                        (order.len() - 1) as u32
-                                    })
-                                })
-                                .collect(),
-                        );
-                    }
-                    Arc::new(StringArray::from_iter_values(order))
-                }
-                Kind::Integer => {
-                    let mut m: HashMap<u64, u32> = HashMap::new();
-                    let mut order: Vec<u64> = Vec::new();
-                    for p in parts {
-                        let col = &p.columns[j];
-                        remaps.push(
-                            (0..col.slots() - 1)
-                                .map(|e| {
-                                    let v = col.integer(e);
-                                    *m.entry(v).or_insert_with(|| {
-                                        order.push(v);
-                                        (order.len() - 1) as u32
-                                    })
-                                })
-                                .collect(),
-                        );
-                    }
-                    Arc::new(UInt64Array::from(order))
-                }
-                Kind::Boolean => {
-                    let mut m: HashMap<bool, u32> = HashMap::new();
-                    let mut order: Vec<bool> = Vec::new();
-                    for p in parts {
-                        let col = &p.columns[j];
-                        remaps.push(
-                            (0..col.slots() - 1)
-                                .map(|e| {
-                                    let v = col.boolean(e);
-                                    *m.entry(v).or_insert_with(|| {
-                                        order.push(v);
-                                        (order.len() - 1) as u32
-                                    })
-                                })
-                                .collect(),
-                        );
-                    }
-                    Arc::new(BooleanArray::from(order))
-                }
-                Kind::List => {
-                    let mut m: HashMap<Vec<&str>, u32> = HashMap::new();
-                    let mut order: Vec<Vec<&str>> = Vec::new();
-                    for p in parts {
-                        let col = &p.columns[j];
-                        remaps.push(
-                            (0..col.slots() - 1)
-                                .map(|e| {
-                                    let v = col.list(e);
-                                    if let Some(k) = m.get(&v) {
-                                        return *k;
-                                    }
-                                    order.push(v.clone());
-                                    let k = (order.len() - 1) as u32;
-                                    m.insert(v, k);
-                                    k
-                                })
-                                .collect(),
-                        );
-                    }
-                    let mut b = ListBuilder::new(StringBuilder::new());
-                    for l in order {
-                        for v in l {
-                            b.values().append_value(v);
-                        }
-                        b.append(true);
-                    }
-                    Arc::new(b.finish())
-                }
-            };
-            let keys: UInt32Array = parts
-                .iter()
-                .zip(&remaps)
-                .flat_map(|(p, remap)| {
-                    let col = &p.columns[j];
-                    (0..p.rows).map(move |r| col.slot(r).checked_sub(1).map(|e| remap[e]))
-                })
-                .collect();
-            frame_column(k, c.kind, keys, values)
-        })
+        .map(|(j, _)| concat_column(def, parts, j).into())
         .collect();
     let device = (def.key.first() == Some(&"device"))
         .then(|| def.columns.iter().position(|c| c.name == "device"))
@@ -1751,28 +1907,58 @@ pub fn concat(def: &'static TableDef, parts: &[&Frame]) -> Frame {
         columns,
         device,
         ranges: OnceLock::new(),
+        #[cfg(test)]
+        scanned: Default::default(),
+        #[cfg(test)]
+        comparisons: Default::default(),
     }
 }
 
 impl Frame {
     /// The text of a text column of a row; none for null.
     pub fn text(&self, row: usize, column: usize) -> Option<&str> {
-        let c = &self.columns[column];
+        let (c, row) = self.columns[column].at(row);
         let s = c.slot(row);
         (s > 0 && c.kind == Kind::Text).then(|| c.text(s - 1))
     }
 
     /// The integer of an integer column of a row; none for null.
     pub fn integer(&self, row: usize, column: usize) -> Option<u64> {
-        let c = &self.columns[column];
+        let (c, row) = self.columns[column].at(row);
         let s = c.slot(row);
         (s > 0 && c.kind == Kind::Integer).then(|| c.integer(s - 1))
+    }
+
+    pub(crate) fn defer_join(&mut self, column: usize) {
+        self.columns[column] = Column {
+            global: OnceLock::new(),
+            chunks: None,
+        };
+    }
+
+    pub(crate) fn needs_join(&self, column: usize) -> bool {
+        self.columns[column].global.get().is_none()
+    }
+
+    pub(crate) fn join<'a>(&self, def: &TableDef, column: usize, cell: impl Fn(usize) -> Cell<'a>) {
+        self.columns[column]
+            .global
+            .get_or_init(|| self.join_column(def, column, cell));
     }
 
     /// Puts in the place of the column `column` the values that `cell`
     /// gives for each row. The column is not a key column, so the order of
     /// the rows stays.
     pub fn fill<'a>(&mut self, def: &TableDef, column: usize, cell: impl Fn(usize) -> Cell<'a>) {
+        self.columns[column] = self.join_column(def, column, cell).into();
+    }
+
+    fn join_column<'a>(
+        &self,
+        def: &TableDef,
+        column: usize,
+        cell: impl Fn(usize) -> Cell<'a>,
+    ) -> FrameColumn {
         let c = &def.columns[column];
         debug_assert!(!def.key.contains(&c.name), "{} is a key column", c.name);
         let mut b = column_builder(c.kind);
@@ -1781,7 +1967,7 @@ impl Frame {
         }
         let (keys, values) = b.values();
         let keys: UInt32Array = keys.into_iter().map(|k| (k != NULL).then_some(k)).collect();
-        self.columns[column] = frame_column(kind(c.kind), c.kind, keys, values);
+        frame_column(kind(c.kind), c.kind, keys, values)
     }
 }
 
@@ -1815,48 +2001,60 @@ pub fn export(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Export, 
 
 /// Adds a CSV field: a text with a comma, a quote, a CR or an LF, and the
 /// empty text, in quotes with each quote doubled.
-fn csv_field(out: &mut String, s: &str) {
+fn csv_field(out: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
     if s.is_empty() || s.contains([',', '"', '\r', '\n']) {
-        out.push('"');
-        out.push_str(&s.replace('"', "\"\""));
-        out.push('"');
+        out.write_all(b"\"")?;
+        for (i, piece) in s.split('"').enumerate() {
+            if i > 0 {
+                out.write_all(b"\"\"")?;
+            }
+            out.write_all(piece.as_bytes())?;
+        }
+        out.write_all(b"\"")
     } else {
-        out.push_str(s);
+        out.write_all(s.as_bytes())
     }
 }
 
-/// The rows of an export as CSV (RFC 4180): a header line with the column
-/// names, then 1 line for each row, each line with CR LF at its end. A null
-/// is an empty field, and a list is its JSON text.
+/// RFC 4180 with empty fields for nulls and JSON text for lists.
 pub fn csv(frame: &Frame, e: &Export) -> Vec<u8> {
-    let mut out = String::new();
+    let mut out = Vec::new();
+    write_csv(frame, e, &mut out).expect("a Vec accepts every byte");
+    out
+}
+
+pub(crate) fn write_csv(
+    frame: &Frame,
+    e: &Export,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
     for (j, name) in e.columns.iter().enumerate() {
         if j > 0 {
-            out.push(',');
+            out.write_all(b",")?;
         }
-        csv_field(&mut out, name);
+        csv_field(out, name)?;
     }
-    out.push_str("\r\n");
+    out.write_all(b"\r\n")?;
     for r in &e.rows {
         for (j, i) in e.index.iter().enumerate() {
             if j > 0 {
-                out.push(',');
+                out.write_all(b",")?;
             }
             let c = &frame.columns[*i];
-            let s = c.slot(*r as usize);
-            if s == 0 {
+            let slot = c.slot(*r as usize);
+            if slot == 0 {
                 continue;
             }
             match c.kind {
-                Kind::Text => csv_field(&mut out, c.text(s - 1)),
-                Kind::Integer => out.push_str(&c.integer(s - 1).to_string()),
-                Kind::Boolean => out.push_str(if c.boolean(s - 1) { "true" } else { "false" }),
-                Kind::List => csv_field(&mut out, &list_json(c.data.values(), s - 1)),
+                Kind::Text => csv_field(out, c.text(slot - 1))?,
+                Kind::Integer => write!(out, "{}", c.integer(slot - 1))?,
+                Kind::Boolean => write!(out, "{}", c.boolean(slot - 1))?,
+                Kind::List => csv_field(out, &list_json(c.data.values(), slot - 1))?,
             }
         }
-        out.push_str("\r\n");
+        out.write_all(b"\r\n")?;
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// The values of a column for some rows as a plain Arrow array.
@@ -1895,6 +2093,16 @@ fn plain(c: &FrameColumn, rows: &[u32]) -> ArrayRef {
 /// unsigned 64-bit integer, a list as a list of UTF-8 texts, and each
 /// column nullable.
 pub fn parquet(frame: &Frame, e: &Export) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_parquet(frame, e, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn write_parquet(
+    frame: &Frame,
+    e: &Export,
+    buf: &mut (impl std::io::Write + Send),
+) -> Result<(), String> {
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Compression;
@@ -1919,9 +2127,8 @@ pub fn parquet(frame: &Frame, e: &Export) -> Result<Vec<u8>, String> {
         .set_compression(Compression::SNAPPY)
         .set_created_by("rsim".to_string())
         .build();
-    let mut buf = Vec::new();
     let mut w =
-        ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).map_err(|e| e.to_string())?;
+        ArrowWriter::try_new(buf, schema.clone(), Some(props)).map_err(|e| e.to_string())?;
     for rows in e.rows.chunks(CHUNK) {
         let columns: Vec<ArrayRef> = e
             .index
@@ -1932,7 +2139,7 @@ pub fn parquet(frame: &Frame, e: &Export) -> Result<Vec<u8>, String> {
         w.write(&batch).map_err(|e| e.to_string())?;
     }
     w.close().map_err(|e| e.to_string())?;
-    Ok(buf)
+    Ok(())
 }
 
 #[cfg(test)]

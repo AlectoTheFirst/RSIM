@@ -143,7 +143,21 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    let mut rib = routes(sections, names);
+    read_with_routes(sections, names, routes(sections, &Names::default()))
+}
+
+pub(crate) fn read_with_routes(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+    mut rib: Section<Rib>,
+) -> State {
+    if let Some(Ok(routes)) = &mut rib {
+        for path in &mut routes.paths {
+            if let Some(interface) = &mut path.interface {
+                *interface = names.resolve(interface);
+            }
+        }
+    }
     let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6_routes(sections, names));
     State {
         l3: crate::iosxr::state::State {
@@ -401,7 +415,10 @@ fn neighbour_vrfs(text: &str, file: &str, names: &Names, ipv4: bool) -> Result<V
 /// from it, and the section `rib` gives only the tables of the VRFs.
 /// Without it, the global table is the table before the first VRF header
 /// of `rib`.
-fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Section<Rib> {
+pub(crate) fn routes(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+) -> Section<Rib> {
     let all = section(sections, "rib", |p, text| Ok(rib(p, text, names)));
     let global = section(sections, "rib_global", |p, text| Ok(rib(p, text, names)));
     let (mut global, all) = match (global, all) {
@@ -668,13 +685,23 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
     };
     // The lines that no route path holds, each with its text.
     let mut unread: BTreeMap<usize, String> = BTreeMap::new();
-    for ((r, span), (first, _)) in p.records().zip(&p.traced.lines) {
+    for ((r, span), (first, last)) in p.records().zip(&p.traced.lines) {
         let line_text = lines
             .get(first.saturating_sub(1))
             .map_or("", |l| l.trim())
             .to_string();
         if !p.text(r, "UNREAD").is_empty() {
-            unread.insert(*first, line_text);
+            if first != last {
+                out.unread.push(UnreadRoute {
+                    ipv4: true,
+                    vrf: table_of(*first),
+                    prefix: unread_prefix(&lines, *first),
+                    text: line_text,
+                    span,
+                });
+            } else {
+                unread.insert(*first, line_text);
+            }
             continue;
         }
         let flag = p.text(r, "FLAG");
@@ -688,14 +715,23 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
         let prefix = format!("{}/{}", p.text(r, "NETWORK"), p.text(r, "PREFIX_LENGTH"))
             .parse::<Prefix>()
             .ok();
-        let gateway = p.text(r, "NEXTHOP_IP").parse::<IpAddr>().ok();
+        let hop = p.text(r, "NEXTHOP_IP");
+        let gateway = hop.parse::<IpAddr>().ok();
         let iface = p.text(r, "NEXTHOP_IF").trim();
         let (Some(vrf), Some(prefix)) = (vrf, prefix) else {
             unread.insert(*first, line_text);
             continue;
         };
-        if ROUTE_FLAGS_NOT_LOWERED.contains(&flag) || (gateway.is_none() && iface.is_empty()) {
-            unread.insert(*first, line_text);
+        if ROUTE_FLAGS_NOT_LOWERED.contains(&flag)
+            || (gateway.is_none() && (!hop.is_empty() || iface.is_empty()))
+        {
+            out.unread.push(UnreadRoute {
+                ipv4: true,
+                vrf: Some(vrf),
+                prefix: Some(prefix),
+                text: line_text,
+                span,
+            });
             continue;
         }
         let kind = p.text(r, "TYPE");
@@ -719,7 +755,21 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
         });
     }
     for u in &p.traced.unread {
-        unread.insert(u.line, u.text.trim().to_string());
+        let captured = |name| p.column(name).and_then(|i| u.values.get(i));
+        if !u.unmatched
+            && let (Some(ip), Some(len)) = (captured("NETWORK"), captured("PREFIX_LENGTH"))
+            && let Ok(prefix) = format!("{ip}/{len}").parse::<Prefix>()
+        {
+            out.unread.push(UnreadRoute {
+                ipv4: true,
+                vrf: table_of(u.line),
+                prefix: Some(prefix),
+                text: u.text.trim().to_string(),
+                span: p.span(u.line, u.line),
+            });
+        } else {
+            unread.insert(u.line, u.text.trim().to_string());
+        }
     }
     for (line, text) in unread {
         // The header line of a VRF that the template does not read starts a
@@ -735,6 +785,7 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             span: p.span(line, line),
         });
     }
+    out.unread.sort_by_key(|r| r.span.first_line);
     out
 }
 

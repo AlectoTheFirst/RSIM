@@ -518,7 +518,12 @@ impl Layer {
     /// The link-down layer of `<device>:<interface>`.
     pub fn link_down(target: &str) -> Result<Layer, String> {
         let (device, interface) = pair(target, ':', "<device>:<interface>")?;
-        Ok(Layer::State(StateOp::LinkDown { device, interface }))
+        Ok(Self::link_down_on(device, interface))
+    }
+
+    /// Build a failure from the selected endpoints without reparsing their names.
+    pub fn link_down_on(device: String, interface: String) -> Layer {
+        Layer::State(StateOp::LinkDown { device, interface })
     }
 
     /// The layer of a text of [`Layer::text`], for example

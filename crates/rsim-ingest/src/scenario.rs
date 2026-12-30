@@ -541,16 +541,27 @@ impl BaseVrf {
         after: Option<&Route>,
         sides: &rsim_guard::Sides,
     ) -> bool {
-        // A distance edit can let a backup win without changing any hop.
+        // A rank or dependency edit can let a backup win even if both
+        // forwarding actions still discard or name the same next hop.
         if self.backups.contains_key(&p)
             && let Some(route) = self.routes.get(&p)
             && route.class == Class::Compared
-            && let Some(old) = route.distance
-            && let Some(attrs) = sides.computed.get(&p)
-            && let rsim_guard::Value::One(new) = attrs.distance
-            && u64::from(old) != new
         {
-            return false;
+            if before.map(|r| &r.spans) != after.map(|r| &r.spans) {
+                return false;
+            }
+            if let Some(attrs) = sides.computed.get(&p) {
+                if let Some(old) = route.distance
+                    && attrs.distance != rsim_guard::Value::One(u64::from(old))
+                {
+                    return false;
+                }
+                if let Some(observed) = sides.collected.get(&p)
+                    && observed.metric.differs(&attrs.metric)
+                {
+                    return false;
+                }
+            }
         }
         before.map(View::of) == after.map(View::of)
             && before.and_then(Route::selection) == after.and_then(Route::selection)
@@ -1205,6 +1216,21 @@ fn forward_with_attributes(
                     && view(base.collected.get(&p).as_ref()) == view(col) =>
             {
                 Some(kept(c, flag, down, spans))
+            }
+            (Some(Class::NotComputed(_)), Some(c))
+                if c.kind == BGP
+                    && s.is_some_and(|route| {
+                        matches!(
+                            route.unknown_code(),
+                            Some((
+                                rsim_core::ReasonCode::RoutingBudget
+                                    | rsim_core::ReasonCode::RoutingInternal,
+                                _
+                            ))
+                        )
+                    }) =>
+            {
+                s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
             }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),

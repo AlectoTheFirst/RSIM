@@ -79,8 +79,14 @@ The URL selects the twin and answer format. The server ignores `topology` and `f
 | `form=steps` | Summaries and brief trace steps |
 | `form=full` | Detailed packets and decisions for each step |
 | `form=full&drawing=true` | Full answer and the path drawing from the same execution |
+| `form=full&compact=true` | Full answer with shared packets, steps and sources in a trace dictionary |
+| `form=full&against=<twin>` | Full answer and a comparison with the selected baseline |
 
 The optional `drawing` field matches `GET <query resource>/topology`. With sign-in enabled, the combined answer requires both `rsim.twin.query` and `rsim.twin.topology`. Neither parameter changes the query identifier.
+
+With `compact=true`, read `answer.result` for the query, twin, decisions and reply associations. For each branch, take the next row of `answer.trace.branches`. Visit the forward branches in order first, then each reply answer in order using the same procedure. Each row lists zero-based indices into `answer.trace.steps`. Resolve the step’s input and output in `trace.packets` and its provenance in `trace.sources`. These indices apply only to this response. The same branch and step limits apply in both representations.
+
+Pass the baseline’s immutable twin ID in `against` to include `comparison`. The server checks access to both twins. Use the returned snapshot and revision for subsequent step reads. If that identity expires, start a new query before displaying more evidence. A step from a later snapshot can have a different decision at the same position.
 
 The [delay fields](/RSIM/rsim/cli/#simulated-delay) describe simulated network time. Each `round_trip` belongs to a reply branch that reached the sender.
 
@@ -151,6 +157,8 @@ For errors with `application/problem+json`, use `code` to choose the next action
 | 422 `invalid_query` or `invalid_filter` | Correct the query or filter using the [operation reference](/RSIM/rsim/api-reference/). |
 | 428 `precondition_required` | Include the layer’s `ETag` in `If-Match` when sending `PATCH` or `DELETE` for a scenario or draft layer. |
 | 503 | Wait for the interval in `Retry-After` before retrying a read. |
+
+The server buffers a complete response before sending it. A response over 64 MiB returns HTTP 503 with `resource_limit`. Narrow the query or export, use a smaller batch or request the compact trace. Retrying an unchanged oversized request will reach the same limit. The server reserves 512 MiB for concurrent query responses and 128 MiB separately for other reads. Slow readers keep capacity in use until their buffered bytes are sent or the connection closes.
 
 ## Scenarios, drafts and suites
 

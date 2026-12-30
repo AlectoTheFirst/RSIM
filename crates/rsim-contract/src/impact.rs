@@ -157,7 +157,7 @@ pub struct Confirmed {
 /// Uncertain impact of one cause
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Uncertain {
-    /// U15, U16, U17, W0, S4, unhandled-stanza, convergence, session or other
+    /// U15, U16, U17, W0, S4, unhandled-stanza, convergence, routing_budget, routing_internal, session or other
     pub cause: String,
     /// Reason text
     pub reason: String,

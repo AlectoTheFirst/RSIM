@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { panelSessions } from "../src/topology/draw";
-import { type TopoEdge, type TopologyOut, buildGraph, filterUnderlay, underlayMark } from "../src/topology/graph";
+import { type TopoEdge, type TopologyOut, buildGraph, filterUnderlay, pairState, underlayMark } from "../src/topology/graph";
 import { layoutMap } from "../src/topology/layout";
 import { type MapPath, pathMarks } from "../src/topology/paths";
 import { MAP_LAYERS, resolveScope, type ScopeApi } from "../src/topology/scope";
@@ -93,6 +93,33 @@ describe("the layer underlay of the map", () => {
     });
     expect(underlayMark(withDrother.pair.get(key("leaf-001", "spine-01"))!)).toBeNull();
     expect(underlayMark(withDrother.pair.get(key("leaf-002", "spine-01"))!)).toEqual({ state: "down", words: ["2WAY/DR"] });
+  });
+
+  it.each([
+    ["FULL/DR", "2WAY/DROTHER", "down"],
+    ["2WAY/DROTHER", "FULL/BDR", "down"],
+    ["FULL/DR", "FULL/BDR", "up"],
+    ["2WAY/DROTHER", "2WAY/DROTHER", "up"],
+    ["INIT", "unknown", "down"],
+    ["FULL/DR", "unknown", "unknown"],
+  ])("keeps the OSPF pair %s and %s visible beside a healthy BGP session", (left, right, state) => {
+    const t = fabric(1, 1, 0).topology;
+    const a = "leaf-001";
+    const b = "spine-01";
+    const edge = underlay(a, b, {
+      sessions: [session(a, b, ["ipv4-unicast"], "up")],
+      adjacencies: [adjacency(a, b, left, right)],
+    });
+    const map = buildGraph({ topology: { ...t, layers: ["physical", "underlay"], edges: [...t.edges, edge] } });
+    const pair = map.pair.get(key(a, b))!;
+    expect(pairState(pair)).toBe(state);
+    const row = panelSessions(map, "d:" + a).find((s) => s.protocol === "OSPF")!;
+    expect(row.state).toBe(state);
+    if (state === "down" && left !== "INIT") {
+      expect(underlayMark(pair)).toEqual({ state, words: expect.arrayContaining([left, right]) });
+      expect(row.words).toContain(left);
+      expect(row.words).toContain(right);
+    }
   });
 
   it("keeps the sessions and adjacencies of the chosen protocols and family", () => {

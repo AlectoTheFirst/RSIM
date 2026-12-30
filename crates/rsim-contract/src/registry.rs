@@ -96,7 +96,11 @@ pub const OPERATIONS: &[Operation] = &[
         http: Some((Method::Post, "/v1/twins/{twin}/queries")),
         input: Some(schema::<PathQueryArgs>),
         layers: true,
-        outputs: &[schema::<PathBriefOut>, schema::<PathAnswerOut>],
+        outputs: &[
+            schema::<PathBriefOut>,
+            schema::<PathAnswerOut>,
+            schema::<crate::json::CompactTraceOut>,
+        ],
     },
     Operation {
         id: "runSetQuery",
@@ -107,7 +111,11 @@ pub const OPERATIONS: &[Operation] = &[
         http: Some((Method::Post, "/v1/twins/{twin}/queries")),
         input: Some(schema::<SetQueryArgs>),
         layers: true,
-        outputs: &[schema::<SetBriefOut>, schema::<SetAnswerOut>],
+        outputs: &[
+            schema::<SetBriefOut>,
+            schema::<SetAnswerOut>,
+            schema::<crate::json::CompactTraceOut>,
+        ],
     },
     Operation {
         id: "getStep",
@@ -411,6 +419,10 @@ fn no_form<T: schemars::JsonSchema>() -> Value {
 /// also has the fields of [`NamedArgs`].
 pub fn tool_input(op: &Operation, topologies: &[&str], scenarios: bool) -> Value {
     let mut s = op.input.map_or_else(|| json!({"type": "object"}), |f| f());
+    if matches!(op.tool, Some("path_query" | "set_query")) {
+        s["properties"]["compact"] =
+            json!({"type":"boolean","description":"Return the trace dictionary with form full"});
+    }
     let mut extra = Vec::new();
     if op.layers {
         extra.push(schema::<LayerArgs>());

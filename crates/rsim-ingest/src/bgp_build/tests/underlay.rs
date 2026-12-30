@@ -1,5 +1,5 @@
 use super::*;
-use rsim_routing::bgp::{RoundBudget, RouteDistinguisher, remote_macs};
+use rsim_routing::bgp::{RoundBudget, RouteDistinguisher, overlay_candidates, remote_macs};
 
 type Tables = BTreeMap<(String, String), IgpTable>;
 

@@ -365,6 +365,12 @@ export function adjacencyState(j: OspfAdjacency): "up" | "down" | "unknown" {
   return "up";
 }
 
+/** A mismatched adjacency needs both individually healthy states. */
+export function downWords(a: string, b: string): string[] {
+  const failed = [a, b].filter((w) => ospfState(w) === "down");
+  return failed.length ? failed : [a, b];
+}
+
 /** The state of a BGP session: `up`, `down` or `unknown`. */
 export function sessionState(s: BgpSession): "up" | "down" | "unknown" {
   return s.state === "up" || s.state === "down" ? s.state : "unknown";
@@ -378,18 +384,22 @@ export function sessionState(s: BgpSession): "up" | "down" | "unknown" {
 export function underlayMark(p: Pair): { state: "down"; words: string[] } | { state: "unknown" } | null {
   const words = new Set<string>();
   let unknown = false;
+  let down = false;
   for (const s of p.sessions) {
     const st = sessionState(s);
-    if (st === "down") words.add("down");
-    else if (st === "unknown") unknown = true;
+    if (st === "down") {
+      down = true;
+      words.add("down");
+    } else if (st === "unknown") unknown = true;
   }
   for (const j of p.adjacencies) {
     const st = adjacencyState(j);
     if (st === "down") {
-      for (const w of [j.a.state, j.b.state]) if (ospfState(w) === "down") words.add(w);
+      down = true;
+      for (const w of downWords(j.a.state, j.b.state)) words.add(w);
     } else if (st === "unknown") unknown = true;
   }
-  if (words.size > 0) return { state: "down", words: [...words].sort(natural) };
+  if (down) return { state: "down", words: [...words].sort(natural) };
   return unknown ? { state: "unknown" } : null;
 }
 

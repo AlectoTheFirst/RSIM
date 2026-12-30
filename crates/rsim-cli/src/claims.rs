@@ -477,13 +477,13 @@ fn decisive(a: &Answer, part: &rsim_engine::Part, kind: VerdictKind) -> (String,
             }
             rsim_engine::RunBody::Walked(nodes) => nodes,
         };
-        let Ok(parts) = rsim_engine::answer::aggregate_nodes(nodes, Some(&arena)) else {
+        let Ok(parts) = rsim_engine::answer::shared_summaries(nodes, Some(&arena)) else {
             continue;
         };
         let mut pending = vec![(0, scope)];
         let mut visited = vec![subject.empty(); nodes.len()];
         while let Some((index, requested)) = pending.pop() {
-            let Some(node_parts) = parts[index].as_ref() else {
+            let Some(node_parts) = parts[index].as_deref() else {
                 continue;
             };
             let mut active = subject.empty();
@@ -1513,6 +1513,16 @@ pub fn out(
 /// Runs a claim on its scope: a query answer with `query`, a set of
 /// devices with `devices`, else the whole twin.
 pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, QueryError> {
+    evaluate(topology, t, args, None)
+}
+
+/// A supplied answer belongs to this exact query and twin within a single report.
+pub(crate) fn evaluate(
+    topology: &str,
+    t: &Loaded,
+    args: &ClaimArgs,
+    supplied: Option<&Answer>,
+) -> Result<ClaimOut, QueryError> {
     let def = claim::claim(&args.claim).ok_or_else(|| {
         let names: Vec<&str> = claim::CLAIMS.iter().map(|c| c.name).collect();
         invalid(format!(
@@ -1536,16 +1546,19 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
             def.scopes.join(", ")
         )));
     }
-    let answer = match &args.query {
-        Some(q) => {
+    let computed;
+    let answer = match (&args.query, supplied) {
+        (Some(_), Some(answer)) => Some(answer),
+        (Some(q), None) => {
             let mut q = q.clone();
             q.insert("topology".into(), json!(topology));
             let input = crate::args::query(&q, &[])?;
-            Some(commands::run(&input, t)?)
+            computed = commands::run(&input, t)?;
+            Some(&computed)
         }
-        None => None,
+        (None, _) => None,
     };
-    let on_path: Option<BTreeSet<&str>> = answer.as_ref().map(|a| {
+    let on_path: Option<BTreeSet<&str>> = answer.map(|a| {
         let mut s = BTreeSet::new();
         path_functions(a, &mut s);
         s
@@ -1582,17 +1595,17 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
             }
         }
         "no-unknown" => {
-            if let Some(a) = &answer {
+            if let Some(a) = answer {
                 no_unknown(a, "", &mut evidence);
             }
         }
         "reachable" | "isolated" => {
-            if let Some(a) = &answer {
+            if let Some(a) = answer {
                 verdicts(a, def.name == "reachable", &mut evidence);
             }
         }
         "stateful-symmetry" => {
-            if let Some(a) = &answer {
+            if let Some(a) = answer {
                 evidence = symmetry(a);
                 if evidence.is_empty() {
                     detail = no_delivery(a);
@@ -1614,7 +1627,7 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
                     }
                 }
             }
-            if let Some(a) = &answer {
+            if let Some(a) = answer {
                 branch_mtus(a, "", args.min, &mut evidence);
             }
         }

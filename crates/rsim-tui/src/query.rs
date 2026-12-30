@@ -55,6 +55,10 @@ pub enum HopRow {
 /// The step panel of a row of the hop list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepPanel {
+    request: u64,
+    twin: String,
+    qid: String,
+    resource: (usize, usize, Option<usize>),
     /// The row of the hop list.
     pub row: usize,
     pub title: String,
@@ -87,6 +91,8 @@ pub struct QueryHits {
 /// The state of the query view.
 #[derive(Clone, Debug)]
 pub struct QueryView {
+    requested_twin: String,
+    served_twin: Option<String>,
     pub set: bool,
     /// The flags of the command.
     pub flags: String,
@@ -116,6 +122,8 @@ pub struct QueryView {
 impl QueryView {
     pub fn new(set: bool, body: Map<String, Value>, flags: String) -> QueryView {
         QueryView {
+            requested_twin: String::new(),
+            served_twin: None,
             set,
             flags,
             body,
@@ -133,6 +141,22 @@ impl QueryView {
             outcome: None,
             group: None,
             before_filter: 0,
+        }
+    }
+
+    pub(crate) fn current(&self, id: u64, stage: Stage, twin: Option<&str>) -> bool {
+        if twin != Some(self.requested_twin.as_str()) {
+            return false;
+        }
+        match stage {
+            Stage::Step { row } => self.step.as_ref().is_some_and(|p| {
+                id == p.request
+                    && p.row == row
+                    && self.qid.as_ref() == Some(&p.qid)
+                    && self.step_ref(row) == Some(p.resource)
+                    && self.served_twin.as_ref() == Some(&p.twin)
+            }),
+            _ => true,
         }
     }
 
@@ -393,6 +417,16 @@ impl QueryView {
         }
         let rows = self.hop_rows();
         self.hop = self.hop.min(rows.len().saturating_sub(1));
+        if self
+            .step
+            .as_ref()
+            .is_some_and(|p| self.step_ref(p.row) != Some(p.resource))
+        {
+            self.step = None;
+            if self.region == Region::Step {
+                self.region = Region::Hops;
+            }
+        }
         if let Some(r) = &mut self.replay {
             r.at = r.at.min(rows.len().saturating_sub(1));
         }
@@ -430,6 +464,14 @@ impl App {
             self.query_back = self.screen;
         }
         self.query_gen += 1;
+        if let Some(view) = &mut self.topology
+            && view.source == crate::topology::Source::Query
+        {
+            self.topo_gen += 1;
+            view.layout = None;
+            view.card = None;
+            view.issues.clear();
+        }
         self.form.fill(set, &body);
         self.form.open = false;
         self.form.active = false;
@@ -448,7 +490,9 @@ impl App {
         );
         self.recent.truncate(crate::form::RECENT);
         self.form.recent_at = 0;
-        self.query = Some(QueryView::new(set, body.clone(), flags));
+        let mut view = QueryView::new(set, body.clone(), flags);
+        view.requested_twin.clone_from(&twin);
+        self.query = Some(view);
         self.clear_stale(Screen::Query);
         self.screen = Screen::Query;
         self.panel = None;
@@ -504,6 +548,22 @@ impl App {
         let Some(q) = &mut self.query else {
             return Vec::new();
         };
+        if matches!(stage, Stage::Steps | Stage::Full) {
+            let served = value["twin"]["id"].as_str();
+            let requested = if down.is_empty() {
+                served
+            } else {
+                value["twin"]["base"].as_str()
+            };
+            if served.is_none()
+                || requested != Some(twin.as_str())
+                || (q.served_twin.is_some() && q.served_twin.as_deref() != served)
+            {
+                self.error = Some("The query answer belongs to another twin.".into());
+                return Vec::new();
+            }
+            q.served_twin = served.map(String::from);
+        }
         let unreadable = |e: serde_json::Error| format!("the answer is not readable: {e}");
         match stage {
             Stage::Post => {
@@ -583,7 +643,13 @@ impl App {
             Stage::Step { row } => {
                 if let Some(p) = q.step.as_mut().filter(|p| p.row == row) {
                     match serde_json::from_value::<StepOut>(value) {
-                        Ok(o) => p.entries = Some(step_entries(&o)),
+                        Ok(o)
+                            if o.twin.id == p.twin
+                                && (o.branch, o.step, o.reply_of) == p.resource =>
+                        {
+                            p.entries = Some(step_entries(&o));
+                        }
+                        Ok(_) => p.error = Some("The explanation belongs to another step.".into()),
                         Err(e) => p.error = Some(unreadable(e)),
                     }
                 }
@@ -629,7 +695,14 @@ impl App {
             .map(|(h, _)| h.function.clone())
             .unwrap_or_default();
         let opening = q.step.is_none();
+        let Some(served) = q.served_twin.clone() else {
+            return Vec::new();
+        };
         q.step = Some(StepPanel {
+            request: self.next_id + 1,
+            twin: served,
+            qid: qid.clone(),
+            resource: (branch, s, reply_of),
             row,
             title,
             entries: None,

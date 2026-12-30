@@ -7,10 +7,10 @@ use rsim_contract::scenario::{
     EditIn, LayerOut, PatchOp, PreviewOut, RevisionOut, ScenarioBrief, ScenarioOut,
     UnhandledLineOut,
 };
-use rsim_contract::twin::{TwinJson, snapshot_second};
+use rsim_contract::twin::{LayerHash, TwinJson, snapshot_second};
 use rsim_ingest::scenario::{Layer, Preview, SourcePatch, StanzaOp, Step};
 
-use crate::file::{File, Revision, etag};
+use crate::file::{File, Revision, Slot, etag};
 
 /// The enabled edits of a revision, in order, as the layers of a build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +181,99 @@ impl Plan {
     }
 }
 
+/// Work needed to project a stored history. A displayed layer's text is
+/// independent of its position. The label in its twin ID is positional.
+#[derive(Debug, Default)]
+pub struct ReplayWork {
+    pub revisions: usize,
+    pub shared_slots: usize,
+    pub folded_slots: usize,
+    pub rendered_entries: usize,
+}
+
+#[derive(Default)]
+struct History<'a> {
+    texts: std::collections::BTreeMap<&'a str, Vec<String>>,
+    work: ReplayWork,
+}
+
+impl<'a> History<'a> {
+    fn texts(&mut self, file: &File, slot: &'a Slot, n: usize) -> Result<&[String], QueryError> {
+        use std::collections::btree_map::Entry;
+        let texts = match self.texts.entry(&slot.key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let mut texts = Vec::new();
+                for (k, input) in file.entry(slot).edits.iter().enumerate() {
+                    let layer = edit(input).map_err(|detail| {
+                        QueryError::new(
+                            ErrorCode::ScenarioStore,
+                            format!("{}: layer {} edit {}: {detail}", file.name, n + 1, k + 1),
+                        )
+                    })?;
+                    texts.push(layer.text());
+                }
+                self.work.rendered_entries += 1;
+                e.insert(texts)
+            }
+        };
+        Ok(texts)
+    }
+
+    /// Keep a hash per slot of the previous revision only. Compare the
+    /// exact ordered prefix, including disabled slots and their positions.
+    fn revisions(&mut self, file: &'a File, index: usize) -> Result<Vec<RevisionOut>, QueryError> {
+        let mut previous: &[Slot] = &[];
+        let mut hashes = vec![LayerHash::default()];
+        let mut revisions = Vec::with_capacity(index + 1);
+        for (i, r) in file.revisions[..=index].iter().enumerate() {
+            let shared = previous
+                .iter()
+                .zip(&r.layers)
+                .take_while(|(a, b)| a == b)
+                .count();
+            self.work.shared_slots += shared;
+            self.work.revisions += 1;
+            hashes.truncate(shared + 1);
+            let mut hash = hashes[shared];
+            for (n, slot) in r.layers.iter().enumerate().skip(shared) {
+                self.work.folded_slots += 1;
+                if slot.enabled {
+                    let texts = self.texts(file, slot, n)?;
+                    for (k, text) in texts.iter().enumerate() {
+                        let label = if texts.len() == 1 {
+                            (n + 1).to_string()
+                        } else {
+                            format!("{}.{}", n + 1, k + 1)
+                        };
+                        hash.push(&label, text);
+                    }
+                }
+                hashes.push(hash);
+            }
+            revisions.push(RevisionOut {
+                revision: format!("r{}", i + 1),
+                action: r.action.clone(),
+                author: r.author.clone(),
+                base: r.base.clone(),
+                twin: hash.id(&r.base, &file.name),
+            });
+            previous = &r.layers;
+        }
+        Ok(revisions)
+    }
+}
+
+/// Find a requested revision without rebuilding each historical plan.
+pub fn revision_for(file: &File, base: &str, hash: &str) -> Result<Option<usize>, QueryError> {
+    let id = format!("{base}~{}~{hash}", file.name);
+    let mut history = History::default();
+    Ok(history
+        .revisions(file, file.head())?
+        .iter()
+        .rposition(|r| r.twin == id))
+}
+
 /// The scenario at the revision at the position `index`, with the
 /// revisions up to it. An edit shows as the text of its layer, which has
 /// the hash of a config text and no config text.
@@ -189,20 +282,22 @@ pub fn out(
     index: usize,
     previews: Option<Vec<PreviewOut>>,
 ) -> Result<ScenarioOut, QueryError> {
+    out_with_work(file, index, previews).map(|(out, _)| out)
+}
+
+/// Render the revision and report exactly which parts of its history
+/// needed parsing and hashing. The counters never enter the stored file.
+pub fn out_with_work(
+    file: &File,
+    index: usize,
+    previews: Option<Vec<PreviewOut>>,
+) -> Result<(ScenarioOut, ReplayWork), QueryError> {
+    let mut history = History::default();
     let revision = &file.revisions[index];
     let mut layers = Vec::new();
     for (n, slot) in revision.layers.iter().enumerate() {
         let entry = file.entry(slot);
-        let mut edits = Vec::new();
-        for (k, e) in entry.edits.iter().enumerate() {
-            let layer = edit(e).map_err(|t| {
-                QueryError::new(
-                    ErrorCode::ScenarioStore,
-                    format!("{}: layer {} edit {}: {t}", file.name, n + 1, k + 1),
-                )
-            })?;
-            edits.push(layer.text());
-        }
+        let edits = history.texts(file, slot, n)?.to_vec();
         layers.push(LayerOut {
             layer: n + 1,
             title: entry.title.clone(),
@@ -212,32 +307,33 @@ pub fn out(
             edits,
         });
     }
-    let mut revisions = Vec::new();
-    for (n, r) in file.revisions[..=index].iter().enumerate() {
-        revisions.push(RevisionOut {
-            revision: format!("r{}", n + 1),
-            action: r.action.clone(),
-            author: r.author.clone(),
-            base: r.base.clone(),
-            twin: Plan::of(file, r)?.identity(&file.name, &r.base).id,
-        });
-    }
-    Ok(ScenarioOut {
-        rsim_json: VERSION,
-        kind: ScenarioOut::KIND.into(),
-        scenario: file.name.clone(),
-        base: revision.base.clone(),
-        revision: format!("r{}", index + 1),
-        twin: Plan::of(file, revision)?.identity(&file.name, &revision.base),
-        layers,
-        revisions,
-        previews,
-        description: file.description.clone(),
-        suites: file.suites.clone(),
-        author: Some(revision.author.clone()),
-        base_state: None,
-        meta: Default::default(),
-    })
+    let revisions = history.revisions(file, index)?;
+    let mut twin = TwinJson::snapshot(snapshot_second(&revision.base).unwrap_or_default() * 1000);
+    twin.id.clone_from(&revisions[index].twin);
+    twin.layers = layers
+        .iter()
+        .filter(|l| l.enabled)
+        .flat_map(|l| l.edits.iter().cloned())
+        .collect();
+    Ok((
+        ScenarioOut {
+            rsim_json: VERSION,
+            kind: ScenarioOut::KIND.into(),
+            scenario: file.name.clone(),
+            base: revision.base.clone(),
+            revision: format!("r{}", index + 1),
+            twin,
+            layers,
+            revisions,
+            previews,
+            description: file.description.clone(),
+            suites: file.suites.clone(),
+            author: Some(revision.author.clone()),
+            base_state: None,
+            meta: Default::default(),
+        },
+        history.work,
+    ))
 }
 
 /// The scenario at its newest revision, for a list.
@@ -403,5 +499,41 @@ mod tests {
         assert!(edit(&patch(PatchOp::Set, None)).is_err());
         assert!(edit(&patch(PatchOp::InsertAfter, Some("x"))).is_ok());
         assert!(edit(&patch(PatchOp::Delete, None)).is_ok());
+    }
+
+    #[test]
+    fn replay_folds_only_the_changed_suffix_and_matches_each_complete_plan() {
+        let mut f = file();
+        let layer = LayerIn {
+            title: None,
+            enabled: None,
+            edits: vec![EditIn::State {
+                text: "link-down r1:eth0".into(),
+            }],
+        };
+        for _ in 0..128 {
+            f.add_layer("ann", &layer).unwrap();
+        }
+        let mut history = History::default();
+        history.revisions(&f, f.head()).unwrap();
+        assert_eq!(history.work.rendered_entries, 3);
+        assert_eq!(history.work.folded_slots, 130);
+        assert!(history.work.shared_slots > 8000);
+        let tag = etag(&f.revisions[f.head()].layers[0]);
+        f.delete_layer("ann", 1, &tag).unwrap();
+        f.rebase("ann", "snapshot-2026-11-22-140513", &[]).unwrap();
+        f.revert("ann", "r3").unwrap();
+        let f: File = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        let shown = out(&f, f.head(), None).unwrap();
+        for (r, expected) in f.revisions.iter().zip(&shown.revisions) {
+            let plan = Plan::of(&f, r).unwrap();
+            assert_eq!(expected.twin, plan.identity(&f.name, &r.base).id);
+        }
+        assert_eq!(shown.twin, replayed_identity(&f, 2));
+    }
+
+    fn replayed_identity(f: &File, n: usize) -> TwinJson {
+        let r = &f.revisions[n];
+        Plan::of(f, r).unwrap().identity(&f.name, &r.base)
     }
 }

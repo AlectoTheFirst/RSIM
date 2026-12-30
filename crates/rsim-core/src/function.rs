@@ -99,6 +99,11 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
         let _ = next;
         self.provides()
     }
+    /// Optional index of `provides_to` for functions with many successors.
+    /// Missing entries use the per-edge method.
+    fn provided_by_successor(&self) -> std::collections::BTreeMap<&FunctionId, Vec<ContextAttr>> {
+        std::collections::BTreeMap::new()
+    }
     /// The context attributes that each `Forward` branch to `next` clears,
     /// other than the attributes of `provides_to`. They are a subset of
     /// `clears`. A `Forward` branch to `next` clears no other attribute.

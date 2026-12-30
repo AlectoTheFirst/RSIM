@@ -923,3 +923,69 @@ impl SetBriefOut {
         }
     }
 }
+
+/// A complete path or set result. Only the compact representation carries
+/// the trace separately from the other branch fields.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FullResult {
+    Path(Box<PathAnswerOut>),
+    Set(Box<SetAnswerOut>),
+}
+
+impl FullResult {
+    pub fn answer(&self) -> &AnswerJson {
+        match self {
+            Self::Path(p) => &p.answer,
+            Self::Set(s) => &s.answer,
+        }
+    }
+}
+
+/// A compact result preserves every listed branch and the full cutoffs.
+/// Its branch steps are stored in the trace dictionary for this answer.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CompactTraceOut {
+    pub rsim_json: u32,
+    pub kind: String,
+    pub result: FullResult,
+    pub trace: TraceDictionary,
+}
+
+/// All indices are zero-based and local to this response.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TraceDictionary {
+    #[schemars(with = "Vec<PacketSetJson>")]
+    pub packets: Vec<Arc<PacketSetJson>>,
+    pub sources: Vec<SpanJson>,
+    pub steps: Vec<CompactStepJson>,
+    /// Step IDs for each forward branch in listing order, then recursively
+    /// for each reply answer in reply order. An empty trace still has a row.
+    pub branches: Vec<Vec<usize>>,
+}
+
+/// Input and output index packets. Each provenance entry indexes sources.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CompactStepJson {
+    pub index: usize,
+    pub function: String,
+    pub kind: String,
+    pub device: Option<String>,
+    pub input: usize,
+    pub output: usize,
+    pub outcome: OutcomeJson,
+    pub reason: ReasonJson,
+    pub provenance: Vec<usize>,
+    pub delay: DelayJson,
+    pub alternative: Option<AlternativeJson>,
+    pub flood_copy: Option<FloodCopyJson>,
+    pub qos: QosJson,
+    pub rate_condition: Option<RateConditionJson>,
+    /// MTU condition
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<MtuConditionJson>,
+    pub rib_guard: String,
+    /// Assumption
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
+}

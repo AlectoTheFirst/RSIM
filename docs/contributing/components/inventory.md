@@ -53,7 +53,7 @@ Test [site ownership](../../../crates/rsim-inventory/tests/integration/sites.rs)
 
 ## Scenarios and long queries
 
-Lock the existing row during a [scenario update](../../../crates/rsim-inventory/src/db/whatif.rs). Reading an individual draft or writing it renews its 24-hour lifetime. Listing drafts leaves expiry unchanged. Check ownership and promote the draft to a named workspace scenario in one transaction. When syncing scenarios or suites, reject a conflicting origin or source. Restrict deletions to the source being synced. Audit workspace edits and Git source changes at the current inventory version.
+Capture the source and release the connection before building a scenario. In the short [publication transaction](../../../crates/rsim-inventory/src/db/whatif.rs), recheck the grant, token, owner, origin, source revision and destination. Serialize draft creation on the owner row before counting unexpired drafts. Reject the ninth draft. Reading an individual draft or writing it renews its 24-hour lifetime. Listing drafts leaves expiry unchanged. Check ownership and promote the draft to a named workspace scenario in one transaction. When syncing scenarios or suites, reject a conflicting origin or source. Restrict deletions to the source being synced. Audit workspace edits and Git source changes at the current inventory version.
 
 Bind each sealed [Git source](../../../crates/rsim-api/src/github.rs) secret to the source slug and its purpose with `github-source:<slug>:token` or `github-source:<slug>:webhook` as associated data. Return the sealed values only through `Db::github_secrets`.
 

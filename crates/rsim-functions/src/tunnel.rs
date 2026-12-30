@@ -470,6 +470,16 @@ pub enum Unmatched {
 }
 
 impl VxlanDecap {
+    fn segment_attrs(&self, segment: &Segment) -> Vec<ContextAttr> {
+        match segment {
+            Segment::Vrf(_) => vec![ContextAttr::Vrf],
+            Segment::BridgeDomain(_) if self.port.is_some() => {
+                vec![ContextAttr::BridgeDomain, ContextAttr::IngressPort]
+            }
+            Segment::BridgeDomain(_) => vec![ContextAttr::BridgeDomain],
+        }
+    }
+
     /// True if a branch that keeps the context goes to `next`.
     fn passes_to(&self, next: &FunctionId) -> bool {
         self.plain.as_ref() == Some(next)
@@ -549,25 +559,29 @@ impl NetFunction for VxlanDecap {
         vec![ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        let mut v: Vec<ContextAttr> = self
-            .vnis
-            .values()
-            .map(|(s, _)| match s {
-                Segment::Vrf(_) => ContextAttr::Vrf,
-                Segment::BridgeDomain(_) => ContextAttr::BridgeDomain,
-            })
-            .collect();
-        if self.port.is_some()
-            && self
-                .vnis
-                .values()
-                .any(|(s, _)| matches!(s, Segment::BridgeDomain(_)))
-        {
-            v.push(ContextAttr::IngressPort);
+        let mut vrf = false;
+        let mut bridge = false;
+        for (segment, _) in self.vnis.values() {
+            match segment {
+                Segment::Vrf(_) => vrf = true,
+                Segment::BridgeDomain(_) => bridge = true,
+            }
+            if vrf && bridge {
+                break;
+            }
         }
-        v.sort();
-        v.dedup();
-        v
+        let mut attrs = Vec::new();
+        if vrf {
+            attrs.push(ContextAttr::Vrf);
+        }
+        if bridge {
+            attrs.push(ContextAttr::BridgeDomain);
+            if self.port.is_some() {
+                attrs.push(ContextAttr::IngressPort);
+            }
+        }
+        attrs.sort();
+        attrs
     }
     fn clears(&self) -> Vec<ContextAttr> {
         vec![
@@ -584,22 +598,36 @@ impl NetFunction for VxlanDecap {
         if self.passes_to(next) {
             return Vec::new();
         }
-        let mut sets = self.vnis.values().filter(|(_, n)| n == next).map(|(s, _)| {
-            let mut v = match s {
-                Segment::Vrf(_) => vec![ContextAttr::Vrf],
-                Segment::BridgeDomain(_) => vec![ContextAttr::BridgeDomain],
-            };
-            if self.port.is_some() && matches!(s, Segment::BridgeDomain(_)) {
-                v.push(ContextAttr::IngressPort);
-            }
-            v
-        });
-        let Some(first) = sets.next() else {
+        let mut segments = self
+            .vnis
+            .values()
+            .filter(|(_, n)| n == next)
+            .map(|(s, _)| s);
+        let Some(first) = segments.next() else {
             return Vec::new();
         };
-        sets.fold(first, |acc, v| {
-            acc.into_iter().filter(|a| v.contains(a)).collect()
-        })
+        if segments.any(|other| std::mem::discriminant(first) != std::mem::discriminant(other)) {
+            return Vec::new();
+        }
+        self.segment_attrs(first)
+    }
+    fn provided_by_successor(&self) -> BTreeMap<&FunctionId, Vec<ContextAttr>> {
+        let mut indexed = BTreeMap::new();
+        for (segment, next) in self.vnis.values() {
+            let attrs = indexed.entry(next).or_insert_with(|| {
+                if self.passes_to(next) {
+                    Vec::new()
+                } else {
+                    self.segment_attrs(segment)
+                }
+            });
+            if !attrs.is_empty()
+                && (attrs[0] == ContextAttr::Vrf) != matches!(segment, Segment::Vrf(_))
+            {
+                attrs.clear();
+            }
+        }
+        indexed
     }
     fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
         if self.passes_to(next) {
@@ -2164,6 +2192,31 @@ mod tests {
                 VrfId::new(TENANT),
                 rmac.map(|m| vec![mac(m)]).map_err(str::to_string),
             )])),
+        }
+    }
+
+    #[test]
+    fn a_successor_index_keeps_common_segment_attributes_and_pass_through_edges() {
+        let mut d = decap(Ok(PEER));
+        d.vnis.clear();
+        d.port = Some("vxlan".into());
+        for v in 0..1024u32 {
+            let next = FunctionId::new(format!("leaf2/{v}"));
+            d.vnis.insert(v, (Segment::Vrf("red".into()), next.clone()));
+            d.vnis.insert(v + 1024, (Segment::Vrf("blue".into()), next));
+        }
+        d.vnis
+            .insert(2048, (Segment::BridgeDomain("bd".into()), "leaf2/1".into()));
+        d.plain = Some("leaf2/2".into());
+        d.unmatched = Unmatched::Next("leaf2/3".into());
+        let index = d.provided_by_successor();
+        assert_eq!(index.len(), 1024);
+        for (next, attrs) in index {
+            assert_eq!(attrs, d.provides_to(next));
+            assert_eq!(
+                attrs.is_empty(),
+                matches!(next.as_str(), "leaf2/1" | "leaf2/2" | "leaf2/3")
+            );
         }
     }
 

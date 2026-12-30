@@ -61,13 +61,20 @@ fn by_result(
     arena: &Arc<SetArena>,
 ) -> Vec<(Value, Option<SummaryResultJson>, PacketSet)> {
     let mut out: Vec<(Value, Option<SummaryResultJson>, PacketSet)> = Vec::new();
+    let mut indices = std::collections::HashMap::new();
     for p in &a.summary {
         let result = SummaryResultJson::new(&p.summary);
         let key = crate::diff::plain(&result);
         let set = p.packets.copy_to(arena);
-        match out.iter_mut().find(|g| g.0 == key) {
-            Some(g) => g.2 = g.2.union(&set),
-            None => out.push((key, Some(result), set)),
+        match indices.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let group: &mut (_, _, PacketSet) = &mut out[*entry.get()];
+                group.2 = group.2.union(&set);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(out.len());
+                out.push((key, Some(result), set));
+            }
         }
     }
     out
@@ -96,16 +103,53 @@ pub fn changes(
             side.push((Value::Null, None, rest));
         }
     }
+    // Summary regions are disjoint within each answer. An equal region
+    // has exactly one counterpart, even if the decision changed.
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "packet set equality and hashing use only the immutable edge and arena identity"
+    )]
+    let exact: std::collections::HashMap<_, _> =
+        a.iter().enumerate().map(|(i, part)| (&part.2, i)).collect();
+    let mut aligned = vec![false; a.len()];
+    for (_, _, packets) in &b {
+        if let Some(&j) = exact.get(packets) {
+            aligned[j] = true;
+        }
+    }
+    let unmatched: Vec<_> = a
+        .iter()
+        .zip(aligned)
+        .filter_map(|(part, paired)| (!paired).then_some(part))
+        .collect();
     let mut out = Vec::new();
     for (kb, rb, sb) in &b {
-        for (ka, ra, sa) in &a {
+        if let Some(&j) = exact.get(sb) {
+            let (ka, ra, _) = &a[j];
+            if kb != ka {
+                out.push(Change {
+                    packets: sb.clone(),
+                    before: rb.clone(),
+                    after: ra.clone(),
+                });
+            }
+            continue;
+        }
+        for (ka, ra, sa) in &unmatched {
+            if kb == ka {
+                continue;
+            }
             let packets = sb.intersect(sa);
-            if kb != ka && !packets.is_empty() {
+            if !packets.is_empty() {
+                let whole = packets == *sb;
                 out.push(Change {
                     packets,
                     before: rb.clone(),
                     after: ra.clone(),
                 });
+                if whole {
+                    break;
+                }
             }
         }
     }
@@ -555,7 +599,7 @@ fn collapse_answer(
             }
             continue;
         };
-        let summaries = rsim_engine::answer::aggregate_nodes(nodes, Some(arena))
+        let summaries = rsim_engine::answer::shared_summaries(nodes, Some(arena))
             .map_err(|why| QueryError::new(ErrorCode::Internal, why))?;
         let mut groups = BTreeMap::new();
         type FloodGroup<'a> = (usize, VerdictKind, Vec<(BranchView<'a>, PacketSet)>);
@@ -1360,58 +1404,71 @@ impl Selector {
         channels: &BTreeMap<Port, String>,
         unit: SweepUnit,
     ) -> Result<Vec<Vec<Port>>, QueryError> {
-        if unit == SweepUnit::Logical || self.links.is_empty() || channels.is_empty() {
-            return self.select(groups);
-        }
-        let present: BTreeSet<_> = groups.iter().flatten().collect();
-        let mut members = BTreeMap::<Port, Vec<&Port>>::new();
-        for (port, channel) in channels {
-            if present.contains(port) {
-                members
-                    .entry((port.0.clone(), channel.clone()))
-                    .or_default()
-                    .push(port);
-            }
-        }
-        let mut expanded = self.clone();
-        expanded.links.clear();
-        for link in &self.links {
-            let Some((device, name)) = link.split_once(':') else {
-                return Err(invalid(format!("link {link} is not <device>:<interface>")));
-            };
-            let port = (device.to_owned(), name.to_owned());
-            if let Some(ports) = members.get(&port) {
-                expanded
-                    .links
-                    .extend(ports.iter().map(|(d, p)| format!("{d}:{p}")));
-                if !present.contains(&port) {
-                    continue;
-                }
-            }
-            expanded.links.push(link.clone());
-        }
-        expanded.select(groups)
-    }
-
-    fn select(&self, groups: Vec<Vec<Port>>) -> Result<Vec<Vec<Port>>, QueryError> {
         if self.devices.is_empty() && self.links.is_empty() {
             return Ok(groups);
         }
-        let mut ports: BTreeSet<Port> = BTreeSet::new();
-        for l in &self.links {
-            let Some((d, i)) = l.split_once(':') else {
-                return Err(invalid(format!("link {l} is not <device>:<interface>")));
-            };
-            ports.insert((d.to_string(), i.to_string()));
-        }
+        let present: BTreeSet<_> = groups.iter().flatten().collect();
+        let devices: BTreeSet<_> = present.iter().map(|p| p.0.as_str()).collect();
         for d in &self.devices {
-            if !groups.iter().flatten().any(|p| p.0 == *d) {
+            if !devices.contains(d.as_str()) {
                 return Err(invalid(format!("{d} has no link in the twin")));
             }
         }
-        for p in &ports {
-            if !groups.iter().flatten().any(|x| x == p) {
-                return Err(invalid(format!("{}:{} has no link in the twin", p.0, p.1)));
+        let mut members = BTreeMap::<Port, Vec<&Port>>::new();
+        if unit != SweepUnit::Logical && !self.links.is_empty() {
+            for (port, channel) in channels {
+                if present.contains(port) {
+                    members
+                        .entry((port.0.clone(), channel.clone()))
+                        .or_default()
+                        .push(port);
+                }
+            }
+        }
+        // A raw name can have several colons. Keep an ambiguity marker
+        // instead of picking an arbitrary split. Quoted layers round-trip
+        // through the normal parser and identify one exact pair.
+        let mut spellings = BTreeMap::new();
+        if self.links.iter().any(|link| !link.contains('"')) {
+            for port in present.iter().copied().chain(members.keys()) {
+                let key = format!("{}:{}", port.0, port.1);
+                let candidate = spellings.entry(key).or_insert(Some(port));
+                if *candidate != Some(port) {
+                    *candidate = None;
+                }
+            }
+        }
+        let mut ports = BTreeSet::new();
+        for link in &self.links {
+            let missing = || invalid(format!("{link} has no link in the twin"));
+            let port = if link.contains('"') {
+                let Layer::State(rsim_ingest::scenario::StateOp::LinkDown { device, interface }) =
+                    Layer::link_down(link).map_err(invalid)?
+                else {
+                    unreachable!("link_down always returns a link failure")
+                };
+                let pair = (device, interface);
+                if !present.contains(&pair) && !members.contains_key(&pair) {
+                    return Err(missing());
+                }
+                pair
+            } else {
+                if !link.contains(':') {
+                    return Err(invalid(format!("link {link} is not <device>:<interface>")));
+                }
+                spellings
+                    .get(link)
+                    .ok_or_else(missing)?
+                    .ok_or_else(|| {
+                        invalid(format!("link {link} matches multiple ports in the twin"))
+                    })?
+                    .clone()
+            };
+            if let Some(active) = members.get(&port) {
+                ports.extend(active.iter().copied().cloned());
+            }
+            if present.contains(&port) {
+                ports.insert(port);
             }
         }
         Ok(groups
@@ -1421,6 +1478,10 @@ impl Selector {
                     .any(|p| ports.contains(p) || self.devices.contains(&p.0))
             })
             .collect())
+    }
+    #[cfg(test)]
+    fn select(&self, groups: Vec<Vec<Port>>) -> Result<Vec<Vec<Port>>, QueryError> {
+        self.select_targets(groups, &BTreeMap::new(), SweepUnit::Logical)
     }
 }
 
@@ -1627,17 +1688,17 @@ pub fn sweep_with_cap(
     for selection in combinations(groups.len(), depth) {
         let group = &groups[selection[0]];
         let (device, interface) = group[0].clone();
-        let failures: Vec<String> = selection
+        let failures: Vec<Layer> = selection
             .iter()
             .map(|&i| {
-                let (d, p) = &groups[i][0];
-                format!("{d}:{p}")
+                let (device, interface) = &groups[i][0];
+                Layer::link_down_on(device.clone(), interface.clone())
             })
             .collect();
         let mut row = SweepMember {
-            layer: format!("link-down {}", failures[0]),
+            layer: failures[0].text(),
             layers: if depth > 1 {
-                failures.iter().map(|s| format!("link-down {s}")).collect()
+                failures.iter().map(Layer::text).collect()
             } else {
                 Vec::new()
             },
@@ -1653,34 +1714,25 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = failures
-            .iter()
-            .map(|s| Layer::link_down(s))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(invalid)
-            .and_then(|more| {
-                row.layer = more[0].text();
-                layers.with(more, base, data)
-            })
-            .and_then(|member| {
-                let after = commands::run_set(input, &member)?;
-                let (_, changed) = changes(&answer, &after, &arena(&member))?;
-                let (changed, total) = changes_json(&changed, limit)?;
-                let mut paths = path_diff(&lines, &brief(&after)?);
-                if let Some(changes) = forwarding(&answer, &after, &member)? {
-                    row.forwarding = changes;
-                } else {
-                    paths.incomplete.push("forwarding causes".into());
-                }
-                let count_changed = answer.checked_branch_count() != after.checked_branch_count();
-                Ok((
-                    changed,
-                    total,
-                    paths,
-                    symmetry(&answer, &after, limit),
-                    count_changed,
-                ))
-            });
+        let run = layers.with(failures, base, data).and_then(|member| {
+            let after = commands::run_set(input, &member)?;
+            let (_, changed) = changes(&answer, &after, &arena(&member))?;
+            let (changed, total) = changes_json(&changed, limit)?;
+            let mut paths = path_diff(&lines, &brief(&after)?);
+            if let Some(changes) = forwarding(&answer, &after, &member)? {
+                row.forwarding = changes;
+            } else {
+                paths.incomplete.push("forwarding causes".into());
+            }
+            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+            Ok((
+                changed,
+                total,
+                paths,
+                symmetry(&answer, &after, limit),
+                count_changed,
+            ))
+        });
         match run {
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
@@ -1705,7 +1757,15 @@ pub fn sweep_with_cap(
                 (row.changed, row.changed_total, row.paths) = (changed, total, paths.counts);
                 row.symmetry = Some(symmetry);
             }
-            Err(e) => row.detail = Some(e.detail),
+            Err(e) => {
+                if matches!(
+                    e.code,
+                    ErrorCode::Internal | ErrorCode::ContractViolation | ErrorCode::Store
+                ) {
+                    return Err(e);
+                }
+                row.detail = Some(format!("{}: {}", e.code.as_str(), e.detail));
+            }
         }
         out.members.push(row);
     }
@@ -1715,6 +1775,81 @@ pub fn sweep_with_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_and_crossed_results_match_every_packet_even_when_rows_are_hidden() {
+        use rsim_core::{Reason, ReasonCode, Verdict};
+        use rsim_engine::{Executor, Query, Summary};
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let arena = twin.arena(None);
+        let path = |port| {
+            let packet = rsim_topologies::tcp("192.0.2.1", port, "198.51.100.1", 80);
+            Executor::new(&twin)
+                .run(&Query::path(&twin, &packet).with_ingress("r1", "eth0"))
+                .unwrap()
+        };
+        let seed = path(40000);
+        let packets: Vec<_> = (40000..40064)
+            .map(|p| path(p).input.copy_to(&arena))
+            .collect();
+        let answer = |keys: &[usize]| {
+            let mut answer = seed.clone();
+            answer.input = packets.iter().fold(packets[0].empty(), |s, p| s.union(p));
+            answer.summary = packets
+                .iter()
+                .zip(keys)
+                .map(|(p, key)| {
+                    let mut part = seed.summary[0].clone();
+                    part.packets = p.clone();
+                    part.summary = Summary::Same(Verdict::Unknown(Reason::new(
+                        ReasonCode::MatchUnknown,
+                        format!("unread object {key}"),
+                    )));
+                    part
+                })
+                .collect();
+            answer
+        };
+        let rows: Vec<_> = (0..64).map(|n| n / 8).collect();
+        let before = answer(&rows);
+        for (columns, expected) in [
+            (rows.clone(), 0),
+            (rows.iter().map(|n| n + 8).collect(), 8),
+            ((0..64).map(|n| n % 8).collect(), 56),
+            ((0..64).map(|n| 8 + n % 8).collect(), 64),
+            (
+                (0..64)
+                    .map(|n| if n < 32 { n / 8 } else { 8 + n % 4 })
+                    .collect(),
+                16,
+            ),
+        ] {
+            let after = answer(&columns);
+            let (all, delta) = changes(&before, &after, &arena).unwrap();
+            assert_eq!(all, before.input);
+            assert_eq!(delta.len(), expected);
+            let (visible, total) = changes_json(&delta, 0).unwrap();
+            assert!(visible.is_empty());
+            assert_eq!(total, expected);
+            for (i, p) in packets.iter().enumerate() {
+                let matches: Vec<_> = delta
+                    .iter()
+                    .filter(|d| !p.intersect(&d.packets).is_empty())
+                    .collect();
+                assert_eq!(matches.len(), usize::from(rows[i] != columns[i]));
+                if let Some(change) = matches.first() {
+                    assert_eq!(
+                        crate::diff::plain(change.before.as_ref().unwrap()),
+                        crate::diff::plain(&SummaryResultJson::new(&before.summary[i].summary))
+                    );
+                    assert_eq!(
+                        crate::diff::plain(change.after.as_ref().unwrap()),
+                        crate::diff::plain(&SummaryResultJson::new(&after.summary[i].summary))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn equal_unknown_verdicts_distinguish_reasons_from_evidence() {
@@ -1916,6 +2051,52 @@ mod tests {
 
     fn port(d: &str, i: &str) -> Port {
         (d.to_string(), i.to_string())
+    }
+
+    #[test]
+    fn external_selectors_reject_an_ambiguous_spelling() {
+        let left = vec![port("edge:a", "eth:1")];
+        let right = vec![port("edge", "a:eth:1")];
+        let selector = Selector {
+            links: vec!["edge:a:eth:1".into()],
+            devices: Vec::new(),
+        };
+        assert_eq!(
+            selector
+                .select(vec![left.clone(), vec![port("other", "eth:1")]])
+                .unwrap(),
+            std::slice::from_ref(&left)
+        );
+        assert!(
+            selector
+                .select(vec![left, right])
+                .unwrap_err()
+                .detail
+                .contains("multiple ports")
+        );
+    }
+
+    #[test]
+    fn typed_failures_preserve_device_and_interface_separators() {
+        for (device, port) in [("edge:blue", "xe:0,1"), ("AP East", "port 1")] {
+            let layer = Layer::link_down_on(device.into(), port.into());
+            let text = layer.text();
+            let select = Selector {
+                devices: Vec::new(),
+                links: vec![text.strip_prefix("link-down ").unwrap().into()],
+            };
+            let wanted = vec![(device.to_string(), port.to_string())];
+            let control = vec![("unrelated".to_owned(), port.to_string())];
+            assert_eq!(
+                select.select(vec![control, wanted.clone()]).unwrap(),
+                [wanted]
+            );
+            assert_eq!(Layer::parse(&text).unwrap(), layer);
+            assert_eq!(
+                Layer::link_down(text.strip_prefix("link-down ").unwrap()).unwrap(),
+                layer
+            );
+        }
     }
 
     #[test]

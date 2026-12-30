@@ -3885,16 +3885,15 @@ impl L<'_> {
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
         let resolve = |cands: &[rsim_routing::Candidate]| {
-            let computed = install(cands.to_vec(), vx.rules);
-            let sides = crate::guard::sides(
-                cands,
-                &computed,
+            crate::guard::install_for_guard(
+                cands.to_vec(),
+                vx.rules,
+                PLATFORM,
                 selected_rows.iter().copied().filter_map(|r| {
                     let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
                     Some((r.prefix.value()?, d, m))
                 }),
-            );
-            (computed, sides)
+            )
         };
         let (mut computed, mut sides) = resolve(&cands);
         if cands.iter().any(|c| !c.gateways.is_empty()) {

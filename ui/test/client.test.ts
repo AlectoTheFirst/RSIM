@@ -114,7 +114,7 @@ it("recovers a stored query after restart and explains eviction separately from 
     await expect(reload()).resolves.toMatchObject({out:{kind:"set_answer"}});
     await expect(reload()).resolves.toContain("expired");
     await expect(reload()).resolves.toEqual("Unknown twin demo");
-    expect(send.mock.calls.slice(1).map(([url]) => url)).toEqual(Array(3).fill(target + "?form=full"));
+    expect(send.mock.calls.slice(1).map(([url]) => url)).toEqual(Array(3).fill(target + "?form=full&compact=true"));
   } finally {
     globalThis.fetch = real;
   }

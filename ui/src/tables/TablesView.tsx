@@ -238,9 +238,17 @@ export function TablesView(props: {
     setDraft({ by: st.by.join(","), count: String(st.count), address: st.address });
   }, [st.table, st.verb, st.by.join(","), st.count, st.address]);
 
+  const priorTwin = useRef(twin);
   useEffect(() => {
     setSelected(null);
     setOpen(false);
+    const changed = priorTwin.current && twin && priorTwin.current !== twin;
+    if (twin) priorTwin.current = twin;
+    if (changed && st.cursor !== null) {
+      setPages(syncPages(null, null, st.limit));
+      go({ cursor: null });
+      return;
+    }
     if (!twin || !request || (st.verb === "lpm" && !st.address)) {
       setAnswer(null);
       setProblem(null);
@@ -248,7 +256,8 @@ export function TablesView(props: {
     }
     let live = true;
     setProblem(null);
-    getTable<TableOut | SummarizeOut | UniqueOut>(request)
+    const controller = new AbortController();
+    getTable<TableOut | SummarizeOut | UniqueOut>(request, controller.signal)
       .then((out) => {
         if (!live) return;
         setAnswer({ url: request, body: { verb: st.verb, out } as Body });
@@ -259,6 +268,7 @@ export function TablesView(props: {
         setProblem(e instanceof ApiProblem ? `request refused: ${e.detail}` : String(e));
       });
     return () => {
+      controller.abort();
       live = false;
     };
   }, [twin, request]);

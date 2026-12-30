@@ -20,8 +20,9 @@ use rsim_ingest::scenario::{
 };
 use serde_json::json;
 
-use crate::commands::{self, Loaded};
 use crate::error::{ErrorCode, QueryError};
+use crate::model::Loaded;
+use crate::service;
 
 /// The start of the file of a span of a layer.
 const LAYER_FILE: &str = "layer ";
@@ -84,6 +85,16 @@ pub const CAUSES: &[Cause] = &[
         needs: "a handler of the stanza",
     },
     Cause {
+        cause: "routing_budget",
+        reason: "routing calculation reached a resource limit",
+        needs: "a complete calculation of the affected routes within the stated limits",
+    },
+    Cause {
+        cause: "routing_internal",
+        reason: "the routing calculation found an internal inconsistency",
+        needs: "a corrected routing calculation",
+    },
+    Cause {
         cause: "convergence",
         reason: "route calculation with no single stable state",
         needs: "a route calculation that converges to one state",
@@ -113,7 +124,11 @@ fn cause(name: &str) -> &'static Cause {
 /// The cause of the reason text of an unknown result, with the code of
 /// the reason when it has one. `None` for a text with no rule.
 pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> {
-    if text.contains(GUARD_MISMATCH) {
+    if code == Some(ReasonCode::RoutingBudget) {
+        Some(cause("routing_budget"))
+    } else if code == Some(ReasonCode::RoutingInternal) {
+        Some(cause("routing_internal"))
+    } else if text.contains(GUARD_MISMATCH) {
         Some(cause("U15"))
     } else if text.contains(BGP_NOT_COMPUTED) {
         Some(cause("U16"))
@@ -182,15 +197,6 @@ fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
             .eq(b.next_hops.iter().map(|h| (h.gateway, &h.interface)))
 }
 
-fn table<'a>(lookup: Option<&(Option<String>, &'a RouteLookup)>, vrf: &str) -> Option<&'a Fib> {
-    lookup?
-        .1
-        .tables
-        .iter()
-        .find(|(v, _)| v.to_string() == vrf)
-        .map(|(_, fib)| fib)
-}
-
 fn side((kind, group): Forwarding<'_>) -> RouteSide {
     RouteSide {
         kind: kind.name().to_string(),
@@ -208,16 +214,23 @@ fn side((kind, group): Forwarding<'_>) -> RouteSide {
     }
 }
 
-/// The route lookup functions of a twin by their identifiers.
-fn lookups(t: &Loaded) -> BTreeMap<String, (Option<String>, &RouteLookup)> {
+/// Preserve function order and never pair routes from different owners.
+fn lookups(t: &Loaded) -> BTreeMap<(String, String), &RouteLookup> {
     let mut out = BTreeMap::new();
     for f in t.functions() {
         let any: &dyn Any = f.as_ref();
         if let Some(rl) = any.downcast_ref::<RouteLookup>() {
-            out.insert(f.id().to_string(), (f.device().map(|d| d.to_string()), rl));
+            let owner = f.device().map(|d| d.to_string()).unwrap_or_default();
+            out.insert((f.id().to_string(), owner), rl);
         }
     }
     out
+}
+
+fn vrf_table<'a>(lookup: &'a RouteLookup, name: &rsim_core::VrfId) -> Option<&'a Fib> {
+    #[cfg(test)]
+    tests::VRF_READS.set(tests::VRF_READS.get() + 1);
+    lookup.tables.get(name)
 }
 
 /// The devices with a function or an attachment that only one of the 2
@@ -305,21 +318,24 @@ pub fn report(
 
     // The forwarding tables.
     let (old, new) = (lookups(against), lookups(t));
-    let ids: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
-    for id in ids {
-        let (b, a) = (old.get(id), new.get(id));
-        let device = a.or(b).and_then(|x| x.0.clone()).unwrap_or_default();
-        let names: BTreeSet<String> = [b, a]
+    let ids: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    for owner in ids {
+        let (id, device) = owner;
+        let (b, a) = (old.get(owner), new.get(owner));
+        let names: BTreeSet<_> = [b, a]
             .into_iter()
             .flatten()
-            .flat_map(|x| x.1.tables.keys().map(|v| v.to_string()))
+            .flat_map(|x| x.tables.keys())
             .collect();
-        for vrf in names {
-            let mut was = table(b, &vrf)
+        for key in names {
+            let vrf = key.to_string();
+            let mut was = b
+                .and_then(|x| vrf_table(x, key))
                 .into_iter()
                 .flat_map(Fib::forwarding_entries)
                 .peekable();
-            let mut now = table(a, &vrf)
+            let mut now = a
+                .and_then(|x| vrf_table(x, key))
                 .into_iter()
                 .flat_map(Fib::forwarding_entries)
                 .peekable();
@@ -528,27 +544,71 @@ pub fn report(
 
     // The suites, and the stateful symmetry of each flow of their
     // assertions, once for each query.
-    let mut flows: BTreeSet<String> = BTreeSet::new();
-    for s in suites {
-        let before = crate::suites::claims(topology, against, s)?;
-        let after = crate::suites::claims(topology, t, s)?;
-        for (a, (b, c)) in s.assertions.iter().zip(before.iter().zip(&after)) {
-            if let Some(q) = &a.query
-                && flows.insert(serde_json::Value::Object(q.clone()).to_string())
-            {
-                let state = |twin: &Loaded| -> Result<_, QueryError> {
-                    let mut q = q.clone();
-                    q.insert("topology".into(), json!(topology));
-                    let input = crate::args::query(&q, &[])?;
-                    let answer = commands::run(&input, twin)?;
-                    let rows = crate::claims::symmetry(&answer);
-                    Ok((
-                        crate::claims::symmetry_state(&answer, &rows),
-                        crate::claims::symmetry_detail(&answer, &rows),
-                        answer,
-                    ))
+    // Group query uses across suites. Only the small derived evidence
+    // survives the last use of a pair of engine answers.
+    let mut queries = BTreeMap::<String, Vec<(usize, usize)>>::new();
+    let mut invalid = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    for (i, suite) in suites.iter().enumerate() {
+        for (j, assertion) in suite.assertions.iter().enumerate() {
+            if let Some(q) = &assertion.query {
+                let mut args = q.clone();
+                args.insert("topology".into(), json!(topology));
+                // Reject inconsistent aliases before building the normalized
+                // key. An echo has only one protocol even if a caller supplied two.
+                let input = match crate::args::query(&args, &[]).and_then(|input| {
+                    input.validate()?;
+                    Ok(input)
+                }) {
+                    Ok(input) => input,
+                    Err(mut error) => {
+                        // Surface errors in suite order, even when an earlier
+                        // assertion fails only during execution.
+                        error.detail = format!(
+                            "suite {}, assertion {}: {}",
+                            suite.name, assertion.name, error.detail
+                        );
+                        invalid.insert((i, j), error);
+                        continue;
+                    }
                 };
-                let ((sb, _, old), (sa, detail, new)) = (state(against)?, state(t)?);
+                let mut echo = input.echo();
+                echo.reply = Some(input.reply.unwrap_or(true));
+                let key = serde_json::to_string(&echo).expect("query echo serializes");
+                if !queries.contains_key(&key) {
+                    inputs.insert((i, j), (key.clone(), input));
+                }
+                queries.entry(key).or_default().push((i, j));
+            }
+        }
+    }
+    let mut evaluated = BTreeMap::new();
+    for (i, s) in suites.iter().enumerate() {
+        for (j, a) in s.assertions.iter().enumerate() {
+            if let Some(error) = invalid.remove(&(i, j)) {
+                return Err(error);
+            }
+            if let Some((key, input)) = inputs.remove(&(i, j)) {
+                let run = |twin| {
+                    service::run(&input, twin).map_err(|mut error| {
+                        error.detail =
+                            format!("suite {}, assertion {}: {}", s.name, a.name, error.detail);
+                        error
+                    })
+                };
+                let (old, new) = (run(against)?, run(t)?);
+                for (si, ai) in queries.remove(&key).unwrap() {
+                    let suite = &suites[si];
+                    let assertion = &suite.assertions[ai];
+                    let pair =
+                        evaluate_pair(topology, suite, assertion, against, t, Some((&old, &new)));
+                    evaluated.insert((si, ai), pair);
+                }
+                let old_rows = crate::claims::symmetry(&old);
+                let new_rows = crate::claims::symmetry(&new);
+                let sb = crate::claims::symmetry_state(&old, &old_rows);
+                let sa = crate::claims::symmetry_state(&new, &new_rows);
+                let detail = crate::claims::symmetry_detail(&new, &new_rows);
                 let changes = crate::blast::forwarding(&old, &new, t)?;
                 if changes.as_ref().is_none_or(|kinds| !kinds.is_empty()) {
                     out.forwarding.push(ForwardingChange {
@@ -573,6 +633,11 @@ pub fn report(
                     }
                 }
             }
+            let (before, after) = match evaluated.remove(&(i, j)) {
+                Some(pair) => pair?,
+                None => evaluate_pair(topology, s, a, against, t, None)?,
+            };
+            let (b, c) = (&before, &after);
             let expect = a.expected();
             let (jb, ja) = (
                 suite::judge(expect, b.result),
@@ -638,8 +703,37 @@ pub fn report(
     Ok(out)
 }
 
-/// The text of the first unknown row of a claim, or the detail of the
-/// claim with no such row.
+/// Evaluate each assertion with its original suite and name.
+fn evaluate_pair(
+    topology: &str,
+    suite: &SuiteFile,
+    assertion: &suite::Assertion,
+    before: &Loaded,
+    after: &Loaded,
+    answers: Option<(&rsim_engine::Answer, &rsim_engine::Answer)>,
+) -> Result<(ClaimOut, ClaimOut), QueryError> {
+    let args = rsim_contract::claim::ClaimArgs {
+        topology: topology.to_string(),
+        claim: assertion.claim.clone(),
+        devices: assertion.devices.clone(),
+        query: assertion.query.clone(),
+        min: assertion.min,
+    };
+    let claim = |twin, answer| {
+        crate::claims::evaluate(topology, twin, &args, answer).map_err(|mut e| {
+            e.detail = format!(
+                "suite {}, assertion {}: {}",
+                suite.name, assertion.name, e.detail
+            );
+            e
+        })
+    };
+    Ok((
+        claim(before, answers.map(|a| a.0))?,
+        claim(after, answers.map(|a| a.1))?,
+    ))
+}
+
 fn unknown_detail(c: &ClaimOut) -> String {
     let d = first_detail(&c.evidence, ClaimResult::Unknown);
     if !d.is_empty() {
@@ -680,6 +774,69 @@ mod tests {
     use rsim_ingest::control::{Adjacency, Control, Convergence, Session, SessionState};
 
     use super::*;
+
+    thread_local! {
+        pub(super) static VRF_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn same_named_vrfs_stay_with_their_owner_and_take_one_lookup_per_side() {
+        use rsim_engine::TwinBuilder;
+        use rsim_topologies::{Dev, nxos};
+
+        let build = |changed: bool| {
+            let mut builder = TwinBuilder::new();
+            for i in 0..64 {
+                let device = Dev::new(&format!("router{i:02}"), nxos());
+                let routes = [("192.0.2.0/24", RouteKind::Static, &[][..])];
+                let mut lookup = device.routes("v00", &routes, 1);
+                for j in 1..16 {
+                    if changed && (i, j) == (31, 1) {
+                        continue;
+                    }
+                    let name = if changed && (i, j) == (32, 1) {
+                        "renamed".to_owned()
+                    } else {
+                        format!("v{j:02}")
+                    };
+                    lookup
+                        .tables
+                        .extend(device.routes(&name, &routes, j + 1).tables);
+                }
+                builder.add(device.ingress("in", "vrf", 17));
+                builder.add(device.vrf(&[("in", "v00")], "route", 18));
+                builder.add(lookup);
+            }
+            let mut model = loaded(Control::default());
+            model.twin = builder.build().unwrap();
+            model
+        };
+        let base = build(false);
+        VRF_READS.set(0);
+        let same = report("test", &base, &base, &[], None).unwrap();
+        assert_eq!(same.confirmed.routes_total, 0);
+        assert_eq!(VRF_READS.get(), 2 * 64 * 16);
+        let new = build(true);
+        VRF_READS.set(0);
+        let out = report("test", &new, &base, &[], None).unwrap();
+        assert_eq!(VRF_READS.get(), 2 * (64 * 16 + 1));
+        assert_eq!(out.confirmed.routes_total, 3);
+        let changes: Vec<_> = out
+            .confirmed
+            .routes
+            .iter()
+            .map(|r| (r.device.as_str(), r.vrf.as_str(), r.change))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("router31", "v01", RowChange::Removed),
+                ("router32", "renamed", RowChange::Added),
+                ("router32", "v01", RowChange::Removed),
+            ]
+        );
+        assert_eq!(out.unchanged.vrfs.len(), 30);
+    }
 
     #[test]
     fn selection_difference() {
@@ -726,6 +883,79 @@ mod tests {
     }
 
     #[test]
+    fn impact_runs_each_query_once_per_twin_including_repeated_assertions_across_suites() {
+        let mut suites = Vec::new();
+        for name in ["first", "second"] {
+            let mut assertions = Vec::new();
+            for (id, port) in [("web", 443), ("other-web", 443), ("ssh", 22)] {
+                let query = json!({"ingress":"r1/eth0","source.ip":"10.1.0.10","source.port":40000,
+                    "destination.ip":"10.4.0.10","network.transport":"tcp","destination.port":port});
+                assertions.push(suite::Assertion {
+                    name: id.into(),
+                    claim: "reachable".into(),
+                    devices: None,
+                    query: query.as_object().cloned(),
+                    min: None,
+                    expect: None,
+                });
+            }
+            suites.push(SuiteFile {
+                rsim_suite: 1,
+                name: name.into(),
+                assertions,
+            });
+        }
+        let base = loaded(Control::default());
+        let target = loaded(Control::default());
+        let alias = suites[1].assertions[0].query.as_mut().unwrap();
+        alias.remove("network.transport");
+        alias.insert("network.iana_number".into(), json!(6));
+        alias.insert("reply".into(), json!(true));
+        let start = service::PATH_RUNS.get();
+        let impact = report("ecmp", &target, &base, &suites, None).unwrap();
+        assert_eq!(service::PATH_RUNS.get() - start, 4);
+        assert!(impact.forwarding.is_empty());
+        let alias = suites[1].assertions[0].query.as_mut().unwrap();
+        alias.insert("network.transport".into(), json!("udp"));
+        let invalid = report("ecmp", &target, &base, &suites, None).unwrap_err();
+        assert!(
+            invalid.detail.contains("suite second, assertion web")
+                && invalid.detail.contains("different protocols")
+        );
+        suites[1].assertions[0]
+            .query
+            .as_mut()
+            .unwrap()
+            .remove("network.transport");
+        suites[1].assertions[1]
+            .query
+            .as_mut()
+            .unwrap()
+            .insert("reply".into(), json!(false));
+        let start = service::PATH_RUNS.get();
+        report("ecmp", &target, &base, &suites, None).unwrap();
+        assert_eq!(service::PATH_RUNS.get() - start, 6);
+        suites[1].assertions[1]
+            .query
+            .as_mut()
+            .unwrap()
+            .insert("destination.port".into(), json!(70000));
+        let failure = report("ecmp", &target, &base, &suites, None).unwrap_err();
+        assert!(failure.detail.contains("suite second, assertion other-web"));
+        suites[0].assertions[0]
+            .query
+            .as_mut()
+            .unwrap()
+            .insert("ingress".into(), json!("absent/eth0"));
+        let first = report("ecmp", &target, &base, &suites, None).unwrap_err();
+        assert!(
+            first.detail.contains("suite first, assertion web"),
+            "{}",
+            first.detail
+        );
+    }
+
+    #[test]
     fn spanning_tree_ports_and_claims_share_the_reason_for_each_change() {
         let loss = ("b/port/2/stp-link-down", STP_AFTER_LINK_DOWN);
         let addition = ("a/port/1/stp-topology-change", STP_AFTER_TOPOLOGY_CHANGE);
@@ -764,6 +994,15 @@ mod tests {
         );
         assert_eq!(of(None, "path attributes not collected"), Some("U17"));
         assert_eq!(of(None, "routing not recomputed"), Some("W0"));
+        let limit = "convergence not determined: the search ends at the limit";
+        assert_eq!(
+            of(Some(ReasonCode::RoutingBudget), limit),
+            Some("routing_budget")
+        );
+        assert_eq!(
+            of(Some(ReasonCode::RoutingInternal), "internal error"),
+            Some("routing_internal")
+        );
         assert_eq!(
             of(
                 None,
