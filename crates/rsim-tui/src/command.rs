@@ -699,6 +699,7 @@ pub(crate) fn query_body(
         i += 2;
         let value = match flag {
             "reply_tcp_flags" if v == "0" => Value::Array(Vec::new()),
+            "tcp_flags" if !set && v == "0" => Value::Array(Vec::new()),
             "reply_tcp_flags" => Value::from(v.split(',').collect::<Vec<_>>()),
             _ if set => Value::from(v.as_str()),
             "tcp_flags" => Value::from(v.split(',').collect::<Vec<_>>()),

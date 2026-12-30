@@ -59,7 +59,7 @@ pub const FIELDS: [FieldDef; 16] = [
     field(
         "network.transport",
         "Transport",
-        Kind::Choice(&["any", "tcp", "udp", "icmp"]),
+        Kind::Choice(&["any", "tcp", "udp", "icmp", "icmpv6"]),
         false,
     ),
     field("source.port", "Source port", Kind::Number(65535), false),
@@ -158,8 +158,8 @@ pub struct QueryForm {
     pub cursors: Vec<usize>,
     /// The TCP flags that are on, in the order of `TCP_FLAGS`.
     pub flags: [bool; 8],
-    set_flags: Option<String>,
-    extra_fields: Vec<String>,
+    raw_flags: Option<String>,
+    original: Map<String, Value>,
     /// The TCP flag with the focus in the item `Flags`.
     pub flag_at: usize,
     pub item: Item,
@@ -193,8 +193,8 @@ impl Default for QueryForm {
             values: FIELDS.iter().map(default_value).collect(),
             cursors: vec![0; FIELDS.len()],
             flags: [false; 8],
-            set_flags: None,
-            extra_fields: Vec::new(),
+            raw_flags: None,
+            original: Map::new(),
             flag_at: 0,
             item: Item::Field(0),
             more: false,
@@ -254,8 +254,29 @@ fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
+        Value::Array(a) if a.is_empty() => "0".into(),
         Value::Array(a) => a.iter().map(value_text).collect::<Vec<_>>().join(","),
         _ => String::new(),
+    }
+}
+
+fn field_value(f: &FieldDef, body: &Map<String, Value>) -> String {
+    let value = match f.key {
+        "reply" if body.get("reply") == Some(&Value::Bool(false)) => return "off".into(),
+        "reply" => return "on".into(),
+        "network.transport" => body.get(f.key).or_else(|| body.get("network.iana_number")),
+        key => body.get(key),
+    };
+    value.map_or_else(|| default_value(f), value_text)
+}
+
+fn flag_values(set: bool, value: &Value) -> (Option<String>, [bool; 8]) {
+    let text = value_text(value);
+    let flags: Vec<_> = text.split(if set { '+' } else { ',' }).collect();
+    if flags.iter().all(|f| TCP_FLAGS.contains(f)) {
+        (None, TCP_FLAGS.map(|f| flags.contains(&f)))
+    } else {
+        (Some(text), [false; 8])
     }
 }
 
@@ -293,7 +314,16 @@ impl QueryForm {
     pub fn invalid(&self, i: usize) -> Option<&'static str> {
         let v = self.values[i].trim();
         if v.is_empty() {
-            return (i < 2 && self.tried).then_some("required");
+            return (i < 2 && !self.set && self.tried).then_some("required");
+        }
+        // The API also accepts names for ICMP types and set expressions
+        // outside the form's input syntax. Keep those values verbatim.
+        if (self.set || FIELDS[i].key == "icmp_type")
+            && self.set == self.original.contains_key("mode")
+            && self.original.contains_key(FIELDS[i].key)
+            && self.values[i] == field_value(&FIELDS[i], &self.original)
+        {
+            return None;
         }
         let parts: Vec<&str> = if self.set {
             v.split(',').collect()
@@ -322,18 +352,42 @@ impl QueryForm {
         }
     }
 
+    fn unchanged(&self, key: &str) -> bool {
+        let key = match key {
+            "network.iana_number" => "network.transport",
+            "tcp_flags" => {
+                return self.original.get(key).is_some_and(|v| {
+                    let (raw, flags) = flag_values(self.set, v);
+                    self.raw_flags == raw && self.flags == flags
+                });
+            }
+            other => other,
+        };
+        FIELDS
+            .iter()
+            .position(|f| f.key == key)
+            .is_none_or(|i| self.values[i] == field_value(&FIELDS[i], &self.original))
+    }
+
     /// The flags of the query in the syntax of the command `path` or `set`.
     pub fn args(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let same_transport = self.unchanged("network.transport");
         for (i, f) in FIELDS.iter().enumerate() {
             let v = self.values[i].trim();
+            if f.key == "network.transport" && same_transport && !self.original.contains_key(f.key)
+            {
+                continue;
+            }
             match f.kind {
                 Kind::Choice(options) if f.key == "reply" => {
                     if v != options[0] {
                         out.push("--no-reply".to_string());
                     }
                 }
-                Kind::Choice(options) if v == options[0] => {}
+                Kind::Choice(options)
+                    if v == options[0]
+                        && self.original.get(f.key).and_then(Value::as_str) != Some(v) => {}
                 _ if v.is_empty() => {}
                 _ => {
                     out.push(format!("--{}", f.key));
@@ -347,70 +401,85 @@ impl QueryForm {
             .filter(|(_, on)| *on)
             .map(|(f, _)| *f)
             .collect();
-        if let Some(flags) = self.set_flags.as_ref().filter(|_| self.set) {
+        if let Some(original) = self.original.get("tcp_flags")
+            && self.set == self.original.contains_key("mode")
+            && self.unchanged("tcp_flags")
+        {
+            out.push("--tcp_flags".to_string());
+            out.push(value_text(original));
+        } else if let Some(flags) = &self.raw_flags {
             out.push("--tcp_flags".to_string());
             out.push(flags.clone());
         } else if !on.is_empty() {
             out.push("--tcp_flags".to_string());
             out.push(on.join(if self.set { "+" } else { "," }));
         }
-        if self.set {
-            out.extend_from_slice(&self.extra_fields);
+        for key in crate::command::PATH_FIELDS {
+            if key != "tcp_flags"
+                && (key != "network.iana_number" || same_transport)
+                && !FIELDS.iter().any(|f| f.key == key)
+                && let Some(v) = self.original.get(key)
+            {
+                out.extend([format!("--{key}"), value_text(v)]);
+            }
         }
         out
+    }
+
+    fn request(&self) -> Result<(Map<String, Value>, String), String> {
+        if !self.set
+            && self.original.contains_key("mode")
+            && self.raw_flags.as_deref().is_some_and(|s| s != "0")
+        {
+            return Err("Choose TCP flags for one path or keep the set query.".into());
+        }
+        let (mut body, flags) = crate::command::query_body(self.set, &self.args())?;
+        if self.set == self.original.contains_key("mode") {
+            for (key, value) in &self.original {
+                if self.unchanged(key) {
+                    body.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if body.contains_key("reply_tcp_flags")
+            && (self.value("reply") == "off"
+                || (!self.set && !matches!(self.transport(), "tcp" | "6")))
+        {
+            return Err(
+                "The command specifies TCP reply flags. Keep a TCP reply or edit the command."
+                    .into(),
+            );
+        }
+        if !body.contains_key("network.vlan.id")
+            && ["l2_priority", "network.vlan.tpid", "network.inner.vlan.id"]
+                .iter()
+                .any(|key| body.contains_key(*key))
+            && self.original.contains_key("network.vlan.id")
+        {
+            return Err(
+                "The command specifies VLAN details. Keep the VLAN or edit the command.".into(),
+            );
+        }
+        Ok((body, flags))
     }
 
     /// Sets the fields from the body of a query.
     pub fn fill(&mut self, set: bool, body: &Map<String, Value>) {
         self.set = set;
-        self.extra_fields.clear();
-        if set {
-            for key in crate::command::SET_FIELDS {
-                if key != "tcp_flags"
-                    && !FIELDS.iter().any(|f| f.key == key)
-                    && let Some(v) = body.get(key)
-                {
-                    self.extra_fields
-                        .extend([format!("--{key}"), value_text(v)]);
-                }
-            }
-        }
+        self.original.clone_from(body);
         for (i, f) in FIELDS.iter().enumerate() {
-            self.values[i] = match (f.kind, body.get(f.key)) {
-                (Kind::Choice(options), _) if f.key == "reply" => {
-                    if body.get("reply") == Some(&Value::Bool(false)) {
-                        options[1].to_string()
-                    } else {
-                        options[0].to_string()
-                    }
-                }
-                (Kind::Choice(options), Some(v)) => {
-                    let t = value_text(v);
-                    if set || options.contains(&t.as_str()) {
-                        t
-                    } else {
-                        options[0].to_string()
-                    }
-                }
-                (Kind::Choice(options), None) => options[0].to_string(),
-                (_, Some(v)) => value_text(v),
-                (_, None) => String::new(),
-            };
+            self.values[i] = field_value(f, body);
             self.cursors[i] = self.values[i].chars().count();
         }
-        let flags = body.get("tcp_flags").map(value_text).unwrap_or_default();
-        self.set_flags =
-            (set && !flags.is_empty() && !flags.split('+').all(|f| TCP_FLAGS.contains(&f)))
-                .then(|| flags.clone());
-        for (k, f) in TCP_FLAGS.iter().enumerate() {
-            self.flags[k] =
-                self.set_flags.is_none() && flags.split([',', '+']).any(|x| x.trim() == *f);
-        }
+        (self.raw_flags, self.flags) = body
+            .get("tcp_flags")
+            .map(|v| flag_values(set, v))
+            .unwrap_or_default();
         if FIELDS
             .iter()
             .enumerate()
             .any(|(i, f)| f.more && self.values[i] != default_value(f))
-            || self.set_flags.is_some()
+            || self.raw_flags.is_some()
             || self.flags.iter().any(|f| *f)
         {
             self.more = true;
@@ -602,7 +671,7 @@ impl App {
                 Some(Vec::new())
             }
             (KeyCode::Enter | KeyCode::Char(' '), Item::Flags) => {
-                f.set_flags = None;
+                f.raw_flags = None;
                 f.flags[f.flag_at] = !f.flags[f.flag_at];
                 Some(Vec::new())
             }
@@ -678,8 +747,7 @@ impl App {
             return Vec::new();
         }
         self.form.tried = false;
-        let args = self.form.args();
-        match crate::command::query_body(self.form.set, &args) {
+        match self.form.request() {
             Ok((body, flags)) => self.run_query(self.form.set, body, flags),
             Err(e) => {
                 self.error = Some(e);
@@ -945,7 +1013,7 @@ impl App {
                 Item::Flags => {
                     let label = if self.form.connection_defaults()
                         && self.form.transport() == "tcp"
-                        && self.form.set_flags.is_none()
+                        && self.form.raw_flags.is_none()
                         && !self.form.flags.contains(&true)
                     {
                         "TCP flags (SYN)"
@@ -954,7 +1022,7 @@ impl App {
                     };
                     put(buf, inner.x + 1, y, right, label, label_style(on));
                     let mut x = inner.x + 1 + LABEL_W;
-                    if let Some(raw) = &self.form.set_flags {
+                    if let Some(raw) = &self.form.raw_flags {
                         put(buf, x, y, right, raw, label_style(on));
                         self.form.rows.push((item, row));
                         y += 1;

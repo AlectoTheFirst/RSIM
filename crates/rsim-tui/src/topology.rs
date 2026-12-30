@@ -44,7 +44,7 @@ pub enum Piece {
     Drawing,
     /// `GET .../topology`
     Twin,
-    /// `GET .../topology` with `around` set to a device of the paths and
+    /// `GET .../topology` with `around` for each device of the paths and
     /// `hops=1`.
     Around,
     /// The row of the selected device in `devices`.
@@ -407,44 +407,38 @@ fn pair(e: &TopoEdge) -> (String, String) {
     (e.from.clone(), e.to.clone())
 }
 
-/// The links of a path drawing: the `physical` and `underlay` edges, and
-/// an `overlay` edge with an end that no other edge has. The roots are the
-/// nodes that no edge goes to.
-fn drawing_graph(t: &TopologyOut) -> (Graph, Vec<String>) {
-    let mut links: Vec<(String, String)> = t
+/// Keep the external end of a tunnel when it has no physical or
+/// underlay edge. For a selected group member, use its raw branch index.
+fn drawing_graph(t: &TopologyOut, q: &QueryView) -> Graph {
+    let member = q
+        .group
+        .and_then(|_| q.selected_path())
+        .and_then(|at| q.answer.as_ref()?.paths.get(at.forward));
+    let edges: Vec<_> = t
         .edges
+        .iter()
+        .filter(|e| member.is_none_or(|p| e.branches.contains(&p.index)))
+        .collect();
+    let mut nodes = nodes_of(t);
+    if let Some(path) = member {
+        let mut ids: BTreeSet<_> = path.devices().into_iter().collect();
+        for edge in &edges {
+            ids.insert(edge.from.clone());
+            ids.insert(edge.to.clone());
+        }
+        nodes.retain(|n| ids.contains(&n.id));
+    }
+    let joined: BTreeSet<_> = edges
         .iter()
         .filter(|e| e.layer != "overlay")
+        .flat_map(|e| [&e.from, &e.to])
+        .collect();
+    let links = edges
+        .into_iter()
+        .filter(|e| e.layer != "overlay" || !joined.contains(&e.from) || !joined.contains(&e.to))
         .map(pair)
         .collect();
-    let joined: BTreeSet<&str> = links
-        .iter()
-        .flat_map(|(a, b)| [a.as_str(), b.as_str()])
-        .collect();
-    let overlay: Vec<(String, String)> = t
-        .edges
-        .iter()
-        .filter(|e| {
-            e.layer == "overlay"
-                && (!joined.contains(e.from.as_str()) || !joined.contains(e.to.as_str()))
-        })
-        .map(pair)
-        .collect();
-    links.extend(overlay);
-    let into: BTreeSet<&str> = links.iter().map(|(_, b)| b.as_str()).collect();
-    let roots = t
-        .nodes
-        .iter()
-        .filter(|n| !into.contains(n.id.as_str()))
-        .map(|n| n.id.clone())
-        .collect();
-    (
-        Graph {
-            nodes: nodes_of(t),
-            links,
-        },
-        roots,
-    )
+    Graph { nodes, links }
 }
 
 /// The source of the paths and the end of each path outside its devices,
@@ -691,48 +685,108 @@ impl App {
         )
     }
 
-    /// The request of the devices of the scope when the last request of
-    /// the neighbours of the paths has its answer: the nodes of the
-    /// drawing and their neighbours, or only the nodes of the drawing when
-    /// they make more than `MAX_DRAWN` devices.
-    fn near_done(&mut self, generation: u64) -> Vec<Job> {
+    /// If expansion failed, ask for the physical links just between
+    /// devices on the paths. External tunnel peers stay in the drawing.
+    fn around_refused(&mut self) -> Vec<Job> {
         let Some(v) = &mut self.topology else {
             return Vec::new();
         };
-        v.around_left = v.around_left.saturating_sub(1);
-        if v.around_left > 0 {
-            return Vec::new();
-        }
-        let drawn: Vec<String> = v
-            .paths
-            .iter()
-            .flat_map(|g| g.nodes.iter())
-            .filter(|n| !n.id.starts_with("source:") && !n.id.starts_with("end:"))
-            .map(|n| n.id.clone())
-            .collect();
-        let ids: Vec<String> = if v.crowded || v.near.len() > MAX_DRAWN {
-            if !v.crowded {
-                v.issues.push(format!(
-                    "Paths only. {} devices with neighbours exceed the limit of {MAX_DRAWN}",
-                    v.near.len()
-                ));
-            }
-            v.crowded = true;
-            drawn
-        } else {
-            v.near.iter().cloned().collect()
-        };
-        vec![self.twin_job(generation, &ids)]
+        v.crowded = true;
+        v.around_left = 0;
+        let drawn: Vec<_> = v.near.iter().cloned().collect();
+        vec![self.twin_job(self.topo_gen, &drawn)]
     }
 
-    /// The 422 of a request of the neighbours of the paths: the view draws
-    /// the paths with no neighbours.
-    pub(crate) fn around_refused(&mut self) -> Vec<Job> {
+    /// The map can open before or after the full trace. Wait for the
+    /// matching steps and drawing before adding endpoints and warnings.
+    pub(crate) fn query_map_ready(&mut self) -> Vec<Job> {
+        let Some(q) = self.query.as_ref().filter(|q| q.map && !q.inline_pending) else {
+            return Vec::new();
+        };
+        let Some(v) = self
+            .topology
+            .as_mut()
+            .filter(|v| v.source == Source::Query && v.paths.is_none())
+        else {
+            return Vec::new();
+        };
+        let (Some(twin), Some(qid), Some(answer)) = (&self.pinned, &q.qid, &q.answer) else {
+            return Vec::new();
+        };
         let generation = self.topo_gen;
-        if let Some(v) = &mut self.topology {
-            v.crowded = true;
+        let Some(out) = &q.drawing else {
+            return vec![self.json(
+                Want::Topology {
+                    generation,
+                    piece: Piece::Drawing,
+                },
+                format!("/v1/twins/{twin}/queries/{qid}/topology"),
+                self.down(),
+            )];
+        };
+        // A separate drawing can beat the retry of an oversized full
+        // answer. Only the full form has the packet sets of group members.
+        if self.pending.values().any(|w| {
+            matches!(w,
+                Want::Query { generation, stage: crate::query::Stage::Full }
+                if *generation == self.query_gen
+            )
+        }) {
+            return Vec::new();
         }
-        self.near_done(generation)
+        if q.served_twin.as_ref() != Some(&out.twin.id) {
+            self.error = Some("The drawing belongs to another twin.".into());
+            return Vec::new();
+        }
+        let mut graph = drawing_graph(out, q);
+        let count = graph.nodes.len();
+        v.near = graph
+            .nodes
+            .iter()
+            .filter_map(|n| n.device.clone())
+            .collect();
+        let endpoints = ends(q);
+        graph.nodes.extend(endpoints.nodes);
+        graph.links.extend(endpoints.links);
+        let into: BTreeSet<_> = graph.links.iter().map(|(_, b)| b).collect();
+        v.roots = graph
+            .nodes
+            .iter()
+            .filter(|n| !into.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        if let Some(cut) = answer.results.iter().find_map(|r| r.cut) {
+            v.issues
+                .push(format!("Paths {} of {} listed", cut.listed, cut.total));
+        } else if out.kind == "path_drawing_partial" {
+            v.issues.push("Only some paths are drawn".into());
+        }
+        v.paths = Some(graph);
+        if count > MAX_DRAWN || v.near.is_empty() {
+            v.twin = Some(Graph::default());
+            v.build();
+            return Vec::new();
+        }
+        // The combined neighbourhood includes all physical links between
+        // its centres and neighbours, even across different neighbourhoods.
+        v.around_left = 1;
+        let mut params: Vec<_> = v
+            .near
+            .iter()
+            .map(|d| ("around".into(), d.clone()))
+            .collect();
+        params.extend([
+            ("hops".into(), "1".into()),
+            ("layer".into(), "physical".into()),
+        ]);
+        vec![self.json(
+            Want::Topology {
+                generation,
+                piece: Piece::Around,
+            },
+            format!("/v1/twins/{twin}/topology"),
+            params,
+        )]
     }
 
     /// The command `topology`: the drawing of the paths of the query in the
@@ -776,10 +830,10 @@ impl App {
 
     /// Opens the drawing of the paths of the query of the query view.
     fn open_query_map(&mut self) -> Vec<Job> {
-        let Some(qid) = self.query.as_ref().and_then(|q| q.qid.clone()) else {
+        if self.query.as_ref().is_none_or(|q| q.qid.is_none()) {
             self.error = Some("the query has no answer".into());
             return Vec::new();
-        };
+        }
         if let Some(q) = &mut self.query {
             q.map = true;
         }
@@ -789,7 +843,7 @@ impl App {
             self.layers.clone(),
         ));
         self.show_topology();
-        self.map_jobs(&qid)
+        self.map_jobs()
     }
 
     fn show_topology(&mut self) {
@@ -801,9 +855,9 @@ impl App {
         self.error = None;
     }
 
-    /// The requests of the drawing of the paths of the query `qid`, with
+    /// The requests of the drawing of the paths of the query, with
     /// the selection and the place of the view kept.
-    pub(crate) fn map_jobs(&mut self, qid: &str) -> Vec<Job> {
+    pub(crate) fn map_jobs(&mut self) -> Vec<Job> {
         let layers = self.layers.clone();
         if let Some(v) = &mut self.topology {
             let mut fresh = TopologyView::new(Source::Query, v.back, layers);
@@ -812,7 +866,7 @@ impl App {
             fresh.area = v.area;
             *v = fresh;
         }
-        self.topology_requests_of(Some(qid))
+        self.topology_requests()
     }
 
     /// Requests the topology view again, with the selection and the place
@@ -837,13 +891,9 @@ impl App {
         }
     }
 
+    /// Request the map of the query or the physical topology of the
+    /// scope, and the pairs of links with the layers applied.
     fn topology_requests(&mut self) -> Vec<Job> {
-        self.topology_requests_of(None)
-    }
-
-    /// The first requests of the view: the drawing of the query `qid` or
-    /// the topology of the scope, and the pairs of `links` with the layers.
-    fn topology_requests_of(&mut self, qid: Option<&str>) -> Vec<Job> {
         self.topo_gen += 1;
         let generation = self.topo_gen;
         let Some(twin) = self.pinned.clone() else {
@@ -851,18 +901,9 @@ impl App {
         };
         let down = self.down();
         let mut jobs = Vec::new();
-        match (qid, self.topology.as_ref().map(|v| v.source.clone())) {
-            (Some(qid), _) => {
-                jobs.push(self.json(
-                    Want::Topology {
-                        generation,
-                        piece: Piece::Drawing,
-                    },
-                    format!("/v1/twins/{twin}/queries/{qid}/topology"),
-                    down.clone(),
-                ));
-            }
-            (None, Some(Source::Twin(scope))) => {
+        match self.topology.as_ref().map(|v| v.source.clone()) {
+            Some(Source::Query) => jobs.extend(self.query_map_ready()),
+            Some(Source::Twin(scope)) => {
                 let mut query = scope.query();
                 query.push(("layer".into(), "physical".into()));
                 jobs.push(self.json(
@@ -963,14 +1004,10 @@ impl App {
         piece: Piece,
         value: Value,
     ) -> Vec<Job> {
-        if generation != self.topo_gen {
+        if generation != self.topo_gen || self.pinned.is_none() {
             return Vec::new();
         }
-        let Some(twin) = self.pinned.clone() else {
-            return Vec::new();
-        };
         let unreadable = |e: serde_json::Error| format!("the answer is not readable: {e}");
-        let mut jobs = Vec::new();
         if let Some(v) = &mut self.topology
             && let Some(message) = piece.partial(&value)
         {
@@ -984,6 +1021,23 @@ impl App {
         }
         match piece {
             Piece::Drawing => {
+                let Some(q) = &mut self.query else {
+                    return Vec::new();
+                };
+                match serde_json::from_value(value) {
+                    Ok(out) => q.drawing = Some(out),
+                    Err(e) => {
+                        self.error = Some(unreadable(e));
+                        return Vec::new();
+                    }
+                }
+                return self.query_map_ready();
+            }
+            Piece::DeviceRow | Piece::Interfaces => {
+                self.card_done(piece, &value);
+                return Vec::new();
+            }
+            Piece::Around | Piece::Twin => {
                 let mut out = match serde_json::from_value::<TopologyOut>(value) {
                     Ok(o) => o,
                     Err(e) => {
@@ -991,102 +1045,35 @@ impl App {
                         return Vec::new();
                     }
                 };
-                if let Some(q) = &self.query
-                    && q.group.is_some()
-                    && let Some(at) = q.selected_path()
-                    && let Some(path) = q.answer.as_ref().and_then(|a| a.paths.get(at.forward))
-                {
-                    out.edges.retain(|e| e.branches.contains(&path.index));
-                    let mut ids: BTreeSet<_> = path.devices().into_iter().collect();
-                    for edge in &out.edges {
-                        ids.insert(edge.from.clone());
-                        ids.insert(edge.to.clone());
-                    }
-                    out.nodes.retain(|n| ids.contains(&n.id));
-                }
-                let (mut graph, _) = drawing_graph(&out);
-                let ids: Vec<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
-                let devices: Vec<String> = graph
-                    .nodes
-                    .iter()
-                    .filter_map(|n| n.device.clone())
-                    .collect();
-                if let Some(q) = &self.query {
-                    let e = ends(q);
-                    graph.nodes.extend(e.nodes);
-                    graph.links.extend(e.links);
-                }
-                let into: BTreeSet<&str> = graph.links.iter().map(|(_, b)| b.as_str()).collect();
-                let roots = graph
-                    .nodes
-                    .iter()
-                    .filter(|n| !into.contains(n.id.as_str()))
-                    .map(|n| n.id.clone())
-                    .collect();
-                let Some(v) = &mut self.topology else {
+                if self.pinned.as_ref() != Some(&out.twin.id) {
+                    self.error = Some("The physical topology belongs to another twin.".into());
                     return Vec::new();
-                };
-                if let Some(cut) = self
-                    .query
-                    .as_ref()
-                    .and_then(|q| q.answer.as_ref())
-                    .and_then(|a| a.results.iter().find_map(|r| r.cut))
-                {
-                    v.issues
-                        .push(format!("Paths {} of {} listed", cut.listed, cut.total));
                 }
-                v.paths = Some(graph);
-                v.roots = roots;
-                if ids.len() > MAX_DRAWN {
-                    v.twin = Some(Graph::default());
-                } else if devices.is_empty() {
-                    jobs.push(self.twin_job(generation, &ids));
-                } else {
-                    v.near = ids.iter().cloned().collect();
-                    v.around_left = devices.len();
-                    for d in devices {
-                        jobs.push(self.json(
-                            Want::Topology {
-                                generation,
-                                piece: Piece::Around,
-                            },
-                            format!("/v1/twins/{twin}/topology"),
-                            vec![
-                                ("around".to_string(), d),
-                                ("hops".to_string(), "1".to_string()),
-                                ("layer".to_string(), "physical".to_string()),
-                            ],
-                        ));
-                    }
-                }
-            }
-            Piece::DeviceRow | Piece::Interfaces => {
-                self.card_done(piece, &value);
-                return Vec::new();
-            }
-            Piece::Around => {
-                let out = match serde_json::from_value::<TopologyOut>(value) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        self.error = Some(unreadable(e));
-                        return Vec::new();
-                    }
-                };
                 if let Some(v) = &mut self.topology {
-                    v.near
-                        .extend(out.nodes.iter().filter_map(|n| n.device.clone()));
-                }
-                return self.near_done(generation);
-            }
-            Piece::Twin => {
-                let out = match serde_json::from_value::<TopologyOut>(value) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        self.error = Some(unreadable(e));
-                        return Vec::new();
+                    if piece == Piece::Around {
+                        v.around_left = 0;
+                        let size = out
+                            .nodes
+                            .iter()
+                            .map(|n| &n.id)
+                            .chain(v.paths.iter().flat_map(|p| p.nodes.iter().map(|n| &n.id)))
+                            .collect::<BTreeSet<_>>()
+                            .len();
+                        if size > MAX_DRAWN {
+                            v.crowded = true;
+                            v.issues.push(format!(
+                                "Paths only. {size} nodes with neighbours exceed the limit of {MAX_DRAWN}"
+                            ));
+                            out.nodes
+                                .retain(|n| n.device.as_ref().is_some_and(|d| v.near.contains(d)));
+                            let ids: BTreeSet<_> = out.nodes.iter().map(|n| &n.id).collect();
+                            out.edges
+                                .retain(|e| ids.contains(&e.from) && ids.contains(&e.to));
+                        } else {
+                            v.near
+                                .extend(out.nodes.iter().filter_map(|n| n.device.clone()));
+                        }
                     }
-                };
-                if let Some(v) = &mut self.topology {
                     v.twin = Some(Graph {
                         nodes: nodes_of(&out),
                         links: out
@@ -1135,7 +1122,7 @@ impl App {
             }
         }
         let Some(v) = &mut self.topology else {
-            return jobs;
+            return Vec::new();
         };
         let had = v.too_many.is_some();
         v.build();
@@ -1147,7 +1134,7 @@ impl App {
         if field {
             self.edit(LineKind::Device, "");
         }
-        jobs
+        Vec::new()
     }
 
     /// The device field for the 422 of a scope above the node limit of the

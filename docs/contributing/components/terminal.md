@@ -22,11 +22,13 @@ Send each `down` parameter in [layer order](../../../crates/rsim-tui/tests/integ
 
 Use [`query_body`](../../../crates/rsim-tui/src/command.rs) for both the palette and the [Trace form](../../../crates/rsim-tui/src/form.rs). Cover connection defaults and `--unstated all`. Update [command completion](../../../crates/rsim-tui/src/line.rs) when flags change. Let focused text fields consume printable keys before global shortcuts. Wait 200 ms after typing before requesting address or ingress completions. Discard suggestions when the field or generation changes.
 
-- A path keeps IP addresses and ingress as text. It converts other scalar values to unsigned integers when possible. It splits `tcp_flags` into an array.
+- A path keeps IP addresses and ingress as text. It converts other scalar values to unsigned integers when possible. It splits `tcp_flags` into an array. The value `0` gives an empty array.
 - A set sends `mode` as `set` and keeps packet fields including `tcp_flags` as text.
 - Both modes encode `reply_tcp_flags` as an array. The value `0` gives an empty array. The flag `--no-reply` sets `reply` to false.
 
-After the [query POST](../../../crates/rsim-tui/src/query.rs), fetch `form=steps` and then `form=full`. Keep [answer decoding](../../../crates/rsim-tui/src/answer.rs) separate from [drawing](../../../crates/rsim-tui/src/trace.rs). Count forward outcomes from summary parts. Keep the original requests, reasons and reply summaries even when the API lists no paths. Show forwarding groups only for complete set listings whose groups cover each branch exactly once. Preserve the original branch index when opening a group member.
+Merge edits into the original request. Preserve the types and values of untouched fields, including command options outside the form. Warn before submitting edits that conflict with those options.
+
+After the [query POST](../../../crates/rsim-tui/src/query.rs), fetch `form=steps` and then `form=full&drawing=true`. Retry the full form alone if the combined response is too large or the server refuses the drawing. Request a separate drawing only when the map needs it. Keep [answer decoding](../../../crates/rsim-tui/src/answer.rs) separate from [drawing](../../../crates/rsim-tui/src/trace.rs). Count forward outcomes from summary parts. Keep the original requests, reasons and reply summaries even when the API lists no paths. Show forwarding groups only for complete set listings whose groups cover each branch exactly once. Preserve the original branch index when opening a group member.
 
 Request source lines for the selected step and pass `reply_of` for a reply. Show rewrites of the current header. Use the input header when a step has no output. Keep assumptions and source spans with the step. An exit leaves delivery beyond the interface unverified.
 
@@ -42,7 +44,7 @@ In the [table and row panel](../../../crates/rsim-tui/src/view.rs), show the rea
 
 Keep the [layout](../../../crates/rsim-tui/src/layout.rs) deterministic. Order nodes within each rank by ID. Merge parallel links in order of precedence from `Path` to `Down` to `Plain`. Mark a link down only if a layer affects an endpoint device and the links table with the layers applied has no row in either direction.
 
-In an open forwarding group, restrict the [query map](../../../crates/rsim-tui/src/topology.rs) and forward replay to the selected path. Drop neighbours first if expansion exceeds `MAX_DRAWN` or the server rejects a neighbour lookup for exceeding its node limit. Prompt for a device if the layout exceeds 300 nodes or the server rejects the requested scope for exceeding 2,000 nodes.
+In an open forwarding group, restrict the [query map](../../../crates/rsim-tui/src/topology.rs) and forward replay to the selected path. Keep external peers in the drawing. Use the nodes' `device` values for a single physical lookup with repeated `around` parameters. Drop neighbours first if expansion exceeds `MAX_DRAWN` or the server rejects a neighbour lookup for exceeding its node limit. Prompt for a device if the layout exceeds 300 nodes or the server rejects the requested scope for exceeding 2,000 nodes.
 
 ## Tests and stored frames
 
