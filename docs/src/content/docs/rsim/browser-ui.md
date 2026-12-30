@@ -80,7 +80,7 @@ The round trip in milliseconds measures how long the browser waited for the quer
 
 ## Topology layers
 
-On a large network, start with Show in topology from a trace or select one device in the Device field. The map can display up to 300 devices. A path view includes neighbours when they fit. Use Focus path to fit the selected route and Fit the map to return to the wider view.
+On a large network, start with Show in topology from a trace or select one device in the Device field. The map can display up to 300 devices. A path view includes neighbours when they fit. Use Focus path to fit the selected route and Fit the map to return to the wider view. Fit includes all guest cards, even when the map needs to hide their labels. Zoom in to read a label. When you pan, the map draws guest links for visible cards and keeps links on the selected path.
 
 The map uses the first 1,024 forward paths. For a partial drawing, it shows the listed count and the total when available. It identifies a selected path outside the list.
 

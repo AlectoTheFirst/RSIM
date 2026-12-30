@@ -10,7 +10,7 @@ import type { Card, Line, MapLayout } from "./layout";
 import type { PathMarks } from "./paths";
 import { activeLines, quietCards } from "./select";
 import { type Box, Collider, cardClass, cardLines, labelBox, lineClass, openView, panKey, pathData, speedBox, tagBox, tagWidth, textInset, wheelFactor } from "./draw";
-import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, sameCards, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
+import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, resizeView, sameCards, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
 import { type TopologyOverlay, isPairDown } from "../whatif/model";
 
 const H = SIZE.mapCardHeight;
@@ -45,7 +45,7 @@ export function MapCanvas(props: {
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState<MapView | null>(null);
-  const fitted = useRef<{ layout: MapLayout; key: string } | null>(null);
+  const fitted = useRef<{ layout: MapLayout; key: string; w: number; h: number } | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const drag = useRef<{ x: number; y: number; view: MapView; moved: boolean; id: number } | null>(null);
@@ -63,13 +63,16 @@ export function MapCanvas(props: {
   }, []);
 
   useLayoutEffect(() => {
-    if (size.w === 0 || size.h === 0 || fitted.current?.layout === props.layout) return;
+    if (size.w === 0 || size.h === 0) return;
     const had = fitted.current;
-    fitted.current = { layout: props.layout, key: props.viewKey };
+    fitted.current = { layout: props.layout, key: props.viewKey, ...size };
     // A layer with the same cards in the same drawing keeps the zoom and the pan.
-    if (had !== null && had.key === props.viewKey && sameCards(had.layout, props.layout)) return;
+    if (had !== null && had.key === props.viewKey && (had.layout === props.layout || sameCards(had.layout, props.layout))) {
+      if (had.w !== size.w || had.h !== size.h) setView((v) => v && resizeView(v, props.layout, had, size.w, size.h));
+      return;
+    }
     setView(openView(props.layout, [...props.marks.cards], size.w, size.h, props.marks.cards.size > 0));
-  }, [props.layout, size.w, size.h]);
+  }, [props.layout, props.viewKey, size.w, size.h]);
 
   useEffect(() => {
     const b = box.current;
@@ -225,7 +228,7 @@ function MapLayers(props: {
   const { view, w, h, layer, marks, graph, whatIf } = props;
   const z = view.zoom;
   const win = windowOf(view, w, h);
-  const culled = cull(props.index, win, layer);
+  const culled = cull(props.index, win, layer, marks.pairs);
   const { cards } = culled;
   // The lines of the pairs that the graph keeps, with the pair of the graph.
   const lines = culled.lines.flatMap((l) => {
@@ -236,7 +239,7 @@ function MapLayers(props: {
   const under =
     layer === "physical"
       ? []
-      : cull(props.index, win, "physical").lines.filter((l) => layer !== "underlay" || !graph.pair.has(pairKey("underlay", l.pair.a, l.pair.b)));
+      : cull(props.index, win, "physical", marks.pairs).lines.filter((l) => layer !== "underlay" || !graph.pair.has(pairKey("underlay", l.pair.a, l.pair.b)));
   const active = activeLines(graph, [props.selected, props.hover], layer);
   const quiet = useMemo(() => quietCards(graph, layer, marks.cards), [graph, layer, marks]);
   const text = showsText(z);

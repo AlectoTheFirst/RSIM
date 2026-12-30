@@ -5,10 +5,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { SIZE, TYPE } from "../src/theme";
-import { buildGraph, pairKey, type MapGraph, type TopologyOut } from "../src/topology/graph";
+import { buildGraph, guestsOf, pairKey, type MapGraph, type TopologyOut } from "../src/topology/graph";
 import { ROW_MAX, layoutMap, type Card, type MapLayout } from "../src/topology/layout";
 import { pathGraphInput, pathsOf, type PathBriefOut } from "../src/topology/paths";
-import { cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
+import { centreOn, resizeView, ZOOM_MIN, cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
 import { campus, fabric, overlay, physical, site } from "./topologyEstates";
 
 const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
@@ -616,6 +616,43 @@ it("returns the same cards and links in layout order for a wide window and its f
     expect(cull(ix, window, layer)).toEqual({
       cards: layout.cards.filter((card) => cards.has(card)),
       lines: layout.lines.filter((line) => lines.has(line)),
+    });
+  }
+});
+
+describe("guest stack overview", () => {
+  for (const count of [300, 2000]) {
+    it(`fits every card of a ${count}-guest host and limits offscreen links`, () => {
+      const pathEndpoints = guestsOf(["device", "endpoint", "port"],
+        Array.from({ length: count }, (_, i) => ["leaf-001", "vm" + i, "tap" + i]));
+      const layout = layoutMap(buildGraph({ topology: fabric(1, 1, 0).topology, pathEndpoints }));
+      const ix = indexLayout(layout);
+      expect(ix.attachments.size).toBe(count);
+      for (const [w, h] of [[1100, 700], [420, 1160]] as const) {
+        const fit = fitView(layout, w, h);
+        expect(fit.zoom < ZOOM_MIN).toBe(count === 2000);
+        const all = cull(ix, windowOf(fit, w, h), "physical", new Set());
+        expect(all.cards.length).toBe(count + 2);
+        expect(all.lines.length).toBe(count + 1);
+        expect(all.cards.filter((c) => c.node.kind === "device")).toHaveLength(2);
+        expect(resizeView(fit, layout, { w, h }, h, w)).toEqual(fitView(layout, h, w));
+        const step = zoomIn(fit, w, h);
+        expect(step.zoom / fit.zoom).toBeCloseTo(1.25);
+        expect(zoomOut(step, w, h).zoom).toBeCloseTo(fit.zoom, 10);
+        const panned = panBy(fit, 20, -40);
+        expect(zoomIn(panned, w, h).zoom).toBe(step.zoom);
+        for (const card of [layout.card.get("d:leaf-001")!, all.cards[0]!, all.cards.at(-1)!]) {
+          const focus = centreOn(zoomAt(fit, 1 / fit.zoom, w / 2, h / 2), card, w, h);
+          expect(hitTest(ix, focus, w / 2, h / 2, "physical")).toEqual({ kind: "card", card });
+          const local = cull(ix, windowOf(focus, w, h), "physical", new Set());
+          expect(local.lines.length).toBeLessThanOrEqual(local.cards.length + 1);
+          const resized = resizeView(focus, layout, { w, h }, h, w);
+          expect(hitTest(ix, resized, h / 2, w / 2, "physical")).toEqual({ kind: "card", card });
+        }
+        const rect = { x: 0, y: 0, w: layout.width, h };
+        const marked = new Set(layout.lines.map((l) => l.key));
+        expect(cull(ix, rect, "physical", marked)).toEqual(cull(ix, rect, "physical"));
+      }
     });
   }
 });
