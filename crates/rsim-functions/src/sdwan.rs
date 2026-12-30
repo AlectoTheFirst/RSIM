@@ -140,6 +140,7 @@ impl OverlaySelect {
         ctx: &Context,
         state: &FlowState,
         out: &mut Vec<Branch>,
+        room: usize,
     ) {
         let pinned = rule.is_some() && !links.is_empty();
         let kept: Vec<&OverlayTunnel> = self
@@ -248,8 +249,12 @@ impl OverlaySelect {
                     )
                     .with_spans(t.spans.clone()),
             )),
+            many if many.len() > room.saturating_sub(out.len()) => {
+                out.push(attach(self.meta.over_limit(set, ctx, state)));
+            }
             many => {
                 let count = u32::try_from(many.len()).expect("too many tunnels");
+                let alt_key: std::sync::Arc<str> = alt_key.into();
                 for (i, t) in many.iter().enumerate() {
                     out.push(attach(
                         self.meta
@@ -342,6 +347,29 @@ impl NetFunction for OverlaySelect {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        self.apply_with_room(input, ctx, state, usize::MAX)
+    }
+
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let out = self.apply_with_room(input, ctx, state, room);
+        self.meta.bounded(input, ctx, state, room, out)
+    }
+}
+
+impl OverlaySelect {
+    fn apply_with_room(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Vec<Branch> {
         if input.is_empty() {
             return Vec::new();
         }
@@ -370,6 +398,9 @@ impl NetFunction for OverlaySelect {
         let each = (BTreeSet::new(), false);
         let mut out = Vec::new();
         for (set, decision) in evaluate_flow(state, &rules, &each, input, &|_| Tri::True) {
+            if out.len() > room {
+                return out;
+            }
             match decision {
                 Decision::Action {
                     action: (links, mandatory),
@@ -381,7 +412,9 @@ impl NetFunction for OverlaySelect {
                     };
                     let spans = crate::rules::spans_of(&self.steering, &decided_by);
                     let start = out.len();
-                    self.select(set, &links, mandatory, rule, &spans, ctx, state, &mut out);
+                    self.select(
+                        set, &links, mandatory, rule, &spans, ctx, state, &mut out, room,
+                    );
                     if decided_by.contains(&RuleRef::Aggregate) {
                         for branch in &mut out[start..] {
                             branch

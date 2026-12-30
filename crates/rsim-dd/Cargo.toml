@@ -25,3 +25,7 @@ workspace = true
 [[bench]]
 name = "ops"
 harness = false
+
+[[bench]]
+name = "retention"
+harness = false

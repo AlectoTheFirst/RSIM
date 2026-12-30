@@ -76,3 +76,56 @@ pub(super) fn schedule(units: usize) -> Option<usize> {
     WORKERS.set(Some((requested, peak.max(actual))));
     Some(actual)
 }
+
+/// Synchronous notifications on the calculating thread. The bench owns
+/// the clock and any storage for summaries. Workers never inherit this.
+pub enum Phase {
+    Enter(&'static str),
+    Leave,
+    Group(RouteKey, &'static str),
+}
+
+thread_local! {
+    static OBSERVER: Cell<Option<fn(Phase)>> = const { Cell::new(None) };
+    static VALIDATE_SPARSE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn observe(callback: Option<fn(Phase)>) {
+    OBSERVER.set(callback);
+}
+
+pub struct Scope(Option<fn(Phase)>);
+
+#[must_use]
+pub fn phase(name: &'static str) -> Scope {
+    let observer = OBSERVER.get();
+    if let Some(send) = observer {
+        send(Phase::Enter(name));
+    }
+    Scope(observer)
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some(send) = self.0 {
+            send(Phase::Leave);
+        }
+    }
+}
+
+pub fn group(keys: &std::collections::BTreeSet<RouteKey>, status: &'static str) {
+    if let Some(send) = OBSERVER.get() {
+        for &key in keys {
+            send(Phase::Group(key, status));
+        }
+    }
+}
+
+/// Compare validation with fresh solving for sparse independent units.
+pub fn validate_sparse(enabled: bool) {
+    VALIDATE_SPARSE.set(enabled);
+}
+
+pub(super) fn validating_sparse() -> bool {
+    VALIDATE_SPARSE.get()
+}

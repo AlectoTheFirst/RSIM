@@ -675,6 +675,7 @@ export interface ImpactCounts {
   confirmedConvergence: number;
   confirmedAssertions: number;
   confirmedSymmetry: number;
+  resolvedUnhandled: number;
   confirmedTotal: number;
   regressions: number;
   uncertainCauses: number;
@@ -692,6 +693,7 @@ export function impactCounts(report: ImpactOut | null): ImpactCounts {
       confirmedConvergence: 0,
       confirmedAssertions: 0,
       confirmedSymmetry: 0,
+      resolvedUnhandled: 0,
       confirmedTotal: 0,
       regressions: 0,
       uncertainCauses: 0,
@@ -707,7 +709,8 @@ export function impactCounts(report: ImpactOut | null): ImpactCounts {
   const confirmedConvergence = c.convergence.length;
   const confirmedAssertions = c.assertions.length;
   const confirmedSymmetry = c.symmetry.length;
-  const confirmedTotal = confirmedRoutes + confirmedSessions + confirmedConvergence + confirmedAssertions + confirmedSymmetry;
+  const resolvedUnhandled = c.resolved_unhandled?.length ?? 0;
+  const confirmedTotal = confirmedRoutes + confirmedSessions + confirmedConvergence + confirmedAssertions + confirmedSymmetry + resolvedUnhandled;
   const regressions =
     c.assertions.filter((a) => a.before === "pass" && a.after === "fail").length + c.symmetry.filter((s) => s.regression).length;
   let uncertainRoutes = 0;
@@ -722,6 +725,7 @@ export function impactCounts(report: ImpactOut | null): ImpactCounts {
     confirmedConvergence,
     confirmedAssertions,
     confirmedSymmetry,
+    resolvedUnhandled,
     confirmedTotal,
     regressions,
     uncertainCauses: report.uncertain.length,
@@ -740,7 +744,7 @@ export function impactKey(session: WhatIfSession | null, suites: readonly string
   return JSON.stringify([session.kind, sc.scenario, sc.revision, sc.base, sc.twin.id, suites]);
 }
 
-export type ImpactCategory = "routes" | "sessions" | "convergence" | "assertions" | "symmetry";
+export type ImpactCategory = "routes" | "sessions" | "convergence" | "assertions" | "symmetry" | "coverage";
 
 /** Filters a list of items by case-insensitive substring match against `fields`. */
 export function filterByQuery<T>(items: readonly T[], query: string, fields: (item: T) => (string | null | undefined)[]): T[] {
@@ -804,6 +808,7 @@ export function defaultCategory(report: ImpactOut | null): ImpactCategory {
   if (c.routes.length > 0) return "routes";
   if (c.sessions.length > 0) return "sessions";
   if (c.convergence.length > 0) return "convergence";
+  if (c.resolved_unhandled?.length) return "coverage";
   return "routes";
 }
 

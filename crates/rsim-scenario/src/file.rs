@@ -138,15 +138,15 @@ pub(crate) fn title(title: Option<&str>) -> Result<Option<String>, QueryError> {
     Ok(Some(t.to_string()))
 }
 
-/// The edits of a layer. Each edit is a layer of the engine.
-pub(crate) fn edits(edits: &[EditIn]) -> Result<Vec<EditIn>, QueryError> {
+/// Each edit must form a layer of the engine, even in a disabled slot.
+pub(crate) fn check_edits(edits: &[EditIn]) -> Result<(), QueryError> {
     if edits.is_empty() || edits.len() > EDITS {
         return Err(invalid(format!("a layer has 1 to {EDITS} edits")));
     }
     for (k, e) in edits.iter().enumerate() {
         crate::layers::edit(e).map_err(|t| invalid(format!("edit {}: {t}", k + 1)))?;
     }
-    Ok(edits.to_vec())
+    Ok(())
 }
 
 /// The description of a scenario. An empty description is no
@@ -298,10 +298,12 @@ impl File {
 
     /// Adds a layer after the layers of the newest revision.
     pub fn add_layer(&mut self, author: &str, layer: &LayerIn) -> Result<(), QueryError> {
+        let title = title(layer.title.as_deref())?;
+        check_edits(&layer.edits)?;
         let entry = Entry {
-            title: title(layer.title.as_deref())?,
+            title,
             author: author.to_string(),
-            edits: edits(&layer.edits)?,
+            edits: layer.edits.clone(),
         };
         let head = &self.revisions[self.head()];
         let base = head.base.clone();
@@ -333,7 +335,8 @@ impl File {
             entry.title = title(Some(t))?;
         }
         if let Some(e) = &change.edits {
-            entry.edits = edits(e)?;
+            check_edits(e)?;
+            entry.edits.clone_from(e);
         }
         let enabled = change.enabled.unwrap_or(layers[i].enabled);
         let action = if entry != old {
@@ -374,12 +377,17 @@ impl File {
             return Err(invalid(format!("the base of {} is {base}", self.name)));
         }
         let mut layers = head.layers.clone();
+        let mut changed = BTreeMap::new();
         for h in hashes {
             let at = format!("layer {} edit {}", h.layer, h.edit);
-            let Some(slot) = h.layer.checked_sub(1).and_then(|i| layers.get_mut(i)) else {
+            let Some(i) = h.layer.checked_sub(1).filter(|&i| i < layers.len()) else {
                 return Err(invalid(format!("{at}: no such layer")));
             };
-            let mut entry = self.pool[&slot.key].clone();
+            // Apply duplicate edits in request order and validate the whole
+            // batch before exposing any new content in the shared pool.
+            let entry = changed
+                .entry(i)
+                .or_insert_with(|| self.entry(&layers[i]).clone());
             match h.edit.checked_sub(1).and_then(|k| entry.edits.get_mut(k)) {
                 Some(EditIn::ReplaceSection { base_hash, .. }) => {
                     base_hash.clone_from(&h.base_hash);
@@ -387,7 +395,9 @@ impl File {
                 Some(_) => return Err(invalid(format!("{at}: not a section replacement"))),
                 None => return Err(invalid(format!("{at}: no such edit"))),
             }
-            slot.key = self.intern(entry);
+        }
+        for (i, entry) in changed {
+            layers[i].key = self.intern(entry);
         }
         self.push(
             format!("rebase to {base}"),
@@ -650,6 +660,58 @@ mod tests {
             );
         }
         assert_eq!(f.revisions.len(), 5);
+    }
+
+    #[test]
+    fn rebase_interns_only_the_final_layer_and_preserves_every_previous_revision() {
+        let mut f = file();
+        f.add_layer(
+            "ann",
+            &LayerIn {
+                edits: vec![replace("aa"), replace("bb")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.remember(Some("previous"), "request");
+        let before = f.clone();
+        let hash = |edit, h: &str| BaseHash {
+            layer: 3,
+            edit,
+            base_hash: h.into(),
+        };
+        assert!(
+            f.rebase("bob", BASE_B, &[hash(1, "cc"), hash(3, "ff")])
+                .is_err()
+        );
+        assert_eq!(f, before);
+        f.rebase(
+            "bob",
+            BASE_B,
+            &[hash(1, "cc"), hash(2, "dd"), hash(1, "ee")],
+        )
+        .unwrap();
+        assert_eq!(f.pool.len(), before.pool.len() + 1);
+        assert_eq!(f.revisions[..before.revisions.len()], before.revisions);
+        let last = &f.revisions[f.head()];
+        let entry = f.entry(&last.layers[2]);
+        assert_eq!(entry.edits, [replace("ee"), replace("dd")]);
+        assert_eq!(entry.author, "ann");
+        assert_eq!(last.author, "bob");
+        assert_eq!(tag(&f, 1), tag(&before, 1));
+        assert_ne!(tag(&f, 3), tag(&before, 3));
+        let stored: File = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(
+            stored.replay(Some("previous"), "request").unwrap(),
+            Some(before.head())
+        );
+        for index in 0..before.revisions.len() {
+            assert_eq!(stored.to_spec(index), before.to_spec(index));
+        }
+        let mut imported = stored.imported(None).unwrap();
+        assert_eq!(imported.to_spec(imported.head()), f.to_spec(f.head()));
+        imported.revert("operator", "r4").unwrap();
+        assert_eq!(tag(&imported, 3), tag(&before, 3));
     }
 
     #[test]

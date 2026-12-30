@@ -7,7 +7,7 @@ import type { SetAnswer } from "../src/api/types";
 import { topologySearch } from "../src/page/url";
 import { ApiProblem } from "../src/api/client";
 import { buildGraph, countsOf, deviceId, egressPort, endpointId, groupId, guestsOf, linkCount, linksOfEdge, natural, neighboursOf, outsideId, pairKey, portOf, speedText, speedsOf, type TopologyOut } from "../src/topology/graph";
-import { overlayOf, pathDevices, pathGraphInput, pathMarks, pathsOf, queryText, withPeers, type PathBriefOut } from "../src/topology/paths";
+import { overlayOf, pathDevices, pathGraphInput, pathMarks, pathListing, pathsOf, queryText, withPeers, type PathBriefOut } from "../src/topology/paths";
 import { MAX_DRAWN, type Scope, type ScopeApi, collapseScope, expandScope, resolveScope, scopeOf, scopeSearch, siteOptions, sitesOf, tooManyNodes, withoutQuery } from "../src/topology/scope";
 import { activeLines, deviceFacts, entryPoint, linksOf } from "../src/topology/select";
 import { site } from "./topologyEstates";
@@ -149,6 +149,35 @@ describe("the graph of a site", () => {
   it("gives the lines of the selected card and of the card under the pointer in one layer", () => {
     expect([...activeLines(g, ["d:acc-01", null], "overlay")]).toEqual([pairKey("overlay", "d:acc-01", "d:acc-03")]);
     expect(activeLines(g, ["d:edge-01", "o:isp-a"], "physical").size).toBe(3);
+  });
+});
+
+describe("path listing on the map", () => {
+  const trace = (total: number) => {
+    const listed = Math.min(total, 1024);
+    const branches = Array.from({ length: listed }, (_, index) => ({ ...steps.answer.branches[0]!, index }));
+    return { ...steps, answer: { ...steps.answer, branches, branches_cut: total > listed ? { listed, total } : null } };
+  };
+
+  it.each([1023, 1024])("shows a complete drawing of %i paths", (total) => {
+    expect(pathListing(trace(total), drawing, null)).toEqual({ label: "All paths", notice: null, omitted: null });
+  });
+
+  it("counts paths before selection and identifies an omitted branch", () => {
+    const out = trace(1025);
+    const partial = { kind: "path_drawing_partial" };
+    expect(pathListing(out, partial, null)).toEqual({ label: "Listed paths", notice: "1024 of 1025 paths listed", omitted: null });
+    expect(pathListing(out, drawing, 1023)).toEqual({ label: "Forward path 1024", notice: "1024 of 1025 paths listed", omitted: null });
+    expect(pathListing(out, partial, 1024).omitted).toBe("Forward path 1025 is outside the path list");
+    expect(pathsOf(out, 1024)).toEqual([]);
+  });
+
+  it("reports partial drawings and overflow without claiming an exact total", () => {
+    const unknown = "1024 paths listed. Total not known";
+    expect(pathListing(trace(1024), { kind: "path_drawing_partial" }, null).notice).toBe(unknown);
+    const out = trace(1025);
+    expect(pathListing({ ...out, answer: { ...out.answer, branches_overflow: true } }, drawing, null).notice).toBe(unknown);
+    expect(pathListing(trace(Number.MAX_SAFE_INTEGER + 1), drawing, null).notice).toBe(unknown);
   });
 });
 

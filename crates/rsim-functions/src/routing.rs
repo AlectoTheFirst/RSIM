@@ -275,6 +275,29 @@ impl NetFunction for RouteLookup {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        self.apply_with_room(input, ctx, state, usize::MAX)
+    }
+
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        let out = self.apply_with_room(input, ctx, state, room);
+        self.meta.bounded(input, ctx, state, room, out)
+    }
+}
+
+impl RouteLookup {
+    fn apply_with_room(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Vec<Branch> {
         if input.is_empty() {
             return Vec::new();
         }
@@ -332,6 +355,24 @@ impl NetFunction for RouteLookup {
             let first = out.len();
             let (groups, unmatched, route_uncertain) = table.split(&packets, SAMPLE);
             for g in groups {
+                if out.len() > room {
+                    return out;
+                }
+                let count = g.group.next_hops.len() + usize::from(g.group.discard);
+                if g.group.unknown.is_none()
+                    && matches!(
+                        g.group.kind,
+                        RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_)
+                    )
+                    && count > room.saturating_sub(out.len())
+                {
+                    out.push(
+                        self.meta
+                            .over_limit(g.packets, ctx, state)
+                            .with_spans(g.spans),
+                    );
+                    continue;
+                }
                 self.route_branches(&mut out, vrf, g, ctx, state);
             }
             let no_route = match &self.fallback {
@@ -529,28 +570,31 @@ impl RouteLookup {
         }
         // The key of the choice comes from the content of the group, so it
         // is the same in each run.
-        let key = if g.count == 1 && g.exact {
-            format!("{vrf} {what}")
-        } else {
-            let mut key = format!("{vrf:?} group {:?}", g.group.selection);
-            for nh in hops {
-                use std::fmt::Write;
-                write!(
-                    &mut key,
-                    " {:?}@{:?}->{:?}",
-                    nh.gateway,
-                    nh.interface.as_str(),
-                    nh.next.as_str()
-                )
-                .expect("writing to a string");
-            }
-            if g.group.discard {
-                key.push_str(" discard");
-            }
-            key
-        };
+        let key = (count > 1).then(|| {
+            let key = if g.count == 1 && g.exact {
+                format!("{vrf} {what}")
+            } else {
+                let mut key = format!("{vrf:?} group {:?}", g.group.selection);
+                for nh in hops {
+                    use std::fmt::Write;
+                    write!(
+                        &mut key,
+                        " {:?}@{:?}->{:?}",
+                        nh.gateway,
+                        nh.interface.as_str(),
+                        nh.next.as_str()
+                    )
+                    .expect("writing to a string");
+                }
+                if g.group.discard {
+                    key.push_str(" discard");
+                }
+                key
+            };
+            std::sync::Arc::<str>::from(key)
+        });
         let emit = |mut b: Branch, index: u32, label: String| {
-            if count > 1 {
+            if let Some(key) = &key {
                 if let Some(why) = &g.group.selection {
                     b = b.with_assumption(why.clone());
                 }

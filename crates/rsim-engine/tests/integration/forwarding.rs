@@ -685,7 +685,7 @@ mod dag {
                         forward(next).with_alternative(Alternative {
                             kind: AlternativeKind::Choice,
                             choice: self.meta.id.clone(),
-                            key: String::new(),
+                            key: "".into(),
                             index: u32::try_from(i).unwrap(),
                             count: u32::try_from(many.len()).unwrap(),
                             label: format!("via {next}"),
@@ -1050,7 +1050,7 @@ mod dag {
                             b.alternative = Some(Alternative {
                                 kind: AlternativeKind::Choice,
                                 choice: self.id().clone(),
-                                key: String::new(),
+                                key: "".into(),
                                 index,
                                 count: 2,
                                 label: next.to_string(),
@@ -1059,7 +1059,7 @@ mod dag {
                         "copies" => {
                             b.flood_copy = Some(rsim_core::FloodCopy {
                                 flood: self.id().clone(),
-                                key: String::new(),
+                                key: "".into(),
                                 index,
                                 count: 2,
                                 port: rsim_core::PortId::new(next.as_str()),

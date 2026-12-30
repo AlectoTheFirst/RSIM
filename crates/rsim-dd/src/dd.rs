@@ -535,11 +535,30 @@ impl Dd {
         self.offset + self.first_local() as u32
     }
 
-    /// Doubles the slots of the unique table.
+    #[inline]
+    fn check_insert(&self) -> Result<(), DdError> {
+        if self.read_only {
+            return Err(DdError::ArenaFrozen);
+        }
+        if let Some(budget) = self.budget
+            && self.local_nodes() >= budget
+        {
+            return Err(DdError::NodeBudget { budget });
+        }
+        Ok(())
+    }
+
+    /// The table at its load limit still has half the slots free.
+    /// Double the slots only if the probe needs an insertion.
     #[cold]
-    fn grow_unique(&mut self) {
+    fn probe_full(&mut self, n: &Node, h: u64) -> Result<Option<u32>, DdError> {
+        if let Probe::Found(i) = self.unique.probe(n, h, |j| self.node(j)) {
+            return Ok(Some(i));
+        }
+        self.check_insert()?;
         let extra = self.unique.len().max(4);
         self.unique = Unique::build(&self.nodes[self.first_local()..], self.first_index(), extra);
+        Ok(None)
     }
 
     /// Turns the reuse of free slots on or off. It is on by default. With
@@ -755,21 +774,16 @@ impl Dd {
             return Ok(Edge::new(i, c));
         }
         self.restore_unique();
-        if self.unique.full() {
-            self.grow_unique();
+        if self.unique.full()
+            && let Some(i) = self.probe_full(&n, h)?
+        {
+            return Ok(Edge::new(i, c));
         }
         let slot = match self.unique.probe(&n, h, |j| self.node(j)) {
             Probe::Found(i) => return Ok(Edge::new(i, c)),
             Probe::Empty(slot) => slot,
         };
-        if self.read_only {
-            return Err(DdError::ArenaFrozen);
-        }
-        if let Some(budget) = self.budget
-            && self.local_nodes() >= budget
-        {
-            return Err(DdError::NodeBudget { budget });
-        }
+        self.check_insert()?;
         let free = if self.reuse { self.free.pop() } else { None };
         let i = match free {
             Some(i) => {
@@ -2113,6 +2127,51 @@ pub(crate) enum ShadowOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_new_node_grows_the_full_unique_table() {
+        for n in [128, 1024, 4096] {
+            let mut dd = Dd::new(n + 1);
+            dd.set_shadow(false);
+            let mut vars: Vec<_> = (0..n - 1).map(|i| dd.var(i).unwrap()).collect();
+            let slots = 2 * n as usize;
+            assert_eq!(dd.unique.slots(), slots);
+            assert!(!dd.unique.full());
+            vars.push(dd.var(n - 1).unwrap());
+            assert!(dd.unique.full());
+            for (i, &v) in vars.iter().enumerate() {
+                assert_eq!(dd.var(i as u32), Ok(v));
+            }
+            assert_eq!(dd.unique.slots(), slots);
+            let new = dd.var(n).unwrap();
+            assert_eq!(dd.unique.slots(), 2 * slots);
+            assert_eq!(dd.var(n), Ok(new));
+            assert_eq!(dd.unique_entries(), n as usize + 1);
+            dd.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rejected_miss_keeps_the_table_and_existing_edges() {
+        let mut dd = Dd::new(6);
+        let shared = dd.var(0).unwrap();
+        let base = dd.freeze().unwrap();
+        let mut reader = Dd::read_only(Arc::clone(&base));
+        assert_eq!(reader.var(0), Ok(shared));
+        assert_eq!(reader.var(1), Err(DdError::ArenaFrozen));
+        assert_eq!(reader.unique.slots(), 0);
+        let mut limited = Dd::scratch(base, Some(4));
+        let local = limited.var(1).unwrap();
+        for i in 2..5 {
+            limited.var(i).unwrap();
+        }
+        assert!(limited.unique.full());
+        assert_eq!(limited.var(5), Err(DdError::NodeBudget { budget: 4 }));
+        assert_eq!(limited.var(0), Ok(shared));
+        assert_eq!(limited.var(1), Ok(local));
+        assert_eq!(limited.unique.slots(), 8);
+        limited.validate().unwrap();
+    }
 
     /// A frozen arena with 3 levels and the nodes `x0 and x1` and `x1`.
     fn good() -> Vec<Node> {

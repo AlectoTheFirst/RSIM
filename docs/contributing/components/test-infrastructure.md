@@ -57,6 +57,8 @@ Check matching errors or equivalent estates. A full build reuses nothing. The in
 
 Compare [affected and unaffected paths](../../../crates/rsim-cli/tests/integration/delta.rs) with equivalent initial flow state. `same_path` copies packet sets into common arenas before comparing small path answers, including context, flow state, delay, MTU, trace steps and replies. Check the expected outcome independently on both builds.
 
+For [source edits](../../../crates/rsim-ingest/tests/integration/scenario/source.rs) with unchanged runtime evidence, give `delta::source_scenario` the final configuration bytes of each changed device. It builds a separate snapshot directly from those bytes. Compare both scenario paths with the snapshot, including the layer that owns each edited line. `same_path` checks ingress evidence, assumptions and each reply target in fresh arenas. An arena fault fails the comparison.
+
 ## Check stored answers
 
 Leave `RSIM_BLESS` unset during verification. Any value enables writes in the [BGP claim tests](../../../crates/rsim-cli/tests/integration/bgp_claims.rs), [blast radius and sweep tests](../../../crates/rsim-cli/tests/integration/blast.rs) and [terminal frame tests](../../../crates/rsim-tui/tests/integration/common/mod.rs). Only the stored blast radius and sweep comparisons clear provenance to account for hashes that depend on the store keys.

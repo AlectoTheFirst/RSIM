@@ -388,6 +388,15 @@ pub struct CloneScenarioArgs {
     pub revision: Option<String>,
 }
 
+/// Acknowledgement of a layer write. Use get_scenario to read this revision.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct LayerReceipt {
+    pub rsim_json: u32,
+    pub kind: String,
+    pub scenario: String,
+    pub revision: String,
+}
+
 /// New layer
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -397,6 +406,12 @@ pub struct AddLayerArgs {
     pub title: Option<String>,
     pub enabled: Option<bool>,
     pub edits: Vec<EditIn>,
+    /// Reuse this key when retrying the same layer request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Return only the scenario name and the committed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<bool>,
 }
 
 /// Layer change
@@ -412,6 +427,12 @@ pub struct ChangeLayerArgs {
     pub title: Option<String>,
     pub enabled: Option<bool>,
     pub edits: Option<Vec<EditIn>>,
+    /// Reuse this key when retrying the same layer request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Return only the scenario name and the committed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<bool>,
 }
 
 /// Layer removal
@@ -424,6 +445,12 @@ pub struct DeleteLayerArgs {
     pub layer: usize,
     /// ETag of the layer
     pub etag: String,
+    /// Reuse this key when retrying the same layer request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Return only the scenario name and the committed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<bool>,
 }
 
 /// Rebase

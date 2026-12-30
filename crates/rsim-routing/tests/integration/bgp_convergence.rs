@@ -57,7 +57,8 @@ fn bad_gadget_has_no_convergence_and_its_routes_are_unknown() {
         &[&[3, 2, 0], &[3, 0]],
     ]);
     assert!(spp_stable(&s).is_empty());
-    let r = spp_lab(&s).run();
+    let lab = spp_lab(&s);
+    let r = lab.run();
     let Convergence::NoConvergence { cycle } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
@@ -68,6 +69,12 @@ fn bad_gadget_has_no_convergence_and_its_routes_are_unknown() {
         panic!("{unknown:?}");
     };
     assert_eq!(u.reason, Reason::NoConvergence);
+    let installed = rsim_routing::bgp::installation(&r, &lab.input, false);
+    let route = &installed.unicast[&("n1".into(), "default".into())][0].route;
+    assert_eq!(
+        route.unknown_code().unwrap().0,
+        rsim_core::ReasonCode::RoutingCycle
+    );
     assert!(r.affected.contains(&key(SPP_PREFIX)));
     assert!(r.events.iter().any(|e| matches!(e, Event::Search { .. })));
 }
@@ -672,6 +679,10 @@ fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
         row.route.unknown_code().unwrap().0
     };
     assert_eq!(cause(&r), rsim_core::ReasonCode::RoutingBudget);
+    assert!(matches!(
+        only_group(&full),
+        Convergence::MultipleStableOutcomes { .. }
+    ));
     assert_eq!(cause(&full), rsim_core::ReasonCode::IncompleteTable);
     // Replacing a limited row with another uncertainty under the same key
     // must clear its limit marker without mutating the held result.

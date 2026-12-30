@@ -152,6 +152,10 @@ pub struct Confirmed {
     pub convergence: Vec<ConvergenceChange>,
     pub assertions: Vec<AssertionChange>,
     pub symmetry: Vec<SymmetryChange>,
+    /// Previous counts for unhandled paths absent from the candidate
+    /// coverage of a device examined in both models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_unhandled: Vec<UnhandledChange>,
 }
 
 /// Uncertain impact of one cause

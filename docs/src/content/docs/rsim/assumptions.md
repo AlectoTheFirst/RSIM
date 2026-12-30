@@ -39,6 +39,8 @@ On VyOS, rsim can collect BGP sessions in named VRFs. Packet lookups and route c
 
 Redistribution into BGP uses installed routes. For example, a static route with an unresolved next hop cannot supply a working path through redistribution.
 
+After an IOS-XR import policy changes, a missing received table can leave permitted destinations uncertain. rsim follows the policy branches and prefix lengths to limit that uncertainty. When it cannot bound an accepting branch, the uncertainty can cover the whole address family. Redistribution into OSPF and aggregates can extend the affected scope. A missing route to a peer does not prove that the session is down if a possible import could reach the peer.
+
 A BGP calculation can reach a work limit for one group of prefixes. An affected forwarding decision returns `Unknown` with `routing_budget` and the calculation stage. An internal inconsistency reports `routing_internal`. Unaffected groups keep their decisions. If the result cannot even represent the unresolved routes, the twin build stops with `resource_limit`.
 
 On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To forward a flooded frame, rsim uses the VNI’s ingress replication list or the collected multicast routes. A known unicast destination alone cannot establish the path for a broadcast.

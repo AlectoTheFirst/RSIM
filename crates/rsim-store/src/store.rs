@@ -389,7 +389,7 @@ impl Store {
         self.dir.join("snapshots").join(cycle_name(cycle))
     }
 
-    fn require_writer(&self) -> Result<(), StoreError> {
+    pub(crate) fn require_writer(&self) -> Result<(), StoreError> {
         if self.lock.is_none() {
             return Err(StoreError::Invalid("store is read-only".into()));
         }

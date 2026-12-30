@@ -189,6 +189,15 @@ fn leaves(s: &Stanza, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
 /// `b` before the layer, which have other hashes. The child `n` with a key
 /// of `a` goes with the child `n` with that key of `b`.
 fn walk(a: &Hashed<'_>, b: &Hashed<'_>, path: &mut Vec<String>, out: &mut Diff) {
+    let scalar =
+        matches!(a.stanza.body, Body::Scalar(_)) || matches!(b.stanza.body, Body::Scalar(_));
+    if scalar || std::mem::discriminant(&a.stanza.body) != std::mem::discriminant(&b.stanza.body) {
+        out.modified.push(path.clone());
+        out.leaves.push(path.clone());
+        if scalar {
+            return;
+        }
+    }
     let mut of_key: BTreeMap<&str, Vec<&Hashed<'_>>> = BTreeMap::new();
     for k in &b.children {
         of_key.entry(k.stanza.key.as_str()).or_default().push(k);
@@ -235,13 +244,7 @@ fn walk(a: &Hashed<'_>, b: &Hashed<'_>, path: &mut Vec<String>, out: &mut Diff) 
             Some(far) if far.hash == k.hash => {}
             Some(far) => {
                 path.push(k.stanza.key.clone());
-                let scalar = |x: &Hashed<'_>| matches!(x.stanza.body, Body::Scalar(_));
-                if scalar(k) || scalar(far) {
-                    out.modified.push(path.clone());
-                    out.leaves.push(path.clone());
-                } else {
-                    walk(k, far, path, out);
-                }
+                walk(k, far, path, out);
                 path.pop();
             }
             None => {
@@ -267,6 +270,18 @@ fn walk(a: &Hashed<'_>, b: &Hashed<'_>, path: &mut Vec<String>, out: &mut Diff) 
     }
 }
 
+/// Ignore line offsets, but preserve sibling order, keys and value kinds.
+fn same_structure(a: &Stanza, b: &Stanza) -> bool {
+    a.key == b.key
+        && match (&a.body, &b.body) {
+            (Body::Scalar(a), Body::Scalar(b)) => a == b,
+            (Body::Object(a), Body::Object(b)) | (Body::Array(a), Body::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_structure(x, y))
+            }
+            _ => false,
+        }
+}
+
 /// The difference of the config with the root `after` to the config with
 /// the root `before`.
 pub fn diff(before: &Stanza, after: &Stanza) -> Diff {
@@ -274,6 +289,12 @@ pub fn diff(before: &Stanza, after: &Stanza) -> Diff {
     let (a, b) = (hashed(after), hashed(before));
     if a.hash != b.hash {
         walk(&a, &b, &mut Vec::new(), &mut out);
+    }
+    // An empty preview restores the snapshot. If the trees still differ,
+    // treat the whole configuration as changed.
+    if out.leaves.is_empty() && !same_structure(before, after) {
+        out.modified.push(Vec::new());
+        out.leaves.push(Vec::new());
     }
     out.added.sort();
     out.modified.sort();
@@ -330,6 +351,41 @@ mod tests {
         assert_eq!(paths(&d.modified), ["a", "a/y"]);
         assert_eq!(paths(&d.removed), ["b"]);
         assert_eq!(paths(&d.leaves), ["a/y", "a/z/q", "b"]);
+    }
+
+    #[test]
+    fn changing_the_container_preserves_the_path_even_when_the_children_match() {
+        let read = |s: &str| read_json(s.as_bytes()).unwrap().root;
+        for (object, array) in [
+            (r#"{"a":{}}"#, r#"{"a":[]}"#),
+            (r#"{"a":{"0":"x"}}"#, r#"{"a":["x"]}"#),
+        ] {
+            let (o, a) = (read(object), read(array));
+            for change in [diff(&o, &a), diff(&a, &o)] {
+                assert_eq!(paths(&change.modified), ["a"]);
+                assert_eq!(paths(&change.leaves), ["a"]);
+            }
+        }
+        assert_eq!(paths(&diff(&read("{}"), &read("[]")).leaves), [""]);
+        let changed = diff(&read(r#"{"a":{"x":1}}"#), &read(r#"{"a":[2]}"#));
+        assert_eq!(paths(&changed.added), ["a/0"]);
+        assert_eq!(paths(&changed.removed), ["a/x"]);
+        assert_eq!(paths(&changed.modified), ["a"]);
+    }
+
+    #[test]
+    fn structural_equality_ignores_offsets_and_preserves_policy_order() {
+        let rules = |lines: &str| read_indented(lines).root;
+        let first = rules("permit tcp\ndeny ip");
+        let shifted = rules("! comment\npermit tcp\n\ndeny ip");
+        let reversed = rules("deny ip\npermit tcp");
+        assert!(same_structure(&first, &shifted));
+        assert_eq!(diff(&first, &shifted), Diff::default());
+        assert!(!same_structure(&first, &reversed));
+        assert!(!same_structure(
+            &read_json(br#"{"a":{}}"#).unwrap().root,
+            &read_json(br#"{"a":[]}"#).unwrap().root,
+        ));
     }
 
     #[test]

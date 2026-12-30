@@ -2013,7 +2013,7 @@ fn host_resolution_with_2_gateways_partitions_each_candidate() {
             let a = b.alternative.as_ref()?;
             assert_eq!(a.kind, AlternativeKind::Candidate);
             assert_eq!(a.count, 2);
-            Some((a.key.clone(), a.index, b.assumption.clone()))
+            Some((a.key.to_string(), a.index, b.assumption.clone()))
         })
         .collect();
     let says = |m: &str| Some(format!("the host sends to the gateway MAC {m}"));
@@ -2141,7 +2141,7 @@ impl NetFunction for LoopFlood {
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let copy = |index: u32| rsim_core::FloodCopy {
             flood: self.meta.id.clone(),
-            key: String::new(),
+            key: "".into(),
             port: PortId::new(format!("p{index}")),
             index,
             count: 2,
@@ -2693,7 +2693,7 @@ fn each_decision_has_all_its_indices_and_a_stable_label() {
         let mut bad = branch(all.clone());
         bad.flood_copy = Some(rsim_core::FloodCopy {
             flood: fid("r1/flood"),
-            key: String::new(),
+            key: "".into(),
             port: PortId::new("eth0"),
             count,
             index,
@@ -3367,4 +3367,99 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
     for i in 1..=2 {
         assert!(dropped.spans.contains(&SourceSpan::line("links", i)));
     }
+}
+
+#[test]
+fn route_choices_and_multicast_copies_are_admitted_as_complete_groups() {
+    use rsim_functions::{McastRoute, MulticastLookup, RouteKind};
+    let d = Dev::new("edge", generic_router());
+    let arena = SetArena::standalone();
+    let packets = |dst| single(&arena, udp("192.0.2.1", 40000, dst, 53));
+    let ctx = Context {
+        vrf: Attr::Known("default".into()),
+        ingress_interface: Attr::Known("in".into()),
+        ..Context::default()
+    };
+    let state = FlowState::new();
+    let outputs = [
+        ("a", None, "out/a"),
+        ("b", None, "out/b"),
+        ("c", None, "out/c"),
+    ];
+    let route = d.routes(
+        "default",
+        &[
+            ("198.51.100.0/25", RouteKind::Static, &outputs),
+            ("198.51.100.128/25", RouteKind::Static, &outputs),
+            ("203.0.113.1/32", RouteKind::Null, &[]),
+        ],
+        5,
+    );
+    let multicast = MulticastLookup {
+        meta: d.meta("multicast", 10, 10),
+        routes: BTreeMap::from([(
+            "default".into(),
+            vec![McastRoute {
+                source: None,
+                group: "233.252.0.0/24".parse().unwrap(),
+                iif: Some("in".into()),
+                oifs: vec![
+                    Some(("in".into(), d.id("out/in"))),
+                    Some(("a".into(), d.id("out/a"))),
+                    Some(("a".into(), d.id("out/a"))),
+                    None,
+                    Some(("b".into(), d.id("out/b"))),
+                ],
+                spans: vec![d.span(11, 11)],
+            }],
+        )]),
+        unicast: None,
+        rpf_interface: None,
+        unknown: None,
+        compiled: Default::default(),
+    };
+    for (f, group) in [
+        (
+            &route as &dyn NetFunction,
+            packets("198.51.100.1").union(&packets("198.51.100.129")),
+        ),
+        (&multicast as &dyn NetFunction, packets("233.252.0.1")),
+    ] {
+        let expected = f.apply(&group, &ctx, &state);
+        assert_eq!(expected.len(), 3);
+        check_contract(f, &group, &ctx, &expected).unwrap();
+        let key = |b: &Branch| match (&b.alternative, &b.flood_copy) {
+            (Some(a), None) => (a.index, a.count, a.key.clone()),
+            (None, Some(c)) => (c.index, c.count, c.key.clone()),
+            _ => panic!("missing group"),
+        };
+        let shared = key(&expected[0]).2;
+        for (i, b) in expected.iter().enumerate() {
+            let (index, count, id) = key(b);
+            assert_eq!((index, count), (i as u32, 3));
+            assert!(Arc::ptr_eq(&id, &shared));
+        }
+        assert!(f.apply_bounded(&group, &ctx, &state, 2).is_none());
+        for room in [3, 4] {
+            let admitted = f.apply_bounded(&group, &ctx, &state, room).unwrap();
+            assert_eq!(admitted, expected);
+        }
+        let other = packets("203.0.113.1");
+        let control = f.apply(&other, &ctx, &state);
+        assert_eq!(control.len(), 1);
+        let all = group.union(&other);
+        let parts = f.apply_bounded(&all, &ctx, &state, 2).unwrap();
+        check_contract(f, &all, &ctx, &parts).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.contains(&control[0]));
+        let refused = parts
+            .iter()
+            .find(|b| b.reason.code == ReasonCode::StepBudget)
+            .unwrap();
+        assert_eq!(refused.packets, group);
+        assert_eq!(refused.outcome, Outcome::Unknown);
+        assert!(refused.alternative.is_none() && refused.flood_copy.is_none());
+        assert_eq!(refused.state, state);
+    }
+    assert_eq!(arena.fault(), None);
 }

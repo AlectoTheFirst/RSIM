@@ -107,6 +107,8 @@ pub struct IgpTable {
     /// reaches alone, with the reason. A route of such a prefix can be
     /// missing from `cands`.
     pub gap_prefixes: BTreeMap<Prefix, String>,
+    /// Possible external routes in the OSPF flooding scope of this VRF.
+    pub import_ranges: Arc<[rsim_routing::ospf::ImportRange]>,
     /// The process and the route type of each computed OSPF route, or the
     /// reason why the route is unknown.
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
@@ -157,6 +159,30 @@ impl IgpTable {
     /// Keep the next hops of the previous BGP winners even when the
     /// underlying table has a less preferred route of the same prefix.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
+        self.install_mask(bgp.iter().copied(), held, false);
+    }
+
+    /// The component contributes the same prefixes to each VRF. Merge
+    /// local additions in key order without copying the component set.
+    pub fn install_component(
+        &mut self,
+        component: &BTreeSet<Prefix>,
+        local: &BTreeSet<Prefix>,
+        held: Option<&Installed>,
+    ) {
+        // With no recursive next hop, a placeholder with no competing
+        // route cannot influence another prefix's choice. Keep every tie
+        // and every recursive lookup in the ordinary installer.
+        let direct = self.cands.iter().all(|c| c.gateways.is_empty());
+        self.install_mask(component.union(local).copied(), held, direct);
+    }
+
+    fn install_mask(
+        &mut self,
+        bgp: impl Iterator<Item = Prefix>,
+        held: Option<&Installed>,
+        direct: bool,
+    ) {
         let (fib, sources) = rsim_routing::install_with_profile_sources(
             self.cands.clone(),
             self.through_default,
@@ -174,17 +200,24 @@ impl IgpTable {
             })
             .collect();
         let mut all = self.cands.clone();
-        all.extend(bgp.iter().map(|q| {
-            Candidate::new(
-                *q,
-                self.bgp_distance,
-                Route::unknown(BGP, format!("bgp route {q}"), Vec::new()),
-            )
-        }));
-        self.routes = rsim_routing::install_with_profile(all, self.through_default, self.platform)
-            .entries()
-            .into_iter()
-            .collect();
+        let mut isolated = Vec::new();
+        for q in bgp {
+            let mut reason = format!("bgp route {q}");
+            if direct && !self.plain.contains_key(&q) {
+                reason.shrink_to_fit();
+                isolated.push((q, Route::unknown(BGP, reason, Vec::new())));
+            } else {
+                all.push(Candidate::new(
+                    q,
+                    self.bgp_distance,
+                    Route::unknown(BGP, reason, Vec::new()),
+                ));
+            }
+        }
+        let masked = rsim_routing::install_with_profile(all, self.through_default, self.platform);
+        // Bulk construction packs the sorted prefixes. Incremental insertion
+        // would leave partially filled tree nodes in every retained VRF.
+        self.routes = masked.entries().into_iter().chain(isolated).collect();
     }
 
     /// Longest forwarding match, before BGP next-hop policy. An unresolved
@@ -329,6 +362,12 @@ impl IgpTable {
         if let Some((g, why)) = self.first_gap(addr, min_len) {
             return Break(Resolution::Unknown(format!("route {g} unknown: {why}")));
         }
+        if let Some(gap) = self.import_gap(addr, min_len) {
+            return Break(Resolution::Unknown(format!(
+                "OSPF import in {} unknown: {}",
+                gap.prefix, gap.reason
+            )));
+        }
         let Some((p, r)) = found else {
             return Break(Resolution::Unknown("no computed route".to_string()));
         };
@@ -391,11 +430,20 @@ impl IgpTable {
         (min_len..=max_len).find_map(|len| self.gap_prefixes.get_key_value(&Prefix::new(addr, len)))
     }
 
+    /// A more specific external route can supersede an existing lookup.
+    /// For an OSPF winner, SPF already considered the exact prefix.
+    fn import_gap(&self, addr: IpAddr, min_len: u8) -> Option<&rsim_routing::ospf::ImportRange> {
+        self.import_ranges
+            .iter()
+            .find(|r| r.max_len >= min_len && r.prefix.contains(addr))
+    }
+
     /// True if there is no transport route and no OSPF gap can hide one.
     pub fn no_route(&self, addr: IpAddr) -> bool {
         self.lookup(addr).is_none()
             && !self.incomplete.contains_key(&addr.is_ipv4())
             && self.first_gap(addr, 0).is_none()
+            && self.import_gap(addr, 0).is_none()
     }
 
     /// Whether the routes of the candidates alone hold a route of `prefix`.
@@ -416,7 +464,11 @@ impl IgpTable {
         match r {
             Some(r) if unknown_route(r) => None,
             Some(_) => Some(true),
-            None if self.gap_prefixes.contains_key(&prefix) => None,
+            None if self.gap_prefixes.contains_key(&prefix)
+                || self.import_ranges.iter().any(|r| r.includes(prefix)) =>
+            {
+                None
+            }
             None => Some(false),
         }
     }
@@ -1529,6 +1581,8 @@ impl Components {
     }
 }
 
+mod edit_index;
+mod imports;
 mod observed;
 
 fn event_notes(r: &BgpResult, notes: &mut BTreeMap<String, Vec<String>>) {
@@ -2028,6 +2082,7 @@ pub fn build(
         scenario,
         held,
         None,
+        None,
         &mut Default::default(),
     )
     .continue_value()
@@ -2130,9 +2185,12 @@ pub(crate) fn build_round(
     stage: Stage,
     scenario: Option<&Scenario<'_>>,
     held: Option<&Read>,
+    previous: Option<&BgpBuild>,
     paths: Option<&TransportPaths<'_>>,
     budget: &mut rsim_routing::bgp::RoundBudget,
 ) -> std::ops::ControlFlow<Rounds, BgpBuild> {
+    #[cfg(feature = "routing-metrics")]
+    let prepare = crate::routing_metrics::phase("bgp_inputs");
     let mut refused: Vec<(usize, String)> = Vec::new();
     let mut changed: Vec<SessionChange> = Vec::new();
     let mut processes: Vec<BgpProcess> = Vec::new();
@@ -3017,12 +3075,26 @@ pub(crate) fn build_round(
                 }
             }
         } else {
-            let ranges = import_ranges(p, name, families, &mut ranges_left);
-            broad_imports.push((i, a, ranges, cause));
+            let mut sources = Vec::new();
+            let ranges = import_ranges(p, name, families, &mut ranges_left, &mut sources);
+            broad_imports.push((i, a, ranges, cause, sources));
         }
     };
     if let Some(sc) = scenario {
         let mut not_received = policy_changed.clone();
+        let mut positions = edit_index::Positions::new(
+            &seeds,
+            sc.routes.iter().map(|e| {
+                let r = &e.route;
+                (
+                    RouteKey::unicast(r.prefix),
+                    r.neighbor,
+                    r.device.as_str(),
+                    r.vrf.as_str(),
+                )
+            }),
+        );
+        let mut removed = Vec::new();
         for e in sc.routes {
             let r = &e.route;
             let at = (r.device.clone(), r.vrf.clone(), r.neighbor);
@@ -3053,10 +3125,9 @@ pub(crate) fn build_round(
                 ));
                 continue;
             }
-            let mine = |s: &Seed| {
-                s.device == r.device && s.vrf == r.vrf && s.neighbor == r.neighbor && s.key == key
-            };
-            let held = seeds.iter().any(mine);
+            let target = (key, r.neighbor, r.device.as_str(), r.vrf.as_str());
+            let paths = positions.paths(&seeds, target);
+            let held = !paths.is_empty();
             match &r.change {
                 RouteChange::Inject(_) if held => refused.push((
                     e.index,
@@ -3111,6 +3182,7 @@ pub(crate) fn build_round(
                     path.as_path_known = known;
                     set_attributes(&mut path, a);
                     path.spans = spans;
+                    paths.push(seeds.len());
                     seeds.push(Seed {
                         device: r.device.clone(),
                         vrf: r.vrf.clone(),
@@ -3129,7 +3201,8 @@ pub(crate) fn build_round(
                             r.neighbor,
                         ));
                     }
-                    for s in seeds.iter_mut().filter(|s| mine(s)) {
+                    for &i in paths.iter() {
+                        let s = &mut seeds[i];
                         s.path.export_witness = None;
                         if !s.received {
                             if n.import_policy.is_some() {
@@ -3160,10 +3233,11 @@ pub(crate) fn build_round(
                         r.prefix,
                         r.neighbor,
                     ));
-                    seeds.retain(|s| !mine(s));
+                    positions.withdraw(&mut seeds, target, &mut removed);
                 }
             }
         }
+        edit_index::compact(&mut seeds, removed);
         let mut invalidated = BTreeSet::new();
         for (d, v, a) in not_received {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
@@ -3214,30 +3288,34 @@ pub(crate) fn build_round(
     let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
     // The keys of the BGP calculation of each component, and the BGP
     // prefixes of each process for the IGP view.
+    #[cfg(feature = "routing-metrics")]
+    let masking = crate::routing_metrics::phase("component_masks");
     let mut comp_keys: BTreeMap<usize, BTreeSet<Prefix>> = BTreeMap::new();
-    for p in &processes {
-        if let Some(r) = comps.of(&p.device, &p.vrf) {
-            let keys = comp_keys.entry(r).or_default();
-            keys.extend(p.uncovered.keys().copied());
-            keys.extend(p.networks.iter().map(|n| n.key.prefix));
-            keys.extend(p.aggregates.iter().map(|a| a.key.prefix));
+    if stage != Stage::Later {
+        for p in &processes {
+            if let Some(r) = comps.of(&p.device, &p.vrf) {
+                let keys = comp_keys.entry(r).or_default();
+                keys.extend(p.uncovered.keys().copied());
+                keys.extend(p.networks.iter().map(|n| n.key.prefix));
+                keys.extend(p.aggregates.iter().map(|a| a.key.prefix));
+            }
+        }
+        for s in &seeds {
+            if let Some(r) = comps.of(&s.device, &s.vrf) {
+                comp_keys.entry(r).or_default().insert(s.key.prefix);
+            }
         }
     }
-    for s in &seeds {
-        if let Some(r) = comps.of(&s.device, &s.vrf) {
-            comp_keys.entry(r).or_default().insert(s.key.prefix);
-        }
-    }
+    let empty = BTreeSet::new();
     // Only the first calculation lacks a previous installation. Later
     // rounds must not let a losing iBGP path mask an OSPF winner at the
     // minimum (external) BGP distance.
     for ((d, v), t) in igp.iter_mut() {
-        let mut set: BTreeSet<Prefix> = comps
+        let component = comps
             .of(d, v)
-            .filter(|_| stage != Stage::Later)
             .and_then(|r| comp_keys.get(&r))
-            .cloned()
-            .unwrap_or_default();
+            .unwrap_or(&empty);
+        let mut set = BTreeSet::new();
         if let Some(x) = devices.get(d) {
             set.extend(x.collected.iter().filter(|c| &c.vrf == v).map(|c| c.prefix));
         }
@@ -3249,8 +3327,10 @@ pub(crate) fn build_round(
         }
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
-        t.install(&set, before.get(&(d.clone(), v.clone())));
+        t.install_component(component, &set, before.get(&(d.clone(), v.clone())));
     }
+    #[cfg(feature = "routing-metrics")]
+    drop(masking);
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
     // The installed routes of the processes with a `redistribute`
@@ -4176,29 +4256,59 @@ pub(crate) fn build_round(
             input.observed.clear();
         }
     }
-    let result = match held
+    #[cfg(feature = "routing-metrics")]
+    drop(prepare);
+    #[cfg(feature = "routing-metrics")]
+    let validate = crate::routing_metrics::phase("round_validation");
+    // A held scenario can also consult its immediately preceding round.
+    // Keep the baseline read for deciding incumbent observations. Borrow
+    // the previous calculation only when it has a search to save.
+    let prior = previous.and_then(|p| {
+        let r = p.result.as_deref()?.as_ref().ok()?;
+        r.groups
+            .iter()
+            .any(|g| g.parts.iter().any(|part| part.steps > 0))
+            .then_some((p, r))
+    });
+    let cached = held
         .and_then(|r| r.result_of(&input, &igp))
+        .or_else(|| {
+            let (p, _) = prior?;
+            (p.input == input && p.igp == igp).then(|| p.result.clone())
+        })
         .filter(|cached| {
             cached
                 .as_deref()
                 .and_then(|r| r.as_ref().ok())
                 .is_none_or(|r| budget.admit_cached(r))
-        }) {
+        });
+    #[cfg(feature = "routing-metrics")]
+    if let Some(Some(Ok(result))) = cached.as_ref().map(|r| r.as_deref()) {
+        for group in &result.groups {
+            rsim_routing::bgp::converge::search_metrics::group(&group.keys, "exact_round");
+        }
+    }
+    #[cfg(feature = "routing-metrics")]
+    drop(validate);
+    let result = match cached {
         Some(result) => result,
         None => (!input.processes.is_empty()).then(|| {
-            let r = match base_read.and_then(|br| {
-                let comp = br.result.as_ref()?;
-                let res = comp.result.as_deref()?.as_ref().ok()?;
-                Some((br, res))
-            }) {
-                Some((br, base_res)) => budget.compute(
+            // Different IGP tables require the full per-group equivalence
+            // check and normal admission, including unexamined groups.
+            let reference = prior.map(|(p, r)| (&p.input, &p.igp, r)).or_else(|| {
+                let br = base_read?;
+                let res = br.result.as_ref()?.result.as_deref()?.as_ref().ok()?;
+                Some((&br.input, br.igp.as_ref(), res))
+            });
+            let r = match reference {
+                Some((previous, tables, result)) => budget.compute(
                     &input,
                     &Igp { tables: &igp },
                     &ROUND_EVENTS,
                     Some(&rsim_routing::bgp::BaseBgp {
-                        input: &br.input,
-                        igp: &Igp { tables: &br.igp },
-                        result: base_res,
+                        input: previous,
+                        igp: &Igp { tables },
+                        result,
                     }),
                 ),
                 None => budget.compute(&input, &Igp { tables: &igp }, &ROUND_EVENTS, None),
@@ -4234,10 +4344,12 @@ pub(crate) fn build_round(
         result
     };
 
+    #[cfg(feature = "routing-metrics")]
+    let projection = crate::routing_metrics::phase("projection");
     if !broad_imports.is_empty() {
         use rsim_routing::ospf::ImportRange;
         let mut scopes = BTreeMap::<usize, Vec<ImportRange>>::new();
-        for (i, peer, ranges, cause) in broad_imports {
+        for (i, peer, ranges, cause, sources) in broad_imports {
             let p = &input.processes[i];
             if p.neighbors.get(&peer).is_none_or(|n| n.shutdown) {
                 continue;
@@ -4258,6 +4370,7 @@ pub(crate) fn build_round(
                 .into_iter()
                 .flat_map(|s| s.spans)
                 .chain(&p.neighbors[&peer].spans)
+                .chain(&sources)
                 .cloned()
                 .collect();
             for (prefix, min_len, max_len) in ranges {
@@ -4381,10 +4494,8 @@ pub(crate) fn build_round(
                 .or_default();
             let process = index.get(&(d.clone(), v.clone())).copied();
             for mut c in cands {
-                if let Some((
-                    rsim_core::ReasonCode::RoutingBudget | rsim_core::ReasonCode::RoutingInternal,
-                    detail,
-                )) = c.route.unknown_code()
+                if let Some((code, detail)) = c.route.unknown_code()
+                    && code.is_routing_failure()
                 {
                     entry
                         .classes
@@ -4623,6 +4734,10 @@ pub(crate) fn build_round(
             .push(format!("bgp calculation not run: {e}")),
         None => {}
     }
+    #[cfg(feature = "routing-metrics")]
+    drop(projection);
+    #[cfg(feature = "routing-metrics")]
+    let _install = crate::routing_metrics::phase("installation");
     let installed = match result.as_deref() {
         Some(Ok(r)) => installed(r, &input.processes, &igp, &vrfs, &|d, v, f| {
             comps.cover(d, v, f)
@@ -4718,7 +4833,13 @@ fn import_ranges(
     name: Option<&str>,
     families: &BTreeSet<Family>,
     remaining: &mut usize,
+    spans: &mut Vec<SourceSpan>,
 ) -> Vec<(Prefix, u8, u8)> {
+    if let Some(name) = name
+        && let Some(ranges) = imports::project(p, name, families, remaining, spans)
+    {
+        return ranges;
+    }
     let mut ranges = Vec::new();
     if let Some(name) = name
         && import_bounds(p, name, |entry| {
@@ -5522,6 +5643,53 @@ mod tests {
         )
     }
 
+    #[test]
+    fn component_masks_match_individual_installations_with_local_ties_and_defaults() {
+        let local = BTreeSet::from([pfx("::/0"), pfx("0.0.0.0/0"), pfx("192.0.2.0/24")]);
+        let component = BTreeSet::from([
+            pfx("192.0.2.0/24"),
+            pfx("198.51.100.0/24"),
+            pfx("203.0.113.0/24"),
+            pfx("2001:db8:1::/48"),
+            pfx("2001:db8:2::/48"),
+        ]);
+        let masks = local.union(&component).copied().collect();
+        let mut held = Installed::default();
+        held.metrics.insert(pfx("0.0.0.0/0"), 5);
+        held.next_hops
+            .insert(pfx("0.0.0.0/0"), BTreeSet::from([ip("192.0.2.1")]));
+        for recursive in [false, true] {
+            for distance in [1, 20, 200] {
+                for platform in [Platform::Iosxr, Platform::Nxos, Platform::FrrTraditional] {
+                    let mut cands = vec![
+                        connected("192.0.2.0/24", "eth0"),
+                        static_on("198.51.100.0/24", distance, "eth1"),
+                        static_on("::/0", distance, "eth2"),
+                    ];
+                    cands[1].route.spans.push(SourceSpan::line("edge", 3));
+                    if recursive {
+                        cands.push(static_via("192.0.2.7/32", 1, "203.0.113.1"));
+                        cands.push(static_via("2001:db8:7::/48", 1, "2001:db8:8::1"));
+                    }
+                    let mut expected = IgpTable::new(cands, true, 20);
+                    expected.platform = Some(platform);
+                    let mut actual = expected.clone();
+                    for state in [None, Some(&held), None] {
+                        expected.install(&masks, state);
+                        actual.install_component(&component, &local, state);
+                        assert_eq!(actual, expected);
+                        for addr in ["192.0.2.7", "203.0.113.1", "2001:db8:7::1", "10.0.0.1"] {
+                            assert_eq!(actual.lookup(ip(addr)), expected.lookup(ip(addr)));
+                        }
+                    }
+                    expected.install(&local, None);
+                    actual.install_component(&BTreeSet::new(), &local, None);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
     /// The IGP view of `cands` on IOS-XR with the OSPF metrics `metrics`,
     /// installed with the BGP prefixes `bgp` and the default routes.
     fn view(cands: Vec<Candidate>, metrics: &[(&str, u32)], bgp: &[&str]) -> IgpTable {
@@ -6264,6 +6432,39 @@ mod tests {
         assert_eq!(t.has_route(pfx("10.0.0.0/16")), Some(true));
         assert_eq!(t.has_route(pfx("10.0.5.0/24")), None);
         assert_eq!(t.has_route(pfx("10.0.6.0/24")), Some(false));
+    }
+
+    #[test]
+    fn transport_distinguishes_a_missing_import_from_proven_absence() {
+        use rsim_routing::ospf::ImportRange;
+        let mut table = IgpTable::new(vec![static_on("10.1.0.128/25", 1, "eth0")], false, 20);
+        table.install(&BTreeSet::new(), None);
+        let base = table.clone();
+        let peer = ip("10.1.0.1");
+        assert!(base.no_route(peer));
+        table.import_ranges = vec![ImportRange {
+            prefix: pfx("10.1.0.0/16"),
+            min_len: 20,
+            max_len: 24,
+            reason: "missing alternatives".into(),
+            spans: vec![SourceSpan::line("export", 3)].into(),
+        }]
+        .into();
+        let state = |addr| transport(Some(&base), Some(&table), addr, true, false);
+        assert!(!table.no_route(peer));
+        assert!(
+            matches!(state(peer), Transport::Unknown(why) if why.contains("missing alternatives"))
+        );
+        assert_eq!(state(ip("10.1.0.129")), Transport::Up);
+        assert_eq!(state(ip("10.2.0.1")), Transport::Down);
+        assert_eq!(state(ip("2001:db8::1")), Transport::Down);
+        for len in 0..=32 {
+            let prefix = Prefix::new(peer, len);
+            assert_eq!(
+                table.has_route(prefix),
+                (!(20..=24).contains(&len)).then_some(false)
+            );
+        }
     }
 
     #[test]

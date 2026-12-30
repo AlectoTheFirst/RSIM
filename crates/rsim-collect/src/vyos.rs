@@ -210,7 +210,7 @@ fn base_sections() -> Vec<SectionSpec> {
             &format!("{PATH} ip -j neigh show"),
             Observation,
             Json,
-            &["/*/state"],
+            &[],
             &[&NeighExtract],
         ),
         spec(
@@ -686,6 +686,36 @@ impl Extract for AddrExtract {
 /// `ip -j neigh show`.
 pub struct NeighExtract;
 
+fn neighbour_state(row: &Value) -> Option<String> {
+    let values = row.get("state")?.as_array()?;
+    let names: Vec<_> = values.iter().filter_map(Value::as_str).collect();
+    Some(names.join(","))
+}
+
+/// VyOS excludes failed neighbours. A UniFi station additionally needs
+/// one recognised state to confirm its WLAN.
+pub(crate) fn neighbour_hash(
+    keys: &rsim_store::Keys,
+    bytes: &[u8],
+) -> Result<rsim_store::Hash, String> {
+    let mut value = json(bytes)?;
+    // Keep malformed containers intact for the extractor's error report.
+    for row in value.as_array_mut().into_iter().flatten() {
+        let state = match neighbour_state(row).as_deref() {
+            Some("REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT") => "confirmed",
+            Some(s) if s.contains("FAILED") || s.contains("INCOMPLETE") => "failed",
+            _ => "unconfirmed",
+        };
+        if let Some(object) = row.as_object_mut() {
+            object.insert("state".into(), Value::from(state));
+        }
+    }
+    value.sort_all_objects();
+    let mut data = b"vyos:neighbours-v1:".to_vec();
+    serde_json::to_writer(&mut data, &value).map_err(|e| e.to_string())?;
+    Ok(keys.hash(&data))
+}
+
 impl Extract for NeighExtract {
     fn table(&self) -> &'static TableSchema {
         &NEIGHBOURS
@@ -696,18 +726,11 @@ impl Extract for NeighExtract {
         array(&v)?
             .iter()
             .map(|e| {
-                let state = e
-                    .get("state")
-                    .and_then(Value::as_array)
-                    .map_or(Cell::Null, |s| {
-                        let names: Vec<&str> = s.iter().filter_map(Value::as_str).collect();
-                        Cell::Str(names.join(","))
-                    });
                 Ok(vec![
                     Cell::Str(required(e, "dev", "a neighbour")?),
                     Cell::Str(required(e, "dst", "a neighbour")?),
                     s(e, "lladdr"),
-                    state,
+                    neighbour_state(e).map_or(Cell::Null, Cell::Str),
                 ])
             })
             .collect()

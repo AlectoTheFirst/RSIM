@@ -321,6 +321,7 @@ fn project<const UNICAST: bool, const OVERLAY: bool, const MACS: bool>(
                     use rsim_core::ReasonCode;
                     let code = match u.reason {
                         Reason::ResourceLimit => ReasonCode::RoutingBudget,
+                        Reason::NoConvergence => ReasonCode::RoutingCycle,
                         Reason::Internal => ReasonCode::RoutingInternal,
                         Reason::ConvergenceNotDetermined
                             if position.table.step_limited.as_ref().is_some_and(|limits| {

@@ -55,3 +55,23 @@ harness = false
 [[bench]]
 name = "frame"
 harness = false
+
+[[bench]]
+name = "compact"
+harness = false
+
+[[bench]]
+name = "scopes"
+harness = false
+
+[[bench]]
+name = "duplicate_keys"
+harness = false
+
+[[bench]]
+name = "ingress"
+harness = false
+
+[[bench]]
+name = "regions"
+harness = false

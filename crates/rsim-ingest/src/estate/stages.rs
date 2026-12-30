@@ -10,8 +10,14 @@ pub(super) struct Read {
     pub(super) sessions: BTreeMap<String, SessionSections>,
 }
 
-pub(super) fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
-    let (mut inputs, skipped) = inputs(store, snap)?;
+pub(super) fn read(
+    store: &Store,
+    snap: &Snapshot,
+) -> Result<(Read, BTreeMap<String, DeviceFacts>), StoreError> {
+    #[cfg(feature = "routing-metrics")]
+    let _ingest = crate::routing_metrics::phase("snapshot_read");
+    let facts = facts::of_snapshot(store, snap)?;
+    let (mut inputs, skipped) = inputs_with_facts(store, snap, &facts)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
     for i in &mut inputs {
         match i {
@@ -31,29 +37,39 @@ pub(super) fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
         }
     }
     let sessions = session_inputs(store, snap)?;
-    Ok(Read {
-        inputs,
-        skipped,
-        sessions,
-    })
+    Ok((
+        Read {
+            inputs,
+            skipped,
+            sessions,
+        },
+        facts,
+    ))
 }
 
 /// Parse only unchanged device sections against retained vendor results.
 /// The key includes the section payloads, scope and collected observations.
-/// A patch or an added device always takes the fresh path.
+/// A sweep can supply parsed edits at their pinned input positions.
+/// A candidate parse never authorises reuse of snapshot lowerings.
 pub(super) struct Parser<'a> {
     keep: bool,
     held: Option<&'a HeldParsed>,
+    candidates: Option<&'a sweep::Candidates>,
     pub(super) nxos_tables: NxosTables,
     retained: HeldParsed,
     reused: BTreeSet<String>,
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(keep: bool, held: Option<&'a HeldParsed>) -> Self {
+    pub(super) fn new(
+        keep: bool,
+        held: Option<&'a HeldParsed>,
+        candidates: Option<&'a sweep::Candidates>,
+    ) -> Self {
         Self {
             keep,
             held,
+            candidates,
             nxos_tables: Default::default(),
             retained: Default::default(),
             reused: Default::default(),
@@ -62,10 +78,16 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse(
         &mut self,
+        index: usize,
         input: &Input,
         patches: &Patches,
         own: Option<&str>,
     ) -> Option<Result<std::sync::Arc<Parsed>, String>> {
+        if own.is_none()
+            && let Some(p) = self.candidates.and_then(|m| m.get(&index))
+        {
+            return Some(Ok(p.clone()));
+        }
         let keep = self.keep;
         let held_inputs = self.held;
         let nxos_tables = &mut self.nxos_tables;
@@ -235,11 +257,11 @@ impl ProtocolState {
         } = inputs;
         let mut round_note = None;
         let mut resolving = crate::bgp_build::Rounds::new();
-        let mut first = match calls.calculate(&bgp_devices, peers, &resolving) {
+        let mut first = match calls.calculate(&bgp_devices, peers, &resolving, None) {
             std::ops::ControlFlow::Continue(full) => full,
             std::ops::ControlFlow::Break(next) => {
                 resolving = next;
-                calls.build(&bgp_devices, peers, &resolving)
+                calls.build(&bgp_devices, peers, &resolving, None)
             }
         };
         // The first round with an unknown route runs again with the routes of
@@ -251,7 +273,7 @@ impl ProtocolState {
                 break;
             }
             drop(first);
-            first = calls.build(&bgp_devices, peers, &next);
+            first = calls.build(&bgp_devices, peers, &next, None);
             resolving = next;
         }
         let mut bgp_build = Some(first);
@@ -266,6 +288,7 @@ impl ProtocolState {
             let start = RoutingRound::take(&mut last);
             let mut changed: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> =
                 BTreeMap::new();
+            let mut earlier_imports = ImportHistory::default();
             let rounds = rsim_routing::rounds::run_recorded(start, |round| {
                 let state = &round.installed;
                 let mut ospf_changed = false;
@@ -303,9 +326,10 @@ impl ProtocolState {
                     patches,
                     plan,
                 );
-                last = calls.build(&bgp_devices, peers, state);
+                last = calls.build(&bgp_devices, peers, state, Some(&last));
                 let next = RoutingRound::take(&mut last);
                 add_changed(&mut changed, state, &next.installed);
+                earlier_imports.record(round, &next);
                 next
             });
             let note = match rounds {
@@ -322,9 +346,9 @@ impl ProtocolState {
                     let installed: Vec<_> = states.iter().map(|s| &s.installed).collect();
                     let oscillating = oscillating_prefixes(&installed);
                     let settled = settled_with_unknown(installed[0], &oscillating);
+                    let imports = combined_imports(states.iter().map(|state| &state.imports));
                     for (d, input) in ospf_in.iter_mut() {
-                        input.bgp =
-                            bgp_routes(&settled, d, bgp_vrfs.get(d), states[0].imports.get(d));
+                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
                         .run(
@@ -347,7 +371,8 @@ impl ProtocolState {
                         patches,
                         plan,
                     );
-                    last = calls.build(&bgp_devices, peers, &settled);
+                    last = calls.build(&bgp_devices, peers, &settled, None);
+                    retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,
                         &bgp_devices,
@@ -374,8 +399,9 @@ impl ProtocolState {
                         &adj,
                     );
                     let settled = settled_with_unknown(&prev.installed, &oscillating);
+                    let imports = earlier_imports.at_limit(&last_state);
                     for (d, input) in ospf_in.iter_mut() {
-                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), prev.imports.get(d));
+                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
                         .run(
@@ -398,7 +424,8 @@ impl ProtocolState {
                         patches,
                         plan,
                     );
-                    last = calls.build(&bgp_devices, peers, &settled);
+                    last = calls.build(&bgp_devices, peers, &settled, None);
+                    retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,
                         &bgp_devices,

@@ -14,7 +14,7 @@ use rsim_contract::table::{
     self, ColumnType, SEARCH_ROWS, SearchFilter, SearchGroup, SearchKind, SearchOp, SearchOut,
     Selection, SummarizeOut, TableDef, TableDiffOut, TableOut, TablesOut, UniqueOut,
 };
-use rsim_core::{FunctionId, SourceSpan};
+use rsim_core::{FunctionId, NetFunction, SourceSpan};
 use rsim_functions::{
     Egress, LinkEnd, LinkFacts, OverlaySelect, PortEgress, PortIngress, RouteLookup, TunnelState,
     VcmpEncap,
@@ -29,6 +29,7 @@ use crate::frame::{self, Cell, Frame, FrameBuilder};
 use crate::json::{VERSION, snake};
 
 mod collected;
+mod fib;
 
 /// A text cell, or null.
 fn text(v: Option<&str>) -> Cell<'_> {
@@ -122,6 +123,7 @@ type Built = Result<(Frame, Vec<Arc<Frame>>), String>;
 /// Columns and indexes built on first use and owned by one immutable twin.
 pub struct TableCache {
     frames: Vec<OnceLock<Built>>,
+    scopes: collected::Scopes,
     joins: collected::Joins,
     pager: frame::Pager,
     pub(crate) topology: crate::topology::Indexes,
@@ -131,6 +133,7 @@ impl Default for TableCache {
     fn default() -> Self {
         TableCache {
             frames: table::TABLES.iter().map(|_| OnceLock::new()).collect(),
+            scopes: Default::default(),
             joins: Default::default(),
             pager: Default::default(),
             topology: Default::default(),
@@ -163,6 +166,50 @@ fn selected_frame<'a>(
     Ok(f)
 }
 
+enum Selected<'a> {
+    Shared(&'a Frame),
+    Scoped(Arc<Frame>),
+}
+
+impl std::ops::Deref for Selected<'_> {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame {
+        match self {
+            Self::Shared(f) => f,
+            Self::Scoped(f) => f,
+        }
+    }
+}
+
+fn select<'a>(
+    t: &'a Loaded,
+    def: &'static TableDef,
+    sel: &Selection,
+) -> Result<Selected<'a>, QueryError> {
+    if !def.collected.is_empty()
+        && let Some(devices) = sel.filters.get("device")
+        && let Some(source) = &t.source
+    {
+        let ids = devices
+            .iter()
+            .map(String::as_str)
+            .filter(|id| source.snapshot.devices.contains_key(*id))
+            .collect::<BTreeSet<_>>();
+        if ids.len() < source.snapshot.devices.len() {
+            let f = t
+                .tables
+                .scopes
+                .get(t, def, ids)
+                .map_err(|e| QueryError::new(ErrorCode::Store, e))?;
+            collected::fill_joins(t, def, &f, Some(sel))
+                .map_err(|e| QueryError::new(ErrorCode::Store, e))?;
+            return Ok(Selected::Scoped(f));
+        }
+    }
+    selected_frame(t, def, Some(sel)).map(Selected::Shared)
+}
+
 /// The text by which a prefix sorts in the key order: its family, its
 /// address bits and its length, so the order of the prefixes is numeric.
 pub fn key_text(s: &str) -> Option<String> {
@@ -178,7 +225,7 @@ pub fn key_text(s: &str) -> Option<String> {
 /// All rows of a table as columns, in key order.
 fn build(t: &Loaded, def: &'static TableDef) -> Built {
     if !def.collected.is_empty() {
-        return collected::build(t, def);
+        return collected::build(t, def, None);
     }
     let mut b = FrameBuilder::new(def);
     match def.name {
@@ -254,15 +301,7 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                     for (p, route) in fib.entries() {
                         prefix.clear();
                         let _ = write!(prefix, "{p}");
-                        let hops: Vec<String> = route
-                            .next_hops()
-                            .iter()
-                            .map(|h| match h.gateway {
-                                Some(g) => format!("{g}@{}", h.interface),
-                                None => h.interface.to_string(),
-                            })
-                            .chain(route.has_discard().then(|| "discard".to_string()))
-                            .collect();
+                        let hops = fib::hops(&route);
                         b.push(&[
                             device.as_deref().map_or(Cell::Null, Cell::Text),
                             Cell::Text(&vrf),
@@ -452,6 +491,13 @@ impl TwinLink {
 /// The links of the twin in the order of the functions: each `Egress` with
 /// a peer, and each peer of each `PortEgress`.
 pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
+    links_of(t, t.functions().map(Arc::as_ref))
+}
+
+pub(crate) fn links_of<'a>(
+    t: &Loaded,
+    functions: impl Iterator<Item = &'a dyn NetFunction>,
+) -> Vec<TwinLink> {
     let far = |id: &FunctionId| -> (Option<String>, Option<String>) {
         let Some(f) = t.function(id) else {
             return (None, None);
@@ -466,8 +512,8 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
         (f.device().map(|d| d.to_string()), interface)
     };
     let mut out = Vec::new();
-    for f in t.functions() {
-        let any: &dyn Any = f.as_ref();
+    for f in functions {
+        let any: &dyn Any = f;
         let device = f.device().map(|d| d.to_string());
         if let Some(e) = any.downcast_ref::<Egress>() {
             for l in &e.links {
@@ -521,9 +567,15 @@ pub struct OpenEnd {
 /// The egress interfaces of the twin with no far end, in the order of the
 /// functions.
 pub fn open_ends(t: &Loaded) -> Vec<OpenEnd> {
+    open_ends_of(t.functions().map(Arc::as_ref))
+}
+
+pub(crate) fn open_ends_of<'a>(
+    functions: impl Iterator<Item = &'a dyn NetFunction>,
+) -> Vec<OpenEnd> {
     let mut out = Vec::new();
-    for f in t.functions() {
-        let any: &dyn Any = f.as_ref();
+    for f in functions {
+        let any: &dyn Any = f;
         let interface = if let Some(e) = any.downcast_ref::<Egress>() {
             e.links
                 .iter()
@@ -1086,7 +1138,7 @@ pub fn export_bounded(
     limit: usize,
 ) -> Result<(Vec<u8>, &'static str), QueryError> {
     let d = def(name)?;
-    let f = selected_frame(t, d, Some(sel))?;
+    let f = &*select(t, d, sel)?;
     if !["csv", "parquet"].contains(&format) {
         return Err(QueryError::new(
             ErrorCode::InvalidQuery,
@@ -1120,10 +1172,15 @@ pub fn show(
     sel: &Selection,
 ) -> Result<TableOut, QueryError> {
     let d = def(name)?;
+    if d.name == "fib"
+        && let Some(p) = fib::page(t, d, sel).map_err(invalid)?
+    {
+        return Ok(rows_out(topology, t, d, p));
+    }
     let p = t
         .tables
         .pager
-        .page(d, selected_frame(t, d, Some(sel))?, sel, None)
+        .page(d, &*select(t, d, sel)?, sel, None)
         .map_err(invalid)?;
     Ok(rows_out(topology, t, d, p))
 }
@@ -1164,12 +1221,7 @@ pub fn lpm(
     let p = t
         .tables
         .pager
-        .page(
-            d,
-            selected_frame(t, d, Some(sel))?,
-            sel,
-            Some((column, address)),
-        )
+        .page(d, &*select(t, d, sel)?, sel, Some((column, address)))
         .map_err(invalid)?;
     Ok(rows_out(topology, t, d, p))
 }
@@ -1187,8 +1239,7 @@ pub fn unique(
         columns: Some(columns.to_vec()),
         ..sel.clone()
     };
-    let rows =
-        frame::unique(d, selected_frame(t, d, Some(&projected))?, sel, columns).map_err(invalid)?;
+    let rows = frame::unique(d, &*select(t, d, &projected)?, sel, columns).map_err(invalid)?;
     let mut cols = columns.to_vec();
     cols.push("count".into());
     Ok(UniqueOut {
@@ -1210,7 +1261,11 @@ pub fn summarize(
     sel: &Selection,
 ) -> Result<SummarizeOut, QueryError> {
     let d = def(name)?;
-    let (total, columns) = frame::summarize(d, frame(t, d)?, sel).map_err(invalid)?;
+    let all = Selection {
+        columns: None,
+        ..sel.clone()
+    };
+    let (total, columns) = frame::summarize(d, &*select(t, d, &all)?, sel).map_err(invalid)?;
     Ok(SummarizeOut {
         rsim_json: VERSION,
         kind: "table_summary".into(),
@@ -1361,7 +1416,16 @@ fn search_groups(
         if filters.is_empty() {
             continue;
         }
-        let f = frame(t, d)?;
+        let selection = Selection {
+            columns: Some(
+                filters
+                    .iter()
+                    .map(|(name, _, _)| (*name).to_string())
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let f = selected_frame(t, d, Some(&selection))?;
         if f.is_empty() {
             continue;
         }
@@ -1407,7 +1471,7 @@ fn search_groups(
             filters: matched,
             total: all.len(),
             columns: d.columns.iter().map(|c| c.name.to_string()).collect(),
-            rows: frame::rows_json(f, &all[..all.len().min(SEARCH_ROWS)]),
+            rows: frame::rows_json(frame(t, d)?, &all[..all.len().min(SEARCH_ROWS)]),
         });
     }
     Ok(groups)

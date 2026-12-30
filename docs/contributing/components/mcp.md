@@ -28,10 +28,17 @@ Check [sweep limits](../../../crates/rsim-contract/src/blast.rs) before executin
 
 ## Reload snapshots and report freshness
 
-Share the [twin cache](../../../crates/rsim-mcp/src/tools.rs) between REST and HTTP MCP. Cache no query answers. Concurrent callers wait for the first store build. On a newer manifest time, release the previous snapshot and build the new twin in the background while the current twin answers. Publish only a successful build. Keep the current twin after failure and wait for a newer snapshot before retrying. A late read of `HEAD` must never replace a newer twin.
+Share the [model lifecycle](../../../crates/rsim-mcp/src/lifecycle.rs) between REST and HTTP MCP. Cache no query answers. Concurrent callers wait for the first store build. On a newer manifest time, release the previous snapshot and build the new twin in the background while the current twin answers. Publish only a successful build. Keep the current twin after failure and wait for a newer snapshot before retrying. A late read of `HEAD` must never replace a newer twin.
 
-Admit at most 16 lookups into the scenario cache, including waiters, and at most four concurrent builds. Wait up to five seconds for a build slot. Charge each finished model against the 512 MiB estimated retention budget through its last reader. Count shared routes on each model. Check both the number of completed entries and the bytes still pinned after eviction. Measure retained allocations separately with `RSIM_DELTA_MODELS=1` on the collector’s `delta` bench.
+Admit at most 16 requests for a model, including waiters, and at most four concurrent builds. Use a single build permit per cold snapshot, scenario construction or sweep. Retaining an already built revision uses no build permit. Wait up to five seconds for a build slot. Charge each finished model against the 512 MiB estimated retention budget through its last reader. Count shared routes on each model. Charge the prepared parent once when the first change needs it. Keep this charge while a reader still holds the parent. A capacity refusal leaves initialization open for retry. Check both the number of completed entries and the bytes still pinned after eviction. Measure retained allocations separately with `RSIM_DELTA_MODELS=1` on the collector’s `delta` bench.
 
 Build each scenario twin once per ID while allowing unrelated IDs to proceed. Keep the four most recently used completed entries. Preserve builds in progress during eviction. Remove failed entries and release retired twins outside the cache lock. Test concurrent callers and retirement in the cache module and check [revision sharing](../../../crates/rsim-api/tests/integration/scenarios.rs) over HTTP.
 
 For successful store queries, derive `served` and `failed_devices` from the snapshot that answered, including the base of a named scenario. Return these fields with `newest`, `loading` and a sanitized `reload_error` in `_meta["rsim/freshness"]`. Report `build_failed` with the failed snapshot or `head_unavailable` with a null snapshot. Also include `freshness` in both result forms when the served snapshot differs from the newest, a build is pending, a reload failed or collection failed on a device. Omit freshness from errors and scenario management results. Check the stdio cases for initial failure, failed reload and a partial collection.
+
+
+Use the persisted idempotency key before checking an ETag on a layer
+retry. Include the operation, layer number, original ETag and requested
+change in the request identity. Exclude the choice of full output or a
+receipt so the client can recover from a response that exceeded the
+envelope limit.

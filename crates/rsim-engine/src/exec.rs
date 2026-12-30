@@ -9,8 +9,8 @@ use std::sync::{Arc, Weak};
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, DdError,
     Destination, DeviceId, EndpointId, FlowState, FunctionId, FunctionKind, Header, HeaderField,
-    HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet, QosView, Reason, ReasonCode,
-    RibGuardFlag, SessionMatch, SetArena, SourceSpan, TraceStep, Verdict, VrfId,
+    HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet, PrefixTable, QosView, Reason,
+    ReasonCode, RibGuardFlag, SessionMatch, SetArena, TraceStep, Verdict, VrfId,
 };
 use rsim_functions::RouteLookup;
 
@@ -270,9 +270,6 @@ struct Count {
     branches: usize,
 }
 
-/// The index of a resolved part and the spans of its attachment records.
-type SpanGroup = (usize, BTreeSet<SourceSpan>);
-
 /// The replies of a run, each with the index of the node and of the edge of
 /// its delivered branches in the nodes of the run.
 type RunReplies = Vec<((usize, usize), ReplyResult)>;
@@ -431,54 +428,50 @@ impl<'t> Executor<'t> {
                 },
             )]);
         }
+        let table = self.twin.ingress_table();
+        // Only a unique attachment can share an outcome across prefixes.
+        // A connected network or an ambiguity names the exact prefix.
+        let record = |i| {
+            let mut records = table.entry(i).1.iter().filter(|c| c.record);
+            match (records.next(), records.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        };
         let part = q
             .packets
-            .partition_by_prefix(AddrField::Src, self.twin.ingress_table());
-        fault_of(&q.packets).map_err(|s| match s {
-            Stop::Fault(e) => ExecError::PacketSet(e),
-            Stop::Error(e) => e,
-        })?;
-        let mut out: Vec<(PacketSet, Ingress)> = Vec::new();
-        // The attachment parts with the same device, interface and function
-        // join into one part, at the index of the first of them, with the
-        // spans of all of their records.
-        let mut groups: BTreeMap<(DeviceId, InterfaceId, FunctionId), SpanGroup> = BTreeMap::new();
-        for (p, cands, set) in part.matched {
-            let ingress = crate::twin::ingress_of(&p, cands);
-            let Ingress::Found {
-                device,
-                interface,
-                function,
+            .partition_by_prefix_group(AddrField::Src, table, &|i, _| {
+                record(i)
+                    .map(|c| (&c.device, &c.interface, &c.function))
+                    .ok_or(i)
+            });
+        check_arena(q.packets.arena())?;
+        let mut groups = part.groups;
+        for group in &mut groups {
+            group.entries.sort_unstable_by_key(|&i| table.entry(i).0);
+        }
+        groups.sort_unstable_by_key(|g| table.entry(g.entries[0]).0);
+        let mut out = Vec::with_capacity(groups.len() + 2);
+        for group in groups {
+            let (prefix, candidates) = table.entry(group.entries[0]);
+            let mut ingress = crate::twin::ingress_of(&prefix, candidates);
+            if let Ingress::Found {
                 basis: IngressBasis::Attachment(spans),
-            } = &ingress
-            else {
-                out.push((set, ingress));
-                continue;
-            };
-            let key = (device.clone(), interface.clone(), function.clone());
-            match groups.get_mut(&key) {
-                Some((i, seen)) => {
-                    let new: Vec<SourceSpan> = spans
-                        .iter()
-                        .filter(|s| seen.insert((*s).clone()))
-                        .cloned()
-                        .collect();
-                    let (joined, first) = &mut out[*i];
-                    *joined = joined.union(&set);
-                    if let Ingress::Found {
-                        basis: IngressBasis::Attachment(all),
-                        ..
-                    } = first
-                    {
-                        all.extend(new);
+                ..
+            } = &mut ingress
+                && group.entries.len() > 1
+            {
+                let mut seen: BTreeSet<_> = spans.iter().cloned().collect();
+                for &i in &group.entries[1..] {
+                    let attachment = record(i).expect("only unique attachments share an ingress");
+                    for span in &attachment.spans {
+                        if seen.insert(span.clone()) {
+                            spans.push(span.clone());
+                        }
                     }
                 }
-                None => {
-                    let seen = spans.iter().cloned().collect();
-                    groups.insert(key, (out.len(), seen));
-                    out.push((set, ingress));
-                }
             }
+            out.push((group.packets, ingress));
         }
         out.push((
             part.unmatched,
@@ -1110,7 +1103,7 @@ impl<'t> Executor<'t> {
             .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
         let outputs = f.apply_bounded(&packets, &ctx, &state, room);
         fault_of(&packets)?;
-        let clean = outputs.as_ref().is_some_and(|v| v.len() <= room);
+        let mut clean = outputs.as_ref().is_some_and(|v| v.len() <= room);
         let mut branches = outputs.unwrap_or_else(|| {
             vec![Branch::new(
                 packets.clone(),
@@ -1121,7 +1114,11 @@ impl<'t> Executor<'t> {
                 rsim_core::Delay::unknown(rsim_core::DelayGap::Processing(id.clone())),
             )]
         });
-        for b in &branches {
+        for b in &mut branches {
+            if b.reason.code == ReasonCode::StepBudget {
+                clean = false;
+                b.reason = self.branch_limit();
+            }
             if !Arc::ptr_eq(b.packets.arena(), packets.arena()) {
                 fault_of(&b.packets)?;
                 return Err(contract_violation(f.as_ref())(
@@ -1154,21 +1151,7 @@ impl<'t> Executor<'t> {
             checked?;
         }
         if branches.len() > room {
-            // Retain complete terminal subsets. The rest has one unresolved end.
-            let mut retained = Vec::new();
-            let mut rest = packets.clone();
-            for b in branches {
-                if retained.len() + 1 >= room {
-                    break;
-                }
-                if b.alternative.is_none()
-                    && b.flood_copy.is_none()
-                    && !matches!(b.outcome, Outcome::Forward(_))
-                {
-                    rest = rest.difference(&packets.filter_original(&b.packets.project_original()));
-                    retained.push(b);
-                }
-            }
+            let (mut retained, rest) = Branch::completed(&packets, branches, room);
             fault_of(&packets)?;
             if !rest.is_empty() {
                 retained.push(Branch::new(
@@ -2375,7 +2358,7 @@ fn split_pool(
                 .with_alternative(Alternative {
                     choice: choice.clone(),
                     kind: AlternativeKind::Candidate,
-                    key: format!("pool at {}", f.id()),
+                    key: format!("pool at {}", f.id()).into(),
                     index,
                     count: 2,
                     label,
@@ -2399,11 +2382,11 @@ fn check_domains(
     orig: impl Fn(&PacketSet) -> PacketSet,
 ) -> Result<(), String> {
     let mut plain = Vec::new();
-    let mut groups: BTreeMap<(u8, String, String), BTreeMap<u32, PacketSet>> = BTreeMap::new();
+    let mut groups: BTreeMap<_, BTreeMap<u32, PacketSet>> = BTreeMap::new();
     for b in branches {
         if let Some(a) = &b.alternative {
             let g = groups
-                .entry((0, a.choice.to_string(), a.key.clone()))
+                .entry((0, &a.choice, &a.key))
                 .or_default()
                 .entry(a.index)
                 .or_insert_with(|| input.empty());
@@ -2416,7 +2399,7 @@ fn check_domains(
             *g = g.union(&orig(&b.packets));
         } else if let Some(fc) = &b.flood_copy {
             let g = groups
-                .entry((1, fc.flood.to_string(), fc.key.clone()))
+                .entry((1, &fc.flood, &fc.key))
                 .or_default()
                 .entry(fc.index)
                 .or_insert_with(|| input.empty());

@@ -6,7 +6,7 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EntryOption } from "../src/page/pick";
 
-type Rows = { columns: string[]; rows: unknown[][] };
+type Rows = { columns: string[]; rows: unknown[][]; next_cursor?: string | null };
 const pending: { twin: string; table: string; params: Record<string, string>; resolve: (t: Rows) => void }[] = [];
 
 function serve(input: string): Promise<Response> {
@@ -20,7 +20,7 @@ function serve(input: string): Promise<Response> {
   }));
 }
 
-const { useAsk, useEntryList } = await import("../src/page/Picker");
+const { useAsk, useEntryList, useEndpoints } = await import("../src/page/Picker");
 
 // The answers that resolved reach their handlers.
 const settled = () => vi.advanceTimersByTimeAsync(0);
@@ -119,4 +119,77 @@ describe("rows of the entry point list", () => {
     });
     expect(shown.map((o) => o.value)).toEqual(["sw1/port/1", "sw1/port/2", "sw1/vlan10"]);
   });
+});
+
+it("continues twenty pages without rereading prefixes or enriching duplicate hosts", async () => {
+  let names: string[] = [];
+  let more = false;
+  function Probe({ pages }: { pages: number }) {
+    const out = useEndpoints("snapshot", "host", true, pages);
+    names = out.list.map((s) => s.name);
+    more = out.more;
+    return null;
+  }
+  let transferred = 0;
+  let hosts = 0;
+  for (let i = 0; i < 20; i++) {
+    await act(() => render(h(Probe, { pages: i + 1 }), container));
+    await act(() => { vi.advanceTimersByTime(200); });
+    expect(pending.length).toBe(i ? 1 : 2);
+    const rows = Array.from({ length: 50 }, (_, j) => ["host" + (i * 50 + j), ["192.0.2.1"]]);
+    await act(async () => {
+      for (const request of pending.splice(0)) {
+        const byName = !!request.params["endpoint.prefix"];
+        expect(request.params["limit"]).toBe("50");
+        expect(request.params["cursor"]).toBe(i ? "p" + i : undefined);
+        request.resolve({ columns: ["endpoint", "addresses"], rows, next_cursor: byName && i < 19 ? "p" + (i + 1) : null });
+        transferred += rows.length;
+      }
+      await settled();
+    });
+    expect(pending).toHaveLength(1);
+    const attachments = pending.shift()!;
+    expect(attachments.table).toBe("attachments");
+    hosts += attachments.params["host"]!.split(",").length;
+    await act(async () => {
+      attachments.resolve({ columns: ["host", "device", "interface"], rows: [] });
+      await settled();
+    });
+    expect(names).toHaveLength((i + 1) * 50);
+    expect(more).toBe(i < 19);
+  }
+  expect(transferred).toBe(1050);
+  expect(hosts).toBe(1000);
+  expect(new Set(names).size).toBe(1000);
+});
+
+it("drops a pending cursor on an input, twin or permission change", async () => {
+  let names: string[] = [];
+  function Probe(p: { twin: string; input: string; pages: number }) {
+    names = useEntryList(p.twin, p.input, true, null, p.pages).list.map((o) => o.name);
+    return null;
+  }
+  const show = async (twin: string, input: string, pages: number, key: string) => {
+    await act(() => render(h(Probe, { twin, input, pages, key }), container));
+    await act(() => { vi.advanceTimersByTime(200); });
+    return pending.shift()!;
+  };
+  for (const [twin, input, key] of [["b", "", "all"], ["a", "new", "all"], ["a", "", "limited"]] as const) {
+    const first = await show("a", "", 1, "all");
+    await act(async () => {
+      first.resolve({ columns: ["device"], rows: Array.from({ length: 50 }, (_, i) => ["old" + i]), next_cursor: "old-page" });
+      await settled();
+    });
+    const late = await show("a", "", 2, "all");
+    expect(late.params["cursor"]).toBe("old-page");
+    const fresh = await show(twin, input, 1, key);
+    expect(names).toEqual([]);
+    await act(async () => {
+      fresh.resolve({ columns: ["device"], rows: [["new"]] });
+      late.resolve({ columns: ["device"], rows: [["obsolete"]] });
+      await settled();
+    });
+    expect(names).toEqual(["new"]);
+    await act(() => render(null, container));
+  }
 });

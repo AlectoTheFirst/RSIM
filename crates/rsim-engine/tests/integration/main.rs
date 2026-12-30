@@ -1,3 +1,4 @@
+mod benchmarks;
 mod candidates;
 mod contract;
 mod determinism;

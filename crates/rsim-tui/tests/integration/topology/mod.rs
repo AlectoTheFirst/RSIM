@@ -2,6 +2,8 @@
 //! on a link-down layer of the OSPF triangle of `fixture_store.rs` and on a
 //! scope of more than 300 devices.
 
+mod query;
+
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;

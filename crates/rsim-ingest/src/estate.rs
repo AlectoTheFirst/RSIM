@@ -298,6 +298,7 @@ struct Reuse {
     /// The parsed inputs of the base pass of a held base. A device with no
     /// candidate config and with the input key of the base takes them.
     parsed: Option<std::sync::Arc<HeldParsed>>,
+    candidates: Option<std::sync::Arc<sweep::Candidates>>,
     /// The summaries of the first lowerings of the base pass of a held
     /// base. A device with the parsed input of the base and with no
     /// interface down takes its summary.
@@ -323,6 +324,7 @@ impl BgpCalls<'_> {
         devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
+        previous: Option<&crate::bgp_build::BgpBuild>,
     ) -> std::ops::ControlFlow<crate::bgp_build::Rounds, crate::bgp_build::BgpBuild> {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
         use crate::bgp_build::Stage;
@@ -340,6 +342,7 @@ impl BgpCalls<'_> {
             stage,
             self.scenario.as_ref(),
             held,
+            previous.filter(|_| self.held.is_some() && self.scenario.is_some()),
             Some(&self.paths),
             &mut self.budget,
         ) {
@@ -377,14 +380,16 @@ impl BgpCalls<'_> {
         devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
+        previous: Option<&crate::bgp_build::BgpBuild>,
     ) -> crate::bgp_build::BgpBuild {
-        self.calculate(devices, facts, before)
+        self.calculate(devices, facts, before, previous)
             .continue_value()
             .expect("only the initial snapshot calculation can defer hosts")
     }
 }
 
 /// An OSPF adjacency layer with the 2 ends of its link.
+#[derive(Clone)]
 struct OspfEdit {
     /// The position of the layer in the scenario, from 0. `None` for an
     /// adjacency that the filter check takes down.
@@ -409,6 +414,7 @@ struct CostEdit {
 
 /// An OSPF interface whose adjacencies the filter check, the MTU check or
 /// a port channel make unknown.
+#[derive(Clone)]
 struct OspfGap {
     device: String,
     /// The interface of an OSPF process. `None` for each interface of the
@@ -502,6 +508,7 @@ struct AddedLink {
 
 /// The vendors and the links of a scenario: those of the base, with the
 /// devices and the links that the layers add.
+#[derive(Clone)]
 struct Topology {
     vendors: BTreeMap<String, String>,
     links: BTreeMap<(String, String), Vec<(String, String)>>,
@@ -929,9 +936,13 @@ struct Router {
 }
 
 mod devices;
+mod lowering;
 mod stages;
 mod summaries;
+mod sweep;
+pub use sweep::ScenarioSweep;
 mod unavailable;
+use lowering::{GatewayInput, Inputs};
 use stages::{Read, read};
 pub use unavailable::Unavailable;
 
@@ -1029,6 +1040,19 @@ pub enum Input {
 /// names also gives an [`Input::Names`], and a device with an HA setting
 /// other than `none` an [`Input::Ha`].
 pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
+    let facts = if snap.devices.values().any(|m| m.vendor == "infrahub") {
+        facts::of_snapshot(store, snap)?
+    } else {
+        BTreeMap::new()
+    };
+    inputs_with_facts(store, snap, &facts)
+}
+
+fn inputs_with_facts(
+    store: &Store,
+    snap: &Snapshot,
+    facts: &BTreeMap<String, DeviceFacts>,
+) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
@@ -1286,7 +1310,7 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 out.push(Input::Infrahub {
                     name: device.clone(),
                     sections,
-                    facts: facts::of_snapshot(store, snap)?,
+                    facts: facts.clone(),
                 });
             }
             other => skip_device(
@@ -1421,7 +1445,7 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
 /// Only the metadata read by both the service and the next pass is copied.
 pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base), StoreError> {
     share_span_files(|| {
-        let decoded = read(store, snap)?;
+        let (decoded, facts) = read(store, snap)?;
         let reuse = Reuse {
             keep: true,
             ..Default::default()
@@ -1447,7 +1471,7 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
         snapshot.mtu = std::mem::take(&mut source.mtu);
         snapshot.spanning_tree = std::mem::take(&mut source.spanning_tree);
         snapshot.control = std::mem::take(&mut source.control);
-        snapshot.facts = facts::of_snapshot(store, snap)?;
+        snapshot.facts = facts;
         snapshot.guard = source.guard.clone();
         snapshot.unguarded = source.unguarded.clone();
         snapshot.ospf_guard = source.ospf_guard.clone();
@@ -1478,14 +1502,10 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
-        let mut e = assemble_with(inputs, &sessions);
-        e.facts = facts::of_snapshot(store, snap)?;
-        for s in skipped {
+        let (decoded, facts) = read(store, snap)?;
+        let mut e = assemble_with(decoded.inputs, &decoded.sessions);
+        e.facts = facts;
+        for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
         }
         Ok(e)
@@ -1517,16 +1537,13 @@ pub fn build_scenario_as(
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
+        let (decoded, facts) = read(store, snap)?;
         let hashes = section_hashes(snap);
-        let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
-            .map_err(ScenarioError::Layer)?;
-        e.facts = facts::of_snapshot(store, snap)?;
-        for s in skipped {
+        let mut e =
+            assemble_scenario_as(decoded.inputs, &decoded.sessions, &hashes, layers, labels)
+                .map_err(ScenarioError::Layer)?;
+        e.facts = facts;
+        for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
         }
         Ok(e)
@@ -1605,6 +1622,13 @@ pub fn assemble_scenario_as(
     assemble_on(inputs, sessions, hashes, layers, labels, None)
 }
 
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    base: &'a Base,
+    twin: &'a Twin,
+    sweep: Option<&'a sweep::Cache>,
+}
+
 /// [`assemble_scenario_as`] on the base `held` with the twin of the base,
 /// or on a base that it builds.
 fn assemble_on(
@@ -1613,7 +1637,7 @@ fn assemble_on(
     hashes: &SectionHashes,
     layers: &[Layer],
     labels: &[String],
-    held: Option<(&Base, &Twin)>,
+    held: Option<Held<'_>>,
 ) -> Result<Estate, Refused> {
     let unique: BTreeSet<&String> = labels.iter().collect();
     if labels.len() != layers.len() || unique.len() != labels.len() {
@@ -1770,19 +1794,11 @@ impl BaseParts {
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
-        let mut base = assemble_base(inputs.clone(), &sessions, twin);
+        let (decoded, facts) = read(store, snap)?;
+        let mut base = assemble_base(decoded.inputs.clone(), &decoded.sessions, twin);
         base.cycle = Some(snap.manifest.cycle);
-        base.facts = facts::of_snapshot(store, snap)?;
-        base.read = Some(Read {
-            inputs,
-            skipped,
-            sessions,
-        });
+        base.facts = facts;
+        base.read = Some(decoded);
         Ok(base)
     })
 }
@@ -1799,6 +1815,7 @@ pub fn assemble_base(
         bgp: None,
         covered: None,
         parsed: None,
+        candidates: None,
         summaries: None,
         join: None,
         lowerings: None,
@@ -1842,6 +1859,18 @@ pub fn build_scenario_on(
     layers: &[Layer],
     labels: Option<&[String]>,
 ) -> Result<Estate, ScenarioError> {
+    build_on(base, twin, store, snap, layers, labels, None)
+}
+
+fn build_on(
+    base: &Base,
+    twin: &Twin,
+    store: &Store,
+    snap: &Snapshot,
+    layers: &[Layer],
+    labels: Option<&[String]>,
+    sweep: Option<&sweep::Cache>,
+) -> Result<Estate, ScenarioError> {
     let positions = positions(layers);
     let labels = labels.unwrap_or(&positions);
     if base.cycle != Some(snap.manifest.cycle) {
@@ -1855,7 +1884,7 @@ pub fn build_scenario_on(
         let decoded = match &base.read {
             Some(held) => held,
             None => {
-                current = read(store, snap)?;
+                current = read(store, snap)?.0;
                 &current
             }
         };
@@ -1863,7 +1892,7 @@ pub fn build_scenario_on(
         let skipped = decoded.skipped.iter().cloned();
         let sessions = &decoded.sessions;
         let hashes = section_hashes(snap);
-        let held = Some((base, twin));
+        let held = Some(Held { base, twin, sweep });
         let mut e = assemble_on(inputs, sessions, &hashes, layers, labels, held)
             .map_err(ScenarioError::Layer)?;
         e.facts = base.facts.clone();
@@ -1893,7 +1922,11 @@ pub fn assemble_scenario_on(
         hashes,
         layers,
         &labels,
-        Some((base, twin)),
+        Some(Held {
+            base,
+            twin,
+            sweep: None,
+        }),
     )
     .map_err(|r| r.text)
 }
@@ -1922,11 +1955,14 @@ fn assemble_layers(
     layers: &[Layer],
     labels: &[String],
     at: &std::cell::Cell<Option<usize>>,
-    held: Option<(&Base, &Twin)>,
+    held: Option<Held<'_>>,
 ) -> Result<Estate, String> {
     // The pass of the scenario takes the functions and the BGP results of
     // a held base.
-    let reuse = Reuse {
+    let sweep = held.and_then(|h| h.sweep);
+    let held = held.map(|h| (h.base, h.twin));
+    let mut reuse = Reuse {
+        candidates: None,
         builder: held
             .map(|(_, twin)| twin.held_builder())
             .unwrap_or_default(),
@@ -1969,251 +2005,23 @@ fn assemble_layers(
     let base = parts;
     let expanded = expand(layers, base, at)?;
     let flat: Vec<(usize, &Layer)> = expanded.iter().map(|(n, l)| (*n, l.as_ref())).collect();
-    let mut topo = Topology {
-        vendors: base.vendors.clone(),
-        links: base.links.clone(),
-    };
-    for (near, far) in &base.member_links {
-        topo.links.insert(near.clone(), vec![far.clone()]);
-    }
-    let mut patches = Patches::new();
-    let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
-    let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
-    // The devices with a layer that changes a filter.
-    let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
-    let mut routing_sources = BTreeSet::new();
-    let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
-    let mut fhrp_changed = BTreeSet::new();
-    let mut stp = StpScope::default();
-    let mut opaque_topology = BTreeSet::new();
-    // Each source lookup and final replacement uses the same input
-    // positions. Preserve first-reader and all-writers semantics for aliases.
-    let mut positions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    if layers.iter().any(|l| matches!(l, Layer::Source(_))) {
-        for (index, input) in inputs.iter().enumerate() {
-            if let Some(device) = input.device() {
-                positions.entry(device.to_owned()).or_default().push(index);
-            }
-        }
-    }
-    let mut added_devices: BTreeSet<String> = BTreeSet::new();
-    for (n, l) in layers.iter().enumerate() {
-        at.set(Some(n));
-        let Layer::Source(patch) = l else {
-            continue;
-        };
-        let (device, section) = patch.target();
-        if let SourcePatch::AddDevice { vendor, .. } = patch {
-            if topo.vendors.contains_key(device) {
-                return Err(format!("{l}: the twin has a device {device}"));
-            }
-            let input = new_input(device, vendor, l.file(&labels[n])).ok_or_else(|| {
-                format!("{l}: the vendor {vendor} is not vyos, nxos, iosxr or iosxe")
-            })?;
-            positions
-                .entry(device.to_owned())
-                .or_default()
-                .push(inputs.len());
-            inputs.push(input);
-            topo.vendors.insert(device.to_string(), vendor.clone());
-            added_devices.insert(device.to_string());
-        }
-        device_exists(&topo, l, device)?;
-        if section != CONFIG {
-            return Err(format!(
-                "{l}: a source layer changes only the section {CONFIG}"
-            ));
-        }
-        let stack = match stacks.get_mut(device) {
-            Some(s) => s,
-            None => {
-                let s = positions
-                    .get(device)
-                    .and_then(|v| v.first())
-                    .and_then(|i| Stack::of(&inputs[*i], device))
-                    .ok_or_else(|| format!("{l}: no config of {device}"))?;
-                stacks.entry(device.to_string()).or_insert(s)
-            }
-        };
-        let now = &stack.current;
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        let candidate = match patch {
-            SourcePatch::ReplaceSection {
-                base_blob_hash,
-                text,
-                ..
-            } => {
-                match hashes.get(&(device.to_string(), section.to_string())) {
-                    Some(h) if h == base_blob_hash => {}
-                    Some(_) => {
-                        return Err(format!(
-                            "{l}: the base hash of the layer is not the hash of the section"
-                        ));
-                    }
-                    None => return Err(format!("{l}: no hash of the section")),
-                }
-                if stack.replaced {
-                    return Err(format!("{l}: 2 layers replace the section"));
-                }
-                if !stack.layers.is_empty() {
-                    return Err(format!(
-                        "{l}: a source layer of {device} is before the layer"
-                    ));
-                }
-                stack.replaced = true;
-                text.as_bytes().to_vec()
-            }
-            SourcePatch::AddDevice { text, .. } => text.as_bytes().to_vec(),
-            SourcePatch::MergeSnippet { text: snippet, .. } => match stack.rules {
-                Some((read, rules)) => {
-                    patch::merge_text(&text(now), snippet, read, rules).map(String::into_bytes)
-                }
-                None => patch::merge_json(now, snippet),
-            }
-            .map_err(|e| format!("{l}: {e}"))?,
-            SourcePatch::PatchStanza { path, op, .. } => match stack.rules {
-                Some((read, rules)) => {
-                    patch::patch_text(&text(now), path, op, read, rules).map(String::into_bytes)
-                }
-                None => patch::patch_json(now, path, op),
-            }
-            .map_err(|e| format!("{l}: {e}"))?,
-        };
-        let candidate =
-            rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
-        if matches!(
-            patch,
-            SourcePatch::ReplaceSection { .. } | SourcePatch::AddDevice { .. }
-        ) && let Some((read, rules)) = stack.rules
-        {
-            rules
-                .check_order(&read(now), &read(&candidate))
-                .map_err(|e| format!("{l}: {e}"))?;
-        }
-        let parsed = stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
-        stack.documents.push(Ok(parsed));
-        stack.current = candidate;
-        stack.layers.push((n, l.file(&labels[n])));
-    }
-    at.set(None);
-    let mut bundles_changed = false;
-    for (device, stack) in &stacks {
-        let roots: Vec<&Stanza> = stack
-            .documents
-            .iter()
-            .map(|doc| doc.as_ref().map(|doc| &doc.root))
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("the config of {device}: {e}"))?;
-        let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
-        let last = files.last().expect("a stack has a layer").clone();
-        let final_root = roots[roots.len() - 1];
-        let effective = preview::diff(roots[0], final_root);
-        // A state layer acts on the final source image. Compare the endpoints
-        // of the stack so an edit followed by its inverse does no extra work.
-        bundles_changed |= effective.leaves.iter().any(|path| {
-            path.iter().any(|line| {
-                matches!(
-                    line.split_whitespace().next(),
-                    Some("channel-group" | "bundle" | "lacp" | "port-channel")
-                )
-            })
-        });
-        let affects_routes = added_devices.contains(device)
-            || effective.leaves.iter().any(|path| {
-                let domains = preview::domains(stack.impact, path);
-                domains
-                    .iter()
-                    .any(|d| !matches!(d, ImpactDomain::ForwardingOnly | ImpactDomain::Filter))
-                    && !preview::independent_acl(roots[0], final_root, path)
-            });
-        if affects_routes {
-            routing_sources.insert(device.clone());
-        }
-        let filter_edit = effective
-            .leaves
-            .iter()
-            .any(|path| preview::domains(stack.impact, path).contains(&ImpactDomain::Filter));
-        for (i, (n, _)) in stack.layers.iter().enumerate() {
-            let d = preview::diff(roots[i], roots[i + 1]);
-            let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
-                paths.iter().map(|p| stack.mask.path(p)).collect()
-            };
-            let domains: BTreeSet<ImpactDomain> = d
-                .leaves
-                .iter()
-                .flat_map(|p| preview::domains(stack.impact, p))
-                .collect();
-            if affects_routes && domains.contains(&ImpactDomain::L2Topology) {
-                stp.source(device, *n);
-                if d.leaves.iter().any(|path| {
-                    preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
-                }) {
-                    opaque_topology.insert(*n);
-                }
-            }
-            if let Some(tunnel) = stack.tunnel
-                && d.leaves.iter().any(|p| tunnel(roots[i], roots[i + 1], p))
-            {
-                tunnel_changed.insert(device.clone());
-            }
-            if stack.rules.is_some() {
-                for p in &d.leaves {
-                    fhrp_changed.extend(
-                        crate::scenario::fhrp::changed_keys(roots[i], roots[i + 1], p)
-                            .into_iter()
-                            .map(|k| (device.clone(), k)),
-                    );
-                }
-            }
-            if filter_edit && domains.contains(&ImpactDomain::Filter) {
-                let has =
-                    |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
-                let rules = stack.filters;
-                let own = d
-                    .leaves
-                    .iter()
-                    .any(|leaf| rules.own_packets.iter().any(|p| preview::under(p, leaf)))
-                    && (rules.own_packets_with.is_empty()
-                        || has(rules.own_packets_with, roots[i])
-                        || has(rules.own_packets_with, roots[i + 1]));
-                let c = filters.entry(device.clone()).or_default();
-                c.spans.push(layers[*n].span(&labels[*n]));
-                c.own |= own;
-            }
-            previews.insert(
-                *n,
-                Preview {
-                    layer: n + 1,
-                    device: device.clone(),
-                    stanzas_added: masked(&d.added),
-                    stanzas_modified: masked(&d.modified),
-                    stanzas_removed: masked(&d.removed),
-                    unhandled_lines: Vec::new(),
-                    impact_domains: domains,
-                },
-            );
-        }
-        if effective == preview::Diff::default() && !added_devices.contains(device) {
-            // Keep each preview but restore snapshot spans and observations.
-            tunnel_changed.remove(device);
-            fhrp_changed.retain(|(d, _)| d != device);
-            continue;
-        }
-        patches.insert(
-            device.clone(),
-            crate::source::stacked_map(&stack.file, files, &roots),
-        );
-        for &index in &positions[device] {
-            if let Some((config, file)) = config_of(&mut inputs[index], device) {
-                config.clone_from(&stack.current);
-                *file = last.clone();
-            }
-        }
-    }
-    if filters.is_empty() {
-        // Session checks are the last consumers of parsed source images.
-        stacks.clear();
-    }
+    let sweep::Sources {
+        mut topo,
+        patches,
+        stacks,
+        mut previews,
+        filters,
+        positions,
+        routing_sources,
+        tunnel_changed,
+        fhrp_changed,
+        mut stp,
+        opaque_topology,
+        bundles_changed,
+        added_devices,
+        parsed,
+    } = sweep::sources(&mut inputs, base, hashes, layers, labels, at, sweep)?;
+    reuse.candidates = parsed;
     // Keep the original snapshot for guard comparison. Only membership,
     // thresholds and link placement come from the edited source pass.
     let mut edited = (bundles_changed
@@ -2226,26 +2034,30 @@ fn assemble_layers(
             )
         }))
     .then(|| {
-        BaseParts::of(
-            assemble_pass(
-                inputs.clone(),
-                sessions,
-                Plan::Base(added_devices.clone()),
-                &patches,
-                Reuse {
-                    keep: false,
-                    ..reuse.clone()
-                },
-            )
-            .0,
-        )
+        let build = || {
+            let (now, builder) = BaseParts::of(
+                assemble_pass(
+                    inputs.clone(),
+                    sessions,
+                    Plan::Base(added_devices.clone()),
+                    &patches,
+                    reuse.clone(),
+                )
+                .0,
+            );
+            (std::sync::Arc::new(now), builder)
+        };
+        match sweep {
+            Some(cache) => cache.edited.get_or_init(build).clone(),
+            None => build(),
+        }
     });
     let effective = if let Some((now, _)) = &edited {
         topo.links.clone_from(&now.links);
         for (near, far) in &now.member_links {
             topo.links.insert(near.clone(), vec![far.clone()]);
         }
-        now
+        now.as_ref()
     } else {
         parts
     };
@@ -2453,8 +2265,10 @@ fn assemble_layers(
         added_devices,
         ..ScenarioPlan::default()
     };
-    let mut filter_notes: Vec<(String, String)> = Vec::new();
-    if !filters.is_empty() {
+    let mut checks = sweep::Checks::default();
+    if let Some(saved) = sweep.and_then(|cache| cache.checks.get()) {
+        checks = saved.clone();
+    } else if !filters.is_empty() {
         let build = |b: TwinBuilder, what: &str| {
             b.build().map_err(|errors| {
                 let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -2470,7 +2284,7 @@ fn assemble_layers(
             }
         };
         let (source_bgp, source) = match edited.take() {
-            Some((parts, builder)) => (parts.bgp, builder),
+            Some((parts, builder)) => (parts.bgp.clone(), builder),
             None => {
                 let estate = assemble_pass(
                     inputs.clone(),
@@ -2553,9 +2367,9 @@ fn assemble_layers(
             .collect();
         let (new_checks, cleared) = check.new_sessions(&new);
         checked.extend(new_checks);
-        plan.filters = checked;
-        plan.cleared = cleared;
-        plan.checked = filters
+        checks.filters = checked;
+        checks.cleared = cleared;
+        checks.checked = filters
             .values()
             .find_map(|c| c.spans.first().cloned())
             .map(|span| (span, base.ospf_ports.clone()));
@@ -2572,14 +2386,14 @@ fn assemble_layers(
             for a in adj_checks {
                 if a.down {
                     for (device, interface) in &a.ends {
-                        filter_notes.push((
+                        checks.notes.push((
                             device.clone(),
                             format!(
                                 "ospf adjacency on {interface}: the filters of the scenario take it down"
                             ),
                         ));
                     }
-                    plan.ospf.push(OspfEdit {
+                    checks.ospf.push(OspfEdit {
                         index: None,
                         layer: String::new(),
                         ends: a.ends,
@@ -2592,7 +2406,7 @@ fn assemble_layers(
                     continue;
                 };
                 for (device, interface) in a.ends {
-                    plan.ospf_gaps.push(OspfGap {
+                    checks.ospf_gaps.push(OspfGap {
                         version: Some(version),
                         text: format!(
                             "adjacency on {interface}: session filters not decided: {}",
@@ -2605,7 +2419,16 @@ fn assemble_layers(
                 }
             }
         }
+        if let Some(cache) = sweep {
+            let _ = cache.checks.set(checks.clone());
+        }
     }
+    plan.filters = checks.filters;
+    plan.cleared = checks.cleared;
+    plan.checked = checks.checked;
+    plan.ospf = checks.ospf;
+    plan.ospf_gaps = checks.ospf_gaps;
+    let filter_notes = checks.notes;
     let mut overrides = crate::mtu::Mtus::new();
     for &(n, l) in &flat {
         let span = &spans[n];
@@ -2803,7 +2626,7 @@ fn assemble_layers(
     for (device, note) in filter_notes {
         e.notes.entry(device).or_default().push(note);
     }
-    for (device, stack) in &stacks {
+    for (device, stack) in stacks.iter() {
         let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
             continue;
         };
@@ -2968,6 +2791,8 @@ impl Stack {
     }
 
     fn read(&self, bytes: &[u8]) -> Result<Document, String> {
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.source_parses += 1);
         match self.rules {
             Some((read, rules)) => {
                 let mut doc = read(bytes);
@@ -3858,6 +3683,8 @@ fn assemble_pass(
     patches: &Patches,
     reuse: Reuse,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
+    #[cfg(feature = "routing-metrics")]
+    let setup = crate::routing_metrics::phase("estate_inputs");
     let mut e = empty_estate(reuse.builder);
     let mut tree = match &plan {
         Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
@@ -3888,7 +3715,11 @@ fn assemble_pass(
         plan: &mut plan,
         patches,
         sessions,
-        parser: stages::Parser::new(reuse.keep, reuse.parsed.as_deref()),
+        parser: stages::Parser::new(
+            reuse.keep,
+            reuse.parsed.as_deref(),
+            reuse.candidates.as_deref(),
+        ),
         covered: CoverageReuse {
             held: reuse.covered,
             kept: reuse.keep.then(BTreeMap::new),
@@ -5339,6 +5170,10 @@ fn assemble_pass(
         ospf_in,
         ospf_notes,
     };
+    #[cfg(feature = "routing-metrics")]
+    drop(setup);
+    #[cfg(feature = "routing-metrics")]
+    let protocols = crate::routing_metrics::phase("protocols");
     let stages::Converged {
         state:
             stages::ProtocolState {
@@ -5759,17 +5594,6 @@ fn assemble_pass(
         }
     }
 
-    // The final lowerings of the base for a scenario pass, and the final
-    // lowerings that a base pass keeps.
-    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
-    // A device takes the final lowering of the base when it takes the
-    // parsed input of the base and a layer takes no interface of it down.
-    let held_for = |device: &String, reused: &Reused| {
-        held_lowerings
-            .and_then(|h| h.get(device))
-            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
-    };
-
     // The routers, with the layer 2 links and the addresses of the devices
     // of the twin.
     let profile = vyos::profile();
@@ -5819,20 +5643,16 @@ fn assemble_pass(
         .join
         .as_deref()
         .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
-    let same_gateway_evidence = |device: &str, held: &Lowering| {
-        // Only the local port's neighbour can invalidate a gateway mark.
-        // A pure bridge has no routed handoff to invalidate at all.
-        (same_addresses
-            && reuse.join.as_deref().is_some_and(|h| {
-                h.result.internal_peers.get(device) == joined.internal_peers.get(device)
-            }))
-            || !held.added.functions.iter().any(|f| {
-                let any: &dyn std::any::Any = f.as_ref();
-                any.downcast_ref::<rsim_functions::Egress>()
-                    .is_some_and(|out| {
-                        out.mode == rsim_functions::EgressMode::Routed && out.links.is_empty()
-                    })
-            })
+    #[cfg(feature = "routing-metrics")]
+    drop(protocols);
+    #[cfg(feature = "routing-metrics")]
+    let _lower = crate::routing_metrics::phase("final_lowering");
+    let stage = lowering::Stage {
+        held: reuse.lowerings.as_deref().filter(|_| scenario_pass),
+        off: &off,
+        same_addresses,
+        previous: reuse.join.as_deref().map(|h| &h.result.internal_peers),
+        peers: &joined.internal_peers,
     };
     if let Some((next_hops, result)) = original {
         e.join = Some(std::sync::Arc::new(HeldJoin {
@@ -5875,23 +5695,15 @@ fn assemble_pass(
             .get(device)
             .map(|e| e.added_neighbours.as_slice())
             .unwrap_or(&[]);
-        let tunnels = || {
-            r.cfg
-                .interfaces
-                .iter()
-                .filter(|i| i.kind == vyos::config::Kind::Wireguard)
+        let inputs = Inputs::Vyos {
+            cfg: &r.cfg,
+            col: &col,
+            pass: &pass,
+            bgp: &bgp_routes,
+            links: &links,
+            added: added_neighbours,
         };
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&pass, false)
-                && h.bgp == bgp_routes
-                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Vyos(v) if v.wireguard.iter().eq(tunnels()) && v.links == links
-                    && v.neighbours == col.neighbours && v.added == added_neighbours)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, inputs) {
             continue;
         }
         let mut low = vyos::lower_in(
@@ -5907,7 +5719,7 @@ fn assemble_pass(
             &bgp_routes,
             added_neighbours,
         );
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &profile,
             &twin_addresses,
@@ -5923,11 +5735,12 @@ fn assemble_pass(
                 device.clone(),
                 Lowering {
                     joins: Joins::Vyos(Box::new(VyosInputs {
-                        wireguard: tunnels().cloned().collect(),
+                        wireguard: lowering::tunnels(&r.cfg).cloned().collect(),
                         links,
                         neighbours: col.neighbours,
                         added: added_neighbours.to_vec(),
                     })),
+                    gateway,
                     bgp: bgp_routes,
                     ospf: col.ospf,
                     steady,
@@ -5946,16 +5759,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, true)
-                && h.bgp == ext.bgp
-                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Nxos(&ext, col.ospf.as_ref())) {
             continue;
         }
         let (mut low, _) = nxos::lower::lower_state(
@@ -5968,7 +5772,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = col.ospf.clone();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &nx_profile,
             &twin_addresses,
@@ -5977,7 +5781,7 @@ fn assemble_pass(
             Some(col),
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     // The IOS-XR routers, with their links.
@@ -5989,16 +5793,7 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, false)
-                && h.bgp == ext.bgp
-                && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Iosxr(&ext)) {
             continue;
         }
         let (mut low, _) = iosxr::lower::lower_state(
@@ -6010,7 +5805,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &xr_profile,
             &twin_addresses,
@@ -6019,7 +5814,7 @@ fn assemble_pass(
             None,
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     // The IOS-XE routers and switches, with their links and endpoints.
@@ -6031,16 +5826,7 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, true)
-                && h.bgp == ext.bgp
-                && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Iosxe(&ext)) {
             continue;
         }
         let (mut low, _) = iosxe::lower::lower_state(
@@ -6052,7 +5838,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &xe_profile,
             &twin_addresses,
@@ -6061,7 +5847,7 @@ fn assemble_pass(
             None,
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     stages::ExternalNetworks {
@@ -6937,10 +6723,21 @@ fn mark_oscillating(
     }
     // A repeat of the outer synchronous rounds does not prove that the
     // inner BGP problem lacks a stable assignment.
-    let reason = match kind {
-        ConvergenceKind::Unknown => Reason::ResourceLimit,
-        ConvergenceKind::NoConvergence => Reason::ConvergenceNotDetermined,
-        _ => Reason::Internal,
+    use rsim_core::ReasonCode;
+    let (reason, code) = match kind {
+        ConvergenceKind::Unknown => (Reason::ResourceLimit, ReasonCode::RoutingBudget),
+        ConvergenceKind::NoConvergence => {
+            (Reason::ConvergenceNotDetermined, ReasonCode::RoutingCycle)
+        }
+        _ => (Reason::Internal, ReasonCode::RoutingInternal),
+    };
+    let unresolved_route = |spans| {
+        rsim_functions::Route::unknown_with(
+            rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+            code,
+            why,
+            spans,
+        )
     };
     let unknown = Unknown::new(reason, why.to_string());
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
@@ -7034,11 +6831,7 @@ fn mark_oscillating(
         for c in &mut vb.candidates {
             if prefixes.contains(&c.prefix) {
                 c.distance = dist;
-                c.route = rsim_functions::Route::unknown(
-                    rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                    why,
-                    c.route.spans.clone(),
-                );
+                c.route = unresolved_route(c.route.spans.clone());
                 c.gateways.clear();
             }
         }
@@ -7048,11 +6841,7 @@ fn mark_oscillating(
                 moved.push(rsim_routing::Candidate::new(
                     o.prefix,
                     dist,
-                    rsim_functions::Route::unknown(
-                        rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why,
-                        o.spans.clone(),
-                    ),
+                    unresolved_route(o.spans.clone()),
                 ));
                 false
             } else {
@@ -7075,11 +6864,7 @@ fn mark_oscillating(
                 vb.candidates.push(rsim_routing::Candidate::new(
                     p,
                     dist,
-                    rsim_functions::Route::unknown(
-                        rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why,
-                        aggregate.cloned().unwrap_or_default(),
-                    ),
+                    unresolved_route(aggregate.cloned().unwrap_or_default()),
                 ));
             }
             if direct || has_cand || vb.classes.contains_key(&p) {
@@ -7095,13 +6880,79 @@ fn mark_oscillating(
 }
 
 type VrfImports = BTreeMap<String, std::sync::Arc<[rsim_routing::ospf::ImportRange]>>;
+type RoundImports = BTreeMap<String, VrfImports>;
+
+/// At the limit the runner returns only the final two states. Record the
+/// old import slices once per change so an early withdrawal remains visible.
+#[derive(Default)]
+struct ImportHistory(Vec<RoundImports>);
+
+impl ImportHistory {
+    fn record(&mut self, before: &RoutingRound, after: &RoutingRound) {
+        if before.imports != after.imports {
+            self.0.push(before.imports.clone());
+        }
+    }
+
+    fn at_limit(&self, last: &RoutingRound) -> RoundImports {
+        combined_imports(self.0.iter().chain([&last.imports]))
+    }
+}
+
+/// Keep exact ranges and sources together. A range present in only one
+/// state can still suppress a translation or originate a default route.
+fn combined_imports<'a>(states: impl IntoIterator<Item = &'a RoundImports>) -> RoundImports {
+    let mut ranges = BTreeMap::<(&str, &str), BTreeSet<_>>::new();
+    for state in states {
+        for (device, vrfs) in state {
+            for (vrf, imports) in vrfs {
+                ranges
+                    .entry((device, vrf))
+                    .or_default()
+                    .extend(imports.iter());
+            }
+        }
+    }
+    let mut merged = RoundImports::new();
+    for ((device, vrf), imports) in ranges {
+        merged
+            .entry(device.to_string())
+            .or_default()
+            .insert(vrf.to_string(), imports.into_iter().cloned().collect());
+    }
+    merged
+}
+
+/// Repeating BGP with uncertain transport can withdraw one of the
+/// possible imports. Retain its lookup scope without adding a solver row.
+fn retain_imports(build: &mut crate::bgp_build::BgpBuild, history: RoundImports) {
+    for (device, vrfs) in history {
+        let current = build.vrfs.entry(device).or_default();
+        for (vrf, ranges) in vrfs {
+            let view = current.entry(vrf).or_default();
+            if view.imports == ranges {
+                continue;
+            }
+            for range in ranges.iter() {
+                view.include_import(range);
+            }
+            view.imports = ranges
+                .iter()
+                .chain(view.imports.iter())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .cloned()
+                .collect();
+        }
+    }
+}
 
 /// All mutable BGP inputs to the next OSPF and IGP projections. Move the
 /// installed rows into the history and share the immutable import evidence.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RoutingRound {
     installed: crate::bgp_build::Rounds,
-    imports: BTreeMap<String, VrfImports>,
+    imports: RoundImports,
 }
 
 impl RoutingRound {
@@ -7507,6 +7358,7 @@ impl Joins {
 pub(crate) struct Lowering {
     /// The facts of the link join, with no OSPF, no BGP and the snapshot pass.
     joins: Joins,
+    gateway: GatewayInput,
     bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
     ospf: Option<crate::ospf::DeviceOspf>,
     steady: crate::scenario::Steady,
@@ -7635,11 +7487,12 @@ fn mark_gateways(
     ext: Option<&crate::links::External>,
     col: Option<&Collected>,
     internal_peers: Option<&BTreeMap<String, &'static str>>,
-) {
+) -> GatewayInput {
     use rsim_functions::{Egress, EgressMode, ExitMark, RouteLookup};
     let Some(vrf) = &profile.default_vrf else {
-        return;
+        return GatewayInput::Routed;
     };
+    let mut gateway = GatewayInput::Unused;
     let mut gateways: BTreeMap<rsim_core::InterfaceId, BTreeSet<IpAddr>> = BTreeMap::new();
     let mut refused: BTreeMap<rsim_core::InterfaceId, BTreeMap<IpAddr, String>> = BTreeMap::new();
     for f in &low.functions {
@@ -7694,10 +7547,14 @@ fn mark_gateways(
     }
     for f in &mut low.functions {
         let any: &dyn std::any::Any = f.as_ref();
-        if let Some(out) = any.downcast_ref::<Egress>()
-            && out.mode == EgressMode::Routed
-            && out.links.is_empty()
-            && !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
+        let Some(out) = any.downcast_ref::<Egress>() else {
+            continue;
+        };
+        if out.mode != EgressMode::Routed || !out.links.is_empty() {
+            continue;
+        }
+        gateway = GatewayInput::Routed;
+        if !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
             && (out.exit.is_some()
                 || gateways.contains_key(&out.interface)
                 || refused.contains_key(&out.interface))
@@ -7748,6 +7605,7 @@ fn mark_gateways(
             *f = std::sync::Arc::new(out);
         }
     }
+    gateway
 }
 
 /// Adds the final lowering `low` of an NX-OS, IOS-XR or IOS-XE device with
@@ -7759,6 +7617,7 @@ fn lowered(
     low: vyos::Lowered,
     mut ext: crate::links::External,
     ospf: Option<crate::ospf::DeviceOspf>,
+    gateway: GatewayInput,
     keep: bool,
 ) {
     let steady = low.steady;
@@ -7771,6 +7630,7 @@ fn lowered(
             device.to_string(),
             Lowering {
                 joins: Joins::External(Box::new(ext)),
+                gateway,
                 bgp,
                 ospf,
                 steady,
@@ -8016,6 +7876,10 @@ impl Parsed {
         patches: &Patches,
         nxos_tables: &mut NxosTables,
     ) -> Option<Result<Parsed, String>> {
+        #[cfg(feature = "routing-metrics")]
+        if input.device().is_some_and(|d| patches.contains_key(d)) {
+            crate::routing_metrics::record(|work| work.candidate_parses += 1);
+        }
         Some(Ok(match input {
             Input::Vyos {
                 name,
@@ -8386,6 +8250,7 @@ fn igp_tables(
                 incomplete.insert(v4, crate::route_tables::TABLE_NOT_COLLECTED.to_owned());
             }
             let mut gap_prefixes = BTreeMap::new();
+            let mut import_ranges = BTreeSet::new();
             for (v4, version) in [(true, Version::V2), (false, Version::V3)] {
                 let runs = input.is_some_and(|i| {
                     i.config
@@ -8400,6 +8265,7 @@ fn igp_tables(
                     incomplete.insert(v4, why);
                 }
                 gap_prefixes.extend(routes.gap_prefixes(version));
+                import_ranges.extend(routes.import_ranges(version).cloned());
             }
             let mut t = crate::bgp_build::IgpTable::new(
                 fib.cands,
@@ -8412,6 +8278,7 @@ fn igp_tables(
             t.ospf_tags = routes.tags().into_iter().collect();
             t.incomplete = incomplete;
             t.gap_prefixes = gap_prefixes;
+            t.import_ranges = import_ranges.into_iter().collect();
             (vrf, t)
         })
         .collect()
@@ -9440,6 +9307,96 @@ mod layer_tests {
     }
 
     #[test]
+    fn recovery_unions_exact_import_evidence_on_every_cycle_rotation_and_at_the_limit() {
+        use rsim_routing::{
+            ospf::ImportRange,
+            rounds::{self, MAX_ROUNDS},
+        };
+        let range = |prefix: &str, min_len, max_len, line| ImportRange {
+            prefix: prefix.parse().unwrap(),
+            min_len,
+            max_len,
+            reason: "uncollected".into(),
+            spans: vec![SourceSpan::line("policy", line)].into(),
+        };
+        let early = range("10.1.0.0/16", 19, 22, 1);
+        let second = range("10.1.0.0/16", 24, 24, 2);
+        let default = range("0.0.0.0/0", 0, 0, 3);
+        let state = |n: usize| {
+            let mut imports = RoundImports::new();
+            let vrfs = imports.entry("r1".into()).or_default();
+            let red = match n {
+                0 => Some(early.clone()),
+                1 => Some(second.clone()),
+                _ => None,
+            };
+            if let Some(red) = red {
+                vrfs.insert("red".into(), vec![red].into());
+            }
+            vrfs.insert("blue".into(), vec![default.clone()].into());
+            RoutingRound {
+                imports,
+                installed: Default::default(),
+            }
+        };
+        let check = |imports: RoundImports| {
+            let vrfs = &imports["r1"];
+            assert_eq!(vrfs["blue"].as_ref(), std::slice::from_ref(&default));
+            let red = &vrfs["red"];
+            assert_eq!(red.as_ref(), [early.clone(), second.clone()]);
+            for len in 0..=32 {
+                let p = Prefix::new("10.1.0.1".parse().unwrap(), len);
+                assert_eq!(
+                    red.iter().any(|r| r.includes(p)),
+                    matches!(len, 19..=22 | 24)
+                );
+                assert_eq!(vrfs["blue"][0].includes(p), len == 0);
+            }
+            assert!(
+                red.iter()
+                    .all(|r| !r.includes("10.2.0.0/24".parse().unwrap()))
+            );
+        };
+        for start in 0..3 {
+            let mut n = start;
+            let rounds::Rounds::Cycle { states, first: 0 } = rounds::run_recorded(state(n), |_| {
+                n = (n + 1) % 3;
+                state(n)
+            }) else {
+                panic!("expected an import-only cycle")
+            };
+            assert!(
+                oscillating_prefixes(&states.iter().map(|s| &s.installed).collect::<Vec<_>>())
+                    .is_empty()
+            );
+            check(combined_imports(states.iter().map(|s| &s.imports)));
+        }
+        let mut n = 0;
+        let mut earlier = ImportHistory::default();
+        let rounds::Rounds::NotSettled {
+            rounds: MAX_ROUNDS,
+            last,
+            prev,
+        } = rounds::run_recorded(state(n), |before| {
+            n += 1;
+            let mut next = state(n);
+            next.installed
+                .entry(("other".into(), "default".into()))
+                .or_default()
+                .metrics
+                .insert("192.0.2.0/24".parse().unwrap(), n as u32);
+            earlier.record(before, &next);
+            next
+        })
+        else {
+            panic!("expected to exhaust the rounds")
+        };
+        assert_eq!(last.imports, prev.imports);
+        assert!(!last.imports["r1"].contains_key("red"));
+        check(earlier.at_limit(&last));
+    }
+
+    #[test]
     fn the_collected_default_is_the_default_external_lsa_of_the_own_router() {
         use rsim_routing::ospf::build::ExternalType;
         use rsim_routing::ospf::{Body, Database, Lsa, LsaType, Version};
@@ -9614,6 +9571,10 @@ mod layer_tests {
         );
         let c_still = &build.vrfs["r3"]["default"].candidates[0];
         assert_eq!(c_still.route.unknown_reason(), Some(why));
+        assert_eq!(
+            c_still.route.unknown_code(),
+            Some((rsim_core::ReasonCode::RoutingBudget, why))
+        );
         let c_apart = &build.vrfs["r4"]["default"].candidates[0];
         assert_eq!(c_apart.route.unknown_reason(), None);
     }
@@ -10069,6 +10030,10 @@ mod layer_tests {
         let c_osc = cands.iter().find(|c| c.prefix == p_osc).unwrap();
         let c_stable = cands.iter().find(|c| c.prefix == p_stable).unwrap();
         assert_eq!(c_osc.route.unknown_reason(), Some(why));
+        assert_eq!(
+            c_osc.route.unknown_code(),
+            Some((rsim_core::ReasonCode::RoutingCycle, why))
+        );
         assert!(c_osc.route.next_hops().is_empty());
         assert_eq!(c_stable.route.unknown_reason(), None);
         assert_eq!(c_stable.route.next_hops().len(), 1);

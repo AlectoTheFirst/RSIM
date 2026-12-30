@@ -53,6 +53,8 @@ pub enum ApiError {
         title: String,
         detail: String,
     },
+    /// The JSON reply exceeded this client's size limit.
+    TooLarge { path: String },
     /// No response, or a body that is not readable.
     Failed(String),
 }
@@ -73,6 +75,9 @@ impl std::fmt::Display for ApiError {
             ApiError::Unauthorized { title } => f.write_str(title),
             ApiError::Problem { title, detail, .. } if detail.is_empty() => f.write_str(title),
             ApiError::Problem { detail, .. } => f.write_str(detail),
+            ApiError::TooLarge { path } => {
+                write!(f, "the answer of {path} is larger than {JSON_LIMIT} bytes")
+            }
             ApiError::Failed(text) => f.write_str(text),
         }
     }
@@ -207,9 +212,7 @@ fn read_json<T: DeserializeOwned>(path: &str, r: Reply) -> Result<T, ApiError> {
         .read_to_end(&mut bytes)
         .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))?;
     if bytes.len() as u64 > JSON_LIMIT {
-        return Err(ApiError::Failed(format!(
-            "the answer of {path} is larger than {JSON_LIMIT} bytes"
-        )));
+        return Err(ApiError::TooLarge { path: path.into() });
     }
     serde_json::from_slice(&bytes)
         .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))

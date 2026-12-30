@@ -12,6 +12,8 @@ Before accepting a recursive discard through a default, check the device profile
 
 At equal distance, give connected and local routes precedence. FRR compares metrics across the remaining protocols and then prefers the older route. Input order gives no evidence of arrival time. Return an unknown route if the winner depends on an unread metric or arrival order. Preserve equal-cost paths within one source, including a static discard alongside a forwarding path.
 
+When resolution repeats or reaches its pass limit, follow both the installed dependencies and the gateways covered by each unsettled prefix. Check candidate rank, the current longest match and the default rule before propagating uncertainty to a possible replacement. Compare the [queue and full scan](../../../crates/rsim-routing/benches/routing/calibration/closure.rs) in both prefix orders. Check that a more specific settled route still shields its readers.
+
 ## OSPF databases and adjacencies
 
 Rebuild scenario databases from the effective [configuration](../../../crates/rsim-routing/src/ospf/config.rs) and topology. Keep [direct database edits](../../../crates/rsim-routing/src/ospf/change.rs) confined to library tests. Scope each database to a device, process, VRF and OSPF version. Keep the freshest LSA per area, type, link-state ID and advertising router. Exclude expired LSAs from the calculation. Update shared stores through `SharedLsas::lsas_mut` so a changed store gets its own index.
@@ -90,6 +92,8 @@ Keep independent components decidable. For an unresolved component, include poss
 
 For [base result reuse](../../../crates/rsim-routing/src/bgp/converge/tests/reuse.rs) in `compute_on`, compare participating processes, variables, dependencies, origins, seeds, route targets and candidate domains. Compare each predecessor's transfers in candidate order under both IGP views. Equal domains alone can conceal a changed offer. Recompute groups with `GroupResult::used_observed`. If observations differ, allow reuse only when the change removes an unused mark and every component passed the uniqueness check without a qualification.
 
+Locate each prior group through the private route table. Check the complete keys and the positions in the corresponding event range. If events are out of group order, calculate fresh results. When most groups share tables and all remaining groups form single-member classes that needed no search, solve those classes directly. Compare both paths in the [withdrawal benchmark](../../../crates/rsim-routing/benches/routing/calibration/fabric.rs) with `RSIM_ROUTING_VALIDATE_SPARSE=0` and `1`. Set `RSIM_ROUTING_PHASES=1` during timing runs to distinguish validation, network reconstruction, grouping, solving and evidence transfer.
+
 On IOS-XR and NX-OS, [retaining a tied eBGP winner](../../../crates/rsim-ingest/src/bgp_build/observed.rs) requires an unrestricted calculation first. Check the single incumbent, unchanged attributes, direct session in both directions and consistent sender across all outcomes. Incomplete evidence or router ID comparison prevents retention. Charge the second calculation to the shared budget.
 
 Share a calculation only for groups with one non-default prefix and no aggregate. Match families, key shapes, prefix-list decisions, origins, redistributed routes, seeds, observations and span counts. Recompute when a diagnostic includes the first group's prefix or a span has two possible replacements.
@@ -100,6 +104,12 @@ The [first underlay calculation](../../../crates/rsim-routing/src/bgp/converge/u
 
 ## Cross-protocol rounds
 
+Merge [component masks](../../../crates/rsim-ingest/benches/component_masks.rs) with each VRF's local prefixes on the first calculation. Later rounds use the local and previously installed prefixes. Run normal installation for competing routes and for every mask when a candidate resolves a gateway recursively.
+
+In a held scenario, compare the preceding round's BGP input and IGP tables before reusing a complete calculation. Otherwise validate each candidate group independently. Charge admission in the original group order on every round. The original snapshot still supplies the evidence for retaining observed incumbents.
+
 The [estate](../../../crates/rsim-ingest/src/estate.rs) uses installed BGP state to rebuild OSPF and the IGP view for the next BGP calculation. Include next hops, metrics, unknown prefixes and import ranges with their evidence when comparing states. The [round runner](../../../crates/rsim-routing/src/rounds.rs) records up to 64 transitions for this calculation. A hash locates a possible repeat and exact equality proves a cycle. Never rerun a recorded transition against a live scenario cursor or charge its budget twice. Reuse the previous OSPF result only while all the mutable redistribution inputs remain equal. When a scenario takes more rounds than its base, check the current observations against the final base dependencies before using any mark.
 
 On a cycle, mark oscillating prefixes and their dependants unknown. Include aggregates whose contributing route disappeared. At `MAX_ROUNDS` (64) without a repeat, return `Rounds::NotSettled`. Mark the BGP prefixes of each unsettled component unknown, including changes that have yet to reach every member. Sessions, VRF leaks and OSPF domains connect the component. Check [mutual redistribution](../../../crates/rsim-routing/tests/integration/bgp_redistribution.rs) with and without a policy that breaks the cycle.
+
+Preserve the union of possible imports in the repeating states, or in all rounds when the work limit is reached. Keep each range in its own VRF and flooding scope. Check missing peer routes against those ranges even when no installed route changed. An outer cycle alone cannot establish that the BGP solver failed.

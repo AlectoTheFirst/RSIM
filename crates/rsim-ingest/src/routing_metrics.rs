@@ -1,9 +1,12 @@
 //! Logical work of one serial estate build. Only the coordinating thread
 //! installs BGP results and schedules all-root OSPF calculations.
+pub(crate) use rsim_routing::bgp::converge::search_metrics::phase;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
+    pub source_parses: usize,
+    pub candidate_parses: usize,
     pub ospf_runs: usize,
     pub ospf_held: usize,
     pub ospf_repeated: usize,

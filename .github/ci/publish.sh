@@ -19,41 +19,107 @@ digest_of() {
   echo "$digest"
 }
 
-echo '| Image | Commit | Digest |' >> "$GITHUB_STEP_SUMMARY"
-echo '|---|---|---|' >> "$GITHUB_STEP_SUMMARY"
+require_digest() {
+  local actual
+  actual=$(digest_of "$1")
+  [[ "$actual" == "$2" ]] || { echo "Digest mismatch for $1" >&2; exit 1; }
+}
+
+require_config() {
+  docker buildx imagetools inspect "$1" --raw |
+    jq -e --arg config "$2" '.config.digest == $config' >/dev/null
+}
+
 owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-for image in rsim rsim-collect; do
+images=(rsim rsim-collect)
+digests=("" "")
+configs=("" "")
+if [[ -n "$PUBLISHED" ]]; then
+  [[ "$PUBLISHED" =~ ^[0-9a-f]{64}-[0-9a-f]{64}$ ]] || exit 1
+  digests=("sha256:${PUBLISHED%%-*}" "sha256:${PUBLISHED##*-}")
+fi
+
+# Check both repositories before the first write. An existing release
+# without a commit tag can only be reused if its config matches the build.
+for i in 0 1; do
+  image=${images[i]}
   repo="ghcr.io/$owner/$image"
   sha_ref="$repo:$GITHUB_SHA"
   if [[ -n "$PUBLISHED" ]]; then
-    digest="sha256:${PUBLISHED%%-*}"
-    if [[ "$image" == rsim-collect ]]; then
-      digest="sha256:${PUBLISHED##*-}"
-    fi
-    actual=$(digest_of "$sha_ref")
-    [[ "$actual" == "$digest" ]] || { echo "Commit tag changed for $image" >&2; exit 1; }
+    require_digest "$sha_ref" "${digests[i]}"
   else
-    config=$(docker image inspect "$image:ci" --format '{{.Id}}')
+    configs[i]=$(docker image inspect "$image:ci" --format '{{.Id}}')
+    existing=$(manifest "$sha_ref")
+    if [[ -n "$existing" ]]; then
+      digests[i]=$(digest_of "$sha_ref")
+      require_config "$repo@${digests[i]}" "${configs[i]}"
+    fi
+  fi
+  if [[ -n "$TAG" ]]; then
+    existing=$(manifest "$repo:$TAG")
+    if [[ -n "$existing" ]]; then
+      if [[ -z "${digests[i]}" ]]; then
+        digests[i]=$(digest_of "$repo:$TAG")
+        require_config "$repo@${digests[i]}" "${configs[i]}"
+      else
+        require_digest "$repo:$TAG" "${digests[i]}"
+      fi
+    fi
+  fi
+done
+
+# Recheck a missing tag just before creating it. A retry can resume at
+# either commit tag or either release tag.
+ensure_tag() {
+  local ref=$1 source=$2 digest=$3 existing
+  existing=$(manifest "$ref")
+  if [[ -z "$existing" ]]; then
+    docker buildx imagetools create --prefer-index=false --tag "$ref" "$source@$digest"
+  fi
+  require_digest "$ref" "$digest"
+}
+
+for i in 0 1; do
+  image=${images[i]}
+  repo="ghcr.io/$owner/$image"
+  sha_ref="$repo:$GITHUB_SHA"
+  if [[ -z "${digests[i]}" ]]; then
     existing=$(manifest "$sha_ref")
     if [[ -z "$existing" ]]; then
       docker tag "$image:ci" "$sha_ref"
       docker image push --platform linux/amd64 "$sha_ref"
     fi
-    digest=$(digest_of "$sha_ref")
-    docker buildx imagetools inspect "$repo@$digest" --raw |
-      jq -e --arg config "$config" '.config.digest == $config' >/dev/null
+    digests[i]=$(digest_of "$sha_ref")
+    require_config "$repo@${digests[i]}" "${configs[i]}"
+  elif [[ -z "$PUBLISHED" ]]; then
+    ensure_tag "$sha_ref" "$repo" "${digests[i]}"
   fi
+done
+
+for i in 0 1; do
+  require_digest "ghcr.io/$owner/${images[i]}:$GITHUB_SHA" "${digests[i]}"
+done
+if [[ -n "$TAG" ]]; then
+  for i in 0 1; do
+    repo="ghcr.io/$owner/${images[i]}"
+    ensure_tag "$repo:$TAG" "$repo" "${digests[i]}"
+  done
+fi
+
+for i in 0 1; do
+  repo="ghcr.io/$owner/${images[i]}"
+  require_digest "$repo:$GITHUB_SHA" "${digests[i]}"
   if [[ -n "$TAG" ]]; then
-    tag_ref="$repo:$TAG"
-    existing=$(manifest "$tag_ref")
-    if [[ -z "$existing" ]]; then
-      docker buildx imagetools create --prefer-index=false --tag "$tag_ref" "$repo@$digest"
-    fi
-    actual=$(digest_of "$tag_ref")
-    [[ "$actual" == "$digest" ]] || { echo "Release tag mismatch for $image" >&2; exit 1; }
+    require_digest "$repo:$TAG" "${digests[i]}"
   fi
-  echo "${image//-/_}_digest=$digest" >> "$GITHUB_OUTPUT"
-  echo "| $image | $sha_ref | $digest |" >> "$GITHUB_STEP_SUMMARY"
-  echo "${digest#sha256:}" >> "$RUNNER_TEMP/digests"
+done
+
+printf '%s\n' "${digests[@]#sha256:}" > "$RUNNER_TEMP/digests"
+echo '| Image | Commit | Digest |' >> "$GITHUB_STEP_SUMMARY"
+echo '|---|---|---|' >> "$GITHUB_STEP_SUMMARY"
+for i in 0 1; do
+  image=${images[i]}
+  echo "${image//-/_}_digest=${digests[i]}" >> "$GITHUB_OUTPUT"
+  echo "| $image | ghcr.io/$owner/$image:$GITHUB_SHA | ${digests[i]} |" >> "$GITHUB_STEP_SUMMARY"
 done
 echo "receipt=$(paste -sd- "$RUNNER_TEMP/digests")" >> "$GITHUB_OUTPUT"

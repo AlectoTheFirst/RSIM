@@ -3,7 +3,7 @@
 //! one audit record for each changed record and increases the inventory
 //! version by 1. The database gives the time of an audit record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -341,17 +341,17 @@ impl Db {
             .iter()
             .map(|r| r.get(0))
             .collect();
-        if let Some(missing) = devices.iter().find(|d| !known.contains(d)) {
+        let names: BTreeSet<&str> = known.iter().map(String::as_str).collect();
+        if let Some(missing) = devices.iter().find(|d| !names.contains(d.as_str())) {
             return Err(Error::NotFound(format!("no device is named {missing}")));
         }
-        for d in &known {
-            tx.execute(
-                "INSERT INTO collection_requests (device, actor) VALUES ($1, $2) \
-                 ON CONFLICT (device) DO NOTHING",
-                &[d, &actor],
-            )
-            .await?;
-        }
+        tx.execute(
+            "INSERT INTO collection_requests (device, actor)
+             SELECT name, $2 FROM unnest($1::text[]) AS requested(name)
+             ORDER BY name ON CONFLICT (device) DO NOTHING",
+            &[&known, &actor],
+        )
+        .await?;
         tx.batch_execute(&format!("NOTIFY {COLLECT_CHANNEL}"))
             .await?;
         tx.commit().await?;

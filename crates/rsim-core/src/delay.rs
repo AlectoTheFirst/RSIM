@@ -56,15 +56,15 @@ impl Delay {
     }
 
     pub fn add(&self, other: &Delay) -> Delay {
-        let mut missing = self.missing.clone();
-        missing.extend(other.missing.iter().cloned());
-        Delay {
-            known_ns: self.known_ns.saturating_add(other.known_ns),
-            overflow: self.overflow
-                || other.overflow
-                || self.known_ns.checked_add(other.known_ns).is_none(),
-            missing,
-        }
+        let mut sum = self.clone();
+        sum.accumulate(other);
+        sum
+    }
+
+    fn accumulate(&mut self, other: &Delay) {
+        self.overflow |= other.overflow || self.known_ns.checked_add(other.known_ns).is_none();
+        self.known_ns = self.known_ns.saturating_add(other.known_ns);
+        self.missing.extend(other.missing.iter().cloned());
     }
 
     pub fn known_ns(&self) -> u64 {
@@ -85,6 +85,16 @@ impl Delay {
     }
 }
 
+impl<'a> std::iter::Sum<&'a Delay> for Delay {
+    fn sum<I: Iterator<Item = &'a Delay>>(steps: I) -> Self {
+        let mut total = Self::zero();
+        for step in steps {
+            total.accumulate(step);
+        }
+        total
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +106,36 @@ mod tests {
         assert!(overflow.overflowed() && overflow.is_lower_bound());
         assert_eq!(overflow.known_ns(), u64::MAX);
         assert!(overflow.add(&Delay::zero()).overflowed());
+    }
+
+    #[test]
+    fn path_and_round_trip_sums_preserve_bounds_and_ordered_distinct_gaps() {
+        assert_eq!(std::iter::empty::<&Delay>().sum::<Delay>(), Delay::zero());
+        let outward: Delay = [Delay::known(u64::MAX - 1), Delay::known(1)].iter().sum();
+        assert_eq!(outward, Delay::known(u64::MAX));
+        let round_trip: Delay = [&outward, &Delay::known(1)].into_iter().sum();
+        assert!(round_trip.overflowed());
+        assert_eq!(round_trip.known_ns(), u64::MAX);
+        assert!(round_trip.missing().is_empty());
+        assert_eq!(
+            [&Delay::zero(), &round_trip].into_iter().sum::<Delay>(),
+            round_trip
+        );
+
+        let gaps: Vec<_> = (0..1024)
+            .map(|i| DelayGap::Processing(FunctionId::new(format!("f{i:04}"))))
+            .collect();
+        let steps: Vec<_> = gaps.iter().rev().cloned().map(Delay::unknown).collect();
+        let forward: Delay = steps.iter().step_by(2).sum();
+        let reply: Delay = steps.iter().skip(1).chain(&steps[..1]).sum();
+        let total = forward.add(&reply);
+        assert_eq!(total, steps.iter().sum::<Delay>());
+        assert_eq!(
+            total.missing().iter().collect::<Vec<_>>(),
+            gaps.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(total.known_ns(), 0);
+        assert!(total.is_lower_bound());
+        assert!(!total.overflowed());
     }
 }

@@ -96,7 +96,7 @@ pub struct State {
 impl State {
     /// Waits until no build of the twin `store` runs.
     pub fn wait_store(&self) {
-        self.mcp.wait_store();
+        self.models().wait_store();
     }
 
     pub fn new(settings: Settings) -> Self {
@@ -160,6 +160,10 @@ impl State {
         self
     }
 
+    pub(crate) fn models(&self) -> &rsim_mcp::lifecycle::Models {
+        self.mcp.models()
+    }
+
     /// The tools of the MCP transport, which hold the twins.
     pub(crate) fn tools(&self) -> &rsim_mcp::tools::Tools {
         &self.mcp
@@ -219,6 +223,9 @@ fn json_response<T: Serialize>(v: &T) -> Response {
     if crate::server::cancelled() {
         return problem(503, "time_limit", "request cancelled".into()).response();
     }
+    if let Err(response) = crate::server::begin_encoding() {
+        return response;
+    }
     let mut body = service::Buffer::new(crate::server::MAX_RESPONSE_BYTES);
     if serde_json::to_writer(&mut body, v).is_err() {
         return if body.exceeded {
@@ -270,18 +277,27 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
 impl State {
     /// The twin of a topology name of the MCP tools.
     fn load(&self, topology: &str) -> Result<Arc<Loaded>, Problem> {
-        self.mcp.twin(topology).map_err(from_query_error)
+        self.models().twin(topology).map_err(from_query_error)
     }
 
     /// The twin of a path segment: `snapshot-YYYY-MM-DD-HHMMSS`, the alias
     /// `store`, `<snapshot>~<scenario>~<hash>` for a revision of a named
     /// scenario or of a draft of `user`, or `builtin.<topology>` for a
     /// hand-built topology of the tests.
-    fn twin(&self, segment: &str, user: Option<&Principal>) -> Result<Resolved, Problem> {
+    fn twin(
+        &self,
+        segment: &str,
+        user: Option<&Principal>,
+        changes: bool,
+    ) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
             match &s.settings.store {
-                Some(_) => s.load(rsim_mcp::tools::STORE),
+                Some(_) if changes => s
+                    .models()
+                    .for_changes(rsim_mcp::lifecycle::STORE)
+                    .map_err(from_query_error),
+                Some(_) => s.load(rsim_mcp::lifecycle::STORE),
                 None => Err(unknown("the server has no store".into())),
             }
         };
@@ -305,7 +321,7 @@ impl State {
                 .resolve(&r)
                 .map_err(from_query_error)?
                 .ok_or_else(no_twin)?;
-            let loaded = self.mcp.named(&revision).map_err(from_query_error)?;
+            let loaded = self.models().named(&revision).map_err(from_query_error)?;
             return Ok(Resolved::Twin(TwinRef {
                 topology: "store".into(),
                 loaded,
@@ -330,7 +346,10 @@ impl State {
                 if self.settings.store.is_none() {
                     return Err(unknown("the server has no store".into()));
                 }
-                let (found, current) = self.mcp.store_snapshot(second).map_err(from_query_error)?;
+                let (found, current) = self
+                    .models()
+                    .snapshot(second, changes)
+                    .map_err(from_query_error)?;
                 if let Some(loaded) = found {
                     return Ok(Resolved::Twin(TwinRef {
                         topology: "store".into(),
@@ -363,26 +382,10 @@ impl State {
         segment: &str,
         user: Option<&Principal>,
     ) -> Result<(String, Arc<Loaded>), Problem> {
-        Ok(match self.twin(segment, user)? {
+        Ok(match self.twin(segment, user, false)? {
             Resolved::Twin(r) => (r.topology, r.loaded),
-            Resolved::Redirect(t) => (rsim_mcp::tools::STORE.to_string(), t),
+            Resolved::Redirect(t) => (rsim_mcp::lifecycle::STORE.to_string(), t),
         })
-    }
-
-    /// The twin of the required parameter `against`.
-    fn against(
-        &self,
-        p: &BTreeMap<&str, &str>,
-        user: Option<&Principal>,
-    ) -> Result<(String, Arc<Loaded>), Problem> {
-        let a = p.get("against").ok_or_else(|| {
-            problem(
-                422,
-                "invalid_query",
-                "the parameter against is missing".into(),
-            )
-        })?;
-        self.held(a, user)
     }
 
     fn remember(&self, text: &str) -> Result<String, Problem> {
@@ -866,7 +869,7 @@ fn route(
                 .map(|n| json!({"id": format!("builtin.{n}"), "href": format!("/v1/twins/builtin.{n}")}))
                 .collect();
             if state.settings.store.is_some() {
-                let status = state.mcp.store_status();
+                let status = state.models().store_status();
                 let held = status.as_ref().and_then(|s| s.held.clone());
                 let previous = status.as_ref().and_then(|s| s.previous.clone());
                 let newest = status.as_ref().and_then(|s| s.newest.clone());
@@ -973,7 +976,38 @@ fn route(
                     format!("down is not a parameter of {}", req.path),
                 ));
             }
-            // Check both scopes before a conditional GET can return 304.
+            // Resource-specific permissions must also hold on a cache hit.
+            if let ["tables", table, _] = rest
+                && user.is_some_and(|u| !u.allows_table(table))
+            {
+                return Err(problem(
+                    403,
+                    "forbidden",
+                    format!("access to table {table} is not permitted"),
+                ));
+            }
+            if matches!(rest, ["queries", _, "branches", _, "steps", _]) {
+                match params(req).get("source_lines").copied() {
+                    None | Some("false" | "0") => {}
+                    Some("true" | "1") => {
+                        if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_SOURCES)) {
+                            return Err(problem(
+                                403,
+                                "forbidden",
+                                "source_lines requires the scope rsim.twin.sources".into(),
+                            ));
+                        }
+                        contract.push_str(".sources");
+                    }
+                    Some(v) => {
+                        return Err(problem(
+                            422,
+                            "invalid_query",
+                            format!("source_lines {v} is not true or false"),
+                        ));
+                    }
+                }
+            }
             if matches!(rest, ["queries"] | ["queries", _]) {
                 let f = form(req)?;
                 let params = params(req);
@@ -1026,7 +1060,7 @@ fn route(
                     "what-if twins require the scope rsim.whatif.read".into(),
                 ));
             }
-            let t = match state.twin(twin, user)? {
+            let t = match state.twin(twin, user, !down.is_empty() || rest == ["sweep"])? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
                 // at once, with no redirect before the 303.
@@ -1056,44 +1090,56 @@ fn route(
                     });
                 }
             };
+            // Resolve an alias once. Retain the same model for authorization,
+            // the validator and the comparison, including through a rollover.
+            let compares = matches!(
+                rest,
+                ["queries", _]
+                    | ["queries" | "tables" | "claims", _, "diff"]
+                    | ["impact"]
+                    | ["blast-radius"]
+            );
+            let compared = if compares {
+                params(req)
+                    .get("against")
+                    .map(|&a| {
+                        if a == *twin {
+                            Ok((t.topology.clone(), Arc::clone(&t.loaded)))
+                        } else {
+                            state.held(a, user)
+                        }
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            if matches!(rest, ["queries" | "tables" | "claims", _, "diff"]) && compared.is_none() {
+                return Err(problem(
+                    422,
+                    "invalid_query",
+                    "the parameter against is missing".into(),
+                ));
+            }
             let t = TwinRef {
                 loaded: state
-                    .mcp
+                    .models()
                     .scenario(t.loaded, &down)
                     .map_err(from_query_error)?,
                 topology: t.topology,
             };
-            // The ETag of a request with `against` holds the compared twin.
-            // A request whose `against` names no held twin gets no ETag,
-            // and a request that reads the suite folder or the config text
-            // gets none.
             let restricted_search =
                 rest == ["search"] && user.is_some_and(|u| u.allowed_tables.is_some());
-            // Keep the exact compared model from authorization through
-            // validation and rendering, even if a store alias rolls over.
-            let compared =
-                if req.method == "GET" && matches!(rest, ["queries", _] | ["queries", _, "diff"]) {
-                    params(req)
-                        .get("against")
-                        .map(|a| state.held(a, user))
-                        .transpose()?
+            let etag =
+                if crate::openapi::reads_suites(rest) || restricted_search || rest == ["config"] {
+                    None
+                } else if let Some((_, other)) = &compared {
+                    Some(format!(
+                        "{}.{}.{contract}",
+                        t.loaded.identity.id, other.identity.id
+                    ))
                 } else {
-                    None
+                    Some(format!("{}.{contract}", t.loaded.identity.id))
                 };
-            let etag = match params(req).get("against") {
-                _ if crate::openapi::reads_suites(rest)
-                    || restricted_search
-                    || rest == ["config"] =>
-                {
-                    None
-                }
-                None => Some(format!("{}.{contract}", t.loaded.identity.id)),
-                Some(a) => compared
-                    .as_ref()
-                    .map(|(_, o)| Arc::clone(o))
-                    .or_else(|| state.held(a, user).ok().map(|(_, o)| o))
-                    .map(|o| format!("{}.{}.{contract}", t.loaded.identity.id, o.identity.id)),
-            };
             if let Some(res) = etag.as_deref().and_then(|e| not_modified(req, e)) {
                 return Ok(res);
             }
@@ -1217,13 +1263,6 @@ fn twin_route(
         }
         ["tables", table, verb] => {
             method(req, "GET")?;
-            if user.is_some_and(|u| !u.allows_table(table)) {
-                return Err(problem(
-                    403,
-                    "forbidden",
-                    format!("access to table {table} is not permitted"),
-                ));
-            }
             let reserved: &[&str] = match *verb {
                 "top" => &["column", "count", "ascending"],
                 "diff" => &["against"],
@@ -1277,6 +1316,9 @@ fn twin_route(
                 )),
                 "export" => {
                     let format = get("format").unwrap_or_else(|| "csv".into());
+                    if let Err(response) = crate::server::begin_encoding() {
+                        return Ok(response);
+                    }
                     let (body, kind) = tables::export_bounded(
                         l,
                         table,
@@ -1298,9 +1340,9 @@ fn twin_route(
                     })
                 }
                 "diff" => {
-                    let (_, other) = state.against(&p, user)?;
+                    let (_, other) = compared.expect("table diff requires against");
                     Ok(json_response(
-                        &tables::diff(top, l, &other, table, &sel).map_err(err)?,
+                        &tables::diff(top, l, other, table, &sel).map_err(err)?,
                     ))
                 }
                 _ => Err(problem(
@@ -1373,9 +1415,20 @@ fn twin_route(
                 service::Request::Path(&path_input)
             };
             let execution = query.execute(l).map_err(err)?;
-            let answer = execution.full().map_err(err)?;
             let drawing = (p.get("drawing") == Some(&"true"))
                 .then(|| rsim_cli::topology::drawing(top, l, &execution.answer));
+            let compact = p.get("compact") == Some(&"true");
+            // Comparison pairs branches by their full ordered steps.
+            if compact && compared.is_none() {
+                let answer = execution.compact().map_err(err)?;
+                drop(execution);
+                return Ok(json_response(&QueryViews {
+                    answer,
+                    drawing,
+                    comparison: None,
+                }));
+            }
+            let answer = execution.full().map_err(err)?;
             drop(execution);
             let comparison = if let Some((_, other)) = compared {
                 let identity = &other.identity;
@@ -1397,7 +1450,7 @@ fn twin_route(
             } else {
                 None
             };
-            if p.get("compact") == Some(&"true") {
+            if compact {
                 Ok(json_response(&QueryViews {
                     answer: rsim_cli::json::compact(answer).map_err(err)?,
                     drawing,
@@ -1436,37 +1489,14 @@ fn twin_route(
                 let input = args::query(&a, &[]).map_err(err)?;
                 commands::explain(&input, at, l).map_err(err)?
             };
-            match p.get("source_lines").copied() {
-                None | Some("false") | Some("0") => {}
-                Some("true") | Some("1") => {
-                    if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_SOURCES)) {
-                        return Err(problem(
-                            403,
-                            "forbidden",
-                            "source_lines requires the scope rsim.twin.sources".into(),
-                        ));
-                    }
-                    rsim_cli::sources::attach(&mut o, l);
-                }
-                Some(v) => {
-                    return Err(problem(
-                        422,
-                        "invalid_query",
-                        format!("source_lines {v} is not true or false"),
-                    ));
-                }
+            if matches!(p.get("source_lines"), Some(&"true" | &"1")) {
+                rsim_cli::sources::attach(&mut o, l);
             }
             Ok(json_response(&o))
         }
         ["queries", q, "diff"] => {
             method(req, "GET")?;
-            let (other_top, other) = compared.ok_or_else(|| {
-                problem(
-                    422,
-                    "invalid_query",
-                    "the parameter against is missing".into(),
-                )
-            })?;
+            let (other_top, other) = compared.expect("query diff requires against");
             let m = state.recall(q)?;
             let answer = |top: &str, tw: &Loaded| -> Result<AnswerJson, Problem> {
                 let (a, set) = query_args(m.clone(), top)?;
@@ -1616,9 +1646,9 @@ fn twin_route(
         }
         ["impact"] => {
             method(req, "GET")?;
-            let other = match p.get("against") {
-                Some(a) => state.held(a, user)?.1,
-                None => state.mcp.base_of(l).map_err(err)?,
+            let other = match compared {
+                Some((_, other)) => Arc::clone(other),
+                None => state.models().base_of(l).map_err(err)?,
             };
             let names: Option<Vec<String>> = p
                 .get("suite")
@@ -1650,9 +1680,9 @@ fn twin_route(
             m.insert("topology".into(), Value::String(top.to_string()));
             let q = args::set_query(&m, &["limit"]).map_err(err)?;
             let limit = args::count(&m, "limit").map_err(err)?;
-            let other = match p.get("against") {
-                Some(a) => state.held(a, user)?.1,
-                None => state.mcp.base_of(l).map_err(err)?,
+            let other = match compared {
+                Some((_, other)) => Arc::clone(other),
+                None => state.models().base_of(l).map_err(err)?,
             };
             Ok(json_response(
                 &rsim_cli::blast::radius(&q, l, &other, limit).map_err(err)?,
@@ -1677,7 +1707,7 @@ fn twin_route(
             let Some(data) = state
                 .mcp
                 .store_path()
-                .filter(|_| top == rsim_mcp::tools::STORE)
+                .filter(|_| top == rsim_mcp::lifecycle::STORE)
             else {
                 return Err(problem(
                     422,
@@ -1716,28 +1746,33 @@ fn twin_route(
             let base = if layers.layers.is_empty() {
                 std::sync::Arc::clone(&t.loaded)
             } else {
-                state.mcp.base_of(l).map_err(err)?
+                state.models().base_of(l).map_err(err)?
             };
+            let options = args::sweep_options(&m).map_err(err)?;
             Ok(json_response(
-                &rsim_cli::blast::sweep_with_cap(
-                    &q,
-                    l,
-                    &base,
-                    data,
-                    &layers,
-                    &select,
-                    members,
-                    limit,
-                    rsim_contract::blast::SERVER_MEMBER_LIMIT,
-                    rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
-                    args::sweep_options(&m).map_err(err)?,
-                )
-                .map_err(err)?,
+                &state
+                    .models()
+                    .sweep(&base, options.preview, || {
+                        rsim_cli::blast::sweep_with_cap(
+                            &q,
+                            l,
+                            &base,
+                            data,
+                            &layers,
+                            &select,
+                            members,
+                            limit,
+                            rsim_contract::blast::SERVER_MEMBER_LIMIT,
+                            rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
+                            options,
+                        )
+                    })
+                    .map_err(err)?,
             ))
         }
         ["claims", claim, "diff"] => {
             method(req, "GET")?;
-            let (other_top, other) = state.against(&p, user)?;
+            let (other_top, other) = compared.expect("claim diff requires against");
             let a = |top: &str| -> Result<ClaimArgs, Problem> {
                 Ok(ClaimArgs {
                     topology: top.to_string(),
@@ -1749,7 +1784,7 @@ fn twin_route(
                     min: min_mtu(&p)?,
                 })
             };
-            let before = claims::run(&other_top, &other, &a(&other_top)?).map_err(err)?;
+            let before = claims::run(other_top, other, &a(other_top)?).map_err(err)?;
             let after = claims::run(top, l, &a(top)?).map_err(err)?;
             Ok(json_response(&diff::claim(&before, after)))
         }
@@ -1785,6 +1820,9 @@ fn export(
             "invalid_query",
             "The path drawing exceeds the branch limit.".into(),
         ));
+    }
+    if let Err(response) = crate::server::begin_encoding() {
+        return Ok(response);
     }
     let (body, kind) = match format.unwrap_or("json") {
         "json" => return Ok(json_response(out)),

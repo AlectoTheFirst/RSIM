@@ -320,16 +320,27 @@ impl Answer {
     /// The first terminal edge of this verdict kind in branch order.
     /// A run ending before ingress has no trace step.
     pub fn first_end(&self, kind: VerdictKind) -> Option<(&End, Option<&TraceStep>)> {
+        self.find_end(|end, _| end.verdict.kind() == kind)
+    }
+
+    /// Search reachable terminal edges in branch order, visiting a shared
+    /// edge once. Runs that stop before ingress have no return target.
+    pub fn find_end(
+        &self,
+        mut accept: impl FnMut(&End, ReturnTarget) -> bool,
+    ) -> Option<(&End, Option<&TraceStep>)> {
         for run in &self.runs {
             match &run.body {
-                RunBody::Ended(end) if end.verdict.kind() == kind => return Some((end, None)),
+                RunBody::Ended(end) if accept(end, ReturnTarget::Unverified) => {
+                    return Some((end, None));
+                }
                 RunBody::Ended(_) => {}
                 RunBody::Walked(nodes) => {
                     let mut first = None;
-                    visit_edges(nodes, |_, edge| {
+                    visit_edges(nodes, |at, edge| {
                         if first.is_none()
                             && let Some(end) = &edge.end
-                            && end.verdict.kind() == kind
+                            && accept(end, run.return_target(Some(at)))
                         {
                             first = Some((end, Some(&edge.step)));
                         }
@@ -575,7 +586,7 @@ impl<'a> Iterator for RunBranches<'a> {
                     ctx: &end.ctx,
                     state: &end.state,
                     packets: &edge.step.output,
-                    delay: path.iter().fold(Delay::zero(), |d, s| d.add(&s.delay)),
+                    delay: path.iter().map(|s| &s.delay).sum(),
                     mtu: PathMtu::of(path.iter().map(|s| (&s.function, s.mtu.as_ref()))),
                     end: Some((n, e)),
                 }
@@ -1026,8 +1037,8 @@ fn aggregate_node(
     room: &mut usize,
 ) -> Result<Vec<Part>, String> {
     let mut plain = Vec::new();
-    let mut choices: BTreeMap<(FunctionId, String), (AlternativeKind, Groups)> = BTreeMap::new();
-    let mut floods: BTreeMap<(FunctionId, String), Groups> = BTreeMap::new();
+    let mut choices: BTreeMap<(FunctionId, Arc<str>), (AlternativeKind, Groups)> = BTreeMap::new();
+    let mut floods: BTreeMap<(FunctionId, Arc<str>), Groups> = BTreeMap::new();
     for e in &node.edges {
         let ps = match (&e.end, e.next) {
             (Some(end), _) => vec![Part {

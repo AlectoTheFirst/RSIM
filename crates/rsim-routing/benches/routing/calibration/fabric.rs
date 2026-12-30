@@ -214,6 +214,7 @@ impl Fabric {
 }
 
 pub(super) fn run(case: &str) {
+    super::search_metrics::validate_sparse(setting("RSIM_ROUTING_VALIDATE_SPARSE", 0, 0, 1) != 0);
     let speakers = setting("RSIM_ROUTING_SPEAKERS", 10, 4, 1000);
     let fabric = Fabric {
         speakers,

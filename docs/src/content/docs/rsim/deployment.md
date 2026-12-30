@@ -46,12 +46,12 @@ The Helm chart `deploy/helm/rsim` installs one instance. It creates one pod with
 
 For routers outside the pod's network, configure [SSH jump hosts](/RSIM/rsim/remote-collection/) in Inventory. Set [snapshot retention](/RSIM/rsim/snapshot-management/#snapshot-retention) in the same inventory.
 
-For a new store, use a checkout of the release that matches the images. The example uses `v0.1.27` and the release name `rsim`. The published images run on Linux AMD64. The cluster needs storage for the snapshot and database volumes.
+For a new store, use a checkout of the release that matches the images. The example uses `v0.1.28` and the release name `rsim`. The published images run on Linux AMD64. The cluster needs storage for the snapshot and database volumes.
 
 Create a file at `$HOME/rsim-db.env` outside the repository. Set `postgres-password` to the output of `openssl rand -hex 16` and `secret-key` to the output of `openssl rand -hex 32`. Use one `key=value` per line. Keep the file and both [snapshot keys](#snapshot-keys) out of Helm values.
 
 ```sh
-tag=v0.1.27
+tag=v0.1.28
 kubectl create namespace rsim
 kubectl -n rsim create secret generic rsim-db --from-env-file="$HOME/rsim-db.env"
 kubectl -n rsim create secret generic rsim-envelope --from-file="$HOME/rsim-data.snapshot-keys/envelope.cms"

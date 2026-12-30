@@ -437,6 +437,72 @@ fn check_meta(params: Option<&Value>) -> Result<(), RpcError> {
 mod response_tests {
     use super::*;
     #[test]
+    fn lost_or_oversized_layer_answers_replay_the_committed_revision() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let tools = Tools::with_store(dir.display().to_string())
+            .reload_store()
+            .with_scenarios(rsim_cli::scenarios::Scenarios::memory())
+            .for_author("operator", true);
+        let mut server = Server::new(tools.clone());
+        server
+            .handle_line(br#"{"jsonrpc":"2.0","method":"initialize","id":0}"#)
+            .unwrap();
+        let call = |name: &str, arguments: Value| {
+            serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}))
+            .unwrap()
+        };
+        let read = |s: &mut Server, name: &str, args: Value| {
+            let response = s.handle_line(&call(name, args)).unwrap();
+            serde_json::from_str::<Value>(&response).unwrap()["result"]["structuredContent"].clone()
+        };
+        assert_eq!(
+            read(&mut server, "create_scenario", json!({"scenario":"a"}))["revision"],
+            "r1"
+        );
+        let mut add = json!({"scenario":"a","idempotency_key":"first","edits":[{"kind":"state","text":"link-down r1:Ethernet1/1"}]});
+        let before = tools.models().stats().builds;
+        // The envelope can fail after commit. No answer reaches the caller.
+        assert!(
+            server
+                .handle_line_bounded(&call("add_layer", add.clone()), 32)
+                .is_err()
+        );
+        assert_eq!(tools.models().stats().builds, before + 1);
+        add["receipt"] = json!(true);
+        let response = server
+            .handle_line_bounded(&call("add_layer", add.clone()), 512)
+            .unwrap()
+            .unwrap();
+        let receipt =
+            &serde_json::from_slice::<Value>(&response).unwrap()["result"]["structuredContent"];
+        assert_eq!(receipt["kind"], "layer_receipt");
+        assert_eq!(receipt["revision"], "r2");
+        assert!(receipt.get("layers").is_none());
+        let full = read(&mut server, "get_scenario", json!({"scenario":"a"}));
+        assert_eq!(full["layers"].as_array().unwrap().len(), 1);
+        let mut change = json!({"scenario":"a","layer":1,"etag":full["layers"][0]["etag"],"title":"new","idempotency_key":"second"});
+        drop(read(&mut server, "change_layer", change.clone()));
+        let edited = read(&mut server, "change_layer", change.clone());
+        assert_eq!(edited["revision"], "r3");
+        change["title"] = json!("conflict");
+        assert_eq!(
+            read(&mut server, "change_layer", change)["error"]["code"],
+            "invalid_query"
+        );
+        let delete = json!({"scenario":"a","layer":1,"etag":edited["layers"][0]["etag"],"idempotency_key":"third","receipt":true});
+        drop(read(&mut server, "delete_layer", delete.clone()));
+        assert_eq!(read(&mut server, "delete_layer", delete)["revision"], "r4");
+        assert_eq!(read(&mut server, "add_layer", add)["revision"], "r2");
+        let head = read(&mut server, "get_scenario", json!({"scenario":"a"}));
+        assert_eq!(head["revision"], "r4");
+        assert_eq!(head["layers"], json!([]));
+        assert_eq!(tools.models().stats().active, 0);
+    }
+
+    #[test]
     fn bounded_responses_include_the_entire_envelope_and_keep_legacy_bytes() {
         let mut server = Server::default();
         server

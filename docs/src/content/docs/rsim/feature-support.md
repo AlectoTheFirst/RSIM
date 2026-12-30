@@ -29,6 +29,8 @@ The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE
 
 For SSH devices the snapshot records the inventory site used for cable matching. The UniFi site and VeloCloud enterprise select API data. A failed section can retain its last successful capture for inspection. Current tables and their joins exclude rows backed only by stale sections on that device.
 
+On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour state](/RSIM/rsim/collection/#unifi-wireless-clients) affects next-hop resolution and confirmation of a UniFi client's WLAN.
+
 ## Routing
 
 | Operation | NX-OS | IOS-XE | IOS-XR | VyOS | VeloCloud |

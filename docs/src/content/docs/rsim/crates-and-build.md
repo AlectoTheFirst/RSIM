@@ -55,6 +55,14 @@ Rust 1.99 or later is required.
 | Routing benchmark | `RSIM_ROUTING_SITES=1 cargo bench --locked -p rsim-routing --bench routing` |
 | Scenario build benchmark | `cargo bench --locked -p rsim-collect --bench delta` |
 
+### Compare benchmark runs
+
+Run one timed benchmark at a time. Set `RSIM_BENCH_FIXTURE` to the input revision and `RSIM_BENCH_ORDER` to the position of each process in the run. Alternate the order of the revisions. Set `RSIM_BENCH_REVISION` for binaries run outside their build checkout and `RSIM_BENCH_PROFILE` when overriding the Cargo profile. Fix `RAYON_NUM_THREADS` and the benchmark worker counts. Keep each process output in a separate file.
+
+Use `RSIM_SCALE_COUNT=0`, `RSIM_ROUTING_COUNT=0`, `RSIM_OSPF_COUNT=0` or `RSIM_DELTA_COUNT=0` for timing. The scale and routing heap caps apply only to counted runs. Set the corresponding variable to `1` for a separate allocation run. For external sampling set `RSIM_BENCH_SAMPLE=1` on an uncounted process. Use `RSIM_ROUTING_CASE=repeat` with `--features bgp-metrics` for the repeated BGP control.
+
+For example, compare the first FIB page with `python3 .github/ci/bench_report.py 'fib JSON page' us --before old.log --after new.log`. Use `peak_bytes` with the allocation logs. The report rejects mixed instrumentation, different fixtures and changed row counts. A page reports its returned rows and total matches separately. The complete export follows each cursor.
+
 ## Browser and documentation
 
 Run the commands from the workspace root. Build the browser before compiling `rsim-api`. The binary embeds `ui/dist`. Set `RSIM_UI_REQUIRED=1` to fail the build if the UI is missing.

@@ -237,6 +237,40 @@ fn sample(dd: &mut Dd) -> Edge {
 }
 
 #[test]
+fn shared_imports_survive_growth_release_and_sweeping_at_each_boundary() {
+    for boundary in [128, 1024, 4096] {
+        for n in [boundary - 1, boundary, boundary + 1] {
+            let mut base = Dd::new(n + 2);
+            let shared = base.var(n + 1).unwrap();
+            let base = base.freeze().unwrap();
+            let mut src = Dd::scratch(Arc::clone(&base), None);
+            src.set_shadow(false);
+            let lits: Vec<_> = (0..n).map(|i| (i, i % 2 == 0)).collect();
+            let root = src.literals(&lits).unwrap();
+            for reuse in [false, true] {
+                let mut dst = Dd::scratch(Arc::clone(&base), None);
+                dst.set_shadow(false);
+                dst.set_reuse(reuse);
+                let expected = dst.import(&src, root).unwrap();
+                assert_eq!(dst.import(&src, !root).unwrap(), !expected);
+                assert_eq!(dst.import(&src, shared).unwrap(), shared);
+                assert_eq!(dst.live_nodes(), n as usize);
+                let gone = dst.var(n).unwrap();
+                assert_eq!(dst.literals(&lits).unwrap(), expected);
+                assert_eq!(dst.collect(&[shared, expected]).unwrap(), 1);
+                assert_eq!(dst.import(&src, root).unwrap(), expected);
+                dst.release_tables();
+                assert_eq!(dst.import(&src, !root).unwrap(), !expected);
+                assert_ne!(dst.var(n).unwrap(), gone);
+                assert!(dst.eval(gone, |_| true).is_err());
+                assert_eq!(dst.live_nodes(), n as usize + 1);
+                dst.validate().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_released_arena_gives_the_same_edges_and_makes_no_duplicate_node() {
     let frozen = Dd::new(N).freeze().unwrap();
     let mut dd = Dd::scratch(frozen, None);

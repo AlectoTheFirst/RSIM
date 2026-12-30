@@ -49,7 +49,7 @@ Declare the scope and required data in the [claim catalogue](../../../crates/rsi
 | `path-mtu` | Check link ends and the path MTU of requests and replies. With a minimum, include open egresses. A mismatch or an MTU below the minimum refutes the claim, even when the low value is an upper bound. An upper bound alone cannot confirm it. Without a minimum, check for a tunnel MTU below the known outside MTU. |
 | `rib-fib-agree` | Retain VRF scope. Differences and one-sided routes refute. Seeds and uncomputed routes are unknown. Distinguish `not_compared` from `not_in_twin`. |
 
-Bound path evidence before expanding shared branches. If `forward_paths * (1 + largest_reply)` exceeds 4,096 or overflows, report abbreviated evidence as unknown. Preserve decisive counterexamples such as a dropped shared reply. Evaluate reachability and isolation from the complete summary.
+Bound path evidence before expanding shared branches. If `forward_paths * (1 + largest_reply)` exceeds 4,096 or overflows, report abbreviated evidence as unknown. Check reachable terminal edges and each distinct reply for a counterexample. An unknown flood copy refutes `no-unknown` even when the summary records delivery. A dropped reply or a return to another known endpoint refutes `stateful-symmetry`. Evaluate reachability and isolation from the complete summary.
 
 For [BGP claims](../../../crates/rsim-cli/tests/integration/bgp_claims.rs), exclude shutdown neighbours. Check external peers for `bgp-peers-up` and omit them from `bgp-peers-agree`. A missing session refutes only with complete coverage of the VRF and every active family. One established family cannot confirm a dual-stack peer. Apply scenario session changes before combining evidence.
 
@@ -60,6 +60,8 @@ Check source addresses, listen ranges, AS numbers and address families in both d
 Compare from `against` to the candidate. [Answer and claim differences](../../../crates/rsim-cli/src/diff.rs) ignore `provenance` recursively. Pair evidence by subject and branches by their ordered alternatives and flood copies. Pair equal branches and replies first, then pair remaining branches by index. Retain the first differing step and reply differences. Check [full and brief comparisons](../../../crates/rsim-cli/tests/integration/answer_diff.rs) for cuts on either side. A forward cut makes both paths and replies incomplete.
 
 The [blast radius](../../../crates/rsim-cli/src/blast.rs) compares the union of both inputs in one packet arena. Copy sets with `copy_to`. Treat uncovered packets as having no result. An arena fault gives `internal`. Compare complete summary verdicts without provenance. Group brief paths by first function. An abbreviated baseline cannot establish a new symmetry regression.
+
+Pair equal packet regions first. In a fresh comparison arena, skip a remaining pair only when every packet on each side has a known, different original address in the same field. Preserve candidate order and intersect the remaining pairs. Count and sort all causes before rendering the requested rows. Compare fresh and repeated probes with `cargo bench --locked -p rsim-cli --features test-fixtures --bench regions`.
 
 For forwarding changes, compare full paths. With equal verdict kinds, check the entry point, devices, flood and ordered functions before reasons. Different reasons give `reason_changed`, even for two unknowns. Changed sources or assumptions alone give `evidence_changed`. Reserve `recovered` for newly proven delivery. An added exit or a removed flow gives `changed`.
 

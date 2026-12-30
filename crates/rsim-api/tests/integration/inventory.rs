@@ -977,3 +977,46 @@ fn the_ignored_device_routes_add_list_and_remove_a_name_with_an_audit() {
     assert_eq!(gone.status, 404);
     assert_eq!(json(&gone)["code"], "not_found");
 }
+
+#[test]
+fn a_group_of_twenty_thousand_devices_fits_the_collection_deadline() {
+    let Some((s, db, rt)) = with_shared_db("api_collect_large") else {
+        return;
+    };
+    for (path, body) in [
+        ("credentials/vyos", json!({"source":"env","key":"VYOS"})),
+        (
+            "groups/core",
+            json!({"vendor":"vyos","settings":{"credential":"vyos","collection":"manual"}}),
+        ),
+    ] {
+        assert_eq!(
+            call(&s, "PUT", &format!("/v1/inventory/{path}"), Some(body)).status,
+            200
+        );
+    }
+    rt.block_on(async {
+        let url = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
+        let mut config: tokio_postgres::Config = url.parse().unwrap();
+        config.options(format!(
+            "-c search_path=t_api_collect_large_{}",
+            std::process::id()
+        ));
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute(
+                "INSERT INTO devices (name, device_group, address)
+            SELECT 'n'||lpad(i::text,5,'0'), 'core', '192.0.2.2' FROM generate_series(1,20000) i",
+            )
+            .await
+            .unwrap();
+    });
+    let started = std::time::Instant::now();
+    let response = call(&s, "POST", "/v1/inventory/groups/core/collect", None);
+    eprintln!("collection group POST {:?}", started.elapsed());
+    assert_eq!(response.status, 200);
+    let queued = rt.block_on(db.take_collection_requests()).unwrap();
+    assert_eq!(queued.len(), 20_000);
+    assert_eq!(json(&response)["devices"], json!(queued));
+}

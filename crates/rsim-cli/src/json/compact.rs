@@ -5,14 +5,38 @@ use super::*;
 use std::collections::hash_map::Entry;
 
 #[derive(Default)]
-struct Index {
-    trace: TraceDictionary,
+pub(super) struct Index {
+    pub(super) trace: TraceDictionary,
     packets: HashMap<*const PacketSetJson, usize>,
     spans: HashMap<(String, u32, u32), usize>,
     steps: HashMap<Vec<u8>, usize>,
+    rendered: HashMap<(*const TraceStep, usize), usize>,
 }
 
 impl Index {
+    /// The same edge can occur at different positions in the listed paths.
+    pub(super) fn branch(
+        &mut self,
+        steps: &[&TraceStep],
+        packets: &mut RenderedPackets,
+    ) -> Render<()> {
+        let mut ids = Vec::with_capacity(steps.len());
+        for (i, &step) in steps.iter().enumerate() {
+            let key = (std::ptr::from_ref(step), i);
+            let id = match self.rendered.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = self.step(render_step(i, step, packets)?)?;
+                    self.rendered.insert(key, id);
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        self.trace.branches.push(ids);
+        Ok(())
+    }
+
     fn packet(&mut self, value: Arc<PacketSetJson>) -> usize {
         let next = self.trace.packets.len();
         *self.packets.entry(Arc::as_ptr(&value)).or_insert_with(|| {
@@ -110,18 +134,87 @@ pub fn compact(mut result: FullResult) -> Render<CompactTraceOut> {
         FullResult::Path(p) => &mut p.answer,
         FullResult::Set(s) => &mut s.answer,
     })?;
-    Ok(CompactTraceOut {
+    Ok(envelope(result, index.trace))
+}
+
+pub(crate) fn envelope(result: FullResult, trace: TraceDictionary) -> CompactTraceOut {
+    CompactTraceOut {
         rsim_json: VERSION,
         kind: "compact_trace".into(),
         result,
-        trace: index.trace,
-    })
+        trace,
+    }
 }
 
 #[cfg(all(test, feature = "test-fixtures"))]
 mod tests {
     use super::*;
+    use crate::service::{Execution, Request};
     use serde_json::json;
+
+    fn same_dictionary(execution: &Execution<'_>) {
+        let expected = compact(execution.full().unwrap()).unwrap();
+        let direct = execution.compact().unwrap();
+        assert!(serde_json::to_vec(&direct).unwrap() == serde_json::to_vec(&expected).unwrap());
+    }
+
+    #[test]
+    fn a_set_keeps_translated_headers_and_session_evidence_in_both_directions() {
+        let model = crate::model::load("mini-enterprise").unwrap();
+        let fields = json!({
+            "topology": "mini-enterprise", "network.transport": "udp", "reply": true,
+            "source.ip": "172.31.10.20", "source.port": "40000-40001",
+            "destination.ip": "10.20.0.53", "destination.port": "53,54"
+        });
+        let query = crate::args::set_query(fields.as_object().unwrap(), &[]).unwrap();
+        let execution = Request::Set(&query).execute(&model).unwrap();
+        assert!(!execution.answer.replies.is_empty());
+        let compact = execution.compact().unwrap();
+        assert!(
+            compact
+                .trace
+                .steps
+                .iter()
+                .any(|s| s.reason.code == "translated")
+        );
+        assert!(!compact.trace.sources.is_empty());
+        assert!(
+            compact
+                .result
+                .answer()
+                .replies
+                .iter()
+                .any(|r| r.session.is_some())
+        );
+        same_dictionary(&execution);
+    }
+
+    #[test]
+    fn shared_steps_keep_their_path_positions_and_cached_replies_keep_their_limits() {
+        use rsim_engine::RunBody;
+        let mut model = crate::model::load("leaf-spine").unwrap();
+        let fields = json!({
+            "topology": "fan-stages", "ingress": "r1/eth0", "network.transport": "tcp", "reply": true,
+            "source.ip": "192.0.2.1", "source.port": 40000, "destination.ip": "198.51.100.1", "destination.port": 80
+        });
+        let query = crate::args::query(fields.as_object().unwrap(), &[]).unwrap();
+        for stages in [1, 5, 12] {
+            model.twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+            let mut execution = Request::Path(&query).execute(&model).unwrap();
+            if stages == 1 {
+                let RunBody::Walked(nodes) = &mut execution.answer.runs[0].body else {
+                    panic!()
+                };
+                let first = nodes[0].edges[0].next.unwrap();
+                nodes[0].edges[0].next = nodes[first].edges[0].next;
+                let trace = execution.compact().unwrap().trace;
+                let last = |branch: usize| &trace.steps[*trace.branches[branch].last().unwrap()];
+                assert_eq!(last(0).function, last(1).function);
+                assert_ne!(last(0).index, last(1).index);
+            }
+            same_dictionary(&execution);
+        }
+    }
 
     #[test]
     fn dictionary_reconstructs_every_listed_step_and_reply_on_512_paths() {
@@ -138,8 +231,10 @@ mod tests {
         assert_eq!(execution.answer.reply_of(0).unwrap().branch_count(), 512);
         let full = execution.full().unwrap();
         let original = serde_json::to_vec(&full).unwrap();
-        let mut compact = compact(full).unwrap();
+        let reference = compact(full).unwrap();
+        let mut compact = execution.compact().unwrap();
         let wire = serde_json::to_vec(&compact).unwrap();
+        assert!(wire == serde_json::to_vec(&reference).unwrap());
         eprintln!(
             "512 paths, {} full bytes, {} compact bytes, {} steps, {} packets, {} spans",
             original.len(),

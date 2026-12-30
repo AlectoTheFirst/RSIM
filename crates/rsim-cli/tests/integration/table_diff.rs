@@ -126,3 +126,113 @@ fn a_difference_refuses_a_filter_and_a_sort() {
     };
     assert!(frame::diff_page(def, &f, &f, &sel, &key_text).is_err());
 }
+
+fn neighbours(rows: &[(&str, Option<&str>, &str)]) -> Frame {
+    let mut b = FrameBuilder::new(table::table("neighbours").unwrap());
+    for (local, remote, span) in rows {
+        b.push(&[
+            Cell::Text("r1"),
+            Cell::Text(local),
+            Cell::Text("r2"),
+            remote.map_or(Cell::Null, Cell::Text),
+            Cell::Text("lldp"),
+            Cell::List(&[span.to_string()]),
+        ]);
+    }
+    b.finish(&key_text)
+}
+
+#[test]
+fn neighbour_ports_compare_literally_and_spans_do_not_change_rows() {
+    let def = table::table("neighbours").unwrap();
+    let before = neighbours(&[
+        ("eth0", Some("192.0.2.1"), "a"),
+        ("eth1", None, "a"),
+        ("eth2", None, "a"),
+        ("eth3", Some("192.0.2.2"), "a"),
+    ]);
+    let after = neighbours(&[
+        ("eth0", Some("192.0.2.1/32"), "b"),
+        ("eth1", Some("null"), "b"),
+        ("eth2", Some("\0"), "b"),
+        ("eth3", Some("192.0.2.2"), "b"),
+    ]);
+    let expected = [
+        Change::Changed(0, 0),
+        Change::Changed(1, 1),
+        Change::Changed(2, 2),
+    ];
+    assert_eq!(frame::diff(def, &before, &after, &key_text), expected);
+    assert_eq!(frame::diff(def, &after, &before, &key_text), expected);
+}
+
+#[test]
+fn text_keys_with_the_same_numeric_order_stay_distinct() {
+    let def = table::table("neighbours").unwrap();
+    let host = ("192.0.2.1", None, "a");
+    let prefix = ("192.0.2.1/32", None, "b");
+    let before = neighbours(&[prefix, host]);
+    let after = neighbours(&[host, prefix]);
+    // The cursor order of rows with the same numeric sort key stays stable.
+    assert_eq!(frame::rows_json(&before, &[0])[0][1], prefix.0);
+    assert_eq!(frame::rows_json(&after, &[0])[0][1], host.0);
+    assert!(frame::diff(def, &before, &after, &key_text).is_empty());
+    assert_eq!(
+        frame::diff(def, &before, &neighbours(&[host]), &key_text),
+        [Change::Removed(0)]
+    );
+    assert_eq!(
+        frame::diff(def, &neighbours(&[host]), &neighbours(&[prefix]), &key_text),
+        [Change::Removed(0), Change::Added(0)]
+    );
+}
+
+#[test]
+fn a_host_prefix_and_its_address_share_a_typed_route_key() {
+    let before = routes(&[("192.0.2.1", Some(1), "a"), ("2001:db8::1", Some(1), "a")]);
+    let after = routes(&[
+        ("2001:db8::1/128", Some(1), "b"),
+        ("192.0.2.1/32", Some(1), "b"),
+    ]);
+    assert!(frame::diff(table::table("routes").unwrap(), &before, &after, &key_text).is_empty());
+}
+
+#[path = "../../benches/support/pages.rs"]
+mod pages;
+
+#[test]
+fn the_scale_export_follows_every_cursor_and_prices_only_returned_rows() {
+    use rsim_contract::{table::TableOut, twin::TwinJson};
+    let def = table::table("neighbours").unwrap();
+    for count in [0usize, 9_999, 10_000, 10_001, 63_700] {
+        let frame = neighbours(&vec![("eth0", Some("eth1"), "a"); count]);
+        let result = pages::export(|selection| {
+            let page = frame::show(def, &frame, selection).unwrap();
+            TableOut {
+                rsim_json: 2,
+                kind: "table_rows".into(),
+                topology: "scale".into(),
+                twin: TwinJson::builtin("scale").unwrap(),
+                table: def.name.into(),
+                columns: page.columns,
+                rows: page.rows,
+                total: page.total,
+                next_cursor: page.next,
+            }
+        });
+        assert_eq!(result.rows, count);
+        assert_eq!(result.matches, count);
+        assert_eq!(result.pages, count.div_ceil(10_000).max(1));
+        assert_eq!(result.first_rows, count.min(10_000));
+        assert_eq!(result.first_bytes == result.bytes, count <= 10_000);
+        let cost = pages::cost((count.min(10_000) * 20) as isize, result.first_rows);
+        assert_eq!(
+            cost,
+            if count == 0 {
+                "no rows"
+            } else {
+                "20.0 B per returned row"
+            }
+        );
+    }
+}

@@ -1,6 +1,7 @@
 // The layout of the ladder: the lanes, the rows and the content of each
 // cell of one path of a query answer in the full form. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, Qos, Span, TraceStep, Verdict } from "../api/types";
+import { compactNameLength, functionLabel } from "../api/compact";
 import { flagText } from "../page/tcpFlags";
 import { ingressDevice } from "../page/pick";
 import { SIZE } from "../theme";
@@ -267,11 +268,7 @@ export function groupSource(steps: readonly TraceStep[], device: string | null |
   return spanLabel({ file: best[0], first_line: best[1].first, last_line: best[1].last }, device);
 }
 
-/** The function name with the device prefix that the lane gives left out. */
-export function functionLabel(st: TraceStep): string {
-  const d = st.device;
-  return d && st.function.startsWith(`${d}/`) ? st.function.slice(d.length + 1) : st.function;
-}
+export { functionLabel };
 
 /** The space at the right of a function name in its column, in px. */
 export const FUNCTION_PAD = SIZE.buttonPad;
@@ -282,6 +279,15 @@ export const FUNCTION_PAD = SIZE.buttonPad;
  */
 export function functionWidth(names: readonly string[], charPx: number = SIZE.valueChar): number {
   const longest = names.reduce((n, s) => Math.max(n, s.length), 0);
+  return columnWidth(longest, charPx);
+}
+
+export function answerFunctionWidth(answer: Answer, charPx: number = SIZE.valueChar): number {
+  const length = compactNameLength(answer);
+  return length === undefined ? functionWidth(functionNames(answer), charPx) : columnWidth(length, charPx);
+}
+
+function columnWidth(longest: number, charPx: number): number {
   const w = Math.ceil(longest * charPx) + FUNCTION_PAD;
   return Math.min(SIZE.colFunctionMax, Math.max(SIZE.colFunction, w));
 }

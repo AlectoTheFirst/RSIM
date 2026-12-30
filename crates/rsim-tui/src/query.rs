@@ -8,6 +8,7 @@ use std::time::Duration;
 use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
+use rsim_contract::topology::TopologyOut;
 use serde_json::{Map, Value};
 use tachyonfx::{EffectTimer, Interpolation};
 
@@ -27,6 +28,8 @@ pub enum Stage {
     Steps,
     /// The full form.
     Full,
+    /// The full form with the drawing from the same execution.
+    WithDrawing,
     /// The step resource of a row of the hop list.
     Step { row: usize },
 }
@@ -92,7 +95,9 @@ pub struct QueryHits {
 #[derive(Clone, Debug)]
 pub struct QueryView {
     requested_twin: String,
-    served_twin: Option<String>,
+    pub(crate) served_twin: Option<String>,
+    pub(crate) drawing: Option<TopologyOut>,
+    pub(crate) inline_pending: bool,
     pub set: bool,
     /// The flags of the command.
     pub flags: String,
@@ -124,6 +129,8 @@ impl QueryView {
         QueryView {
             requested_twin: String::new(),
             served_twin: None,
+            drawing: None,
+            inline_pending: true,
             set,
             flags,
             body,
@@ -548,7 +555,7 @@ impl App {
         let Some(q) = &mut self.query else {
             return Vec::new();
         };
-        if matches!(stage, Stage::Steps | Stage::Full) {
+        if matches!(stage, Stage::Steps | Stage::WithDrawing | Stage::Full) {
             let served = value["twin"]["id"].as_str();
             let requested = if down.is_empty() {
                 served
@@ -583,7 +590,7 @@ impl App {
                     form("steps"),
                 )];
                 if map {
-                    jobs.extend(self.map_jobs(qid));
+                    jobs.extend(self.map_jobs());
                 }
                 jobs
             }
@@ -611,16 +618,20 @@ impl App {
                 let Some(qid) = q.qid.clone() else {
                     return Vec::new();
                 };
+                let mut params = form("full");
+                params.push(("drawing".into(), "true".into()));
                 vec![self.json(
                     Want::Query {
                         generation,
-                        stage: Stage::Full,
+                        stage: Stage::WithDrawing,
                     },
                     format!("/v1/twins/{twin}/queries/{qid}"),
-                    form("full"),
+                    params,
                 )]
             }
-            Stage::Full => {
+            Stage::WithDrawing | Stage::Full => {
+                let mut value = value;
+                let drawing = value.as_object_mut().and_then(|o| o.remove("drawing"));
                 let a = if q.set {
                     serde_json::from_value::<SetAnswerOut>(value)
                         .map(|o| Answer::from_full(&o.answer))
@@ -634,11 +645,24 @@ impl App {
                         {
                             r.outcome = Some(a.recent_outcome());
                         }
-                        q.take(a)
+                        q.take(a);
                     }
                     Err(e) => self.error = Some(unreadable(e)),
                 }
-                Vec::new()
+                if stage == Stage::WithDrawing {
+                    q.inline_pending = false;
+                    if let Some(value) = drawing {
+                        match serde_json::from_value(value) {
+                            Ok(out) => q.drawing = Some(out),
+                            Err(e) => self.error = Some(unreadable(e)),
+                        }
+                    }
+                }
+                if stage == Stage::WithDrawing || q.drawing.is_some() {
+                    self.query_map_ready()
+                } else {
+                    Vec::new()
+                }
             }
             Stage::Step { row } => {
                 if let Some(p) = q.step.as_mut().filter(|p| p.row == row) {
@@ -668,6 +692,51 @@ impl App {
     ) -> Option<Vec<Job>> {
         if generation != self.query_gen {
             return Some(Vec::new());
+        }
+        if stage == Stage::WithDrawing
+            && matches!(
+                e,
+                ApiError::TooLarge { .. }
+                    | ApiError::Problem {
+                        status: 403 | 413 | 422,
+                        ..
+                    }
+            )
+        {
+            // The token may lack topology access, the server may predate
+            // inline drawings, or the combined response may be too large.
+            let twin = self.pinned.clone()?;
+            let q = self.query.as_mut()?;
+            q.inline_pending = false;
+            let qid = q.qid.as_deref()?;
+            let path = format!("/v1/twins/{twin}/queries/{qid}");
+            let mut params = vec![("form".into(), "full".into())];
+            params.extend(self.down());
+            let mut jobs = vec![self.json(
+                Want::Query {
+                    generation,
+                    stage: Stage::Full,
+                },
+                path,
+                params,
+            )];
+            jobs.extend(self.query_map_ready());
+            return Some(jobs);
+        }
+        if stage == Stage::Full
+            && matches!(
+                e,
+                ApiError::TooLarge { .. } | ApiError::Problem { status: 413, .. }
+            )
+        {
+            self.error = Some(e.to_string());
+            return Some(
+                if self.query.as_ref().is_some_and(|q| q.drawing.is_some()) {
+                    self.query_map_ready()
+                } else {
+                    Vec::new()
+                },
+            );
         }
         if let (Stage::Step { row }, Some(q)) = (stage, &mut self.query)
             && !matches!(e, ApiError::Unauthorized { .. })

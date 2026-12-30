@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use rsim_core::{
     BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, NetFunction, PortId, Prefix,
-    PrefixTable, SourceSpan, TriePrefixTable,
+    PrefixTable, SourceSpan,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
+use rsim_functions::layer2::{HostAttachment, HostOwners};
 use rsim_functions::{
-    Flood, HostMac, HostPort, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta,
-    PortEgress, PortIngress, PortPeer, PortState, Unplaced, VendorProfile,
+    Flood, HostMac, HostPort, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta, PortEgress,
+    PortIngress, PortPeer, PortState, Unplaced, VendorProfile,
 };
 
 use crate::links::{Behind, Declared, External, Summary, VlanInfo};
@@ -22,6 +23,9 @@ use crate::pve::coverage::{HANDLED_TYPES, port_reason};
 use crate::pve::device_name;
 use crate::pve::profile;
 use crate::pve::read::{Cluster, Guest, GuestKind, Iface, Nic, Node};
+
+mod owners;
+use owners::{PortOwners, owner_tables};
 
 /// The functions, endpoints, attachment records, MTUs and notes of a
 /// cluster.
@@ -154,16 +158,16 @@ impl Membership {
         self.native.iter().chain(self.tagged.values())
     }
 
-    /// The tag of a bridge domain on the port, `None` for the untagged
-    /// frames.
-    fn tag_of(&self, d: &BridgeDomainId) -> Option<Option<u16>> {
-        if self.native.as_ref() == Some(d) {
-            return Some(None);
+    /// The native domain takes precedence, then the lowest tag on the port.
+    fn tags_by_domain(&self) -> BTreeMap<&BridgeDomainId, Option<u16>> {
+        let mut tags = BTreeMap::new();
+        if let Some(native) = &self.native {
+            tags.insert(native, None);
         }
-        self.tagged
-            .iter()
-            .find(|(_, x)| *x == d)
-            .map(|(v, _)| Some(*v))
+        for (tag, domain) in &self.tagged {
+            tags.entry(domain).or_insert(Some(*tag));
+        }
+        tags
     }
 }
 
@@ -435,6 +439,7 @@ pub(crate) fn guest_links(
                         .extend(br.addresses.iter().map(|(a, _)| (*a, br.span.clone())));
                 }
             }
+            let tags = std::cell::LazyCell::new(|| m.tags_by_domain());
             for p in &lay.ports {
                 let (Some(mac), Some(pm)) = (p.nic.mac, &p.membership) else {
                     continue;
@@ -442,7 +447,7 @@ pub(crate) fn guest_links(
                 let Some(bd) = &pm.native else {
                     continue;
                 };
-                if let Some(tag) = m.tag_of(bd) {
+                if let Some(&tag) = tags.get(bd) {
                     links
                         .entry((dev.clone(), name.clone(), tag, mac))
                         .and_modify(|owner| *owner = None)
@@ -786,8 +791,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let Some(peer) = ext.and_then(|e| e.peers.get(name)).and_then(|p| p.first()) else {
             continue;
         };
-        for d in m.domains() {
-            let tag = m.tag_of(d).flatten();
+        for (d, tag) in m.tags_by_domain() {
             if let Some(seg) = joins
                 .segments
                 .get(&(peer.far.0.clone(), peer.far.1.clone(), tag))
@@ -1168,9 +1172,42 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
     }
 
+    // Share each native domain's owner index. Only the guest's own
+    // addresses can require a different proof on its attachment.
+    let ports: Vec<_> =
+        lay.ports
+            .iter()
+            .zip(&addresses)
+            .map(|(p, addrs)| {
+                let native = p.membership.as_ref().and_then(|m| m.native.as_ref());
+                let segment = native.and_then(|d| {
+                    segment.get(d).map(|s| s.0).or_else(|| {
+                        sc.and_then(|s| s.base_segments.get(&(l.dev.clone(), d.clone())))
+                    })
+                });
+                let mut spans = vec![p.nic.span.clone()];
+                if let Some(Ok(list)) = &p.guest.interfaces {
+                    spans.extend(
+                        list.iter()
+                            .filter(|i| i.mac == p.nic.mac && subinterface(&i.name).is_none())
+                            .map(|i| i.span.clone()),
+                    );
+                }
+                PortOwners {
+                    native,
+                    segment,
+                    mac: p.nic.mac.expect("a guest port has a MAC"),
+                    spans,
+                    addrs,
+                }
+            })
+            .collect();
+    let host_tables = owner_tables(&ports);
+
     // The MAC rows, the endpoints and the functions of the guest ports.
-    for (p, addrs) in lay.ports.iter().zip(&addresses) {
-        let mac = p.nic.mac.expect("a guest port has a MAC");
+    for ((p, port), hosts) in lay.ports.iter().zip(ports).zip(host_tables) {
+        let addrs = port.addrs;
+        let mac = port.mac;
         let pid = PortId::new(&p.port);
         let check = l.id(&format!("{}/check", p.port));
         egress.insert(pid.clone(), check.clone());
@@ -1300,14 +1337,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if addrs.is_empty() {
             continue;
         }
-        let mut spans = vec![p.nic.span.clone()];
-        if let Some(Ok(list)) = &p.guest.interfaces {
-            spans.extend(
-                list.iter()
-                    .filter(|i| i.mac == Some(mac) && subinterface(&i.name).is_none())
-                    .map(|i| i.span.clone()),
-            );
-        }
+        let spans = port.spans;
         // A MAC that an edge port of another device sees has its attachment
         // records on that port only.
         let elsewhere = ext.is_some_and(|e| e.seen_elsewhere.contains_key(&mac));
@@ -1323,56 +1353,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 provenance,
             });
         }
-        let native = p.membership.as_ref().and_then(|m| m.native.clone());
-        let seg = native.as_ref().and_then(|d| {
-            segment
-                .get(d)
-                .map(|s| s.0)
-                .or_else(|| sc.and_then(|s| s.base_segments.get(&(l.dev.clone(), d.clone()))))
-        });
-        let mut owners: BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>> = BTreeMap::new();
-        if let Some(s) = seg {
-            for (pfx, h) in s.hosts.entries() {
-                owners
-                    .entry(pfx)
-                    .or_default()
-                    .insert(h.mac, h.spans.clone());
-            }
-        }
-        for (o, oaddrs) in lay.ports.iter().zip(&addresses) {
-            let same = native.is_some()
-                && o.membership.as_ref().and_then(|m| m.native.as_ref()) == native.as_ref();
-            if o.port != p.port && !same {
-                continue;
-            }
-            let owner = o.nic.mac.expect("a guest port has a MAC");
-            for (a, _, extra) in oaddrs {
-                let proof = owners
-                    .entry(Prefix::host(*a))
-                    .or_default()
-                    .entry(owner)
-                    .or_default();
-                let nic_spans = if o.port == p.port {
-                    spans.as_slice()
-                } else {
-                    std::slice::from_ref(&o.nic.span)
-                };
-                for span in nic_spans.iter().chain(extra) {
-                    if !proof.contains(span) {
-                        proof.push(span.clone());
-                    }
-                }
-            }
-        }
-        let mut hosts = TriePrefixTable::new();
-        for (prefix, macs) in owners {
-            hosts.insert(
-                prefix,
-                macs.into_iter()
-                    .map(|(mac, spans)| HostMac { mac, spans })
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let seg = port.segment;
         let own_local: Vec<Prefix> = addrs
             .iter()
             .filter(|(a, len, _)| *len < host_len(*a))
@@ -1387,11 +1368,14 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let gateway = match seg {
             Some(s) => s.gateway.clone(),
             None if p.guest.kind == GuestKind::Lxc => p.nic.gw.iter().find_map(|g| {
-                let (pfx, h) = hosts.longest_match(*g)?;
+                let (pfx, h) = hosts.domain.longest_match(*g)?;
                 let [gateway] = h.as_slice() else {
                     return None;
                 };
-                (pfx.len() == host_len(*g)).then(|| gateway.clone())
+                (pfx.len() == host_len(*g)).then(|| HostMac {
+                    mac: gateway.mac,
+                    spans: hosts.evidence(pfx, gateway).to_vec(),
+                })
             }),
             None => None,
         };
@@ -1401,7 +1385,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             check.clone()
         };
         let meta = l.meta(&format!("host/{}", p.port), spans.clone());
-        l.push(HostResolution {
+        l.push(HostAttachment {
             meta,
             interface: InterfaceId::new(&p.port),
             hosts,
@@ -1447,8 +1431,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             };
             let meta = l.meta(&format!("{port}/vids"), vec![span.clone()]);
             let pid = PortId::new(port);
+            let tags = m.tags_by_domain();
             for d in &domains {
-                if m.tag_of(d).is_none() {
+                if !tags.contains_key(d) {
                     flood
                         .entry(d.clone())
                         .or_default()
@@ -1523,5 +1508,56 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 stacked: stacked_bds,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_tags(membership: &Membership) -> usize {
+        let mut scans = 0;
+        let mut reference = BTreeMap::new();
+        for domain in membership.domains() {
+            let tag = if membership.native.as_ref() == Some(domain) {
+                None
+            } else {
+                membership.tagged.iter().find_map(|(tag, candidate)| {
+                    scans += 1;
+                    (domain == candidate).then_some(*tag)
+                })
+            };
+            reference.insert(domain, tag);
+        }
+        assert_eq!(membership.tags_by_domain(), reference);
+        scans
+    }
+
+    #[test]
+    fn default_vlan_range_visits_each_tag_once_and_duplicates_keep_the_first_match() {
+        let (first, last) = profile::VLAN_AWARE_VIDS;
+        let native = BridgeDomainId::new("vmbr0");
+        let mut membership = Membership {
+            native: Some(native.clone()),
+            tagged: (first..=last)
+                .map(|v| (v, BridgeDomainId::new(format!("vmbr0v{v}"))))
+                .collect(),
+            ..Membership::default()
+        };
+        assert_eq!(membership.tagged.len(), 4093);
+        assert_eq!(check_tags(&membership), 8_378_371);
+        let duplicate = membership.tagged[&first].clone();
+        membership.tagged = BTreeMap::from([
+            (first, duplicate.clone()),
+            (4, native.clone()),
+            (9, duplicate.clone()),
+        ]);
+        membership.invalid_vids = Some(SourceSpan::line("network", 2));
+        check_tags(&membership);
+        let tags = membership.tags_by_domain();
+        assert_eq!(tags.get(&native), Some(&None));
+        assert_eq!(tags.get(&duplicate), Some(&Some(first)));
+        assert_eq!(tags.len(), 2);
+        assert!(Membership::default().tags_by_domain().is_empty());
     }
 }

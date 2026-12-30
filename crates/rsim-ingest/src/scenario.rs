@@ -169,7 +169,7 @@ pub(crate) type Membership = Option<BTreeSet<u16>>;
 
 /// Each edge lists the VLANs present at both ends of a bridge link.
 /// A missing membership leaves the VLANs unrestricted at that end.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct StpScope {
     seeds: Vec<(String, bool, Option<u16>, usize)>,
     sources: BTreeMap<String, BTreeSet<usize>>,
@@ -911,6 +911,12 @@ fn with_layers(r: &Route, spans: &[SourceSpan]) -> Route {
 /// An unknown route of the kind of `from`, with its spans and the spans of
 /// the layers.
 fn unknown(from: &Route, why: &str, spans: &[SourceSpan]) -> Route {
+    if from
+        .unknown_code()
+        .is_some_and(|(code, _)| code.is_routing_failure())
+    {
+        return with_layers(from, spans);
+    }
     let mut all = from.spans.clone();
     all.extend(spans.iter().cloned());
     Route::unknown(from.kind, why, all)
@@ -1217,20 +1223,13 @@ fn forward_with_attributes(
             {
                 Some(kept(c, flag, down, spans))
             }
-            (Some(Class::NotComputed(_)), Some(c))
-                if c.kind == BGP
-                    && s.is_some_and(|route| {
-                        matches!(
-                            route.unknown_code(),
-                            Some((
-                                rsim_core::ReasonCode::RoutingBudget
-                                    | rsim_core::ReasonCode::RoutingInternal,
-                                _
-                            ))
-                        )
-                    }) =>
+            // A guard mismatch or floating backup cannot resolve a failed calculation.
+            _ if let Some(route) = s
+                && route
+                    .unknown_code()
+                    .is_some_and(|(code, _)| code.is_routing_failure()) =>
             {
-                s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
+                Some((with_layers(route, spans), RibGuardFlag::NotChecked))
             }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),

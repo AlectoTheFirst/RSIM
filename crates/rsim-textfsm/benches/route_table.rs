@@ -3,10 +3,15 @@
 
 use std::fmt::Write;
 use std::hint::black_box;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use rsim_textfsm::Library;
+use rsim_textfsm::{Library, Template};
+
+#[allow(unsafe_code)]
+#[path = "../../rsim-test-support/benches/support/capped.rs"]
+mod capped;
 
 const ROUTES: usize = 100_000;
 
@@ -48,7 +53,61 @@ fn route_table() -> String {
     text
 }
 
+fn traced_lists(c: &mut Criterion) {
+    let template = Template::parse(
+        "Value Filldown VRF (\\S+)\nValue Required PREFIX (\\S+)\nValue List NEXT (\\S+)\n\nStart\n  ^vrf ${VRF}\n  ^route ${PREFIX}\n  ^via ${NEXT}\n  ^end -> Record\n",
+    ).unwrap();
+    let mut group = c.benchmark_group("textfsm_lists");
+    let count = 16_384;
+    for (name, complete, partial) in [
+        ("complete", true, false),
+        ("discarded", false, false),
+        ("partial", true, true),
+    ] {
+        let mut text = String::from("vrf red\n");
+        if complete {
+            text.push_str("route 192.0.2.0/24\n");
+        }
+        for i in 0..count {
+            writeln!(text, "via 198.51.100.{}", i % 256).unwrap();
+            if partial && i % 4 == 0 {
+                text.push_str("unread continuation\n");
+            }
+        }
+        text.push_str("end\n");
+        let warm = template.parse_traced(&text).unwrap();
+        assert_eq!(warm.table.records.len(), usize::from(complete));
+        let unread = if partial {
+            count / 4
+        } else if complete {
+            0
+        } else {
+            count
+        };
+        assert_eq!(warm.unread.len(), unread);
+        drop(warm);
+        if std::env::var_os("RSIM_TEXTFSM_HEAP").is_some() {
+            capped::COUNT.store(true, Ordering::Relaxed);
+            let start = capped::reset_peak();
+            let trace = template.parse_traced(&text).unwrap();
+            let peak = capped::PEAK.load(Ordering::Relaxed) - start;
+            let held = capped::LIVE.load(Ordering::Relaxed) - start;
+            capped::COUNT.store(false, Ordering::Relaxed);
+            println!(
+                "{name} items={count} unread={} peak_bytes={peak} retained_bytes={held}",
+                trace.unread.len()
+            );
+        }
+        group.bench_function(name, |b| {
+            b.iter(|| template.parse_traced(black_box(&text)).unwrap())
+        });
+    }
+    group.finish();
+}
+
 fn bench(c: &mut Criterion) {
+    capped::COUNT.store(false, Ordering::Relaxed);
+    traced_lists(c);
     let library = Library::builtin().expect("the built-in templates read");
     let (_, template) = library
         .find("cisco_xr", "show route vrf all ipv4")

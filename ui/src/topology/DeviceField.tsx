@@ -2,15 +2,12 @@
 // its text, 50 at a time.
 import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
-import { OptionList, pickerRows } from "../page/Picker";
-import { PICKER_CLOSED, PICKER_MAX, type PickerState, hasMore, pickerKey, pickerLimit } from "../page/pick";
+import { OptionList, pickerRows, usePicker } from "../page/Picker";
+import { PICKER_CLOSED, PICKER_MAX, type PickerState, pickerKey } from "../page/pick";
 import { type Site, siteLabel } from "../inventory/model";
 import { SIZE } from "../theme";
 import { devicePickParams, devicePicks } from "./draw";
 import { siteOptions } from "./scope";
-
-/** The wait after the last key before the field asks the API, in ms. */
-const WAIT_MS = 150;
 
 interface Options {
   key: string;
@@ -121,30 +118,21 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
   const [text, setText] = useState(props.device);
   const [open, setOpen] = useState(false);
   const [pages, setPages] = useState(1);
-  const [opts, setOpts] = useState<Options>({ key: "", list: [], more: false });
   const key = `${props.twin}\u0000${text.trim()}`;
 
   useEffect(() => setText(props.device), [props.device]);
-  useEffect(() => setPages(1), [key]);
-
-  useEffect(() => {
-    if (!open || !props.twin) return;
-    const controller = new AbortController();
-    const limit = pickerLimit(pages);
-    const timer = setTimeout(() => {
-      pickerRows(props.twin, "devices", devicePickParams(text, limit), controller.signal)
-        .then((t) => {
-          if (!controller.signal.aborted) setOpts({ key, list: devicePicks(t).map((d) => ({ name: d.name, detail: d.vendor ?? "" })), more: hasMore(t, limit) });
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setOpts({ key, list: [], more: false });
-        });
-    }, WAIT_MS);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [key, open, pages]);
+  useEffect(() => setPages(1), [key, open]);
+  const opts = usePicker<Options["list"][number]>(key, pages, open && !!props.twin, async function* (signal) {
+    const devices = new Map<string, Options["list"][number]>();
+    const params = devicePickParams(text, PICKER_MAX);
+    let served = props.twin;
+    for await (const page of pickerRows(props.twin, "devices", params, signal)) {
+      if (served !== "store" && page.twin?.id !== served) throw new Error("The devices belong to different snapshots.");
+      served = page.twin.id;
+      for (const d of devicePicks(page)) devices.set(d.name, { name: d.name, detail: d.vendor ?? "" });
+      yield { list: [...devices.values()], more: !!page.next_cursor };
+    }
+  });
 
   return (
     <PickField
@@ -156,9 +144,9 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
       columns="two"
       text={text}
       onText={setText}
-      opts={opts}
+      opts={{ key, ...opts }}
       textKey={key}
-      onMore={() => setPages((p) => (p * PICKER_MAX <= opts.list.length ? p + 1 : p))}
+      onMore={() => setPages((p) => (p === opts.pages ? p + 1 : p))}
       onOpen={setOpen}
       onChoose={props.onDevice}
       autoFocus={props.autoFocus}
@@ -171,7 +159,7 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
  * record in `records`. A choice gives the name of the site. Enter on an
  * empty field gives the empty text.
  */
-export function SiteField(props: { sites: readonly string[]; records: ReadonlyMap<string, Site>; site: string; onSite: (site: string) => void }) {
+export function SiteField(props: { sites: readonly string[]; records: ReadonlyMap<string, Site>; site: string; onSite: (site: string) => void; onOpen: (open: boolean) => void }) {
   const [text, setText] = useState(props.site);
   const [pages, setPages] = useState(1);
 
@@ -198,7 +186,7 @@ export function SiteField(props: { sites: readonly string[]; records: ReadonlyMa
       opts={opts}
       textKey={text}
       onMore={() => setPages((p) => (p * PICKER_MAX <= found.list.length ? p + 1 : p))}
-      onOpen={() => undefined}
+      onOpen={props.onOpen}
       onChoose={props.onSite}
     />
   );

@@ -1006,6 +1006,119 @@ pub fn install_with_profile_sources(
     (fib, sources)
 }
 
+#[cfg(any(test, feature = "bgp-metrics"))]
+thread_local! {
+    static CLOSURE_WORK: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((false, 0)) };
+}
+
+/// Count candidate inspections in a single calculation. The reference
+/// walks all prefixes until a complete pass adds none.
+#[cfg(any(test, feature = "bgp-metrics"))]
+pub fn measure_closure<T>(reference: bool, run: impl FnOnce() -> T) -> (T, usize) {
+    struct Reset((bool, usize));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLOSURE_WORK.set(self.0);
+        }
+    }
+    let _reset = Reset(CLOSURE_WORK.replace((reference, 0)));
+    (run(), CLOSURE_WORK.get().1)
+}
+
+struct Dependencies<'a> {
+    by_prefix: &'a BTreeMap<Prefix, Vec<Candidate>>,
+    by_gateway: &'a BTreeMap<IpAddr, Vec<Prefix>>,
+    routes: &'a BTreeMap<Prefix, Installed>,
+    priority: &'a BTreeMap<Prefix, Winner>,
+    through_default: DefaultRules,
+    rules: InstallRules,
+}
+
+impl Dependencies<'_> {
+    fn candidate_hit(&self, prefix: Prefix, trie: &TriePrefixTable<bool>) -> bool {
+        let installed = self.priority.get(&prefix);
+        self.by_prefix[&prefix].iter().any(|c| {
+            #[cfg(any(test, feature = "bgp-metrics"))]
+            CLOSURE_WORK.update(|(scan, n)| (scan, n + 1));
+            let priority = (c.distance, rank(c.route.kind));
+            installed.is_none_or(|ip| {
+                priority <= ip.priority
+                    || (self.rules.metric_before_age && c.distance == ip.priority.0)
+            }) && c.gateways.iter().any(|gw| {
+                gateway_touches_unsettled(
+                    *gw,
+                    prefix,
+                    trie,
+                    self.through_default.of(c.route.kind, prefix),
+                )
+            })
+        })
+    }
+
+    fn propagate(&self, unsettled: &mut BTreeSet<Prefix>, trie: &mut TriePrefixTable<bool>) {
+        #[cfg(any(test, feature = "bgp-metrics"))]
+        if CLOSURE_WORK.get().0 {
+            self.scan(unsettled, trie);
+            return;
+        }
+        // A winning route can already depend on a prefix that no longer
+        // covers its gateway. Keep that evidence separate from possible
+        // replacements, which must pass a new longest-match check.
+        let mut readers = BTreeMap::<Prefix, Vec<Prefix>>::new();
+        for (&prefix, (_, deps)) in self.routes {
+            for dep in deps {
+                readers.entry(*dep).or_default().push(prefix);
+            }
+        }
+        let mut queue: std::collections::VecDeque<_> = unsettled.iter().copied().collect();
+        while let Some(p) = queue.pop_front() {
+            for &reader in readers.get(&p).into_iter().flatten() {
+                if unsettled.insert(reader) {
+                    trie.insert(reader, true);
+                    queue.push_back(reader);
+                }
+            }
+            // Only a gateway in this range can now see a different flag.
+            // A more specific settled prefix still shields that gateway.
+            for (&gw, users) in self.by_gateway.range(p.addr()..) {
+                if !p.contains(gw) {
+                    break;
+                }
+                for &user in users {
+                    if !unsettled.contains(&user) && self.candidate_hit(user, trie) {
+                        unsettled.insert(user);
+                        trie.insert(user, true);
+                        queue.push_back(user);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "bgp-metrics"))]
+    fn scan(&self, unsettled: &mut BTreeSet<Prefix>, trie: &mut TriePrefixTable<bool>) {
+        loop {
+            let before = unsettled.len();
+            for &prefix in self.by_prefix.keys() {
+                if unsettled.contains(&prefix) {
+                    continue;
+                }
+                let installed = self
+                    .routes
+                    .get(&prefix)
+                    .is_some_and(|(_, deps)| deps.iter().any(|d| unsettled.contains(d)));
+                if installed || self.candidate_hit(prefix, trie) {
+                    unsettled.insert(prefix);
+                    trie.insert(prefix, true);
+                }
+            }
+            if unsettled.len() == before {
+                return;
+            }
+        }
+    }
+}
+
 fn install_ranked(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
@@ -1043,6 +1156,7 @@ fn install_recording(
     let mut current_hash: u64 = 0;
     let mut dirty: Vec<Prefix> = by_prefix.keys().copied().collect();
     let mut unsettled: BTreeSet<Prefix> = BTreeSet::new();
+    let mut cycle_length = None;
 
     for pass in 0..PASSES {
         let table = Table {
@@ -1097,7 +1211,6 @@ fn install_recording(
         }
         pass_undo.push(undo);
 
-        let mut cycled = false;
         for (first, &h) in state_hashes.iter().enumerate() {
             if h != current_hash {
                 continue;
@@ -1113,11 +1226,11 @@ fn install_recording(
                 .all(|(p, old)| routes.get(p) == old.as_ref())
             {
                 unsettled.extend(first_old.keys().copied());
-                cycled = true;
+                cycle_length = Some(pass_undo.len() - first);
                 break;
             }
         }
-        if cycled {
+        if cycle_length.is_some() {
             break;
         }
         if pass + 1 == PASSES {
@@ -1141,6 +1254,16 @@ fn install_recording(
     }
 
     if !unsettled.is_empty() {
+        let (code, why) = match cycle_length {
+            Some(length) => (
+                ReasonCode::RoutingCycle,
+                format!("next hop resolution repeats a cycle of {length} passes"),
+            ),
+            None => (
+                ReasonCode::RoutingBudget,
+                format!("next hop resolution reached the limit of {PASSES} passes"),
+            ),
+        };
         let mut closure_trie: TriePrefixTable<bool> = TriePrefixTable::new();
         for &p in routes.keys() {
             closure_trie.insert(p, false);
@@ -1148,40 +1271,15 @@ fn install_recording(
         for &p in &unsettled {
             closure_trie.insert(p, true);
         }
-        loop {
-            let mut grew = false;
-            for (prefix, list) in &by_prefix {
-                if unsettled.contains(prefix) {
-                    continue;
-                }
-                let dep_hit = routes
-                    .get(prefix)
-                    .is_some_and(|(_, deps)| deps.iter().any(|d| unsettled.contains(d)));
-                let installed_prio = priority.get(prefix);
-                let cand_hit = list.iter().any(|c| {
-                    let cand_prio = (c.distance, rank(c.route.kind));
-                    installed_prio.is_none_or(|ip| {
-                        cand_prio <= ip.priority
-                            || (rules.metric_before_age && c.distance == ip.priority.0)
-                    }) && c.gateways.iter().any(|gw| {
-                        gateway_touches_unsettled(
-                            *gw,
-                            *prefix,
-                            &closure_trie,
-                            through_default.of(c.route.kind, *prefix),
-                        )
-                    })
-                });
-                if dep_hit || cand_hit {
-                    unsettled.insert(*prefix);
-                    closure_trie.insert(*prefix, true);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
+        Dependencies {
+            by_prefix: &by_prefix,
+            by_gateway: &by_gateway,
+            routes: &routes,
+            priority: &priority,
+            through_default,
+            rules,
         }
+        .propagate(&mut unsettled, &mut closure_trie);
         for p in &unsettled {
             priority.remove(p);
             let list = &by_prefix[p];
@@ -1192,11 +1290,7 @@ fn install_recording(
             routes.insert(
                 *p,
                 (
-                    Route::unknown(
-                        list[0].route.kind,
-                        "next hop resolution does not settle",
-                        spans,
-                    ),
+                    Route::unknown_with(list[0].route.kind, code, why.clone(), spans),
                     BTreeSet::new(),
                 ),
             );
@@ -1326,7 +1420,13 @@ mod tests {
         let second = "203.0.113.0/24";
         let kind = RouteKind::Learned(RouteProtocol::Bgp);
         let evidence = SourceSpan::new("r/bgp", 5, 6);
-        for code in [ReasonCode::NotCollected, ReasonCode::IncompleteTable] {
+        for code in [
+            ReasonCode::NotCollected,
+            ReasonCode::IncompleteTable,
+            ReasonCode::RoutingBudget,
+            ReasonCode::RoutingCycle,
+            ReasonCode::RoutingInternal,
+        ] {
             for tied in [false, true] {
                 let mut candidates = vec![
                     Candidate::new(
@@ -2003,25 +2103,184 @@ mod tests {
 
     #[test]
     fn pass_limit_cutoff_marks_dependent_prefix_with_backup_route_unknown() {
-        let mut cands = Vec::new();
-        cands.push(cand("10.0.0.0/24", 0, RouteKind::Connected, &["eth0"]));
-        for i in 1..=PASSES {
-            let p = format!("10.0.{i}.0/24");
-            let prev = format!("10.0.{}.1", i - 1);
-            cands.push(gw(&p, 1, &prev));
+        for depth in [60, 63, 64, 65, 66] {
+            let origin = "10.0.0.0/24";
+            let mut cands = vec![cand(origin, 0, RouteKind::Connected, &["eth0"])];
+            for i in 1..=depth {
+                let p = format!("10.0.{i}.0/24");
+                let prev = format!("10.0.{}.1", i - 1);
+                cands.push(gw(&p, 1, &prev));
+            }
+            let last = format!("10.0.{depth}.0/24");
+            cands.push(cand(&last, 200, RouteKind::Static, &["eth_backup"]));
+            let fib = install(cands, false);
+            assert_eq!(get(&fib, origin).unwrap().next_hops(), [hop("eth0")]);
+            let r = get(&fib, &last).unwrap();
+            if depth == 60 {
+                assert!(r.unknown_code().is_none());
+                assert_eq!(r.next_hops()[0].interface.as_str(), "eth0");
+            } else {
+                assert!(r.next_hops().is_empty());
+                assert_eq!(
+                    r.unknown_code(),
+                    Some((
+                        ReasonCode::RoutingBudget,
+                        "next hop resolution reached the limit of 64 passes"
+                    ))
+                );
+                assert!(!r.spans.is_empty());
+            }
         }
-        cands.push(cand(
-            &format!("10.0.{PASSES}.0/24"),
-            200,
-            RouteKind::Static,
-            &["eth_backup"],
-        ));
-        let fib = install(cands, false);
-        let r = get(&fib, &format!("10.0.{PASSES}.0/24")).unwrap();
-        assert!(r.next_hops().is_empty());
-        assert_eq!(
-            r.unknown_reason(),
-            Some("next hop resolution does not settle")
-        );
+    }
+
+    #[test]
+    fn reverse_closure_matches_full_scans_for_chains_replacements_and_default_shields() {
+        for descending in [false, true] {
+            let at = |i| format!("172.16.0.{}", if descending { 200 - i } else { i });
+            let route = |i| format!("{}/32", at(i));
+            let tail = at(160);
+            let mut candidates = vec![cand(&route(1), 0, RouteKind::Connected, &["direct"])];
+            for i in 2..=160 {
+                candidates.push(gw(&route(i), 1, &at(i - 1)));
+            }
+            candidates.extend([
+                gw("192.0.2.0/24", 1, &tail),
+                cand("192.0.2.0/25", 0, RouteKind::Connected, &["shield"]),
+                gw("0.0.0.0/0", 1, &tail),
+                gw("203.0.113.1/32", 1, "192.0.2.1"),
+                gw("203.0.113.2/32", 1, "192.0.2.200"),
+                gw("203.0.113.3/32", 1, "198.51.100.1"),
+                cand("203.0.113.3/32", 200, RouteKind::Static, &["backup"]),
+                gw("203.0.113.4/32", 200, &tail),
+                cand("203.0.113.4/32", 1, RouteKind::Static, &["winner"]),
+                cand("2001:db8::/32", 0, RouteKind::Connected, &["v6"]),
+            ]);
+            for through in [
+                ThroughDefault::Resolves,
+                ThroughDefault::DoesNotResolve,
+                ThroughDefault::NotKnown,
+            ] {
+                let (expected, scans) =
+                    measure_closure(true, || install(candidates.clone(), through));
+                let (actual, visits) =
+                    measure_closure(false, || install(candidates.clone(), through));
+                assert_eq!(actual.entries(), expected.entries());
+                assert!(visits < scans, "order={descending} {visits} vs {scans}");
+                let check = |prefix: &str| {
+                    let r = get(&actual, prefix).unwrap();
+                    assert_eq!(
+                        r.unknown_code(),
+                        Some((
+                            ReasonCode::RoutingBudget,
+                            "next hop resolution reached the limit of 64 passes"
+                        ))
+                    );
+                    let expected: Vec<_> = candidates
+                        .iter()
+                        .filter(|c| c.prefix == prefix.parse::<Prefix>().unwrap())
+                        .flat_map(|c| c.route.spans.iter().cloned())
+                        .collect();
+                    assert_eq!(r.spans, expected);
+                };
+                check(&route(160));
+                check("192.0.2.0/24");
+                check("203.0.113.2/32");
+                check("0.0.0.0/0");
+                if through == ThroughDefault::DoesNotResolve {
+                    assert_eq!(
+                        get(&actual, "203.0.113.3/32").unwrap().next_hops(),
+                        [hop("backup")]
+                    );
+                } else {
+                    check("203.0.113.3/32");
+                }
+                assert_eq!(
+                    get(&actual, "203.0.113.1/32").unwrap().next_hops(),
+                    [via("shield", "192.0.2.1")]
+                );
+                assert_eq!(
+                    get(&actual, "203.0.113.4/32").unwrap().next_hops(),
+                    [hop("winner")]
+                );
+                assert_eq!(
+                    get(&actual, "2001:db8::/32").unwrap().next_hops(),
+                    [hop("v6")]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cycle_propagates_only_to_unshielded_readers_and_clears_after_replacement() {
+        let candidates = vec![
+            gw("192.0.2.0/24", 1, "198.51.100.1"),
+            gw("198.51.100.0/24", 1, "192.0.2.200"),
+            cand("192.0.2.0/24", 200, RouteKind::Static, &["fallback"]),
+            cand("198.51.100.0/24", 200, RouteKind::Static, &["backup"]),
+            cand("192.0.2.0/25", 0, RouteKind::Connected, &["stable"]),
+            gw("203.0.113.1/32", 1, "192.0.2.200"),
+            gw("203.0.113.2/32", 1, "192.0.2.1"),
+        ];
+        for recover in [false, true, false] {
+            let mut next = candidates.clone();
+            if recover {
+                next[1] = gw("198.51.100.0/24", 1, "192.0.2.1");
+            }
+            let (full, _) = measure_closure(true, || install(next.clone(), false));
+            let (queued, _) = measure_closure(false, || install(next, false));
+            assert_eq!(full.entries(), queued.entries());
+            assert_eq!(
+                get(&queued, "203.0.113.2/32").unwrap().next_hops(),
+                [via("stable", "192.0.2.1")]
+            );
+            for p in ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.1/32"] {
+                let r = get(&queued, p).unwrap();
+                if recover {
+                    assert!(r.unknown_code().is_none());
+                    assert_eq!(r.next_hops()[0].interface.as_str(), "stable");
+                } else {
+                    assert_eq!(
+                        r.unknown_code(),
+                        Some((
+                            ReasonCode::RoutingCycle,
+                            "next hop resolution repeats a cycle of 2 passes"
+                        ))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutually_recursive_primaries_alternate_with_backups() {
+        let a = "192.0.2.0/24";
+        let b = "198.51.100.0/24";
+        let dependent = "203.0.113.0/24";
+        let stable = "10.0.0.0/24";
+        let mut candidates = vec![
+            gw(a, 1, "198.51.100.1"),
+            gw(b, 1, "192.0.2.1"),
+            gw(dependent, 1, "192.0.2.2"),
+            cand(a, 200, RouteKind::Static, &["eth1"]),
+            cand(b, 200, RouteKind::Static, &["eth2"]),
+            cand(stable, 0, RouteKind::Connected, &["eth0"]),
+        ];
+        for _ in 0..2 {
+            let fib = install(candidates.clone(), false);
+            assert_eq!(get(&fib, stable).unwrap().next_hops(), [hop("eth0")]);
+            for prefix in [a, b, dependent] {
+                let r = get(&fib, prefix).unwrap();
+                assert!(r.next_hops().is_empty());
+                assert_eq!(
+                    r.unknown_code(),
+                    Some((
+                        ReasonCode::RoutingCycle,
+                        "next hop resolution repeats a cycle of 2 passes"
+                    ))
+                );
+                assert!(!r.spans.is_empty());
+            }
+            candidates.reverse();
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! The blast radius of the layers of a twin for a set query, and the sweep
 //! of the link failures of a twin.
 
+mod regions;
+
+use regions::Regions;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,6 +22,7 @@ use rsim_contract::json::{
 use rsim_contract::table::{DiffCounts, RowChange};
 use rsim_core::{FunctionKind, PacketSet, SetArena, TraceStep, VerdictKind};
 use rsim_engine::{Answer, BranchView, ExecOptions, Ingress};
+use rsim_ingest::estate::ScenarioSweep;
 use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
 
@@ -90,6 +94,9 @@ pub fn changes(
     after: &Answer,
     arena: &Arc<SetArena>,
 ) -> Result<(PacketSet, Vec<Change>), QueryError> {
+    // On a reused arena the operation cache can answer the intersections
+    // more cheaply than proving which regions have a single address.
+    let fresh = arena.local_nodes() == 0;
     let (mut b, mut a) = (by_result(before, arena), by_result(after, arena));
     let all = before
         .input
@@ -122,6 +129,16 @@ pub fn changes(
         .zip(aligned)
         .filter_map(|(part, paired)| (!paired).then_some(part))
         .collect();
+    let paired = a.len() - unmatched.len();
+    let regions = Regions::new(
+        if fresh {
+            b.len().saturating_sub(paired)
+        } else {
+            0
+        },
+        b.iter().map(|g| &g.2).filter(|p| !exact.contains_key(*p)),
+        unmatched.iter().map(|g| &g.2),
+    );
     let mut out = Vec::new();
     for (kb, rb, sb) in &b {
         if let Some(&j) = exact.get(sb) {
@@ -135,7 +152,8 @@ pub fn changes(
             }
             continue;
         }
-        for (ka, ra, sa) in &unmatched {
+        for &j in regions.candidates(sb).iter() {
+            let (ka, ra, sa) = unmatched[j];
             if kb == ka {
                 continue;
             }
@@ -1194,8 +1212,33 @@ pub fn causes(
     arena: &Arc<SetArena>,
     limit: usize,
 ) -> Result<(Vec<BlastCause>, usize), QueryError> {
-    let mut out: Vec<BlastCause> = group_causes(before, after, arena)?
+    let mut groups: Vec<_> = group_causes(before, after, arena)?.into_iter().collect();
+    groups.sort_by(|(x, left), (y, right)| {
+        (
+            x.impact,
+            Reverse(left.flow_count),
+            &x.device,
+            &x.function,
+            &x.before,
+            &x.after,
+            &left.before_detail,
+            &left.after_detail,
+        )
+            .cmp(&(
+                y.impact,
+                Reverse(right.flow_count),
+                &y.device,
+                &y.function,
+                &y.before,
+                &y.after,
+                &right.before_detail,
+                &right.after_detail,
+            ))
+    });
+    let total = groups.len();
+    let out = groups
         .into_iter()
+        .take(limit)
         .map(|(k, v)| {
             let entry_points_total = v.entry_points.len();
             let entry_points = v.entry_points.into_iter().take(limit).collect();
@@ -1219,30 +1262,6 @@ pub fn causes(
             })
         })
         .collect::<Result<_, QueryError>>()?;
-    out.sort_by(|x, y| {
-        (
-            x.impact,
-            Reverse(x.flow_count),
-            &x.device,
-            &x.function,
-            &x.before,
-            &x.after,
-            &x.before_detail,
-            &x.after_detail,
-        )
-            .cmp(&(
-                y.impact,
-                Reverse(y.flow_count),
-                &y.device,
-                &y.function,
-                &y.before,
-                &y.after,
-                &y.before_detail,
-                &y.after_detail,
-            ))
-    });
-    let total = out.len();
-    out.truncate(limit);
     Ok((out, total))
 }
 
@@ -1365,7 +1384,12 @@ pub struct Layers {
 impl Layers {
     /// The twin of the layers with the layer `more` after them, built on
     /// `base`.
-    fn with(&self, more: Vec<Layer>, base: &Loaded, data: &str) -> Result<Loaded, QueryError> {
+    fn with(
+        &self,
+        more: Vec<Layer>,
+        base: &Loaded,
+        sweep: Option<&ScenarioSweep<'_>>,
+    ) -> Result<Loaded, QueryError> {
         match &self.named {
             Some((name, plan)) => {
                 let mut plan = plan.clone();
@@ -1375,12 +1399,12 @@ impl Layers {
                     plan.labels.push("sweep".to_string());
                     plan.origin.push((number, 1));
                 }
-                commands::load_on(base, data, &plan.layers, Some((name, &plan)))
+                crate::model::load_member(base, &plan.layers, Some((name, &plan)), sweep)
             }
             None => {
                 let mut layers = self.layers.clone();
                 layers.extend(more);
-                commands::load_on(base, data, &layers, None)
+                crate::model::load_member(base, &layers, None, sweep)
             }
         }
     }
@@ -1651,7 +1675,7 @@ pub fn sweep_with_cap(
     input: &SetInput,
     twin: &Loaded,
     base: &Loaded,
-    data: &str,
+    _data: &str,
     layers: &Layers,
     select: &Selector,
     members: Option<usize>,
@@ -1685,6 +1709,30 @@ pub fn sweep_with_cap(
     }
     let answer = commands::run_set(input, twin)?;
     let lines = brief(&answer)?;
+    let (prefix, labels) = match &layers.named {
+        Some((_, plan)) => (&plan.layers, Some(plan.labels.as_slice())),
+        None => (&layers.layers, None),
+    };
+    let held;
+    let sweep = if count > 1
+        && prefix.iter().any(|layer| matches!(layer, Layer::Source(_)))
+        && let Some(source) = base
+            .source
+            .as_ref()
+            .filter(|_| base.identity.layers.is_empty())
+    {
+        held = crate::model::prepared_base(base)?;
+        Some(ScenarioSweep::new(
+            &held,
+            &base.twin,
+            &source.store,
+            &source.snapshot,
+            prefix,
+            labels,
+        ))
+    } else {
+        None
+    };
     for selection in combinations(groups.len(), depth) {
         let group = &groups[selection[0]];
         let (device, interface) = group[0].clone();
@@ -1714,25 +1762,27 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = layers.with(failures, base, data).and_then(|member| {
-            let after = commands::run_set(input, &member)?;
-            let (_, changed) = changes(&answer, &after, &arena(&member))?;
-            let (changed, total) = changes_json(&changed, limit)?;
-            let mut paths = path_diff(&lines, &brief(&after)?);
-            if let Some(changes) = forwarding(&answer, &after, &member)? {
-                row.forwarding = changes;
-            } else {
-                paths.incomplete.push("forwarding causes".into());
-            }
-            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
-            Ok((
-                changed,
-                total,
-                paths,
-                symmetry(&answer, &after, limit),
-                count_changed,
-            ))
-        });
+        let run = layers
+            .with(failures, base, sweep.as_ref())
+            .and_then(|member| {
+                let after = commands::run_set(input, &member)?;
+                let (_, changed) = changes(&answer, &after, &arena(&member))?;
+                let (changed, total) = changes_json(&changed, limit)?;
+                let mut paths = path_diff(&lines, &brief(&after)?);
+                if let Some(changes) = forwarding(&answer, &after, &member)? {
+                    row.forwarding = changes;
+                } else {
+                    paths.incomplete.push("forwarding causes".into());
+                }
+                let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+                Ok((
+                    changed,
+                    total,
+                    paths,
+                    symmetry(&answer, &after, limit),
+                    count_changed,
+                ))
+            });
         match run {
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
@@ -1852,6 +1902,70 @@ mod tests {
     }
 
     #[test]
+    fn host_regions_and_mixed_groups_match_exhaustive_intersections_in_order() {
+        use rsim_core::{Reason, ReasonCode, Verdict};
+        use rsim_engine::{Executor, Part, Query, Summary};
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let arena = twin.arena(None);
+        let packet =
+            |i, port| rsim_topologies::udp(&format!("192.0.2.{i}"), port, "198.51.100.1", 53);
+        let q = Query::path(&twin, &packet(1, 40000)).with_ingress("r1", "eth0");
+        let mut b = Executor::new(&twin).run(&q).unwrap();
+        b.input = b.input.copy_to(&arena).empty();
+        b.summary.clear();
+        let mut a = b.clone();
+        let part = |packets, detail| Part {
+            packets,
+            summary: Summary::Same(Verdict::Unknown(Reason::new(
+                ReasonCode::MatchUnknown,
+                detail,
+            ))),
+        };
+        let mut mixed = b.input.empty();
+        for i in 1..=16 {
+            let first = PacketSet::single(&arena, &packet(i, 40000));
+            let second = PacketSet::single(&arena, &packet(i, 40001));
+            let both = first.union(&second);
+            b.input = b.input.union(&both);
+            b.summary.push(part(both, format!("before-{i}")));
+            a.summary.push(part(first, format!("after-{i}")));
+            mixed = mixed.union(&second);
+        }
+        a.input = b.input.clone();
+        a.summary.insert(4, part(mixed, "many hosts".to_string()));
+        let mut expected = Vec::new();
+        for left in &b.summary {
+            for right in &a.summary {
+                let set = left.packets.intersect(&right.packets);
+                if !set.is_empty() {
+                    expected.push((
+                        set,
+                        crate::diff::plain(&SummaryResultJson::new(&left.summary)),
+                        crate::diff::plain(&SummaryResultJson::new(&right.summary)),
+                    ));
+                }
+            }
+        }
+        assert_eq!(expected.len(), 32);
+        for dst in [twin.arena(None), arena.clone()] {
+            let (all, delta) = changes(&b, &a, &dst).unwrap();
+            assert_eq!(all.copy_to(&arena), b.input);
+            assert_eq!(delta.len(), expected.len());
+            for (change, (packets, before, after)) in delta.iter().zip(&expected) {
+                assert_eq!(&change.packets.copy_to(&arena), packets);
+                assert_eq!(&crate::diff::plain(change.before.as_ref().unwrap()), before);
+                assert_eq!(&crate::diff::plain(change.after.as_ref().unwrap()), after);
+            }
+            for limit in [0, 1, 16, 32, 33] {
+                let (shown, total) = changes_json(&delta, limit).unwrap();
+                assert_eq!(shown.len(), limit.min(32));
+                assert_eq!(total, 32);
+            }
+            assert_eq!(dst.fault(), None);
+        }
+    }
+
+    #[test]
     fn equal_unknown_verdicts_distinguish_reasons_from_evidence() {
         use rsim_core::{Outcome, Reason, ReasonCode, SourceSpan, Verdict};
 
@@ -1886,8 +2000,11 @@ mod tests {
             ),
         ] {
             for (b, a) in [(&base, &next), (&next, &base)] {
+                let (hidden, hidden_count) = causes(b, a, &arena, 0).unwrap();
+                assert!(hidden.is_empty());
                 let (causes, count) = causes(b, a, &arena, 1).unwrap();
                 assert_eq!(count, 1);
+                assert_eq!(hidden_count, count);
                 assert_eq!(causes[0].impact, expected);
             }
         }

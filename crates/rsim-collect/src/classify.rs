@@ -44,8 +44,9 @@ pub struct Classified {
 ///   to or from absent changes the class of the section.
 /// - If a section of a table has a new blob or loses its blob, all sections
 ///   of that table give their rows again. A section with a retained blob
-///   gives the rows of that blob, which `old_bytes` reads. If it is
-///   unavailable the table keeps its rows and the error is reported.
+///   gives the rows of that blob, which `old_bytes` reads. An extract
+///   failure excludes just that contributor. If the reader has no bytes
+///   for the blob the table keeps its rows and the error is reported.
 pub fn classify(
     keys: &Keys,
     capture: &Capture,
@@ -158,7 +159,8 @@ pub(crate) fn classify_with_reader<E>(
                 rsim_store::transport::WIREGUARD | rsim_store::transport::WIREGUARD_STATS
             ) && o.blob.is_some()
                 && !forced
-                && (o.change_hash == Some(hash) || spec.class == Class::Volatile)
+                && (o.change_hash == Some(hash)
+                    || (spec.class == Class::Volatile && o.change_hash.is_some()))
         };
         // An incomplete extract has a blob for ingestion but no reusable hash.
         let mut partial = false;
@@ -170,11 +172,12 @@ pub(crate) fn classify_with_reader<E>(
                 if capture.device.vendor == crate::Vendor::Unifi && spec.name == "devices" {
                     validate_inventory(b)?;
                 }
-                change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
-                    .map(|h| (b, h))
-                    .map_err(|e| format!("the reply is not valid: {e}"))
-            })
-            .and_then(|(b, h)| {
+                #[cfg(feature = "vyos")]
+                if capture.device.vendor == crate::Vendor::Vyos && spec.name == "neighbours" {
+                    return crate::vyos::neighbour_hash(keys, b).map(|h| (b, h, true));
+                }
+                let h = change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
+                    .map_err(|e| format!("the reply is not valid: {e}"))?;
                 // Recheck affected captures even if the device returns the same bytes.
                 #[cfg(feature = "vyos")]
                 let versioned = capture.device.vendor == crate::Vendor::Vyos
@@ -186,6 +189,9 @@ pub(crate) fn classify_with_reader<E>(
                 } else {
                     h
                 };
+                Ok((b, h, versioned))
+            })
+            .and_then(|(b, h, versioned)| {
                 if old.is_some_and(|o| keeps(o, h)) {
                     return Ok((b, h, None));
                 }
@@ -267,6 +273,9 @@ pub(crate) fn classify_with_reader<E>(
                         // A streaming sink releases the payload immediately.
                         // Table membership depends on the section, not the sink.
                         refresh.push(i);
+                    } else if !partial && old.is_some_and(|o| o.change_hash.is_none()) {
+                        // The last extract omitted rows, even though its bytes match.
+                        refresh.push(i);
                     }
                     if old.and_then(|o| o.change_hash) != Some(hash) {
                         out.changed.insert(spec.class);
@@ -284,6 +293,21 @@ pub(crate) fn classify_with_reader<E>(
                 }
             },
         };
+        // A legacy table can already contain a withdrawn route if a
+        // retained section failed extraction. Recheck it on the first
+        // full collection even when no contributor supplied new bytes.
+        #[cfg(feature = "vyos")]
+        if forced
+            && capture.device.vendor == crate::Vendor::Vyos
+            && matches!(spec.name, "routes_ipv4" | "routes_ipv6")
+            && matches!(entry.status, SectionStatus::Old { .. })
+            && entry.change_hash.is_some()
+            && let Some(blob) = &entry.blob
+            && let Some(bytes) = old_bytes(blob)?
+            && crate::vyos::needs_refresh(spec.name, &bytes)
+        {
+            refresh.push(i);
+        }
         out.sections.push(entry);
     }
 
@@ -304,14 +328,14 @@ pub(crate) fn classify_with_reader<E>(
     for t in &changed_tables {
         out.tables.insert(t.to_string(), Vec::new());
     }
-    let mut failed_tables = BTreeSet::new();
+    let mut unavailable_tables = BTreeSet::new();
     for (i, raw) in capture.sections.iter().enumerate() {
         for extract in raw.spec.extracts {
             let table = extract.table().name;
             if !changed_tables.contains(table) {
                 continue;
             }
-            let entry = &out.sections[i];
+            let entry = &mut out.sections[i];
             if entry.status == SectionStatus::Fresh
                 && let Some(rows) = new_rows.remove(&(i, table))
             {
@@ -325,7 +349,7 @@ pub(crate) fn classify_with_reader<E>(
                 continue;
             };
             let Some(bytes) = old_bytes(blob)? else {
-                failed_tables.insert(table);
+                unavailable_tables.insert(table);
                 out.extract_errors.push((
                     raw.spec.name.to_string(),
                     format!("{table}: the retained blob {blob} is unavailable"),
@@ -342,15 +366,23 @@ pub(crate) fn classify_with_reader<E>(
                     .or_default()
                     .push((i, rows)),
                 Err(e) => {
-                    failed_tables.insert(table);
+                    // This blob cannot supply rows under the current rules.
+                    // Preserve its time and bytes, and retry even if the
+                    // next capture has the same change hash.
+                    entry.change_hash = None;
+                    if entry.status == SectionStatus::Fresh {
+                        entry.status = SectionStatus::Old {
+                            error: format!("the retained reply is not valid: {table}: {e}"),
+                        };
+                    }
                     out.extract_errors
                         .push((raw.spec.name.to_string(), format!("{table}: {e}")));
                 }
             }
         }
     }
-    // A table with an extract error keeps all its previous rows.
-    for t in failed_tables {
+    // The pipeline propagates a storage error before publication.
+    for t in unavailable_tables {
         out.tables.remove(t);
     }
     Ok(out)
@@ -403,6 +435,70 @@ mod tests {
             other_names: Vec::new(),
             ha: rsim_store::HaSetting::None,
             capture_bgp: Some(c.device.capture_bgp),
+        }
+    }
+
+    #[cfg(feature = "vyos")]
+    #[test]
+    fn neighbour_changes_follow_both_router_resolution_and_station_confirmation() {
+        use serde_json::json;
+        let keys = Keys::new([1; 32], [2; 32]);
+        let spec = crate::vyos::sections()
+            .into_iter()
+            .find(|s| s.name == "neighbours")
+            .unwrap();
+        let cases = [
+            (Some(json!(["REACHABLE"])), (true, true)),
+            (Some(json!(["STALE"])), (true, true)),
+            (Some(json!(["DELAY"])), (true, true)),
+            (Some(json!(["PROBE"])), (true, true)),
+            (Some(json!(["PERMANENT"])), (true, true)),
+            (Some(json!(["FAILED"])), (false, false)),
+            (Some(json!(["INCOMPLETE"])), (false, false)),
+            (Some(json!(["STALE", "FAILED"])), (false, false)),
+            (None, (true, false)),
+            (Some(json!("FAILED")), (true, false)),
+            (Some(json!([{}])), (true, false)),
+            (Some(json!(["REACHABLE", "PROBE"])), (true, false)),
+            (Some(json!(["NOARP"])), (true, false)),
+        ]
+        .map(|(state, usage)| {
+            let mut rows = json!([{"dev":"eth0","dst":"192.0.2.10","lladdr":"00:00:5e:00:53:10"}]);
+            if let Some(state) = state {
+                rows[0]["state"] = state;
+            }
+            let mut input = capture(&serde_json::to_vec(&rows).unwrap());
+            input.sections[0].spec = spec.clone();
+            (input, usage)
+        });
+        for (before, from) in &cases {
+            let first = classify(&keys, before, None, false, &|_| None);
+            let mut prev = manifest(&first);
+            for (after, to) in &cases {
+                let ordinary = classify(&keys, after, Some(&prev), false, &|_| None);
+                let forced = classify(&keys, after, Some(&prev), true, &|_| None);
+                assert_eq!(ordinary.changed, forced.changed);
+                assert_eq!(
+                    ordinary.sections[0].change_hash,
+                    forced.sections[0].change_hash
+                );
+                if from == to {
+                    assert!(ordinary.tables.is_empty() && ordinary.changed.is_empty());
+                    assert_eq!(ordinary.sections, prev.sections);
+                } else {
+                    assert_eq!(ordinary.changed, BTreeSet::from([Class::Observation]));
+                    assert_eq!(ordinary.tables, forced.tables);
+                    assert_eq!(ordinary.sections, forced.sections);
+                    assert_ne!(ordinary.sections[0].blob, prev.sections[0].blob);
+                }
+            }
+            let bytes = before.sections[0].result.as_ref().unwrap();
+            prev.sections[0].change_hash =
+                Some(rsim_store::change_hash(&keys, spec.format, bytes, &["/*/state"]).unwrap());
+            let upgrade = classify(&keys, before, Some(&prev), false, &|_| None);
+            assert_eq!(upgrade.tables, first.tables);
+            assert_eq!(upgrade.sections, first.sections);
+            assert!(upgrade.blobs.is_empty());
         }
     }
 
@@ -713,6 +809,37 @@ mod tests {
             &none,
         );
         assert!(later.changed.contains(&Class::Observation));
+    }
+
+    #[test]
+    fn a_rejected_retained_contributor_is_retried_even_if_its_bytes_match() {
+        let keys = Keys::new([1; 32], [2; 32]);
+        let mut input = sections(vec![
+            observed("a", false, SPEEDS, Ok(b"eth0 1")),
+            observed("b", false, SPEEDS, Ok(b"eth1 2")),
+        ]);
+        input.sections[1].spec.class = Class::Volatile;
+        let first = classify(&keys, &input, None, false, &|_| None);
+        input.sections[0].result = Ok(Vec::new());
+        let reduced = classify(&keys, &input, Some(&manifest(&first)), false, &|_| {
+            Some(b"malformed".to_vec())
+        });
+        assert_eq!(table_rows(&reduced), [("a".into(), vec![])]);
+        assert!(matches!(
+            reduced.sections[1].status,
+            SectionStatus::Old { .. }
+        ));
+        assert_eq!(reduced.sections[1].change_hash, None);
+        let stored = blobs(&keys, &[&first, &reduced]);
+        let recovered = classify(&keys, &input, Some(&manifest(&reduced)), false, &|h| {
+            stored.get(h).cloned()
+        });
+        assert_eq!(recovered.sections[1], first.sections[1]);
+        assert_eq!(
+            table_rows(&recovered),
+            [("a".into(), vec![]), ("b".into(), vec!["eth1".into()])]
+        );
+        assert!(recovered.extract_errors.is_empty());
     }
 
     #[test]

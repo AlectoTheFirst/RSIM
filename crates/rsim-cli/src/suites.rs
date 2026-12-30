@@ -1,7 +1,7 @@
 //! The guardrail suites: the suite store with the suite folder, which is
 //! read and never written, and the run of a suite on a loaded twin.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -229,24 +229,78 @@ impl Suites {
     }
 }
 
-/// The claim of each assertion of a suite on a twin, in order.
+/// Validate before normalising aliases. An echo contains one protocol
+/// even if a caller supplied conflicting names and numbers.
+pub(crate) fn query(
+    topology: &str,
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(String, crate::QueryInput), QueryError> {
+    let mut args = fields.clone();
+    args.insert("topology".into(), topology.into());
+    let input = crate::args::query(&args, &[])?;
+    input.validate()?;
+    let mut echo = input.echo();
+    echo.reply = Some(input.reply.unwrap_or(true));
+    let key = serde_json::to_string(&echo).expect("query echo serializes");
+    Ok((key, input))
+}
+
+/// Evaluate each distinct path once on this snapshot. Only the derived
+/// rows survive the last use of an answer. Return errors in suite order.
 pub fn claims(topology: &str, t: &Loaded, s: &SuiteFile) -> Result<Vec<ClaimOut>, QueryError> {
-    s.assertions
-        .iter()
-        .map(|a| {
-            let args = ClaimArgs {
-                topology: topology.to_string(),
-                claim: a.claim.clone(),
-                devices: a.devices.clone(),
-                query: a.query.clone(),
-                min: a.min,
-            };
-            crate::claims::run(topology, t, &args).map_err(|mut e| {
-                e.detail = format!("suite {}, assertion {}: {}", s.name, a.name, e.detail);
-                e
-            })
-        })
-        .collect()
+    let mut groups = BTreeMap::new();
+    for (i, a) in s.assertions.iter().enumerate() {
+        // The ordinary evaluator reports invalid claims, scopes and queries
+        // at their original position, with the original error priority.
+        if a.devices.is_none()
+            && let Some(q) = &a.query
+            && claim::claim(&a.claim).is_some_and(|d| d.scopes.contains(&"query"))
+            && let Ok((key, input)) = query(topology, q)
+        {
+            groups
+                .entry(key)
+                .or_insert_with(|| (input, Vec::new()))
+                .1
+                .push(i);
+        }
+    }
+    let mut first: BTreeMap<_, _> = groups
+        .into_values()
+        .map(|(input, ids)| (ids[0], (input, ids)))
+        .collect();
+    let evaluate = |i: usize, path: Option<&crate::claims::PathScope<'_>>| {
+        let a = &s.assertions[i];
+        let args = ClaimArgs {
+            topology: topology.to_string(),
+            claim: a.claim.clone(),
+            devices: a.devices.clone(),
+            query: a.query.clone(),
+            min: a.min,
+        };
+        crate::claims::evaluate(topology, t, &args, path)
+    };
+    let mut evaluated = BTreeMap::new();
+    let mut out = Vec::with_capacity(s.assertions.len());
+    for (i, a) in s.assertions.iter().enumerate() {
+        let context = |mut e: QueryError| {
+            e.detail = format!("suite {}, assertion {}: {}", s.name, a.name, e.detail);
+            e
+        };
+        if let Some((input, ids)) = first.remove(&i) {
+            let answer = crate::service::run(&input, t).map_err(context)?;
+            let path = crate::claims::PathScope::new(t, &answer);
+            for id in ids {
+                evaluated.insert(id, evaluate(id, Some(&path)));
+            }
+        }
+        out.push(
+            evaluated
+                .remove(&i)
+                .unwrap_or_else(|| evaluate(i, None))
+                .map_err(context)?,
+        );
+    }
+    Ok(out)
 }
 
 /// The result of a suite from the claims of its assertions.
@@ -285,4 +339,125 @@ pub fn out(topology: &str, t: &Loaded, s: &SuiteFile, claims: Vec<ClaimOut>) -> 
 /// Runs a suite on a twin.
 pub fn run(topology: &str, t: &Loaded, s: &SuiteFile) -> Result<SuiteOut, QueryError> {
     Ok(out(topology, t, s, claims(topology, t, s)?))
+}
+
+#[cfg(all(test, feature = "test-fixtures"))]
+mod tests {
+    use super::*;
+    use crate::{claims::PATH_LOOKUPS, service::PATH_RUNS};
+    use serde_json::json;
+
+    fn mixed() -> SuiteFile {
+        let query = json!({
+            "source.ip":"10.1.0.10","destination.ip":"10.2.0.10",
+            "network.transport":"tcp","source.port":40000,"destination.port":22
+        });
+        let mut alias = query.clone();
+        alias.as_object_mut().unwrap().remove("network.transport");
+        alias["network.iana_number"] = json!(6);
+        alias["reply"] = json!(true);
+        let mut forward = query.clone();
+        forward["reply"] = json!(false);
+        serde_json::from_value(json!({
+            "rsim_suite": 1, "name": "mixed", "assertions": [
+                {"name":"mtu","claim":"path-mtu","query":query,"min":1500},
+                {"name":"device","claim":"link-speed-duplex","devices":["leaf1"]},
+                {"name":"peers","claim":"bgp-peers-up","query":alias},
+                {"name":"forward","claim":"reachable","query":forward},
+                {"name":"all","claim":"link-speed-duplex"},
+                {"name":"links","claim":"link-speed-duplex","query":query}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn query_groups_share_only_the_current_twin_and_keep_assertion_order() {
+        let suite = mixed();
+        let topology = "leaf-spine";
+        let mut twin = crate::model::load(topology).unwrap();
+        let (_, input) = query(topology, suite.assertions[0].query.as_ref().unwrap()).unwrap();
+        let answer = crate::service::run(&input, &twin).unwrap();
+        let mut ids = BTreeSet::new();
+        answer.visit_steps(|s| {
+            ids.insert(&s.function);
+        });
+        for (_, reply) in answer.forward_replies() {
+            if let rsim_engine::ReplyResult::Ran(r) = reply {
+                r.visit_steps(|s| {
+                    ids.insert(&s.function);
+                });
+            }
+        }
+        assert!(ids.len() < twin.function_count());
+        let link = crate::tables::twin_links(&twin)
+            .into_iter()
+            .find(|l| ids.contains(&l.function))
+            .unwrap();
+        let check = |t: &Loaded| {
+            let runs = PATH_RUNS.get();
+            let lookups = PATH_LOOKUPS.get();
+            let actual = claims(topology, t, &suite).unwrap();
+            assert_eq!(PATH_RUNS.get() - runs, 2);
+            assert_eq!(PATH_LOOKUPS.get() - lookups, ids.len());
+            for (a, got) in suite.assertions.iter().zip(&actual) {
+                let expected = crate::claims::run(
+                    topology,
+                    t,
+                    &ClaimArgs {
+                        topology: topology.into(),
+                        claim: a.claim.clone(),
+                        query: a.query.clone(),
+                        devices: a.devices.clone(),
+                        min: a.min,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(got).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            }
+            actual
+        };
+        let before = check(&twin);
+        assert!(!before[5].evidence.is_empty());
+        assert!(before[4].evidence.len() > before[5].evidence.len());
+        twin.mtu.insert(
+            (link.device.unwrap(), link.interface),
+            rsim_ingest::mtu::InterfaceMtu {
+                bytes: 1300,
+                span: rsim_core::SourceSpan::line("uplink", 9),
+                layer: true,
+            },
+        );
+        twin.identity = rsim_contract::twin::TwinJson::snapshot(2000);
+        let after = check(&twin);
+        assert_ne!(before[0].evidence, after[0].evidence);
+        assert!(
+            after[0]
+                .evidence
+                .iter()
+                .any(|e| e.provenance.iter().any(|p| p.contains("uplink")))
+        );
+        assert_eq!(before[5].evidence, after[5].evidence);
+    }
+
+    #[test]
+    fn a_later_invalid_alias_cannot_hide_an_earlier_error_or_reuse_an_answer() {
+        let twin = crate::model::load("leaf-spine").unwrap();
+        let mut suite = mixed();
+        suite.assertions[2]
+            .query
+            .as_mut()
+            .unwrap()
+            .insert("network.transport".into(), json!("udp"));
+        let error = claims("leaf-spine", &twin, &suite).unwrap_err();
+        assert!(error.detail.contains("suite mixed, assertion peers"));
+        assert!(error.detail.contains("different protocols"));
+        suite.assertions[0].devices = Some(vec!["leaf1".into()]);
+        let error = claims("leaf-spine", &twin, &suite).unwrap_err();
+        assert!(error.detail.contains("suite mixed, assertion mtu"));
+        assert!(error.detail.contains("give a query or devices"));
+    }
 }

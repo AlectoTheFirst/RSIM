@@ -100,6 +100,18 @@ pub enum ReasonCode {
     RoutingBudget,
     /// The routing calculation failed an internal consistency check.
     RoutingInternal,
+    /// The routing calculation verified a repeating sequence of states.
+    RoutingCycle,
+}
+
+impl ReasonCode {
+    /// A routing calculation failed to establish a result for this prefix.
+    pub fn is_routing_failure(self) -> bool {
+        matches!(
+            self,
+            Self::RoutingBudget | Self::RoutingInternal | Self::RoutingCycle
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

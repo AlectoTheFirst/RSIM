@@ -10,6 +10,8 @@ export interface MapView {
   x: number;
   y: number;
   zoom: number;
+  /** A fitted overview may need a smaller minimum than normal interaction. */
+  minimum?: number;
 }
 
 export const ZOOM_MIN = 0.02;
@@ -24,25 +26,35 @@ export interface Rect {
   h: number;
 }
 
-const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+const fitZoom = (layout: Pick<MapLayout, "width" | "height">, w: number, h: number) =>
+  Math.min(1, Math.max(1, w) / Math.max(1, layout.width), Math.max(1, h) / Math.max(1, layout.height));
 
 /** The view that shows the whole map in a screen of `w` by `h`, centred, at most at zoom 1. */
 export function fitView(layout: Pick<MapLayout, "width" | "height">, w: number, h: number): MapView {
-  const zoom = clampZoom(Math.min(1, w / Math.max(1, layout.width), h / Math.max(1, layout.height)));
-  return { zoom, x: layout.width / 2 - w / 2 / zoom, y: layout.height / 2 - h / 2 / zoom };
+  const zoom = fitZoom(layout, w, h);
+  return { zoom, minimum: Math.min(zoom, ZOOM_MIN), x: layout.width / 2 - w / 2 / zoom, y: layout.height / 2 - h / 2 / zoom };
+}
+
+/** Resize a fitted map as a whole. Preserve the centre of a manual view. */
+export function resizeView(v: MapView, layout: MapLayout, old: { w: number; h: number }, w: number, h: number): MapView {
+  const prior = fitView(layout, old.w, old.h);
+  const fit = fitView(layout, w, h);
+  if (v.x === prior.x && v.y === prior.y && v.zoom === prior.zoom) return fit;
+  return { ...v, minimum: Math.min(v.zoom, fit.zoom, ZOOM_MIN), x: v.x + (old.w - w) / (2 * v.zoom), y: v.y + (old.h - h) / (2 * v.zoom) };
 }
 
 /** The view that shows a rect of the map, such as a card, at the centre of the screen at the current zoom. */
 export function centreOn(v: MapView, r: Rect, w: number, h: number): MapView {
-  return { zoom: v.zoom, x: r.x + r.w / 2 - w / 2 / v.zoom, y: r.y + r.h / 2 - h / 2 / v.zoom };
+  return { ...v, x: r.x + r.w / 2 - w / 2 / v.zoom, y: r.y + r.h / 2 - h / 2 / v.zoom };
 }
 
 /** The view after a zoom by `factor` that keeps the map point under the screen point `sx`, `sy`. */
 export function zoomAt(v: MapView, factor: number, sx: number, sy: number): MapView {
-  const zoom = clampZoom(v.zoom * factor);
+  const minimum = v.minimum ?? Math.min(ZOOM_MIN, v.zoom);
+  const zoom = Math.min(ZOOM_MAX, Math.max(minimum, v.zoom * factor));
   const mx = v.x + sx / v.zoom;
   const my = v.y + sy / v.zoom;
-  return { zoom, x: mx - sx / zoom, y: my - sy / zoom };
+  return { zoom, minimum, x: mx - sx / zoom, y: my - sy / zoom };
 }
 
 /** "Zoom in" and "Zoom out": a zoom step at the centre of the screen. */
@@ -51,7 +63,7 @@ export const zoomOut = (v: MapView, w: number, h: number) => zoomAt(v, 1 / ZOOM_
 
 /** The view after a drag of the map by `dx`, `dy` screen pixels. */
 export function panBy(v: MapView, dx: number, dy: number): MapView {
-  return { zoom: v.zoom, x: v.x - dx / v.zoom, y: v.y - dy / v.zoom };
+  return { ...v, x: v.x - dx / v.zoom, y: v.y - dy / v.zoom };
 }
 
 /** The map rect that a screen of `w` by `h` shows. */
@@ -92,6 +104,8 @@ export interface MapIndex {
   rows: number;
   cards: Map<number, number[]>;
   segments: Record<Layer, Map<number, number[]>>;
+  /** Long guest links share a trunk. Index each by its endpoint once. */
+  attachments: Map<string, number[]>;
 }
 
 function cellsOf(ix: { cols: number; rows: number }, x0: number, y0: number, x1: number, y1: number, each: (k: number) => void) {
@@ -115,10 +129,18 @@ export function indexLayout(layout: MapLayout): MapIndex {
     cols: Math.max(1, Math.ceil(layout.width / CELL)),
     rows: Math.max(1, Math.ceil(layout.height / CELL)),
     cards: new Map(),
+    attachments: new Map(),
     segments: { physical: new Map(), overlay: new Map(), underlay: new Map() },
   };
   layout.cards.forEach((c, i) => cellsOf(ix, c.x, c.y, c.x + c.w, c.y + c.h, (k) => push(ix.cards, k, i)));
   layout.lines.forEach((l, i) => {
+    const endpoint = [l.pair.a, l.pair.b].find((id) => layout.card.get(id)?.node.kind === "endpoint");
+    if (endpoint) {
+      const links = ix.attachments.get(endpoint) ?? [];
+      links.push(i);
+      ix.attachments.set(endpoint, links);
+      return;
+    }
     const m = ix.segments[l.layer];
     for (let j = 2; j < l.pts.length; j += 2) cellsOf(ix, l.pts[j - 2]!, l.pts[j - 1]!, l.pts[j]!, l.pts[j + 1]!, (k) => push(m, k, i));
   });
@@ -137,13 +159,13 @@ function lineIntersects(r: Rect, line: Line): boolean {
 }
 
 /** The cards and the lines of a layer with a part inside the map rect `r`, in layout order. */
-export function cull(ix: MapIndex, r: Rect, layer: Layer): { cards: Card[]; lines: Line[] } {
+export function cull(ix: MapIndex, r: Rect, layer: Layer, marked?: ReadonlySet<string>): { cards: Card[]; lines: Line[] } {
   const { cards, lines, width, height } = ix.layout;
   // Long links cross many grid cells. For a wide view, visit each item
   // once in layout order and avoid deduplicating and sorting the hits.
   const w = Math.min(width, r.x + r.w) - Math.max(0, r.x);
   const h = Math.min(height, r.y + r.h) - Math.max(0, r.y);
-  if (w > 0 && h > 0 && w * h >= width * height / 8) {
+  if (w > 0 && h > 0 && w * h >= width * height / 8 && (!marked || !ix.attachments.size || (w === width && h === height))) {
     return {
       cards: cards.filter((c) => intersects(r, c.x, c.y, c.x + c.w, c.y + c.h)),
       lines: lines.filter((l) => l.layer === layer && lineIntersects(r, l)),
@@ -166,6 +188,27 @@ export function cull(ix: MapIndex, r: Rect, layer: Layer): { cards: Card[]; line
       if (lineIntersects(r, lines[i]!)) lineIds.push(i);
     }
   });
+  // For a drawing, retain visible endpoints and traced links. Geometric
+  // queries without a drawing filter still include all crossing segments.
+  const include = (i: number) => {
+    const l = lines[i]!;
+    if (l.layer === layer && !seenLines.has(i) && lineIntersects(r, l)) {
+      seenLines.add(i);
+      lineIds.push(i);
+    }
+  };
+  if (ix.attachments.size) {
+    if (marked) {
+      for (const i of cardIds) ix.attachments.get(cards[i]!.id)?.forEach(include);
+      for (const key of marked) {
+        const line = ix.layout.line.get(key);
+        if (!line) continue;
+        for (const id of [line.pair.a, line.pair.b]) ix.attachments.get(id)?.forEach(include);
+      }
+    } else {
+      for (const links of ix.attachments.values()) links.forEach(include);
+    }
+  }
   cardIds.sort((a, b) => a - b);
   lineIds.sort((a, b) => a - b);
   return { cards: cardIds.map((i) => cards[i]!), lines: lineIds.map((i) => lines[i]!) };

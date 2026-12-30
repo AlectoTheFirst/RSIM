@@ -171,6 +171,70 @@ fn a_command_in_the_palette_fills_the_form() {
 }
 
 #[test]
+fn editing_keeps_the_typed_request_and_both_directions_of_the_trace() {
+    let (mut a, api) = started_trace(false);
+    for mode in ["path", "set"] {
+        for fields in [
+            "--network.transport tcp --source.port 40000 --destination.port 22",
+            "--network.transport tcp --tcp_flags 0 --reply_tcp_flags 0",
+            "--network.transport tcp --tcp_flags ack,syn --reply_tcp_flags rst",
+            "--network.iana_number 6 --tcp_flags syn --reply_tcp_flags rst",
+            "--network.transport tcp --network.vlan.id 21 --l2_priority 4 --network.vlan.tpid 34984 --network.inner.vlan.id 13 --inner_l2_priority 0 --network.inner.vlan.tpid 33024",
+            "--network.transport icmpv6 --icmp_type 128 --icmp_code 0",
+        ] {
+            let addresses = if fields.contains("icmpv6") {
+                "--source.ip 2001:db8::1 --destination.ip 2001:db8::2"
+            } else {
+                "--source.ip 10.1.0.10 --destination.ip 10.2.0.10"
+            };
+            let text = format!("{mode} {addresses} {fields}");
+            command(&mut a, &api, &text);
+            assert_eq!(a.error, None, "{text}");
+            let before = a.query.as_ref().unwrap();
+            let qid = before.qid.clone();
+            let mut original = before.body.clone();
+            let answer = before.answer.clone().unwrap();
+            assert!(answer.full);
+            if fields.contains("--destination.port") {
+                assert!(!answer.replies.is_empty());
+                assert!(!original.contains_key("tcp_flags"));
+                assert!(!original.contains_key("reply_tcp_flags"));
+            }
+            if fields.contains("--reply_tcp_flags 0") {
+                assert_eq!(original["reply_tcp_flags"], serde_json::json!([]));
+                assert_eq!(
+                    original["tcp_flags"],
+                    if mode == "set" {
+                        serde_json::json!("0")
+                    } else {
+                        serde_json::json!([])
+                    }
+                );
+            }
+            let generation = a.recent[0].generation;
+            press_run(&mut a, &api, KeyCode::Char('e'));
+            press_run(&mut a, &api, KeyCode::Enter);
+            assert!(a.recent[0].generation > generation, "{text}");
+            let after = a.query.as_ref().unwrap();
+            assert_eq!(after.body, original, "{text}");
+            assert_eq!(after.qid, qid);
+            assert_eq!(after.answer.as_ref(), Some(&answer), "{text}");
+            press_run(&mut a, &api, KeyCode::Char('e'));
+            a.form.item = Item::Field(FIELDS.iter().position(|f| f.key == "dscp").unwrap());
+            typed(&mut a, &api, "7");
+            press_run(&mut a, &api, KeyCode::Enter);
+            original.insert(
+                "dscp".into(),
+                if mode == "set" { "7".into() } else { 7.into() },
+            );
+            assert_eq!(a.query.as_ref().unwrap().body, original, "{text}");
+            assert_eq!(a.error, None, "{text}");
+            a.form.item = Item::Field(0);
+        }
+    }
+}
+
+#[test]
 fn a_set_query_runs_from_the_form() {
     let (mut a, api) = started_trace(false);
     press_run(&mut a, &api, KeyCode::BackTab);

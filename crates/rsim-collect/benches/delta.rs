@@ -1,21 +1,19 @@
+//! Set `RSIM_ROUTING_PHASES=1` for the split of WAN timing with delta-routing.
 //! Set `RSIM_DELTA_MODELS=1` to compare retained model allocations with
 //! request cache charges on a fresh and a prepared scenario base.
 //! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
 //! `RSIM_DELTA_DEMO` selects a separately checked out demo fixture.
-//! `RSIM_DELTA_COUNT=0` disables the WAN allocator counters for timing.
-//!
-//! The build of a scenario twin on the demo store: the full build against
-//! the build on a held base. The first part gives the median time of 5 runs
-//! of each build, with no count of the heap. The second part gives, for 1
-//! run of each build, the peak heap above the heap before the build and the
-//! heap bytes that the result holds after the build. A counting allocator
-//! measures the heap. The bytes of a twin on a held base do not count the
-//! functions of the base. A line after each build on the held base gives
-//! the devices that take the final lowering of the base and the OSPF builds
-//! that take the build of the base.
+//! Use `RSIM_DELTA_COUNT=1` for the heap pass in a separate process.
+//! The default timing pass reports all five samples in execution order.
+//! A held build excludes the functions already owned by the base.
 
 #[path = "support/heap.rs"]
 mod heap;
+#[cfg(feature = "delta-metrics")]
+#[path = "../../rsim-test-support/benches/support/routing_phases.rs"]
+mod phases;
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
 
 use heap::{COUNT, LIVE, PEAK};
 use std::path::Path;
@@ -30,19 +28,35 @@ use rsim_store::{Keys, Snapshot, Store};
 /// The runs of each build in the time part.
 const RUNS: usize = 5;
 
-/// The median time of [`RUNS`] runs of `make`, in milliseconds.
-fn time<T>(make: impl Fn() -> T) -> f64 {
-    let mut times: Vec<f64> = (0..RUNS)
-        .map(|_| {
-            let started = Instant::now();
-            let value = make();
-            let ms = started.elapsed().as_secs_f64() * 1000.0;
-            drop(value);
-            ms
-        })
-        .collect();
-    times.sort_by(f64::total_cmp);
-    times[RUNS / 2]
+#[cfg(feature = "delta-metrics")]
+fn drain() {
+    drop(rsim_routing::bgp::converge::search_metrics::take());
+    rsim_routing::bgp::converge::domain_metrics::take();
+    #[cfg(feature = "delta-routing")]
+    let _ = rsim_ingest::routing_metrics::take();
+}
+
+#[cfg(not(feature = "delta-metrics"))]
+fn drain() {}
+
+fn timed<T>(make: impl FnOnce() -> T) -> f64 {
+    drain();
+    let started = Instant::now();
+    let value = make();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    drop(value);
+    drain();
+    ms
+}
+
+fn report_time(label: &str, mut samples: Vec<f64>) {
+    println!("{label} samples_ms={samples:?}");
+    samples.sort_by(f64::total_cmp);
+    println!("{label} median_ms={}", samples[RUNS / 2]);
+}
+
+fn time<T>(label: &str, make: impl Fn() -> T) {
+    report_time(label, (0..RUNS).map(|_| timed(&make)).collect());
 }
 
 /// The peak heap of a build above the heap before it, and the heap that
@@ -54,11 +68,14 @@ struct Heap {
 
 /// Runs `make` and gives its value with its heap.
 fn heap<T>(make: impl FnOnce() -> T) -> (T, Heap) {
+    drain();
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let value = make();
+    let peak = PEAK.load(Ordering::Relaxed) - before;
+    drain();
     let heap = Heap {
-        peak: PEAK.load(Ordering::Relaxed) - before,
+        peak,
         held: LIVE.load(Ordering::Relaxed) - before,
     };
     (value, heap)
@@ -68,9 +85,9 @@ fn mib(b: isize) -> f64 {
     b as f64 / (1024.0 * 1024.0)
 }
 
-fn row(name: &str, ms: f64, h: &Heap, note: &str) {
+fn row(name: &str, h: &Heap, note: &str) {
     println!(
-        "{name:<32} {ms:>7.0} ms  peak {:>6.2} MiB  held {:>6.2} MiB  {note}",
+        "{name:<32} peak {:>6.2} MiB  held {:>6.2} MiB  {note}",
         mib(h.peak),
         mib(h.held)
     );
@@ -92,13 +109,15 @@ fn full(store: &Store, snap: &Snapshot, layer: &Layer) -> Twin {
 }
 
 fn main() {
-    // `cargo bench` passes `--bench`; there are no options to parse.
+    let models = std::env::var_os("RSIM_DELTA_MODELS").is_some();
+    let counting = models || std::env::var("RSIM_DELTA_COUNT").as_deref() == Ok("1");
+    run::report("delta", counting, cfg!(feature = "delta-metrics"));
     let demo = std::env::var_os("RSIM_DELTA_DEMO")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/enterprise"));
     let started = Instant::now();
     let tmp = tempfile::tempdir().expect("a temporary folder");
-    if std::env::var_os("RSIM_DELTA_MODELS").is_some() {
+    if models {
         measure_models(tmp.path(), &demo);
         return;
     }
@@ -123,7 +142,7 @@ fn main() {
             snap.manifest.cycle,
             snap.devices.len()
         );
-        wan(&store, &snap);
+        wan(&store, &snap, counting);
         return;
     }
     let snapshot = || {
@@ -185,75 +204,54 @@ fn main() {
     println!("first scenario base preparation {preparation:?}");
     drop((base, twin, once, ready));
 
-    // The times, with no count of the heap.
-    let snapshot_ms = time(snapshot);
-    let prepared_ms = time(prepared);
-    let twin = snapshot();
-    let base_ms = time(|| estate::base(&store, &snap, &twin).expect("the base builds"));
-    let base = estate::base(&store, &snap, &twin).expect("the base builds");
-    let times: Vec<(f64, f64)> = cases
-        .iter()
-        .map(|(_, layer)| {
+    if !counting {
+        time("snapshot", snapshot);
+        time("prepared", prepared);
+        let twin = snapshot();
+        time("base", || estate::base(&store, &snap, &twin).unwrap());
+        let base = estate::base(&store, &snap, &twin).unwrap();
+        for (name, layer) in &cases {
             let mut samples = [Vec::with_capacity(RUNS), Vec::with_capacity(RUNS)];
             for i in 0..RUNS {
                 for arm in [i % 2, 1 - i % 2] {
-                    let start = Instant::now();
-                    let value = if arm == 0 {
-                        full(&store, &snap, layer)
-                    } else {
-                        on(&base, &twin, layer)
-                    };
-                    samples[arm].push(start.elapsed().as_secs_f64() * 1000.0);
-                    drop(value);
+                    samples[arm].push(timed(|| {
+                        if arm == 0 {
+                            full(&store, &snap, layer)
+                        } else {
+                            on(&base, &twin, layer)
+                        }
+                    }));
                 }
             }
-            for arm in &mut samples {
-                arm.sort_by(f64::total_cmp);
-            }
-            (samples[0][RUNS / 2], samples[1][RUNS / 2])
-        })
-        .collect();
-    drop(base);
-    drop(twin);
-
-    // The heap of 1 run of each build.
+            let [full, held] = samples;
+            report_time(&format!("{name} full"), full);
+            report_time(&format!("{name} held"), held);
+        }
+        return;
+    }
     COUNT.store(true, Ordering::Relaxed);
-    println!(
-        "scenario build on the demo store: median time of {RUNS} runs, heap of 1 run counted by the global allocator"
-    );
     let (twin, h) = heap(snapshot);
     let note = format!(
         "{} devices, {} functions",
         twin.device_count(),
         twin.function_count()
     );
-    row("snapshot twin", snapshot_ms, &h, &note);
+    row("snapshot twin", &h, &note);
     let (ready, h) = heap(prepared);
-    row(
-        "snapshot plus prepared base",
-        prepared_ms,
-        &h,
-        "single pass",
-    );
+    row("snapshot plus prepared base", &h, "single pass");
     drop(ready);
     let (base, h) = heap(|| estate::base(&store, &snap, &twin).expect("the base builds"));
-    row("base of the scenarios", base_ms, &h, "");
-    for ((name, layer), (full_ms, on_ms)) in cases.iter().zip(times) {
+    row("base of the scenarios", &h, "");
+    for (name, layer) in &cases {
         println!("{name}");
         let (t, h) = heap(|| full(&store, &snap, layer));
         let new = t.not_shared_with(&twin).len();
-        row(
-            "  full build",
-            full_ms,
-            &h,
-            &format!("{new} functions not shared"),
-        );
+        row("  full build", &h, &format!("{new} functions not shared"));
         drop(t);
         let (t, h) = heap(|| on(&base, &twin, layer));
         let new = t.not_shared_with(&twin).len();
         row(
             "  build on the held base",
-            on_ms,
             &h,
             &format!("{new} functions not shared"),
         );
@@ -317,40 +315,47 @@ fn wan_preflight(store: &Store, snap: &Snapshot, layers: &[Layer]) {
                 .all(|b| b.verdict.kind() == rsim_core::VerdictKind::Deliver)
         );
     }
-    #[cfg(feature = "delta-metrics")]
-    {
-        drop(rsim_routing::bgp::converge::search_metrics::take());
-        #[cfg(feature = "delta-routing")]
-        let _ = rsim_ingest::routing_metrics::take();
-    }
+    drain();
 }
 
-/// Keep the same phase order as the WAN integration control. Structural
-/// equality by itself gives no evidence that the final routes converged.
-fn wan(store: &Store, snap: &Snapshot) {
+/// Keep the same phase order as the WAN integration control.
+fn wan(store: &Store, snap: &Snapshot, counting: bool) {
     fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
+        drain();
+        #[cfg(feature = "delta-metrics")]
+        phases::begin(COUNT.load(Ordering::Relaxed));
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
         let start = Instant::now();
-        let (value, memory) = heap(run);
-        println!(
-            "{name} {:?}, peak {} B, held {} B",
-            start.elapsed(),
-            memory.peak,
-            memory.held
-        );
+        let value = run();
+        let elapsed = start.elapsed();
+        let peak = PEAK.load(Ordering::Relaxed) - before;
         #[cfg(feature = "delta-routing")]
         println!(
             "{name} routing work {:?}",
             rsim_ingest::routing_metrics::take()
         );
         #[cfg(feature = "delta-metrics")]
-        for counters in rsim_routing::bgp::converge::search_metrics::take() {
-            println!("{name} {counters:?}");
+        {
+            phases::finish(name);
+            for counters in rsim_routing::bgp::converge::search_metrics::take() {
+                println!("{name} {counters:?}");
+            }
+            println!(
+                "{name} domain budgets {:?}",
+                rsim_routing::bgp::converge::domain_metrics::take()
+            );
+        }
+        if COUNT.load(Ordering::Relaxed) {
+            let held = LIVE.load(Ordering::Relaxed) - before;
+            println!("{name} peak {peak} B, held {held} B");
+        } else {
+            println!("{name} {elapsed:?}");
         }
         value
     }
     let layers = [Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
     wan_preflight(store, snap, &layers);
-    let counting = std::env::var("RSIM_DELTA_COUNT").as_deref() != Ok("0");
     println!("allocator counters enabled {counting}");
     COUNT.store(counting, Ordering::Relaxed);
     let builder = phase("base", || estate::build(store, snap).unwrap().builder);
@@ -445,6 +450,11 @@ fn measure_models(dir: &Path, demo: &Path) {
         let (one, s) = heap(|| load_on(&base, folder, std::slice::from_ref(&edit), None).unwrap());
         let (two, t) = heap(|| load_on(&base, folder, std::slice::from_ref(&acl), None).unwrap());
         COUNT.store(false, Ordering::Relaxed);
+        println!(
+            "prepared {prepared} parent_charge {} B total_retained {} B",
+            base.preparation_bytes(),
+            b.held + s.held + t.held
+        );
         for (name, twin, h) in [("base", &base, b), ("port", &one, s), ("ACL", &two, t)] {
             println!(
                 "prepared {prepared} {name} {} functions peak {} B retained {} B charge {} B",

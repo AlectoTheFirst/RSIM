@@ -1570,7 +1570,7 @@ impl NetFunction for TestFlood {
         let split = input.split(&dns);
         let copy = |index: u32| FloodCopy {
             flood: self.meta.id.clone(),
-            key: String::new(),
+            key: "".into(),
             port: PortId::new(format!("p{index}")),
             index,
             count: 2,
@@ -2465,7 +2465,7 @@ fn walk_twins() -> Vec<(&'static Twin, DeviceId, InterfaceId)> {
 
 /// The verdict of each delivered branch of `a` that holds the original
 /// request `orig`, with the summaries and the verdicts of the reply of
-/// `orig` on that branch, in sorted order. The sets are copied to `arena`.
+/// `orig` on that branch, in traversal order. The sets are copied to `arena`.
 fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
     let one = PacketSet::single(arena, orig);
     let mut out = Vec::new();
@@ -2488,17 +2488,17 @@ fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
                     .filter(|p| of(&p.packets))
                     .map(|p| format!("{:?}", p.summary))
                     .collect();
-                let verdicts: BTreeSet<String> = x
+                let verdicts: Vec<_> = x
                     .branches()
                     .filter(|rb| of(rb.packets))
-                    .map(|rb| format!("{:?}", rb.verdict))
+                    .map(|rb| (rb.verdict, x.runs[rb.run].return_target(rb.end)))
                     .collect();
                 format!("{parts:?} {verdicts:?}")
             }
         };
         out.push(format!("{:?} reply {reply}", b.verdict));
     }
-    out.sort();
+    assert_eq!(arena.fault(), None);
     out
 }
 
@@ -2740,20 +2740,169 @@ fn project(a: &Answer, input: &PacketSet, forward: &PacketSet) -> ProjectedAnswe
             .map(|s| (s.alternative.clone(), s.flood_copy.clone()))
             .collect::<Vec<_>>()
     };
-    paths.sort_by_key(identity);
     assert!(!paths.is_empty());
-    for adjacent in paths.windows(2) {
-        assert_ne!(
-            identity(&adjacent[0]),
-            identity(&adjacent[1]),
-            "duplicate packet in a copy"
-        );
+    let mut copies = BTreeSet::new();
+    for path in &paths {
+        assert!(copies.insert(identity(path)), "duplicate packet in a copy");
     }
     assert_eq!(input.arena().fault(), None);
     ProjectedAnswer {
         input: select(&a.input),
         parts,
         paths,
+    }
+}
+
+fn concrete_packet(mut h: Header) -> Header {
+    h.src_mac = FieldValue::Known(rsim_core::Mac([0, 0, 0x5e, 0, 0x53, 1]));
+    h.dst_mac = FieldValue::Known(rsim_core::Mac([0, 0, 0x5e, 0, 0x53, 2]));
+    h.apply_defaults();
+    h
+}
+
+fn finite_paths(case: usize, first_port: u16, service: bool) {
+    use super::determinism::normalized;
+    static EDGE: OnceLock<Twin> = OnceLock::new();
+    static FLOOD: OnceLock<Twin> = OnceLock::new();
+    let (twin, ingress, request): (&Twin, _, fn(u16, bool) -> Header) = match case {
+        0 => (mini_twin(), None, |port, allowed| {
+            udp(
+                "172.31.10.20",
+                port,
+                "10.20.0.53",
+                if allowed { 53 } else { 54 },
+            )
+        }),
+        1 => (ecmp_twin(), None, |port, allowed| {
+            tcp(
+                "10.1.0.10",
+                port,
+                "10.4.0.10",
+                if allowed { 80 } else { 22 },
+            )
+        }),
+        2 => (
+            EDGE.get_or_init(|| edge_dnat(EdgeOpts::default()).build().unwrap()),
+            None,
+            |port, allowed| {
+                tcp(
+                    "198.51.100.7",
+                    port,
+                    "203.0.113.10",
+                    if allowed { 443 } else { 80 },
+                )
+            },
+        ),
+        3 => (
+            FLOOD.get_or_init(flood_twin),
+            Some(("sw", "p9")),
+            |port, allowed| udp("10.0.0.1", port, "10.0.0.2", if allowed { 53 } else { 80 }),
+        ),
+        _ => unreachable!(),
+    };
+    let ingress = |q: Query| match ingress {
+        Some((d, i)) => q.with_ingress(d, i),
+        None => q,
+    };
+    let arena = SetArena::standalone();
+    let reference = Executor::with_options(
+        twin,
+        ExecOptions {
+            check_contract: true,
+            sweep: Sweep::Off,
+            ..Default::default()
+        },
+    );
+    let members = [true, service]
+        .into_iter()
+        .enumerate()
+        .map(|(i, allowed)| {
+            let h = concrete_packet(request(first_port + i as u16, allowed));
+            let q = ingress(Query::path(twin, &h));
+            let one = q.packets.copy_to(&arena);
+            let path = normalized(&reference.run(&q).unwrap(), &arena);
+            let expected = project(&path, &one, &one);
+            (h, one, expected)
+        })
+        .collect::<Vec<_>>();
+    for reuse in [false, true] {
+        let ex = Executor::with_options(
+            twin,
+            ExecOptions {
+                check_contract: true,
+                sweep: Sweep::EachStep { reuse },
+                ..Default::default()
+            },
+        );
+        let query_arena = twin.arena(None);
+        let all = members
+            .iter()
+            .map(|(h, _, _)| PacketSet::single(&query_arena, h))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let set = normalized(&ex.run(&ingress(Query::set(all))).unwrap(), &arena);
+        assert_eq!(set.input, members[0].1.union(&members[1].1));
+        for (h, one, expected) in &members {
+            assert_eq!(
+                &project(&set, one, one),
+                expected,
+                "reuse {reuse}, input {h:?}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn every_generated_packet_keeps_its_ordered_paths_and_replies(
+        case in 0..4usize,
+        first_port in 1024..u16::MAX,
+        service in any::<bool>(),
+    ) {
+        finite_paths(case, first_port, service);
+    }
+}
+
+#[test]
+fn projection_detects_a_missing_nonwitness_or_equivalent_flood_copy() {
+    use super::determinism::normalized;
+    let twin = flood_twin();
+    let arena = twin.arena(None);
+    let packet = |port| {
+        PacketSet::single(
+            &arena,
+            &concrete_packet(udp("10.0.0.1", port, "10.0.0.2", 80)),
+        )
+    };
+    let both = packet(40000).union(&packet(40001));
+    let q = Query::set(both.clone()).with_ingress("sw", "p9");
+    let answer = normalized(&Executor::new(&twin).run(&q).unwrap(), &arena);
+    let witness = both.witness().unwrap();
+    let keep = PacketSet::single(&arena, &witness.original);
+    let other = both.difference(&keep);
+    let expected = project(&answer, &other, &other);
+    assert_eq!(expected.paths.len(), 2);
+    assert_eq!(expected.paths[0].verdict, expected.paths[1].verdict);
+    for remove_copy in [false, true] {
+        let mut changed = answer.clone();
+        let RunBody::Walked(nodes) = &mut changed.runs[0].body else {
+            panic!()
+        };
+        let copies = &mut nodes.last_mut().unwrap().edges;
+        if remove_copy {
+            copies.pop().unwrap();
+        } else {
+            copies[1].step.output = keep.clone();
+            assert_eq!(copies[1].step.output.witness(), Some(witness.clone()));
+            assert_eq!(
+                project(&changed, &keep, &keep),
+                project(&answer, &keep, &keep)
+            );
+        }
+        assert_eq!(answer.summary, changed.summary);
+        assert_ne!(project(&changed, &other, &other), expected);
     }
 }
 

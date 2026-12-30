@@ -62,6 +62,8 @@ The Paths panel numbers the four forward paths from 1 to 4. Each has four possib
 
 The Trace form uses [connection defaults](/RSIM/rsim/cli/#query-flags-and-semantics). Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` to vary unspecified fields. A path still assumes an unfragmented packet unless given another fragment state. A set can include first and later fragments.
 
+Press `e` to edit the last trace. Editing a field keeps the other command options, including TCP reply flags, VLAN priorities and inner tags. To request a TCP header with no flags, use `--tcp_flags 0` or `--reply_tcp_flags 0`. Omitting either option leaves its value to the query defaults. Edit the command in the palette to change options outside the form.
+
 An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
 
 For an unknown outcome, open the deciding step to inspect its code, reason and available source lines. A `routing_budget` code identifies [a calculation limit](/RSIM/rsim/assumptions/). Check the other paths for decisions that the limit did not affect.
@@ -77,6 +79,8 @@ For an unknown outcome, open the deciding step to inspect its code, reason and a
 | Changes | Compare rows, queries and claims with the previous snapshot. |
 
 Topology lists incomplete reads on the map or the selected device. A row count shows how much the client received. If a request fails, the message identifies the missing data. Select the device again to retry its details.
+
+External tunnel peers appear on the path. Only devices in the twin contribute physical neighbours. When the neighbourhood exceeds the map limit, the client shows the paths alone if they fit.
 
 When a set query lists Forwarding groups, select a group and press Enter to open Group paths. Select a path and press Enter to inspect its hops. Press Esc to return to the paths and Esc again to return to the group list.
 

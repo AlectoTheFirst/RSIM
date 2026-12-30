@@ -77,6 +77,35 @@ pub struct Fib {
     guard_index: OnceLock<TriePrefixTable<bool>>,
 }
 
+/// One route borrowed from a FIB. The kind includes the original protocol
+/// even if several protocols share the forwarding group.
+#[derive(Clone, Copy)]
+pub struct RouteRef<'a> {
+    pub prefix: Prefix,
+    pub kind: RouteKind,
+    pub group: &'a NextHopGroup,
+    table: &'a Fib,
+    id: u32,
+}
+
+impl RouteRef<'_> {
+    /// Expand the compact first span and preserve the order of the rest.
+    pub fn spans(&self) -> impl Iterator<Item = SourceSpan> + '_ {
+        let span = self.table.entries[self.id as usize].span;
+        (span.file != NONE)
+            .then(|| self.table.first_span(span))
+            .into_iter()
+            .chain(
+                self.table
+                    .extra_spans
+                    .get(&self.id)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+    }
+}
+
 impl PartialEq for Fib {
     /// The equality of the routes and of their order of insertion. The
     /// summary is not compared.
@@ -295,6 +324,51 @@ impl Fib {
         self.trie.is_empty()
     }
 
+    /// Walk prefixes in numeric order without sorting the whole table or
+    /// expanding any routes. Visiting an entry before its zero child puts
+    /// the shorter prefix first when the two network addresses coincide.
+    pub fn prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.walk().map(|(prefix, _)| prefix)
+    }
+
+    fn walk(&self) -> impl Iterator<Item = (Prefix, u32)> + '_ {
+        let mut stack: Vec<_> = [true, false]
+            .into_iter()
+            .filter_map(|ipv6| self.trie.walk_root(ipv6))
+            .collect();
+        std::iter::from_fn(move || {
+            loop {
+                let node = self.trie.walk_node(stack.pop()?);
+                stack.extend(node.children.into_iter().rev().flatten());
+                if let Some((id, p, _)) = node.entry {
+                    return Some((p, id as u32));
+                }
+            }
+        })
+    }
+
+    fn borrowed(&self, prefix: Prefix, id: u32) -> RouteRef<'_> {
+        let (kind, group) = self.forwarding(id);
+        RouteRef {
+            prefix,
+            kind,
+            group,
+            table: self,
+            id,
+        }
+    }
+
+    /// The exact route, without copying its forwarding group or spans.
+    pub fn get_ref(&self, prefix: &Prefix) -> Option<RouteRef<'_>> {
+        let id = self.trie.index_of(prefix)?;
+        Some(self.borrowed(*prefix, id as u32))
+    }
+
+    /// Borrow each route in prefix order using only the trie walk stack.
+    pub fn ordered(&self) -> impl Iterator<Item = RouteRef<'_>> {
+        self.walk().map(|(prefix, id)| self.borrowed(prefix, id))
+    }
+
     /// The next-hop groups, in the order of their first use.
     pub fn groups(&self) -> &[NextHopGroup] {
         &self.groups
@@ -311,6 +385,21 @@ impl Fib {
             .enumerate()
             .filter_map(|(i, g)| used[i].then_some(g))
             .collect()
+    }
+
+    /// Whether a current route mentions a source file with this prefix.
+    /// Interned files can outlive a replaced route. A match in the file
+    /// list must still be used by a live entry.
+    pub fn has_source_prefix(&self, prefix: &str) -> bool {
+        (self.files.iter().any(|f| f.starts_with(prefix))
+            && self.entries.iter().any(|e| {
+                e.span.file != NONE && self.files[e.span.file as usize].starts_with(prefix)
+            }))
+            || self
+                .extra_spans
+                .values()
+                .flatten()
+                .any(|s| s.file.starts_with(prefix))
     }
 
     /// Calls `f` with the provenance of each route.
@@ -808,6 +897,31 @@ mod tests {
         )
     }
 
+    #[test]
+    fn prefix_walk_matches_sorted_entries_in_both_families() {
+        let mut f = Fib::new();
+        assert_eq!(f.prefixes().next(), None);
+        for raw in [
+            "2001:db8::1/128",
+            "192.0.2.0/25",
+            "::/0",
+            "2001:db8::/32",
+            "0.0.0.0/0",
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "192.0.2.0/25",
+            "::/64",
+            "192.0.2.0/32",
+            "198.51.100.10/32",
+        ] {
+            f.insert(raw.parse().unwrap(), route("out"));
+            assert_eq!(
+                f.prefixes().collect::<Vec<_>>(),
+                f.entries().into_iter().map(|(p, _)| p).collect::<Vec<_>>()
+            );
+        }
+    }
+
     fn set(dst: &str) -> PacketSet {
         let spec = SetSpec {
             src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
@@ -1038,6 +1152,26 @@ mod tests {
         assert_eq!(f.spare_capacity(), 0);
         assert_eq!(f.entries(), before);
         assert_eq!(f.len(), 1024);
+    }
+
+    #[test]
+    fn source_search_uses_current_spans_including_secondary_evidence() {
+        let mut table = Fib::new();
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        let base = SourceSpan::line("snapshot", 1);
+        let layer = SourceSpan::line("layer edited", 1);
+        for (spans, expected) in [
+            (vec![layer.clone()], true),
+            (vec![base.clone()], false),
+            (vec![base, layer], true),
+            (vec![], false),
+        ] {
+            table.insert(prefix, Route::new(RouteKind::Null, vec![], spans));
+            let mut found = false;
+            table.each_span(&mut |s| found |= s.file.starts_with("layer "));
+            assert_eq!(found, expected);
+            assert_eq!(table.has_source_prefix("layer "), expected);
+        }
     }
 
     #[test]

@@ -184,9 +184,21 @@ fn branch_cells(s: &BranchSide, first: Option<usize>, reply: String) -> Vec<Valu
 /// The texts of the change of a reply on the twin and on the compared
 /// twin.
 fn reply_texts(r: Option<&ReplyChange>) -> (String, String) {
-    let ran = |b: bool| if b { "ran" } else { "not run" }.to_string();
+    let status = |ran: bool, why: &Option<String>| {
+        if ran {
+            "ran".to_string()
+        } else {
+            why.as_deref().unwrap_or("not run").to_string()
+        }
+    };
     match r {
-        Some(r) if r.ran != r.before_ran => (ran(r.ran), ran(r.before_ran)),
+        Some(r) if r.ran != r.before_ran || r.before_not_run_reason != r.not_run_reason => (
+            status(r.ran, &r.not_run_reason),
+            status(r.before_ran, &r.before_not_run_reason),
+        ),
+        Some(r) if r.diff.as_ref().is_some_and(|d| d.ingress_changed) => {
+            ("ingress changed".into(), String::new())
+        }
         Some(r)
             if r.diff.as_ref().is_some_and(|d| {
                 d.counts != DiffCounts::default()
@@ -203,6 +215,9 @@ fn reply_texts(r: Option<&ReplyChange>) -> (String, String) {
 
 fn query_read(o: QueryDiffOut) -> Read {
     let mut notice = String::new();
+    if o.diff.ingress_changed {
+        notice.push_str("Ingress changed  ");
+    }
     // A cut or empty branch list can hide a change to the overall outcome.
     if (o.diff.branches.is_empty() || !o.diff.incomplete.is_empty())
         && (!o.diff.added_parts.is_empty() || !o.diff.removed_parts.is_empty())
@@ -515,6 +530,25 @@ mod tests {
     use rsim_contract::twin::TwinJson;
 
     #[test]
+    fn a_changed_reply_cause_is_visible_in_both_cells() {
+        let change = ReplyChange {
+            ran: false,
+            before_ran: false,
+            before_not_run_reason: Some("no reply ingress".into()),
+            not_run_reason: Some("reply over the node budget 1".into()),
+            diff: None,
+        };
+        assert_eq!(
+            reply_texts(Some(&change)),
+            (
+                "reply over the node budget 1".into(),
+                "no reply ingress".into()
+            )
+        );
+        assert_eq!(reply_texts(None), (String::new(), String::new()));
+    }
+
+    #[test]
     fn an_empty_branch_diff_does_not_hide_summary_changes_or_cuts() {
         let mut query = QueryDiffOut {
             rsim_json: 2,
@@ -524,6 +558,7 @@ mod tests {
             against: TwinJson::snapshot(1000),
             qid: "q".into(),
             diff: AnswerDiff {
+                ingress_changed: false,
                 added_parts: vec![],
                 removed_parts: vec![],
                 counts: DiffCounts::default(),
@@ -532,6 +567,9 @@ mod tests {
             },
         };
         assert!(query_read(query.clone()).notice.is_empty());
+        query.diff.ingress_changed = true;
+        assert!(query_read(query.clone()).notice.contains("Ingress changed"));
+        query.diff.ingress_changed = false;
         query.diff.incomplete.push("after replies".into());
         assert!(
             query_read(query.clone())

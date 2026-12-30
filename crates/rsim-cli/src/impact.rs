@@ -18,6 +18,7 @@ use rsim_ingest::scenario::{
     BGP_NOT_COMPUTED, GUARD_MISMATCH, NOT_RECOMPUTED, STP_AFTER_LINK_DOWN,
     STP_AFTER_TOPOLOGY_CHANGE,
 };
+#[cfg(test)]
 use serde_json::json;
 
 use crate::error::{ErrorCode, QueryError};
@@ -128,6 +129,8 @@ pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> 
         Some(cause("routing_budget"))
     } else if code == Some(ReasonCode::RoutingInternal) {
         Some(cause("routing_internal"))
+    } else if code == Some(ReasonCode::RoutingCycle) {
+        Some(cause("convergence"))
     } else if text.contains(GUARD_MISMATCH) {
         Some(cause("U15"))
     } else if text.contains(BGP_NOT_COMPUTED) {
@@ -190,7 +193,7 @@ fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
         && a.selection == b.selection
         && a.discard == b.discard
-        && a.unknown.as_ref().map(|(_, text)| text) == b.unknown.as_ref().map(|(_, text)| text)
+        && a.unknown == b.unknown
         && a.next_hops
             .iter()
             .map(|h| (h.gateway, &h.interface))
@@ -261,14 +264,28 @@ fn changed_devices(t: &Loaded, against: &Loaded, out: &mut BTreeSet<String>) {
 }
 
 /// The devices of a twin with a function that has a span of a layer.
-fn layer_devices(t: &Loaded, out: &mut BTreeSet<String>) {
+fn layer_devices(t: &Loaded, out: &mut BTreeSet<String>, shared: bool) {
     for f in t.functions() {
         let Some(d) = f.device() else { continue };
         if out.contains(d.as_str()) {
             continue;
         }
-        let mut hit = false;
-        f.each_span(&mut |s| hit |= s.file.starts_with(LAYER_FILE));
+        let any: &dyn Any = f.as_ref();
+        let hit = if shared && let Some(lookup) = any.downcast_ref::<RouteLookup>() {
+            lookup
+                .meta
+                .provenance
+                .iter()
+                .any(|s| s.file.starts_with(LAYER_FILE))
+                || lookup
+                    .tables
+                    .values()
+                    .any(|table| table.has_source_prefix(LAYER_FILE))
+        } else {
+            let mut found = false;
+            f.each_span(&mut |s| found |= s.file.starts_with(LAYER_FILE));
+            found
+        };
         if hit {
             out.insert(d.to_string());
         }
@@ -301,6 +318,17 @@ pub fn report(
     suites: &[SuiteFile],
     limit: Option<usize>,
 ) -> Result<ImpactOut, QueryError> {
+    compare(topology, t, against, suites, limit, true)
+}
+
+fn compare(
+    topology: &str,
+    t: &Loaded,
+    against: &Loaded,
+    suites: &[SuiteFile],
+    limit: Option<usize>,
+    shared: bool,
+) -> Result<ImpactOut, QueryError> {
     let limit = limit.unwrap_or(ROUTE_LIMIT);
     if limit > ROUTE_LIMIT_MAX {
         return Err(QueryError::new(
@@ -322,6 +350,18 @@ pub fn report(
     for owner in ids {
         let (id, device) = owner;
         let (b, a) = (old.get(owner), new.get(owner));
+        // The same immutable lookup shares both forwarding and provenance.
+        // Another change can still touch its owner, so keep its VRF names.
+        if shared
+            && let (Some(b), Some(a)) = (b, a)
+            && std::ptr::eq(*b, *a)
+        {
+            vrfs.extend(a.tables.keys().map(|name| VrfRef {
+                device: device.clone(),
+                vrf: name.to_string(),
+            }));
+            continue;
+        }
         let names: BTreeSet<_> = [b, a]
             .into_iter()
             .flatten()
@@ -525,6 +565,22 @@ pub fn report(
     // The unhandled config lines.
     for (device, cov) in &t.coverage {
         let was = against.coverage.get(device);
+        if let Some(previous) = was {
+            if previous.at != cov.at {
+                touched.insert(device.clone());
+            }
+            for (path, &(stanzas, lines)) in &previous.unhandled {
+                if !cov.unhandled.contains_key(path) {
+                    touched.insert(device.clone());
+                    out.confirmed.resolved_unhandled.push(UnhandledChange {
+                        device: device.clone(),
+                        path: path.clone(),
+                        stanzas: stanzas as usize,
+                        lines: lines as usize,
+                    });
+                }
+            }
+        }
         for (path, n) in &cov.unhandled {
             if was.and_then(|c| c.unhandled.get(path)) == Some(n) {
                 continue;
@@ -552,14 +608,7 @@ pub fn report(
     for (i, suite) in suites.iter().enumerate() {
         for (j, assertion) in suite.assertions.iter().enumerate() {
             if let Some(q) = &assertion.query {
-                let mut args = q.clone();
-                args.insert("topology".into(), json!(topology));
-                // Reject inconsistent aliases before building the normalized
-                // key. An echo has only one protocol even if a caller supplied two.
-                let input = match crate::args::query(&args, &[]).and_then(|input| {
-                    input.validate()?;
-                    Ok(input)
-                }) {
+                let (key, input) = match crate::suites::query(topology, q) {
                     Ok(input) => input,
                     Err(mut error) => {
                         // Surface errors in suite order, even when an earlier
@@ -572,9 +621,6 @@ pub fn report(
                         continue;
                     }
                 };
-                let mut echo = input.echo();
-                echo.reply = Some(input.reply.unwrap_or(true));
-                let key = serde_json::to_string(&echo).expect("query echo serializes");
                 if !queries.contains_key(&key) {
                     inputs.insert((i, j), (key.clone(), input));
                 }
@@ -597,11 +643,19 @@ pub fn report(
                     })
                 };
                 let (old, new) = (run(against)?, run(t)?);
+                let old_scope = crate::claims::PathScope::new(against, &old);
+                let new_scope = crate::claims::PathScope::new(t, &new);
                 for (si, ai) in queries.remove(&key).unwrap() {
                     let suite = &suites[si];
                     let assertion = &suite.assertions[ai];
-                    let pair =
-                        evaluate_pair(topology, suite, assertion, against, t, Some((&old, &new)));
+                    let pair = evaluate_pair(
+                        topology,
+                        suite,
+                        assertion,
+                        against,
+                        t,
+                        Some((&old_scope, &new_scope)),
+                    );
                     evaluated.insert((si, ai), pair);
                 }
                 let old_rows = crate::claims::symmetry(&old);
@@ -668,8 +722,8 @@ pub fn report(
     }
 
     // The unchanged scope.
-    layer_devices(t, &mut touched);
-    layer_devices(against, &mut touched);
+    layer_devices(t, &mut touched, shared);
+    layer_devices(against, &mut touched, shared);
     changed_devices(t, against, &mut touched);
     let devices: BTreeSet<String> = t
         .devices()
@@ -710,7 +764,7 @@ fn evaluate_pair(
     assertion: &suite::Assertion,
     before: &Loaded,
     after: &Loaded,
-    answers: Option<(&rsim_engine::Answer, &rsim_engine::Answer)>,
+    answers: Option<(&crate::claims::PathScope<'_>, &crate::claims::PathScope<'_>)>,
 ) -> Result<(ClaimOut, ClaimOut), QueryError> {
     let args = rsim_contract::claim::ClaimArgs {
         topology: topology.to_string(),
@@ -719,7 +773,7 @@ fn evaluate_pair(
         query: assertion.query.clone(),
         min: assertion.min,
     };
-    let claim = |twin, answer| {
+    let claim = |twin, answer: Option<&crate::claims::PathScope<'_>>| {
         crate::claims::evaluate(topology, twin, &args, answer).map_err(|mut e| {
             e.detail = format!(
                 "suite {}, assertion {}: {}",
@@ -813,9 +867,13 @@ mod tests {
         };
         let base = build(false);
         VRF_READS.set(0);
+        let reference = compare("test", &base, &base, &[], None, false).unwrap();
+        assert_eq!(VRF_READS.get(), 2 * 64 * 16);
+        VRF_READS.set(0);
         let same = report("test", &base, &base, &[], None).unwrap();
         assert_eq!(same.confirmed.routes_total, 0);
-        assert_eq!(VRF_READS.get(), 2 * 64 * 16);
+        assert_eq!(VRF_READS.get(), 0);
+        assert_eq!(json!(same), json!(reference));
         let new = build(true);
         VRF_READS.set(0);
         let out = report("test", &new, &base, &[], None).unwrap();
@@ -839,6 +897,132 @@ mod tests {
     }
 
     #[test]
+    fn shared_owners_still_report_coverage_and_changed_evidence_with_complete_totals() {
+        use rsim_core::{SourceSpan, VrfId};
+        use rsim_engine::TwinBuilder;
+        use rsim_functions::Route;
+        use rsim_ingest::coverage::Coverage;
+        use rsim_topologies::{Dev, nxos};
+
+        let build = |previous: Option<&Loaded>| {
+            let mut builder = previous.map_or_else(TwinBuilder::new, |t| t.held_builder());
+            let mut model = loaded(Control::default());
+            for name in [
+                "unchanged",
+                "moved",
+                "resolved",
+                "introduced",
+                "routes",
+                "evidence",
+                "removed",
+            ] {
+                if name == "removed" && previous.is_some() {
+                    continue;
+                }
+                let device = Dev::new(name, nxos());
+                let mut lookup =
+                    device.routes("blue", &[("192.0.2.0/24", RouteKind::Static, &[])], 1);
+                let table = lookup.tables.get_mut(&VrfId::new("blue")).unwrap();
+                if previous.is_some() && name == "routes" {
+                    for i in 1..=4 {
+                        let prefix = format!("192.0.2.{i}/32").parse().unwrap();
+                        let route = if i < 3 {
+                            Route::new(RouteKind::Null, vec![], vec![])
+                        } else {
+                            Route::unknown(RouteKind::Static, "missing peer", vec![])
+                        };
+                        table.insert(prefix, route);
+                    }
+                }
+                if previous.is_some() && name == "evidence" {
+                    table.insert(
+                        "192.0.2.0/24".parse().unwrap(),
+                        Route::new(
+                            RouteKind::Static,
+                            vec![],
+                            vec![SourceSpan::line("layer edited", 2)],
+                        ),
+                    );
+                }
+                builder.add(device.ingress("in", "vrf", 10));
+                builder.add(device.vrf(&[("in", "blue")], "route", 11));
+                builder.add(lookup);
+                let mut coverage = Coverage::default();
+                if match name {
+                    "moved" | "unchanged" | "removed" => true,
+                    "introduced" => previous.is_some(),
+                    "resolved" => previous.is_none(),
+                    _ => false,
+                } {
+                    let line = if name == "moved" && previous.is_some() {
+                        7
+                    } else {
+                        3
+                    };
+                    coverage.unhandled.insert("policy".into(), (1, 2));
+                    coverage.at.push((line, line + 1, "policy".into()));
+                }
+                model.coverage.insert(name.into(), coverage);
+            }
+            model.twin = builder.build().unwrap();
+            model
+        };
+        let base = build(None);
+        let changed = build(Some(&base));
+        for limit in [0, 1, 1000] {
+            let reference = compare("test", &changed, &base, &[], Some(limit), false).unwrap();
+            VRF_READS.set(0);
+            let out = report("test", &changed, &base, &[], Some(limit)).unwrap();
+            assert_eq!(json!(out), json!(reference));
+            assert_eq!(VRF_READS.get(), 5);
+            assert_eq!(out.confirmed.routes_total, 3);
+            assert_eq!(out.confirmed.routes.len(), limit.min(3));
+            assert_eq!(
+                out.uncertain.iter().map(|g| g.routes_total).sum::<usize>(),
+                2
+            );
+            assert_eq!(
+                out.uncertain.iter().map(|g| g.routes.len()).sum::<usize>(),
+                limit.min(2)
+            );
+            assert_eq!(
+                out.uncertain
+                    .iter()
+                    .flat_map(|g| &g.unhandled)
+                    .map(|h| h.device.as_str())
+                    .collect::<Vec<_>>(),
+                ["introduced"]
+            );
+            assert_eq!(out.unchanged.devices, ["unchanged"]);
+            assert_eq!(
+                out.unchanged
+                    .vrfs
+                    .iter()
+                    .map(|v| v.device.as_str())
+                    .collect::<Vec<_>>(),
+                ["evidence", "introduced", "moved", "resolved"]
+            );
+            assert_eq!(
+                out.confirmed.resolved_unhandled,
+                [UnhandledChange {
+                    device: "resolved".into(),
+                    path: "policy".into(),
+                    stanzas: 1,
+                    lines: 2,
+                }]
+            );
+            let mut wire = json!(out);
+            wire["confirmed"]
+                .as_object_mut()
+                .unwrap()
+                .remove("resolved_unhandled");
+            let old: ImpactOut = serde_json::from_value(wire.clone()).unwrap();
+            assert!(old.confirmed.resolved_unhandled.is_empty());
+            assert_eq!(json!(old), wire);
+        }
+    }
+
+    #[test]
     fn selection_difference() {
         let group = NextHopGroup {
             kind: RouteKind::Static,
@@ -855,6 +1039,11 @@ mod tests {
         assert!(!same_side(a, b));
         assert!(!same_side(b, a));
         assert_ne!(side(a), side(b));
+        let mut budget = group.clone();
+        budget.unknown = Some((ReasonCode::RoutingBudget, "routing rounds".into()));
+        let mut cycle = group;
+        cycle.unknown = Some((ReasonCode::RoutingCycle, "routing rounds".into()));
+        assert!(!same_side((budget.kind, &budget), (cycle.kind, &cycle)));
     }
 
     fn loaded(control: Control) -> Loaded {
@@ -995,6 +1184,10 @@ mod tests {
         assert_eq!(of(None, "path attributes not collected"), Some("U17"));
         assert_eq!(of(None, "routing not recomputed"), Some("W0"));
         let limit = "convergence not determined: the search ends at the limit";
+        assert_eq!(
+            of(Some(ReasonCode::RoutingCycle), GUARD_MISMATCH),
+            Some("convergence")
+        );
         assert_eq!(
             of(Some(ReasonCode::RoutingBudget), limit),
             Some("routing_budget")

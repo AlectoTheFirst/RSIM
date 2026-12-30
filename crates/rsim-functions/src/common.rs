@@ -22,6 +22,47 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// An alternative or flood group that cannot fit in the remaining
+    /// branch budget. The executor supplies the configured limit.
+    pub(crate) fn over_limit(
+        &self,
+        packets: PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+    ) -> Branch {
+        self.unknown(
+            packets,
+            ReasonCode::StepBudget,
+            "branch limit reached",
+            ctx,
+            state,
+        )
+    }
+
+    /// The remaining individual outcomes of a bounded application can also
+    /// exceed the limit. Keep the same completed subsets as the executor.
+    pub(crate) fn bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+        mut out: Vec<Branch>,
+    ) -> Option<Vec<Branch>> {
+        if out.len() > room {
+            let (mut kept, rest) = Branch::completed(input, out, room);
+            if !rest.is_empty() {
+                kept.push(self.over_limit(rest, ctx, state));
+            }
+            out = kept;
+        }
+        if matches!(out.as_slice(), [b] if b.reason.code == ReasonCode::StepBudget) {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     pub fn new(
         id: impl Into<FunctionId>,
         device: impl Into<DeviceId>,

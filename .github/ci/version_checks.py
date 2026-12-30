@@ -13,17 +13,17 @@ import suites
 # Keep the snapshot lifetime regressions from the v0.1.27 release in this selection.
 TESTS = {
     "rsim-mcp": (
-        "tools::tests::a_late_head_read_cannot_replace_the_newer_snapshot_or_revive_its_scenarios",
-        "tools::tests::waiting_releases_the_workers_reference_on_success_and_failure",
-        "tools::tests::a_newer_version_builds_on_a_thread_while_the_current_value_answers",
-        "tools::tests::previous_snapshot_destructor_can_read_publication_state",
-        "tools::tests::a_build_releases_the_previous_value_so_at_most_2_values_are_held",
-        "tools::tests::a_version_that_does_not_build_keeps_the_current_value_and_is_not_built_again",
-        "tools::tests::a_failed_first_build_is_not_built_again_until_the_head_changes",
-        "tools::tests::the_calls_during_the_first_build_wait_for_it",
-        "tools::tests::a_build_that_panics_is_a_failed_build",
-        "tools::tests::a_head_that_cannot_be_read_keeps_the_value_and_is_recorded",
-        "tools::tests::a_store_with_no_snapshot_gives_an_error_and_no_build",
+        "lifecycle::tests::a_late_head_read_cannot_replace_the_newer_snapshot_or_revive_its_scenarios",
+        "lifecycle::tests::waiting_releases_the_workers_reference_on_success_and_failure",
+        "lifecycle::tests::a_newer_version_builds_on_a_thread_while_the_current_value_answers",
+        "lifecycle::tests::previous_snapshot_destructor_can_read_publication_state",
+        "lifecycle::tests::a_build_releases_the_previous_value_so_at_most_2_values_are_held",
+        "lifecycle::tests::a_version_that_does_not_build_keeps_the_current_value_and_is_not_built_again",
+        "lifecycle::tests::a_failed_first_build_is_not_built_again_until_the_head_changes",
+        "lifecycle::tests::the_calls_during_the_first_build_wait_for_it",
+        "lifecycle::tests::a_build_that_panics_is_a_failed_build",
+        "lifecycle::tests::a_head_that_cannot_be_read_keeps_the_value_and_is_recorded",
+        "lifecycle::tests::a_store_with_no_snapshot_gives_an_error_and_no_build",
     ),
     "rsim-mcp::stdio": (
         "a_new_snapshot_answers_the_next_call_from_the_old_twin_and_a_later_call_from_the_new_twin",

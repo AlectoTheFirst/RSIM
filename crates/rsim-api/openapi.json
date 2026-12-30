@@ -256,6 +256,10 @@
             },
             "type": "array"
           },
+          "ingress_changed": {
+            "description": "Ingress attribution changed, ignoring source spans.",
+            "type": "boolean"
+          },
           "removed_parts": {
             "description": "The summary parts of `against` that the twin does not have.",
             "items": {
@@ -2265,6 +2269,13 @@
           "convergence": {
             "items": {
               "$ref": "#/components/schemas/ConvergenceChange"
+            },
+            "type": "array"
+          },
+          "resolved_unhandled": {
+            "description": "Previous counts for unhandled paths absent from the candidate\ncoverage of a device examined in both models.",
+            "items": {
+              "$ref": "#/components/schemas/UnhandledChange"
             },
             "type": "array"
           },
@@ -5839,6 +5850,13 @@
       "ReplyChange": {
         "description": "Reply change",
         "properties": {
+          "before_not_run_reason": {
+            "description": "Why the reply did not run on the compared twin.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "before_ran": {
             "description": "Reply ran on the compared twin",
             "type": "boolean"
@@ -5853,6 +5871,13 @@
               }
             ],
             "description": "The difference of the 2 reply answers, if both replies have an answer."
+          },
+          "not_run_reason": {
+            "description": "Why the reply did not run on the selected twin.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ran": {
             "description": "Reply ran",
@@ -10921,7 +10946,7 @@
       "name": "Apache-2.0"
     },
     "title": "rsim",
-    "version": "0.1.27-json2"
+    "version": "0.1.28-json2"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",

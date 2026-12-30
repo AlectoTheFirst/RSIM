@@ -1,3 +1,4 @@
+//! Set `RSIM_ROUTING_COUNT=0` for timing without heap accounting or the heap cap.
 //! The routing benchmark: a generated estate of `RSIM_ROUTING_SITES` EVPN
 //! sites (default 50) and 2 WAN hubs. A site has 20 NX-OS devices: 2 spines
 //! that reflect the EVPN routes, 16 leaves and 2 border leaves. Each leaf
@@ -32,6 +33,8 @@
 //! just below and above each tested limit, with a small reset control.
 //! `RSIM_ROUTING_CASE=med` measures order-dependent decisions across the
 //! tied candidate limit, with strict and dominated controls.
+//! `RSIM_ROUTING_CASE=closure` compares uncertainty propagation in both
+//! prefix orders over recursive chains of `RSIM_ROUTING_ROWS` hops.
 //! `RSIM_ROUTING_CASE=guard` compares the heap and all installed routes of
 //! a guarded ECMP table (`RSIM_ROUTING_ROWS` prefixes, default 50,000).
 //! `RSIM_ROUTING_CASE=networks` measures reuse at one speaker with
@@ -45,6 +48,8 @@
 //! `RSIM_ROUTING_SPEAKERS`, `RSIM_ROUTING_ROWS`, `RSIM_ROUTING_PEERS`,
 //! `RSIM_ROUTING_DIVERSE` and `RSIM_ROUTING_TIE_EVERY` to vary the load.
 //! `RSIM_ROUTING_CASE=withdrawal` uses that fabric with fixed exits.
+//! Set `RSIM_ROUTING_PHASES=1` for coordinator timings. Compare with
+//! `RSIM_ROUTING_VALIDATE_SPARSE=1` to validate even sparse singletons.
 //! Withdraw zero, one and all prefixes of the first external peer.
 //! Compare held and full calculations and every installation candidate.
 //! `RSIM_ROUTING_CASE=vrfs` varies `RSIM_ROUTING_SPEAKERS`,
@@ -71,12 +76,11 @@
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rsim_core::{Prefix, SourceSpan};
@@ -95,59 +99,11 @@ use rsim_routing::ospf::{AreaType, BACKBONE, OspfProfile, Version};
 #[path = "routing/calibration.rs"]
 mod calibration;
 
-struct Counting;
-
-static LIVE: AtomicIsize = AtomicIsize::new(0);
-static PEAK: AtomicIsize = AtomicIsize::new(0);
-static CAP: AtomicIsize = AtomicIsize::new(isize::MAX);
-
-fn grew(by: isize) {
-    let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
-    PEAK.fetch_max(now, Ordering::Relaxed);
-    if now > CAP.load(Ordering::Relaxed) {
-        let _ = std::io::stderr().write_all(b"the live heap passed the cap; stop\n");
-        std::process::abort();
-    }
-}
-
-// SAFETY: All blocks belong to System. The counters never inspect the
-// blocks or change their layout, alignment or ownership.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        // SAFETY: The caller supplies a valid nonzero layout.
-        let block = unsafe { System.alloc(l) };
-        if !block.is_null() {
-            grew(l.size() as isize);
-        }
-        block
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
-        // SAFETY: The caller transfers the live System block and its
-        // original layout exactly once. No access follows deallocation.
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        // SAFETY: The caller owns this live System allocation with layout l.
-        // The new size is nonzero and valid at the same alignment. A null
-        // result leaves the old allocation live and its charge unchanged.
-        let block = unsafe { System.realloc(p, l, n) };
-        if !block.is_null() {
-            grew(n as isize - l.size() as isize);
-        }
-        block
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
-
-/// Sets the peak to the live heap, and gives the live heap.
-fn reset_peak() -> isize {
-    let now = LIVE.load(Ordering::Relaxed);
-    PEAK.store(now, Ordering::Relaxed);
-    now
-}
+#[path = "../../rsim-test-support/benches/support/capped.rs"]
+mod capped;
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
+use capped::{CAP, COUNT, LIVE, PEAK, reset_peak};
 
 /// The peak above `start` in MiB.
 fn peak_above(start: isize) -> f64 {
@@ -594,10 +550,14 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
         peak_above(start)
     ));
 
+    #[cfg(feature = "bgp-metrics")]
+    calibration::drain();
     let start = reset_peak();
     let t = Instant::now();
     let r = compute(&input, &view).expect("the input is valid");
     let secs = t.elapsed().as_secs_f64();
+    #[cfg(feature = "bgp-metrics")]
+    let (search_count, domain) = calibration::drain();
     let held = LIVE.load(Ordering::Relaxed) - start;
     let rounds: usize = r.groups.iter().map(|g| g.rounds).sum();
     let searches = r
@@ -630,8 +590,7 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
 
     #[cfg(feature = "bgp-metrics")]
     {
-        let (budgets, visits, bytes, rejected) =
-            rsim_routing::bgp::converge::domain_metrics::take();
+        let (budgets, visits, bytes, rejected) = domain;
         let capped = r
             .groups
             .iter()
@@ -644,7 +603,7 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
             })
             .count();
         out(format!(
-            "[{label}] {budgets} budgets, max {visits} visits, max {bytes} logical bytes, {rejected} rejected charges, {capped} limited parts, {} affected keys",
+            "[{label}] {search_count} search reports, {budgets} budgets, max {visits} visits, max {bytes} logical bytes, {rejected} rejected charges, {capped} limited parts, {} affected keys",
             r.affected.len()
         ));
     }
@@ -685,6 +644,9 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
 }
 
 fn main() {
+    let count = std::env::var("RSIM_ROUTING_COUNT").as_deref() != Ok("0");
+    COUNT.store(count, Ordering::Relaxed);
+    run::report("routing", count, cfg!(feature = "bgp-metrics"));
     let sites = env_num("RSIM_ROUTING_SITES", 50).min(1000) as u16;
     let default_sites = env_num("RSIM_ROUTING_DEFAULT_SITES", 5).min(1000) as u16;
     let tenants = env_num("RSIM_ROUTING_TENANTS", 4).min(4) as u8;

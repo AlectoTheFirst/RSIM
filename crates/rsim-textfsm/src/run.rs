@@ -117,31 +117,38 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// The content of a value while a record is built.
-#[derive(Clone, Debug)]
-enum Cell {
+#[derive(Clone, Copy, Debug)]
+enum Cell<'i> {
     None,
-    Text(String),
-    List(Vec<Item>),
-}
-
-impl Cell {
-    fn is_truthy(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Text(text) => !text.is_empty(),
-            Self::List(items) => !items.is_empty(),
-        }
-    }
+    Text(&'i str),
+    /// The List option has assembled the items in the slot.
+    List,
 }
 
 /// The state of one value during a parse.
-#[derive(Clone, Debug)]
-struct Slot {
-    cell: Cell,
+struct Slot<'i> {
+    cell: Cell<'i>,
     /// The content that a Filldown value takes back at a clear.
-    kept: Option<String>,
+    kept: Option<&'i str>,
     /// The items of a List value.
     items: Vec<Item>,
+}
+
+impl<'i> Slot<'i> {
+    fn text(&self) -> &'i str {
+        match self.cell {
+            Cell::Text(text) => text,
+            Cell::None | Cell::List => "",
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self.cell {
+            Cell::None => false,
+            Cell::Text(text) => !text.is_empty(),
+            Cell::List => !self.items.is_empty(),
+        }
+    }
 }
 
 /// The outcome of a `Record` operation.
@@ -185,18 +192,20 @@ pub struct Unread {
     pub values: Vec<String>,
 }
 
-struct Run<'t> {
+struct Run<'t, 'i> {
     template: &'t Template,
-    slots: Vec<Slot>,
+    slots: Vec<Slot<'i>>,
     records: Vec<Vec<Field>>,
     /// The lines that assigned a value that is not Filldown to the record
-    /// being built, each with the values after the line.
-    pending: Vec<(usize, Vec<String>)>,
+    /// being built. Each line has one row in `snapshots`.
+    pending: Vec<usize>,
+    /// Captures refer to the input until a discard needs owned strings.
+    snapshots: Vec<&'i str>,
     lines: Vec<(usize, usize)>,
     unread: Vec<Unread>,
 }
 
-impl<'t> Run<'t> {
+impl<'t, 'i> Run<'t, 'i> {
     fn new(template: &'t Template) -> Self {
         let slots = template
             .values
@@ -212,68 +221,80 @@ impl<'t> Run<'t> {
             slots,
             records: Vec::new(),
             pending: Vec::new(),
+            snapshots: Vec::new(),
             lines: Vec::new(),
             unread: Vec::new(),
         }
     }
 
-    /// The text of each value now.
-    fn values(&self) -> Vec<String> {
-        self.slots
-            .iter()
-            .map(|slot| match &slot.cell {
-                Cell::Text(text) => text.clone(),
-                Cell::None | Cell::List(_) => String::new(),
-            })
-            .collect()
-    }
-
     /// Notes that a line assigned a value that is not Filldown.
     fn assigned(&mut self, line: usize) {
-        let values = self.values();
-        match self.pending.last_mut() {
-            Some((last, v)) if *last == line => *v = values,
-            _ => self.pending.push((line, values)),
+        if self.pending.last() == Some(&line) {
+            // A Continue rule on the same line replaces its snapshot.
+            self.snapshots
+                .truncate(self.snapshots.len() - self.slots.len());
+        } else {
+            self.pending.push(line);
         }
+        self.snapshots.extend(self.slots.iter().map(Slot::text));
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.snapshots.clear();
     }
 
     fn discard_pending(&mut self, input: &[&str]) {
-        for (n, values) in std::mem::take(&mut self.pending) {
+        let width = self.slots.len();
+        for (i, &n) in self.pending.iter().enumerate() {
             self.unread.push(Unread {
                 line: n,
                 text: input.get(n - 1).copied().unwrap_or_default().to_string(),
                 unmatched: false,
-                values,
+                values: self.snapshots[i * width..(i + 1) * width]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
             });
         }
+        self.clear_pending();
     }
 
     /// Applies a `Record` operation at a line and traces its outcome.
     fn record_at(&mut self, line: usize, input: &[&str]) {
         match self.append_record() {
             Append::Kept => {
-                let first = self.pending.first().map_or(line, |p| p.0);
-                let last = self.pending.last().map_or(line, |p| p.0);
+                let first = self.pending.first().copied().unwrap_or(line);
+                let last = self.pending.last().copied().unwrap_or(line);
                 self.lines.push((first, last));
-                self.pending.clear();
+                self.clear_pending();
             }
-            Append::Discarded => self.discard_pending(input),
-            Append::Empty => self.pending.clear(),
+            Append::Discarded => {
+                // Clear has already released each non-Filldown item's
+                // contents. Free its buffer before materialising evidence.
+                for slot in &mut self.slots {
+                    if slot.items.is_empty() {
+                        slot.items = Vec::new();
+                    }
+                }
+                self.discard_pending(input);
+            }
+            Append::Empty => self.clear_pending(),
         }
     }
 
     /// Assigns the text of a group to a value; `None` when the group did not
     /// take part in the match.
-    fn assign(&mut self, index: usize, text: Option<&str>) -> Result<(), String> {
+    fn assign(&mut self, index: usize, text: Option<&'i str>) -> Result<(), String> {
         let value: &Value = &self.template.values[index];
         let slot = &mut self.slots[index];
         slot.cell = match text {
-            Some(text) => Cell::Text(text.to_string()),
+            Some(text) => Cell::Text(text),
             None => Cell::None,
         };
         for option in &value.options {
             match option {
-                ValueOption::Filldown => slot.kept = text.map(str::to_string),
+                ValueOption::Filldown => slot.kept = text,
                 ValueOption::Fillup => {
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         for record in self.records.iter_mut().rev() {
@@ -310,10 +331,7 @@ impl<'t> Run<'t> {
             for option in &value.options {
                 match option {
                     ValueOption::Filldown => {
-                        slot.cell = match &slot.kept {
-                            Some(text) => Cell::Text(text.clone()),
-                            None => Cell::None,
-                        }
+                        slot.cell = slot.kept.map_or(Cell::None, Cell::Text);
                     }
                     ValueOption::List if !value.has(ValueOption::Filldown) => slot.items.clear(),
                     _ => {}
@@ -339,18 +357,18 @@ impl<'t> Run<'t> {
         for (value, slot) in self.template.values.iter().zip(&mut self.slots) {
             for option in &value.options {
                 match option {
-                    ValueOption::Required if !slot.cell.is_truthy() => {
+                    ValueOption::Required if !slot.is_truthy() => {
                         self.clear();
                         return Append::Discarded;
                     }
-                    ValueOption::List => slot.cell = Cell::List(slot.items.clone()),
+                    ValueOption::List => slot.cell = Cell::List,
                     _ => {}
                 }
             }
         }
         let empty = self.slots.iter().all(|slot| match &slot.cell {
             Cell::None => true,
-            Cell::List(items) => items.is_empty(),
+            Cell::List => slot.items.is_empty(),
             Cell::Text(_) => false,
         });
         if empty {
@@ -358,11 +376,17 @@ impl<'t> Run<'t> {
         }
         let record = self
             .slots
-            .iter()
-            .map(|slot| match &slot.cell {
+            .iter_mut()
+            .zip(&self.template.values)
+            .map(|(slot, value)| match slot.cell {
                 Cell::None => Field::Text(String::new()),
-                Cell::Text(text) => Field::Text(text.clone()),
-                Cell::List(items) => Field::List(items.clone()),
+                Cell::Text(text) => Field::Text(text.to_string()),
+                Cell::List if value.has(ValueOption::Filldown) => Field::List(slot.items.clone()),
+                Cell::List => {
+                    let mut items = std::mem::take(&mut slot.items);
+                    items.shrink_to_fit();
+                    Field::List(items)
+                }
             })
             .collect();
         self.records.push(record);
@@ -501,11 +525,11 @@ impl Template {
                     RecordOp::Record => run.record_at(n, &input),
                     RecordOp::Clear => {
                         run.clear();
-                        run.pending.clear();
+                        run.clear_pending();
                     }
                     RecordOp::Clearall => {
                         run.clear_all();
-                        run.pending.clear();
+                        run.clear_pending();
                     }
                     RecordOp::NoRecord => {}
                 }
@@ -532,7 +556,7 @@ impl Template {
                 break;
             }
             if !matched {
-                let values = run.values();
+                let values = run.slots.iter().map(|s| s.text().to_string()).collect();
                 run.unread.push(Unread {
                     line: n,
                     text: line.to_string(),
@@ -547,7 +571,14 @@ impl Template {
         if key.is_some() {
             run.discard_pending(&input);
         }
-        run.unread.sort_by_key(|u| u.line);
+        // Release the last list and its capture buffers before the stable
+        // sort needs scratch space for a long sequence of discarded lines.
+        drop(run.slots);
+        drop(run.pending);
+        drop(run.snapshots);
+        if !run.unread.is_sorted_by_key(|u| u.line) {
+            run.unread.sort_by_key(|u| u.line);
+        }
         Ok(Traced {
             table: Table {
                 header: self.values.iter().map(|v| v.name.clone()).collect(),

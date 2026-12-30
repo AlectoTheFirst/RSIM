@@ -2,11 +2,12 @@
 //! scope.
 
 use std::any::Any;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult, ClaimsOut, Evidence};
 use rsim_contract::twin::TwinJson;
-use rsim_core::{MtuBound, NetFunction, PathMtu, SourceSpan, VerdictKind};
+use rsim_core::{FunctionId, MtuBound, NetFunction, PathMtu, SourceSpan, VerdictKind};
 use rsim_engine::{Answer, ReplyResult};
 use rsim_functions::{Egress, LinkFacts, PortEgress, RouteLookup};
 use rsim_ingest::bgp::Outcome;
@@ -38,18 +39,13 @@ fn invalid(d: String) -> QueryError {
     QueryError::new(ErrorCode::InvalidQuery, d)
 }
 
-/// The links of the functions that `keep` selects: the subject, the
-/// device and the link facts, if the link has them.
+/// The subject and facts of each link in the selected functions.
 fn links<'a>(
-    t: &'a Loaded,
-    keep: &dyn Fn(&dyn NetFunction) -> bool,
+    functions: impl Iterator<Item = &'a dyn NetFunction>,
 ) -> Vec<(String, Option<&'a LinkFacts>)> {
     let mut out = Vec::new();
-    for f in t.functions() {
-        if !keep(f.as_ref()) {
-            continue;
-        }
-        let any: &dyn Any = f.as_ref();
+    for f in functions {
+        let any: &dyn Any = f;
         if let Some(e) = any.downcast_ref::<Egress>() {
             for l in &e.links {
                 if let Some(peer) = &l.peer {
@@ -316,12 +312,51 @@ fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidenc
 }
 
 /// The functions of the branches of an answer and of its replies.
-fn path_functions<'a>(a: &'a Answer, out: &mut BTreeSet<&'a str>) {
+fn path_functions<'a>(a: &'a Answer, out: &mut BTreeSet<&'a FunctionId>) {
     a.visit_steps(|s| {
-        out.insert(s.function.as_str());
+        out.insert(&s.function);
     });
     for (_, reply) in unique_replies(a) {
         path_functions(reply, out);
+    }
+}
+
+/// One execution on one twin. Resolve the visited functions once, only
+/// for claims that need links or devices. The sorted IDs keep twin order.
+pub(crate) struct PathScope<'a> {
+    twin: &'a Loaded,
+    answer: &'a Answer,
+    functions: OnceCell<Vec<&'a dyn NetFunction>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PATH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> PathScope<'a> {
+    pub(crate) fn new(twin: &'a Loaded, answer: &'a Answer) -> Self {
+        Self {
+            twin,
+            answer,
+            functions: OnceCell::new(),
+        }
+    }
+
+    fn functions(&self) -> impl Iterator<Item = &dyn NetFunction> + '_ {
+        self.functions
+            .get_or_init(|| {
+                let mut ids = BTreeSet::new();
+                path_functions(self.answer, &mut ids);
+                #[cfg(test)]
+                PATH_LOOKUPS.set(PATH_LOOKUPS.get() + ids.len());
+                ids.into_iter()
+                    .filter_map(|id| self.twin.function(id))
+                    .map(std::sync::Arc::as_ref)
+                    .collect()
+            })
+            .iter()
+            .copied()
     }
 }
 
@@ -360,13 +395,29 @@ fn reset_reply(subject: String) -> Evidence {
     }
 }
 
+fn first_unknown(a: &Answer, prefix: &str) -> Option<Evidence> {
+    let Some((end, step)) = a.first_end(VerdictKind::Unknown) else {
+        return unknown_parts(a, prefix).next();
+    };
+    let (detail, provenance) = witness(&end.verdict, step);
+    Some(Evidence {
+        subject: format!("{prefix}terminal"),
+        result: ClaimResult::Refuted,
+        expected: Some(json!("deliver, exit or drop")),
+        observed: Some(json!("unknown")),
+        reason: "unknown".into(),
+        detail,
+        provenance,
+    })
+}
+
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
     if let Some(row) = evidence_limit(a) {
         // A single counterexample settles this universal claim even
         // when the complete path listing exceeds the evidence budget.
-        let witness = unknown_parts(a, prefix).next().or_else(|| {
+        let witness = first_unknown(a, prefix).or_else(|| {
             unique_replies(a)
-                .find_map(|(i, reply)| unknown_parts(reply, &format!("{prefix}reply {i} ")).next())
+                .find_map(|(i, reply)| first_unknown(reply, &format!("{prefix}reply {i} ")))
         });
         out.extend(witness);
         out.push(row);
@@ -608,30 +659,42 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
     use rsim_engine::ReturnTarget;
+    const WRONG_RETURN: &str = "The reply did not return to the sender on the original connection.";
     if let Some(row) = evidence_limit(a) {
-        // A dropped reply refutes symmetry regardless of the stateful
-        // devices along its request. Check each shared reply once before
-        // giving up the per-branch comparison.
+        // A wrong recipient or a dropped reply refutes symmetry independent
+        // of the stateful devices along the request.
         for (i, reply) in unique_replies(a) {
-            if reply
+            let (detail, provenance, observed) = if let Some((_, step)) =
+                reply.find_end(|end, target| {
+                    end.verdict.kind() == VerdictKind::Deliver && target == ReturnTarget::Other
+                }) {
+                (
+                    WRONG_RETURN.into(),
+                    step.map(|s| spans(&s.provenance)).unwrap_or_default(),
+                    None,
+                )
+            } else if reply
                 .summary
                 .iter()
                 .any(|p| part_kinds(&p.summary).contains(&VerdictKind::Drop))
             {
                 let (detail, provenance) = deciding_part(reply, VerdictKind::Drop);
-                return vec![
-                    Evidence {
-                        subject: format!("reply {i}"),
-                        result: ClaimResult::Refuted,
-                        expected: None,
-                        observed: Some(json!("drop")),
-                        reason: "reply_fails".into(),
-                        detail,
-                        provenance,
-                    },
-                    row,
-                ];
-            }
+                (detail, provenance, Some(json!("drop")))
+            } else {
+                continue;
+            };
+            return vec![
+                Evidence {
+                    subject: format!("reply {i}"),
+                    result: ClaimResult::Refuted,
+                    expected: None,
+                    observed,
+                    reason: "reply_fails".into(),
+                    detail,
+                    provenance,
+                },
+                row,
+            ];
         }
         return vec![row];
     }
@@ -699,7 +762,7 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
                 ClaimResult::Refuted,
                 "reply_fails",
                 None,
-                "The reply did not return to the sender on the original connection.".into(),
+                WRONG_RETURN.into(),
                 provenance,
             ));
             continue;
@@ -1521,7 +1584,7 @@ pub(crate) fn evaluate(
     topology: &str,
     t: &Loaded,
     args: &ClaimArgs,
-    supplied: Option<&Answer>,
+    supplied: Option<&PathScope<'_>>,
 ) -> Result<ClaimOut, QueryError> {
     let def = claim::claim(&args.claim).ok_or_else(|| {
         let names: Vec<&str> = claim::CLAIMS.iter().map(|c| c.name).collect();
@@ -1546,41 +1609,49 @@ pub(crate) fn evaluate(
             def.scopes.join(", ")
         )));
     }
-    let computed;
-    let answer = match (&args.query, supplied) {
-        (Some(_), Some(answer)) => Some(answer),
-        (Some(q), None) => {
-            let mut q = q.clone();
-            q.insert("topology".into(), json!(topology));
-            let input = crate::args::query(&q, &[])?;
-            computed = commands::run(&input, t)?;
-            Some(&computed)
-        }
-        (None, _) => None,
-    };
-    let on_path: Option<BTreeSet<&str>> = answer.map(|a| {
-        let mut s = BTreeSet::new();
-        path_functions(a, &mut s);
-        s
-    });
+    if let (Some(q), None) = (&args.query, supplied) {
+        let mut q = q.clone();
+        q.insert("topology".into(), json!(topology));
+        let input = crate::args::query(&q, &[])?;
+        let answer = commands::run(&input, t)?;
+        let path = PathScope::new(t, &answer);
+        return evaluate_scope(topology, t, args, def, scope, Some(&path));
+    }
+    evaluate_scope(topology, t, args, def, scope, supplied)
+}
+
+fn evaluate_scope<'a>(
+    topology: &str,
+    t: &'a Loaded,
+    args: &ClaimArgs,
+    def: &claim::ClaimDef,
+    scope: &str,
+    path: Option<&'a PathScope<'_>>,
+) -> Result<ClaimOut, QueryError> {
+    let answer = path.map(|p| p.answer);
     let devices: Option<BTreeSet<&str>> = args
         .devices
         .as_ref()
         .map(|d| d.iter().map(String::as_str).collect());
-    let keep = |f: &dyn NetFunction| -> bool {
-        on_path.as_ref().is_none_or(|s| s.contains(f.id().as_str()))
-            && devices
-                .as_ref()
-                .is_none_or(|d| f.device().is_some_and(|x| d.contains(x.as_str())))
+    let functions = || -> Box<dyn Iterator<Item = &'a dyn NetFunction> + '_> {
+        match path {
+            Some(p) => Box::new(p.functions()),
+            None => Box::new(t.functions().map(std::sync::Arc::as_ref).filter(|f| {
+                devices
+                    .as_ref()
+                    .is_none_or(|d| f.device().is_some_and(|x| d.contains(x.as_str())))
+            })),
+        }
     };
     // The devices of the scope for the BGP claims: the devices of the
     // functions on the paths of the answer, the given devices, or each
     // device.
-    let path_devices: Option<BTreeSet<String>> = on_path.as_ref().map(|s| {
-        t.functions()
-            .filter(|f| s.contains(f.id().as_str()))
-            .filter_map(|f| f.device().map(|d| d.to_string()))
-            .collect()
+    let path_devices = LazyCell::new(|| {
+        path.map(|p| {
+            p.functions()
+                .filter_map(|f| f.device().map(|d| d.as_str()))
+                .collect::<BTreeSet<_>>()
+        })
     });
     let in_scope = |d: &str| {
         path_devices.as_ref().is_none_or(|s| s.contains(d))
@@ -1590,7 +1661,7 @@ pub(crate) fn evaluate(
     let mut detail = String::new();
     match def.name {
         "link-speed-duplex" => {
-            for (subject, facts) in links(t, &keep) {
+            for (subject, facts) in links(functions()) {
                 evidence.push(speed_duplex(subject, facts));
             }
         }
@@ -1615,16 +1686,12 @@ pub(crate) fn evaluate(
         "path-mtu" => {
             let mtu = crate::tables::collected_mtu(t)
                 .map_err(|e| QueryError::new(ErrorCode::Store, e))?;
-            for l in crate::tables::twin_links(t) {
-                if t.function(&l.function).is_some_and(|f| keep(f.as_ref())) {
-                    evidence.push(path_mtu(&l, &mtu, args.min));
-                }
+            for l in crate::tables::links_of(t, functions()) {
+                evidence.push(path_mtu(&l, &mtu, args.min));
             }
             if let Some(min) = args.min {
-                for e in crate::tables::open_ends(t) {
-                    if t.function(&e.function).is_some_and(|f| keep(f.as_ref())) {
-                        evidence.push(end_mtu(&e, &mtu, min));
-                    }
+                for e in crate::tables::open_ends_of(functions()) {
+                    evidence.push(end_mtu(&e, &mtu, min));
                 }
             }
             if let Some(a) = answer {
@@ -1860,6 +1927,117 @@ mod tests {
 
     #[cfg(feature = "test-fixtures")]
     #[test]
+    fn a_losing_unknown_flood_copy_refutes_no_unknown_even_when_abbreviated() {
+        use rsim_core::{FloodCopy, Outcome, Reason, ReasonCode, Verdict};
+        use rsim_engine::{Executor, Query, RunBody};
+        for stages in [10, 11, 12] {
+            let twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+            let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let q = Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let original = Executor::new(&twin).run(&q).unwrap();
+            for reverse in [false, true] {
+                let mut answer = original.clone();
+                let affected = if reverse {
+                    let [reply] = answer.replies.as_mut_slice() else {
+                        panic!()
+                    };
+                    let ReplyResult::Ran(reply) = &mut reply.result else {
+                        panic!()
+                    };
+                    std::sync::Arc::make_mut(reply)
+                } else {
+                    answer.replies.clear();
+                    &mut answer
+                };
+                let RunBody::Walked(nodes) = &mut affected.runs[0].body else {
+                    panic!()
+                };
+                let terminal = nodes
+                    .iter_mut()
+                    .find(|node| node.edges.len() == 1 && node.edges[0].end.is_some())
+                    .expect("all fan paths reach the same terminal");
+                let edges = &mut terminal.edges;
+                let mut unknown = edges[0].clone();
+                unknown.step.reason = Reason::new(ReasonCode::NoLink, "unobserved flood port");
+                unknown.step.outcome = Outcome::Unknown;
+                unknown.step.provenance = vec![SourceSpan::line("switch", 43)];
+                unknown.end.as_mut().unwrap().verdict =
+                    Verdict::Unknown(unknown.step.reason.clone());
+                edges.push(unknown);
+                for (i, edge) in edges.iter_mut().enumerate() {
+                    edge.step.flood_copy = Some(FloodCopy {
+                        flood: "switch".into(),
+                        key: "lan".into(),
+                        index: i as u32,
+                        count: 2,
+                        port: format!("eth{i}").into(),
+                    });
+                }
+                affected.summary = rsim_engine::answer::aggregate(nodes).unwrap();
+                assert_eq!(affected.branch_count(), 2 << stages);
+                assert_eq!(
+                    affected.single_summary().unwrap().kind(),
+                    Some(VerdictKind::Deliver)
+                );
+                let mut rows = Vec::new();
+                no_unknown(&answer, "", &mut rows);
+                assert_eq!(claim::combine(&rows).0, ClaimResult::Refuted);
+                let bad = rows
+                    .iter()
+                    .find(|r| r.result == ClaimResult::Refuted)
+                    .unwrap();
+                assert_eq!(bad.provenance, ["switch:43-43"]);
+                assert!(bad.detail.contains("unobserved flood port"));
+                assert_eq!(bad.subject.contains("reply"), reverse);
+                assert_eq!(
+                    rows.iter().any(|r| r.detail.contains("abbreviated")),
+                    reverse || stages == 12
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abbreviated_shared_replies_distinguish_wrong_and_unverified_senders() {
+        use rsim_engine::{Endpoint, Executor, Query};
+        let mut builder = rsim_topologies::fan_stages(13, 2);
+        for (host, address) in [("host", "192.0.2.1"), ("other", "192.0.2.2")] {
+            builder.endpoint(Endpoint {
+                id: host.into(),
+                addresses: vec![address.parse().unwrap()],
+            });
+        }
+        let twin = builder.build().unwrap();
+        for (source, flags, expected) in [
+            ("192.0.2.2", 2, ClaimResult::Refuted),
+            ("192.0.2.3", 2, ClaimResult::Unknown),
+            ("192.0.2.2", 4, ClaimResult::Unknown),
+        ] {
+            let h = rsim_topologies::tcp(source, 40000, "192.0.2.1", 80).with_tcp_flags(flags);
+            let q = Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let answer = Executor::new(&twin).run(&q).unwrap();
+            assert_eq!(answer.replies.len(), 1);
+            if flags == 4 {
+                assert_eq!(
+                    answer.replies[0].result,
+                    ReplyResult::NotRun(ReplyResult::TCP_RESET.into())
+                );
+            }
+            let rows = symmetry(&answer);
+            assert!(rows.iter().any(|r| r.detail.contains("abbreviated")));
+            assert_eq!(claim::combine(&rows).0, expected);
+            if expected == ClaimResult::Refuted {
+                assert_eq!(rows[0].reason, "reply_fails");
+                assert!(rows[0].detail.contains("did not return"));
+            }
+            let mut rows = Vec::new();
+            no_unknown(&answer, "", &mut rows);
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
     fn bounded_claims_preserve_each_summary_counterexample() {
         use VerdictKind::{Deliver, Drop, Exit, Unknown};
         for stages in [2, 25] {
@@ -2026,11 +2204,11 @@ mod tests {
             }
             let copied: usize = ids
                 .iter()
-                .filter(|id| !sources.contains(&id.as_ptr()))
-                .map(|id| id.len())
+                .filter(|id| !sources.contains(&id.as_str().as_ptr()))
+                .map(|id| id.as_str().len())
                 .sum();
             assert_eq!(copied, 0);
-            let retained: usize = ids.iter().map(|id| id.len()).sum();
+            let retained: usize = ids.iter().map(|id| id.as_str().len()).sum();
             let expected: usize = (0..stages)
                 .map(|i| format!("s{i}p{i}-0p{i}-1").len())
                 .sum::<usize>()

@@ -121,6 +121,42 @@ fn files(r: &Route) -> Vec<String> {
 }
 
 #[test]
+fn a_routing_failure_keeps_its_code_and_sources_across_the_guard() {
+    use rsim_core::ReasonCode;
+    let prefix = "192.0.2.0/24";
+    let other = "203.0.113.0/24";
+    for code in [
+        ReasonCode::RoutingBudget,
+        ReasonCode::RoutingCycle,
+        ReasonCode::RoutingInternal,
+    ] {
+        for (kind, info) in [
+            (
+                BGP,
+                class("bgp", Class::NotComputed("missing attributes".into())),
+            ),
+            (RouteKind::Static, class("static", Class::Compared)),
+            (OSPF, class("ospf", Class::Seeded)),
+        ] {
+            let collected = via(kind, "eth2", "198.51.100.2", "collected");
+            let before = via(kind, "eth3", "198.51.100.3", "before");
+            let after = Route::unknown_with(kind, code, "routing calculation", span("scenario"));
+            let stable = (other, connected("eth2", "link"));
+            let result = run(
+                &[(prefix, collected), stable.clone()],
+                &[(prefix, info), (other, class("connected", Class::Compared))],
+                &[(prefix, before), stable.clone()],
+                &[(prefix, after), stable.clone()],
+            );
+            let route = result.get(&p(prefix)).unwrap();
+            assert_eq!(route.unknown_code(), Some((code, "routing calculation")));
+            assert_eq!(route.spans, [span("scenario"), layers()].concat());
+            assert_eq!(result.get(&p(other)), Some(stable.1));
+        }
+    }
+}
+
+#[test]
 fn a_prefix_whose_computed_route_does_not_change_keeps_its_collected_route() {
     let t = run(
         &[(

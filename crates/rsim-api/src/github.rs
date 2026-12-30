@@ -36,6 +36,19 @@ use crate::whatif_store::Failed;
 pub const MAX_SCENARIO_FILES: usize = 200;
 /// The most bytes of a scenario file or a suite file.
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
+// A branch with both folders at the per-file limit fits in one pass.
+// A later poll can skip it and finish the remaining pull requests.
+const MAX_SYNC_BYTES: usize = 2 * MAX_SCENARIO_FILES * MAX_FILE_BYTES;
+
+fn file_budget(remaining: usize) -> Result<usize, String> {
+    if remaining == 0 {
+        return Err(format!("the sync reached its {MAX_SYNC_BYTES} byte limit"));
+    }
+    Ok(remaining.min(MAX_FILE_BYTES))
+}
+
+const MAX_DIRECTORY_ENTRIES: usize = 1000;
+
 /// The most open pull requests of a source that a sync reads.
 pub const MAX_PULLS: usize = 30;
 /// The most bytes of a list of the GitHub REST API.
@@ -798,72 +811,136 @@ impl Github<'_> {
         }
     }
 
-    /// The `.json` files of the folder `path` at the commit `sha`, in name
-    /// order. A folder that does not exist has no file.
+    // A 404 can mean missing permissions. Only a complete listing of
+    // the parent at the same commit proves that a folder is absent.
     async fn list_dir(&self, path: &str, sha: &str) -> Result<Vec<(String, u64)>, String> {
-        let Some(v) = self.json(&format!("contents/{path}?ref={sha}")).await? else {
-            return Ok(Vec::new());
-        };
-        let items = v
-            .as_array()
-            .ok_or_else(|| format!("{path} is not a folder"))?;
-        let mut out: Vec<(String, u64)> = items
-            .iter()
-            .filter(|i| i["type"].as_str() == Some("file"))
-            .filter_map(|i| Some((i["name"].as_str()?.to_string(), i["size"].as_u64()?)))
-            .filter(|(n, _)| n.ends_with(".json"))
-            .collect();
-        out.sort();
-        Ok(out)
+        let mut current = path;
+        let mut missing = None;
+        loop {
+            let resource = if current.is_empty() {
+                format!("contents?ref={sha}")
+            } else {
+                format!("contents/{current}?ref={sha}")
+            };
+            let Some(v) = self.json(&resource).await? else {
+                if current.is_empty() {
+                    return Err(format!("GET contents/{path}: HTTP 404"));
+                }
+                let (parent, name) = current.rsplit_once('/').unwrap_or(("", current));
+                current = parent;
+                missing = Some(name);
+                continue;
+            };
+            let items = v
+                .as_array()
+                .ok_or_else(|| format!("{current} is not a folder"))?;
+            if items.len() >= MAX_DIRECTORY_ENTRIES {
+                return Err(format!(
+                    "incomplete listing of {current} at the directory limit"
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for item in items {
+                let name = item["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.contains('/'))
+                    .ok_or_else(|| format!("invalid entry in {current}"))?;
+                if Some(name) == missing {
+                    return Err(format!("GET contents/{path}: HTTP 404"));
+                }
+                match item["type"].as_str() {
+                    Some("file") if name.ends_with(".json") && missing.is_none() => {
+                        let size = item["size"]
+                            .as_u64()
+                            .ok_or_else(|| format!("missing size for {name}"))?;
+                        if out.insert(name.to_owned(), size).is_some() {
+                            return Err(format!("duplicate file {name}"));
+                        }
+                    }
+                    Some("file" | "dir" | "symlink" | "submodule") => {}
+                    _ => return Err(format!("invalid type for {name}")),
+                }
+            }
+            return Ok(out.into_iter().collect());
+        }
     }
 
     /// The text of the file `path` at the commit `sha`.
-    async fn get_raw_file(&self, path: &str, sha: &str) -> Result<String, String> {
+    async fn get_raw_file(
+        &self,
+        path: &str,
+        sha: &str,
+        remaining: &mut usize,
+    ) -> Result<String, String> {
+        let limit = file_budget(*remaining)?;
         let p = format!("contents/{path}?ref={sha}");
         let r = self
-            .get(&p, "application/vnd.github.raw+json", None, MAX_FILE_BYTES)
+            .get(&p, "application/vnd.github.raw+json", None, limit)
             .await?;
         if r.status != 200 {
             return Err(format!("GET {p}: HTTP {}", r.status));
         }
+        *remaining -= r.body.len();
         String::from_utf8(r.body).map_err(|_| format!("{path} is not UTF-8"))
     }
 
     async fn list_open_prs(&self, branch: &str) -> Result<(Vec<Value>, bool), String> {
         let p = format!("pulls?state=open&base={branch}&per_page=100");
-        let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
-        let list = v
-            .as_array()
-            .cloned()
-            .ok_or_else(|| format!("GET {p}: not a list"))?;
+        let v = self
+            .json(&p)
+            .await?
+            .ok_or_else(|| format!("GET {p}: HTTP 404"))?;
+        let Value::Array(list) = v else {
+            return Err(format!("GET {p}: not a list"));
+        };
         let complete = list.len() < 100;
         Ok((list, complete))
     }
 
-    async fn list_pr_files(&self, number: u64) -> Result<Vec<Value>, String> {
+    // Retain matching names only. A changed-file page can contain
+    // several MiB of patch data.
+    async fn list_pr_files(&self, number: u64, folder: &str) -> Result<BTreeSet<String>, String> {
         const PER_PAGE: usize = 100;
-        const MAX_FILES: usize = 3000;
-        let mut all = Vec::new();
+        let prefix = format!("{folder}/");
+        let mut files = BTreeSet::new();
         for page in 1..=30 {
             let p = format!("pulls/{number}/files?per_page={PER_PAGE}&page={page}");
-            let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
+            let v = self
+                .json(&p)
+                .await?
+                .ok_or_else(|| format!("GET {p}: HTTP 404"))?;
             let items = v
                 .as_array()
-                .cloned()
-                .ok_or_else(|| format!("GET {p}: not a list"))?;
-            let count = items.len();
-            all.extend(items);
-            if count < PER_PAGE {
-                return Ok(all);
+                .filter(|a| a.len() <= PER_PAGE)
+                .ok_or_else(|| format!("GET {p}: invalid page"))?;
+            for item in items {
+                let (Some(path), Some(status)) =
+                    (item["filename"].as_str(), item["status"].as_str())
+                else {
+                    return Err(format!("GET {p}: invalid file"));
+                };
+                let Some(name) = path.strip_prefix(&prefix).filter(|n| !n.contains('/')) else {
+                    continue;
+                };
+                if status == "removed" || !name.ends_with(".json") {
+                    continue;
+                }
+                let stem = stem(name)
+                    .filter(|s| pr_name(s, number).is_some())
+                    .ok_or_else(|| format!("{path}: invalid pull request scenario name"))?;
+                if !files.insert(stem.to_owned()) {
+                    return Err(format!("duplicate file {path}"));
+                }
+                if files.len() > MAX_SCENARIO_FILES {
+                    return Err(format!("more than {MAX_SCENARIO_FILES} scenario files"));
+                }
             }
-            if all.len() >= MAX_FILES {
-                return Err(format!(
-                    "pull request #{number} has {MAX_FILES} or more changed files (GitHub API limit)"
-                ));
+            if items.len() < PER_PAGE {
+                return Ok(files);
             }
         }
         Err(format!(
-            "pull request #{number} has {MAX_FILES} or more changed files (GitHub API limit)"
+            "pull request #{number} reached the GitHub limit of 3000 changed files"
         ))
     }
 
@@ -873,29 +950,29 @@ impl Github<'_> {
         &self,
         path: &str,
         sha: &str,
-        limit: usize,
+        remaining: &mut usize,
         errors: &mut Vec<String>,
     ) -> Result<Folder, String> {
         let list = self.list_dir(path, sha).await?;
         let mut folder = Folder::default();
-        let mut read = 0;
+        if list.len() > MAX_SCENARIO_FILES {
+            return Err(format!(
+                "{path} has more than {MAX_SCENARIO_FILES} scenario files"
+            ));
+        }
         for (name, size) in list {
             let Some(stem) = stem(&name) else {
                 errors.push(format!("{path}/{name}: the name is not a scenario name"));
                 continue;
             };
             folder.stems.push(stem.to_string());
-            if read == limit {
-                continue;
-            }
-            read += 1;
             let file_path = format!("{path}/{name}");
             let text = if size > MAX_FILE_BYTES as u64 {
                 Err(format!(
                     "the file has {size} bytes, more than {MAX_FILE_BYTES}"
                 ))
             } else {
-                let t = self.get_raw_file(&file_path, sha).await;
+                let t = self.get_raw_file(&file_path, sha, remaining).await;
                 folder.failed |= t.is_err();
                 t
             };
@@ -904,12 +981,6 @@ impl Github<'_> {
                 stem: stem.to_string(),
                 text,
             });
-        }
-        if folder.stems.len() > limit {
-            errors.push(format!(
-                "{path} has {} files; the sync reads the first {limit}",
-                folder.stems.len()
-            ));
         }
         Ok(folder)
     }
@@ -924,6 +995,20 @@ pub async fn read_source(
     test: bool,
     known: &BTreeMap<u64, String>,
 ) -> Reading {
+    read_with_history(source, token, test, History::Verified(known)).await
+}
+
+enum History<'a> {
+    Verified(&'a BTreeMap<u64, String>),
+    Stored(&'a [ScenarioRow]),
+}
+
+async fn read_with_history(
+    source: &GithubSource,
+    token: Option<String>,
+    test: bool,
+    history: History<'_>,
+) -> Reading {
     let host = Url::parse(&source.api_base)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -936,7 +1021,7 @@ pub async fn read_source(
         ca_pem: source.ca_pem.as_deref(),
         test,
     };
-    read(&gh, source, known).await
+    read(&gh, source, history).await
 }
 
 /// The held snapshot of the twin `store`, loaded on the first call, or
@@ -946,7 +1031,8 @@ fn held(state: &State) -> Option<String> {
     state.tools().newest().ok()
 }
 
-async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, String>) -> Reading {
+async fn read(gh: &Github<'_>, source: &GithubSource, history: History<'_>) -> Reading {
+    let mut remaining = MAX_SYNC_BYTES;
     let mut errors = Vec::new();
     let branch = match gh
         .get_branch_sha(&source.branch, source.etag.as_deref())
@@ -962,16 +1048,11 @@ async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, Stri
                 }
             };
             let r = gh
-                .read_folder(
-                    &source.scenarios_path,
-                    &sha,
-                    MAX_SCENARIO_FILES,
-                    &mut errors,
-                )
+                .read_folder(&source.scenarios_path, &sha, &mut remaining, &mut errors)
                 .await;
             let scenarios = folder(r, &mut errors);
             let r = gh
-                .read_folder(&source.suites_path, &sha, MAX_SCENARIO_FILES, &mut errors)
+                .read_folder(&source.suites_path, &sha, &mut remaining, &mut errors)
                 .await;
             let suites = folder(r, &mut errors);
             Some(Branch {
@@ -993,13 +1074,18 @@ async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, Stri
     };
     let pulls = if source.include_prs {
         match gh.list_open_prs(&source.branch).await {
-            Ok((list, complete)) => {
+            Ok((list, mut complete)) => {
+                let mut seen = BTreeSet::new();
                 let mut pulls = Vec::new();
                 for p in &list {
                     let (Some(number), Some(head_sha)) = (
-                        p["number"].as_u64().filter(|n| i32::try_from(*n).is_ok()),
+                        p["number"]
+                            .as_u64()
+                            .filter(|n| *n > 0 && i32::try_from(*n).is_ok() && seen.insert(*n)),
                         p["head"]["sha"].as_str().filter(|s| is_sha(s)),
                     ) else {
+                        complete = false;
+                        errors.push("incomplete pull request metadata".into());
                         continue;
                     };
                     pulls.push(Pull {
@@ -1016,11 +1102,13 @@ async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, Stri
                 }
                 pulls.sort_by_key(|p| std::cmp::Reverse(p.number));
                 for (i, p) in pulls.iter_mut().enumerate() {
-                    if i >= MAX_PULLS || known.get(&p.number) == Some(&p.head_sha) {
+                    if i >= MAX_PULLS
+                        || matches!(history, History::Verified(known) if known.get(&p.number) == Some(&p.head_sha))
+                    {
                         continue;
                     }
-                    match read_pull(gh, source, p).await {
-                        Ok(files) => p.files = Some(files),
+                    match read_pull(gh, source, p, &history, &mut remaining).await {
+                        Ok(files) => p.files = files,
                         Err(e) => errors.push(format!("pull request {}: {e}", p.number)),
                     }
                 }
@@ -1052,33 +1140,44 @@ async fn read_pull(
     gh: &Github<'_>,
     source: &GithubSource,
     p: &Pull,
-) -> Result<Vec<Fetched>, String> {
-    let prefix = format!("{}/", source.scenarios_path);
-    let mut out = Vec::new();
-    for f in gh.list_pr_files(p.number).await? {
-        let (Some(path), Some(status)) = (f["filename"].as_str(), f["status"].as_str()) else {
-            continue;
-        };
-        let Some(name) = path.strip_prefix(&prefix).filter(|n| !n.contains('/')) else {
-            continue;
-        };
-        if status == "removed" || !name.ends_with(".json") {
-            continue;
-        }
-        let Some(stem) = stem(name) else {
-            return Err(format!("{path}: the name is not a scenario name"));
-        };
-        out.push(Fetched {
-            path: path.to_string(),
-            stem: stem.to_string(),
-            text: gh.get_raw_file(path, &p.head_sha).await,
-        });
-        if out.len() == MAX_SCENARIO_FILES {
-            break;
+    history: &History<'_>,
+    remaining: &mut usize,
+) -> Result<Option<Vec<Fetched>>, String> {
+    let names = gh.list_pr_files(p.number, &source.scenarios_path).await?;
+    // Legacy rows and interrupted writes can share a head without
+    // representing every file. Compare the complete listing first.
+    if let History::Stored(rows) = history {
+        let mut paths = BTreeSet::new();
+        let same = rows
+            .iter()
+            .filter(|r| r.origin == "github_pr" && r.pr_number == i32::try_from(p.number).ok())
+            .all(|r| {
+                r.sync_error.is_none()
+                    && r.source_sha.as_ref() == Some(&p.head_sha)
+                    && r.source_path
+                        .as_deref()
+                        .is_some_and(|path| paths.insert(path))
+            });
+        if same
+            && paths.len() == names.len()
+            && names
+                .iter()
+                .all(|n| paths.contains(format!("{}/{n}.json", source.scenarios_path).as_str()))
+        {
+            return Ok(None);
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    let mut out = Vec::with_capacity(names.len());
+    for stem in names {
+        let path = format!("{}/{stem}.json", source.scenarios_path);
+        let text = gh.get_raw_file(&path, &p.head_sha, remaining).await?;
+        out.push(Fetched {
+            path,
+            stem,
+            text: Ok(text),
+        });
+    }
+    Ok(Some(out))
 }
 
 /// The portable scenario of the text of the file `<stem>.json`: a
@@ -1201,24 +1300,27 @@ fn write_scenario(
     let short: String = meta.source_sha.chars().take(7).collect();
     let action = format!("sync {short}");
     let spec = f.text.clone().and_then(|t| parse_scenario(&t, &f.stem));
-    let r = inv.run(db.sync_scenario(meta, author, |old| {
-        inv.work(|| {
-            let old_file = old.as_ref().and_then(file_of);
-            let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
-            let (file, error) = synced_file(
-                old_file.as_ref(),
-                built,
-                &meta.name,
-                spec,
-                base,
-                author,
-                &action,
-                &|file| build(state, file),
-            )
-            .map_err(Failed)?;
-            Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+    let r = inv.run_with_work(async |work| {
+        db.sync_scenario(meta, author, |old| {
+            work.measure(|| {
+                let old_file = old.as_ref().and_then(file_of);
+                let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
+                let (file, error) = synced_file(
+                    old_file.as_ref(),
+                    built,
+                    &meta.name,
+                    spec,
+                    base,
+                    author,
+                    &action,
+                    &|file| build(state, file),
+                )
+                .map_err(Failed)?;
+                Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+            })
         })
-    }));
+        .await
+    });
     match r {
         Ok(()) => {
             state.tools().forget_scenario(&meta.name);
@@ -1266,26 +1368,12 @@ pub fn sync(state: &State, slug: &str) -> Result<GithubSource, Problem> {
         }
     };
     let rows = inv.run(db.github_scenarios(slug)).map_err(from_error)?;
-    // A pull request with a sync error is read again.
-    let mut known: BTreeMap<u64, String> = BTreeMap::new();
-    let mut failed: BTreeSet<u64> = BTreeSet::new();
-    for r in rows.iter().filter(|r| r.origin == "github_pr") {
-        let Some(n) = r.pr_number.and_then(|n| u64::try_from(n).ok()) else {
-            continue;
-        };
-        match (&r.source_sha, &r.sync_error) {
-            (Some(sha), None) => {
-                known.insert(n, sha.clone());
-            }
-            _ => {
-                failed.insert(n);
-            }
-        }
-    }
-    for n in failed {
-        known.remove(&n);
-    }
-    let reading = inv.wait(read_source(&source, token, state.github.test, &known));
+    let reading = inv.wait(read_with_history(
+        &source,
+        token,
+        state.github.test,
+        History::Stored(&rows),
+    ));
     errors.extend(reading.errors.iter().cloned());
     let held = held(state);
     let complete = apply(
@@ -1301,7 +1389,7 @@ pub fn sync(state: &State, slug: &str) -> Result<GithubSource, Problem> {
     let branch = reading.branch.as_ref();
     let record = GithubSync {
         etag: branch.filter(|_| complete).and_then(|b| b.etag.clone()),
-        sha: branch.map(|b| b.sha.clone()),
+        sha: branch.filter(|_| complete).map(|b| b.sha.clone()),
         error: (!errors.is_empty()).then(|| cut(errors.join("\n"))),
     };
     inv.run(db.record_github_sync(slug, &record))
@@ -1395,11 +1483,14 @@ fn apply(
                     };
                     complete &= write_scenario(state, inv, db, &meta, f, base, &b.author, errors);
                 }
-                match inv.run(db.delete_github_scenarios(slug, "github_branch", &folder.stems)) {
-                    Ok(gone) => forget(gone),
-                    Err(e) => {
-                        errors.push(e.to_string());
-                        complete = false;
+                if !folder.failed {
+                    match inv.run(db.delete_github_scenarios(slug, "github_branch", &folder.stems))
+                    {
+                        Ok(gone) => forget(gone),
+                        Err(e) => {
+                            errors.push(e.to_string());
+                            complete = false;
+                        }
                     }
                 }
             }
@@ -1432,7 +1523,9 @@ fn apply(
                         Err(e) => errors.push(format!("{}: {e}", f.path)),
                     }
                 }
-                if let Err(e) = inv.run(db.delete_github_suites(slug, &folder.stems)) {
+                if !folder.failed
+                    && let Err(e) = inv.run(db.delete_github_suites(slug, &folder.stems))
+                {
                     errors.push(e.to_string());
                     complete = false;
                 }
@@ -1524,19 +1617,22 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
         return Ok(());
     }
     let meta = GithubScenario::of(&row);
-    let r = inv.run(db.sync_scenario(&meta, AUTHOR, |old| {
-        inv.work(|| {
-            let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
-                return Ok::<_, Failed>((None, Ok(())));
-            };
-            file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
-            match build(state, &file) {
-                Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
-                Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
-                Err(e) => Err(Failed(e)),
-            }
+    let r = inv.run_with_work(async |work| {
+        db.sync_scenario(&meta, AUTHOR, |old| {
+            work.measure(|| {
+                let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
+                    return Ok::<_, Failed>((None, Ok(())));
+                };
+                file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
+                match build(state, &file) {
+                    Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
+                    Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
+                    Err(e) => Err(Failed(e)),
+                }
+            })
         })
-    }));
+        .await
+    });
     match r {
         Ok(Ok(())) => {
             state.tools().forget_scenario(name);
@@ -1555,6 +1651,18 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_reads_obey_both_the_file_and_aggregate_sync_limits() {
+        let mut remaining = MAX_SYNC_BYTES;
+        for _ in 0..(2 * MAX_SCENARIO_FILES - 1) {
+            assert_eq!(file_budget(remaining), Ok(MAX_FILE_BYTES));
+            remaining -= MAX_FILE_BYTES;
+        }
+        remaining -= MAX_FILE_BYTES - 1;
+        assert_eq!(file_budget(remaining), Ok(1));
+        assert!(file_budget(remaining - 1).is_err());
+    }
 
     fn sign(secret: &str, body: &[u8]) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
