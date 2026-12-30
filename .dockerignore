@@ -4,7 +4,9 @@
 /.claude
 /.code-review-graph
 /docs
+/crates/*/tests
 /ui/node_modules
 /ui/dist
+/ui/test
 /.env
 **/.DS_Store

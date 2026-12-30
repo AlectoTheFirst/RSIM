@@ -3,70 +3,59 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**']
+    paths: ['**', '!**.md', '!docs/**', '.agents/skills/rsim/examples/**']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   RUSTFLAGS: -D warnings
 
 jobs:
   changes:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      version: ${{ steps.diff.outputs.version }}
+      sweep: ${{ steps.diff.outputs.sweep }}
+      image: ${{ steps.diff.outputs.image }}
+      chart: ${{ steps.diff.outputs.chart }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Check skill discovery and MCP client settings
-        if: github.event_name == 'pull_request'
-        run: python3 tests/agents/test_skills.py Discovery
-      - name: Check contributor guides and source coverage
-        if: github.event_name == 'pull_request'
-        run: python3 tests/agents/check_contributors.py
-      - name: Check whether code files changed
+          fetch-depth: 2
+      - name: Check contributor guides, skills and CI policy
+        run: |
+          python3 tests/agents/test_skills.py Discovery
+          python3 tests/agents/check_contributors.py
+          python3 -B -m unittest discover -s tests/ci
+      - name: Classify the merge tree
         id: diff
         env:
-          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT" != "pull_request" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(git -c core.quotePath=false diff --name-only --no-renames "$BASE" HEAD)
-          if [ -z "$files" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          code=false
-          while IFS= read -r path; do
-            case "$path" in
-              .agents/skills/rsim/examples/*) code=true; break ;;
-              *.md|docs/*) ;;
-              *) code=true; break ;;
-            esac
-          done <<< "$files"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
+        run: python3 .github/ci/changes.py
 
-  check:
+  workspace:
+    outputs:
+      full: ${{ steps.full.outcome }}
+      version: ${{ steps.version.outcome }}
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:17.12
+        image: docker.io/library/postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
           POSTGRES_USER: rsim
           POSTGRES_PASSWORD: rsim-test
@@ -92,35 +81,48 @@ jobs:
           node-version: 24.23.0
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Install the UI dependencies
-        run: npm ci --prefix ui
-      - name: UI API types match openapi.json
-        run: npm --prefix ui run api:check
-      - name: UI tests
-        run: npm --prefix ui test
-      - name: UI build
-        run: npm --prefix ui run build
-      - name: Install the Rust toolchain
+      - uses: ./.github/actions/test-tools
+        with:
+          family: workspace-test
+          ui: "true"
+      - name: Check UI bindings, run UI tests and build while Cargo resolves product dependencies
         run: |
-          rustup toolchain install 1.99 --profile minimal --component clippy --component rustfmt
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
-      - name: Format check
-        run: cargo fmt --all --check
+          (
+            set -e
+            npm --prefix ui run api:check
+            npm --prefix ui test
+            npm --prefix ui run build
+          ) &
+          ui_pid=$!
+          cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked > "$RUNNER_TEMP/products"
+          if grep -Eq 'rsim-topologies|rsim-test-support' "$RUNNER_TEMP/products"; then
+            echo "rsim-topologies or rsim-test-support is a normal dependency of a product crate"
+            exit 1
+          fi
+          cargo fmt --all --check
+          wait "$ui_pid"
+      - name: Check release identities, reloads and API contracts
+        id: version
+        if: needs.changes.outputs.version == 'true'
+        run: python3 .github/ci/version_checks.py
       - name: Lint
+        if: needs.changes.outputs.version == 'false'
         run: cargo clippy --workspace --all-targets --locked
       - name: Lint the routing calibration workloads
+        if: needs.changes.outputs.version == 'false'
         run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
       - name: Tests
+        if: needs.changes.outputs.version == 'false'
+        id: full
         run: cargo nextest run --workspace --locked --profile ci
+      - name: Check compiled property, frame and ignored test identities
+        if: needs.changes.outputs.version == 'false'
+        run: python3 .github/ci/suites.py inventory
       - name: Run the agent examples against both demo stores
+        if: needs.changes.outputs.version == 'false'
         run: python3 tests/agents/test_skills.py Demo
       - name: Verify the EVPN packet path with one host per leaf
+        if: needs.changes.outputs.version == 'false'
         env:
           RSIM_ROUTING_CASE: evpn
           RSIM_ROUTING_EVPN_REDUNDANT: "1"
@@ -129,16 +131,10 @@ jobs:
           RSIM_ROUTING_VRFS: "1"
           RSIM_ROUTING_ROWS: "8"
         run: cargo bench --profile dev -p rsim-routing --locked --bench routing --features bgp-metrics
-      - name: No test helper crates in the product
-        run: |
-          if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then
-            echo "rsim-topologies or rsim-test-support is a normal dependency of a product crate"
-            exit 1
-          fi
 
   sweep-check:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.sweep == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -147,22 +143,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/test-tools
         with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
-      - name: Engine tests with a sweep at each step and no slot reuse
-        run: cargo nextest run -p rsim-engine --locked --features sweep-check --profile ci
+          family: engine-test
+      - run: python3 .github/ci/sweeps.py sweep-check
 
   sweep-each-step:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.sweep == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -171,54 +159,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/test-tools
         with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
-      - name: Engine tests with a sweep at each step and the slot reuse
-        run: cargo nextest run -p rsim-engine --locked --features sweep-each-step --profile ci
+          family: engine-test
+      - run: python3 .github/ci/sweeps.py sweep-each-step
 
   image:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.image == 'true'
     runs-on: ubuntu-24.04
+    outputs:
+      candidate: ${{ steps.save.outputs.artifact-id }}
+      digest: ${{ steps.save.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-images
+      - name: Check the four binaries
+        run: bash .github/ci/smoke.sh
+      - name: Save candidates from this repository
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: docker image save rsim:ci rsim-collect:ci -o "$RUNNER_TEMP/images.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        id: save
         with:
-          path: /tmp/.buildx-cache
-          key: buildx-v1-${{ hashFiles('Containerfile', 'ui/**', 'Cargo.lock') }}
-          restore-keys: |
-            buildx-v1-
-      - name: Build the images with no push
-        run: |
-          set -euo pipefail
-          docker buildx create --name rsim-builder --driver docker-container --use
-          cache_from=()
-          if [ -f /tmp/.buildx-cache/index.json ]; then
-            cache_from=(--cache-from "type=local,src=/tmp/.buildx-cache")
-          fi
-          docker buildx build -f Containerfile --target rsim --platform linux/amd64 \
-            --output type=cacheonly \
-            "${cache_from[@]}" \
-            --cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max" .
-          docker buildx build -f Containerfile --target rsim-collect --platform linux/amd64 \
-            --output type=cacheonly \
-            --cache-from "type=local,src=/tmp/.buildx-cache-new" .
-          rm -rf /tmp/.buildx-cache
-          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+          name: images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images.tar
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: error
 
   chart:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.chart == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -235,7 +210,7 @@ jobs:
 
   audit:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event.pull_request.draft != true && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -273,3 +248,36 @@ jobs:
           else
             "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --no-banner
           fi
+
+  check:
+    if: always() && !cancelled() && github.event.pull_request.draft != true
+    needs: [changes, workspace, sweep-check, sweep-each-step, image, chart, audit, secrets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: Require every applicable PR or recovery job
+        if: github.event_name != 'push'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/changes.py gate
+      - name: Record the exact tested tree or verify its protected merge
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          PR: ${{ github.event.number || 0 }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          CANDIDATE: ${{ needs.image.outputs.candidate }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: python3 .github/ci/evidence.py record
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.proof.outputs.name }}
+          path: ${{ runner.temp }}/tree
+          if-no-files-found: error

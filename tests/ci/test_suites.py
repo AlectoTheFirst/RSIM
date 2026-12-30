@@ -1,0 +1,157 @@
+"""Check deep verification against source registrations and nextest inventory."""
+
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+import tomllib
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / ".github/ci"))
+import suites
+
+
+def report(tests, ignored):
+    binaries = {}
+    for binary, name in tests:
+        cases = binaries.setdefault(binary, {"testcases": {}})["testcases"]
+        cases[name] = {
+            "ignored": (binary, name) in ignored,
+            "filter-match": {"status": "matches"},
+        }
+    return {"rust-suites": binaries}
+
+
+class Suites(unittest.TestCase):
+    def setUp(self):
+        self.groups = suites.load_suites()
+        self.ignored = self.groups["slow"] | self.groups["evpn"]
+        self.all_tests = set.union(*self.groups.values())
+
+    def test_expanded_properties_and_ignored_tests_are_accounted_for(self):
+        suites.check_sources(self.groups, ROOT / "crates")
+        self.assertEqual({name: len(tests) for name, tests in self.groups.items()}, {
+            "properties": 57, "sweep": 13, "frames": 2, "standard": 1, "slow": 11, "evpn": 1,
+        })
+        counts = Counter(binary.split("::")[0] for binary, _ in self.groups["properties"])
+        self.assertEqual(counts, {"rsim-dd": 17, "rsim-core": 27, "rsim-engine": 13})
+        self.assertEqual(sum(len(self.groups[k]) * int(n) for k, n in suites.CASES.items()), 127000)
+
+    def test_duplicate_and_empty_registrations_are_rejected(self):
+        data = tomllib.loads(suites.MANIFEST.read_text())
+        data["frames"]["rsim-cli"] *= 2
+        with patch.object(tomllib, "loads", return_value=data):
+            with self.assertRaisesRegex(ValueError, "duplicate test"):
+                suites.load_suites()
+            data["frames"] = {}
+            with self.assertRaisesRegex(ValueError, "empty suite"):
+                suites.load_suites()
+
+    def test_a_new_property_or_ignored_case_needs_a_classification(self):
+        read = Path.read_text
+        for extra in (
+            "proptest! {\n    #[test]\n    fn new_case(x in 0..4) {}\n}",
+            "#[test]\n#[ignore]\nfn new_case() {}",
+            "proptest!(unrecognized);",
+        ):
+            def edited(path):
+                return read(path) + ("\n" + extra if path.name == "unique.rs" else "")
+
+            with self.subTest(extra=extra), patch.object(Path, "read_text", edited):
+                with self.assertRaises(ValueError):
+                    suites.check_sources(self.groups, ROOT / "crates")
+
+    def test_workspace_inventory_accepts_only_classified_ignores(self):
+        extra = {("rsim-engine::integration", "properties::ordinary")}
+        data = report(self.all_tests | extra, self.ignored)
+        suites.check_list("inventory", self.groups, data)
+        with self.assertRaisesRegex(ValueError, "compiled ignored"):
+            suites.check_list("inventory", self.groups, report(self.all_tests | extra, self.ignored | extra))
+        without_frames = self.all_tests - self.groups["frames"]
+        with self.assertRaisesRegex(ValueError, "missing compiled frames"):
+            suites.check_list("inventory", self.groups, report(without_frames, self.ignored))
+
+    def test_inventory_lists_all_tests_without_executing_them(self):
+        data = report(self.all_tests, self.ignored)
+        with patch.object(sys, "argv", ["suites.py", "inventory"]), \
+                patch.object(suites, "check_sources"), \
+                patch.object(suites.subprocess, "check_output", return_value=json.dumps(data)) as listing, \
+                patch.object(suites.subprocess, "run") as run:
+            suites.main()
+            args = listing.call_args.args[0]
+            self.assertIn("--workspace", args)
+            self.assertEqual(args[args.index("--run-ignored") + 1], "all")
+            run.assert_not_called()
+
+    def test_an_incomplete_or_broad_filter_stops_before_execution(self):
+        frames = self.groups["frames"]
+        for tests in (set(), {next(iter(frames))}, frames | {("rsim-cli", "frame::tests::other")}):
+            with self.subTest(tests=tests), patch.object(sys, "argv", ["suites.py", "frames"]), \
+                    patch.object(suites, "check_sources"), \
+                    patch.object(suites.subprocess, "check_output", return_value=json.dumps(report(tests, set()))), \
+                    patch.object(suites.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "frames"):
+                    suites.main()
+                run.assert_not_called()
+
+    def test_shared_build_runs_only_frames_and_slow_with_the_original_ignore_flags(self):
+        suite = "frames-and-slow"
+        tests = self.groups["frames"] | self.groups["slow"]
+        self.assertEqual(len(tests), 13)
+        data = report(tests, self.ignored)
+        with patch.object(sys, "argv", ["suites.py", suite]), \
+                patch.object(suites, "check_sources"), \
+                patch.object(suites.subprocess, "check_output", return_value=json.dumps(data)), \
+                patch.object(suites.subprocess, "run") as run:
+            suites.main()
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--run-ignored") + 1], "all")
+            self.assertEqual(run.call_args.kwargs["env"]["RSIM_DEEP_TESTS"], "1")
+            self.assertEqual(args[args.index("-E") + 1], suites.filterset(tests))
+            run.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "ignore status"):
+            suites.check_list(suite, self.groups, report(tests, set()))
+
+    def test_each_run_uses_the_validated_selection_and_mode(self):
+        packages = {
+            "properties": {"rsim-core", "rsim-dd", "rsim-engine"},
+            "sweep": {"rsim-engine"},
+            "frames": {"rsim-cli"},
+            "slow": {"rsim-api", "rsim-collect", "rsim-ingest"},
+            "evpn": {"rsim-routing"},
+        }
+        for suite, expected in packages.items():
+            tests = self.groups[suite]
+            data = report(tests, self.ignored)
+            with self.subTest(suite=suite), patch.object(sys, "argv", ["suites.py", suite]), \
+                    patch.object(suites, "check_sources"), patch.dict(suites.os.environ, clear=True), \
+                    patch.object(suites.subprocess, "check_output", return_value=json.dumps(data)) as listing, \
+                    patch.object(suites.subprocess, "run") as run:
+                suites.main()
+                args = run.call_args.args[0]
+                env = run.call_args.kwargs["env"]
+                self.assertTrue(run.call_args.kwargs["check"])
+                list_args = listing.call_args.args[0]
+                self.assertEqual(list_args[:5], ["cargo", "nextest", "list", "--message-format", "json"])
+                self.assertEqual(args[:5], ["cargo", "nextest", "run", "--no-tests", "fail"])
+                self.assertEqual(list_args[5:], args[5:-2] if suite == "evpn" else args[5:])
+                self.assertNotIn("--workspace", args)
+                self.assertEqual({args[i + 1] for i, key in enumerate(args) if key == "-p"}, expected)
+                expression = args[args.index("-E") + 1]
+                for binary, name in tests:
+                    self.assertIn(f"binary_id(={binary})", expression)
+                    self.assertIn(f"test(={name})", expression)
+                self.assertEqual(env.get("PROPTEST_CASES"), suites.CASES.get(suite))
+                self.assertEqual("RSIM_DEEP_TESTS" in env, suite == "frames")
+                self.assertEqual("sweep-check" in args, suite == "sweep")
+                self.assertEqual("--run-ignored" in args, suite in {"evpn", "slow"})
+                self.assertEqual("--release" in args, suite == "evpn")
+                if suite == "evpn":
+                    self.assertEqual(args[-2:], ["--test-threads", "1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

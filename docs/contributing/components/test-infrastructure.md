@@ -8,6 +8,8 @@ Add a test to an existing topic or register its module in the crate's [integrati
 
 Keep each Tier 1 test under 5 seconds. Mark multi-second end-to-end tests with `#[ignore = "slow-e2e"]`. Limit real sleeps to 100 ms. For longer waits, use a short test timeout or a paused Tokio clock with `tokio::time::advance`.
 
+Register each property, ignored test and deep frame comparison in the [suite manifest](../../../.github/ci/suites.toml) with its nextest binary ID and full test name. Run `python3 .github/ci/suites.py inventory` to check the registrations against the workspace. Run a selection with `python3 .github/ci/suites.py` followed by `properties`, `sweep`, `frames`, `slow` or `evpn`. Use `frames-and-slow` to compile the frame comparisons and the slow tests together.
+
 ## Build a topology
 
 Put each topology in its own module. Use [`Dev`](../../../crates/rsim-topologies/src/builders.rs) to qualify function IDs by device and attach synthetic source spans. Its `routes` helper builds a single VRF and `nexthop` assumes a complete neighbour table. The `endpoint` helper expects `<device>/in/<interface>` and assumes a connected `/24`. Use `add_host` to register the endpoint, client attachment and edge interface together. Keep [fixture profiles](../../../crates/rsim-topologies/src/profiles.rs) separate from verified vendor defaults.

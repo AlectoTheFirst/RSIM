@@ -1,0 +1,46 @@
+name: Rust test tools
+description: Restore compiled dependencies for a compatible Cargo build.
+inputs:
+  family:
+    description: Dependency graph and build profile
+    required: true
+  ui:
+    description: Install browser dependencies alongside the workspace toolchain
+    default: "false"
+  refresh:
+    description: Only install the linker needed for a dependency refresh
+    default: "false"
+outputs:
+  cache-hit:
+    description: Whether the dependency cache key matched exactly
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Install Rust and optional UI dependencies
+      shell: bash
+      env:
+        UI: ${{ inputs.ui }}
+      run: |
+        components=()
+        if [[ "$UI" == true ]]; then
+          npm ci --prefix ui &
+          npm_pid=$!
+          components=(--component clippy --component rustfmt)
+        fi
+        rustup toolchain install 1.99 --profile minimal "${components[@]}"
+        rustup default 1.99
+        if [[ "$UI" == true ]]; then
+          wait "$npm_pid"
+        fi
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      id: cache
+      with:
+        shared-key: rsim-deps-v1-${{ inputs.family }}
+        cache-workspace-crates: false
+        cache-bin: false
+        save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      if: inputs.refresh != 'true' || steps.cache.outputs.cache-hit != 'true'
+      with:
+        tool: ${{ inputs.refresh == 'true' && 'mold@3.0.0' || 'cargo-nextest@0.9.152,mold@3.0.0' }}

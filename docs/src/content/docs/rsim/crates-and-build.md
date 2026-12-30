@@ -73,6 +73,21 @@ For browser development, start `cargo run --locked -p rsim-api -- --allow-origin
 
 ## CI checks
 
-The main test job runs `cargo nextest run --workspace --locked --profile ci`. Separate jobs run the engine suite with `--features sweep-check` and `--features sweep-each-step`. These features exercise a sweep at each step with different slot reuse settings.
+CI tests the merge tree of a pull request when it is ready for review. The workspace job runs `cargo nextest run --workspace --locked --profile ci`. Changes to the engine and its dependencies also run the sweep checks with and without slot reuse. The `check` job requires each applicable job to pass.
 
-Deep verification runs the `deep` profile for property tests and checks release builds with `dd-check` and `contract-check`. The slow end-to-end job runs the ignored cases with `cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only`. The full commands and environment are in `.github/workflows/ci.yml` and `.github/workflows/nightly.yml`. The profiles are in `.config/nextest.toml`.
+Changes confined to Markdown and `docs/` skip the workspace, images, chart, dependency audit and CodeQL checks. The skill examples in `.agents/skills/rsim/examples/` require the full checks. CI still checks the contributor guides, skill discovery and CI policy and scans the commits for secrets.
+
+A version-only pull request must increase the stable workspace version and update exactly the 19 local package versions in `Cargo.lock`, the OpenAPI version, both Helm versions and the two release references in the deployment guide. The OpenAPI JSON contract suffix must stay the same. Any additional edit to this release change requires full CI.
+
+The version checks cover the package versions, generated UI bindings, browser tests and build, OpenAPI export, ETags, embedded UI, CLI version and MCP server identity and snapshot reloads. Security, chart, documentation and image checks still run. The two engine sweeps and the full workspace test run are skipped for this case.
+
+After a code change merges, CI checks that the Git tree matches a successful pull request run. It scans the full history for secrets. CodeQL also runs on code changes to `main` and on its daily schedule.
+
+Deep verification runs daily at 02:17 UTC. Apply the `full-checks` label to test the current pull request once. Apply it again after removing it to request another run. A manual run of `.github/workflows/nightly.yml` accepts these scopes.
+
+| Scope | Checks |
+|---|---|
+| `deep-oracles` | 2,000 cases per decision diagram, packet and engine property, 1,000 per engine property with `sweep-check` and the two frame comparisons with `RSIM_DEEP_TESTS=1` |
+| `slow-e2e` | The ignored API, collector and ingestion tests and the serial million-key EVPN test in release mode |
+| `release-invariants` | The release suites with `dd-check` and `contract-check` |
+| `all` | All three scopes |

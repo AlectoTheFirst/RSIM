@@ -1,0 +1,19 @@
+name: Build the RSIM images
+description: Share a BuildKit graph and the external Rust dependency layer across both targets.
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        use: false
+      id: builder
+    - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+      env:
+        DOCKER_BUILD_RECORD_UPLOAD: "false"
+      with:
+        builder: ${{ steps.builder.outputs.name }}
+        source: .
+        files: docker-bake.hcl
+        set: |
+          *.cache-from=type=gha,scope=rsim-amd64
+          rsim.cache-to=type=gha,scope=rsim-amd64,mode=max,ignore-error=true
