@@ -34,8 +34,8 @@ pub(super) fn run() {
         for sample in 0..if count { 1 } else { 4 } {
             let mut first = None;
             for scan in [sample % 2 == 0, sample % 2 != 0] {
-                let rows = input.clone();
                 let before = reset_peak();
+                let rows = input.clone();
                 let start = Instant::now();
                 let (fib, visits) = measure_closure(scan, || install(rows, false));
                 let elapsed = start.elapsed();
