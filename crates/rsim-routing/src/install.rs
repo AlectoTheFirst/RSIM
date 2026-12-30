@@ -2166,7 +2166,7 @@ mod tests {
                     measure_closure(false, || install(candidates.clone(), through));
                 assert_eq!(actual.entries(), expected.entries());
                 assert!(visits < scans, "order={descending} {visits} vs {scans}");
-                let check = |prefix| {
+                let check = |prefix: &str| {
                     let r = get(&actual, prefix).unwrap();
                     assert_eq!(
                         r.unknown_code(),

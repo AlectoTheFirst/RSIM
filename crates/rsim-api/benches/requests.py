@@ -42,9 +42,10 @@ def p95(values):
 
 
 def measure(port, waves):
-    created, _, cold = fetch(port, "/v1/twins/store/queries", QUERY)
+    created, body, cold = fetch(port, "/v1/twins/store/queries", QUERY)
     if created.status != 303:
-        raise RuntimeError(f"cold submission returned {created.status}")
+        raise RuntimeError(f"cold submission returned {created.status} "
+                           f"({json.loads(body)['code']}) after {cold:.2f} ms")
     path = created.getheader("Location") + "?form=full&compact=true"
     response, expected, first = fetch(port, path)
     if response.status != 200:
@@ -88,6 +89,14 @@ def main():
     parser.add_argument("--collector", type=Path, required=True)
     parser.add_argument("--waves", type=int, default=6)
     args = parser.parse_args()
+    if args.waves < 1:
+        parser.error("--waves must be positive")
+    revision = os.environ.get("RSIM_BENCH_REVISION") or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True).strip()
+    fixture = subprocess.check_output(
+        ["git", "rev-parse", "HEAD:demos/enterprise"], text=True).strip()
+    print(f"bench=requests revision={revision} fixture={fixture} waves={args.waves} "
+          f"rayon_threads=1 order={os.environ.get('RSIM_BENCH_ORDER', '1')}", flush=True)
     with TemporaryDirectory() as root:
         data = Path(root) / "data"
         env = {"HOME": root, "PATH": os.environ["PATH"], "RAYON_NUM_THREADS": "1"}

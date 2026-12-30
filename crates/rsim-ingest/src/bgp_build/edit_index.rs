@@ -83,32 +83,32 @@ pub(super) fn compact(seeds: &mut Vec<Seed>, removed: Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rsim_core::SourceSpan;
-    use rsim_routing::bgp::{AsPath, Asn, BgpPath, Peer, SessionKind};
-
-    fn seed(vrf: &str, peer: &str, prefix: &str, line: u32) -> Seed {
-        let neighbor = peer.parse().unwrap();
-        let peer = Peer {
-            address: Some(neighbor),
-            router_id: None,
-            kind: SessionKind::Ebgp,
-            asn: Asn(64500),
-        };
-        let mut path = BgpPath::new(peer, Some(neighbor), AsPath::sequence(&[64500]));
-        path.spans.push(SourceSpan::line("observed", line));
-        Seed {
-            device: "edge".into(),
-            vrf: vrf.into(),
-            neighbor,
-            key: RouteKey::unicast(prefix.parse().unwrap()),
-            path,
-            received: true,
-        }
-    }
-
     #[test]
     fn indexed_batches_keep_tied_paths_and_replay_withdrawals_and_restores_in_order() {
+        use super::*;
+        use rsim_core::SourceSpan;
+        use rsim_routing::bgp::{AsPath, Asn, BgpPath, Peer, SessionKind};
+
+        fn seed(vrf: &str, peer: &str, prefix: &str, line: u32) -> Seed {
+            let neighbor = peer.parse().unwrap();
+            let peer = Peer {
+                address: Some(neighbor),
+                router_id: None,
+                kind: SessionKind::Ebgp,
+                asn: Asn(64500),
+            };
+            let mut path = BgpPath::new(peer, Some(neighbor), AsPath::sequence(&[64500]));
+            path.spans.push(SourceSpan::line("observed", line));
+            Seed {
+                device: "edge".into(),
+                vrf: vrf.into(),
+                neighbor,
+                key: RouteKey::unicast(prefix.parse().unwrap()),
+                path,
+                received: true,
+            }
+        }
+
         let target = seed("blue", "192.0.2.1", "198.51.100.0/24", 1);
         let mut other = target.clone();
         other.device = "other".into();

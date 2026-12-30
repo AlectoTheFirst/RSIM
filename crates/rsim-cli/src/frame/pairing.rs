@@ -36,8 +36,6 @@ pub(super) fn unmatched<T: Hash + Eq>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn first_occurrences_match_the_ordered_scan_even_with_repeated_and_removed_values() {
         let groups: Vec<Vec<usize>> = (0..=5)
@@ -68,7 +66,7 @@ mod tests {
                     .filter(|&j| !used[j])
                     .map(|j| (4 + j) as u32)
                     .collect();
-                let actual = unmatched(7..7 + a.len(), 4..4 + b.len(), |side, i| {
+                let actual = super::unmatched(7..7 + a.len(), 4..4 + b.len(), |side, i| {
                     if side == 0 { a[i - 7] } else { b[i - 4] }
                 });
                 assert_eq!(actual, (removed, added), "{a:?} {b:?}");

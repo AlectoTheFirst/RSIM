@@ -32,6 +32,30 @@ The [merge check](../../.github/ci/evidence.py) requires a successful pull reque
 
 For a [version-only change](../../.github/ci/version_only.py), run `npm --prefix ui run api:check`, `npm --prefix ui test` and `npm --prefix ui run build`. Then run `RSIM_UI_REQUIRED=1 python3 .github/ci/version_checks.py`. The command checks the locked package versions, the version in the built UI, CLI and MCP server and the selected API, CLI and reload tests.
 
+## Repeat a performance comparison
+
+Run one benchmark at a time on an idle host. Keep the fixture, workload, compiler profile and thread count fixed. Alternate the order of the two builds across repetitions. For a binary outside its checkout, set `RSIM_BENCH_REVISION` to the commit that built it. Set `RSIM_BENCH_FIXTURE` to the shared fixture revision and `RSIM_BENCH_ORDER` to the position of each run.
+
+Run timing and heap accounting in separate processes. For example, run the scale benchmark with `RSIM_SCALE_COUNT=0` for elapsed time and `RSIM_SCALE_COUNT=1` for allocations. Set `RSIM_BENCH_SAMPLE=1` only when sampling an uncounted process. Keep each output in a separate file. Use [bench_report.py](../../.github/ci/bench_report.py) to compare a named row across runs. Check output counts, limits, replies and evidence before interpreting a change in time or memory.
+
+| Workload | Command |
+|---|---|
+| Table pages, exports and duplicate rows | `cargo bench --locked -p rsim-cli --bench scale --bench duplicate_keys` |
+| Ingress, rendering and region comparisons | `cargo bench --locked -p rsim-cli --features test-fixtures --bench ingress --bench regions` |
+| Floods, alternatives and reply state | `cargo bench --locked -p rsim-engine --bench admission --bench flow_state` |
+| Ordered edits and shared scenario builds | `cargo bench --locked -p rsim-ingest --features routing-metrics --bench seed_edits --bench scenario_sweep` |
+| Route components and solver work | `cargo bench --locked -p rsim-routing --bench routing --bench ospf_area` |
+| First and repeated changes | `cargo bench --locked -p rsim-collect --features delta-routing --bench delta` |
+| Retained revisions and serialized bytes | `cargo bench --locked -p rsim-scenario --bench history` |
+
+For HTTP contention, build the API and collector with the same profile. The [request runner](../../crates/rsim-api/benches/requests.py) creates a disposable enterprise store, binds to loopback and compares every compact result with the first complete answer. Each wave also requests metadata. Compare handler time with end-to-end time at the same concurrency. The difference includes transport and client scheduling.
+
+```sh
+cargo build --locked --release -p rsim-api -p rsim-collect
+python3 -B crates/rsim-api/benches/requests.py \
+  --api target/release/rsim-api --collector target/release/rsim-collect
+```
+
 ## Rust dependency caches
 
 Pull requests restore dependencies from `main`. Both sweep jobs share the engine cache with the scheduled property checks. The workspace, frame and slow tests, and release checks each use separate caches. The [Rust dependencies workflow](../../.github/workflows/rust-cache.yml) refreshes workspace dependencies after changes to manifests, the lockfile or cache inputs. It compiles the locked graph with empty local targets and removes those targets before saving. An exact release substitution skips this refresh.

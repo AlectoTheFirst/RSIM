@@ -237,9 +237,7 @@ fn an_xr_policy_limits_imports_on_the_border_and_the_ospf_only_router() {
             );
             assert!(range.reason.contains(PEER));
             assert_eq!(
-                imports
-                    .iter()
-                    .any(|r| r.prefix.to_string() == "10.0.0.0/8"),
+                imports.iter().any(|r| r.prefix.to_string() == "10.0.0.0/8"),
                 aggregate
             );
             let twin = scenario.builder.build().unwrap();
