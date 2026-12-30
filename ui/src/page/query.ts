@@ -242,6 +242,13 @@ export function fieldsOf(echo: Record<string, unknown>): Fields {
 /** A request stays current through its POST and GET until another request or snapshot replaces it. */
 export class TraceRequests {
   private pending: { twin: string } | null = null;
+  private generation = 0;
+
+  /** A delayed draft read may apply only within the selection that started it. */
+  selection() {
+    const generation = this.generation;
+    return () => this.generation === generation;
+  }
 
   start(twin: string) {
     const request = { twin };
@@ -250,11 +257,13 @@ export class TraceRequests {
   }
 
   cancel() {
+    this.generation++;
     this.pending = null;
   }
 
   switchTo(twin: string, live = false) {
-    if (!this.pending || this.pending.twin === "store" || keepTrace(this.pending.twin, twin, live)) return false;
+    if (!this.pending || keepTrace(this.pending.twin, twin, live)) return false;
+    if (this.pending.twin === "store" && live && isSnapshot(twin)) return false;
     this.cancel();
     return true;
   }

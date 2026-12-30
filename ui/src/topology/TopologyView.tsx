@@ -2,8 +2,7 @@
 // it, the chips of the query and the scope, its controls, and the panel of
 // the selected card.
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { ApiProblem, type TraceResult, getInventory, queryForMap, allRows, topologyFileUrl } from "../api/client";
-import { type Site, sitesByName } from "../inventory/model";
+import { ApiProblem, type TraceResult, queryForMap, allRows, rowPages, topologyFileUrl } from "../api/client";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { Icon } from "../page/Icon";
 import { MenuButton } from "../page/Menu";
@@ -17,7 +16,7 @@ import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
 import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathListing, pathsOf, queryText, withPeers } from "./paths";
-import { type Scope, collapseScope, enrichment, expandScope, outsideScope, resolveScope, routingLayers, scopeApi, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
+import { type Scope, collapseScope, enrichment, expandScope, mapSites, outsideScope, resolveScope, routingLayers, scopeApi, scopeOf, scopeSearch, withoutQuery } from "./scope";
 import { type MapIndex, indexLayout } from "./view";
 import type { EditIn, TopologyOverlay } from "../whatif/model";
 
@@ -79,8 +78,13 @@ function problemText(e: unknown): string {
 }
 
 export async function guestsOfNode(twin: string, device: string, signal: AbortSignal): Promise<PathEndpoint[]> {
-  const t = await allRows(twin, "guests", { device, columns: "device,endpoint,port" }, signal);
-  return guestsOf(t.columns, t.rows);
+  const guests: PathEndpoint[] = [];
+  const filter = { device, columns: "device,endpoint,port", limit: "1000" };
+  for await (const { page, restart } of rowPages(twin, "guests", filter, signal)) {
+    if (restart) guests.length = 0;
+    guests.push(...guestsOf(page.columns, page.rows));
+  }
+  return guests;
 }
 
 export function TopologyView(props: TopologyProps) {
@@ -95,8 +99,10 @@ export function TopologyView(props: TopologyProps) {
   const down = props.down ?? [];
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
-  const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(canReadInventory ? undefined : null);
-  const [siteRecords, setSiteRecords] = useState<ReadonlyMap<string, Site>>(new Map());
+  const [siteOpen, setSiteOpen] = useState(false);
+  const site = scope.kind === "site" ? scope.site : null;
+  const needSites = siteOpen || site !== null;
+  const [inventory, setInventory] = useState<Awaited<ReturnType<typeof mapSites>>>(null);
   const [inventoryProblem, setInventoryProblem] = useState<string | null>(null);
   const [paths, setPaths] = useState<{ key: string; list: MapPath[]; listing: ReturnType<typeof pathListing> | null; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
     null,
@@ -125,20 +131,18 @@ export function TopologyView(props: TopologyProps) {
   }, [drawKey]);
 
   useEffect(() => {
-    if (!canReadInventory) {
+    if (!canReadInventory || !canReadDevices || !needSites) {
       setInventory(null);
-      setSiteRecords(new Map());
-      setInventoryProblem("Inventory access denied");
+      setInventoryProblem(!canReadInventory ? "Inventory access denied" : null);
       return;
     }
     let live = true;
     const controller = new AbortController();
-    setInventory(undefined);
-    getInventory(controller.signal)
+    setInventory(null);
+    mapSites(site, needSites, canReadInventory && canReadDevices, controller.signal)
       .then((inv) => {
         if (!live) return;
-        setInventory(inv.devices.map((d) => ({ name: d.name, site: d.site ?? null })));
-        setSiteRecords(sitesByName(inv.sites));
+        setInventory(inv);
         setInventoryProblem(null);
       })
       .catch((e: unknown) => {
@@ -150,7 +154,7 @@ export function TopologyView(props: TopologyProps) {
       live = false;
       controller.abort();
     };
-  }, [canReadInventory, inventoryTry]);
+  }, [site, needSites, canReadInventory, canReadDevices, inventoryTry]);
 
   useEffect(() => {
     if (!twin || !qid) {
@@ -179,14 +183,14 @@ export function TopologyView(props: TopologyProps) {
     : scope.kind === "paths" ? pathsNow?.problem ?? null
     : scope.kind === "site" ? (!canReadDevices || !canReadInventory ? "Site access denied" : inventoryProblem)
     : null;
-  const waiting = !twin || readProblem !== null || (scope.kind === "paths" && pathList === null) || (scope.kind === "site" && inventory === undefined);
+  const waiting = !twin || readProblem !== null || (scope.kind === "paths" && pathList === null) || (site !== null && inventory?.site !== site);
 
   useEffect(() => {
     if (waiting) return;
     const controller = new AbortController();
     const { signal } = controller;
     const draw = async () => {
-      const r = await resolveScope(scope, scopeApi(twin, signal, true), inventory ?? null, pathList, canReadDevices);
+      const r = await resolveScope(scope, scopeApi(twin, signal, true), inventory?.devices ?? null, pathList, canReadDevices);
       if (signal.aborted) return;
       if (r.state !== "draw") {
         setShown({ ...r, key: drawKey });
@@ -204,7 +208,7 @@ export function TopologyView(props: TopologyProps) {
         enrichment("Routing layers", true, () => routingLayers(r.topology, r.devices, signal), r.topology),
         enrichment("Endpoints", canReadAttachments, () => api.endpointCounts(r.devices), new Map<string, number>()),
         enrichment("Neighbours", canReadNeighbours, () => api.outside(r.devices), []),
-        enrichment("Device facts", canReadDevices, async () => vendorsOf(await allRows(served, "devices", {
+        enrichment("Device facts", canReadDevices, async () => !r.devices.length ? new Map<string, string>() : vendorsOf(await allRows(served, "devices", {
           device: r.devices.join(","), columns: "device,vendor",
         }, signal)), new Map<string, string>()),
       ]);
@@ -272,7 +276,6 @@ export function TopologyView(props: TopologyProps) {
   );
 
   const setScope = (s: Scope) => props.navigate(scopeSearch(props.search, s));
-  const sites = useMemo(() => (inventory ? sitesOf(inventory) : []), [inventory]);
   const wide: Scope = qid ? { kind: "paths", expand: [] } : { kind: "twin" };
   const onDevice = (name: string) => {
     if (name !== "") setScope({ kind: "device", device: name, expand: [] });
@@ -296,7 +299,7 @@ export function TopologyView(props: TopologyProps) {
   const controls = (
     <span class="map-controls">
       {chips}
-      {canReadDevices && canReadInventory && sites.length > 0 ? <SiteField sites={sites} records={siteRecords} site="" onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
+      {canReadDevices && canReadInventory ? <SiteField sites={inventory?.names ?? []} records={inventory?.records ?? new Map()} site="" onOpen={setSiteOpen} onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
       {drawn && drawn.layers.length > 1 ? (
         <span class="map-field">
           <span class="t-label">Layer</span>

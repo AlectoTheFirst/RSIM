@@ -3,8 +3,8 @@
 // with its neighbours. The scopes of the paths and of a device add the
 // neighbours of each expanded device. A scope of more than 300 devices does
 // not draw.
-import { ApiProblem, allRows, getQuerySteps, getTopology, tableRows, tableUnique } from "../api/client";
-import { type Site, siteWords } from "../inventory/model";
+import { ApiProblem, getInventory, getQuerySteps, getTopology, rowPages, tableRows, tableUnique } from "../api/client";
+import { type Site, sitesByName, siteWords } from "../inventory/model";
 import { type OutsideNeighbour, type TopologyOut, countsOf, isTwinDevice, natural, neighboursOf } from "./graph";
 import { type MapPath, pathDevices, pathsOf } from "./paths";
 import { pickerLimit } from "../page/pick";
@@ -94,6 +94,17 @@ export function sitesOf(devices: readonly { site?: string | null }[]): string[] 
   return [...s].sort(natural);
 }
 
+/** Site labels come from current inventory, including names with no site
+ * record. Keep assignments only for the site that the map requested. */
+export async function mapSites(site: string | null, open: boolean, allowed: boolean, signal: AbortSignal) {
+  if (!allowed || (!open && site === null)) return null;
+  const inv = await getInventory(signal);
+  const names = sitesOf(inv.devices);
+  const records = sitesByName(inv.sites);
+  const devices = site === null ? [] : inv.devices.filter((d) => d.site === site).map((d) => ({ name: d.name, site }));
+  return { site, names, records, devices };
+}
+
 const NO_RECORDS: ReadonlyMap<string, Site> = new Map();
 
 /**
@@ -161,12 +172,18 @@ export function scopeApi(twin: string, signal?: AbortSignal, physical = false): 
     async endpointCounts(devices) {
       if (devices.length === 0) return new Map();
       const out = await tableUnique(twin, "attachments", { columns: "device", device: devices.join(",") }, signal);
+      if (twin !== "store" && out.twin.id !== twin) throw new ApiProblem(410, "snapshot_replaced", "The endpoints belong to another snapshot.");
       return countsOf(out.columns, out.rows);
     },
     async outside(devices) {
       if (devices.length === 0) return [];
-      const { columns, rows } = await allRows(twin, "neighbours", { device: devices.join(",") }, signal);
-      return neighboursOf(columns, rows);
+      const links: OutsideNeighbour[] = [];
+      const filter = { device: devices.join(","), columns: "device,port,neighbour,remote_port", limit: "1000" };
+      for await (const { page, restart } of rowPages(twin, "neighbours", filter, signal)) {
+        if (restart) links.length = 0;
+        links.push(...neighboursOf(page.columns, page.rows));
+      }
+      return links;
     },
     async paths(qid) {
       return pathsOf(await getQuerySteps(twin, qid));
@@ -332,6 +349,7 @@ export async function enrichment<T>(name: string, allowed: boolean, read: () => 
 
 /** Enrich only the devices of the physical scope on its served snapshot. */
 export async function routingLayers(topology: TopologyOut, devices: readonly string[], signal: AbortSignal): Promise<TopologyOut> {
+  if (!devices.length) return topology;
   const extra = await getTopology(topology.twin.id, { device: devices.join(","), layer: "overlay,underlay" }, signal);
   if (extra.twin.id !== topology.twin.id) throw new ApiProblem(410, "snapshot_replaced", "The routing layers belong to another snapshot.");
   return {

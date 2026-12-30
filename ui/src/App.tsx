@@ -48,6 +48,7 @@ function readUrl(): { twin: string | null; q: string | null } {
  */
 export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const user = props.user ?? null;
+  const access = JSON.stringify([user?.name, user?.auth_source, user?.scopes, user?.tables]);
   const navViews = useMemo(() => navFor(user), [user]);
   const canManageTokens = user !== null && hasScope(user, "rsim.tokens.own");
   const canAdmin = user !== null && hasScope(user, "rsim.admin");
@@ -193,6 +194,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
    */
   function applySession(s: WhatIfSession | null) {
     const prev = sessionRef.current;
+    if (s?.scenario.twin.id !== prev?.scenario.twin.id || (s && requestedMode !== "scenario")) invalidateQuery();
     if (s && (s.kind !== prev?.kind || s.scenario.scenario !== prev?.scenario.scenario)) {
       setWhatIfSuites([...(s.scenario.suites ?? [])]);
     }
@@ -209,11 +211,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       setDraftRestored(true);
       return;
     }
+    const current = requests.selection();
     getDraft(name)
       .then((sc) => {
-        if (!sessionRef.current) applySession(sessionOf(sc));
+        if (current() && !sessionRef.current) applySession(sessionOf(sc));
       })
-      .catch(() => storeDraft(null))
+      .catch(() => { if (current()) storeDraft(null); })
       .finally(() => setDraftRestored(true));
   }, []);
 
@@ -439,12 +442,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const onTwin = (id: string | null) => {
     const next = id === "store" ? null : id;
     if (next === pin) return;
+    invalidateQuery();
     setPin(next);
     if (shownTwin(twins, next) === twin) {
       navigate(withPin(window.location.search, next));
       return;
     }
-    invalidateQuery();
     setResult(null);
     navigate(view === "Trace" ? viewSearch("Trace", next ?? "") : withTwin(window.location.search, next));
   };
@@ -465,9 +468,11 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     : undefined;
 
   const openScenario = (kind: "draft" | "named", name: string) => {
+    invalidateQuery();
+    const current = requests.selection();
     (kind === "draft" ? getDraft(name) : getScenario(name))
-      .then((sc) => applySession(sessionOf(sc)))
-      .catch((e: unknown) => toastProblem(errText(e)));
+      .then((sc) => { if (current()) applySession(sessionOf(sc)); })
+      .catch((e: unknown) => { if (current()) toastProblem(errText(e)); });
   };
 
   const activeTwin = evalTwin || twin;
@@ -476,7 +481,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const traceTime = result && liveTrace && result.twin < activeTwin ? snapshotTime(result.twin) : null;
   const expiredTrace = traceTime !== null && store?.previous !== result?.twin;
   useEffect(() => {
-    if (requests.switchTo(activeTwin, liveTrace)) setBusy(false);
+    if (requests.switchTo(activeTwin || "store", liveTrace)) setBusy(false);
     setResult((last) => last && keepTrace(last.twin, activeTwin, liveTrace) ? last : null);
   }, [activeTwin, liveTrace]);
   // The twin of the URL of a link: the scenario twin, else the pinned twin, else none in Live mode.
@@ -555,6 +560,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     content = (
       <div class="page fill">
         <TopologyView
+          key={access}
           twin={evalTwin}
           qid={expiredLink ? null : queryOf(search)}
           trace={canQuery && !expiredTrace ? result : null}
@@ -616,6 +622,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   } else {
     content = (
       <TraceView
+        key={access}
         twin={activeTwin}
         baseTwin={traceBaseTwin}
         fields={fields}
@@ -632,6 +639,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           if (result) void load(activeTwin, result.qid, performance.now(), result.down, true);
         }}
         onTopology={canTopology && result && !expiredTrace ? (qid, branch) => {
+          invalidateQuery();
           if (isSnapshot(result.twin)) setPin(result.twin);
           navigate(topologySearch(result.twin, qid, branch));
         } : undefined}
@@ -671,7 +679,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         <WhatIfBar
           session={whatIfSession}
           mode={whatIfMode}
-          onMode={setWhatIfMode}
+          onMode={(mode) => {
+            if (mode !== whatIfMode) invalidateQuery();
+            setWhatIfMode(mode);
+          }}
           onSwitch={openScenario}
           canWrite={canWhatIfWrite}
           onSave={async (name) => {

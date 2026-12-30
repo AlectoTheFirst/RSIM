@@ -71,7 +71,7 @@ function QueryValue(props: {
   const picks = endpoints || entry || names.length > 0;
   const [edited, setEdited] = useState(false);
   const [state, setState] = useState<PickerState>(PICKER_CLOSED);
-  const [pages, onMore] = usePages(`${props.twin} ${props.value}`);
+  const [pages, onMore] = usePages(JSON.stringify([props.twin, props.value, state.open]));
   const found = useEndpoints(props.twin, props.value, endpoints && edited, pages);
   const entries = useEntryList(props.twin, props.value, entry && state.open, entry ? (props.found ?? null) : null, pages);
   const named = names.length ? filterValues(names, valueToken(props.name, props.value)) : [];

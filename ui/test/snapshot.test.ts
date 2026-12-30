@@ -170,3 +170,32 @@ it("ignores an earlier snapshot response before the first result", async () => {
   expect(next()).toBe(true);
   expect(current()).toBe(false);
 });
+
+it("rejects a late store response on draft restoration but follows automatic Live updates", async () => {
+  const requests = new TraceRequests();
+  const restore = requests.selection();
+  const current = requests.start("store");
+  const pending = Promise.resolve("store answer").then((answer) => current() ? answer : null);
+  expect(requests.switchTo(PREVIOUS, true)).toBe(false);
+  expect(requests.switchTo(HELD, true)).toBe(false);
+  expect(restore()).toBe(true);
+  expect(requests.switchTo(HELD + "~d-0000000000000001~a")).toBe(true);
+  expect(await pending).toBeNull();
+  const draft = requests.start(HELD + "~d-0000000000000001~a");
+  expect(requests.switchTo(HELD + "~d-0000000000000001~b")).toBe(true);
+  expect(draft()).toBe(false);
+});
+
+it("an explicit pin ends the Live selection even when the displayed snapshot stays the same", () => {
+  const requests = new TraceRequests();
+  const restore = requests.selection();
+  const store = requests.start("store");
+  expect(requests.switchTo(HELD)).toBe(true);
+  expect(store()).toBe(false);
+  expect(restore()).toBe(false);
+  const old = requests.start(HELD);
+  requests.cancel();
+  const pinned = requests.start(HELD);
+  expect(old()).toBe(false);
+  expect(pinned()).toBe(true);
+});

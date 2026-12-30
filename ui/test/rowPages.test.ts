@@ -86,7 +86,10 @@ it("includes guest and inventory evidence after row 1,000", async () => {
 
 it("continues after an earlier match through server page limits without resetting the search", async () => {
   const paths = serve(page(a, "edge-a", "one"), page(a, "edge-b", "two"), page(a, "edge-c", null));
-  const result = await pickerRows("store", "devices", { "device.prefix": "edge", limit: "50" }, new AbortController().signal);
+  const reader = pickerRows("store", "devices", { "device.prefix": "edge", limit: "50" }, new AbortController().signal);
+  const { value: result, done } = await reader.next();
+  if (done) throw new Error("Missing matches");
+  expect((await reader.next()).done).toBe(true);
   expect(result.rows).toEqual([["edge-a"], ["edge-b"], ["edge-c"]]);
   expect(paths.every(p => p.includes("device.prefix=edge&limit=50"))).toBe(true);
   expect(paths[2]).toContain("cursor=two");
