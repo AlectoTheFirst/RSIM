@@ -740,29 +740,86 @@ pub fn combine_flood(copies: &[Summary]) -> Summary {
 /// The summary parts of the nodes of one run, from the end of each path
 /// back to the start. Each part holds original requests.
 pub fn aggregate(nodes: &[ExecNode]) -> Result<Vec<Part>, String> {
-    aggregate_nodes(nodes, None)?[0]
+    summarize(nodes, None, false)?[0]
         .take()
+        .map(|parts| parts.to_vec())
         .ok_or_else(|| "the run has no node".to_string())
 }
 
-/// Per-node summaries for tracing the decisions behind a result. When
-/// supplied, the scratch arena isolates evidence reads from the answer.
+/// Owned per-node summaries. Use [`shared_summaries`] when reading evidence
+/// from a trace with common suffixes.
 pub fn aggregate_nodes(
     nodes: &[ExecNode],
     scratch: Option<&Arc<rsim_core::SetArena>>,
 ) -> Result<Vec<Option<Vec<Part>>>, String> {
+    Ok(shared_summaries(nodes, scratch)?
+        .into_iter()
+        .map(|p| p.map(|v| v.to_vec()))
+        .collect())
+}
+
+pub type NodeSummaries = Vec<Option<Arc<[Part]>>>;
+
+/// Per-node summaries for tracing the decisions behind a result. When
+/// supplied, the scratch arena isolates evidence reads from the answer.
+pub fn shared_summaries(
+    nodes: &[ExecNode],
+    scratch: Option<&Arc<rsim_core::SetArena>>,
+) -> Result<NodeSummaries, String> {
+    summarize(nodes, scratch, true)
+}
+
+/// The maximum number of pairwise intersections across the decisions of a run.
+pub const SUMMARY_INTERSECTIONS: usize = 1_000_000;
+
+fn summarize(
+    nodes: &[ExecNode],
+    scratch: Option<&Arc<rsim_core::SetArena>>,
+    retain: bool,
+) -> Result<NodeSummaries, String> {
     if nodes.is_empty() {
         return Err("the run has no node".to_string());
     }
-    let mut parts: Vec<Option<Vec<Part>>> = vec![None; nodes.len()];
+    let mut parts: NodeSummaries = vec![None; nodes.len()];
+    let mut remaining = vec![0usize; nodes.len()];
+    if !retain {
+        for child in nodes
+            .iter()
+            .flat_map(|node| node.edges.iter().filter_map(|edge| edge.next))
+        {
+            remaining[child] += 1;
+        }
+    }
+    let mut room = SUMMARY_INTERSECTIONS;
     let mut stack: Vec<(usize, bool)> = vec![(0, false)];
     while let Some((i, ready)) = stack.pop() {
         if parts[i].is_some() {
             continue;
         }
         if ready {
-            let p = aggregate_node(&nodes[i], &parts, scratch)?;
+            let p = match nodes[i].edges.as_slice() {
+                [edge]
+                    if edge.next.is_some()
+                        && edge.end.is_none()
+                        && edge.step.alternative.is_none()
+                        && edge.step.flood_copy.is_none() =>
+                {
+                    let child = edge.next.expect("single successor");
+                    parts[child].clone().ok_or_else(|| {
+                        format!("the child of {} has no summary", nodes[i].function)
+                    })?
+                }
+                _ => aggregate_node(&nodes[i], &parts, scratch, &mut room)?.into(),
+            };
             parts[i] = Some(p);
+            if !retain {
+                for child in nodes[i].edges.iter().filter_map(|e| e.next) {
+                    remaining[child] -= 1;
+                    if remaining[child] == 0 {
+                        parts[child] = None;
+                    }
+                }
+            }
             continue;
         }
         stack.push((i, true));
@@ -774,6 +831,12 @@ pub fn aggregate_nodes(
             }
         }
     }
+    let arena = scratch.or_else(|| nodes[0].edges.first().map(|e| e.step.output.arena()));
+    if let Some(fault) = arena.and_then(|a| a.fault()) {
+        return Err(format!(
+            "packet-set fault while combining summaries: {fault:?}"
+        ));
+    }
     Ok(parts)
 }
 
@@ -781,6 +844,7 @@ pub fn aggregate_nodes(
 enum Acc {
     Sum(Summary),
     CandForcedUnknown,
+    Exhausted,
 }
 
 enum CombineMode<'a> {
@@ -795,13 +859,16 @@ impl CombineMode<'_> {
             CombineMode::Paths => match cur {
                 Acc::Sum(a) => Acc::Sum(combine_paths(&[a.clone(), next.clone()])),
                 Acc::CandForcedUnknown => unreachable!("paths mode uses Acc::Sum"),
+                Acc::Exhausted => Acc::Exhausted,
             },
             CombineMode::Flood => match cur {
                 Acc::Sum(a) => Acc::Sum(combine_flood(&[a.clone(), next.clone()])),
                 Acc::CandForcedUnknown => unreachable!("flood mode uses Acc::Sum"),
+                Acc::Exhausted => Acc::Exhausted,
             },
             CombineMode::Candidates(_) => match cur {
                 Acc::CandForcedUnknown => Acc::CandForcedUnknown,
+                Acc::Exhausted => Acc::Exhausted,
                 Acc::Sum(a) => {
                     if matches!(a, Summary::DependsOnPath(_))
                         || matches!(next, Summary::DependsOnPath(_))
@@ -824,6 +891,10 @@ impl CombineMode<'_> {
     fn finish(&self, acc: Acc) -> Summary {
         match (self, acc) {
             (_, Acc::Sum(s)) => s,
+            (_, Acc::Exhausted) => Summary::Same(Verdict::Unknown(Reason::new(
+                ReasonCode::SetBudget,
+                "summary intersection limit reached",
+            ))),
             (CombineMode::Candidates(choice), Acc::CandForcedUnknown) => {
                 Summary::Same(Verdict::Unknown(Reason::new(
                     ReasonCode::SelectionNotCollected,
@@ -835,31 +906,13 @@ impl CombineMode<'_> {
     }
 }
 
-fn merge_acc(items: Vec<(PacketSet, Acc)>) -> Vec<(PacketSet, Acc)> {
-    let mut out: Vec<(PacketSet, Acc)> = Vec::new();
-    let mut at: BTreeMap<Acc, usize> = BTreeMap::new();
-    for (packets, acc) in items {
-        if packets.is_empty() {
-            continue;
-        }
-        match at.get(&acc).copied() {
-            Some(i) => out[i].0 = out[i].0.union(&packets),
-            None => {
-                at.insert(acc.clone(), out.len());
-                out.push((packets, acc));
-            }
-        }
-    }
-    out
-}
-
 /// The parts of one alternative or one copy, combined incrementally with the
 /// parts of the others by intersection and merged after each group.
 #[allow(
     clippy::mutable_key_type,
     reason = "the order of a packet set uses its edge and its arena address, which do not change"
 )]
-fn refine(groups: Vec<Vec<Part>>, mode: CombineMode<'_>) -> Vec<Part> {
+fn refine(groups: Vec<Vec<Part>>, mode: CombineMode<'_>, room: &mut usize) -> Vec<Part> {
     let mut acc: Vec<(PacketSet, Acc)> = Vec::new();
     for (i, g) in groups.into_iter().enumerate() {
         let g = merge(g);
@@ -881,23 +934,61 @@ fn refine(groups: Vec<Vec<Part>>, mode: CombineMode<'_>) -> Vec<Part> {
             .iter()
             .filter_map(|(s, _)| index.get(s).copied())
             .collect();
-        let mut next = Vec::new();
+        let mut next = Vec::<(PacketSet, Acc)>::new();
+        let mut at = BTreeMap::<Acc, usize>::new();
+        let mut push = |packets: PacketSet, value: Acc| {
+            if let Some(&j) = at.get(&value) {
+                next[j].0 = next[j].0.union(&packets);
+            } else {
+                at.insert(value.clone(), next.len());
+                next.push((packets, value));
+            }
+        };
+        let unmatched: Vec<_> = g
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| !equal.contains(j))
+            .map(|(_, p)| p)
+            .collect();
         for (s, cur) in &acc {
             if let Some(&j) = index.get(s) {
-                next.push((s.clone(), mode.step(cur, &g[j].summary)));
+                push(s.clone(), mode.step(cur, &g[j].summary));
                 continue;
             }
-            for (j, p) in g.iter().enumerate() {
-                if equal.contains(&j) {
-                    continue;
+            if matches!(cur, Acc::Exhausted) {
+                push(s.clone(), Acc::Exhausted);
+                continue;
+            }
+            // Equal partitions are disjoint from every remaining part.
+            // Track leftovers only at the boundary of the work allowance.
+            let mut left = (*room < unmatched.len()).then(|| s.clone());
+            for p in &unmatched {
+                if *room == 0 {
+                    if let Some(rest) = left
+                        && !rest.is_empty()
+                    {
+                        push(rest, Acc::Exhausted);
+                    }
+                    break;
                 }
+                *room -= 1;
                 let inter = s.intersect(&p.packets);
+                if s.arena().fault().is_some() {
+                    return Vec::new();
+                }
                 if !inter.is_empty() {
-                    next.push((inter, mode.step(cur, &p.summary)));
+                    let complete = inter == *s;
+                    if let Some(rest) = &mut left {
+                        *rest = rest.difference(&inter);
+                    }
+                    push(inter, mode.step(cur, &p.summary));
+                    if complete {
+                        break;
+                    }
                 }
             }
         }
-        acc = merge_acc(next);
+        acc = next;
     }
     acc.into_iter()
         .map(|(packets, a)| Part {
@@ -930,8 +1021,9 @@ type Groups = BTreeMap<u32, Vec<Part>>;
 /// The parts of one node. It reads the parts of each child from `done`.
 fn aggregate_node(
     node: &ExecNode,
-    done: &[Option<Vec<Part>>],
+    done: &[Option<Arc<[Part]>>],
     scratch: Option<&Arc<rsim_core::SetArena>>,
+    room: &mut usize,
 ) -> Result<Vec<Part>, String> {
     let mut plain = Vec::new();
     let mut choices: BTreeMap<(FunctionId, String), (AlternativeKind, Groups)> = BTreeMap::new();
@@ -947,7 +1039,7 @@ fn aggregate_node(
             }],
             (None, Some(n)) => done[n]
                 .as_ref()
-                .cloned()
+                .map(|v| v.to_vec())
                 .ok_or_else(|| format!("the child of {} has no summary", node.function))?,
             (None, None) => return Err(format!("an edge of {} has no end", node.function)),
         };
@@ -983,12 +1075,16 @@ fn aggregate_node(
     for ((choice, _), (kind, alts)) in choices {
         let groups = alts.into_values().collect();
         all.extend(match kind {
-            AlternativeKind::Choice => refine(groups, CombineMode::Paths),
-            AlternativeKind::Candidate => refine(groups, CombineMode::Candidates(&choice)),
+            AlternativeKind::Choice => refine(groups, CombineMode::Paths, room),
+            AlternativeKind::Candidate => refine(groups, CombineMode::Candidates(&choice), room),
         });
     }
     for copies in floods.into_values() {
-        all.extend(refine(copies.into_values().collect(), CombineMode::Flood));
+        all.extend(refine(
+            copies.into_values().collect(),
+            CombineMode::Flood,
+            room,
+        ));
     }
     Ok(merge(all))
 }
@@ -998,5 +1094,70 @@ pub fn delivered_endpoint(v: &Verdict) -> Option<&rsim_core::EndpointId> {
     match v {
         Verdict::Deliver(Destination::Endpoint(e)) => Some(e),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::SetArena;
+    use rsim_topologies::udp;
+
+    #[test]
+    fn disjoint_and_crossing_partitions_consume_only_required_intersections() {
+        let arena = SetArena::standalone();
+        let packet = |a, b| PacketSet::single(&arena, &udp("192.0.2.1", a, "198.51.100.1", b));
+        let part = |set, kind| Part {
+            packets: set,
+            summary: Summary::SameKind(kind),
+        };
+        let rows = vec![
+            part(packet(1, 1).union(&packet(1, 2)), VerdictKind::Drop),
+            part(packet(2, 1).union(&packet(2, 2)), VerdictKind::Deliver),
+        ];
+        let cols = vec![
+            part(packet(1, 1).union(&packet(2, 1)), VerdictKind::Deliver),
+            part(packet(1, 2).union(&packet(2, 2)), VerdictKind::Drop),
+        ];
+        let mut room = 0;
+        assert_eq!(
+            refine(
+                vec![rows.clone(), rows.clone()],
+                CombineMode::Paths,
+                &mut room
+            ),
+            rows
+        );
+        for allowed in 0..=5 {
+            let mut room = allowed;
+            let result = refine(
+                vec![rows.clone(), cols.clone()],
+                CombineMode::Paths,
+                &mut room,
+            );
+            assert_eq!(allowed - room, allowed.min(4));
+            for a in 1..=2 {
+                for b in 1..=2 {
+                    let p = packet(a, b);
+                    let parts: Vec<_> = result
+                        .iter()
+                        .filter(|part| p.is_subset(&part.packets))
+                        .collect();
+                    assert_eq!(parts.len(), 1);
+                    let expected = combine_paths(&[
+                        rows[usize::from(a - 1)].summary.clone(),
+                        cols[usize::from(b - 1)].summary.clone(),
+                    ]);
+                    if usize::from((a - 1) * 2 + b) <= allowed {
+                        assert_eq!(parts[0].summary, expected);
+                    } else {
+                        assert!(
+                            matches!(parts[0].summary.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SetBudget)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(arena.fault(), None);
     }
 }

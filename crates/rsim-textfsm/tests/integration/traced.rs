@@ -82,3 +82,27 @@ fn a_record_of_several_lines_spans_them() {
     assert_eq!(traced.table.records.len(), 2);
     assert_eq!(traced.lines, [(1, 1), (3, 3)]);
 }
+
+#[test]
+fn keyed_filldown_records_require_a_consuming_record_at_each_boundary() {
+    let template = Template::parse(
+        "Value Filldown NETWORK (\\S+)\nValue Required VIA (\\S+)\n\nStart\n  ^net ${NETWORK}\n  ^via ${VIA} -> Record\n  ^reset -> Clearall\n\nEOF\n"
+    ).unwrap();
+    let input = "net old\nnet good\nvia first\nvia second\nnet cleared\nreset\nnet incomplete\n";
+    let traced = template.parse_keyed(input, "NETWORK").unwrap();
+    assert_eq!(traced.table, template.parse_text(input).unwrap());
+    assert_eq!(traced.lines, [(2, 3), (4, 4)]);
+    assert_eq!(
+        traced
+            .unread
+            .iter()
+            .map(|u| (u.line, u.values[0].as_str(), u.unmatched))
+            .collect::<Vec<_>>(),
+        [
+            (1, "old", false),
+            (5, "cleared", false),
+            (7, "incomplete", false)
+        ]
+    );
+    assert!(template.parse_traced(input).unwrap().unread.is_empty());
+}

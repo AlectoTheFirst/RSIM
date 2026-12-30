@@ -76,8 +76,8 @@ pub struct Device {
     /// The name of the credential in the credential source. The store does
     /// not hold credentials.
     pub credential: String,
-    /// The UniFi site or the VeloCloud enterprise logicalId. `None` for the
-    /// other vendors.
+    /// The geographic site of an SSH device, the UniFi console site or
+    /// the VeloCloud enterprise logicalId.
     pub site: Option<String>,
     /// The BGP sections of a router. UniFi has none.
     pub capture_bgp: CaptureBgp,

@@ -217,15 +217,48 @@ impl TwinJson {
     }
 }
 
-/// The first 12 hex digits of the 64-bit FNV-1a hash of the lines, each
-/// line followed by a line feed.
-fn hash<'a>(lines: impl Iterator<Item = &'a str>) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in lines.flat_map(|l| l.bytes().chain(*b"\n")) {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// The running FNV-1a value of a named twin's ordered label and layer
+/// lines. A copy resumes at the same prefix, before truncation for display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerHash(u64);
+
+impl Default for LayerHash {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
     }
-    format!("{hash:016x}")[..12].to_string()
+}
+
+impl LayerHash {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub fn push(&mut self, label: &str, text: &str) {
+        self.bytes(label.as_bytes());
+        self.bytes(b" ");
+        self.bytes(text.as_bytes());
+        self.bytes(b"\n");
+    }
+
+    pub fn id(self, base: &str, scenario: &str) -> String {
+        format!("{base}~{scenario}~{}", self.short())
+    }
+
+    fn short(self) -> String {
+        format!("{:012x}", self.0 >> 16)
+    }
+}
+
+fn hash<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let mut hash = LayerHash::default();
+    for line in lines {
+        hash.bytes(line.as_bytes());
+        hash.bytes(b"\n");
+    }
+    hash.short()
 }
 
 /// The parts of the identifier of a named scenario twin.
@@ -240,7 +273,43 @@ pub struct ScenarioRef {
     pub hash: String,
 }
 
+/// The namespace of a stored scenario. Older shared scenarios can have
+/// draft-shaped names. Their twin IDs qualify the name with `shared.`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenarioKey<'a> {
+    Shared(&'a str),
+    Draft(&'a str),
+}
+
+impl<'a> ScenarioKey<'a> {
+    pub fn name(self) -> &'a str {
+        match self {
+            Self::Shared(n) | Self::Draft(n) => n,
+        }
+    }
+
+    pub fn segment(self) -> String {
+        match self {
+            Self::Shared(name) if crate::scenario::is_draft_name(name) => format!("shared.{name}"),
+            _ => self.name().to_owned(),
+        }
+    }
+}
+
 impl ScenarioRef {
+    /// Resolve exactly one store. An unqualified draft never selects a shared record.
+    pub fn key(&self) -> ScenarioKey<'_> {
+        if crate::scenario::is_draft_name(&self.scenario) {
+            ScenarioKey::Draft(&self.scenario)
+        } else {
+            ScenarioKey::Shared(
+                self.scenario
+                    .strip_prefix("shared.")
+                    .unwrap_or(&self.scenario),
+            )
+        }
+    }
+
     /// Reads `<snapshot>~<scenario>~<hash>` with a scenario name. `None`
     /// for each other text, also for an unnamed scenario.
     pub fn parse(id: &str) -> Option<ScenarioRef> {
@@ -251,7 +320,10 @@ impl ScenarioRef {
                 && h.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        if parts.next().is_some() || !is_name(scenario) || !hex(hash) {
+        let legacy = scenario
+            .strip_prefix("shared.")
+            .is_some_and(crate::scenario::is_draft_name);
+        if parts.next().is_some() || (!legacy && !is_name(scenario)) || !hex(hash) {
             return None;
         }
         Some(ScenarioRef {

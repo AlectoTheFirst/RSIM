@@ -6,6 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, PrefixTable, Reason, ReasonCode, SourceSpan, TriePrefixTable};
 use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, RouteProtocol};
@@ -237,10 +238,12 @@ pub struct InstalledSource {
     pub dependencies: BTreeSet<Prefix>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq)]
 struct Winner {
     priority: Priority,
+    origin: Option<RouteKind>,
     metric: Option<u32>,
+    mixed: Option<Arc<BTreeSet<Option<u32>>>>,
     tag: Option<u32>,
 }
 
@@ -248,7 +251,9 @@ impl Winner {
     fn unknown(priority: Priority) -> Self {
         Self {
             priority,
+            origin: None,
             metric: None,
+            mixed: None,
             tag: None,
         }
     }
@@ -368,12 +373,9 @@ impl Table<'_> {
         next_deps.insert(p);
         let accepts_discard = kind == RouteKind::Learned(RouteProtocol::Bgp)
             || (self.rules.static_through_null && kind == RouteKind::Static);
-        if r.unknown_code().is_none() && r.kind == RouteKind::Null {
-            return if accepts_discard {
-                Resolved::Null(&r.spans, next_deps)
-            } else {
-                Resolved::No
-            };
+        let discard = r.unknown_code().is_none() && r.kind == RouteKind::Null;
+        if discard && !accepts_discard {
+            return Resolved::No;
         }
         if p.len() == 0 && rule.allows(gw).is_none() {
             return Resolved::Unknown(
@@ -386,6 +388,9 @@ impl Table<'_> {
                 &r.spans,
                 next_deps,
             );
+        }
+        if discard {
+            return Resolved::Null(&r.spans, next_deps);
         }
         if r.next_hops().is_empty() {
             let (code, why) = unknown_cause(r);
@@ -514,7 +519,7 @@ fn by_metric(
     let kind = chosen.route.kind;
     if viable.iter().all(|(c, _)| same_source(c.route.kind, kind)) {
         let list = viable.iter().map(|(c, _)| (*c).clone()).collect::<Vec<_>>();
-        return select(&list, table);
+        return choose(&list, table);
     }
     let mut deps = BTreeSet::new();
     let mut spans = Vec::new();
@@ -550,7 +555,7 @@ fn by_metric(
 /// unless a resolved candidate at the same distance has a strictly better
 /// kind rank. Else the candidates of the first kind give one route with all
 /// their next hops. `None` if no candidate resolves.
-fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> {
+fn choose(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> {
     let mut i = 0;
     while i < list.len() {
         let distance = list[i].distance;
@@ -623,7 +628,9 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
         };
         let mut choice = Winner {
             priority: (distance, best_rank),
+            origin: Some(first.route.kind),
             metric: first.metric,
+            mixed: None,
             tag: first.tag,
         };
         // Different learned protocols can share a rank. The forwarding
@@ -632,7 +639,11 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             if choice.tag != other.tag {
                 choice.tag = None;
             }
-            if choice.metric != other.metric {
+            if first.metric != other.metric {
+                let metrics = choice
+                    .mixed
+                    .get_or_insert_with(|| Arc::new(BTreeSet::from([first.metric])));
+                Arc::make_mut(metrics).insert(other.metric);
                 choice.metric = None;
             }
         }
@@ -668,6 +679,78 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
         return Some(((route, deps), choice));
     }
     None
+}
+
+/// An unread default rule can affect several candidates of the same family.
+/// Resolve the rule consistently across the whole prefix, including backups.
+fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> {
+    let mut decision = choose(list, table)?;
+    if !unknown(&decision.0.0) {
+        return Some(decision);
+    }
+    for candidate in list {
+        let rule = table
+            .through_default
+            .of(candidate.route.kind, candidate.prefix);
+        for &gw in &candidate.gateways {
+            if rule.allows(gw).is_some()
+                || !matches!(trie_longest_other(table.trie, gw, candidate.prefix, true, |&on| on),
+                    Some((p, _)) if p.len() == 0)
+            {
+                continue;
+            }
+            let alternative = |allowed| {
+                let mut through_default = table.through_default;
+                let slot = match candidate.route.kind {
+                    RouteKind::Static if candidate.prefix.is_ipv4() => {
+                        &mut through_default.static_ipv4
+                    }
+                    RouteKind::Static => &mut through_default.static_ipv6,
+                    _ => &mut through_default.other,
+                };
+                *slot = match rule {
+                    ThroughDefault::ByFamily { ipv4, ipv6 } => ThroughDefault::ByFamily {
+                        ipv4: if gw.is_ipv4() { Some(allowed) } else { ipv4 },
+                        ipv6: if gw.is_ipv6() { Some(allowed) } else { ipv6 },
+                    },
+                    _ => ThroughDefault::from(allowed),
+                };
+                select(
+                    list,
+                    &Table {
+                        through_default,
+                        ..*table
+                    },
+                )
+            };
+            let allowed = alternative(true);
+            let forbidden = alternative(false);
+            for ((route, deps), _) in allowed.iter().chain(&forbidden) {
+                add_spans(&mut decision.0.0.spans, &route.spans);
+                decision.0.1.extend(deps);
+            }
+            if let (Some(((mut a, mut deps), winner)), Some(((b, other), second))) =
+                (allowed, forbidden)
+                && !unknown(&a)
+                && a.kind == b.kind
+                && a.next_hops() == b.next_hops()
+                && a.has_discard() == b.has_discard()
+                && a.selection() == b.selection()
+                && !unknown(&b)
+            {
+                deps.extend(other);
+                add_spans(&mut a.spans, &b.spans);
+                let choice = if winner == second {
+                    winner
+                } else {
+                    Winner::unknown(decision.1.priority)
+                };
+                return Some(((a, deps), choice));
+            }
+            return Some(decision);
+        }
+    }
+    Some(decision)
 }
 
 /// True if `gw` of a candidate for `own` matches a prefix in `unsettled`
@@ -729,35 +812,53 @@ pub fn installed_attributes(
         trie.insert(*p, true);
     }
     let mut out = BTreeMap::new();
-    for (p, r) in fib.entries() {
-        if unknown(&r) {
+    for (&p, (r, _)) in &routes {
+        if unknown(r) {
             continue;
         }
         let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
-        let table = |resolves: bool| Table {
+        let table = |resolves: bool, rules| Table {
             routes: &routes,
             trie: &trie,
             through_default: resolves.into(),
-            rules: InstallRules::default(),
+            rules,
         };
-        let selected = [false, true].into_iter().find_map(|through_default| {
-            select(list, &table(through_default))
-                .filter(|((route, _), _)| *route == r)
-                .map(|(_, winner)| (winner.priority.0, through_default))
-        });
+        let selected = [None, Some(crate::Platform::FrrTraditional)]
+            .into_iter()
+            .find_map(|platform| {
+                [false, true].into_iter().find_map(|through_default| {
+                    select(list, &table(through_default, InstallRules::of(platform)))
+                        .filter(|((route, _), _)| route == r)
+                        .map(|(_, winner)| winner)
+                })
+            });
+        if let Some(winner) = selected {
+            if winner.origin.is_some() {
+                out.insert(
+                    p,
+                    (
+                        BTreeSet::from([winner.priority.0]),
+                        winner
+                            .mixed
+                            .map_or_else(|| BTreeSet::from([winner.metric]), Arc::unwrap_or_clone),
+                    ),
+                );
+            }
+            continue;
+        }
         let same: Vec<&Candidate> = list
             .iter()
             .filter(|c| {
                 c.route.kind == r.kind || r.has_discard() && same_source(c.route.kind, r.kind)
             })
-            .filter(|c| selected.is_none_or(|(d, _)| c.distance == d))
             .filter(|c| {
-                let absent =
-                    |through_default| matches!(state(c, &table(through_default)), State::Absent);
-                match selected {
-                    Some((_, through_default)) => !absent(through_default),
-                    None => !(absent(false) && absent(true)),
-                }
+                let absent = |through_default| {
+                    matches!(
+                        state(c, &table(through_default, InstallRules::default())),
+                        State::Absent
+                    )
+                };
+                !(absent(false) && absent(true))
             })
             .collect();
         let distances = same.iter().map(|c| c.distance).collect();
@@ -765,6 +866,41 @@ pub fn installed_attributes(
         out.insert(p, (distances, metrics));
     }
     out
+}
+
+/// Attributes of a proven winner. The origin can differ from the forwarding
+/// action when a gateway resolves to a discard. Only heterogeneous ECMP
+/// groups need storage for more than one metric.
+pub struct WinningAttributes {
+    pub origin: RouteKind,
+    pub distance: u8,
+    pub metric: Option<u32>,
+    pub mixed: Option<BTreeSet<Option<u32>>>,
+}
+
+/// Produce guard attributes in the same selection that constructs the FIB.
+pub fn install_with_profile_attributes(
+    candidates: Vec<Candidate>,
+    through_default: DefaultRules,
+    platform: crate::Platform,
+) -> (Fib, impl Iterator<Item = (Prefix, WinningAttributes)>) {
+    let (fib, winners) = install_ranked(
+        candidates,
+        through_default,
+        InstallRules::of(Some(platform)),
+    );
+    let attributes = winners.into_iter().filter_map(|(p, w)| {
+        Some((
+            p,
+            WinningAttributes {
+                origin: w.origin?,
+                distance: w.priority.0,
+                metric: w.metric,
+                mixed: w.mixed.map(Arc::unwrap_or_clone),
+            },
+        ))
+    });
+    (fib, attributes)
 }
 
 /// The route table of the candidates. The install stage runs up to [`PASSES`]
@@ -882,7 +1018,7 @@ fn install_recording(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
     rules: InstallRules,
-    mut record: impl FnMut(Prefix, RouteKind, Winner, BTreeSet<Prefix>),
+    mut record: impl FnMut(Prefix, RouteKind, &Winner, BTreeSet<Prefix>),
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
@@ -1021,7 +1157,7 @@ fn install_recording(
                 let dep_hit = routes
                     .get(prefix)
                     .is_some_and(|(_, deps)| deps.iter().any(|d| unsettled.contains(d)));
-                let installed_prio = priority.get(prefix).copied();
+                let installed_prio = priority.get(prefix);
                 let cand_hit = list.iter().any(|c| {
                     let cand_prio = (c.distance, rank(c.route.kind));
                     installed_prio.is_none_or(|ip| {
@@ -1069,7 +1205,7 @@ fn install_recording(
     let mut fib = Fib::new();
     for (p, (r, deps)) in routes {
         if let Some(choice) = priority.get(&p) {
-            record(p, r.kind, *choice, deps);
+            record(p, r.kind, choice, deps);
         }
         fib.insert(p, r);
     }
@@ -1552,6 +1688,119 @@ mod tests {
         assert_eq!(
             get(&on, "203.0.113.0/24").unwrap().next_hops(),
             [via("eth0", "192.0.2.1")]
+        );
+    }
+
+    #[test]
+    fn recursive_discard_requires_default_permission_and_preserves_a_common_action() {
+        use crate::Platform::{FrrTraditional, Nxos};
+        for (prefix, via, default, specific) in [
+            (
+                "198.51.100.0/24",
+                "203.0.113.5",
+                "0.0.0.0/0",
+                "203.0.113.0/24",
+            ),
+            (
+                "2001:db8:1::/48",
+                "2001:db8:2::5",
+                "::/0",
+                "2001:db8:2::/48",
+            ),
+        ] {
+            let inputs = |gateway: &str, backup: Candidate| {
+                vec![
+                    cand(gateway, 1, RouteKind::Null, &[]),
+                    gw(prefix, 1, via).with_metric(5),
+                    backup,
+                ]
+            };
+            let backup = cand(prefix, 200, RouteKind::Static, &["backup"]);
+            for (gateway, rule, platform, expected) in [
+                (default, ThroughDefault::NotKnown, FrrTraditional, None),
+                (
+                    default,
+                    ThroughDefault::Resolves,
+                    FrrTraditional,
+                    Some(RouteKind::Null),
+                ),
+                (
+                    default,
+                    ThroughDefault::DoesNotResolve,
+                    FrrTraditional,
+                    Some(RouteKind::Static),
+                ),
+                (
+                    default,
+                    ThroughDefault::NotKnown,
+                    Nxos,
+                    Some(RouteKind::Static),
+                ),
+                (
+                    specific,
+                    ThroughDefault::NotKnown,
+                    FrrTraditional,
+                    Some(RouteKind::Null),
+                ),
+            ] {
+                let (fib, mut attrs) = install_with_profile_attributes(
+                    inputs(gateway, backup.clone()),
+                    rule.into(),
+                    platform,
+                );
+                let route = get(&fib, prefix).unwrap();
+                let winner = attrs.find(|(p, _)| p.to_string() == prefix).map(|(_, w)| w);
+                match expected {
+                    Some(kind) => {
+                        assert_eq!(route.kind, kind);
+                        assert!(route.unknown_code().is_none());
+                        let w = winner.unwrap();
+                        assert_eq!(w.origin, RouteKind::Static);
+                        assert_eq!(w.distance, if kind == RouteKind::Null { 1 } else { 200 });
+                    }
+                    None => {
+                        assert_eq!(route.unknown_code().unwrap().0, ReasonCode::IncompleteTable);
+                        assert!(winner.is_none());
+                    }
+                }
+            }
+            let (fib, mut attrs) = install_with_profile_attributes(
+                inputs(default, cand(prefix, 200, RouteKind::Null, &[])),
+                ThroughDefault::NotKnown.into(),
+                FrrTraditional,
+            );
+            let route = get(&fib, prefix).unwrap();
+            assert_eq!(route.kind, RouteKind::Null);
+            assert!(route.unknown_code().is_none());
+            assert!(!attrs.any(|(p, _)| p.to_string() == prefix));
+        }
+    }
+
+    #[test]
+    fn guard_projection_includes_only_usable_ecmp_members() {
+        let prefix = "198.51.100.0/24";
+        let candidates = vec![
+            cand("203.0.113.0/24", 1, RouteKind::Null, &[]),
+            gw(prefix, 1, "203.0.113.5").with_metric(5),
+            gw(prefix, 1, "192.0.2.1").with_metric(30),
+            cand(prefix, 1, RouteKind::Static, &["backup"]),
+            cand(prefix, 200, RouteKind::Static, &["worse"]).with_metric(40),
+        ];
+        let (fib, mut attrs) = install_with_profile_attributes(
+            candidates.clone(),
+            false.into(),
+            crate::Platform::FrrTraditional,
+        );
+        let route = get(&fib, prefix).unwrap();
+        assert!(route.has_discard());
+        assert_eq!(route.next_hops(), [hop("backup")]);
+        let p = prefix.parse::<Prefix>().unwrap();
+        let (_, winner) = attrs.find(|(q, _)| *q == p).unwrap();
+        let metrics = BTreeSet::from([None, Some(5)]);
+        assert_eq!(winner.mixed.as_ref(), Some(&metrics));
+        assert_eq!(
+            installed_attributes(&candidates, &fib)[&p],
+            (BTreeSet::from([1]), metrics)
         );
     }
 

@@ -145,7 +145,7 @@ Add one Infrahub device per branch in the PostgreSQL inventory. Use the instance
 
 Turn on Import sites to update inventory sites after collection. With `rsim.inventory.write`, Read sites from a source uses the sections marked fresh in the latest stored snapshot. Run Collect now first to fetch changes from Infrahub. A failed schema check or incomplete read leaves the previous snapshot of the branch in place.
 
-If a device stays unassigned, check the import notes for ambiguous matches. An import preserves assignments made manually or by another source. The [topology map](/RSIM/rsim/browser-ui/#topology-layers) uses current Inventory assignments. A snapshot collected through PostgreSQL can omit the router's geographic site.
+If a device stays unassigned, check the import notes for ambiguous matches. An import preserves assignments made manually or by another source. The [topology map](/RSIM/rsim/browser-ui/#topology-layers) uses current Inventory assignments. The snapshot records geographic sites for SSH devices. Cable matching uses the site recorded at collection time. An older snapshot can lack that site.
 
 ## Snapshot retention
 

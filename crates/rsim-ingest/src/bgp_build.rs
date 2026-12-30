@@ -55,8 +55,7 @@ use rsim_routing::bgp::{
     AsPath, Asn, AttributeEvidence, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
     LocalOrigin, MacIp, Neighbor, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution,
-    RouteKey, RouteState, ScalarEvidence, Seed, Session, SessionEnd, SessionKind,
-    install_candidates, overlay_candidates,
+    RouteKey, RouteState, ScalarEvidence, Seed, Session, SessionEnd, SessionKind, installation,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -2077,7 +2076,8 @@ fn underlay(
             return None;
         }
         let mut vrfs = BTreeMap::<String, BTreeMap<String, VrfBgp>>::new();
-        for ((d, v), mut candidates) in install_candidates(result, &input.processes) {
+        let projection = installation(result, input, false);
+        for ((d, v), mut candidates) in projection.unicast {
             if candidates.iter().any(via_host) {
                 return None;
             }
@@ -2088,7 +2088,7 @@ fn underlay(
             }
             vrfs.entry(d).or_default().entry(v).or_default().candidates = candidates;
         }
-        for ((d, v), overlay) in overlay_candidates(result, &input.processes) {
+        for ((d, v), overlay) in projection.overlay {
             vrfs.entry(d).or_default().entry(v).or_default().overlay = overlay;
         }
         let state = installed(result, &input.processes, igp, &vrfs, &|d, v, f| {
@@ -2100,6 +2100,26 @@ fn underlay(
         let next = resolving(&state);
         (!next.is_empty()).then_some(next)
     })
+}
+
+/// A process represents one device and VRF. The loss check needs the
+/// existence of a matching network statement. The solver still evaluates
+/// every statement, including duplicates with different policy or evidence.
+#[derive(Clone, Default)]
+struct LocalNetworks(Option<BTreeSet<RouteKey>>);
+
+impl LocalNetworks {
+    fn contains(&mut self, networks: &[rsim_routing::bgp::Network], key: RouteKey) -> bool {
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| work.origin_lookups += 1);
+        self.0
+            .get_or_insert_with(|| {
+                #[cfg(feature = "routing-metrics")]
+                crate::routing_metrics::record(|work| work.network_statements += networks.len());
+                networks.iter().map(|n| n.key).collect()
+            })
+            .contains(&key)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3884,6 +3904,7 @@ pub(crate) fn build_round(
                         offers.insert((i, key));
                     }
                 }
+                let mut networks = vec![LocalNetworks::default(); processes.len()];
                 for (at, state) in old.routes.iter_by_table() {
                     let RouteState::Selected(selected) = &*state else {
                         continue;
@@ -3898,7 +3919,7 @@ pub(crate) fn build_round(
                         Some(peer) => lost.contains(&(device, vrf, peer)),
                         None => match path.peer.kind {
                             SessionKind::Local(LocalOrigin::Network) => {
-                                !p.networks.iter().any(|n| n.key == key)
+                                !networks[i].contains(&p.networks, key)
                             }
                             SessionKind::Local(LocalOrigin::Redistribute)
                                 if path.leaked.is_none() =>
@@ -4141,15 +4162,15 @@ pub(crate) fn build_round(
     {
         return std::ops::ControlFlow::Break(next);
     }
-    // Collected choices remain evidence only for unchanged dependencies
-    // of a calculation at the same position in the base pass.
+    // Independent components can require different numbers of rounds.
+    // Beyond the base history, check the last dependencies again before
+    // allowing any current observation to settle a tie.
     let base_read = scenario.and_then(|sc| {
         let b = sc.base?;
         b.reads.get(sc.call).or_else(|| b.reads.last())
     });
-    if let Some(sc) = scenario {
-        let base = sc.base.and_then(|b| b.reads.get(sc.call));
-        if let Some(base) = base {
+    if scenario.is_some() {
+        if let Some(base) = base_read {
             observed::retain(&mut input, &igp, base, &comps);
         } else {
             input.observed.clear();
@@ -4298,7 +4319,17 @@ pub(crate) fn build_round(
         }
     }
     if let Some(Ok(r)) = result.as_deref() {
-        for ((d, v), cands) in overlay_candidates(r, &input.processes) {
+        let projection = installation(r, &input, true);
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::record(|work| {
+            fn slots<K, V>(m: &BTreeMap<K, Vec<V>>) -> usize {
+                m.values().map(|v| v.capacity() * size_of::<V>()).sum()
+            }
+            work.installation_rows += r.routes.len();
+            work.projection_slots_bytes +=
+                slots(&projection.unicast) + slots(&projection.overlay) + slots(&projection.macs);
+        });
+        for ((d, v), cands) in projection.overlay {
             let entry = vrfs
                 .entry(d.clone())
                 .or_default()
@@ -4315,7 +4346,7 @@ pub(crate) fn build_round(
                 }
             }
         }
-        for (d, macs) in rsim_routing::bgp::remote_macs(r, &input.processes) {
+        for (d, macs) in projection.macs {
             vrfs.entry(d)
                 .or_default()
                 .entry(DEFAULT_VRF.to_string())
@@ -4342,7 +4373,7 @@ pub(crate) fn build_round(
                 }
             }
         }
-        for ((d, v), cands) in install_candidates(r, &input.processes) {
+        for ((d, v), cands) in projection.unicast {
             let entry = vrfs
                 .entry(d.clone())
                 .or_default()
@@ -4350,6 +4381,17 @@ pub(crate) fn build_round(
                 .or_default();
             let process = index.get(&(d.clone(), v.clone())).copied();
             for mut c in cands {
+                if let Some((
+                    rsim_core::ReasonCode::RoutingBudget | rsim_core::ReasonCode::RoutingInternal,
+                    detail,
+                )) = c.route.unknown_code()
+                {
+                    entry
+                        .classes
+                        .insert(c.prefix, Class::NotComputed(detail.to_owned()));
+                    entry.candidates.push(c);
+                    continue;
+                }
                 match comps.first_gap(&d, &v, family(c.prefix)) {
                     Some((device, gap)) => {
                         let mut spans = c.route.spans;
@@ -5253,6 +5295,36 @@ mod tests {
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
 
     #[test]
+    fn local_networks_index_once_per_process_and_round() {
+        use rsim_routing::bgp::Network;
+        let statement = |key| Network {
+            key,
+            policy: None,
+            spans: Vec::new(),
+        };
+        let key = |n: u32| RouteKey::unicast(format!("2001:db8:{n:x}::/48").parse().unwrap());
+        let v4 = RouteKey::unicast("192.0.2.0/24".parse().unwrap());
+        let mut statements: Vec<_> = (0..10000).map(|i| statement(key(i))).collect();
+        statements.extend([statement(v4), statement(key(10))]);
+        let mut index = LocalNetworks::default();
+        #[cfg(feature = "routing-metrics")]
+        crate::routing_metrics::take();
+        for i in 0..10001 {
+            assert_eq!(index.contains(&statements, key(i)), i < 10000);
+        }
+        assert!(index.contains(&statements, v4));
+        #[cfg(feature = "routing-metrics")]
+        {
+            let work = crate::routing_metrics::take();
+            assert_eq!(work.origin_lookups, 10002);
+            assert_eq!(work.network_statements, 10002);
+        }
+        assert!(!LocalNetworks::default().contains(&[], v4));
+        assert!(LocalNetworks::default().contains(&statements, v4));
+        assert_eq!(statements.iter().filter(|n| n.key == key(10)).count(), 2);
+    }
+
+    #[test]
     fn search_notes_distinguish_incomplete_counts_from_no_solutions() {
         use rsim_routing::bgp::{ConvergenceKind, Routes};
         let result = BgpResult {
@@ -5692,7 +5764,7 @@ mod tests {
             let remote = view(cands, &[], &[dest]);
             let tables = [(default.clone(), local), (tenant.clone(), remote)].into();
             let result = rsim_routing::bgp::compute(&input, &Igp { tables: &tables }).unwrap();
-            let candidates = install_candidates(&result, &input.processes);
+            let candidates = rsim_routing::bgp::install_candidates(&result, &input.processes);
             let leak = &candidates[&tenant][0];
             assert!(
                 leak.route
@@ -5772,7 +5844,7 @@ mod tests {
             assert!(!table.plain_sources.contains_key(&prefix));
             let tables = [(node.clone(), table)].into();
             let result = rsim_routing::bgp::compute(&input, &Igp { tables: &tables }).unwrap();
-            let mut candidates = install_candidates(&result, &input.processes);
+            let mut candidates = rsim_routing::bgp::install_candidates(&result, &input.processes);
             cands.extend_from_slice(&candidates[&node]);
             let vrf = VrfBgp {
                 candidates: candidates.remove(&node).unwrap(),

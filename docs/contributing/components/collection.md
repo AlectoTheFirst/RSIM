@@ -6,7 +6,7 @@ Keep all device I/O in [`rsim-collect`](../../../crates/rsim-collect/src/lib.rs)
 
 Provision [snapshot keys](../../src/content/docs/rsim/deployment.md#snapshot-keys) once with `rsim-collect --data "$data" init-keys` before the first `run` or demo `seed` of a new store. Keep both key files outside the data folder. Keep the data and env files outside the checkout. The [key tests](../../../crates/rsim-collect/tests/integration/keys.rs) check that provisioning refuses to overwrite keys and that `status` creates neither keys nor a store.
 
-Check [collector setup](../../../crates/rsim-collect/src/bin/rsim-collect.rs) with both [env files](../../src/content/docs/rsim/collection.md#vendor-environment-keys) and [resolved inventory settings](inventory.md#settings-and-collection). A device override takes precedence over its group or the vendor env key. Reload the inventory on a version change. Reject duplicate device IDs before fetching. A missing required secret stops setup. Keep the schedule of an unchanged device across reloads. Reset its backoff when its address, vendor, credential, site, route or managed secret revision changes.
+Check [collector setup](../../../crates/rsim-collect/src/bin/rsim-collect.rs) with both [env files](../../src/content/docs/rsim/collection.md#vendor-environment-keys) and [resolved inventory settings](inventory.md#settings-and-collection). A device override takes precedence over its group or the vendor env key. Reload the inventory on a version change. Reject duplicate device IDs before fetching. A missing required secret stops setup. Keep the schedule of an unchanged device across reloads. Reset its backoff when its address, vendor, credential, API site, route or managed secret revision changes.
 
 ## Schedule a cycle
 
@@ -45,7 +45,7 @@ Refresh the base when `HEAD` changes between cycles. Wait for a later whole seco
 
 On an existing store, a change to the inventory version or site map can publish a snapshot even with no reads. Preserve collection times and BGP capture settings when updating aliases or HA settings on uncollected devices. An unchanged cycle with no removal writes nothing.
 
-Check [site changes and removals](../../../crates/rsim-store/tests/store.rs) separately from inventory resolution. The pipeline builds the site map from `Device.site` for VyOS, NX-OS, IOS-XE and IOS-XR. [Inventory resolution](../../../crates/rsim-inventory/src/resolve.rs) separates geographic `site` from `console_site`, which selects a UniFi site or VeloCloud enterprise. The collector's `setup_from_resolved` copies `console_site` into `Device.site` for every vendor. A geographic site assignment alone can therefore be missing from the snapshot.
+Check [site changes and removals](../../../crates/rsim-store/tests/store.rs) separately from inventory resolution. The pipeline builds the site map from `Device.site` for VyOS, NX-OS, IOS-XE and IOS-XR. [Inventory resolution](../../../crates/rsim-inventory/src/resolve.rs) separates geographic `site` from `console_site`, which selects a UniFi site or VeloCloud enterprise. The collector uses the geographic site for SSH devices and the console selector for API devices.
 
 Check [retention](../../src/content/docs/rsim/snapshot-management.md#snapshot-retention) only after publication and at most once per hour. Use inventory `history_days` or 30 days by default. Preserve the newest and [pinned snapshots](storage.md#readers-and-pruning). Report a prune error in `CycleReport::prune_error` and count that attempt towards the hour.
 

@@ -2319,6 +2319,45 @@ export interface components {
         };
         /** @description Column type */
         ColumnType: ("text" | "integer" | "boolean") | "address" | "prefix" | "list";
+        /** @description Input and output index packets. Each provenance entry indexes sources. */
+        CompactStepJson: {
+            alternative?: components["schemas"]["AlternativeJson"] | null;
+            /** @description Assumption */
+            assumption?: string | null;
+            delay: components["schemas"]["DelayJson"];
+            device?: string | null;
+            flood_copy?: components["schemas"]["FloodCopyJson"] | null;
+            function: string;
+            /** Format: uint */
+            index: number;
+            /** Format: uint */
+            input: number;
+            kind: string;
+            /** @description MTU condition */
+            mtu?: components["schemas"]["MtuConditionJson"] | null;
+            outcome: components["schemas"]["OutcomeJson"];
+            /** Format: uint */
+            output: number;
+            provenance: number[];
+            qos: components["schemas"]["QosJson"];
+            rate_condition?: components["schemas"]["RateConditionJson"] | null;
+            reason: components["schemas"]["ReasonJson"];
+            rib_guard: string;
+        };
+        /**
+         * CompactTraceOut
+         * @description A compact result preserves every listed branch and the full cutoffs.
+         *     Its branch steps are stored in the trace dictionary for this answer.
+         */
+        CompactTraceOut: {
+            comparison?: components["schemas"]["QueryDiffOut"];
+            drawing?: components["schemas"]["TopologyOut"];
+            kind: string;
+            result: components["schemas"]["FullResult"];
+            /** Format: uint32 */
+            rsim_json: number;
+            trace: components["schemas"]["TraceDictionary"];
+        };
         /** @description Config section */
         ConfigSectionJson: {
             file: string;
@@ -2632,7 +2671,7 @@ export interface components {
             vni?: components["schemas"]["Field_uint32"] | null;
         };
         /** @description Error code */
-        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden" | "draft_limit" | "read_only_scenario";
+        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "resource_limit" | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden" | "draft_limit" | "read_only_scenario";
         /** @description Evidence row */
         Evidence: {
             detail: string;
@@ -2734,6 +2773,11 @@ export interface components {
          * @enum {string}
          */
         FragmentName: "unfragmented" | "first" | "later";
+        /**
+         * @description A complete path or set result. Only the compact representation carries
+         *     the trace separately from the other branch fields.
+         */
+        FullResult: components["schemas"]["PathAnswerOut"] | components["schemas"]["SetAnswerOut"];
         /**
          * GithubSourceOut
          * @description Git source
@@ -3151,6 +3195,7 @@ export interface components {
         /** PathAnswerOut */
         PathAnswerOut: {
             answer: components["schemas"]["AnswerJson"];
+            comparison?: components["schemas"]["QueryDiffOut"];
             drawing?: components["schemas"]["TopologyOut"];
             kind: string;
             /** @description Notes */
@@ -3938,6 +3983,7 @@ export interface components {
         /** SetAnswerOut */
         SetAnswerOut: {
             answer: components["schemas"]["AnswerJson"];
+            comparison?: components["schemas"]["QueryDiffOut"];
             drawing?: components["schemas"]["TopologyOut"];
             kind: string;
             query: components["schemas"]["SetEcho"];
@@ -4817,6 +4863,17 @@ export interface components {
             /** @description Underlay filter values */
             underlay?: components["schemas"]["UnderlayChoices"] | null;
         };
+        /** @description All indices are zero-based and local to this response. */
+        TraceDictionary: {
+            /**
+             * @description Step IDs for each forward branch in listing order, then recursively
+             *     for each reply answer in reply order. An empty trace still has a row.
+             */
+            branches: number[][];
+            packets: components["schemas"]["PacketSetJson"][];
+            sources: components["schemas"]["SpanJson"][];
+            steps: components["schemas"]["CompactStepJson"][];
+        };
         TraceStepJson: {
             alternative?: components["schemas"]["AlternativeJson"] | null;
             /** @description Assumption */
@@ -4858,7 +4915,7 @@ export interface components {
         /** @description Uncertain impact of one cause */
         Uncertain: {
             assertions: components["schemas"]["AssertionChange"][];
-            /** @description U15, U16, U17, W0, S4, unhandled-stanza, convergence, session or other */
+            /** @description U15, U16, U17, W0, S4, unhandled-stanza, convergence, routing_budget, routing_internal, session or other */
             cause: string;
             convergence: components["schemas"]["ConvergenceChange"][];
             /** @description Data that resolves the cause */
@@ -8588,6 +8645,10 @@ export interface operations {
             query?: {
                 /** @description Answer form */
                 form?: string;
+                /** @description Compare a full answer with this twin */
+                against?: string;
+                /** @description Use a response-local trace dictionary with form=full */
+                compact?: string;
                 /** @description Include the path drawing with form=full (requires rsim.twin.topology) */
                 drawing?: string;
                 /** @description Links down, each as <device>:<interface> */
@@ -8630,6 +8691,10 @@ export interface operations {
             query?: {
                 /** @description Answer form */
                 form?: string;
+                /** @description Compare a full answer with this twin */
+                against?: string;
+                /** @description Use a response-local trace dictionary with form=full */
+                compact?: string;
                 /** @description Include the path drawing with form=full (requires rsim.twin.topology) */
                 drawing?: string;
                 /** @description Links down, each as <device>:<interface> */
@@ -8650,7 +8715,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PathBriefOut"] | components["schemas"]["SetBriefOut"] | components["schemas"]["PathAnswerOut"] | components["schemas"]["SetAnswerOut"];
+                    "application/json": components["schemas"]["PathBriefOut"] | components["schemas"]["SetBriefOut"] | components["schemas"]["CompactTraceOut"] | components["schemas"]["PathAnswerOut"] | components["schemas"]["SetAnswerOut"];
                 };
             };
             /** @description Problem */

@@ -136,9 +136,13 @@ impl App {
         self.clear_stale(Screen::Claim);
         let generation = self.claim_gen;
         let down = self.down();
-        let (Some(twin), Some(c)) = (self.pinned.clone(), &self.claim) else {
+        let (Some(twin), Some(c)) = (self.pinned.clone(), &mut self.claim) else {
             return Vec::new();
         };
+        self.error = None;
+        c.out = None;
+        c.changed.clear();
+        self.claim_results.remove(&c.claim);
         let post = match (&c.query, &c.qid) {
             (Some((body, _)), None) => Some(Value::Object(body.clone())),
             _ => None,

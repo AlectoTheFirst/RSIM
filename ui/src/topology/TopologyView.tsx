@@ -2,7 +2,7 @@
 // it, the chips of the query and the scope, its controls, and the panel of
 // the selected card.
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { ApiProblem, type TraceResult, getInventory, queryForMap, tableRows, topologyFileUrl } from "../api/client";
+import { ApiProblem, type TraceResult, getInventory, queryForMap, allRows, topologyFileUrl } from "../api/client";
 import { type Site, sitesByName } from "../inventory/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { Icon } from "../page/Icon";
@@ -12,12 +12,12 @@ import { Segmented } from "../page/Segmented";
 import { saveFile } from "../page/save";
 import { DeviceField, SiteField } from "./DeviceField";
 import { EXPORTS, exportParams, vendorsOf } from "./draw";
-import { LAYERS, PROTOCOLS, type Layer, type MapGraph, type PathEndpoint, type Protocol, buildGraph, filterUnderlay, guestsOf } from "./graph";
+import { LAYERS, PROTOCOLS, type Layer, type PathEndpoint, type OutsideNeighbour, type Protocol, type TopologyOut, buildGraph, filterUnderlay, guestsOf } from "./graph";
 import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
 import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathsOf, queryText, withPeers } from "./paths";
-import { type Scope, collapseScope, expandScope, resolveScope, scopeApi, scopeExtras, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
+import { type Scope, collapseScope, enrichment, expandScope, outsideScope, resolveScope, routingLayers, scopeApi, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
 import { type MapIndex, indexLayout } from "./view";
 import type { EditIn, TopologyOverlay } from "../whatif/model";
 
@@ -28,6 +28,7 @@ export interface TopologyProps {
   qid: string | null;
   trace?: TraceResult | null;
   onTrace?: (trace: TraceResult) => void;
+  against?: string | null;
   down?: readonly string[];
   /** The search part of the URL of the page. */
   search: string;
@@ -46,6 +47,7 @@ export interface TopologyProps {
   canReadDevices?: boolean;
   canReadGuests?: boolean;
   canReadAttachments?: boolean;
+  canReadNeighbours?: boolean;
   /** The problem of the twin list while the page has no twin, or null. */
   problem?: string | null;
 }
@@ -53,7 +55,12 @@ export interface TopologyProps {
 interface Drawn {
   state: "draw";
   key: string;
-  graph: MapGraph;
+  topology: TopologyOut;
+  outside: OutsideNeighbour[];
+  guests: PathEndpoint[];
+  endpoints: Map<string, number>;
+  gaps: string[];
+  loading: boolean;
   hosts: ReadonlySet<string>;
   layers: Layer[];
   /** The protocols and the BGP families of the layer underlay. */
@@ -67,29 +74,13 @@ type Shown = Drawn | { state: "too-many"; key: string; count: number | null } | 
 const PROTOCOL_NAMES: Record<Protocol, string> = { bgp: "BGP", ospf: "OSPF" };
 
 function problemText(e: unknown): string {
-  if (e instanceof ApiProblem) return e.title;
+  if (e instanceof ApiProblem) return e.detail;
   return e instanceof Error ? e.message : String(e);
 }
 
-/** The vendors of the devices of a scope, from the table `devices`. */
-async function vendorsOfDevices(twin: string, devices: readonly string[]): Promise<Map<string, string>> {
-  if (devices.length === 0) return new Map();
-  try {
-    const t = await tableRows(twin, "devices", { device: devices.join(","), columns: "device,vendor", limit: String(devices.length) });
-    return vendorsOf(t);
-  } catch {
-    return new Map();
-  }
-}
-
-/** The guest NICs of a Proxmox VE node, from the table `guests`. */
-async function guestsOfNode(twin: string, device: string): Promise<PathEndpoint[]> {
-  try {
-    const t = await tableRows(twin, "guests", { device, columns: "device,endpoint,port", limit: "1000" });
-    return guestsOf(t.columns, t.rows);
-  } catch {
-    return [];
-  }
+export async function guestsOfNode(twin: string, device: string, signal: AbortSignal): Promise<PathEndpoint[]> {
+  const t = await allRows(twin, "guests", { device, columns: "device,endpoint,port" }, signal);
+  return guestsOf(t.columns, t.rows);
 }
 
 export function TopologyView(props: TopologyProps) {
@@ -100,6 +91,7 @@ export function TopologyView(props: TopologyProps) {
   const canReadDevices = props.canReadDevices !== false;
   const canReadGuests = props.canReadGuests !== false;
   const canReadAttachments = props.canReadAttachments !== false;
+  const canReadNeighbours = props.canReadNeighbours !== false;
   const down = props.down ?? [];
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
@@ -121,7 +113,7 @@ export function TopologyView(props: TopologyProps) {
   const rawBranch = new URLSearchParams(props.search).get("branch");
   const branch = rawBranch !== null && /^\d+$/.test(rawBranch) ? Number(rawBranch) : null;
   const pathKey = JSON.stringify([twin, qid, down, branch]);
-  const drawKey = `${pathKey}\u0000${scopeKey}`;
+  const drawKey = JSON.stringify([pathKey, scopeKey, canReadDevices, canReadInventory, canReadGuests, canReadAttachments, canReadNeighbours]);
   // The number of reads of the inventory and of the paths after a failed read.
   const [inventoryTry, setInventoryTry] = useState(0);
   const [pathsTry, setPathsTry] = useState(0);
@@ -135,11 +127,14 @@ export function TopologyView(props: TopologyProps) {
   useEffect(() => {
     if (!canReadInventory) {
       setInventory(null);
+      setSiteRecords(new Map());
+      setInventoryProblem("Inventory access denied");
       return;
     }
     let live = true;
+    const controller = new AbortController();
     setInventory(undefined);
-    getInventory()
+    getInventory(controller.signal)
       .then((inv) => {
         if (!live) return;
         setInventory(inv.devices.map((d) => ({ name: d.name, site: d.site ?? null })));
@@ -153,6 +148,7 @@ export function TopologyView(props: TopologyProps) {
       });
     return () => {
       live = false;
+      controller.abort();
     };
   }, [canReadInventory, inventoryTry]);
 
@@ -161,78 +157,112 @@ export function TopologyView(props: TopologyProps) {
       setPaths(null);
       return;
     }
-    let live = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setPaths(null);
-    queryForMap(twin, qid, down, props.trace)
+    queryForMap(twin, qid, down, props.trace, down.length ? twin : props.against, signal)
       .then(({ trace, drawing }) => {
-        if (!live) return;
+        if (signal.aborted) return;
         if (trace !== props.trace) props.onTrace?.(trace);
         setPaths({ key: pathKey, list: withPeers(pathsOf(trace.out, branch), drawing), text: queryText(trace.out), overlay: overlayOf(drawing), problem: null });
       })
       .catch((e: unknown) => {
-        if (live) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });
+        if (!signal.aborted) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });
       });
-    return () => {
-      live = false;
-    };
+    return () => controller.abort();
   }, [pathKey, pathsTry]);
 
   const pathsNow = paths && paths.key === pathKey ? paths : null;
   const pathList = pathsNow ? pathsNow.list : null;
-  const readProblem = !twin
-    ? (props.problem ?? null)
-    : (pathsNow?.problem ?? (scope.kind === "site" && inventory === null ? inventoryProblem : null));
-  const waiting = !twin || readProblem !== null || (qid !== null && pathList === null) || (scope.kind === "site" && inventory === undefined);
+  const readProblem = !twin ? (props.problem ?? null)
+    : scope.kind === "paths" ? pathsNow?.problem ?? null
+    : scope.kind === "site" ? (!canReadDevices || !canReadInventory ? "Site access denied" : inventoryProblem)
+    : null;
+  const waiting = !twin || readProblem !== null || (scope.kind === "paths" && pathList === null) || (scope.kind === "site" && inventory === undefined);
 
   useEffect(() => {
     if (waiting) return;
-    let live = true;
-    const api = scopeApi(twin);
-    (async (): Promise<Shown> => {
-      const r = await resolveScope(scope, api, inventory ?? null, pathList);
-      if (r.state !== "draw") return r.state === "too-many" ? { state: "too-many", key: drawKey, count: r.count } : { state: "none", key: drawKey };
-      const [extras, vendors] = await Promise.all([
-        canReadAttachments ? scopeExtras(api, r.devices) : Promise.resolve({ endpoints: new Map(), neighbours: [] }),
-        canReadDevices ? vendorsOfDevices(twin, r.devices) : Promise.resolve(new Map<string, string>()),
+    const controller = new AbortController();
+    const { signal } = controller;
+    const draw = async () => {
+      const r = await resolveScope(scope, scopeApi(twin, signal, true), inventory ?? null, pathList, canReadDevices);
+      if (signal.aborted) return;
+      if (r.state !== "draw") {
+        setShown({ ...r, key: drawKey });
+        return;
+      }
+      const core: Drawn = {
+        state: "draw", key: drawKey, topology: r.topology, devices: r.devices,
+        layers: ["physical"], underlay: { protocols: [], families: [] }, vendors: new Map(), hosts: new Set(),
+        endpoints: new Map(), outside: [], guests: [], loading: true, gaps: [],
+      };
+      setShown(core);
+      const served = r.topology.twin.id;
+      const api = scopeApi(served, signal);
+      const [layers, endpoints, outside, vendors] = await Promise.all([
+        enrichment("Routing layers", true, () => routingLayers(r.topology, r.devices, signal), r.topology),
+        enrichment("Endpoints", canReadAttachments, () => api.endpointCounts(r.devices), new Map<string, number>()),
+        enrichment("Neighbours", canReadNeighbours, () => api.outside(r.devices), []),
+        enrichment("Device facts", canReadDevices, async () => vendorsOf(await allRows(served, "devices", {
+          device: r.devices.join(","), columns: "device,vendor",
+        }, signal)), new Map<string, string>()),
       ]);
-      const guests = canReadGuests && scope.kind === "device" && vendors.get(scope.device) === "pve" ? await guestsOfNode(twin, scope.device) : [];
-      const fromPaths = pathList ? pathGraphInput(pathList) : { pathEndpoints: [], pathHops: [], pathExits: [] };
-      const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
-      const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
-      const hosts = new Set(r.devices.filter((d) => vendors.get(d) === "pve"));
-      const choices = r.topology.underlay;
+      if (signal.aborted) return;
+      const guests = scope.kind === "device" && vendors.value.get(scope.device) === "pve"
+        ? await enrichment("Guests", canReadGuests, () => guestsOfNode(served, scope.device, signal), [])
+        : { value: [], gap: null };
+      if (signal.aborted) return;
+      const choices = layers.value.underlay;
       const underlay = { protocols: PROTOCOLS.filter((p) => choices?.protocols.includes(p)), families: choices?.families ?? [] };
-      const layers = LAYERS.filter((l) => r.topology.layers.includes(l) && (l !== "underlay" || underlay.protocols.length > 0));
-      return { state: "draw", key: drawKey, graph, hosts, layers, underlay, devices: r.devices, vendors };
-    })()
-      .then((s) => {
-        if (live) setShown(s);
-      })
-      .catch((e: unknown) => {
-        if (live) setShown({ state: "problem", key: drawKey, text: problemText(e) });
+      setShown({
+        ...core,
+        topology: layers.value,
+        layers: LAYERS.filter((l) => layers.value.layers.includes(l) && (l !== "underlay" || underlay.protocols.length > 0)),
+        underlay,
+        vendors: vendors.value,
+        hosts: new Set(r.devices.filter((d) => vendors.value.get(d) === "pve")),
+        endpoints: endpoints.value,
+        outside: outside.value,
+        guests: guests.value,
+        loading: false,
+        gaps: [layers, endpoints, outside, vendors, guests].map((x) => x.gap).filter((g): g is string => g !== null),
       });
-    return () => {
-      live = false;
     };
+    void draw().catch((e: unknown) => {
+      if (!signal.aborted) setShown({ state: "problem", key: drawKey, text: problemText(e) });
+    });
+    return () => controller.abort();
   }, [drawKey, waiting]);
 
   const current: Shown | null = readProblem !== null ? { state: "problem", key: drawKey, text: readProblem } : shown && shown.key === drawKey ? shown : null;
   const drawn = current?.state === "draw" ? current : null;
+  const [outsidePage, setOutsidePage] = useState(0);
+  useEffect(() => setOutsidePage(0), [drawKey]);
+  const neighbours = useMemo(() => outsideScope(drawn?.outside ?? [], outsidePage), [drawn, outsidePage]);
+  const { page, first, last, total } = neighbours;
+  const map = useMemo(() => {
+    if (!drawn) return null;
+    const paths = pathList ? pathGraphInput(pathList) : { pathEndpoints: [], pathHops: [], pathExits: [] };
+    return buildGraph({
+      topology: drawn.topology, endpoints: drawn.endpoints, outside: neighbours.links,
+      ...paths, pathEndpoints: [...paths.pathEndpoints, ...drawn.guests],
+    });
+  }, [drawn, pathList, neighbours]);
   const shownLayer: Layer = drawn && !drawn.layers.includes(layer) ? (drawn.layers[0] ?? "physical") : layer;
   const placed = useMemo<{ layout: MapLayout; index: MapIndex } | null>(() => {
-    if (!drawn) return null;
-    const layout = layoutMap(drawn.graph, drawn.hosts, shownLayer);
+    if (!drawn || !map) return null;
+    const layout = layoutMap(map, drawn.hosts, shownLayer);
     return { layout, index: indexLayout(layout) };
-  }, [drawn, shownLayer]);
+  }, [drawn, map, shownLayer]);
 
   useEffect(() => {
-    if (selected !== null && drawn && !drawn.graph.node.has(selected)) setSelected(null);
-  }, [drawn]);
+    if (selected !== null && map && !map.node.has(selected)) setSelected(null);
+  }, [map]);
 
   const shownFamily = family !== null && drawn?.underlay.families.includes(family) ? family : null;
   const graph = useMemo(
-    () => (drawn && shownLayer === "underlay" ? filterUnderlay(drawn.graph, { protocols, family: shownFamily }) : (drawn?.graph ?? null)),
-    [drawn, shownLayer, protocols, shownFamily],
+    () => (map && shownLayer === "underlay" ? filterUnderlay(map, { protocols, family: shownFamily }) : map),
+    [map, shownLayer, protocols, shownFamily],
   );
 
   const marks = useMemo(
@@ -246,7 +276,8 @@ export function TopologyView(props: TopologyProps) {
   const onDevice = (name: string) => {
     if (name !== "") setScope({ kind: "device", device: name, expand: [] });
   };
-  const deviceField = <DeviceField twin={twin} device="" onDevice={onDevice} autoFocus={current?.state === "too-many"} />;
+  // A known device name still works without access to picker suggestions.
+  const deviceField = <DeviceField twin={canReadDevices ? twin : ""} device="" onDevice={onDevice} autoFocus={current?.state === "too-many"} />;
 
   const single = pathList?.length === 1 ? pathList[0] : null;
   const noTunnel = single && shownLayer === "overlay" && !pathsNow?.overlay.has(single.index);
@@ -264,7 +295,7 @@ export function TopologyView(props: TopologyProps) {
   const controls = (
     <span class="map-controls">
       {chips}
-      {sites.length > 0 ? <SiteField sites={sites} records={siteRecords} site="" onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
+      {canReadDevices && canReadInventory && sites.length > 0 ? <SiteField sites={sites} records={siteRecords} site="" onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
       {drawn && drawn.layers.length > 1 ? (
         <span class="map-field">
           <span class="t-label">Layer</span>
@@ -335,7 +366,7 @@ export function TopologyView(props: TopologyProps) {
               role="menuitem"
               tabIndex={-1}
               onClick={() => {
-                saveFile(topologyFileUrl(twin, exportParams(scope, drawn.devices, x.format)), `${twin}-topology.${x.ext}`);
+                saveFile(topologyFileUrl(drawn.topology.twin.id, exportParams(scope, drawn.devices, x.format)), `${twin}-topology.${x.ext}`);
                 close();
               }}
             >
@@ -349,7 +380,7 @@ export function TopologyView(props: TopologyProps) {
   let body;
   if (!current) body = null;
   else if (current.state === "too-many") {
-    body = <div class="map-state">{deviceField}</div>;
+    body = <div class="map-state">{current.count ?? "Too many"} devices. Select a smaller scope. {deviceField}</div>;
   } else if (current.state === "none") {
     body = (
       <div class="map-state">
@@ -385,7 +416,7 @@ export function TopologyView(props: TopologyProps) {
   const panel =
     graph && selected !== null ? (
       <MapPanel
-        twin={twin}
+        twin={drawn!.topology.twin.id}
         graph={graph}
         layer={shownLayer}
         id={selected}
@@ -410,6 +441,21 @@ export function TopologyView(props: TopologyProps) {
   return (
     <>
       <PageHead tabs={controls} actions={exportMenu} />
+      {drawn && (
+        <div class="route-context t-label muted" role="status">
+          {drawn.loading && <span>Loading routing layers and device details</span>}
+          {inventoryProblem && <span>Inventory unavailable. {inventoryProblem}</span>}
+          {pathsNow?.problem && <span>Query path unavailable. {pathsNow.problem}</span>}
+          {drawn.gaps.map((gap) => <span>{gap}</span>)}
+          {(first > 0 || last < total) && (
+            <>
+              <span>{drawn.devices.length} devices. Outside neighbours {first + 1} to {last} of {total}. Showing {neighbours.links.length} of {drawn.outside.length} outside links.</span>
+              <button type="button" disabled={!page} onClick={() => setOutsidePage(page - 1)}>Previous neighbours</button>
+              <button type="button" disabled={last >= total} onClick={() => setOutsidePage(page + 1)}>Next neighbours</button>
+            </>
+          )}
+        </div>
+      )}
       {single && single.devices.length ? (
         <div class="route-context t-label muted">
           <span class="t-value">{single.devices.join(" to ")}</span>

@@ -1923,17 +1923,15 @@ impl L<'_> {
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
         let install = |candidates: &[Candidate]| {
-            let computed =
-                install_with_profile(candidates.to_vec(), self.default_rules(), PLATFORM);
-            let sides = crate::guard::sides(
-                candidates,
-                &computed,
+            crate::guard::install_for_guard(
+                candidates.to_vec(),
+                self.default_rules(),
+                PLATFORM,
                 selected_rows.iter().copied().filter_map(|r| {
                     let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
                     Some((r.prefix.value()?, d, m))
                 }),
-            );
-            (computed, sides)
+            )
         };
         let (mut computed, mut sides) = install(&cands);
         if cands.iter().any(|c| !c.gateways.is_empty()) {

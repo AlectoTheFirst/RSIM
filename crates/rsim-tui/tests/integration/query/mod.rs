@@ -842,3 +842,98 @@ fn the_exit_step_explains_the_delivery_boundary() {
     resource.trace_step.reason.detail = "core1 pppoe0".into();
     assert!(shows_boundary(&resource));
 }
+
+#[test]
+fn the_same_step_index_in_a_new_branch_does_not_accept_an_older_explanation() {
+    for fail in [false, true] {
+        let (mut a, api) = opened("leaf-spine", false);
+        key(&mut a, &api, KeyCode::Enter);
+        let first = press(&mut a, KeyCode::Enter).pop().unwrap();
+        key(&mut a, &api, KeyCode::BackTab);
+        // Rows 1.1 and 1.2 are replies on the first forward path.
+        for _ in 0..3 {
+            key(&mut a, &api, KeyCode::Down);
+        }
+        key(&mut a, &api, KeyCode::Enter);
+        let second = press(&mut a, KeyCode::Enter).pop().unwrap();
+        let (
+            Job::Json {
+                id, path: before, ..
+            },
+            Job::Json { path: after, .. },
+        ) = (&first, &second)
+        else {
+            panic!("expected steps")
+        };
+        assert_ne!(before, after);
+        assert_eq!(
+            before.rsplit("/steps/").next(),
+            after.rsplit("/steps/").next()
+        );
+        let late = if fail {
+            app::Done::Json {
+                id: *id,
+                result: Err(rsim_tui::client::ApiError::Failed("late".into())),
+            }
+        } else {
+            app::run(&api, first)
+        };
+        a.done(app::run(&api, second));
+        let current = a.query.as_ref().unwrap().step.clone().unwrap();
+        assert!(current.entries.is_some(), "{:?}", current.error);
+        a.done(late);
+        assert_eq!(a.query.as_ref().unwrap().step.as_ref(), Some(&current));
+        assert_eq!(a.error, None);
+    }
+}
+
+#[test]
+fn routing_uncertainty_keeps_its_code_and_detail() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../rsim-cli/tests/integration/routing_reasons.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let mut file = stored("leaf-spine-no-route");
+        let reason = &case["reason"];
+        let code = reason["code"].as_str().unwrap();
+        let detail = reason["detail"].as_str().unwrap();
+        let branch = &mut file["answer"]["branches"][0];
+        branch["verdict"] = json!({"kind":"unknown","destination":null,"reason":reason});
+        let step = branch["steps"].as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(step["function"], "spine1/route");
+        step["outcome"]["kind"] = json!("unknown");
+        step["reason"] = reason.clone();
+        step["provenance"] = case["provenance"].clone();
+        let trace_step = step.clone();
+        file["answer"]["summary"][0]["result"]["verdict_kinds"] = json!(["deliver", "unknown"]);
+        let lines: Vec<Value> = case["provenance"].as_array().unwrap().iter().map(|s| json!({
+            "file":s["file"], "first_line":10, "last_line":10, "left_out":[], "cut":0, "note":null,
+            "lines":[{"number":10,"text":"network 10.4.0.0/24"}]
+        })).collect();
+        let resource = json!({
+            "rsim_json":2, "kind":"step", "topology":file["topology"], "twin":file["twin"],
+            "query":file["query"], "branch":0, "reply_of":null, "step":trace_step["index"],
+            "trace_step":trace_step, "source_lines":lines
+        });
+        let (mut a, api) = opened_file(file, false);
+        let q = a.query.as_ref().unwrap();
+        let paths = &q.answer.as_ref().unwrap().paths;
+        assert_eq!(paths[0].reason.as_deref(), Some(detail));
+        assert_eq!(paths[0].hops.last().unwrap().code, code);
+        assert_eq!(paths[1].verdict, "deliver");
+        key(&mut a, &api, KeyCode::Enter);
+        key(&mut a, &api, KeyCode::End);
+        let Job::Json { id, .. } = press(&mut a, KeyCode::Enter).pop().unwrap() else {
+            panic!("expected step")
+        };
+        a.done(app::Done::Json {
+            id,
+            result: Ok(resource),
+        });
+        let screen = frame_text(&draw(&mut a, 240, 56));
+        assert!(screen.contains(code), "{screen}");
+        assert!(screen.contains("unknown"));
+        assert_eq!(screen.contains("spine1.conf:10-10"), !lines.is_empty());
+    }
+}

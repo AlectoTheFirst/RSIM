@@ -293,6 +293,16 @@ pub fn text(
     first: u32,
     last: u32,
 ) -> Result<SourceTextJson, QueryError> {
+    masked_text(twin, file, first, last, &mut BTreeMap::new())
+}
+
+fn masked_text(
+    twin: &Loaded,
+    file: &str,
+    first: u32,
+    last: u32,
+    sections: &mut BTreeMap<String, Vec<String>>,
+) -> Result<SourceTextJson, QueryError> {
     if first == 0 || first > last {
         return Err(invalid(format!(
             "lines {first}-{last} is not a range a-b with 1 <= a <= b"
@@ -325,7 +335,7 @@ pub fn text(
     if short.len() < 12 || !name.starts_with(short) {
         return Err(not_here());
     }
-    let key = format!("{device}/{section}@{}", &name[..12]);
+    let key = format!("{device}/{section}@{name}");
     let index = src.spans.get_or_init(|| SpanIndex::of(&twin.twin));
     let covered = index.covered(&key, first, last);
     let outside = || {
@@ -340,18 +350,29 @@ pub fn text(
     if covered.is_empty() {
         return Err(outside());
     }
-    let bytes = src
-        .store
-        .read_blob(&blob)
-        .map_err(|e| QueryError::new(ErrorCode::Store, e.to_string()))?;
-    let lines = section_lines(&m.vendor, section, entry.format, &bytes).map_err(|r| match r {
-        Refusal::NoMask { .. } => QueryError::new(
-            ErrorCode::NotMasked,
-            format!("{file}: {r}, so its lines are not given"),
-        ),
-        Refusal::Unreadable(_) => QueryError::new(ErrorCode::Store, format!("{file}: {r}")),
-    })?;
-    Ok(serve(file, first, last, &covered, &lines))
+    // This cache belongs to one masked request on one immutable snapshot.
+    // Check each span even when another range already loaded the section.
+    let lines = match sections.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let bytes = src
+                .store
+                .read_blob(&blob)
+                .map_err(|e| QueryError::new(ErrorCode::Store, e.to_string()))?;
+            let lines =
+                section_lines(&m.vendor, section, entry.format, &bytes).map_err(|r| match r {
+                    Refusal::NoMask { .. } => QueryError::new(
+                        ErrorCode::NotMasked,
+                        format!("{file}: {r}, so its lines are not given"),
+                    ),
+                    Refusal::Unreadable(_) => {
+                        QueryError::new(ErrorCode::Store, format!("{file}: {r}"))
+                    }
+                })?;
+            slot.insert(lines)
+        }
+    };
+    Ok(serve(file, first, last, &covered, lines))
 }
 
 /// The answer of the lines `first` to `last` of a section with the masked
@@ -426,17 +447,20 @@ pub fn lines(
 
 /// The masked lines of each span, or the error that refuses them.
 pub fn of_spans(twin: &Loaded, spans: &[SpanJson]) -> Vec<StepSourceJson> {
+    let mut sections = BTreeMap::new();
     spans
         .iter()
-        .map(|s| match text(twin, &s.file, s.first_line, s.last_line) {
-            Ok(t) => StepSourceJson::Lines(t),
-            Err(error) => StepSourceJson::Refused {
-                file: s.file.clone(),
-                first_line: s.first_line,
-                last_line: s.last_line,
-                error,
+        .map(
+            |s| match masked_text(twin, &s.file, s.first_line, s.last_line, &mut sections) {
+                Ok(t) => StepSourceJson::Lines(t),
+                Err(error) => StepSourceJson::Refused {
+                    file: s.file.clone(),
+                    first_line: s.first_line,
+                    last_line: s.last_line,
+                    error,
+                },
             },
-        })
+        )
         .collect()
 }
 

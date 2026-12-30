@@ -227,6 +227,35 @@ impl Parsed {
     }
 }
 
+/// Count actual decoder entries within one synchronous assembly test.
+/// Calls on other harness threads never enter this sample.
+#[cfg(test)]
+pub(crate) mod decode_counts {
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    pub(crate) type Counts = BTreeMap<(String, String), usize>;
+
+    thread_local! {
+        static ENTRIES: RefCell<Option<Counts>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(platform: &str, file: &str) {
+        ENTRIES.with_borrow_mut(|entries| {
+            if let Some(counts) = entries {
+                *counts
+                    .entry((platform.to_string(), file.to_string()))
+                    .or_default() += 1;
+            }
+        });
+    }
+
+    pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, Counts) {
+        ENTRIES.set(Some(Counts::new()));
+        let value = f();
+        (value, ENTRIES.take().unwrap())
+    }
+}
+
 /// Parses a section with the template of its command. The time line before
 /// the answer is removed first.
 pub(crate) fn parse(command: &str, bytes: &[u8], file: &str) -> Result<Parsed, String> {
@@ -242,6 +271,8 @@ pub(crate) fn parse_on(
     file: &str,
     skip: fn(&str) -> bool,
 ) -> Result<Parsed, String> {
+    #[cfg(test)]
+    decode_counts::record(platform, file);
     let lib = library()?;
     let (name, template) = lib
         .find(platform, command)
@@ -257,9 +288,12 @@ pub(crate) fn parse_on(
     } else {
         (&text[..], 0)
     };
-    let traced = template
-        .parse_traced(body)
-        .map_err(|e| format!("{name}: {e}"))?;
+    let traced = if name == "cisco_ios_show_ip_route.textfsm" {
+        template.parse_keyed(body, "NETWORK")
+    } else {
+        template.parse_traced(body)
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
     Ok(Parsed {
         traced,
         offset,
@@ -360,7 +394,21 @@ fn lldp_section(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    let mut rib = rib_section(sections, names);
+    read_with_routes(sections, names, rib_section(sections, &Names::default()))
+}
+
+pub(crate) fn read_with_routes(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+    mut rib: Section<Rib>,
+) -> State {
+    if let Some(Ok(routes)) = &mut rib {
+        for path in &mut routes.paths {
+            if let Some(interface) = &mut path.interface {
+                *interface = names.resolve(interface);
+            }
+        }
+    }
     let ipv6 = sections.get("rib_ipv6").map(|(bytes, file)| {
         Ok(super::ipv6::routes(
             &String::from_utf8_lossy(bytes),
@@ -603,7 +651,10 @@ pub(crate) fn vrfs_of(r: &Rib) -> BTreeSet<String> {
 
 /// The route table section `rib`, with the VRF of each line
 /// `VRF: <name>` in [`Rib::tables`].
-fn rib_section(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Section<Rib> {
+pub(crate) fn rib_section(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+) -> Section<Rib> {
     let text = sections
         .get("rib")
         .map(|(b, _)| String::from_utf8_lossy(b).into_owned())

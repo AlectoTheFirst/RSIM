@@ -2,7 +2,7 @@
 // the list of the paths or of the parts, the ladder of the selected path
 // and the step panel.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getQueryDiff, stepUrl, tableRows } from "../api/client";
+import { ApiProblem, getInventory, traceComparison, stepUrl, tableRows } from "../api/client";
 import type { Answer, PathAnswer, SetAnswer, SourceText, Span } from "../api/types";
 import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
@@ -113,6 +113,7 @@ function diffChangeTone(change: string): PillTone {
 
 /** An answer of the view with its twin and its query id. */
 export interface TraceResult {
+  comparison?: QueryDiffOut;
   twin: string;
   qid: string;
   out: PathAnswer | SetAnswer;
@@ -366,7 +367,7 @@ export function TraceView(props: {
   /** Opens the Topology view with the paths of the answer. */
   onTopology?: (qid: string, branch: number) => void;
   copy: (text: string, what: string) => void;
-  sourceLines?: (span: Span) => Promise<SourceText>;
+  sourceLines?: (span: Span, signal?: AbortSignal) => Promise<SourceText>;
   canReadInventory?: boolean;
   canReadDevices?: boolean;
 }) {
@@ -427,7 +428,8 @@ export function TraceView(props: {
     }
     let live = true;
     setDiffState({ key: diffKey, out: null, err: null, busy: true });
-    getQueryDiff(result.twin, result.qid, diffBase, resultDown)
+    const controller = new AbortController();
+    traceComparison(result, diffBase, controller.signal)
       .then((d) => {
         if (live) setDiffState({ key: diffKey, out: d, err: null, busy: false });
       })
@@ -443,8 +445,9 @@ export function TraceView(props: {
       });
     return () => {
       live = false;
+      controller.abort();
     };
-  }, [diffKey]);
+  }, [diffKey, result]);
 
   useEffect(() => {
     if (!pendingRun) return;
@@ -689,6 +692,7 @@ export function TraceView(props: {
   const panel =
     open && current ? (
       <StepPanel
+        key={JSON.stringify([result?.twin, result?.qid, result?.down])}
         row={current}
         actions={{ copyExplain, copyUrl, sourceLines: props.sourceLines }}
         onPrevious={at > 0 ? () => setSelected(rows[at - 1]!.key) : null}

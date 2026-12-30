@@ -54,12 +54,18 @@ fn query_body(mut body: Value, set: bool) -> Value {
 }
 
 fn full_answer(mut body: Value) -> Value {
+    body["properties"]["comparison"] = json!({"$ref": "#/components/schemas/QueryDiffOut"});
     body["properties"]["drawing"] = json!({"$ref": "#/components/schemas/TopologyOut"});
     body
 }
 
 const ANSWER_QUERY: &[(&str, &str)] = &[
     ("form", "Answer form"),
+    ("against", "Compare a full answer with this twin"),
+    (
+        "compact",
+        "Use a response-local trace dictionary with form=full",
+    ),
     (
         "drawing",
         "Include the path drawing with form=full (requires rsim.twin.topology)",
@@ -286,6 +292,7 @@ pub const ROUTES: &[Route] = &[
             &[
                 schema::<PathBriefOut>,
                 schema::<SetBriefOut>,
+                || full_answer(schema::<rsim_contract::json::CompactTraceOut>()),
                 || full_answer(schema::<PathAnswerOut>()),
                 || full_answer(schema::<SetAnswerOut>()),
             ],

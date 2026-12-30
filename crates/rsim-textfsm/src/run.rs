@@ -237,6 +237,17 @@ impl<'t> Run<'t> {
         }
     }
 
+    fn discard_pending(&mut self, input: &[&str]) {
+        for (n, values) in std::mem::take(&mut self.pending) {
+            self.unread.push(Unread {
+                line: n,
+                text: input.get(n - 1).copied().unwrap_or_default().to_string(),
+                unmatched: false,
+                values,
+            });
+        }
+    }
+
     /// Applies a `Record` operation at a line and traces its outcome.
     fn record_at(&mut self, line: usize, input: &[&str]) {
         match self.append_record() {
@@ -246,16 +257,7 @@ impl<'t> Run<'t> {
                 self.lines.push((first, last));
                 self.pending.clear();
             }
-            Append::Discarded => {
-                for (n, values) in std::mem::take(&mut self.pending) {
-                    self.unread.push(Unread {
-                        line: n,
-                        text: input.get(n - 1).copied().unwrap_or_default().to_string(),
-                        unmatched: false,
-                        values,
-                    });
-                }
-            }
+            Append::Discarded => self.discard_pending(input),
             Append::Empty => self.pending.clear(),
         }
     }
@@ -437,6 +439,16 @@ impl Template {
     /// with the input lines of each record and the lines that no record
     /// holds.
     pub fn parse_traced(&self, text: &str) -> Result<Traced, ParseError> {
+        self.trace_records(text, None)
+    }
+
+    /// Track a Filldown key that starts a wrapped record. An assignment of
+    /// the key must reach Record before another key, a clear or EOF.
+    pub fn parse_keyed(&self, text: &str, key: &str) -> Result<Traced, ParseError> {
+        self.trace_records(text, self.values.iter().position(|v| v.name == key))
+    }
+
+    fn trace_records(&self, text: &str, key: Option<usize>) -> Result<Traced, ParseError> {
         let mut run = Run::new(self);
         let mut locations: Vec<Vec<CaptureLocations>> = self
             .states
@@ -461,7 +473,17 @@ impl Template {
                     continue;
                 }
                 matched = true;
-                let mut assigned = false;
+                let starts = key.is_some_and(|k| {
+                    rule.slots
+                        .iter()
+                        .any(|&(group, index)| index == k && locs.get(group).is_some())
+                });
+                if key.is_some()
+                    && (starts || matches!(rule.record_op, RecordOp::Clear | RecordOp::Clearall))
+                {
+                    run.discard_pending(&input);
+                }
+                let mut assigned = starts;
                 for &(group, index) in &rule.slots {
                     let text = locs.get(group).map(|(s, e)| &line[s..e]);
                     run.assign(index, text)
@@ -521,6 +543,9 @@ impl Template {
         }
         if finished != Some(Target::End) && !self.has_eof {
             run.record_at(input.len(), &input);
+        }
+        if key.is_some() {
+            run.discard_pending(&input);
         }
         run.unread.sort_by_key(|u| u.line);
         Ok(Traced {

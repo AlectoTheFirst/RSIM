@@ -35,7 +35,7 @@ pub fn keys(dir: &Path) -> Keys {
     }
 }
 
-/// Publish a valid snapshot referencing a missing device manifest for reload tests.
+/// Simulate the loss of a device manifest after publication for reload tests.
 #[allow(clippy::disallowed_methods)]
 pub fn write_broken_snapshot(dir: &Path) -> u64 {
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
@@ -56,8 +56,8 @@ pub fn write_broken_snapshot(dir: &Path) -> u64 {
         .unwrap();
     let prepared = cycle.prepare().unwrap().unwrap();
     let id = prepared.snapshot().manifest.devices["r9"];
-    std::fs::remove_file(store.dir().join("devices").join(id.to_string())).unwrap();
     prepared.publish().unwrap();
+    std::fs::remove_file(store.dir().join("devices").join(id.to_string())).unwrap();
     time
 }
 
@@ -101,7 +101,7 @@ pub fn temporary() -> (tempfile::TempDir, PathBuf) {
 /// second after the newest snapshot of a store that has one.
 #[allow(dead_code)]
 pub fn write(dir: &Path) {
-    write_with(dir, false);
+    write_with(dir, false, None, false);
 }
 
 /// Writes the data folder of [`write`], with the MAC table and the ARP
@@ -109,17 +109,27 @@ pub fn write(dir: &Path) {
 /// on `eth0.10` in VLAN 10, and the MAC address of `eth0` on `eth0`.
 #[allow(dead_code)]
 pub fn write_l2(dir: &Path) {
-    write_with(dir, true);
+    write_with(dir, true, None, false);
+}
+
+/// Retain the previous observation rows after a failed section read.
+/// The route has a next hop owned by the synthetic router.
+pub fn write_join_snapshot(dir: &Path, failed: Option<&str>) {
+    write_with(dir, true, failed, true);
 }
 
 #[allow(clippy::disallowed_methods)]
-fn write_with(dir: &Path, l2: bool) {
+fn write_with(dir: &Path, l2: bool, failed: Option<&str>, hop: bool) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
     let put = |b: &[u8]| store.put_blob(b).unwrap();
 
     let config = put(&fixture("vyos/r1-config.json"));
-    let routes = put(b"routes");
+    let routes = if hop {
+        put(b"routes with next hop")
+    } else {
+        put(b"routes")
+    };
     let links = put(b"links");
     let addresses = put(b"addresses");
     let sessions = put(&fixture("vyos/r1-bgp-sessions.json"));
@@ -189,7 +199,7 @@ fn write_with(dir: &Path, l2: bool) {
             )],
         );
     }
-    let r1 = DeviceUpdate {
+    let mut r1 = DeviceUpdate {
         device: "r1".into(),
         vendor: "vyos".into(),
         collected_at: 1,
@@ -213,7 +223,13 @@ fn write_with(dir: &Path, l2: bool) {
                 vec![(
                     routes,
                     vec![
-                        route("0.0.0.0/0", "kernel", "pppoe0"),
+                        {
+                            let mut default = route("0.0.0.0/0", "kernel", "pppoe0");
+                            if hop {
+                                default[6] = s("203.0.113.10");
+                            }
+                            default
+                        },
                         route("192.0.2.0/26", "connected", "eth0.10"),
                         route("192.0.2.64/26", "connected", "eth0.110"),
                         route("192.0.2.192/27", "connected", "eth0"),
@@ -244,6 +260,16 @@ fn write_with(dir: &Path, l2: bool) {
         other_names: Vec::new(),
         ha: rsim_store::HaSetting::None,
     };
+    if let Some(name) = failed {
+        r1.sections
+            .iter_mut()
+            .find(|s| s.name == name)
+            .unwrap()
+            .status = SectionStatus::Old {
+            error: "timeout".into(),
+        };
+        r1.tables.clear();
+    }
     let mut sections = Vec::new();
     for name in ["networks", "wlans", "devices", "clients", "port_profiles"] {
         let b = put(&fixture(&format!("unifi/{name}.json")));

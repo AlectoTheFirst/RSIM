@@ -32,6 +32,8 @@
 //! just below and above each tested limit, with a small reset control.
 //! `RSIM_ROUTING_CASE=med` measures order-dependent decisions across the
 //! tied candidate limit, with strict and dominated controls.
+//! `RSIM_ROUTING_CASE=guard` compares the heap and all installed routes of
+//! a guarded ECMP table (`RSIM_ROUTING_ROWS` prefixes, default 50,000).
 //! `RSIM_ROUTING_CASE=networks` measures reuse at one speaker with
 //! `RSIM_ROUTING_ROWS` network statements (default 1000), distinct IGP
 //! metrics and single source edits at the start and end of the list.

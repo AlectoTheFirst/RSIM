@@ -6,7 +6,8 @@
 // record.
 import { NO_FILL } from "../page/nofill";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getResolvedDevices, getSshPins, getVendors, ignoreDevice, listIgnoredDevices, putDevice, putGroup, stopIgnoringDevice, tableRows } from "../api/client";
+import { ApiProblem, getInventory, getResolvedDevices, getSshPins, getVendors, ignoreDevice, listIgnoredDevices, putDevice, putGroup, stopIgnoringDevice, allRows } from "../api/client";
+import { useRowPages } from "../page/rowPages";
 import { timeText } from "../auth/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { HatchMark, HatchText } from "../page/Hatch";
@@ -85,31 +86,24 @@ const SEEN_ROWS = 5;
 /** The rows of one read of the table `neighbours`. */
 const SEEN_PAGE = 50;
 
-/** The rows of the table `neighbours` read so far, and the cursor of the next page. */
-type SeenTable = { columns: string[]; rows: unknown[][]; cursor: string | null };
-
-const NO_SEEN: SeenTable = { columns: [], rows: [], cursor: null };
-
 /** The time in ms after a scroll before the facts of the rows in view are read. */
 const FACTS_WAIT = 120;
 
 /** The columns of the table `devices` that the view reads. */
 const FACT_COLUMNS = "device,serial,serial_reason,platform,platform_reason,collected_at,store_device,collection_state,failed_sections,config_collected_at";
 
-/** The most rows of one read of the facts. */
-const FACT_LIMIT = 1000;
-
 /**
  * The facts of the named devices from the table `devices` of the twin: the
  * row of each device, and the rows whose store device it is. A name with
  * no row gives null.
  */
-async function readFacts(twin: string, names: readonly string[]): Promise<Map<string, Facts | null>> {
+export async function readFacts(twin: string, names: readonly string[], signal: AbortSignal): Promise<Map<string, Facts | null>> {
   const list = names.join(",");
   const [own, store] = await Promise.all([
-    tableRows(twin, "devices", { device: list, columns: FACT_COLUMNS, limit: String(FACT_LIMIT) }),
-    tableRows(twin, "devices", { store_device: list, columns: FACT_COLUMNS, limit: String(FACT_LIMIT) }),
+    allRows(twin, "devices", { device: list, columns: FACT_COLUMNS }, signal),
+    allRows(twin, "devices", { store_device: list, columns: FACT_COLUMNS }, signal),
   ]);
+  if (own.twin !== store.twin) throw new Error("The snapshot changed during the device read.");
   const at = (cols: readonly string[]) => FACT_COLUMNS.split(",").map((c) => cols.indexOf(c));
   const pick = (cols: readonly string[], rows: readonly (readonly unknown[])[]) => {
     const idx = at(cols);
@@ -418,7 +412,8 @@ export function InventoryView(props: {
   const [pins, setPins] = useState<ReadonlyMap<string, SshPin>>(new Map());
   const [absent, setAbsent] = useState(false);
   const [loadProblem, setLoadProblem] = useState<Problem | null>(null);
-  const [seenTable, setSeenTable] = useState<SeenTable>(NO_SEEN);
+  const seenTable = useRowPages(canReadNeighbours ? props.twin : "", "neighbours", { limit: String(SEEN_PAGE), sort: "neighbour" });
+  const [factProblem, setFactProblem] = useState<string | null>(null);
   const [part, setPart] = useState<Part>("devices");
   const [by, setBy] = useState<Arrange>("device group");
   const [filter, setFilter] = useState("");
@@ -436,28 +431,7 @@ export function InventoryView(props: {
   const opener = useRef<HTMLElement | null>(null);
   const twinNow = useRef(props.twin);
   twinNow.current = props.twin;
-  const seenGen = useRef(0);
-  const seenBusy = useRef(false);
-
-  /** Reads the next page of the table `neighbours`, sorted by the neighbour. */
-  function readSeen(cursor: string | null) {
-    if (!canReadNeighbours) return;
-    const twin = twinNow.current;
-    if (!twin || seenBusy.current) return;
-    const gen = seenGen.current;
-    seenBusy.current = true;
-    tableRows(twin, "neighbours", { limit: String(SEEN_PAGE), sort: "neighbour", ...(cursor ? { cursor } : {}) })
-      .then((t) => {
-        if (gen !== seenGen.current) return;
-        seenBusy.current = false;
-        setSeenTable((x) => ({ columns: t.columns, rows: cursor ? [...x.rows, ...t.rows] : t.rows, cursor: t.next_cursor ?? null }));
-      })
-      .catch(() => {
-        if (gen !== seenGen.current) return;
-        seenBusy.current = false;
-        setSeenTable((x) => (cursor ? { ...x, cursor: null } : NO_SEEN));
-      });
-  }
+  const factRead = useRef(new AbortController());
 
   async function reload() {
     try {
@@ -489,11 +463,11 @@ export function InventoryView(props: {
     asked.current = new Set();
     wanted.current = new Set();
     setFactsVersion((n) => n + 1);
-    seenGen.current++;
-    seenBusy.current = false;
-    setSeenTable(NO_SEEN);
-    if (canReadNeighbours) readSeen(null);
-  }, [props.twin, canReadNeighbours]);
+    setFactProblem(null);
+    const controller = new AbortController();
+    factRead.current = controller;
+    return () => controller.abort();
+  }, [props.twin, canReadDevices]);
 
   /** Reads the facts of the devices that the last render drew and that no read has asked for. */
   useEffect(() => {
@@ -506,16 +480,19 @@ export function InventoryView(props: {
       wanted.current = new Set();
       if (!names.length) return;
       for (const n of names) asked.current.add(n);
-      readFacts(twin, names)
+      const { signal } = factRead.current;
+      readFacts(twin, names, signal)
         .then((m) => {
-          if (twin !== twinNow.current) return;
+          if (signal.aborted || twin !== twinNow.current) return;
           for (const [n, f] of m) facts.current.set(n, f);
         })
-        .catch(() => {
-          if (twin !== twinNow.current) return;
+        .catch((e) => {
+          if (signal.aborted || twin !== twinNow.current) return;
+          setFactProblem(e instanceof Error ? e.message : String(e));
           for (const n of names) facts.current.set(n, null);
         })
         .finally(() => {
+          if (signal.aborted) return;
           setNow(Date.now());
           setFactsVersion((n) => n + 1);
         });
@@ -579,12 +556,12 @@ export function InventoryView(props: {
             ignored.map((d) => d.name),
           )
         : [],
-    [inv, ignored, seenTable],
+    [inv, ignored, seenTable.columns, seenTable.rows],
   );
   // Reads the next page while the card has fewer rows than SEEN_ROWS.
   useEffect(() => {
-    if (canReadNeighbours && inv && seenTable.cursor && seen.length < SEEN_ROWS) readSeen(seenTable.cursor);
-  }, [canReadNeighbours, inv, seen, seenTable.cursor]);
+    if (canReadNeighbours && inv && seenTable.more && !seenTable.busy && seen.length < SEEN_ROWS) seenTable.load();
+  }, [canReadNeighbours, inv, seen, seenTable.more, seenTable.busy]);
   const sections = useMemo(() => (inv ? arrange(inv, devices, by) : []), [inv, devices, by]);
   const defaults = useMemo(() => settingDefaults(devices), [devices]);
   const sites = useMemo(() => sitesByName(inv?.sites ?? []), [inv]);
@@ -757,6 +734,8 @@ export function InventoryView(props: {
           </div>
         )}
       </Card>
+      {factProblem && <Empty problem>Device facts unavailable. {factProblem}</Empty>}
+      {seenTable.problem && <Empty problem>Neighbours unavailable. {seenTable.problem}</Empty>}
       {seen.length ? <SeenCard
           seen={seen}
           row={props.row}
@@ -764,7 +743,7 @@ export function InventoryView(props: {
           canIgnore={canWrite}
           onAdd={(name) => open({ kind: "new device", name })}
           onIgnore={(name) => void write(() => ignoreDevice(name))}
-          onMore={seenTable.cursor ? () => readSeen(seenTable.cursor) : undefined}
+          onMore={seenTable.more && !seenTable.busy ? seenTable.load : undefined}
         /> : null}
       {ignored.length ? <IgnoredCard ignored={ignored} row={props.row} canWrite={canWrite} onStop={(name) => void write(() => stopIgnoringDevice(name))} /> : null}
     </PanelLayout>

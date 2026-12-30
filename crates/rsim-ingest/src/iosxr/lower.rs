@@ -2558,10 +2558,10 @@ fn guard(
     l.out.igp.push((vrf.to_string(), input));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
-    let computed = install(cands.clone(), (hops.rules)(vrf));
-    let sides = crate::guard::sides(
-        &cands,
-        &computed,
+    let (computed, sides) = crate::guard::install_for_guard(
+        cands,
+        (hops.rules)(vrf),
+        hops.platform,
         by_prefix.iter().flat_map(|(p, paths)| {
             primary(paths)
                 .into_iter()

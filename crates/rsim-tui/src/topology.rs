@@ -59,6 +59,34 @@ pub enum Piece {
     Hosts,
 }
 
+impl Piece {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Drawing => "Paths",
+            Self::Twin => "Topology",
+            Self::Around => "Neighbours",
+            Self::DeviceRow => "Device facts",
+            Self::Interfaces => "Interfaces",
+            Self::Links => "Link states",
+            Self::Guests => "Guests",
+            Self::Hosts => "Hosts",
+        }
+    }
+
+    fn partial(self, value: &Value) -> Option<String> {
+        let n = value.get("rows")?.as_array()?.len();
+        let total = value["total"].as_u64();
+        if value["next_cursor"].is_null() && total.is_none_or(|t| t <= n as u64) {
+            return None;
+        }
+        let label = self.label();
+        Some(match total {
+            Some(total) => format!("{label} {n} of {total} rows"),
+            None => format!("{label} {n} rows, more available"),
+        })
+    }
+}
+
 /// The nodes of an answer and its links as pairs of node ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
@@ -77,6 +105,8 @@ pub const CARD_INTERFACES: usize = 100;
 /// interfaces with the state and the peer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCard {
+    first_request: u64,
+    pub issues: Vec<String>,
     pub device: String,
     /// The non-null values of the columns `vendor`, `platform`,
     /// `os_version` and `management_address`.
@@ -88,6 +118,7 @@ pub struct DeviceCard {
 /// The state of the topology view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopologyView {
+    pub issues: Vec<String>,
     pub source: Source,
     /// The paths of the query: the nodes and the links of the drawing.
     pub paths: Option<Graph>,
@@ -143,6 +174,7 @@ pub struct TopologyView {
 impl TopologyView {
     pub fn new(source: Source, back: Screen, layers: Vec<String>) -> TopologyView {
         TopologyView {
+            issues: Vec::new(),
             source,
             paths: None,
             roots: Vec::new(),
@@ -166,6 +198,27 @@ impl TopologyView {
             area: Rect::default(),
             back,
         }
+    }
+
+    pub(crate) fn current(&self, id: u64, piece: Piece) -> bool {
+        if !matches!(piece, Piece::DeviceRow | Piece::Interfaces) {
+            return true;
+        }
+        let Some(card) = &self.card else {
+            return false;
+        };
+        let device = self
+            .selected
+            .and_then(|i| self.layout.as_ref()?.cards.get(i)?.device.as_ref());
+        id >= card.first_request && device == Some(&card.device)
+    }
+
+    fn select_device(&mut self, i: usize) {
+        if self.selected != Some(i) {
+            self.card = None;
+        }
+        self.selected = Some(i);
+        self.card_wait = Some(Duration::ZERO);
     }
 
     /// The cell of the layout at the top left corner of `area`.
@@ -305,7 +358,16 @@ impl TopologyView {
         }
         self.too_many = None;
         let l = layout(&nodes, &links, &roots, &self.hosts);
-        self.selected = self.selected.filter(|&i| i < l.cards.len());
+        self.selected = match (&self.layout, self.selected) {
+            (Some(old), Some(i)) => old
+                .cards
+                .get(i)
+                .and_then(|previous| l.cards.iter().position(|c| c.id == previous.id)),
+            _ => self.selected.filter(|&i| i < l.cards.len()),
+        };
+        if self.selected.is_none() {
+            self.card = None;
+        }
         self.layout = Some(l);
     }
 }
@@ -536,6 +598,7 @@ impl App {
             return Vec::new();
         }
         v.card = Some(DeviceCard {
+            first_request: self.next_id + 1,
             device: device.clone(),
             ..DeviceCard::default()
         });
@@ -648,6 +711,12 @@ impl App {
             .map(|n| n.id.clone())
             .collect();
         let ids: Vec<String> = if v.crowded || v.near.len() > MAX_DRAWN {
+            if !v.crowded {
+                v.issues.push(format!(
+                    "Paths only. {} devices with neighbours exceed the limit of {MAX_DRAWN}",
+                    v.near.len()
+                ));
+            }
             v.crowded = true;
             drawn
         } else {
@@ -861,6 +930,32 @@ impl App {
         jobs
     }
 
+    pub(crate) fn topology_failed(&mut self, piece: Piece, error: &ApiError) -> Vec<Job> {
+        if let Some(v) = &mut self.topology {
+            match piece {
+                Piece::DeviceRow | Piece::Interfaces => {
+                    if let Some(card) = &mut v.card {
+                        card.issues
+                            .push(format!("{} unavailable. {error}", piece.label()));
+                    }
+                }
+                Piece::Hosts | Piece::Guests => v
+                    .issues
+                    .push(format!("{} unavailable. {error}", piece.label())),
+                Piece::Around => {
+                    v.issues.push(format!("Neighbours unavailable. {error}"));
+                    return self.around_refused();
+                }
+                Piece::Links | Piece::Drawing | Piece::Twin => {
+                    v.issues
+                        .push(format!("{} unavailable. {error}", piece.label()));
+                    self.error = Some(error.to_string());
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// The answer of a request of the topology view.
     pub(crate) fn topology_done(
         &mut self,
@@ -876,6 +971,17 @@ impl App {
         };
         let unreadable = |e: serde_json::Error| format!("the answer is not readable: {e}");
         let mut jobs = Vec::new();
+        if let Some(v) = &mut self.topology
+            && let Some(message) = piece.partial(&value)
+        {
+            if matches!(piece, Piece::Interfaces | Piece::DeviceRow) {
+                if let Some(card) = &mut v.card {
+                    card.issues.push(message);
+                }
+            } else {
+                v.issues.push(message);
+            }
+        }
         match piece {
             Piece::Drawing => {
                 let mut out = match serde_json::from_value::<TopologyOut>(value) {
@@ -920,6 +1026,15 @@ impl App {
                 let Some(v) = &mut self.topology else {
                     return Vec::new();
                 };
+                if let Some(cut) = self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.answer.as_ref())
+                    .and_then(|a| a.results.iter().find_map(|r| r.cut))
+                {
+                    v.issues
+                        .push(format!("Paths {} of {} listed", cut.listed, cut.total));
+                }
                 v.paths = Some(graph);
                 v.roots = roots;
                 if ids.len() > MAX_DRAWN {
@@ -1183,13 +1298,12 @@ impl App {
                 if n == 0 {
                     return Vec::new();
                 }
-                v.selected = Some(match v.selected {
+                v.select_device(match v.selected {
                     None if matches!(code, KeyCode::End) => n - 1,
                     None => 0,
                     Some(at) => step(at, n, code, 10),
                 });
                 v.show_selected();
-                v.card_wait = Some(Duration::ZERO);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1212,8 +1326,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 v.drag = Some((m.column, m.row));
                 if let Some(i) = v.card_at(m.column, m.row) {
-                    v.selected = Some(i);
-                    v.card_wait = Some(Duration::ZERO);
+                    v.select_device(i);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {

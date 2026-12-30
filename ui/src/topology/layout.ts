@@ -183,9 +183,12 @@ export function ranksOf(
     const up = adj.get(n.id)!.filter((m) => !isHost(m));
     if (up.length > 0) below.set(n.id, up);
   }
+  if (below.size) {
+    for (const [id, neighbours] of adj) {
+      adj.set(id, below.has(id) ? [] : neighbours.filter((n) => !below.has(n)));
+    }
+  }
   for (const [h, up] of below) {
-    for (const m of adj.get(h)!) adj.set(m, adj.get(m)!.filter((x) => x !== h));
-    adj.set(h, []);
     sources.delete(h);
     for (const m of up) sources.add(m);
   }
@@ -390,8 +393,9 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
     const centre = Math.floor((widest - ids.length) / 2);
     const want = ids.map((id, i) => {
       const above: number[] = [];
-      for (const p of g.pairs) {
-        if (!places(p) || (p.a !== id && p.b !== id)) continue;
+      for (const key of g.pairsOf.get(id) ?? []) {
+        const p = g.pair.get(key)!;
+        if (!places(p)) continue;
         const c = card.get(p.a === id ? p.b : p.a);
         if (c !== undefined && c.node.kind === "device") above.push(c.col);
       }

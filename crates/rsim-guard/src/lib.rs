@@ -48,7 +48,7 @@ impl Value {
     }
 
     /// True if both sides know the value and the values are not the same.
-    fn differs(&self, other: &Value) -> bool {
+    pub fn differs(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::NotKnown, _) | (_, Value::NotKnown) => false,
             (a, b) => a != b,

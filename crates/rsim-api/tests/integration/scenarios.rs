@@ -655,6 +655,15 @@ fn the_scenario_tools_write_only_scenario_files_and_share_the_twins() {
     let (data, folder) = folders("mcp");
     let s = state(&data, &folder);
     let before = files(&data);
+    let reserved = mcp_call(
+        &s,
+        "create_scenario",
+        json!({"scenario":"d-0123456789abcdef"}),
+    );
+    assert_eq!(
+        reserved["structuredContent"]["error"]["code"],
+        "invalid_query"
+    );
     let r = mcp_call(&s, "create_scenario", json!({"scenario": "a"}));
     assert_eq!(r["isError"], false, "{r:#}");
     assert_eq!(r["structuredContent"]["revisions"][0]["author"], "rsim-mcp");
@@ -790,6 +799,18 @@ fn a_store_changes_exports_imports_and_removes(s: &State) {
     let v = expect(patch("a", json!({"base": base})), 422);
     assert_eq!(v["code"], "invalid_query");
 
+    let unchanged = expect(get(s, "/v1/scenarios/a"), 200);
+    for change in [
+        json!({"rename":"Bad", "description":"lost"}),
+        json!({"rename":"d-0123456789abcdef","description":"wrong namespace"}),
+        json!({"rename":"other","description":"lost","base":base}),
+    ] {
+        assert_eq!(expect(patch("a", change), 422)["code"], "invalid_query");
+        assert_eq!(expect(get(s, "/v1/scenarios/a"), 200), unchanged);
+    }
+    let reserved = post(s, "/v1/scenarios", &json!({"name":"d-0123456789abcdef"}));
+    assert_eq!(expect(reserved, 422)["code"], "invalid_query");
+
     let spec = expect(get(s, "/v1/scenarios/a/export"), 200);
     assert_eq!(
         spec,
@@ -823,6 +844,10 @@ fn a_store_changes_exports_imports_and_removes(s: &State) {
         "unknown_scenario"
     );
     expect(post(s, "/v1/scenarios", &json!({"name": "c"})), 201);
+    let before = expect(get(s, "/v1/scenarios/b"), 200);
+    let collision = patch("b", json!({"rename":"c","description":"lost"}));
+    assert_eq!(expect(collision, 409)["code"], "scenario_exists");
+    assert_eq!(expect(get(s, "/v1/scenarios/b"), 200), before);
     let taken = patch("b", json!({"rename": "c"}));
     assert_eq!(expect(taken, 409)["code"], "scenario_exists");
 
@@ -898,4 +923,173 @@ fn the_inventory_database_keeps_the_scenarios() {
     a_store_changes_exports_imports_and_removes(&s);
     let audit = rt.block_on(db.audit(50, None)).unwrap().records;
     assert!(audit.iter().any(|r| r.kind == "scenario" && r.key == "e"));
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn legacy_shared_names_and_private_drafts_select_different_twins() {
+    use rsim_cli::scenarios::{File, MemoryStore, ScenarioStore};
+    use rsim_contract::scenario::ScenarioOrigin;
+    let (data, folder) = folders("ambiguous");
+    let name = "d-0123456789abcdef";
+    let legacy = File::create(name, &snapshot_name(fixture_store::TIME), "ann").unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{name}.json")),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let drafts = MemoryStore::with_origin(ScenarioOrigin::Draft);
+    drafts
+        .update(name, "ann", &mut |_| Ok(Some(legacy.clone())))
+        .unwrap();
+    let s = state(&data, &folder).with_drafts(rsim_api::drafts::Drafts::Memory(drafts));
+    let path = format!("/v1/scenarios/{name}");
+    let draft = format!("/v1/drafts/{name}");
+    let public = expect(get(&s, &path), 200);
+    let private = expect(get(&s, &draft), 200);
+    let id = public["twin"]["id"].as_str().unwrap();
+    let other = private["twin"]["id"].as_str().unwrap();
+    assert_eq!(id, other.replace("~d-", "~shared.d-"));
+    assert_eq!(public["revisions"][0]["twin"], id);
+    assert_eq!(
+        expect(get(&s, "/v1/scenarios"), 200)["scenarios"][0]["twin"],
+        id
+    );
+    assert_eq!(
+        expect(get(&s, "/v1/drafts"), 200)["scenarios"][0]["twin"],
+        other
+    );
+    assert_eq!(path_devices(&s, id).0, ["r1", "r2"]);
+    assert_eq!(path_devices(&s, other).0, ["r1", "r2"]);
+    let query = post(
+        &s,
+        &format!("/v1/twins/{id}/queries"),
+        &json!({
+            "ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10", "destination.ip":"203.0.113.74",
+            "network.transport":"tcp","source.port":40000,"destination.port":22,"reply":false
+        }),
+    );
+    let at = query.header("location").unwrap();
+    let diff = expect(get(&s, &format!("{at}/diff?against={other}")), 200);
+    assert_eq!(diff["against"]["id"], other);
+    assert_eq!(send(&s, "DELETE", &draft, None, &[]).status, 204);
+    assert_eq!(
+        get(&s, &format!("/v1/twins/{other}/tables/devices")).status,
+        404
+    );
+    assert_eq!(path_devices(&s, id).0, ["r1", "r2"]);
+    let changed = send(
+        &s,
+        "PATCH",
+        &path,
+        Some(&json!({"rename":"legacy","description":"kept"})),
+        &[],
+    );
+    assert_eq!(expect(changed, 200)["description"], "kept");
+    assert_eq!(get(&s, &path).status, 404);
+    assert_eq!(
+        send(&s, "DELETE", "/v1/scenarios/legacy", None, &[]).status,
+        204
+    );
+}
+
+/// v0.1.26 stores schema 19 and version-1 scenario files. Seed its wire
+/// representation directly, independent of the current file writer.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn v0_1_26_folder_and_postgres_history_survive_upgrade_rejection_and_restart() {
+    use rsim_api::whatif_store::PgScenarioStore;
+    use rsim_cli::scenarios::ScenarioStore;
+    use std::sync::Arc;
+    let (data, folder) = folders("v0-1-26");
+    let base = snapshot_name(fixture_store::TIME);
+    let name = "d-fedcba9876543210";
+    let old = json!({
+        "rsim_scenario":1,"name":name,"pool":{},"description":"before",
+        "revisions":[
+            {"action":"create","author":"original","base":base,"layers":[]},
+            {"action":"revert to base","author":"editor","base":base,"layers":[]}
+        ],
+        "keys":{"replay":{"request":"0123456789abcdef0123456789abcdef","revision":0}}
+    });
+    let exercise = |open: &dyn Fn() -> Scenarios| {
+        let first = store_state(&data, open());
+        let path = format!("/v1/scenarios/{name}");
+        let before = expect(get(&first, &path), 200);
+        assert_eq!(before["revision"], "r2");
+        assert_eq!(before["revisions"][0]["author"], "original");
+        let twin = before["twin"]["id"].as_str().unwrap();
+        assert!(twin.contains("~shared.d-fedcba9876543210~"));
+        assert_eq!(path_devices(&first, twin).0, ["r1", "r2"]);
+        let rejected = send(
+            &first,
+            "PATCH",
+            &path,
+            Some(&json!({"description":"lost","rename":"Bad"})),
+            &[],
+        );
+        assert_eq!(expect(rejected, 422)["code"], "invalid_query");
+        drop(first);
+        let reopened = store_state(&data, open());
+        assert_eq!(expect(get(&reopened, &path), 200), before);
+        let edit = send(
+            &reopened,
+            "PATCH",
+            &path,
+            Some(&json!({"description":"after","rename":"kept"})),
+            &[],
+        );
+        assert_eq!(expect(edit, 200)["revision"], "r2");
+        drop(reopened);
+        let reopened = open();
+        let recovered = reopened.file("kept").unwrap();
+        assert!(recovered.keys.is_empty());
+        assert_eq!(
+            serde_json::to_value(recovered.revisions).unwrap(),
+            old["revisions"]
+        );
+        assert_eq!(recovered.description.as_deref(), Some("after"));
+        assert!(reopened.file(name).is_err());
+    };
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{name}.json")),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    exercise(&|| Scenarios::open(folder.to_str().unwrap(), Some(data.to_str().unwrap())).unwrap());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("api_upgrade_026")) else {
+        return;
+    };
+    rt.block_on(async {
+        let mut cfg: tokio_postgres::Config = std::env::var(rsim_inventory::TEST_URL_VAR)
+            .unwrap()
+            .parse()
+            .unwrap();
+        cfg.options(format!(
+            "-c search_path=t_api_upgrade_026_{}",
+            std::process::id()
+        ));
+        let (client, connection) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .execute(
+                "INSERT INTO scenarios (name,origin,description,body,updated_by)
+            VALUES ($1,'workspace','before',$2::text::jsonb,'editor')",
+                &[&name, &old.to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(db.migrate().await.unwrap().is_empty());
+    });
+    let open = || PgScenarioStore::new(&db, rt.handle().clone());
+    exercise(&|| Scenarios::with_store(Arc::new(open())));
+    assert_eq!(open().names().unwrap(), ["kept"]);
 }

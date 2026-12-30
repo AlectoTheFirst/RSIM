@@ -61,7 +61,7 @@ Scope [NAT rules](../../../crates/rsim-functions/src/nat.rs) by interface and pr
 
 For a [device reply](../../../crates/rsim-engine/tests/integration/device_reply.rs), search from the receiving ingress on that device. Stop on each path at the first `RouteLookup` with the delivery VRF and no fallback. Distinct first lookups are ambiguous. A later redirect in the same VRF leaves the start unchanged.
 
-The reply starts with `SessionMatch::Local` and no ingress interface in the context. `LocalOutput` selects the local path. `FirewallPolicy` treats the reply as established. An ACL with `skips_local` still checks unhandled rules. First-packet-only source NAT passes the reply unchanged. Other NAT rules that would translate a local reply give `Unknown`. Session commit creates no local reply session.
+The reply starts with `SessionMatch::Local` and no ingress interface in the context. `LocalOutput` selects the local path. `FirewallPolicy` treats the reply as established. An ACL with `skips_local` still checks unhandled rules. First-packet-only source NAT passes the reply unchanged. For other NAT rules, separate requests whose current header would stay unchanged from those that would change. Preserve prior allocation evidence for the unchanged packets. A translation on a local reply or an untracked flow gives `Unknown` only for the affected requests. Session commit creates no local reply session.
 
 [`Answer::reply_session`](../../../crates/rsim-engine/src/answer.rs) returns a slot only when every path first matches the same device and slot. Check [delivery and session matches](../../../crates/rsim-engine/tests/integration/forwarding.rs) separately.
 

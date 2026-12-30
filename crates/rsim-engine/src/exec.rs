@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use rsim_core::{
@@ -86,7 +87,8 @@ pub struct ExecOptions {
     /// The node budget of the packet sets of one run. A run over the budget
     /// splits its input. `None` is no budget.
     pub node_budget: Option<usize>,
-    /// The maximum forward attempts and the separate maximum reply attempts.
+    /// The maximum forward attempts and the separate maximum unique reply
+    /// preparations. Failed preparations count. Reused replies do not.
     /// A forward part at this limit does not split again.
     pub max_runs: usize,
     /// The maximum number of branches that the walks of one query follow,
@@ -177,6 +179,7 @@ impl fmt::Display for ExecError {
 impl std::error::Error for ExecError {}
 
 /// Why a run stops before its end.
+#[derive(Debug)]
 enum Stop {
     Fault(DdError),
     Error(ExecError),
@@ -244,11 +247,26 @@ impl SubtreeKeys {
     }
 }
 
+/// Logical work for one query. A retry without sweeping counts once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyStats {
+    /// Delivered terminal edges that requested a reply.
+    pub attempts: usize,
+    /// Unique starts admitted before packet copying or route lookup.
+    pub preparations: usize,
+    pub cache_hits: usize,
+    /// Admitted starts that returned a reason instead of a reply.
+    pub failed: usize,
+    pub completed: usize,
+    /// Starts declined at the work limit or after cancellation.
+    pub refused: usize,
+}
+
 /// The runs and the followed branches of one query so far.
 #[derive(Default)]
 struct Count {
     runs: usize,
-    replies: usize,
+    replies: ReplyStats,
     branches: usize,
 }
 
@@ -287,6 +305,7 @@ impl Arenas {
 pub struct Executor<'t> {
     twin: &'t Twin,
     opts: ExecOptions,
+    stop_replies: Option<&'t AtomicBool>,
 }
 
 impl<'t> Executor<'t> {
@@ -295,7 +314,18 @@ impl<'t> Executor<'t> {
     }
 
     pub fn with_options(twin: &'t Twin, opts: ExecOptions) -> Self {
-        Executor { twin, opts }
+        Executor {
+            twin,
+            opts,
+            stop_replies: None,
+        }
+    }
+
+    /// Stop admitting new replies when the caller cancels a query.
+    /// Completed branches and equivalent cached replies remain available.
+    pub fn cancel_replies_on(mut self, flag: &'t AtomicBool) -> Self {
+        self.stop_replies = Some(flag);
+        self
     }
 
     /// A new arena of the query.
@@ -322,18 +352,27 @@ impl<'t> Executor<'t> {
     /// each arena that the query made free their operation tables
     /// (`SetArena::release_tables`).
     pub fn run(&self, q: &Query) -> Result<Answer, ExecError> {
+        self.run_with_stats(q).map(|(answer, _)| answer)
+    }
+
+    pub fn run_with_stats(&self, q: &Query) -> Result<(Answer, ReplyStats), ExecError> {
         let mut arenas = Arenas::default();
-        let answer = self.run_query(q, &mut arenas);
+        let mut count = Count::default();
+        let answer = self.run_query(q, &mut arenas, &mut count);
         for a in arenas.made.iter().filter_map(Weak::upgrade) {
             a.release_tables();
         }
         q.packets.arena().release_tables();
-        answer
+        answer.map(|a| (a, count.replies))
     }
 
-    fn run_query(&self, q: &Query, arenas: &mut Arenas) -> Result<Answer, ExecError> {
+    fn run_query(
+        &self,
+        q: &Query,
+        arenas: &mut Arenas,
+        count: &mut Count,
+    ) -> Result<Answer, ExecError> {
         let mut outs = Vec::new();
-        let mut count = Count::default();
         let summary_arena =
             if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
                 Arc::clone(q.packets.arena())
@@ -350,7 +389,7 @@ impl<'t> Executor<'t> {
                         && count.runs < self.opts.max_runs =>
                 {
                     let start = function.clone();
-                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count, arenas)?;
+                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, count, arenas)?;
                 }
                 Ingress::Found { .. } if count.branches >= self.opts.max_branches => {
                     let v = Verdict::Unknown(self.branch_limit());
@@ -689,9 +728,25 @@ impl<'t> Executor<'t> {
                 packets,
                 end.state.as_ref(),
             );
+            count.replies.attempts += 1;
             let result = match done.get(&key) {
-                Some(r) => r.clone(),
+                Some(r) => {
+                    count.replies.cache_hits += 1;
+                    r.clone()
+                }
+                None if self
+                    .stop_replies
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed)) =>
+                {
+                    count.replies.refused += 1;
+                    ReplyResult::NotRun("reply cancelled".into())
+                }
+                None if count.replies.preparations >= self.opts.max_runs => {
+                    count.replies.refused += 1;
+                    ReplyResult::NotRun(format!("reply run limit {} reached", self.opts.max_runs))
+                }
                 None => {
+                    count.replies.preparations += 1;
                     let r = self.reply(
                         packets,
                         end,
@@ -702,6 +757,10 @@ impl<'t> Executor<'t> {
                         count,
                         arenas,
                     )?;
+                    match &r {
+                        ReplyResult::Ran(_) => count.replies.completed += 1,
+                        ReplyResult::NotRun(_) => count.replies.failed += 1,
+                    }
                     done.insert(key, r.clone());
                     r
                 }
@@ -727,12 +786,6 @@ impl<'t> Executor<'t> {
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
         fault_of(packets)?;
-        if count.replies >= self.opts.max_runs {
-            return Ok(ReplyResult::NotRun(format!(
-                "reply run limit {} reached",
-                self.opts.max_runs
-            )));
-        }
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.trace_reply(tcp_flags);
@@ -761,7 +814,6 @@ impl<'t> Executor<'t> {
             Ok(s) => s,
             Err(why) => return Ok(ReplyResult::NotRun(why)),
         };
-        count.replies += 1;
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);
             let rs_summary = rs.copy_to(&sa);
@@ -2046,13 +2098,18 @@ fn check_declared(
     let provides = f.provides();
     let clears = f.clears();
     let enters = f.enters_device();
+    let indexed = (branches.len() > 1).then(|| f.provided_by_successor());
     for b in branches {
         let (edge_clears, forward_to) = match &b.outcome {
             Outcome::Forward(next) => {
                 if successors.binary_search(next).is_err() {
                     return Err(violation(format!("undeclared successor {next}")));
                 }
-                let edge_provides = f.provides_to(next);
+                let edge_provides = indexed
+                    .as_ref()
+                    .and_then(|index| index.get(next))
+                    .cloned()
+                    .unwrap_or_else(|| f.provides_to(next));
                 let edge_clears = f.clears_to(next);
                 for attr in &edge_provides {
                     if !b.ctx.is_set(*attr) {
@@ -2672,6 +2729,101 @@ mod tests {
         let mut parent = SubtreeKeys::new(key(0));
         parent.merge(SubtreeKeys(None));
         assert!(parent.0.is_none());
+    }
+
+    #[test]
+    fn failed_and_reused_replies_have_bounded_preparation() {
+        use rsim_topologies::{Dev, generic_router, tcp};
+        let r = Dev::new("r", generic_router());
+        let mut builder = crate::TwinBuilder::new();
+        builder.add(r.ingress("in", "vrf", 1));
+        builder.add(r.vrf(&[], "route", 2));
+        builder.add(r.routes(
+            "default",
+            &[("198.51.100.1/32", rsim_functions::RouteKind::Local, &[])],
+            3,
+        ));
+        let twin = builder.build().unwrap();
+        let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
+            .with_ingress("r", "in");
+        let (reference, stats) = Executor::new(&twin).run_with_stats(&q).unwrap();
+        assert_eq!(stats.completed, 1);
+        assert!(
+            reference
+                .forward_replies()
+                .all(|(_, r)| matches!(r, ReplyResult::Ran(_)))
+        );
+        let mut run = reference.runs[0].clone();
+        let RunBody::Walked(nodes) = &mut run.body else {
+            panic!()
+        };
+        let valid = branch_ends(nodes)[0].1.clone();
+        let invalid = |vrf: &str| {
+            let mut edge = valid.clone();
+            let end = edge.end.as_mut().unwrap();
+            Arc::make_mut(&mut end.ctx).vrf = Attr::Known(vrf.into());
+            edge
+        };
+        nodes.truncate(1);
+        nodes[0].edges = vec![
+            invalid("x"),
+            invalid("x"),
+            invalid("y"),
+            valid.clone(),
+            valid,
+        ];
+        for max_runs in [2, 3, 4] {
+            let exec = Executor::with_options(
+                &twin,
+                ExecOptions {
+                    max_runs,
+                    ..Default::default()
+                },
+            );
+            let mut count = Count::default();
+            let mut arenas = Arenas::default();
+            let results = exec.replies(&run, &q, &mut count, &mut arenas).unwrap();
+            assert_eq!(results.len(), 5);
+            assert_eq!(results[0].1, results[1].1);
+            assert!(matches!(&results[0].1,ReplyResult::NotRun(msg) if msg.contains("VRF x")));
+            assert!(matches!(&results[2].1,ReplyResult::NotRun(msg) if msg.contains("VRF y")));
+            let success = max_runs >= 3;
+            assert_eq!(
+                count.replies,
+                ReplyStats {
+                    attempts: 5,
+                    preparations: max_runs.min(3),
+                    cache_hits: 1 + usize::from(success),
+                    failed: 2,
+                    completed: usize::from(success),
+                    refused: if success { 0 } else { 2 }
+                }
+            );
+            assert_eq!(arenas.made.len(), if success { 4 } else { 2 });
+            for (_, result) in &results[3..] {
+                if success {
+                    assert!(matches!(result, ReplyResult::Ran(_)));
+                } else {
+                    assert!(
+                        matches!(result,ReplyResult::NotRun(msg) if msg=="reply run limit 2 reached")
+                    );
+                }
+            }
+        }
+        let cancel = AtomicBool::new(true);
+        let (stopped, stats) = Executor::new(&twin)
+            .cancel_replies_on(&cancel)
+            .run_with_stats(&q)
+            .unwrap();
+        assert_eq!(stats.preparations, 0);
+        assert_eq!(stats.refused, stopped.replies.len());
+        assert_eq!(reference.summary, stopped.summary);
+        assert!(
+            stopped
+                .replies
+                .iter()
+                .all(|r| matches!(&r.result,ReplyResult::NotRun(msg) if msg=="reply cancelled"))
+        );
     }
 
     #[test]

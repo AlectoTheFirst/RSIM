@@ -233,7 +233,13 @@ impl NetFunction for MulticastLookup {
             return out;
         };
         let predicates = self.compiled().get(vrf);
-        for (i, r) in self.routes.get(vrf).into_iter().flatten().enumerate() {
+        let routes = self.routes.get(vrf).map_or(&[][..], Vec::as_slice);
+        // Keep route order for selection and every record for a conflicting key.
+        let mut by_key = BTreeMap::<_, Vec<_>>::new();
+        for row in routes {
+            by_key.entry((row.source, row.group)).or_default().push(row);
+        }
+        for (i, r) in routes.iter().enumerate() {
             if rest.is_empty() {
                 break;
             }
@@ -254,19 +260,21 @@ impl NetFunction for MulticastLookup {
             if m.is_empty() {
                 continue;
             }
-            let same_key = |other: &&McastRoute| other.source == r.source && other.group == r.group;
-            let alternatives = self.routes[vrf].iter().skip(i + 1).filter(same_key);
+            let peers = &by_key[&(r.source, r.group)];
             let outputs = |route: &McastRoute| {
                 let known: std::collections::BTreeSet<_> =
                     route.oifs.iter().flatten().cloned().collect();
                 (known, route.oifs.iter().filter(|o| o.is_none()).count())
             };
-            if alternatives
-                .clone()
-                .any(|other| other.iif != r.iif || outputs(other) != outputs(r))
-            {
-                let spans = std::iter::once(r)
-                    .chain(alternatives)
+            if peers.len() > 1 && {
+                let expected = outputs(r);
+                peers
+                    .iter()
+                    .skip(1)
+                    .any(|other| other.iif != r.iif || outputs(other) != expected)
+            } {
+                let spans = peers
+                    .iter()
                     .flat_map(|row| row.spans.iter().cloned())
                     .collect();
                 out.push(
@@ -469,6 +477,76 @@ mod tests {
         let out = f.apply(&input, &ctx, &FlowState::default());
         let outcomes: Vec<&rsim_core::Outcome> = out.iter().map(|b| &b.outcome).collect();
         assert_eq!(outcomes, [&rsim_core::Outcome::Unknown]);
+    }
+
+    #[test]
+    fn repeated_multicast_records_keep_first_receiver_order_and_unread_copies() {
+        use rsim_core::{Header, PROTO_UDP, SetArena};
+        let vrf = VrfId::new("one");
+        let oif = |n| {
+            Some((
+                InterfaceId::new(format!("eth{n}")),
+                FunctionId::new(format!("r/{n}")),
+            ))
+        };
+        let mut outputs = Vec::new();
+        for n in (1..=1024).rev() {
+            outputs.extend([oif(n), oif(n)]);
+        }
+        outputs.extend([None, None, oif(0)]);
+        let route = McastRoute {
+            source: None,
+            group: "233.252.0.1/32".parse().unwrap(),
+            iif: Some("eth0".into()),
+            oifs: outputs,
+            spans: vec![SourceSpan::line("table", 1)],
+        };
+        let mut duplicate = route.clone();
+        duplicate.oifs.reverse();
+        duplicate.spans = vec![SourceSpan::line("table", 2)];
+        let f = MulticastLookup {
+            meta: Meta {
+                id: "r/mcast".into(),
+                device: "r".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            routes: BTreeMap::from([
+                (vrf.clone(), vec![route.clone(), duplicate]),
+                ("other".into(), vec![route]),
+            ]),
+            unicast: None,
+            rpf_interface: None,
+            unknown: None,
+            compiled: Default::default(),
+        };
+        let ctx = Context {
+            vrf: Attr::Known(vrf),
+            ingress_interface: Attr::Known("eth0".into()),
+            ..Default::default()
+        };
+        let p = PacketSet::single(
+            &SetArena::standalone(),
+            &Header::request(
+                "192.0.2.1".parse().unwrap(),
+                "233.252.0.1".parse().unwrap(),
+                PROTO_UDP,
+            ),
+        );
+        let branches = f.apply(&p, &ctx, &FlowState::new());
+        assert_eq!(branches.len(), 1026);
+        for (i, b) in branches.iter().enumerate() {
+            let copy = b.flood_copy.as_ref().unwrap();
+            assert_eq!(copy.count, 1026);
+            assert_eq!(copy.index as usize, i);
+            assert_eq!(b.packets.project_original(), p);
+            if i < 1024 {
+                assert_eq!(copy.port.as_str(), format!("eth{}", 1024 - i));
+            } else {
+                assert_eq!(b.reason.code, ReasonCode::IncompleteTable);
+            }
+        }
     }
 
     #[test]

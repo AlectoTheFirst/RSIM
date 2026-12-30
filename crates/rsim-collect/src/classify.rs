@@ -53,10 +53,43 @@ pub fn classify(
     forced: bool,
     old_bytes: &dyn Fn(&Hash) -> Option<Vec<u8>>,
 ) -> Classified {
-    classify_with_reader(keys, capture, prev, forced, &|h| {
-        Ok::<_, std::convert::Infallible>(old_bytes(h))
-    })
-    .unwrap_or_else(|never| match never {})
+    let mut blobs = Vec::new();
+    let mut out = classify_with_reader(
+        keys,
+        capture,
+        prev,
+        forced,
+        &|h| Ok::<_, std::convert::Infallible>(old_bytes(h)),
+        &mut |i, bytes| {
+            blobs.push((i, bytes.to_owned()));
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|never| match never {});
+    out.blobs = blobs;
+    out
+}
+
+fn validate_inventory(bytes: &[u8]) -> Result<(), String> {
+    let invalid = || "the UniFi device inventory is invalid".to_owned();
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if value.get("error").is_some()
+        || value
+            .get("meta")
+            .is_some_and(|meta| meta.get("rc").and_then(|rc| rc.as_str()) != Some("ok"))
+    {
+        return Err(invalid());
+    }
+    let devices = value
+        .get("data")
+        .unwrap_or(&value)
+        .as_array()
+        .ok_or_else(invalid)?;
+    if devices.iter().all(serde_json::Value::is_object) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
 }
 
 pub(crate) fn classify_with_reader<E>(
@@ -65,6 +98,7 @@ pub(crate) fn classify_with_reader<E>(
     prev: Option<&DeviceManifest>,
     forced: bool,
     old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
+    put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
 ) -> Result<Classified, E> {
     let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
     let mut out = Classified {
@@ -133,6 +167,9 @@ pub(crate) fn classify_with_reader<E>(
             .as_ref()
             .map_err(|e| e.to_string())
             .and_then(|b| {
+                if capture.device.vendor == crate::Vendor::Unifi && spec.name == "devices" {
+                    validate_inventory(b)?;
+                }
                 change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
                     .map(|h| (b, h))
                     .map_err(|e| format!("the reply is not valid: {e}"))
@@ -226,7 +263,10 @@ pub(crate) fn classify_with_reader<E>(
                 }
                 Some(blob) => {
                     if old.and_then(|o| o.blob) != Some(blob) {
-                        out.blobs.push((i, bytes.clone()));
+                        put(i, bytes)?;
+                        // A streaming sink releases the payload immediately.
+                        // Table membership depends on the section, not the sink.
+                        refresh.push(i);
                     }
                     if old.and_then(|o| o.change_hash) != Some(hash) {
                         out.changed.insert(spec.class);
@@ -255,12 +295,9 @@ pub(crate) fn classify_with_reader<E>(
                 .and_then(|m| m.section(raw.spec.name))
                 .is_some_and(|o| o.blob.is_some())
     });
-    let changed_tables: BTreeSet<&str> = out
-        .blobs
-        .iter()
-        .map(|(i, _)| *i)
+    let changed_tables: BTreeSet<&str> = refresh
+        .into_iter()
         .chain(lost_blob.map(|(i, _)| i))
-        .chain(refresh)
         .flat_map(|i| capture.sections[i].spec.extracts)
         .map(|e| e.table().name)
         .collect();
@@ -507,6 +544,53 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn streaming_blobs_rebuilds_every_table_and_keeps_source_order() {
+        let keys = Keys::new([1; 32], [2; 32]);
+        let input = sections(vec![
+            observed("a", false, SPEEDS, Ok(b"eth0 1")),
+            observed("b", false, SPEEDS, Ok(b"eth1 2")),
+        ]);
+        let mut writes = Vec::new();
+        let streamed = classify_with_reader(
+            &keys,
+            &input,
+            None,
+            false,
+            &|_| Ok::<_, ()>(None),
+            &mut |i, bytes| {
+                writes.push((i, keys.hash(bytes)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(streamed.blobs.is_empty());
+        assert_eq!(
+            writes,
+            [(0, keys.hash(b"eth0 1")), (1, keys.hash(b"eth1 2"))]
+        );
+        assert_eq!(
+            table_rows(&streamed),
+            [
+                ("a".into(), vec!["eth0".into()]),
+                ("b".into(), vec!["eth1".into()])
+            ]
+        );
+        let reference = classify(&keys, &input, None, false, &|_| None);
+        assert_eq!(streamed.tables, reference.tables);
+        assert_eq!(streamed.sections, reference.sections);
+        let same = classify_with_reader(
+            &keys,
+            &input,
+            Some(&manifest(&streamed)),
+            false,
+            &|_| Ok::<_, ()>(None),
+            &mut |_, _| panic!("unchanged input has no blob write"),
+        )
+        .unwrap();
+        assert!(same.tables.is_empty());
     }
 
     #[test]

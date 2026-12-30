@@ -4609,6 +4609,53 @@ mod twin {
     }
 
     #[test]
+    fn malformed_tracking_preserves_family_scope_in_the_fib_and_at_ingress() {
+        let target = "198.51.100.0/24";
+        for family in ["ip", "ipv6"] {
+            let config = serde_json::to_vec(&serde_json::json!({
+                "interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}},
+                "system":{(family):{"nht":{"no-resolve-via-default":"malformed"}}},
+                "protocols":{"static":{"route":{
+                    "0.0.0.0/0":{"blackhole":{"distance":"1"}},
+                    (target):{"next-hop":{"203.0.113.5":{"distance":"1"}}}
+                }}}
+            }))
+            .unwrap();
+            let mut cfg = vyos::read(&read_json(&config).unwrap());
+            vyos::config::set_unhandled(&mut cfg, &[]);
+            let mut col = Collected::default();
+            col.route_vrfs.insert("default".into());
+            let mut igp =
+                vyos::lower::igp_tables("r1", "r1/config".into(), &vyos::profile(), &cfg, &col);
+            let (vrf, routes) = igp.pop().unwrap();
+            assert_eq!(vrf, "default");
+            let fib = rsim_routing::install_with_profile(
+                routes.cands,
+                routes.through_default,
+                rsim_routing::Platform::FrrTraditional,
+            );
+            let recursive = fib.get(&target.parse().unwrap()).unwrap();
+            let direct = fib.get(&"0.0.0.0/0".parse().unwrap()).unwrap();
+            assert_eq!(direct.kind, rsim_functions::RouteKind::Null);
+            assert!(direct.unknown_code().is_none());
+            let (twin, _) = build_cfg(&cfg, &Collected::default(), &BTreeSet::new(), true);
+            let packet = run(&twin, "eth0", tcp("192.0.2.2", "198.51.100.9", 443));
+            if family == "ip" {
+                let (code, why) = recursive.unknown_code().unwrap();
+                assert_eq!(code, ReasonCode::IncompleteTable);
+                assert!(why.contains("resolution through a default route not known"));
+                assert!(matches!(packet.verdict(), Some(Verdict::Unknown(r))
+                    if r.code == ReasonCode::UnhandledStanza && r.detail.contains("ip/nht/no-resolve-via-default")));
+            } else {
+                assert_eq!(recursive.kind, rsim_functions::RouteKind::Null);
+                assert!(recursive.unknown_code().is_none());
+                assert!(matches!(packet.verdict(), Some(Verdict::Drop(r))
+                    if r.code == ReasonCode::NullRoute));
+            }
+        }
+    }
+
+    #[test]
     fn an_frr_profile_that_is_not_traditional_or_datacenter_is_unknown() {
         let config = super::edited(|v| {
             super::put(v, &["system", "frr", "profile"], serde_json::json!("other"));

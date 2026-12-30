@@ -16,7 +16,10 @@ use rsim_test_support::fixture_store;
 const PORT: u16 = 8787;
 const HOST: &str = "127.0.0.1:8787";
 const ORIGIN: &str = "http://127.0.0.1:8787";
-const PASSWORD: &str = "a long test password";
+
+fn test_password() -> String {
+    rsim_inventory::new_secret("").unwrap().0
+}
 
 /// A data folder with the triangle store.
 #[allow(clippy::disallowed_methods)]
@@ -298,6 +301,7 @@ fn session(r: &Response) -> String {
 
 /// An API token of a new user with the scopes `scopes`.
 fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
+    let password = test_password();
     let tier = format!("{name}-tier");
     let r = send_cookie(
         s,
@@ -311,7 +315,7 @@ fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         s,
         "PUT",
         &format!("/v1/admin/users/{name}"),
-        &json!({"tier": tier, "password": PASSWORD, "manage_own_api_keys": true}),
+        &json!({"tier": tier, "password": password, "manage_own_api_keys": true}),
         admin,
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -319,7 +323,7 @@ fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         s,
         "POST",
         "/v1/auth/login",
-        &json!({"name": name, "password": PASSWORD}),
+        &json!({"name": name, "password": password}),
         "",
     );
     let c = session(&login);
@@ -349,7 +353,7 @@ fn a_draft_is_private_to_its_user_and_a_promotion_needs_the_write_scope() {
         &s,
         "POST",
         "/v1/auth/setup",
-        &json!({"name": "admin", "password": PASSWORD}),
+        &json!({"name": "admin", "password": test_password()}),
         "",
     );
     let admin = session(&setup);
@@ -447,4 +451,182 @@ fn a_draft_is_private_to_its_user_and_a_promotion_needs_the_write_scope() {
         call(&s, "POST", "/v1/drafts", Some(&json!({})), Some(&b)),
         201,
     );
+}
+
+/// A paused model build must not pin the scenario connection or a row.
+#[test]
+fn validation_releases_the_connection_and_cannot_overwrite_a_concurrent_revision() {
+    use rsim_api::whatif_store::PgScenarioStore;
+    use rsim_cli::scenarios::{File, ScenarioStore};
+    use rsim_contract::error::ErrorCode;
+    use std::sync::{Barrier, mpsc};
+    use std::time::{Duration, Instant};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("api_validation")) else {
+        return;
+    };
+    let first = PgScenarioStore::new(&db, rt.handle().clone());
+    let other = PgScenarioStore::new(&db, rt.handle().clone());
+    let base = rsim_contract::twin::snapshot_name(fixture_store::TIME);
+    first
+        .update("a", "ann", &mut |_| {
+            File::create("a", &base, "ann").map(Some)
+        })
+        .unwrap();
+    let entered = Barrier::new(2);
+    let release = Barrier::new(2);
+    let (send, recv) = mpsc::channel();
+    std::thread::scope(|s| {
+        let pending = s.spawn(|| {
+            first.publish("a", "changed", "ann", &mut |file| {
+                let mut file = file.unwrap().renamed("changed")?;
+                file.describe(Some("stale"), None)?;
+                entered.wait();
+                release.wait();
+                Ok(Some(file))
+            })
+        });
+        entered.wait();
+        let start = Instant::now();
+        let reader = first.clone();
+        let read = s.spawn(move || send.send(reader.names()).unwrap());
+        let names = recv.recv_timeout(Duration::from_secs(3));
+        let read_duration = start.elapsed();
+        let concurrent = other.update("a", "bob", &mut |file| {
+            let mut file = file.unwrap();
+            file.describe(Some("kept"), None)?;
+            Ok(Some(file))
+        });
+        let validation = start.elapsed();
+        release.wait();
+        read.join().unwrap();
+        assert_eq!(names.unwrap().unwrap(), ["a"]);
+        concurrent.unwrap();
+        assert_eq!(
+            pending.join().unwrap().unwrap_err().code,
+            ErrorCode::LayerConflict
+        );
+        eprintln!("independent list {read_duration:?}, paused validation {validation:?}");
+    });
+    assert_eq!(first.names().unwrap(), ["a"]);
+    assert_eq!(
+        first.read("a").unwrap().file.description.as_deref(),
+        Some("kept")
+    );
+}
+
+#[test]
+fn two_connections_compete_for_one_draft_slot_and_only_the_owner_can_renew() {
+    use rsim_api::whatif_store::PgScenarioStore;
+    use rsim_cli::scenarios::{File, ScenarioStore};
+    use rsim_contract::error::ErrorCode;
+    use std::sync::Barrier;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("api_draft_quota")) else {
+        return;
+    };
+    let hash = rsim_inventory::hash_password(&test_password()).unwrap();
+    let (_, session) = rsim_inventory::new_secret("").unwrap();
+    let user = rt
+        .block_on(db.setup("admin", &hash, &session, "127.0.0.1"))
+        .unwrap()
+        .user_id;
+    let shared = PgScenarioStore::new(&db, rt.handle().clone());
+    let first = shared.drafts(user);
+    let other = PgScenarioStore::new(&db, rt.handle().clone()).drafts(user);
+    let base = rsim_contract::twin::snapshot_name(fixture_store::TIME);
+    let create = |store: &PgScenarioStore, n: u8| {
+        let name = format!("d-{n:016x}");
+        store.update(&name, "admin", &mut |_| {
+            File::create(&name, &base, "admin").map(Some)
+        })
+    };
+    for n in 0..7 {
+        create(&first, n).unwrap();
+    }
+    let barrier = Barrier::new(2);
+    let run = |store: &PgScenarioStore, n| {
+        barrier.wait();
+        create(store, n)
+    };
+    std::thread::scope(|s| {
+        let one = s.spawn(|| run(&first, 7));
+        let two = s.spawn(|| run(&other, 8));
+        let results = [one.join().unwrap(), two.join().unwrap()];
+        assert_eq!(results.iter().filter(|x| x.is_ok()).count(), 1);
+        assert_eq!(
+            results.into_iter().find_map(Result::err).unwrap().code,
+            ErrorCode::DraftLimit
+        );
+    });
+    let config = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
+    let client = rt.block_on(async {
+        let mut cfg: tokio_postgres::Config = config.parse().unwrap();
+        cfg.options(format!(
+            "-c search_path=t_api_draft_quota_{}",
+            std::process::id()
+        ));
+        let (client, connection) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+    });
+    rt.block_on(client.batch_execute("UPDATE scenarios SET expires_at=now()+interval '1 hour'"))
+        .unwrap();
+    let deadline = || {
+        rt.block_on(db.list_scenarios(&["draft"])).unwrap()[0]
+            .expires_at
+            .clone()
+    };
+    let before = deadline();
+    assert_eq!(first.summaries().unwrap().len(), 8);
+    assert!(shared.summaries().unwrap().is_empty());
+    assert!(shared.drafts(user + 1).summaries().unwrap().is_empty());
+    let id = "d-0000000000000000";
+    assert!(shared.drafts(user + 1).read(id).is_err());
+    assert!(shared.read(id).is_err());
+    assert_eq!(deadline(), before);
+    first.read(id).unwrap();
+    assert!(deadline() > before);
+    rt.block_on(client.batch_execute(
+        "UPDATE scenarios SET expires_at=now()-interval '1 second' WHERE name='d-0000000000000000'",
+    ))
+    .unwrap();
+    assert_eq!(first.summaries().unwrap().len(), 7);
+    create(&other, 9).unwrap();
+    assert_eq!(rt.block_on(db.count_drafts(user)).unwrap(), 8);
+    assert_eq!(rt.block_on(db.prune_expired_drafts()).unwrap(), [id]);
+    // A dense unrelated tenant population must not affect the head query.
+    rt.block_on(client.batch_execute(
+        "WITH owners AS (
+            INSERT INTO users (name,tier_id,password_hash)
+                SELECT 'owner-'||n,tier_id,password_hash FROM users CROSS JOIN generate_series(1,125) n
+                WHERE name='admin' RETURNING id)
+         INSERT INTO scenarios(name,origin,owner_user_id,expires_at,updated_by,body)
+         SELECT 'd-'||lpad(to_hex(id+1000),16,'0'),'draft',id,now()+interval '1 hour','fixture',
+            jsonb_set(s.body,'{name}',to_jsonb('d-'||lpad(to_hex(id+1000),16,'0')))
+         FROM owners CROSS JOIN (SELECT body FROM scenarios WHERE name='d-0000000000000001') s"
+    )).unwrap();
+    assert_eq!(first.summaries().unwrap().len(), 8);
+    assert_eq!(shared.drafts(user + 1).summaries().unwrap().len(), 1);
+    assert!(shared.summaries().unwrap().is_empty());
+    assert_eq!(
+        rt.block_on(db.list_scenarios(&["draft"])).unwrap().len(),
+        133
+    );
+    let scoped = first.for_user(user, None).unwrap();
+    let target = "d-0000000000000001";
+    let stale = scoped.update(target, "admin", &mut |file| {
+        rt.block_on(client.batch_execute("UPDATE users SET disabled=true WHERE name='admin'"))
+            .unwrap();
+        Ok(file)
+    });
+    assert_eq!(stale.unwrap_err().code, ErrorCode::Forbidden);
 }

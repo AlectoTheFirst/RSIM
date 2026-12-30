@@ -2423,3 +2423,44 @@ fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
+    let (_root, dir) = fixture_store::temporary();
+    for failed in [None, Some("neighbours"), None] {
+        fixture_store::write_join_snapshot(&dir, failed);
+        let s = state(Some(dir.display().to_string()));
+        let alias = get(&s, "/v1/twins/store/tables/mac/rows");
+        let result = json(&get(&s, alias.header("location").unwrap()));
+        let col = |field: &str| {
+            result["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|v| v == field)
+                .unwrap()
+        };
+        let row = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[col("mac")] == "02:00:00:00:00:10")
+            .unwrap();
+        assert_eq!(
+            row[col("ip")],
+            if failed.is_some() {
+                Value::Null
+            } else {
+                json!(["198.51.100.10"])
+            }
+        );
+        assert_eq!(
+            row[col("ip_reason")],
+            if failed.is_some() {
+                json!("not_found")
+            } else {
+                Value::Null
+            }
+        );
+    }
+}

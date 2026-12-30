@@ -1,3 +1,4 @@
+mod stage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -43,6 +44,9 @@ pub struct Store {
     /// The file `LOCK` of a store opened to write. The store holds a shared
     /// lock on it, and [`Store::prune`] holds an exclusive lock.
     lock: Option<fs::File>,
+    // A separate lock file description pins every active cycle, including on
+    // this handle while pruning upgrades the writer lock.
+    pub(crate) pruning: std::sync::Mutex<()>,
     /// The shared lock of a snapshot and all its read handles.
     pin: Option<Arc<fs::File>>,
 }
@@ -79,6 +83,8 @@ pub struct DeviceUpdate {
 /// A cycle that collects device updates and writes them as one snapshot.
 #[derive(Debug)]
 pub struct Cycle<'a> {
+    stage: fs::File,
+    rows: stage::Rows,
     store: &'a Store,
     base: Option<Snapshot>,
     cycle: u64,
@@ -95,6 +101,7 @@ pub struct Cycle<'a> {
 #[derive(Debug)]
 #[must_use = "a prepared cycle is not visible until it is published"]
 pub struct Prepared<'a> {
+    _stage: fs::File,
     store: &'a Store,
     snapshot: Snapshot,
 }
@@ -158,10 +165,22 @@ fn write_all_once(files: &[(PathBuf, Vec<u8>)]) -> Result<(), StoreError> {
     })
 }
 
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), StoreError> {
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| StoreError::io(path, e))
+}
+
 /// Replaces a file atomically.
 pub(crate) fn write_replace(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let tmp = write_tmp(path, bytes)?;
-    fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))
+    fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 /// Writes the bytes to a new temporary file next to `path`, with a name
@@ -249,6 +268,7 @@ impl Store {
         Ok(Store {
             dir,
             keys,
+            pruning: Default::default(),
             lock: Some(lock),
             pin: None,
         })
@@ -267,6 +287,7 @@ impl Store {
         Ok(Store {
             dir,
             keys,
+            pruning: Default::default(),
             lock: None,
             pin: None,
         })
@@ -277,6 +298,7 @@ impl Store {
         Store {
             dir: self.dir.clone(),
             keys: self.keys.clone(),
+            pruning: Default::default(),
             lock: None,
             pin: self.pin.clone(),
         }
@@ -539,6 +561,9 @@ impl Store {
     /// fails with [`StoreError::Invalid`].
     pub fn begin(&self, time: u64) -> Result<Cycle<'_>, StoreError> {
         self.require_writer()?;
+        let path = self.dir.join("LOCK");
+        let stage = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
+        stage.lock_shared().map_err(|e| StoreError::io(&path, e))?;
         let base = self.latest()?;
         if let Some(b) = base
             .as_ref()
@@ -558,6 +583,8 @@ impl Store {
             cycle += 1;
         }
         Ok(Cycle {
+            stage,
+            rows: stage::Rows::default(),
             store: self,
             sites: base
                 .as_ref()
@@ -592,49 +619,40 @@ impl Store {
         table: &TableSchema,
         keep: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, RecordBatch)>, StoreError> {
-        let mut files: BTreeMap<u64, RecordBatch> = BTreeMap::new();
-        let mut out = Vec::new();
-        for (device, m) in &snapshot.devices {
-            let Some(r) = m.tables.get(table.name) else {
-                continue;
-            };
-            if !keep(device) {
-                continue;
+        let mut files = BTreeMap::<u64, Vec<(&str, &TableRef)>>::new();
+        for (device, manifest) in &snapshot.devices {
+            if let Some(range) = manifest.tables.get(table.name)
+                && keep(device)
+            {
+                if table.columns_of(range.version).is_none() {
+                    return Err(StoreError::SchemaVersion {
+                        table: table.name.to_string(),
+                        found: range.version,
+                        expected: table.version,
+                    });
+                }
+                files.entry(range.cycle).or_default().push((device, range));
             }
-            if table.columns_of(r.version).is_none() {
-                return Err(StoreError::SchemaVersion {
-                    table: table.name.to_string(),
-                    found: r.version,
-                    expected: table.version,
-                });
-            }
-            if let std::collections::btree_map::Entry::Vacant(v) = files.entry(r.cycle) {
-                v.insert(self.read_table_file(table, r.cycle, r.version)?);
-            }
-            let batch = &files[&r.cycle];
-            let end = r.first_row.checked_add(r.rows);
-            if end.is_none_or(|e| e > batch.num_rows() as u64) {
-                return Err(StoreError::Integrity(format!(
-                    "{} rows {} and {} after it of cycle {} are outside the file",
-                    table.name, r.first_row, r.rows, r.cycle
-                )));
-            }
-            out.push((
-                device.clone(),
-                batch.slice(r.first_row as usize, r.rows as usize),
-            ));
         }
+        let mut out = Vec::new();
+        for (cycle, ranges) in files {
+            out.extend(self.read_table_file(table, cycle, ranges)?);
+        }
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
-    /// The rows of a table file of `version` in the schema of the current
-    /// version of the table.
+    /// Select the union of live ranges before decoding. The encrypted
+    /// reader authenticates every segment read by Parquet. Explicit store
+    /// verification still checks all rows, including unreferenced ones.
     fn read_table_file(
         &self,
         table: &TableSchema,
         cycle: u64,
-        version: u32,
-    ) -> Result<RecordBatch, StoreError> {
+        mut ranges: Vec<(&str, &TableRef)>,
+    ) -> Result<Vec<(String, RecordBatch)>, StoreError> {
+        use parquet::arrow::arrow_reader::RowSelection;
+        let version = ranges[0].1.version;
         let path = self.table_path(table.name, cycle);
         let file = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
         let encrypted = EncryptedTable::open(
@@ -643,7 +661,50 @@ impl Store {
             Context::new("table", &table_name(table.name, cycle)),
         )
         .map_err(|e| StoreError::io(&path, e))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(encrypted)?.build()?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(encrypted)?;
+        let total =
+            usize::try_from(builder.metadata().file_metadata().num_rows()).map_err(|_| {
+                StoreError::Integrity(format!("{} has an invalid row count", file_id(&path)))
+            })?;
+        ranges.sort_unstable_by_key(|(_, r)| r.first_row);
+        let mut selected = 0;
+        let mut end: usize = 0;
+        let mut spans = Vec::new();
+        let mut slices = Vec::with_capacity(ranges.len());
+        for (device, range) in ranges {
+            if range.version != version
+                || range
+                    .first_row
+                    .checked_add(range.rows)
+                    .is_none_or(|last| last > total as u64)
+            {
+                return Err(StoreError::Integrity(format!(
+                    "{} rows {} and {} after it of cycle {} are outside the file or have another schema",
+                    table.name, range.first_row, range.rows, cycle
+                )));
+            }
+            let start = range.first_row as usize;
+            let len = range.rows as usize;
+            // Sorted requests can overlap or repeat. Keep every caller's
+            // slice while requesting each source row at most once.
+            let offset = selected - end.saturating_sub(start);
+            slices.push((device, offset, len));
+            let unseen = start.max(end);
+            if start + len > unseen {
+                end = start + len;
+                spans.push(unseen..end);
+                selected += end - unseen;
+            }
+        }
+        let builder = if selected == total {
+            builder
+        } else {
+            builder.with_row_selection(RowSelection::from_consecutive_ranges(
+                spans.into_iter(),
+                total,
+            ))
+        };
+        let reader = builder.build()?;
         let schema =
             table
                 .arrow_schema_of_version(version)
@@ -666,11 +727,21 @@ impl Store {
             )));
         }
         let batch = arrow_select::concat::concat_batches(&schema, &batches)?;
-        if version == table.version {
-            Ok(batch)
-        } else {
-            table.upgrade(&batch)
+        if batch.num_rows() != selected {
+            return Err(StoreError::Integrity(format!(
+                "{} returned an incomplete table selection",
+                file_id(&path)
+            )));
         }
+        let batch = if version == table.version {
+            batch
+        } else {
+            table.upgrade(&batch)?
+        };
+        Ok(slices
+            .into_iter()
+            .map(|(device, offset, len)| (device.to_owned(), batch.slice(offset, len)))
+            .collect())
     }
 }
 
@@ -694,7 +765,7 @@ impl<'a> Cycle<'a> {
     /// Adds an update with the BGP mode requested for these sections.
     pub fn add_with_bgp(
         &mut self,
-        update: DeviceUpdate,
+        mut update: DeviceUpdate,
         capture_bgp: Option<CaptureBgp>,
     ) -> Result<(), StoreError> {
         for (name, parts) in &update.tables {
@@ -704,6 +775,11 @@ impl<'a> Cycle<'a> {
                 schema.check(rows)?;
             }
         }
+        self.rows.add(
+            self.store,
+            &update.device,
+            std::mem::take(&mut update.tables),
+        )?;
         self.removed.remove(&update.device);
         self.updates
             .insert(update.device.clone(), (update, capture_bgp));
@@ -734,6 +810,7 @@ impl<'a> Cycle<'a> {
     /// does not have needs no removal, and the call does nothing for it.
     pub fn remove(&mut self, device: &str) {
         self.updates.remove(device);
+        self.rows.remove(device);
         self.sites.remove(device);
         if self
             .base
@@ -752,91 +829,38 @@ impl<'a> Cycle<'a> {
     /// called, the cycle writes nothing and gives `None`. If another writer
     /// wrote a table file or the snapshot manifest of the same cycle number,
     /// the cycle fails with [`StoreError::Conflict`].
-    pub fn prepare(self) -> Result<Option<Prepared<'a>>, StoreError> {
+    pub fn prepare(mut self) -> Result<Option<Prepared<'a>>, StoreError> {
         let store = self.store;
         let prev = |d: &str| self.base.as_ref().and_then(|s| s.devices.get(d));
-        let mut table_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut manifests: BTreeMap<String, DeviceManifest> = BTreeMap::new();
-        for (d, (u, capture_bgp)) in &self.updates {
+        for (d, (u, capture_bgp)) in self.updates {
+            let tables = prev(&d)
+                .filter(|m| m.vendor == u.vendor)
+                .map(|m| m.tables.clone())
+                .unwrap_or_default();
             manifests.insert(
-                d.clone(),
+                d,
                 DeviceManifest {
-                    device: u.device.clone(),
-                    vendor: u.vendor.clone(),
+                    device: u.device,
+                    vendor: u.vendor,
                     collected_at: u.collected_at,
-                    sections: u.sections.clone(),
-                    tables: prev(d)
-                        .filter(|m| m.vendor == u.vendor)
-                        .map(|m| m.tables.clone())
-                        .unwrap_or_default(),
-                    management_address: u.management_address.clone(),
-                    ssh_host_key: u.ssh_host_key.clone(),
-                    other_names: u.other_names.clone(),
+                    sections: u.sections,
+                    tables,
+                    management_address: u.management_address,
+                    ssh_host_key: u.ssh_host_key,
+                    other_names: u.other_names,
                     ha: u.ha,
-                    capture_bgp: *capture_bgp,
+                    capture_bgp,
                 },
             );
         }
-
-        // Each table file holds the new rows of the devices in device order.
-        for t in TABLES {
-            let mut parts: Vec<(&str, String, &[Row])> = Vec::new();
-            let mut first = 0u64;
-            let mut used = false;
-            for (d, (u, _)) in &self.updates {
-                let Some(sections) = u.tables.get(t.name) else {
-                    continue;
-                };
-                used = true;
-                let rows: u64 = sections.iter().map(|(_, r)| r.len() as u64).sum();
-                let m = manifests.get_mut(d).expect("each update has a manifest");
-                m.tables.insert(
-                    t.name.to_string(),
-                    TableRef {
-                        cycle: self.cycle,
-                        version: t.version,
-                        first_row: first,
-                        rows,
-                    },
-                );
-                first += rows;
-                for (b, r) in sections {
-                    parts.push((d.as_str(), b.to_string(), r.as_slice()));
-                }
-            }
-            if !used {
-                continue;
-            }
-            let batch = t.batch(parts.iter().map(|(d, b, r)| (*d, b.as_str(), *r)))?;
-            let props = WriterProperties::builder()
-                .set_compression(Compression::SNAPPY)
-                .set_created_by("rsim-store".to_string())
-                .build();
-            let path = store.table_path(t.name, self.cycle);
-            let output = SegmentWriter::new(
-                Vec::new(),
-                store.keys.encryption_key(),
-                Context::new("table", &table_name(t.name, self.cycle)),
-            )
-            .map_err(|e| StoreError::io(&path, e))?;
-            let mut w = ArrowWriter::try_new(output, batch.schema(), Some(props))?;
-            w.write(&batch)?;
-            let encrypted = w
-                .into_inner()?
-                .finish()
-                .map_err(|e| StoreError::io(&path, e))?;
-            table_files.push((path, encrypted));
-        }
-
+        self.rows.write(store, self.cycle, &mut manifests)?;
         let changed: BTreeMap<String, DeviceManifest> = manifests
             .into_iter()
             .filter(|(d, m)| prev(d).is_none_or(|p| m.differs(p)))
             .collect();
         if changed.is_empty() && self.removed.is_empty() && !self.write_unchanged {
             return Ok(None);
-        }
-        for (path, buf) in &table_files {
-            write_cycle_file(path, buf)?;
         }
 
         let mut files = Vec::with_capacity(changed.len());
@@ -891,6 +915,7 @@ impl<'a> Cycle<'a> {
             &store.seal_snapshot(&manifest)?,
         )?;
         Ok(Some(Prepared {
+            _stage: self.stage,
             store,
             snapshot: Snapshot { manifest, devices },
         }))
@@ -922,6 +947,37 @@ impl Prepared<'_> {
                 "snapshot {} was prepared for parent {:?}, current head is {head:?}",
                 self.snapshot.manifest.cycle, self.snapshot.manifest.parent
             )));
+        }
+        // Blobs may have been stored before begin. A prune in that interval
+        // can remove a blob even when the update only reuses its hash.
+        let mut blobs = BTreeSet::new();
+        let mut dirs = BTreeSet::from([
+            self.store.dir.join("blobs"),
+            self.store.dir.join("devices"),
+            self.store.dir.join("snapshots"),
+        ]);
+        for device in self.snapshot.devices.values() {
+            for hash in device.sections.iter().filter_map(|s| s.blob) {
+                if blobs.insert(hash) && !self.store.blob_path(&hash).is_file() {
+                    return Err(StoreError::NotFound(hash.to_string()));
+                }
+            }
+            for (name, table) in &device.tables {
+                let path = self.store.table_path(name, table.cycle);
+                if !path.is_file() {
+                    return Err(StoreError::NotFound(file_id(&path)));
+                }
+                if table.cycle == self.snapshot.manifest.cycle {
+                    dirs.insert(self.store.dir.join("tables").join(name));
+                }
+            }
+        }
+        if self.store.snapshot(self.snapshot.manifest.cycle)? != self.snapshot {
+            return Err(StoreError::Integrity("the staged snapshot changed".into()));
+        }
+        #[cfg(unix)]
+        for dir in dirs {
+            sync_directory(&dir)?;
         }
         write_replace(
             &self.store.dir.join("HEAD"),

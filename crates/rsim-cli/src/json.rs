@@ -1,7 +1,9 @@
 //! The JSON output, version 2: the types of `rsim-contract` and their
 //! conversions from the engine values.
 
+mod compact;
 mod forwarding;
+pub use compact::compact;
 
 use crate::error::{ErrorCode, QueryError};
 use std::collections::HashMap;

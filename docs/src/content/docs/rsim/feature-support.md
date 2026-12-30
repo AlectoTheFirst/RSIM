@@ -27,6 +27,8 @@ An [inventory route](/RSIM/rsim/remote-collection/#configure-a-route-in-inventor
 
 The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE and IOS-XR it also requests IPv6 unicast routes from IPv6 peers.
 
+For SSH devices the snapshot records the inventory site used for cable matching. The UniFi site and VeloCloud enterprise select API data. A failed section can retain its last successful capture for inspection. Current tables and their joins exclude rows backed only by stale sections on that device.
+
 ## Routing
 
 | Operation | NX-OS | IOS-XE | IOS-XR | VyOS | VeloCloud |
@@ -45,6 +47,8 @@ The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE
 | [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Default VRF | No |
 
 VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.
+
+On IOS-XE, an incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
 
 ## Switching
 

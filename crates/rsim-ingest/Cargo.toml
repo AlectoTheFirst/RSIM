@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+routing-metrics = ["rsim-routing/bgp-metrics"]
+
 [dependencies]
 aho-corasick = "1.1.5"
 arrow-array = "60.1.0"

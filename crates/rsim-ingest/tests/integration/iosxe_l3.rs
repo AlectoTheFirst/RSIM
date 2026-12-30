@@ -3248,3 +3248,60 @@ fn the_xe_ipv6_table_survives_a_missing_ipv4_section() {
     assert_eq!(v, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "vrf route table not collected"), "{steps:#?}");
 }
+
+#[test]
+fn incomplete_wrapped_routes_stay_in_their_original_vrf() {
+    let parse = |text: &str| {
+        iosxe::state::read(&with_section("rib", text), &Default::default())
+            .l3
+            .rib
+            .unwrap()
+            .unwrap()
+    };
+    let head = "Routing Table: BLUE\nGateway of last resort is not set\nS    198.51.100.0/24";
+    for tail in [
+        "",
+        "\nS    203.0.113.0/24 [1/0] via 192.0.2.1",
+        "\nRouting Table: RED\nGateway of last resort is not set",
+        " [1/0] via 192.0.2.999, Gi0/0/1",
+        "\n     [1/0] via unknown",
+    ] {
+        let rib = parse(&format!("{head}{tail}"));
+        let gap = &rib.unread[0];
+        assert_eq!(gap.vrf.as_deref(), Some("BLUE"));
+        assert_eq!(gap.prefix, Some("198.51.100.0/24".parse().unwrap()));
+        assert_eq!(gap.span.first_line, 3);
+        assert!(rib.paths.iter().all(|p| Some(p.prefix) != gap.prefix));
+    }
+    let complete = parse(&format!(
+        "{head}\n      [1/0] via 192.0.2.1, Gi0/0/1\nC    203.0.113.0/24 is directly connected, Gi0/0/1"
+    ));
+    assert!(complete.unread.is_empty());
+    assert_eq!(complete.paths.len(), 2);
+    assert_eq!(complete.paths[0].gateway, Some(ip("192.0.2.1")));
+    assert_eq!(
+        (
+            complete.paths[0].span.first_line,
+            complete.paths[0].span.last_line
+        ),
+        (3, 4)
+    );
+    assert_eq!(complete.paths[1].gateway, None);
+}
+
+#[test]
+fn an_unfinished_route_overrides_only_the_affected_part_of_a_default() {
+    let text = "Gateway of last resort is not set\nS    0.0.0.0/0 is directly connected, Null0\nS    198.51.100.128/25 is directly connected, Null0\nS    198.51.100.0/24";
+    let t = twin_with(with_section("rib", text));
+    for (dst, expected) in [
+        ("198.51.100.42", VerdictKind::Unknown),
+        ("198.51.100.200", VerdictKind::Drop),
+        ("203.0.113.42", VerdictKind::Drop),
+    ] {
+        let a = run(&t, "GigabitEthernet0/0/5", "192.0.2.200", dst, 443);
+        assert_eq!(only(&a).0, expected, "{dst}");
+        if expected == VerdictKind::Unknown {
+            assert!(spans_of(&a, "edge1/route").contains(&"edge1/rib:4-4".to_string()));
+        }
+    }
+}

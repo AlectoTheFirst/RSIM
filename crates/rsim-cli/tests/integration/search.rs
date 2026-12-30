@@ -392,3 +392,21 @@ fn safe_section_and_rule_diagnostics_reach_the_cli() {
     drop(t);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hidden_equal_interfaces_do_not_suppress_visible_function_substrings() {
+    let name = "leaf-spine";
+    let t = commands::load(name).unwrap();
+    let hits = tables::search_permitted(name, &t, "eth9", |table| table == "functions").unwrap();
+    assert_eq!(hits.groups.len(), 1);
+    let g = &hits.groups[0];
+    assert_eq!(g.table, "functions");
+    assert!(
+        g.filters
+            .iter()
+            .any(|f| f.column == "function" && f.op == SearchOp::Contains)
+    );
+    let hidden = tables::search_permitted(name, &t, "eth9", |_| false).unwrap();
+    assert!(hidden.groups.is_empty());
+    assert_eq!(tables::search(name, &t, "eth9").unwrap().groups.len(), 2);
+}

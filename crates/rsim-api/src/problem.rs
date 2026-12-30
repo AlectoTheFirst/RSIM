@@ -33,6 +33,7 @@ pub fn title(code: &str) -> &'static str {
         "invalid_body" => "Body not valid",
         "method_not_allowed" => "Method not allowed",
         "too_large" => "Body too large",
+        "resource_limit" => "Resource limit reached",
         "too_many_queries" => "Too many queries",
         "too_many_probes" => "Too many probes",
         "request_timeout" => "Request too slow",

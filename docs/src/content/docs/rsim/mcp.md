@@ -137,6 +137,10 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `set_query` | `topology`, the set query fields, optional `form` and optional `down` or `scenario` | The results for each part of the set in the requested form |
 | `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` or `scenario` | One trace step with optional masked source lines |
 
+For a large path or packet set, send `"form": "full"` and `"compact": true`. The result has kind `compact_trace`. Read `result` and `trace` using the [trace dictionary](/RSIM/rsim/rest-api/) format. Keep the same snapshot and scenario revision for `explain_step`.
+
+The scenario cache admits up to 16 concurrent lookups and four builds. Requests for the same revision share a build. A distinct build can wait up to five seconds for capacity. The cache keeps up to four completed models and charges an estimated 512 MiB budget for models still in use, including evicted models held by requests. This budget covers model retention. It does not measure total process memory. If the server reports `resource_limit`, reduce concurrent revisions or narrow the model before retrying.
+
 ### Tables, topology and claims
 
 | Tool | Arguments | Result |

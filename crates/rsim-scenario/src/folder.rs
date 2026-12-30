@@ -11,7 +11,7 @@ use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{ScenarioMeta, is_scenario_name};
 
 use crate::file::File;
-use crate::store::{Change, ScenarioStore, Stored, exists, not_a_name, unknown};
+use crate::store::{Change, ScenarioStore, Stored, check_destination, exists, not_a_name, unknown};
 
 /// A scenario folder.
 #[derive(Clone, Debug)]
@@ -85,7 +85,11 @@ impl Folder {
                 "the scenario folder {path} is in the data folder {data}"
             )));
         }
-        Ok(Folder { path: folder })
+        let folder = Folder { path: folder };
+        if folder.path.try_exists().map_err(|e| io(&folder.path, e))? {
+            folder.publication_lock()?;
+        }
+        Ok(folder)
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -127,17 +131,80 @@ impl Folder {
         Ok(lock)
     }
 
-    /// Writes the file `.<name>.tmp` and renames it to `<name>.json`.
-    fn write(&self, name: &str, file: &File) -> Result<(), QueryError> {
+    /// Serialize only visibility changes, including recovery after a writer
+    /// stopped. Validation holds the per-name locks, never this lock.
+    fn publication_lock(&self) -> Result<std::fs::File, QueryError> {
+        let lock = std::fs::File::open(&self.path).map_err(|e| io(&self.path, e))?;
+        lock.lock().map_err(|e| io(&self.path, e))?;
+        self.recover(&lock)?;
+        Ok(lock)
+    }
+
+    fn sync(&self, dir: &std::fs::File) -> Result<(), QueryError> {
+        dir.sync_all().map_err(|e| io(&self.path, e))
+    }
+
+    fn stage(&self, path: &Path, data: &[u8]) -> Result<(), QueryError> {
+        let mut out = owner_file(path, true).map_err(|e| io(path, e))?;
+        out.write_all(data)
+            .and_then(|()| out.sync_all())
+            .map_err(|e| io(path, e))
+    }
+
+    /// The presence of .rename means the move is committed. Never remove
+    /// the source until the destination is durable. A repeated recovery
+    /// can finish from either file and leaves just the destination.
+    fn recover(&self, dir: &std::fs::File) -> Result<(), QueryError> {
+        let journal = self.path.join(".rename");
+        let text = match std::fs::read_to_string(&journal) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(&journal, e)),
+        };
+        let (from, to) = text
+            .split_once(' ')
+            .filter(|(a, b)| is_scenario_name(a) && is_scenario_name(b) && a != b)
+            .ok_or_else(|| error("invalid scenario rename journal"))?;
+        let tmp = self.path.join(".rename.pending");
+        let dst = self.file(to);
+        if tmp.try_exists().map_err(|e| io(&tmp, e))? {
+            std::fs::rename(&tmp, &dst).map_err(|e| io(&dst, e))?;
+        }
+        self.find(to)?
+            .ok_or_else(|| error("the pending scenario has no destination"))?;
+        self.sync(dir)?;
+        self.remove(from)?;
+        self.sync(dir)?;
+        std::fs::remove_file(&journal).map_err(|e| io(&journal, e))?;
+        self.sync(dir)
+    }
+
+    fn write(
+        &self,
+        dir: &std::fs::File,
+        from: &str,
+        to: &str,
+        file: &File,
+    ) -> Result<(), QueryError> {
         let mut text =
-            serde_json::to_string_pretty(file).map_err(|e| error(format!("{name}: {e}")))?;
+            serde_json::to_string_pretty(file).map_err(|e| error(format!("{to}: {e}")))?;
         text.push('\n');
-        let tmp = self.path.join(format!(".{name}.tmp"));
-        let mut out = owner_file(&tmp, true).map_err(|e| io(&tmp, e))?;
-        out.write_all(text.as_bytes()).map_err(|e| io(&tmp, e))?;
-        out.sync_all().map_err(|e| io(&tmp, e))?;
-        let path = self.file(name);
-        std::fs::rename(&tmp, &path).map_err(|e| io(&path, e))
+        if from == to {
+            let tmp = self.path.join(format!(".{to}.tmp"));
+            self.stage(&tmp, text.as_bytes())?;
+            let path = self.file(to);
+            std::fs::rename(&tmp, &path).map_err(|e| io(&path, e))?;
+        } else {
+            self.stage(&self.path.join(".rename.pending"), text.as_bytes())?;
+            let tmp = self.path.join(".rename.prepare");
+            self.stage(&tmp, format!("{from} {to}").as_bytes())?;
+            self.sync(dir)?;
+            let journal = self.path.join(".rename");
+            std::fs::rename(&tmp, &journal).map_err(|e| io(&journal, e))?;
+            self.sync(dir)?;
+            self.recover(dir)?;
+        }
+        self.sync(dir)
     }
 
     /// Removes the file `<name>.json`. False if it does not exist.
@@ -159,6 +226,10 @@ impl ScenarioStore for Folder {
     /// The names of the scenario files, in order. A folder that does not
     /// exist has none.
     fn names(&self) -> Result<Vec<String>, QueryError> {
+        if !self.path.try_exists().map_err(|e| io(&self.path, e))? {
+            return Ok(Vec::new());
+        }
+        let _dir = self.publication_lock()?;
         let entries = match std::fs::read_dir(&self.path) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -182,6 +253,10 @@ impl ScenarioStore for Folder {
         if !is_scenario_name(name) {
             return Err(unknown(name));
         }
+        if !self.path.try_exists().map_err(|e| io(&self.path, e))? {
+            return Err(unknown(name));
+        }
+        let _dir = self.publication_lock()?;
         let file = self.find(name)?.ok_or_else(|| unknown(name))?;
         Ok(Stored {
             file,
@@ -189,12 +264,39 @@ impl ScenarioStore for Folder {
         })
     }
 
-    fn update(&self, name: &str, _author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
-        let _lock = self.lock(name)?;
-        if let Some(file) = change(self.find(name)?)? {
-            self.write(name, &file)?;
+    fn update(&self, name: &str, author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
+        self.publish(name, name, author, change).map(drop)
+    }
+
+    fn publish(
+        &self,
+        from: &str,
+        to: &str,
+        _author: &str,
+        change: &mut Change<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        let (first, second) = if from < to { (from, to) } else { (to, from) };
+        let _first = self.lock(first)?;
+        let _second = (first != second).then(|| self.lock(second)).transpose()?;
+        let old = {
+            let _dir = self.publication_lock()?;
+            if from != to && self.find(to)?.is_some() {
+                return Err(exists(to));
+            }
+            self.find(from)?
+        };
+        if (from != to || old.is_none()) && rsim_contract::scenario::is_draft_name(to) {
+            return Err(not_a_name(to));
         }
-        Ok(())
+        if let Some(file) = change(old)? {
+            check_destination(&file, to)?;
+            let dir = self.publication_lock()?;
+            if from != to && self.find(to)?.is_some() {
+                return Err(exists(to));
+            }
+            self.write(&dir, from, to, &file)?;
+        }
+        Ok(ScenarioMeta::default())
     }
 
     fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
@@ -202,24 +304,25 @@ impl ScenarioStore for Folder {
             return Ok(false);
         }
         let _lock = self.lock(name)?;
-        self.remove(name)
+        let dir = self.publication_lock()?;
+        let removed = self.remove(name)?;
+        if removed {
+            self.sync(&dir)?;
+        }
+        Ok(removed)
     }
 
-    /// Takes the locks of both names in name order.
-    fn rename(&self, from: &str, to: &str, _author: &str) -> Result<(), QueryError> {
+    fn rename(&self, from: &str, to: &str, author: &str) -> Result<(), QueryError> {
         if !is_scenario_name(from) {
             return Err(unknown(from));
         }
-        let (first, second) = if from < to { (from, to) } else { (to, from) };
-        let _first = self.lock(first)?;
-        let _second = (first != second).then(|| self.lock(second)).transpose()?;
-        if self.find(to)?.is_some() {
-            return Err(exists(to));
+        if rsim_contract::scenario::is_draft_name(to) {
+            return Err(not_a_name(to));
         }
-        let file = self.find(from)?.ok_or_else(|| unknown(from))?.renamed(to)?;
-        self.write(to, &file)?;
-        self.remove(from)?;
-        Ok(())
+        self.publish(from, to, author, &mut |old| {
+            old.ok_or_else(|| unknown(from))?.renamed(to).map(Some)
+        })
+        .map(drop)
     }
 }
 
@@ -361,5 +464,38 @@ mod tests {
         });
         assert_eq!(folder.names().unwrap(), ["a", "b"]);
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn reopening_reconciles_every_stage_of_a_rename() {
+        for stage in 0..4 {
+            let path = dir(&format!("restart-{stage}"));
+            let open = || Folder::open(path.to_str().unwrap(), None).unwrap();
+            let folder = open();
+            create(&folder, "a");
+            let old = folder.read("a").unwrap().file;
+            let mut next = old.renamed("b").unwrap();
+            next.describe(Some("new"), None).unwrap();
+            let pending = path.join(".rename.pending");
+            folder
+                .stage(&pending, &serde_json::to_vec(&next).unwrap())
+                .unwrap();
+            if stage >= 1 {
+                folder.stage(&path.join(".rename"), b"a b").unwrap();
+            }
+            if stage >= 2 {
+                std::fs::rename(&pending, folder.file("b")).unwrap();
+            }
+            if stage >= 3 {
+                folder.remove("a").unwrap();
+            }
+            for _ in 0..2 {
+                let recovered = open();
+                let expected = if stage == 0 { &old } else { &next };
+                assert_eq!(recovered.names().unwrap(), [expected.name.as_str()]);
+                assert_eq!(&recovered.read(&expected.name).unwrap().file, expected);
+            }
+            std::fs::remove_dir_all(&path).unwrap();
+        }
     }
 }

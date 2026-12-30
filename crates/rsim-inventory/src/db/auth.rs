@@ -827,6 +827,67 @@ async fn resolve_user_access(
     }
 }
 
+/// Recheck the grant and the optional token inside the publication
+/// transaction. The original request scopes have already passed the gate.
+pub(super) async fn can_publish(
+    c: &impl GenericClient,
+    user: i64,
+    token: Option<i64>,
+    actor: &str,
+    scope: &str,
+) -> Result<bool> {
+    let Some(row) = c
+        .query_opt(
+            "SELECT auth_source,tier_id,provider_id,sso_groups,manage_own_api_keys
+         FROM users WHERE id=$1 AND name=$2 AND NOT disabled FOR SHARE",
+            &[&user, &actor],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    if let Some(token) = token
+        && c.query_opt(
+            "SELECT id FROM api_tokens WHERE id=$1 AND user_id=$2 AND NOT revoked
+         AND (expires_at IS NULL OR expires_at > clock_timestamp()) AND $3 = ANY(scopes) FOR SHARE",
+            &[&token, &user, &scope],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let groups: Vec<String> = row.get(3);
+    // Keep the grants used by resolve_user_access stable until commit.
+    if let Some(tier) = row.get::<_, Option<i64>>(1) {
+        c.query(
+            "SELECT id FROM access_tiers WHERE id=$1 FOR SHARE",
+            &[&tier],
+        )
+        .await?;
+    } else if let Some(provider) = row.get::<_, Option<i64>>(2) {
+        c.query(
+            "SELECT t.id FROM group_mappings m
+            JOIN access_tiers t ON t.id=m.tier_id
+            JOIN sso_providers p ON p.id=m.provider_id
+            WHERE m.provider_id=$1 AND m.external_group=ANY($2)
+            ORDER BY t.id FOR SHARE OF t,m,p",
+            &[&provider, &groups],
+        )
+        .await?;
+    }
+    let access = resolve_user_access(
+        c,
+        auth_source_of(row.get(0))?,
+        row.get(1),
+        row.get(2),
+        &groups,
+        row.get(4),
+    )
+    .await?;
+    Ok(access.is_some_and(|a| a.scopes.iter().any(|s| s == scope)))
+}
+
 async fn event(
     c: &impl GenericClient,
     event: &str,

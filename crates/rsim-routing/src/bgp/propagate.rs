@@ -152,6 +152,7 @@ pub enum InputError {
     InvalidRouteKey(RouteKey),
     IndexLimit,
     TableAllocation,
+    ResultLimit,
     DuplicateProcess {
         device: String,
         vrf: String,
@@ -174,6 +175,7 @@ impl fmt::Display for InputError {
             InputError::InvalidRouteKey(key) => {
                 write!(f, "invalid {:?} route key for {}", key.family, key.prefix)
             }
+            InputError::ResultLimit => f.write_str("BGP result storage limit exceeded"),
             InputError::TableAllocation => f.write_str("cannot allocate a BGP route table"),
             InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
@@ -821,7 +823,7 @@ pub(crate) struct Net<'a> {
     /// [`BgpInput::observed`].
     pub observed: BTreeMap<(usize, RouteKey), &'a Observed>,
     pub igp: &'a dyn IgpView,
-    /// The keys of [`Net::keys`], in their order.
+    /// The sorted keys. Open exports are added after admission.
     pub key_list: Vec<RouteKey>,
 }
 
@@ -831,6 +833,53 @@ pub(super) fn check_table_size<T>(len: usize) -> Result<(), InputError> {
     u32::try_from(len).map_err(|_| InputError::IndexLimit)?;
     std::alloc::Layout::array::<T>(len).map_err(|_| InputError::IndexLimit)?;
     Ok(())
+}
+
+/// Type 5 exports of each unicast family. The same RD can occur on
+/// several devices and explicit announcements can overlap a generated key.
+#[derive(Default)]
+pub(super) struct Exports {
+    v4: BTreeSet<RouteDistinguisher>,
+    v6: BTreeSet<RouteDistinguisher>,
+}
+
+impl Exports {
+    pub fn rds(&self, prefix: Prefix) -> &BTreeSet<RouteDistinguisher> {
+        if prefix.is_ipv4() { &self.v4 } else { &self.v6 }
+    }
+
+    pub fn count(&self, keys: &BTreeSet<RouteKey>) -> Result<usize, InputError> {
+        let mut count = keys.len();
+        for k in keys {
+            if !k.family.is_evpn() {
+                count = count
+                    .checked_add(self.rds(k.prefix).len())
+                    .ok_or(InputError::IndexLimit)?;
+            } else if k.family == Family::EvpnIpPrefix
+                && k.rd.is_some_and(|rd| self.rds(k.prefix).contains(&rd))
+                && keys.contains(&RouteKey::unicast(k.prefix))
+            {
+                count -= 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn expand<'a>(
+        &'a self,
+        keys: &'a BTreeSet<RouteKey>,
+    ) -> impl Iterator<Item = RouteKey> + 'a {
+        keys.iter().copied().chain(
+            keys.iter()
+                .filter(|k| !k.family.is_evpn())
+                .flat_map(|k| {
+                    self.rds(k.prefix)
+                        .iter()
+                        .map(move |&rd| RouteKey::evpn_ip_prefix(rd, k.prefix))
+                })
+                .filter(|key| !keys.contains(key)),
+        )
+    }
 }
 
 impl<'a> Net<'a> {
@@ -852,6 +901,31 @@ impl<'a> Net<'a> {
     }
 
     pub fn new(input: &'a BgpInput, igp: &'a dyn IgpView) -> Result<Net<'a>, InputError> {
+        let (mut net, exports) = Self::sparse(input, igp)?;
+        let explicit = std::mem::take(&mut net.key_list).into_iter().collect();
+        let count = exports.count(&explicit)?;
+        net.reserve_keys(count)?;
+        net.key_list.extend(exports.expand(&explicit));
+        net.key_list.sort_unstable();
+        Ok(net)
+    }
+
+    pub(super) fn reserve_keys(&mut self, count: usize) -> Result<(), InputError> {
+        check_table_size::<RouteKey>(count)?;
+        // The public result needs a contiguous, complete key index.
+        if count > (128 * 1024 * 1024) / size_of::<RouteKey>() {
+            return Err(InputError::ResultLimit);
+        }
+        self.key_list.clear();
+        self.key_list
+            .try_reserve_exact(count)
+            .map_err(|_| InputError::TableAllocation)
+    }
+
+    pub(super) fn sparse(
+        input: &'a BgpInput,
+        igp: &'a dyn IgpView,
+    ) -> Result<(Net<'a>, Exports), InputError> {
         check_table_size::<&BgpProcess>(input.processes.len())?;
         let mut procs = Vec::new();
         procs
@@ -1290,7 +1364,7 @@ impl<'a> Net<'a> {
             igp,
             key_list: Vec::new(),
         };
-        let keys = net.keys();
+        let (keys, exports) = net.sparse_keys();
         check_table_size::<RouteKey>(keys.len())?;
         net.key_list
             .try_reserve_exact(keys.len())
@@ -1299,7 +1373,7 @@ impl<'a> Net<'a> {
             validate_key(key)?;
             net.key_list.push(key);
         }
-        Ok(net)
+        Ok((net, exports))
     }
 
     /// The index of `key` in [`Net::key_list`].
@@ -1318,7 +1392,7 @@ impl<'a> Net<'a> {
     /// with a session, a seed or a leak from another VRF advertises a key
     /// of each unicast key. Another VRF advertises a key of each prefix
     /// that it originates.
-    pub fn keys(&self) -> BTreeSet<RouteKey> {
+    fn sparse_keys(&self) -> (BTreeSet<RouteKey>, Exports) {
         let mut out = BTreeSet::new();
         for p in &self.procs {
             out.extend(p.networks.iter().map(|n| n.key));
@@ -1340,11 +1414,7 @@ impl<'a> Net<'a> {
                 out.insert(RouteKey::unicast(s.key.prefix));
             }
         }
-        let unicast: Vec<RouteKey> = out
-            .iter()
-            .filter(|k| !k.family.is_evpn())
-            .copied()
-            .collect();
+        let mut exports = Exports::default();
         for l in self.leaks.iter().filter(|l| l.kind == LeakKind::EvpnExport) {
             let i = l.from;
             let p = self.procs[i];
@@ -1357,12 +1427,12 @@ impl<'a> Net<'a> {
                     .iter()
                     .any(|&li| self.leaks[li].kind == LeakKind::Vrf);
             if open {
-                out.extend(
-                    unicast
-                        .iter()
-                        .filter(|k| p.targets.advertises(k.family))
-                        .map(|k| RouteKey::evpn_ip_prefix(rd, k.prefix)),
-                );
+                if p.targets.advertises(Family::Ipv4Unicast) {
+                    exports.v4.insert(rd);
+                }
+                if p.targets.advertises(Family::Ipv6Unicast) {
+                    exports.v6.insert(rd);
+                }
                 continue;
             }
             let own: BTreeSet<rsim_core::Prefix> = p
@@ -1388,7 +1458,7 @@ impl<'a> Net<'a> {
                 }
             }
         }
-        out
+        (out, exports)
     }
 
     /// The processes that a path of one of `keys` reaches, by process
@@ -2175,6 +2245,8 @@ impl<'n, 'a> Group<'n, 'a> {
     /// sender variable `w`, with the IGP cost at the receiver, with no
     /// summary-only check.
     pub fn transfer(&self, l: usize, w: usize, best: &BestPath) -> Offer {
+        #[cfg(feature = "bgp-metrics")]
+        super::converge::search_metrics::record(|m| m.transfers += 1);
         let offer = self.received(l, w, best);
         self.resolve(self.net.links[l].to, self.vars[w].1.family.is_evpn(), offer)
     }
@@ -2237,14 +2309,14 @@ impl<'n, 'a> Group<'n, 'a> {
 
     /// The effect of the summary-only aggregates of the sender of `w`:
     /// `Some(true)` holds the route back, `None` is not known.
-    pub fn suppressed(
+    pub fn suppressed<T: std::borrow::Borrow<BestPath>>(
         &self,
         w: usize,
-        get: &dyn Fn(usize) -> Option<BestPath>,
+        get: &dyn Fn(usize) -> Option<T>,
     ) -> Option<Option<bool>> {
         let mut unknown = false;
         for &s in &self.suppressors[w] {
-            match get(s)? {
+            match get(s)?.borrow() {
                 BestPath::Path(_) => return Some(Some(true)),
                 BestPath::Unknown(_) => unknown = true,
                 BestPath::None => {}
@@ -2274,43 +2346,46 @@ impl<'n, 'a> Group<'n, 'a> {
     /// The candidates of `v` with no leak or link for which `skip` is true.
     /// `get` is not called for the source variable of a skipped leak or
     /// link.
-    pub fn candidates_with(
+    pub fn candidates_with<T: std::borrow::Borrow<BestPath>>(
         &self,
         v: usize,
-        get: &dyn Fn(usize) -> Option<BestPath>,
+        get: &dyn Fn(usize) -> Option<T>,
         skip: &dyn Fn(Source) -> bool,
     ) -> Option<Vec<Cand>> {
         let mut out = Vec::new();
-        let mut push = |source: Source, offer: &Offer| match offer {
+        let mut push = |source: Source, offer: Offer| match offer {
             Offer::None => {}
             Offer::Path(p) => out.push(Cand {
                 source,
-                offer: Ok(p.clone()),
+                offer: Ok(p),
             }),
             Offer::Unknown(u) => out.push(Cand {
                 source,
-                offer: Err(u.clone()),
+                offer: Err(u),
             }),
         };
         if let Some(n) = &self.network[v] {
-            push(Source::Network, n);
+            push(Source::Network, n.clone());
         }
         if self.has_aggregate[v] {
-            let cs: Option<Vec<BestPath>> = self.contributors[v].iter().map(|&c| get(c)).collect();
-            push(Source::Aggregate, &self.aggregate(v, &cs?));
+            let cs: Option<Vec<BestPath>> = self.contributors[v]
+                .iter()
+                .map(|&c| Some(get(c)?.borrow().clone()))
+                .collect();
+            push(Source::Aggregate, self.aggregate(v, &cs?));
         }
         for (ri, offer) in &self.redistributed[v] {
-            push(Source::Redistribute(*ri), offer);
+            push(Source::Redistribute(*ri), offer.clone());
         }
         for (si, offer) in &self.seeds[v] {
-            push(Source::Seed(*si), offer);
+            push(Source::Seed(*si), offer.clone());
         }
         for (pos, &(li, w)) in self.inleaks[v].iter().enumerate() {
             if skip(Source::Leak(pos)) {
                 continue;
             }
             let best = get(w)?;
-            push(Source::Leak(pos), &self.leak(li, w, &best));
+            push(Source::Leak(pos), self.leak(li, w, best.borrow()));
         }
         for &(l, w) in &self.inlinks[v] {
             if skip(Source::Link(l)) {
@@ -2319,8 +2394,8 @@ impl<'n, 'a> Group<'n, 'a> {
             let best = get(w)?;
             let offer = match self.suppressed(w, get)? {
                 Some(true) => Offer::None,
-                Some(false) => self.transfer(l, w, &best),
-                None => match self.transfer(l, w, &best) {
+                Some(false) => self.transfer(l, w, best.borrow()),
+                None => match self.transfer(l, w, best.borrow()) {
                     Offer::None => Offer::None,
                     _ => Offer::Unknown(Unknown::new(
                         Reason::SelectionNotKnown,
@@ -2328,7 +2403,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     )),
                 },
             };
-            push(Source::Link(l), &offer);
+            push(Source::Link(l), offer);
         }
         Some(out)
     }

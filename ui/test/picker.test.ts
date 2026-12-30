@@ -9,15 +9,21 @@ import type { EntryOption } from "../src/page/pick";
 type Rows = { columns: string[]; rows: unknown[][] };
 const pending: { twin: string; table: string; params: Record<string, string>; resolve: (t: Rows) => void }[] = [];
 
-vi.mock("../src/api/client", () => ({
-  tableRows: (twin: string, table: string, params: Record<string, string>) =>
-    new Promise<Rows>((resolve) => pending.push({ twin, table, params, resolve })),
-}));
+function serve(input: string): Promise<Response> {
+  const { pathname, searchParams } = new URL(input, "https://example.test");
+  const parts = pathname.split("/");
+  return new Promise<Response>((resolve) => pending.push({
+    twin: parts[3]!,
+    table: parts[5]!,
+    params: Object.fromEntries(searchParams),
+    resolve: rows => resolve(Response.json({ ...rows, twin: { id: parts[3] } })),
+  }));
+}
 
 const { useAsk, useEntryList } = await import("../src/page/Picker");
 
 // The answers that resolved reach their handlers.
-const settled = () => new Promise<void>((r) => queueMicrotask(() => queueMicrotask(() => queueMicrotask(r))));
+const settled = () => vi.advanceTimersByTimeAsync(0);
 
 // A container that holds a component that renders no element.
 const root = () => ({ childNodes: [] }) as unknown as HTMLElement;
@@ -26,12 +32,14 @@ let container: HTMLElement;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.stubGlobal("fetch", serve);
   pending.length = 0;
   container = root();
 });
 
 afterEach(async () => {
   await act(() => render(null, container));
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 

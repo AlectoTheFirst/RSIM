@@ -38,7 +38,17 @@ pub(crate) struct Indexes {
     physical: OnceLock<Physical>,
     wireguard: OnceLock<TunnelEnds>,
     vcmp: OnceLock<TunnelEnds>,
-    gateways: OnceLock<BTreeMap<String, BTreeSet<IpAddr>>>,
+    overlay: OnceLock<OverlayIndex>,
+}
+
+#[derive(Default)]
+struct OverlayIndex {
+    functions: BTreeMap<String, Vec<rsim_core::FunctionId>>,
+    ends: TunnelEnds,
+    gateways: BTreeMap<String, BTreeSet<IpAddr>>,
+    states: BTreeMap<String, TunnelState>,
+    external: BTreeMap<String, BTreeSet<String>>,
+    peers: BTreeMap<String, TopoNode>,
 }
 
 #[derive(Default)]
@@ -305,60 +315,87 @@ fn vcmp_peer_node(v: &VcmpEncap) -> TopoNode {
     }
 }
 
-/// The tunnel edges: from each device with a VXLAN encapsulation to each
-/// device whose tunnel end is the peer, and from each device with a
-/// WireGuard interface to each peer: the device of the twin whose WireGuard
-/// source address is the endpoint of the peer, else a node `peer` outside
-/// the twin. A VCMP tunnel goes to the device whose WAN link has the peer
-/// address or a local address of the route lookup before its VCMP
-/// decapsulation, else to a node `peer`, and has the state of its tunnel in
-/// the selection of the overlay. The nodes of the peers outside the twin come
-/// with the edges.
-fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
-    let mut ends: BTreeMap<std::net::IpAddr, BTreeSet<String>> = BTreeMap::new();
-    let mut encaps = Vec::new();
-    let index = &t.tables.topology;
-    let wg_ends = index.wireguard.get_or_init(|| wireguard_ends(t));
-    let mut wgs: Vec<(String, String, &WireguardEncap)> = Vec::new();
-    let mut vcmps: Vec<(String, String, &VcmpEncap)> = Vec::new();
-    let vends = index.vcmp.get_or_init(|| vcmp_ends(t));
-    // The state of the tunnel of each VCMP encapsulation.
-    let mut vcmp_states: BTreeMap<String, TunnelState> = BTreeMap::new();
+fn check_nodes(count: usize) -> Result<(), QueryError> {
+    if count > MAX_NODES {
+        return Err(invalid(format!(
+            "the view has {count} nodes, more than {MAX_NODES}; use the level device, the filter devices or around"
+        )));
+    }
+    Ok(())
+}
+
+// Store each encapsulation once, without expanding an address shared by
+// many devices into a quadratic number of edges. Preserve the first label
+// for a peer in twin order, with WireGuard taking precedence over VCMP.
+fn overlay_index(t: &Loaded, wg: &TunnelEnds, vcmp: &TunnelEnds) -> OverlayIndex {
+    let mut index = OverlayIndex::default();
+    let mut vcmp_peers = BTreeMap::new();
+    let outside = |ends: &TunnelEnds, peer: IpAddr, device: &str| {
+        ends.get(&peer)
+            .is_none_or(|ds| ds.iter().all(|other| other == device))
+    };
     for f in t.functions() {
         let any: &dyn Any = f.as_ref();
-        if let Some(e) = any.downcast_ref::<VxlanEncap>()
-            && let Some(d) = f.device()
-        {
-            ends.entry(e.source).or_default().insert(d.to_string());
-            encaps.push((d.to_string(), f.id().to_string(), e));
-        }
-        if let Some(w) = any.downcast_ref::<WireguardEncap>()
-            && let Some(d) = f.device()
-        {
-            wgs.push((d.to_string(), f.id().to_string(), w));
-        }
-        if let Some(v) = any.downcast_ref::<VcmpEncap>()
-            && let Some(d) = f.device()
-        {
-            vcmps.push((d.to_string(), f.id().to_string(), v));
-        }
         if let Some(s) = any.downcast_ref::<OverlaySelect>() {
             for tunnel in &s.tunnels {
-                vcmp_states.insert(tunnel.next.to_string(), tunnel.state);
+                index.states.insert(tunnel.next.to_string(), tunnel.state);
             }
         }
-    }
-    // Only VXLAN encapsulations that take a peer from a next hop need a
-    // FIB scan. Keep just their gateways, once across all device scopes.
-    let gateways = index.gateways.get_or_init(|| {
-        let mut gateways: BTreeMap<String, BTreeSet<IpAddr>> = encaps
-            .iter()
-            .filter(|(_, _, e)| matches!(e.peer, TunnelPeer::NextHop))
-            .map(|(_, id, _)| (id.clone(), BTreeSet::new()))
-            .collect();
-        if gateways.is_empty() {
-            return gateways;
+        let Some(device) = f.device() else {
+            continue;
+        };
+        let d = device.as_str();
+        if let Some(e) = any.downcast_ref::<VxlanEncap>() {
+            index.ends.entry(e.source).or_default().insert(d.into());
+            if matches!(e.peer, TunnelPeer::NextHop) {
+                index.gateways.entry(f.id().to_string()).or_default();
+            }
+        } else if let Some(w) = any.downcast_ref::<WireguardEncap>() {
+            for p in w.peers() {
+                if p.endpoint
+                    .is_some_and(|(address, _)| !outside(wg, address, d))
+                {
+                    continue;
+                }
+                let id = peer_node_id(d, w, p);
+                index
+                    .external
+                    .entry(d.into())
+                    .or_default()
+                    .insert(id.clone());
+                index.peers.entry(id.clone()).or_insert_with(|| TopoNode {
+                    id,
+                    kind: "peer".into(),
+                    label: p.name.clone(),
+                    device: None,
+                    functions: None,
+                    edge: None,
+                    router: None,
+                });
+            }
+        } else if let Some(v) = any.downcast_ref::<VcmpEncap>() {
+            if outside(vcmp, v.peer, d) {
+                let node = vcmp_peer_node(v);
+                index
+                    .external
+                    .entry(d.into())
+                    .or_default()
+                    .insert(node.id.clone());
+                vcmp_peers.entry(node.id.clone()).or_insert(node);
+            }
+        } else {
+            continue;
         }
+        index
+            .functions
+            .entry(d.into())
+            .or_default()
+            .push(f.id().clone());
+    }
+    for (id, node) in vcmp_peers {
+        index.peers.entry(id).or_insert(node);
+    }
+    if !index.gateways.is_empty() {
         for f in t.functions() {
             let any: &dyn Any = f.as_ref();
             let Some(rl) = any.downcast_ref::<RouteLookup>() else {
@@ -368,7 +405,7 @@ fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<Stri
                 for (_, route) in fib.entries() {
                     for nh in route.next_hops() {
                         if let Some(g) = nh.gateway
-                            && let Some(peers) = gateways.get_mut(nh.next.as_str())
+                            && let Some(peers) = index.gateways.get_mut(nh.next.as_str())
                         {
                             peers.insert(g);
                         }
@@ -376,25 +413,69 @@ fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<Stri
                 }
             }
         }
-        gateways
-    });
+    }
+    index
+}
+
+/// The tunnel edges: from each device with a VXLAN encapsulation to each
+/// device whose tunnel end is the peer, and from each device with a
+/// WireGuard interface to each peer: the device of the twin whose WireGuard
+/// source address is the endpoint of the peer, else a node `peer` outside
+/// the twin. A VCMP tunnel goes to the device whose WAN link has the peer
+/// address or a local address of the route lookup before its VCMP
+/// decapsulation, else to a node `peer`, and has the state of its tunnel in
+/// the selection of the overlay. The nodes of the peers outside the twin come
+/// with the edges.
+fn overlay(
+    t: &Loaded,
+    keep: &BTreeSet<String>,
+) -> Result<(Vec<TopoEdge>, Vec<TopoNode>), QueryError> {
+    let index = &t.tables.topology;
+    let wg_ends = index.wireguard.get_or_init(|| wireguard_ends(t));
+    let vends = index.vcmp.get_or_init(|| vcmp_ends(t));
+    let overlay = index
+        .overlay
+        .get_or_init(|| overlay_index(t, wg_ends, vends));
+    let peers: BTreeSet<_> = keep
+        .iter()
+        .flat_map(|d| overlay.external.get(d).into_iter().flatten())
+        .collect();
+    check_nodes(keep.len() + peers.len())?;
+    let ends = &overlay.ends;
+    let gateways = &overlay.gateways;
+    let vcmp_states = &overlay.states;
+    let mut encaps = Vec::new();
+    let mut wgs = Vec::new();
+    let mut vcmps = Vec::new();
+    for d in keep {
+        for id in overlay.functions.get(d).into_iter().flatten() {
+            let f = t
+                .function(id)
+                .expect("the index belongs to the immutable twin");
+            let any: &dyn Any = f.as_ref();
+            if let Some(e) = any.downcast_ref::<VxlanEncap>() {
+                encaps.push((d.clone(), id.to_string(), e));
+            } else if let Some(w) = any.downcast_ref::<WireguardEncap>() {
+                wgs.push((d.clone(), id.to_string(), w));
+            } else if let Some(v) = any.downcast_ref::<VcmpEncap>() {
+                vcmps.push((d.clone(), id.to_string(), v));
+            }
+        }
+    }
     let mut out: BTreeMap<String, TopoEdge> = BTreeMap::new();
     // The tunnels of each edge, keyed by the encapsulation function and the
     // peer address, so each edge lists each tunnel once and in order.
     let mut tunnels: BTreeMap<String, BTreeMap<(String, String), serde_json::Value>> =
         BTreeMap::new();
-    let pairs = encaps
-        .iter()
-        .filter(|(d, _, _)| keep.contains(d))
-        .flat_map(|(d, id, e)| {
-            let peers: Vec<std::net::IpAddr> = match e.peer {
-                TunnelPeer::Fixed(p) => vec![p],
-                TunnelPeer::NextHop => gateways.get(id).into_iter().flatten().copied().collect(),
-            };
-            peers
-                .into_iter()
-                .map(move |p| (d.clone(), id.clone(), *e, p))
-        });
+    let pairs = encaps.iter().flat_map(|(d, id, e)| {
+        let peers: Vec<std::net::IpAddr> = match e.peer {
+            TunnelPeer::Fixed(p) => vec![p],
+            TunnelPeer::NextHop => gateways.get(id).into_iter().flatten().copied().collect(),
+        };
+        peers
+            .into_iter()
+            .map(move |p| (d.clone(), id.clone(), *e, p))
+    });
     for (d, encap, e, peer) in pairs {
         for pd in ends.get(&peer).into_iter().flatten() {
             if *pd == d || !keep.contains(pd) {
@@ -420,27 +501,17 @@ fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<Stri
             );
         }
     }
-    let mut peers: BTreeMap<String, TopoNode> = BTreeMap::new();
     for (d, encap, w) in &wgs {
         for p in w.peers() {
             let far = wireguard_far(wg_ends, d, p);
             let targets = if far.is_empty() {
                 let id = peer_node_id(d, w, p);
-                peers.entry(id.clone()).or_insert_with(|| TopoNode {
-                    id: id.clone(),
-                    kind: "peer".into(),
-                    label: p.name.clone(),
-                    device: None,
-                    functions: None,
-                    edge: None,
-                    router: None,
-                });
                 vec![id]
             } else {
                 far
             };
             for to in targets {
-                if !keep.contains(d) || !(keep.contains(&to) || peers.contains_key(&to)) {
+                if !(keep.contains(&to) || peers.contains(&to)) {
                     continue;
                 }
                 let id = format!("overlay:{d}>{to}");
@@ -464,16 +535,13 @@ fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<Stri
     for (d, encap, v) in &vcmps {
         let far = vcmp_far(vends, d, v.peer);
         let targets = if far.is_empty() {
-            let node = vcmp_peer_node(v);
-            let id = node.id.clone();
-            peers.entry(id.clone()).or_insert(node);
-            vec![id]
+            vec![vcmp_peer_node(v).id]
         } else {
             far
         };
         let segments: BTreeSet<u32> = v.segments.values().copied().collect();
         for to in targets {
-            if !keep.contains(d) || !(keep.contains(&to) || peers.contains_key(&to)) {
+            if !(keep.contains(&to) || peers.contains(&to)) {
                 continue;
             }
             let id = format!("overlay:{d}>{to}");
@@ -502,7 +570,13 @@ fn overlay(t: &Loaded, keep: &BTreeSet<String>) -> (Vec<TopoEdge>, BTreeMap<Stri
             .unwrap_or_default();
         x.facts = json!({ "tunnels": list });
     }
-    (out.into_values().collect(), peers)
+    Ok((
+        out.into_values().collect(),
+        peers
+            .into_iter()
+            .map(|id| overlay.peers[id].clone())
+            .collect(),
+    ))
 }
 
 /// The WireGuard peer of an encapsulation step: the peer of the function
@@ -1070,6 +1144,12 @@ pub fn topology_with_centres(
             keep = seen;
         }
     }
+    let eligible = if level == "device" {
+        keep.len()
+    } else {
+        keep.iter().filter_map(|d| devices[d].functions).sum()
+    };
+    check_nodes(eligible)?;
     let mut choices = None;
     let (nodes, mut edges): (Vec<TopoNode>, Vec<TopoEdge>) = if level == "device" {
         let mut nodes: Vec<TopoNode> = keep.iter().map(|d| devices[d].clone()).collect();
@@ -1082,18 +1162,8 @@ pub fn topology_with_centres(
             ));
         }
         if layers.iter().any(|l| l == "overlay") {
-            let (tunnels, peers) = overlay(t, &keep);
-            let shown: BTreeSet<&str> = tunnels
-                .iter()
-                .filter(|x| keep.contains(&x.from))
-                .map(|x| x.to.as_str())
-                .collect();
-            nodes.extend(
-                peers
-                    .values()
-                    .filter(|p| shown.contains(p.id.as_str()))
-                    .cloned(),
-            );
+            let (tunnels, peers) = overlay(t, &keep)?;
+            nodes.extend(peers);
             e.extend(tunnels);
         }
         if layers.iter().any(|l| l == "underlay") {
@@ -1135,15 +1205,10 @@ pub fn topology_with_centres(
         }
         (nodes, e)
     };
+    check_nodes(nodes.len())?;
     let ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
     edges.retain(|e| ids.contains(e.from.as_str()) && ids.contains(e.to.as_str()));
     edges.sort_by(|a, b| a.id.cmp(&b.id));
-    if nodes.len() > MAX_NODES {
-        return Err(invalid(format!(
-            "the view has {} nodes, more than {MAX_NODES}; use the level device, the filter devices or around",
-            nodes.len()
-        )));
-    }
     Ok(TopologyOut {
         rsim_json: VERSION,
         kind: "topology".into(),
@@ -1399,6 +1464,109 @@ mod tests {
             member_links: Default::default(),
             scenario_base: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_eligible_nodes_count_towards_the_limit_before_expanding_the_graph() {
+        let mut b = TwinBuilder::new();
+        let profile = rsim_topologies::generic_router();
+        let names: Vec<_> = (0..=super::MAX_NODES).map(|i| format!("r{i}")).collect();
+        for d in &names {
+            b.add(DeviceDelivery {
+                meta: Meta::new(format!("{d}/route").as_str(), d.as_str(), &profile),
+            });
+        }
+        let t = loaded(b.build().unwrap(), "vpn");
+        let index = &t.tables.topology;
+        for level in ["device", "function"] {
+            let args = TopologyViewArgs {
+                level: Some(level.into()),
+                ..Default::default()
+            };
+            let e = super::topology("vpn", &t, &args).unwrap_err();
+            assert!(e.detail.contains("2001 nodes"));
+            assert!(index.overlay.get().is_none());
+            assert!(index.physical.get().is_none());
+        }
+        for n in [1999, 2000] {
+            let mut selected = names[..n].to_vec();
+            selected.push(names[0].clone());
+            let mut args = TopologyViewArgs {
+                devices: Some(selected),
+                ..Default::default()
+            };
+            assert_eq!(super::topology("vpn", &t, &args).unwrap().nodes.len(), n);
+            args.level = Some("function".into());
+            assert_eq!(super::topology("vpn", &t, &args).unwrap().nodes.len(), n);
+        }
+        let args = TopologyViewArgs {
+            around: Some(names[0].clone()),
+            devices: Some(names),
+            ..Default::default()
+        };
+        assert_eq!(super::topology("vpn", &t, &args).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn dense_overlay_scopes_preserve_shared_peer_labels_and_deduplicate_edges() {
+        let mut b = TwinBuilder::new();
+        for i in 1..=16 {
+            let source = format!("192.0.2.{i}");
+            let mut peers: Vec<_> = (1..=16)
+                .filter(|j| *j != i)
+                .map(|j| peer(&format!("r{j}"), &format!("192.0.2.{j}"), &source))
+                .collect();
+            peers.push(peer(&format!("outside-{i}"), "203.0.113.1", &source));
+            router(&mut b, &format!("r{i}"), peers);
+        }
+        let t = loaded(b.build().unwrap(), "vpn");
+        let args = TopologyViewArgs {
+            devices: Some(vec!["r2".into(), "r3".into(), "r2".into()]),
+            ..Default::default()
+        };
+        let narrow = super::topology("vpn", &t, &args).unwrap();
+        assert_eq!(narrow.nodes.len(), 3);
+        assert_eq!(narrow.nodes[2].label, "outside-1");
+        assert_eq!(narrow.edges.len(), 4);
+        let all = super::topology("vpn", &t, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(all.nodes.len(), 17);
+        assert_eq!(all.edges.len(), 16 * 16);
+        let subset: Vec<_> = all
+            .edges
+            .iter()
+            .filter(|e| {
+                matches!(e.from.as_str(), "r2" | "r3")
+                    && matches!(e.to.as_str(), "r2" | "r3" | "peer:203.0.113.1")
+            })
+            .collect();
+        assert_eq!(json!(narrow.edges), json!(subset));
+        assert_eq!(
+            json!(narrow),
+            json!(super::topology("vpn", &t, &args).unwrap())
+        );
+    }
+
+    #[test]
+    fn external_peers_also_count_towards_the_limit() {
+        let mut b = TwinBuilder::new();
+        let peers = (0..super::MAX_NODES)
+            .map(|i| {
+                peer(
+                    &format!("p{i}"),
+                    &format!("198.18.{}.{}", i / 256, i % 256),
+                    "192.0.2.1",
+                )
+            })
+            .collect();
+        router(&mut b, "r1", peers);
+        let t = loaded(b.build().unwrap(), "vpn");
+        let e = super::topology("vpn", &t, &TopologyViewArgs::default()).unwrap_err();
+        assert!(e.detail.contains("2001 nodes"));
+        let args = TopologyViewArgs {
+            layers: Some(vec!["physical".into()]),
+            ..Default::default()
+        };
+        assert_eq!(super::topology("vpn", &t, &args).unwrap().nodes.len(), 1);
     }
 
     #[test]

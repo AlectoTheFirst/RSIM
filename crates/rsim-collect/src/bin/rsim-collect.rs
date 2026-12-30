@@ -1570,7 +1570,11 @@ fn setup_from_resolved(
             vendor,
             address: d.address.clone(),
             credential,
-            site: d.console_site.clone(),
+            site: if vendor.ssh() {
+                d.site.clone()
+            } else {
+                d.console_site.clone()
+            },
             capture_bgp: match st.capture_bgp.value {
                 rsim_inventory::CaptureBgp::Off => CaptureBgp::Off,
                 rsim_inventory::CaptureBgp::Sessions => CaptureBgp::Sessions,
@@ -2283,6 +2287,10 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inventory_sites.rs"]
+mod inventory_sites;
 
 #[cfg(test)]
 mod tests {
@@ -3032,6 +3040,27 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("no device with a collector"), "{err}");
+    }
+
+    #[test]
+    fn geographic_sites_leave_console_selection_independent() {
+        let env = parse_env(
+            "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\nUNIFI_CONTROLLER=192.0.2.8\nUNIFI_SITES=branch\nUNIFI_USER=u\nUNIFI_PASS=p\n",
+        );
+        let mut inv = imported(&env);
+        for d in &mut inv.devices {
+            d.site = Some("fra-1".into());
+        }
+        let (s, _) = setup_from_inventory(&inv, &Secrets::env(&env)).unwrap();
+        assert_eq!(s.devices.len(), 2);
+        for d in s.devices {
+            let expected = if d.vendor == Vendor::Unifi {
+                "branch"
+            } else {
+                "fra-1"
+            };
+            assert_eq!(d.site.as_deref(), Some(expected));
+        }
     }
 
     #[test]

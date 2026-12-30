@@ -17,7 +17,7 @@ use crate::rules::{
     explain, predicates_of, spans_of,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NatAction {
     /// An inbound firewall can deny a packet when no translation applies.
     Deny,
@@ -226,6 +226,35 @@ fn rewrite_pool(
     }
 }
 
+/// The preimage of a change to the current header. A fixed address, prefix
+/// or port rewrite is idempotent. Every pair in its image is a fixed point,
+/// so exactly the input pairs outside the image change. A pool with several
+/// choices can change every input even when its image equals the input.
+fn changed_by(set: &PacketSet, side: Side, action: NatAction) -> PacketSet {
+    let (mapped, port) = match action {
+        NatAction::NoTranslate => return set.empty(),
+        NatAction::Deny => return set.clone(),
+        NatAction::Translate { addr, port } => {
+            (set.rewrite(&rewrite_for(side, Some(addr), port)), port)
+        }
+        NatAction::TranslatePrefix { prefix, port } => {
+            (rewrite_prefix(set, side, prefix, port), port)
+        }
+        NatAction::TranslatePool { start, end, port } if start == end => {
+            (rewrite_pool(set, side, start, end, port), port)
+        }
+        NatAction::TranslatePool { .. } => return set.clone(),
+    };
+    let changed = set.difference(&mapped);
+    if port == PortTranslation::Allocate {
+        // Reallocating an unknown port need not preserve its value.
+        let (unknown, _) = set.by_unknown_port(side == Side::Source);
+        changed.union(&unknown)
+    } else {
+        changed
+    }
+}
+
 /// The NAT of the rules `rules`. With `first_packet_only`, the reply of the
 /// device ([`SessionMatch::Local`]) is not translated. Without it, the
 /// packets of that reply that a rule translates are unknown.
@@ -342,54 +371,40 @@ fn nat_apply(
             Side::Source => HeaderField::SrcPort,
             Side::Destination => HeaderField::DstPort,
         };
-        let uncertain = (untracked || local)
-            && match &d {
-                Decision::Action {
-                    action: NatAction::Translate { addr, port },
-                    ..
-                } => {
-                    set.rewrite(&rewrite_for(side, Some(*addr), *port)) != set
-                        || (*port == PortTranslation::Allocate
-                            && !set.unknown_flow_key(field).is_empty())
-                }
-                Decision::Action {
-                    action: NatAction::TranslatePrefix { prefix, port },
-                    ..
-                } => {
-                    rewrite_prefix(&set, side, *prefix, *port) != set
-                        || (*port == PortTranslation::Allocate
-                            && !set.unknown_flow_key(field).is_empty())
-                }
-                Decision::Action {
-                    action: NatAction::TranslatePool { start, end, port },
-                    ..
-                } => {
-                    rewrite_pool(&set, side, *start, *end, *port) != set
-                        || (*port == PortTranslation::Allocate
-                            && !set.unknown_flow_key(field).is_empty())
-                }
-                Decision::Action {
-                    action: NatAction::NoTranslate,
-                    ..
-                } => false,
-                Decision::Action {
-                    action: NatAction::Deny,
-                    ..
-                }
-                | Decision::Unknown { .. } => true,
+        let set = if untracked || local {
+            let changed = match &d {
+                Decision::Action { action, .. } => changed_by(&set, side, *action),
+                Decision::Unknown { .. } => set.clone(),
             };
-        if uncertain {
-            let detail = if local {
-                format!("reply of the device, translation not known, {what}")
-            } else {
-                format!("flow new or established, {what}")
-            };
-            push_nonempty(
-                &mut out,
-                meta.unknown(set, ReasonCode::UnknownAttribute, detail, ctx, state),
-            );
-            continue;
-        }
+            if !changed.is_empty() {
+                let detail = if local {
+                    format!("reply of the device, translation not known, {what}")
+                } else {
+                    format!("flow new or established, {what}")
+                };
+                let spans = match &d {
+                    Decision::Action { decided_by, .. } => spans_of(rules, decided_by),
+                    Decision::Unknown { cause } => explain(rules, &what, cause, &changed).2,
+                };
+                out.push(
+                    meta.unknown(
+                        changed.clone(),
+                        ReasonCode::UnknownAttribute,
+                        detail,
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans),
+                );
+            }
+            let unchanged = set.difference(&changed);
+            if unchanged.is_empty() {
+                continue;
+            }
+            unchanged
+        } else {
+            set
+        };
         let apply = |set: PacketSet, d: Decision<NatAction>| match d {
             Decision::Action { action, decided_by } => {
                 let by = describe_all(rules, &what, &decided_by);
@@ -540,7 +555,11 @@ fn nat_apply(
             }
             continue;
         }
-        let b = apply(set, d);
+        let mut b = apply(set, d);
+        if untracked || local {
+            // An identity mapping leaves any upstream allocation active.
+            b.state = state.clone();
+        }
         push_nonempty(&mut out, b);
     }
     out
@@ -1264,6 +1283,78 @@ mod tests {
             ..ctx("fw1")
         };
         (PacketSet::single(&SetArena::standalone(), &h), ctx)
+    }
+
+    #[test]
+    fn untracked_destinations_keep_identity_ports_and_rule_order() {
+        let arena = SetArena::standalone();
+        let addr = "192.0.2.10".parse().unwrap();
+        let input = |dst, port| {
+            PacketSet::single(
+                &arena,
+                &Header::request("203.0.113.99".parse().unwrap(), dst, PROTO_UDP)
+                    .with_src_port(40000)
+                    .with_dst_port(port),
+            )
+        };
+        let one = input(addr, 53);
+        let other = input("192.0.2.11".parse().unwrap(), 53);
+        let changed = input(addr, 54);
+        let all = one.union(&other).union(&changed);
+        let nat = DestinationNat {
+            meta: meta("fw", "dnat"),
+            table: "service".into(),
+            ingress: vec![None, None],
+            rules: vec![
+                Rule::new(
+                    "first",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::Translate {
+                        addr,
+                        port: PortTranslation::To(53),
+                    },
+                )
+                .with_span(rsim_core::SourceSpan::line("fw", 8)),
+                Rule::new(
+                    "later",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::NoTranslate,
+                ),
+            ],
+            next: FunctionId::new("fw/after"),
+        };
+        let mut c = ctx("fw");
+        c.session = Attr::Known(SessionMatch::Untracked { entry: all.clone() });
+        let out = nat.apply(&all, &c, &FlowState::new());
+        assert_eq!(out.len(), 2);
+        for b in out {
+            assert_eq!(b.spans, [rsim_core::SourceSpan::line("fw", 8)]);
+            match b.reason.code {
+                ReasonCode::Translated => assert_eq!(b.packets, one),
+                ReasonCode::UnknownAttribute => assert_eq!(b.packets, other.union(&changed)),
+                code => panic!("{code:?}"),
+            }
+        }
+        let fixed = |packet: &PacketSet, dst| {
+            packet.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(dst)),
+                ..Default::default()
+            })
+        };
+        let swapped = fixed(&one, "192.0.2.11".parse().unwrap()).union(&fixed(&other, addr));
+        assert_eq!(
+            swapped.forget_original(),
+            one.union(&other).forget_original()
+        );
+        assert_ne!(swapped, one.union(&other));
+        let all = one.union(&other);
+        let pool = all.forget_original().filter_original(&all);
+        let action = NatAction::TranslatePool {
+            start: addr,
+            end: "192.0.2.11".parse().unwrap(),
+            port: PortTranslation::Preserve,
+        };
+        assert_eq!(changed_by(&pool, Side::Destination, action), pool);
     }
 
     #[test]

@@ -2233,3 +2233,45 @@ async fn fresh_empty_lldp_refutes_both_directions_but_missing_and_old_are_no_rep
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn unifi_error_envelopes_keep_the_inventory_until_a_valid_empty_read() {
+    let d = site("site-a");
+    let mut e = env(vec![d.clone()], Limits::default());
+    e.c.run_cycle().await.unwrap();
+    let entry = |e: &Env| {
+        latest(e).devices["site-a"]
+            .section("devices")
+            .unwrap()
+            .clone()
+    };
+    let first = entry(&e);
+    assert!(first.blob.is_some());
+    for bad in [
+        r#"{"error":"unavailable"}"#,
+        r#"{"meta":{"rc":"error"},"data":[]}"#,
+        r#"{"data":{}}"#,
+        r#"[null]"#,
+    ] {
+        set(&e.t, &d, "devices", bad.as_bytes().to_vec());
+        e.c.request([d.id.clone()]);
+        e.c.run_cycle().await.unwrap();
+        let old = entry(&e);
+        assert!(matches!(old.status, SectionStatus::Old { .. }));
+        assert_eq!(
+            (old.blob, old.collected_at),
+            (first.blob, first.collected_at)
+        );
+    }
+    for valid in [r#"{"meta":{"rc":"ok"},"data":[]}"#, "[]"] {
+        set(&e.t, &d, "devices", valid.as_bytes().to_vec());
+        e.c.request([d.id.clone()]);
+        e.c.run_cycle().await.unwrap();
+        let empty = entry(&e);
+        assert_eq!(empty.status, SectionStatus::Fresh);
+        assert_eq!(
+            e.c.store().read_blob(&empty.blob.unwrap()).unwrap(),
+            valid.as_bytes()
+        );
+    }
+}

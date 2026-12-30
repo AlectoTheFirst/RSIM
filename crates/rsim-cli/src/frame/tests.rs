@@ -940,6 +940,14 @@ fn the_parts_of_the_devices_in_key_order_give_the_answers_of_1_frame() {
             let parts: Vec<Frame> = groups.iter().map(|(_, r)| frame_of(def, r)).collect();
             let refs: Vec<&Frame> = parts.iter().collect();
             let joined = concat(def, &refs);
+            let held: Vec<_> = parts.into_iter().map(Arc::new).collect();
+            let projected = shared(def, &held);
+            assert!(projected.columns.iter().all(|c| c.global.get().is_none()));
+            assert_eq!(
+                rows_json(&projected, &(0..n as u32).collect::<Vec<_>>()),
+                rows_json(&full, &(0..n as u32).collect::<Vec<_>>())
+            );
+            assert!(projected.columns.iter().all(|c| c.global.get().is_none()));
             assert_eq!(joined.len(), full.len());
             let trials = if std::env::var_os("RSIM_DEEP_TESTS").is_some() {
                 40
@@ -953,7 +961,17 @@ fn the_parts_of_the_devices_in_key_order_give_the_answers_of_1_frame() {
                     show(def, &full, &sel).map(page_parts),
                     "{name} show {sel:?}"
                 );
+                assert_eq!(
+                    show(def, &projected, &sel).map(page_parts),
+                    show(def, &full, &sel).map(page_parts),
+                    "{name} projected show {sel:?}"
+                );
                 let names = vec![column(&mut g, def)];
+                assert_eq!(
+                    unique(def, &projected, &sel, &names),
+                    unique(def, &full, &sel, &names),
+                    "{name} projected unique {sel:?}"
+                );
                 assert_eq!(
                     unique(def, &joined, &sel, &names),
                     unique(def, &full, &sel, &names),
@@ -986,4 +1004,246 @@ fn widen(def: &TableDef, rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
                 .collect()
         })
         .collect()
+}
+
+#[test]
+fn bounded_pages_reuse_the_order_of_filtered_rows_and_break_ties_by_row_number() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let def = table::table("interfaces").unwrap();
+    let mut g = Gen(163);
+    let mut rows: Vec<Vec<Value>> = (0..256)
+        .map(|i| {
+            def.columns
+                .iter()
+                .map(|c| match c.name {
+                    "device" => json!(if i % 3 == 0 { "sw" } else { "router" }),
+                    "interface" => json!(format!("port-{i}")),
+                    "mtu" if i % 5 == 0 => Value::Null,
+                    "mtu" => json!(1500 + i % 2),
+                    _ => value(&mut g, c.kind),
+                })
+                .collect()
+        })
+        .collect();
+    let frame = frame_of(def, &rows);
+    oracle::key_order(def, &mut rows);
+    let mut query = Selection {
+        typed: [("device.prefix".into(), "rou".into())].into(),
+        sort: Some(vec!["-mtu".into()]),
+        columns: Some(vec!["device".into(), "interface".into(), "mtu".into()]),
+        limit: Some(7),
+        ..Default::default()
+    };
+    let pager = Pager::default();
+    let first = pager.page(def, &frame, &query, None).unwrap();
+    let scanned = frame.scanned.load(Relaxed);
+    let compared = frame.comparisons.load(Relaxed);
+    assert!(scanned > 0 && compared > 0);
+    let mut all = first.rows.clone();
+    query.cursor = first.next.clone();
+    while query.cursor.is_some() {
+        let page = pager.page(def, &frame, &query, None).unwrap();
+        assert_eq!(page.total, first.total);
+        all.extend(page.rows);
+        query.cursor = page.next;
+    }
+    let unpaged = Selection {
+        limit: None,
+        ..query.clone()
+    };
+    let matching = oracle::filter(def, &rows, &unpaged).unwrap();
+    assert_eq!(all, oracle::page(def, matching, &unpaged).unwrap().1);
+    assert_eq!(
+        pager.page(def, &frame, &query, None).unwrap().rows,
+        first.rows
+    );
+    assert_eq!(frame.scanned.load(Relaxed), scanned);
+    assert_eq!(frame.comparisons.load(Relaxed), compared);
+    for n in 0..25 {
+        let mut next = query.clone();
+        next.limit = Some(2);
+        next.typed
+            .insert("interface.prefix".into(), format!("port-{n}"));
+        let _ = pager.page(def, &frame, &next, None).unwrap();
+    }
+    assert!(pager.evictions.load(Relaxed) > 0);
+    assert!(pager.bytes() < 16 * 1024 * 1024);
+    query.cursor = first.next;
+    assert_eq!(
+        pager.page(def, &frame, &query, None).unwrap().rows,
+        all[7..14]
+    );
+    assert!(frame.scanned.load(Relaxed) > scanned);
+    eprintln!(
+        "page rows={} scanned={} comparisons={} retained={} evictions={}",
+        all.len(),
+        scanned,
+        compared,
+        pager.bytes(),
+        pager.evictions.load(Relaxed)
+    );
+}
+
+#[test]
+fn difference_plans_are_bound_to_the_exact_pair_and_do_not_hold_the_old_twin() {
+    let def = table::table("devices").unwrap();
+    let mut g = Gen(21194);
+    let rows: Vec<Vec<Value>> = (0..100)
+        .map(|i| {
+            def.columns
+                .iter()
+                .map(|c| {
+                    if c.name == "device" {
+                        json!(format!("r{i}"))
+                    } else {
+                        value(&mut g, c.kind)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let before = frame_of(def, &rows[..65]);
+    let other = frame_of(def, &rows[..99]);
+    let after = frame_of(def, &rows);
+    let (a, b, c) = (Pager::default(), Pager::default(), Pager::default());
+    let mut sel = Selection {
+        limit: Some(4),
+        ..Default::default()
+    };
+    let key = crate::tables::key_text;
+    let want = diff_page(def, &before, &after, &Selection::default(), &key).unwrap();
+    let mut all = Vec::new();
+    loop {
+        let page = diff_page_with(def, &before, &after, &sel, &key, Some((&a, &c))).unwrap();
+        assert_eq!(page.counts, want.counts);
+        all.extend(page.rows);
+        sel.cursor = page.next;
+        if sel.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(json!(all), json!(want.rows));
+    assert!(c.bytes() > 0);
+    drop(a);
+    let changed = diff_page_with(def, &other, &after, &sel, &key, Some((&b, &c))).unwrap();
+    assert_eq!(changed.total, 1);
+    assert_eq!(c.bytes(), 0);
+}
+
+#[test]
+fn a_device_projection_only_adds_the_indexes_needed_for_the_filter_and_sort() {
+    let def = table::table("interfaces").unwrap();
+    let mut g = Gen(107);
+    let parts: Vec<_> = ["leaf1", "leaf2", "spine1"]
+        .into_iter()
+        .map(|device| {
+            let rows: Vec<_> = (0..256)
+                .map(|i| {
+                    def.columns
+                        .iter()
+                        .map(|c| match c.name {
+                            "device" => json!(device),
+                            "interface" => json!(format!("port-{i}")),
+                            _ => value(&mut g, c.kind),
+                        })
+                        .collect()
+                })
+                .collect();
+            Arc::new(frame_of(def, &rows))
+        })
+        .collect();
+    let merged = concat(def, &parts.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    let projected = shared(def, &parts);
+    let bytes = |frame: &Frame| {
+        frame
+            .columns
+            .iter()
+            .filter_map(|c| c.global.get())
+            .map(|column| column.data.get_buffer_memory_size())
+            .sum::<usize>()
+    };
+    // Both frames hold the same per-device buffers. Count only the memory
+    // added by the table, including global indexes, row ranges and chunks.
+    let retained = |frame: &Frame| {
+        let chunks = frame.columns.iter().find_map(|c| c.chunks.as_ref());
+        let tables = chunks.map_or(0, |(chunks, _)| {
+            size_of::<Chunks>()
+                + 2 * size_of::<usize>()
+                + chunks.parts.capacity() * size_of::<Arc<Frame>>()
+                + chunks.ends.capacity() * size_of::<usize>()
+        });
+        let ranges = frame
+            .ranges
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |r| r.capacity() * size_of::<(u32, u32)>());
+        let indexes: usize = frame
+            .columns
+            .iter()
+            .filter_map(|c| c.global.get())
+            .map(|c| {
+                assert!(c.trie.get().is_none());
+                let postings = c
+                    .postings
+                    .get()
+                    .map_or(0, |(a, b)| a.capacity() + b.capacity());
+                let order = c.order.get().map_or(0, Vec::capacity);
+                let sorted = c.sorted.get().map_or(0, Vec::capacity);
+                c.counts.capacity() * size_of::<usize>()
+                    + (postings + order + sorted) * size_of::<u32>()
+            })
+            .sum();
+        frame.columns.capacity() * size_of::<Column>() + bytes(frame) + indexes + ranges + tables
+    };
+    let pager = Pager::default();
+    let mut sel = Selection {
+        columns: Some(vec![
+            "device".into(),
+            "interface".into(),
+            "provenance".into(),
+        ]),
+        limit: Some(50),
+        ..Default::default()
+    };
+    assert_eq!(
+        page_parts(pager.page(def, &projected, &sel, None).unwrap()),
+        page_parts(show(def, &merged, &sel).unwrap())
+    );
+    assert_eq!(bytes(&projected), 0);
+    let first = retained(&projected);
+    assert!(first < retained(&merged));
+    sel.filters.insert("device".into(), vec!["leaf2".into()]);
+    sel.sort = Some(vec!["-mtu".into()]);
+    let rows = pager.page(def, &projected, &sel, None).unwrap();
+    assert_eq!(rows.total, 256);
+    assert_eq!(
+        page_parts(rows),
+        page_parts(show(def, &merged, &sel).unwrap())
+    );
+    let materialized: Vec<_> = projected
+        .columns
+        .iter()
+        .zip(def.columns)
+        .filter_map(|(column, schema)| column.global.get().map(|_| schema.name))
+        .collect();
+    assert_eq!(materialized, ["device", "mtu"]);
+    assert!(bytes(&projected) < bytes(&merged));
+    assert!(retained(&projected) + pager.bytes() < retained(&merged));
+    eprintln!(
+        "768 rows, secondary table bytes: full={} unfiltered={} filtered={}",
+        retained(&merged),
+        first,
+        retained(&projected)
+    );
+    eprintln!(
+        "768 rows, secondary Arrow buffers: full={} projected={} pager={}",
+        bytes(&merged),
+        bytes(&projected),
+        pager.bytes()
+    );
+    let weak = Arc::downgrade(&parts[0]);
+    drop(parts);
+    assert!(weak.upgrade().is_some());
+    drop(projected);
+    assert!(weak.upgrade().is_none());
 }

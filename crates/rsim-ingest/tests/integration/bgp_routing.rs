@@ -17,6 +17,7 @@
 
 mod backup_coverage;
 mod communities;
+mod independent_rounds;
 mod multihop;
 mod multihop_scope;
 mod qualifications;
@@ -174,6 +175,42 @@ fn computed(e: &Estate, device: &str, prefix: &str) -> Option<String> {
         .find(|r| r.vrf == "default" && r.prefix.to_string() == prefix)
         .and_then(|r| r.computed.as_ref())
         .map(|v| v.kind.clone())
+}
+
+#[test]
+fn unchanged_ospf_inputs_keep_the_same_routes_and_placement() {
+    // All three XR loopbacks are reachable. Without the BGP processes
+    // this estate has no route to feed back into redistribution.
+    let mut devices = inputs();
+    devices.retain_mut(|input| {
+        let Input::Iosxr { config, .. } = input else {
+            return false;
+        };
+        let text = std::str::from_utf8(config).unwrap();
+        let (ospf, _) = text.split_once("router bgp").unwrap();
+        *config = format!("{ospf}end\n").into_bytes();
+        true
+    });
+    #[cfg(feature = "routing-metrics")]
+    rsim_ingest::routing_metrics::take();
+    let snapshot = assemble(devices.clone());
+    #[cfg(feature = "routing-metrics")]
+    {
+        let work = rsim_ingest::routing_metrics::take();
+        assert_eq!((work.ospf_runs, work.ospf_repeated), (1, 1));
+    }
+    for (device, route) in [
+        ("x1", "192.0.2.2/32"),
+        ("x2", "192.0.2.3/32"),
+        ("x3", "192.0.2.1/32"),
+    ] {
+        assert_eq!(computed(&snapshot, device, route).as_deref(), Some("ospf"));
+    }
+    let fresh = assemble(devices);
+    assert_eq!(snapshot.guard, fresh.guard);
+    assert_eq!(snapshot.ospf_guard, fresh.ospf_guard);
+    assert_eq!(snapshot.ospf_contradicted, fresh.ospf_contradicted);
+    assert_eq!(snapshot.notes, fresh.notes);
 }
 
 #[test]
@@ -1591,12 +1628,23 @@ fn a_scenario_calculation_takes_the_collected_selection_only_with_the_input_of_t
     assert_eq!(parts(&same), parts(&base));
     // The pass of a scenario keeps no read.
     assert!(same.bgp_routing.as_ref().unwrap().reads.is_empty());
-    // A session that a layer takes down is not in the sessions of the input.
-    let down = scenario(&["session-down bgp x1 default 192.0.2.2"]);
-    assert!(selection(&down).is_empty());
-    // A link that a layer takes down changes the IGP tables.
-    let link = scenario(&["link-down x1:TenGigE0/0/0/1"]);
-    assert!(selection(&link).is_empty());
+    // Both changes invalidate every choice inside AS 64502. Only n1's
+    // independent external seed can remain through an extra round.
+    let outside = selection(&base)
+        .into_iter()
+        .filter(|o| o.device == "n1" && o.key.prefix.to_string() == "198.51.100.128/25")
+        .collect::<Vec<_>>();
+    assert_eq!(outside.len(), 1);
+    assert_eq!(outside[0].next_hops, [ip("203.0.113.2")].into());
+    for edit in [
+        "session-down bgp x1 default 192.0.2.2",
+        "link-down x1:TenGigE0/0/0/1",
+    ] {
+        assert_eq!(selection(&scenario(&[edit])), outside);
+        let down = scenario(&[edit, "session-down bgp n1 default 203.0.113.2"]);
+        assert!(selection(&down).is_empty());
+        assert!(down.bgp_routing.as_ref().unwrap().input.seeds.is_empty());
+    }
 }
 
 fn snippet(device: &str, text: &str) -> Layer {

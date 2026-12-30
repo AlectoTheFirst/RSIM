@@ -15,6 +15,81 @@ use serde_json::{Value, json};
 const LAN: &str = "192.0.2.0/24";
 const GATEWAY: Mac = Mac([0, 0, 94, 0, 83, 1]);
 
+/// The UI and terminal use these same public fields in their trace tests.
+#[test]
+fn routing_causes_survive_forwarding_and_json() {
+    use rsim_cli::json::{FromEngine, ReasonJson, SpanJson};
+    use rsim_core::{
+        Attr, Context, FlowState, NetFunction, Outcome, PacketSet, ReasonCode, SetArena, SetSpec,
+        SourceSpan,
+    };
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteProtocol};
+    let packets = PacketSet::from_spec(
+        &SetArena::standalone(),
+        &SetSpec {
+            dst_ip: Some(vec!["10.4.0.10/32".parse().unwrap()]),
+            ..Default::default()
+        },
+    );
+    let ctx = Context {
+        vrf: Attr::Known("default".into()),
+        ..Default::default()
+    };
+    let source = SourceSpan::line("spine1.conf", 10);
+    let mut cases = Vec::new();
+    for (code, cause, spans) in [
+        (
+            ReasonCode::RoutingBudget,
+            "BGP resource limit: prefix group admission, spine1 default 10.4.0.0/24",
+            vec![source.clone()],
+        ),
+        (
+            ReasonCode::RoutingInternal,
+            "internal error: no stable outcome at the fixed point of the forward pass, spine1 default 10.4.0.0/24",
+            vec![source],
+        ),
+        (
+            ReasonCode::IncompleteTable,
+            "alternatives not collected: neighbor 192.0.2.1 at spine1 default for 10.4.0.0/24",
+            vec![],
+        ),
+        (
+            ReasonCode::IncompleteTable,
+            "no convergence: a cycle of 3 rounds from round 1",
+            vec![],
+        ),
+    ] {
+        let mut fib = Fib::new();
+        fib.insert(
+            "10.4.0.0/24".parse().unwrap(),
+            Route::unknown_with(RouteKind::Learned(RouteProtocol::Bgp), code, cause, spans),
+        );
+        let lookup = RouteLookup {
+            meta: Meta {
+                id: "spine1/route".into(),
+                device: "spine1".into(),
+                profile: "test".into(),
+                processing_delay_ns: None,
+                provenance: vec![],
+            },
+            tables: [("default".into(), fib)].into(),
+            fallback: None,
+            local: None,
+        };
+        let branches = lookup.apply(&packets, &ctx, &FlowState::default());
+        assert_eq!(branches.len(), 1);
+        let b = &branches[0];
+        assert_eq!(b.outcome, Outcome::Unknown);
+        assert_eq!(b.packets, packets);
+        cases.push(json!({
+            "reason": ReasonJson::new(&b.reason),
+            "provenance": b.spans.iter().map(SpanJson::new).collect::<Vec<_>>(),
+        }));
+    }
+    let expected: Vec<Value> = serde_json::from_str(include_str!("routing_reasons.json")).unwrap();
+    assert_eq!(cases, expected);
+}
+
 fn access(b: &mut TwinBuilder, blocked: bool) {
     let profile = vyos::profile();
     b.add(Layer3HandOff {

@@ -64,6 +64,8 @@ The Trace form uses [connection defaults](/RSIM/rsim/cli/#query-flags-and-semant
 
 An `exit` marks the handoff interface. Open the exit step to see the delivery boundary. Delivery beyond that interface is unverified.
 
+For an unknown outcome, open the deciding step to inspect its code, reason and available source lines. A `routing_budget` code identifies [a calculation limit](/RSIM/rsim/assumptions/). Check the other paths for decisions that the limit did not affect.
+
 ## Tabs
 
 | Tab | Content |
@@ -73,6 +75,8 @@ An `exit` marks the handoff interface. Open the exit step to see the delivery bo
 | Tables | Filter rows, export CSV or Parquet and press `/` to search across tables. |
 | Claims | Run a claim and open an evidence row to inspect the source lines. |
 | Changes | Compare rows, queries and claims with the previous snapshot. |
+
+Topology lists incomplete reads on the map or the selected device. A row count shows how much the client received. If a request fails, the message identifies the missing data. Select the device again to retry its details.
 
 When a set query lists Forwarding groups, select a group and press Enter to open Group paths. Select a path and press Enter to inspect its hops. Press Esc to return to the paths and Esc again to return to the group list.
 

@@ -2,7 +2,7 @@
 // rows, one page at a time.
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { allRows, tableRows } from "../api/client";
+import { allRows, rowPages } from "../api/client";
 import {
   type EndpointRow,
   type EntryOption,
@@ -32,28 +32,42 @@ export interface Options<T> {
   pages: number;
 }
 
+/** Continue the matching prefix through server page limits. */
+export async function pickerRows(twin: string, table: string, params: Record<string, string>, signal: AbortSignal) {
+  const limit = Number(params.limit);
+  const rows: unknown[][] = [];
+  const query = { ...params, limit: String(Math.min(1000, limit)) };
+  for await (const { page, restart } of rowPages(twin, table, query, signal)) {
+    if (restart) rows.length = 0;
+    rows.push(...page.rows.slice(0, limit - rows.length));
+    if (rows.length === limit || !page.next_cursor) return { ...page, rows };
+  }
+  throw new Error("Missing picker rows.");
+}
+
 /**
  * The endpoints of a twin that match a text: at most `limit` rows by a name
  * prefix and as many by an address prefix, then each place of the matches
  * from the attachment records.
  */
-async function findEndpoints(twin: string, q: string, pages: number): Promise<Options<Suggestion>> {
+async function findEndpoints(twin: string, q: string, pages: number, signal: AbortSignal): Promise<Options<Suggestion>> {
   const limit = pickerLimit(pages);
   const n = String(limit);
   const [byName, byAddress] = await Promise.all([
-    tableRows(twin, "endpoints", { "endpoint.prefix": q, limit: n }),
-    tableRows(twin, "endpoints", { "addresses.prefix": q, limit: n }),
+    pickerRows(twin, "endpoints", { "endpoint.prefix": q, limit: n }, signal),
+    pickerRows(twin, "endpoints", { "addresses.prefix": q, limit: n }, signal),
   ]);
+  if (byName.twin?.id !== byAddress.twin?.id) throw new Error("The endpoint lists belong to different snapshots.");
   const rows: EndpointRow[] = endpointRows([...recordsOf(byName), ...recordsOf(byAddress)]);
   const found = matchEndpoints(rows, q, Number.POSITIVE_INFINITY);
   const more = hasMore(byName, limit) || hasMore(byAddress, limit);
   if (found.length === 0) return { list: found, more, pages };
   try {
-    const att = await allRows(twin, "attachments", {
+    const att = await allRows(byName.twin?.id ?? twin, "attachments", {
       host: found.map((s) => s.name).join(","),
       columns: "host,device,interface",
       sort: "host,device,interface",
-    });
+    }, signal);
     const places = placesByHost(recordsOf(att));
     return { list: found.map((s) => ({ ...s, places: places.get(s.name) ?? [] })), more, pages };
   } catch {
@@ -66,29 +80,32 @@ async function findEndpoints(twin: string, q: string, pages: number): Promise<Op
  * them. A text that changes before its answer arrives drops that answer.
  */
 export function useEndpoints(twin: string, value: string, active: boolean, pages = 1): Options<Suggestion> {
-  const [out, setOut] = useState<Options<Suggestion>>({ list: [], more: false, pages: 0 });
+  const key = JSON.stringify([twin, value, active]);
+  const [out, setOut] = useState<Options<Suggestion> & { key: string }>({ key, list: [], more: false, pages: 0 });
   useEffect(() => {
     const q = pickerQuery(value);
     if (!active || !twin || q === null) {
-      setOut({ list: [], more: false, pages: 0 });
+      setOut({ key, list: [], more: false, pages: 0 });
       return;
     }
+    const controller = new AbortController();
     let live = true;
     const timer = setTimeout(() => {
-      findEndpoints(twin, q, pages)
+      findEndpoints(twin, q, pages, controller.signal)
         .then((s) => {
-          if (live) setOut(s);
+          if (live) setOut({ key, ...s });
         })
         .catch(() => {
-          if (live) setOut({ list: [], more: false, pages });
+          if (live) setOut({ key, list: [], more: false, pages });
         });
     }, PICKER_WAIT_MS);
     return () => {
+      controller.abort();
       live = false;
       clearTimeout(timer);
     };
   }, [twin, value, active, pages]);
-  return out;
+  return key === out.key ? out : { list: [], more: false, pages: 0 };
 }
 
 /**
@@ -112,7 +129,7 @@ export function useAsk(count: number, onAsk: () => void): void {
  */
 export function useEntryList(twin: string, value: string, active: boolean, found: string | null, pages = 1): Options<EntryOption> {
   const stage = ingressStage(value);
-  const key = `${twin} ${stage.stage === "device" ? "device" : `interface ${stage.device}`}`;
+  const key = JSON.stringify([twin, value, active]);
   const limit = pickerLimit(pages);
   const [rows, setRows] = useState<{ key: string; records: Record<string, unknown>[]; more: boolean; pages: number }>({
     key: "",
@@ -122,11 +139,13 @@ export function useEntryList(twin: string, value: string, active: boolean, found
   });
   useEffect(() => {
     if (!active || !twin) return;
+    const controller = new AbortController();
     let live = true;
     const reqs = ingressRequests(ingressStage(value), limit);
     const timer = setTimeout(() => {
-      Promise.all(reqs.map((r) => tableRows(twin, r.table, r.params)))
+      Promise.all(reqs.map((r) => pickerRows(twin, r.table, r.params, controller.signal)))
         .then((ts) => {
+          if (ts.some(t => t.twin?.id !== ts[0]?.twin?.id)) throw new Error("The interface lists belong to different snapshots.");
           if (live) setRows({ key, records: ts.flatMap(recordsOf), more: ts.some((t) => hasMore(t, limit)), pages });
         })
         .catch(() => {
@@ -134,6 +153,7 @@ export function useEntryList(twin: string, value: string, active: boolean, found
         });
     }, PICKER_WAIT_MS);
     return () => {
+      controller.abort();
       live = false;
       clearTimeout(timer);
     };

@@ -31,6 +31,7 @@ import type {
   UserIn,
 } from "./types";
 import type { components } from "./schema";
+import { type CompactTrace, expandTrace } from "./compact";
 
 type TopologyOut = components["schemas"]["TopologyOut"];
 type PathBrief = components["schemas"]["PathBriefOut"];
@@ -176,8 +177,8 @@ export function busyWait(attempt: number, retryAfter: number | null, random: num
  * 503 `too_many_queries` is sent again up to `BUSY_RETRIES` times after
  * `busyWait`; the server refuses it before its handler runs, so a retry of
  * a write is safe. A replaced snapshot calls the handler of `onReplaced`,
- * and the request is sent again on the newest run when `onNewestRun` gives
- * a path.
+ * and only the snapshot metadata request follows the live alias. A view
+ * that combines multiple reads owns the retry for the whole operation.
  */
 async function send(path: string, init: RequestInit = {}, expect401 = false): Promise<Response> {
   let r = await fetch(path, { credentials: "same-origin", ...init });
@@ -189,14 +190,17 @@ async function send(path: string, init: RequestInit = {}, expect401 = false): Pr
     r = await fetch(path, { credentials: "same-origin", ...init });
     p = null;
   }
+  init.signal?.throwIfAborted();
   if (r.ok) return r;
   if (r.status === 401 && !expect401) unauthorized?.();
   p ??= await problem(r);
+  init.signal?.throwIfAborted();
   if (p.code !== "snapshot_replaced") throw p;
   const requested = /^\/v1\/twins\/([^/?]+)/.exec(path)?.[1] ?? "";
   const replaced = REPLACED_RE.exec(p.detail)?.[1];
   const against = new URLSearchParams(path.split("?")[1]).get("against");
   replacedRun?.(!requested.includes("~") && against === replaced ? against : requested);
+  if (path !== `/v1/twins/${requested}`) throw p;
   const again = onNewestRun(path, replaced) ?? onNewestRun(path);
   if (again === null) throw p;
   return send(again, init, expect401);
@@ -204,9 +208,11 @@ async function send(path: string, init: RequestInit = {}, expect401 = false): Pr
 
 const JSON_HEADERS = { "content-type": "application/json", accept: "application/json" };
 
-async function getJson<T>(path: string): Promise<T> {
-  const r = await send(path, { headers: { accept: "application/json" } });
-  return (await r.json()) as T;
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await send(path, { headers: { accept: "application/json" }, signal });
+  const result = await r.json();
+  signal?.throwIfAborted();
+  return result as T;
 }
 
 /** Sends a JSON body and reads the JSON answer. */
@@ -424,6 +430,7 @@ export function serverTiming(header: string | null): ServerTiming {
 }
 
 export interface QueryResult {
+  comparison?: QueryDiffOut;
   out: PathAnswer | SetAnswer;
   timing: ServerTiming;
 }
@@ -436,40 +443,53 @@ export interface TraceResult extends QueryResult {
 }
 
 /** Reuse only the displayed trace of this exact snapshot and ordered scenario. */
-export async function queryForMap(twin: string, qid: string, down: readonly string[], current?: TraceResult | null) {
+export async function queryForMap(
+  twin: string,
+  qid: string,
+  down: readonly string[],
+  current?: TraceResult | null,
+  against?: string | null,
+  signal?: AbortSignal,
+) {
   const start = performance.now();
   const same = current && twin !== "store" && current.twin === twin && current.qid === qid &&
     (down.length ? current.out.twin.base : current.out.twin.id) === twin &&
     down.length === current.down.length && down.every((d, i) => d === current.down[i]);
-  const result = same ? current : await getQuery(twin, qid, down, true);
+  const result = same ? current : await getQuery(twin, qid, down, true, against, signal);
   const resolved = down.length ? result.out.twin.base : result.out.twin.id;
   // A full answer without the drawing still has a separate drawing resource.
-  const drawing = result.out.drawing ?? await getPathDrawing(resolved, qid, down);
+  const drawing = result.out.drawing ?? await getPathDrawing(resolved, qid, down, signal);
   if (drawing.twin.id !== result.out.twin.id) throw new Error("The path drawing belongs to another snapshot.");
   const trace = same && current.out.drawing ? current : {
-    twin: resolved, qid, down: [...down], ms: performance.now() - start, timing: result.timing, out: { ...result.out, drawing },
+    ...result, twin: resolved, qid, down: [...down], ms: performance.now() - start, out: { ...result.out, drawing },
   };
   return { trace, drawing };
 }
 
-function fullParams(drawing: boolean) {
-  const q = new URLSearchParams({ form: "full" });
+function fullParams(twin: string, drawing: boolean, against?: string | null) {
+  const q = new URLSearchParams({ form: "full", compact: "true" });
+  if (against && against !== "store" && twin !== "store") q.set("against", against);
   if (drawing) q.set("drawing", "true");
   return q;
 }
 
-async function readAnswer(r: Response): Promise<QueryResult> {
-  const out = (await r.json()) as PathAnswer | SetAnswer;
-  return { out, timing: serverTiming(r.headers.get("server-timing")) };
+async function readAnswer(r: Response, twin: string, down: readonly string[]): Promise<QueryResult> {
+  const data = (await r.json()) as CompactTrace | ((PathAnswer | SetAnswer) & { comparison?: QueryDiffOut });
+  if (data.kind === "compact_trace" && !("trace" in data)) throw new Error("Missing compact trace dictionary.");
+  const out = "trace" in data ? expandTrace(data) : data;
+  if (out.twin && twin !== "store" && (down.length ? out.twin.base : out.twin.id) !== twin) {
+    throw new Error("The trace belongs to another snapshot.");
+  }
+  return { out, comparison: data.comparison, timing: serverTiming(r.headers.get("server-timing")) };
 }
 
 /** Use the GET that follows the 303, including its timing and resolved snapshot. */
-export async function runQuery(twin: string, body: Record<string, unknown>, drawing: boolean, down: readonly string[] = []) {
-  const made = await postQuery(twin, body, down, fullParams(drawing));
+export async function runQuery(twin: string, body: Record<string, unknown>, drawing: boolean, down: readonly string[] = [], against?: string | null) {
+  const made = await postQuery(twin, body, down, fullParams(twin, drawing, against));
   // A redirect without a form returns only the summary.
   const result = made.url.searchParams.get("form") === "full"
-    ? await readAnswer(made.response)
-    : await getQuery(made.twin, made.qid, down, drawing);
+    ? await readAnswer(made.response, made.twin, down)
+    : await getQuery(made.twin, made.qid, down, drawing, against);
   return { twin: made.twin, qid: made.qid, ...result };
 }
 
@@ -479,13 +499,17 @@ export async function getQuery(
   qid: string,
   down: readonly string[] = [],
   drawing = false,
+  against?: string | null,
+  signal?: AbortSignal,
 ): Promise<QueryResult> {
-  const q = fullParams(drawing);
+  const q = fullParams(twin, drawing, against);
   for (const d of down) q.append("down", d);
   const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?${q.toString()}`, {
-    headers: { accept: "application/json" },
+    headers: { accept: "application/json" }, signal,
   });
-  return readAnswer(r);
+  const result = await readAnswer(r, twin, down);
+  signal?.throwIfAborted();
+  return result;
 }
 
 /** The URL of the resource of one trace step. */
@@ -512,8 +536,16 @@ export function sourceUrl(twin: string, span: Span): string {
 }
 
 /** The masked source lines of a span of a twin. */
-export async function getSourceLines(twin: string, span: Span): Promise<SourceText> {
-  const body = await getJson<{ source: SourceText }>(sourceUrl(twin, span));
+function servedTwin(twin: string, body: { twin?: Twin }): string {
+  const id = body.twin?.id;
+  if (id && twin !== "store" && id !== twin) throw new Error("The evidence belongs to another snapshot.");
+  return id ?? twin;
+}
+
+export async function getSourceLines(twin: string, span: Span, signal?: AbortSignal): Promise<SourceText> {
+  const body = await getJson<components["schemas"]["SourceLinesOut"]>(sourceUrl(twin, span), signal);
+  servedTwin(twin, body);
+  if (body.source.file && body.source.file !== span.file) throw new Error("The evidence belongs to another source.");
   return body.source;
 }
 
@@ -521,16 +553,21 @@ export async function getSourceLines(twin: string, span: Span): Promise<SourceTe
 export const CONFIG_PAGE = 2000;
 
 /** The config sections of a device of a twin. */
-export async function listConfigSections(twin: string, device: string): Promise<ConfigSection[]> {
+export async function configSections(twin: string, device: string, signal?: AbortSignal) {
   const q = new URLSearchParams({ device });
-  const body = await getJson<{ sections: ConfigSection[] }>(`/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`);
-  return body.sections;
+  const body = await getJson<{ twin?: Twin; sections: ConfigSection[] }>(`/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`, signal);
+  return { twin: servedTwin(twin, body), sections: body.sections };
+}
+
+export async function listConfigSections(twin: string, device: string): Promise<ConfigSection[]> {
+  return (await configSections(twin, device)).sections;
 }
 
 /** The lines of a config section of a device from the line `first`, at most `CONFIG_PAGE` lines, with the secrets in clear. */
-export async function getConfigText(twin: string, device: string, section: string, first: number): Promise<ConfigText> {
+export async function getConfigText(twin: string, device: string, section: string, first: number, signal?: AbortSignal): Promise<ConfigText> {
   const q = new URLSearchParams({ device, section, lines: `${first}-${first + CONFIG_PAGE - 1}` });
-  const body = await getJson<{ config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`);
+  const body = await getJson<{ twin?: Twin; config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`, signal);
+  servedTwin(twin, body);
   return body.config;
 }
 
@@ -540,40 +577,40 @@ export async function getCatalog(): Promise<TablesOut> {
 }
 
 /** The answer of a table request, by its path and query below the origin. */
-export async function getTable<T>(path: string): Promise<T> {
-  return getJson(path);
+export async function getTable<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return getJson(path, signal);
 }
 
 /** One page of the coverage report of a twin. */
-export async function getCoverage(twin: string, limit: number, cursor: string | null): Promise<TableOut> {
+export async function getCoverage(twin: string, limit: number, cursor: string | null, signal?: AbortSignal): Promise<TableOut> {
   const q = new URLSearchParams({ limit: String(limit) });
   if (cursor) q.set("cursor", cursor);
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/coverage?${q.toString()}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/coverage?${q.toString()}`, signal);
 }
 
 /** One page of the unhandled paths of one device, from the table coverage. */
-export async function getUnhandled(twin: string, device: string, limit: number, cursor: string | null): Promise<TableOut> {
+export async function getUnhandled(twin: string, device: string, limit: number, cursor: string | null, signal?: AbortSignal): Promise<TableOut> {
   const q = new URLSearchParams({ device, limit: String(limit) });
   if (cursor) q.set("cursor", cursor);
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/coverage/rows?${q.toString()}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/coverage/rows?${q.toString()}`, signal);
 }
 
 /** One page of rows of a table, with the filters, columns and limit as query parameters. */
-export async function tableRows(twin: string, table: string, params: Record<string, string>): Promise<TableOut> {
+export async function tableRows(twin: string, table: string, params: Record<string, string>, signal?: AbortSignal): Promise<TableOut> {
   const q = new URLSearchParams(params).toString();
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(table)}/rows?${q}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(table)}/rows?${q}`, signal);
 }
 
 /** The distinct values of columns of a table with their counts, with the filters as query parameters. */
-export async function tableUnique(twin: string, table: string, params: Record<string, string>): Promise<UniqueOut> {
+export async function tableUnique(twin: string, table: string, params: Record<string, string>, signal?: AbortSignal): Promise<UniqueOut> {
   const q = new URLSearchParams(params).toString();
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(table)}/unique?${q}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(table)}/unique?${q}`, signal);
 }
 
 /** The topology of a twin, with the parameters `layer`, `device`, `around` and `hops`. */
-export async function getTopology(twin: string, params: Record<string, string> | URLSearchParams): Promise<TopologyOut> {
+export async function getTopology(twin: string, params: Record<string, string> | URLSearchParams, signal?: AbortSignal): Promise<TopologyOut> {
   const q = new URLSearchParams(params).toString();
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/topology${q ? `?${q}` : ""}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/topology${q ? `?${q}` : ""}`, signal);
 }
 
 /** The URL of the topology of a twin in a file form, with the parameter `format`. */
@@ -582,11 +619,11 @@ export function topologyFileUrl(twin: string, params: Record<string, string>): s
 }
 
 /** The drawing of the paths of a query answer. */
-export async function getPathDrawing(twin: string, qid: string, down: readonly string[] = []): Promise<TopologyOut> {
+export async function getPathDrawing(twin: string, qid: string, down: readonly string[] = [], signal?: AbortSignal): Promise<TopologyOut> {
   const q = new URLSearchParams();
   for (const d of down) q.append("down", d);
   const qs = q.toString();
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/topology${qs ? `?${qs}` : ""}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/topology${qs ? `?${qs}` : ""}`, signal);
 }
 
 /** The brief form `steps` of a query answer: the branches with their steps and verdicts. */
@@ -597,8 +634,8 @@ export async function getQuerySteps(twin: string, qid: string, down: readonly st
 }
 
 /** The whole inventory as stored. */
-export async function getInventory(): Promise<Inventory> {
-  return getJson("/v1/inventory");
+export async function getInventory(signal?: AbortSignal): Promise<Inventory> {
+  return getJson("/v1/inventory", signal);
 }
 
 /** The devices of the inventory with the settings of their groups resolved. */
@@ -701,20 +738,55 @@ export async function ignoreDevice(name: string): Promise<number> {
 
 export const stopIgnoringDevice = (name: string) => del(`/v1/inventory/ignored-devices/${encodeURIComponent(name)}`);
 
-/** All rows of a table of a twin with the filter parameters `params`, page after page. */
-export async function allRows(twin: string, table: string, filter: Record<string, string> = {}): Promise<{ columns: string[]; rows: unknown[][] }> {
+/** Each cursor belongs to the identity and schema served on page one. */
+export async function* rowPages(twin: string, table: string, filter: Record<string, string>, signal?: AbortSignal) {
+  const params = { ...filter };
+  delete params["cursor"];
+  for (let attempt = 0; ; attempt++) {
+    let identity = twin;
+    let first: TableOut | undefined;
+    let cursor: string | null = null;
+    const visited = new Set<string>();
+    try {
+      do {
+        signal?.throwIfAborted();
+        const page = await tableRows(identity, table, cursor ? { ...params, cursor } : params, signal);
+        const served = page.twin?.id;
+        if ((first || page.next_cursor) && (!served || served === "store")) throw new Error("Missing snapshot identity for the next page.");
+        if (served && identity !== "store" && served !== identity) {
+          throw new ApiProblem(410, "snapshot_replaced", "The table belongs to another snapshot.");
+        }
+        if (first && (page.total !== first.total || page.columns.length !== first.columns.length ||
+          page.columns.some((column, i) => column !== first!.columns[i]))) {
+          throw new Error("The table changed during the read.");
+        }
+        if (served) identity = served;
+        const restart = !first;
+        first ??= page;
+        cursor = page.next_cursor ?? null;
+        if (cursor && visited.has(cursor)) throw new Error("The table repeated a cursor.");
+        if (cursor) visited.add(cursor);
+        yield { page, restart };
+      } while (cursor);
+      return;
+    } catch (e) {
+      if (attempt || twin !== "store" || "against" in filter || !(e instanceof ApiProblem && e.code === "snapshot_replaced")) throw e;
+    }
+  }
+}
+
+/** A live read can restart once. Its new first page replaces every prior row. */
+export async function allRows(twin: string, table: string, filter: Record<string, string> = {}, signal?: AbortSignal) {
   const rows: unknown[][] = [];
   let columns: string[] = [];
-  let cursor: string | null = null;
-  do {
-    const params: Record<string, string> = { ...filter, limit: "1000" };
-    if (cursor) params["cursor"] = cursor;
-    const page = await tableRows(twin, table, params);
+  let served = twin;
+  for await (const { page, restart } of rowPages(twin, table, { ...filter, limit: "1000" }, signal)) {
+    if (restart) rows.length = 0;
     columns = page.columns;
+    served = page.twin?.id ?? twin;
     rows.push(...page.rows);
-    cursor = page.next_cursor ?? null;
-  } while (cursor);
-  return { columns, rows };
+  }
+  return { columns, rows, twin: served };
 }
 
 /** The named scenarios of the server. */
@@ -856,22 +928,43 @@ export async function promoteDraft(id: string, name: string): Promise<ScenarioOu
 }
 
 /** The guardrail suites configured on the server. */
-export async function listSuites(): Promise<SuitesOut> {
-  return getJson("/v1/suites");
+export async function listSuites(signal?: AbortSignal): Promise<SuitesOut> {
+  return getJson("/v1/suites", signal);
 }
 
 /** The impact report of `twin` compared against `against` (or its base snapshot). */
 export async function getImpact(
   twin: string,
-  opts: { against?: string | null; suites?: readonly string[]; limit?: number; down?: readonly string[] } = {},
+  opts: { against?: string | null; suites?: readonly string[]; limit?: number; down?: readonly string[]; signal?: AbortSignal } = {},
 ): Promise<ImpactOut> {
   const q = new URLSearchParams();
   if (opts.against) q.set("against", opts.against);
-  if (opts.suites && opts.suites.length > 0) q.set("suite", opts.suites.join(","));
+  if (opts.suites) {
+    if (!opts.suites.length || opts.suites.some(name => !name.trim() || name.includes(","))) {
+      throw new Error("Select the suites to evaluate.");
+    }
+    q.set("suite", opts.suites.join(","));
+  }
   if (opts.limit !== undefined) q.set("limit", String(opts.limit));
   for (const d of opts.down ?? []) q.append("down", d);
   const qs = q.toString();
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/impact${qs ? `?${qs}` : ""}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/impact${qs ? `?${qs}` : ""}`, opts.signal);
+}
+
+/** Never combine two interactions with different revisions, layer order or base snapshots. */
+export async function traceComparison(
+  result: Pick<TraceResult, "out" | "qid" | "twin" | "comparison"> & { down?: readonly string[] },
+  base: string,
+  signal?: AbortSignal,
+): Promise<QueryDiffOut> {
+  const { twin, qid, down = [], comparison } = result;
+  const actual = result.out.twin;
+  const matches = (d: QueryDiffOut) => d.qid === qid && d.twin.id === actual.id && d.against.id === base;
+  if (comparison && twin !== "store" && base !== "store" &&
+      (down.length ? actual.base : actual.id) === twin && matches(comparison)) return comparison;
+  const response = await getQueryDiff(twin, qid, base, down, signal);
+  if (!matches(response)) throw new Error("The comparison belongs to another query or snapshot.");
+  return response;
 }
 
 /** The difference of a query answer between `twin` and `against`. */
@@ -880,10 +973,11 @@ export async function getQueryDiff(
   qid: string,
   against: string,
   down: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<QueryDiffOut> {
   const q = new URLSearchParams({ against });
   for (const d of down) q.append("down", d);
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/diff?${q.toString()}`);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/diff?${q.toString()}`, signal);
 }
 
 /** The difference of a table between `twin` and `against`. */

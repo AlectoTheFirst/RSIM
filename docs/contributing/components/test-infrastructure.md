@@ -47,7 +47,7 @@ Keep the `TempDir` returned by [`fixture_store::temporary`](../../../crates/rsim
 
 ## Compare full and incremental builds
 
-Use [`delta::assemble_scenario`](../../../crates/rsim-test-support/src/delta.rs) to compare builds with identical inputs, sessions, hashes and ordered layers. On success, `held_scenario` returns the full estate and an optional reuse report from the build on a held base. If the snapshot twin fails to build, only the full result is available. Require `Some` for the report when a successful scenario test depends on a comparison.
+Use [`delta::assemble_scenario`](../../../crates/rsim-test-support/src/delta.rs) to compare builds with identical inputs, sessions, hashes and ordered layers. On success, `held_scenario` returns the full estate and a reuse report from the build on a held base, even when no object was reused. Test an expected snapshot failure directly with the snapshot builder.
 
 Check matching errors or equivalent estates. A full build reuses nothing. The incremental build reuses parsed inputs for unchanged VyOS, NX-OS, IOS-XR and IOS-XE configurations. Exclude devices with a `config not JSON` diagnostic. An inverse edit that restores the source restores eligibility. Reusing a summary or lowered device requires reusing its parsed input.
 

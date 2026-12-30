@@ -1,5 +1,7 @@
 """Check skill discovery and run the documented requests on isolated demo stores."""
 
+import copy
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -121,11 +123,30 @@ class Demo(unittest.TestCase):
         baseline, failure = requests("change-assessment")
         self.assertEqual(failure, {**baseline, "down": ["fra-wan2:TenGigE0/0/0/0"]})
         before, after = self.query("demos/enterprise", [("path_query", baseline), ("path_query", failure)])
+        self.check_wan(before, after)
+        with self.assertRaises(AssertionError):
+            self.check_wan(before, before)
+
+    def check_wan(self, before, after):
         for response in (before, after):
             self.check_path(response["answer"], "deliver")
-        for branch in after["answer"]["branches"]:
-            devices = {step["device"] for step in branch["steps"]}
-            self.assertTrue({"fra-wan1", "par-wan1"} <= devices)
+        for response, surviving in ((before, {1, 2}), (after, {1})):
+            for branch in response["answer"]["branches"]:
+                functions = {s["function"] for s in branch["steps"]}
+                self.assertIn("par-wan1/out/TenGigE0/0/0/0", functions)
+                self.assertIn("fra-wan1/in/TenGigE0/0/0/0", functions)
+                self.assertFalse(any("wan2/" in f and f.endswith("/0/0/0") for f in functions))
+            paths = set()
+            for reply in response["answer"]["replies"]:
+                for branch in reply["answer"]["branches"]:
+                    functions = {s["function"] for s in branch["steps"]}
+                    for n in (1, 2):
+                        outgoing = f"fra-wan{n}/out/TenGigE0/0/0/0" in functions
+                        incoming = f"par-wan{n}/in/TenGigE0/0/0/0" in functions
+                        self.assertEqual(outgoing, incoming)
+                        if outgoing:
+                            paths.add(n)
+            self.assertEqual(paths, surviving)
 
     def test_database_reply(self):
         path, subnet = requests("reachability")
@@ -134,9 +155,46 @@ class Demo(unittest.TestCase):
             ("list_devices", devices), ("path_query", path), ("set_query", subnet)
         ])
         self.assertTrue(inventory["devices"])
+        self.check_database(flow, group)
+        wrong_rule = copy.deepcopy(flow)
+        steps = wrong_rule["answer"]["replies"][0]["answer"]["branches"][0]["steps"]
+        steps[0]["reason"]["detail"] = steps[-1]["reason"]["detail"]
+        steps[-1]["reason"]["detail"] = "rule PROD-IN/60, line 1"
+        with self.assertRaises(AssertionError):
+            self.check_database(wrong_rule, group)
+        wrong_partition = copy.deepcopy(group)
+        parts = wrong_partition["answer"]["summary"]
+        delivered = next(p for p in parts if p["result"]["verdict"]["kind"] == "deliver")
+        delivered["packets"]["members"][0]["original"]["source.ip"] = {"in": ["10.32.10.13/32"]}
+        with self.assertRaises(AssertionError):
+            self.check_database(flow, wrong_partition)
+
+    def check_database(self, flow, group):
         self.check_path(flow["answer"], "drop")
-        self.assertIn("PROD-IN/50", json.dumps(flow["answer"]["replies"]))
+        for reply in flow["answer"]["replies"]:
+            for branch in reply["answer"]["branches"]:
+                step = branch["steps"][-1]
+                self.assertEqual(step["outcome"], "drop")
+                self.assertIn("/acl-in/", step["function"])
+                self.assertEqual(step["reason"]["code"], "denied")
+                self.assertRegex(step["reason"]["detail"], r"rule PROD-IN/50, line [1-9]\d*")
         self.assertTrue(group["answer"]["branches"])
+        decisions = {}
+        for region in group["answer"]["summary"]:
+            verdict = region["result"]["verdict"]
+            if verdict["kind"] == "unknown":
+                self.assertEqual(verdict["reason"]["code"], "ambiguous_owner")
+            for member in region["packets"]["members"]:
+                original = member["original"]
+                self.assertEqual(original["destination.ip"], {"known": "10.16.30.11"})
+                self.assertEqual(original["destination.port"], {"known": 5432})
+                for prefix in original["source.ip"]["in"]:
+                    for address in ipaddress.ip_network(prefix):
+                        self.assertNotIn(address, decisions)
+                        decisions[address] = verdict["kind"]
+        expected = {a: "deliver" if str(a) in {"10.32.10.11", "10.32.10.12"} else "unknown"
+                    for a in ipaddress.ip_network("10.32.10.0/24")}
+        self.assertEqual(decisions, expected)
 
 
 if __name__ == "__main__":

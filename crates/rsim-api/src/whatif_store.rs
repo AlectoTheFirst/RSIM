@@ -1,6 +1,6 @@
 //! The named scenarios and the guardrail suites in the inventory database.
-//! Each store has a connection of its own. A scenario write holds that
-//! connection for the time of the build of its twin.
+//! Capture a revision, release the connection during model validation,
+//! then recheck the revision and the actor in a short transaction.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,14 +9,15 @@ use std::time::Duration;
 use rsim_cli::scenarios::{Change, File, ScenarioStore, Stored};
 use rsim_cli::suites::{self, SuiteStore};
 use rsim_contract::error::{ErrorCode, QueryError};
-use rsim_contract::scenario::{ScenarioMeta, ScenarioOrigin, is_scenario_name};
+use rsim_contract::scenario::{
+    MAX_DRAFTS, ScenarioBrief, ScenarioMeta, ScenarioOrigin, is_draft_name, is_scenario_name,
+};
 use rsim_contract::suite::SuiteFile;
-use rsim_inventory::{Db, Error, NewScenario, ScenarioRow, ScenarioWrite};
+use rsim_inventory::{
+    Db, Error, NewScenario, Publication, ScenarioPublication, ScenarioRow, ScenarioWrite,
+};
 
 use crate::inventory::{CallLimit, DB_CALL_LIMIT};
-
-/// The origins of the shared scenarios.
-const SHARED: &[&str] = &["workspace", "github_branch", "github_pr"];
 
 fn store_error(code: ErrorCode) -> impl Fn(Error) -> QueryError {
     move |e| match e {
@@ -89,6 +90,7 @@ pub struct PgScenarioStore {
     db: Arc<Db>,
     rt: tokio::runtime::Handle,
     scope: Scope,
+    access: Option<(i64, Option<i64>)>,
     limit: CallLimit,
 }
 
@@ -99,6 +101,7 @@ impl PgScenarioStore {
             db: Arc::new(db.reopen()),
             rt,
             scope: Scope::Shared,
+            access: None,
             limit: CallLimit::new(DB_CALL_LIMIT),
         }
     }
@@ -132,10 +135,10 @@ impl PgScenarioStore {
         (&self.db, &self.rt)
     }
 
-    fn visible(&self, r: &ScenarioRow) -> bool {
+    fn owner(&self) -> Option<i64> {
         match self.scope {
-            Scope::Shared => r.origin != "draft",
-            Scope::Drafts(user) => r.origin == "draft" && r.owner_user_id == Some(user),
+            Scope::Shared => None,
+            Scope::Drafts(user) => Some(user),
         }
     }
 
@@ -144,9 +147,9 @@ impl PgScenarioStore {
             return Ok(None);
         }
         let row = self
-            .call(self.db.get_scenario(name))
+            .call(self.db.scenario_for(name, self.owner()))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
-        Ok(row.filter(|r| self.visible(r)))
+        Ok(row)
     }
 }
 
@@ -155,19 +158,37 @@ fn unknown(name: &str) -> QueryError {
 }
 
 impl ScenarioStore for PgScenarioStore {
+    fn drafts_only(&self) -> bool {
+        self.owner().is_some()
+    }
+
+    fn for_user(&self, user: i64, token: Option<i64>) -> Option<Arc<dyn ScenarioStore>> {
+        Some(Arc::new(Self {
+            access: Some((user, token)),
+            ..self.clone()
+        }))
+    }
+
     fn names(&self) -> Result<Vec<String>, QueryError> {
-        let origins = match self.scope {
-            Scope::Shared => SHARED,
-            Scope::Drafts(_) => &["draft"],
-        };
-        let rows = self
-            .call(self.db.list_scenarios(origins))
+        self.call(self.db.scenario_heads(self.owner()))
+            .map_err(store_error(ErrorCode::UnknownScenario))
+            .map(|heads| heads.into_iter().map(|(r, _)| r.name).collect())
+    }
+
+    fn summaries(&self) -> Result<Vec<ScenarioBrief>, QueryError> {
+        let heads = self
+            .call(self.db.scenario_heads(self.owner()))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
-        Ok(rows
+        heads
             .into_iter()
-            .filter(|r| self.visible(r))
-            .map(|r| r.name)
-            .collect())
+            .map(|(row, n)| {
+                let stored = stored(row)?;
+                let mut brief = rsim_cli::scenarios::brief(&stored.file)?;
+                brief.meta = stored.meta;
+                brief.revision = format!("r{n}");
+                Ok(brief)
+            })
+            .collect()
     }
 
     fn read(&self, name: &str) -> Result<Stored, QueryError> {
@@ -175,15 +196,26 @@ impl ScenarioStore for PgScenarioStore {
     }
 
     fn update(&self, name: &str, author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
-        if !is_scenario_name(name) {
+        self.publish(name, name, author, change).map(drop)
+    }
+
+    fn publish(
+        &self,
+        from: &str,
+        to: &str,
+        author: &str,
+        change: &mut Change<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        if !is_scenario_name(from)
+            || !is_scenario_name(to)
+            || (from != to && (self.drafts_only() || is_draft_name(to)))
+        {
             return Err(QueryError::new(
                 ErrorCode::InvalidQuery,
-                format!(
-                    "{name:?} is not a scenario name: 1 to 63 lower-case letters, digits and '-'"
-                ),
+                format!("invalid scenario name {to:?}"),
             ));
         }
-        let new = match self.scope {
+        let scope = match self.scope {
             Scope::Shared => NewScenario::workspace(),
             Scope::Drafts(user) => NewScenario {
                 origin: "draft".into(),
@@ -191,46 +223,91 @@ impl ScenarioStore for PgScenarioStore {
                 owner_session: None,
             },
         };
-        let mut write = |row: Option<ScenarioRow>| {
-            let old = match row {
-                Some(r) if !self.visible(&r) => {
-                    return Err(QueryError::new(
-                        ErrorCode::ScenarioExists,
-                        format!("the scenario {name} exists"),
-                    ));
-                }
-                Some(r) => Some(stored(r)?.file),
-                None => None,
-            };
-            change(old)?.as_ref().map(write_of).transpose()
+        let previous = self
+            .call(self.db.scenario_snapshot(from))
+            .map_err(store_error(ErrorCode::UnknownScenario))?;
+        let (old, mut meta) = match &previous.row {
+            Some(row)
+                if row.origin == "draft"
+                    && (!self.drafts_only() || row.owner_user_id != self.owner()) =>
+            {
+                return Err(unknown(from));
+            }
+            Some(row) if self.drafts_only() && row.origin != "draft" => return Err(unknown(from)),
+            Some(row) if row.origin != scope.origin => {
+                return Err(QueryError::new(
+                    ErrorCode::ReadOnlyScenario,
+                    format!("the scenario {from} is read-only"),
+                ));
+            }
+            Some(row) => {
+                let s = stored(row.clone())?;
+                (Some(s.file), s.meta)
+            }
+            None => (
+                None,
+                ScenarioMeta {
+                    origin: if self.drafts_only() {
+                        ScenarioOrigin::Draft
+                    } else {
+                        ScenarioOrigin::Workspace
+                    },
+                    ..Default::default()
+                },
+            ),
         };
-        self.call(self.db.update_scenario(name, author, &new, |row| {
-            self.limit
-                .work(|| write(row).map(|w| (w, ())).map_err(Failed))
-        }))
-        .map_err(|f: Failed| f.0)
+        let Some(file) = change(old)? else {
+            return Ok(meta);
+        };
+        if file.name != to || (previous.row.is_none() && self.drafts_only() != is_draft_name(to)) {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                format!("invalid scenario destination {to}"),
+            ));
+        }
+        file.check()
+            .map_err(|detail| QueryError::new(ErrorCode::InvalidQuery, detail))?;
+        let write = write_of(&file)?;
+        let result = self
+            .call(self.db.publish_scenario(ScenarioPublication {
+                previous: &previous,
+                destination: to,
+                actor: author,
+                access: self.access,
+                scope: &scope,
+                write: &write,
+            }))
+            .map_err(store_error(ErrorCode::UnknownScenario))?;
+        match result {
+            Publication::Published(time) => {
+                meta.updated_at = Some(time);
+                Ok(meta)
+            }
+            Publication::Stale => Err(QueryError::new(
+                ErrorCode::LayerConflict,
+                format!("the scenario {from} changed during validation"),
+            )),
+            Publication::Forbidden => Err(QueryError::new(
+                ErrorCode::Forbidden,
+                "permission changed during validation",
+            )),
+            Publication::DraftLimit => Err(QueryError::new(
+                ErrorCode::DraftLimit,
+                format!("a user has at most {MAX_DRAFTS} drafts"),
+            )),
+        }
     }
 
     fn delete(&self, name: &str, author: &str) -> Result<bool, QueryError> {
-        if self.row(name)?.is_none() {
-            return Ok(false);
-        }
-        self.call(self.db.delete_scenario(name, author))
+        self.call(self.db.delete_scenario_for(name, author, self.owner()))
             .map_err(store_error(ErrorCode::UnknownScenario))
     }
 
     fn rename(&self, from: &str, to: &str, author: &str) -> Result<(), QueryError> {
-        if self.row(from)?.is_none() {
-            return Err(unknown(from));
-        }
-        if self.scope != Scope::Shared || !is_scenario_name(to) {
-            return Err(QueryError::new(
-                ErrorCode::InvalidQuery,
-                format!("{from} cannot take the name {to:?}"),
-            ));
-        }
-        self.call(self.db.rename_scenario(from, to, author))
-            .map_err(store_error(ErrorCode::UnknownScenario))
+        self.publish(from, to, author, &mut |old| {
+            old.ok_or_else(|| unknown(from))?.renamed(to).map(Some)
+        })
+        .map(drop)
     }
 }
 

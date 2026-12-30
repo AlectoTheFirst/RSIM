@@ -214,3 +214,28 @@ fn a_claim_that_the_catalog_does_not_have_gives_an_error() {
         a.error
     );
 }
+
+#[test]
+fn a_refresh_replaces_the_claim_and_ignores_failures_from_the_previous_model() {
+    use rsim_tui::app::{Done, Job};
+    let (mut a, api) = after(false, "claim run path-mtu");
+    let jobs = a.command("claim run path-mtu");
+    let [Job::Json { id, .. }] = jobs.as_slice() else {
+        panic!("expected claim")
+    };
+    assert!(a.claim.as_ref().unwrap().out.is_none());
+    a.newer = Some("builtin.ecmp".to_string());
+    press_run(&mut a, &api, KeyCode::Char('L'));
+    assert_eq!(a.pinned.as_deref(), Some("builtin.ecmp"));
+    let current = a.claim.as_ref().unwrap().out.as_ref().unwrap().result;
+    a.done(Done::Json {
+        id: *id,
+        result: Err(rsim_tui::client::ApiError::Failed("late".into())),
+    });
+    assert_eq!(a.error, None);
+    assert_eq!(
+        a.claim.as_ref().unwrap().out.as_ref().unwrap().result,
+        current
+    );
+    assert_eq!(a.claim_results["path-mtu"], current);
+}

@@ -23,7 +23,7 @@ impl RoundBudget {
             p.mac_ips.retain(|m| !deferred.contains(&m.key.prefix));
         }
         probe.observed.retain(|o| !deferred.contains(&o.key.prefix));
-        let result = Self(self.0.clone())
+        let result = Self(self.0.clone(), None)
             .compute(&probe, igp, options, None)
             .ok()?;
         // Only unicast rows enter the installed table. A leaf may already
@@ -55,18 +55,17 @@ fn plan(
     igp: &dyn IgpView,
     charge: &mut WorkBudget<false>,
 ) -> Option<(BTreeSet<Prefix>, BTreeSet<Prefix>)> {
-    let net = Net::new(input, igp).ok()?;
+    let (net, groups, admitted) = plan_groups(input, igp, charge).ok()?;
+    if admitted.contains(&false) {
+        return None;
+    }
     let mut budget = ClassBudget::default();
     let (lists, checks) = class_matchers(&net, &mut budget)?;
     let fixed = prefix_free_spans(&net);
     let mut classes = BTreeMap::new();
     let mut deferred = BTreeSet::new();
     let mut witnesses = BTreeSet::new();
-    for keys in key_groups(&net) {
-        // Count every original group in order, even a deferred one.
-        if !admit_group(keys.len(), charge) {
-            return None;
-        }
+    for keys in groups {
         if !keys.iter().any(|k| k.family == Family::EvpnMacIp) {
             continue;
         }
@@ -77,11 +76,7 @@ fn plan(
         // Observations select among paths, but originate none. Their
         // peers and next hops must match in the signature.
         // The witness preserves the process, RD and route-target indexes.
-        if sig.host.is_none()
-            || !sig.networks.is_empty()
-            || !sig.igp_routes.is_empty()
-            || !sig.seeds.is_empty()
-        {
+        if !sig.host_only() {
             continue;
         }
         if let Some((prefix, from)) = classes.get(&sig) {

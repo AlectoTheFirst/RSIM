@@ -21,8 +21,15 @@ pub fn assemble_scenario(
     held_scenario(inputs, sessions, hashes, layers).map(|(e, _)| e)
 }
 
-/// [`assemble_scenario`] with the reuse of the build on a held base, or
-/// `None` when the twin of the snapshot does not build.
+fn require_snapshot(snapshot: Estate) -> Twin {
+    snapshot
+        .builder
+        .build()
+        .expect("incremental comparison requires a valid snapshot")
+}
+
+/// A successful comparison always has a reuse report, including zero hits.
+/// Tests for a broken snapshot must exercise the snapshot builder directly.
 #[allow(dead_code)]
 pub fn held_scenario(
     inputs: Vec<Input>,
@@ -32,9 +39,7 @@ pub fn held_scenario(
 ) -> Result<(Estate, Option<Reused>), String> {
     let full = estate::assemble_scenario(inputs.clone(), sessions, hashes, layers);
     let snapshot = estate::assemble_with(inputs.clone(), sessions);
-    let Ok(twin) = snapshot.builder.build() else {
-        return full.map(|e| (e, None));
-    };
+    let twin = require_snapshot(snapshot);
     let base = estate::assemble_base(inputs.clone(), sessions, &twin);
     let on = estate::assemble_scenario_on(&base, &twin, inputs.clone(), sessions, hashes, layers);
     match (full, on) {
@@ -47,7 +52,7 @@ pub fn held_scenario(
             assert_eq!(b.reused.parsed, held_parse(&inputs, layers, &a));
             assert!(b.reused.summaries.is_subset(&b.reused.parsed));
             assert!(b.reused.lowered.is_subset(&b.reused.parsed));
-            same(&a, &b, &twin);
+            same(&a, &b, &twin).expect("both scenario twins must build");
             Ok((a, Some(b.reused)))
         }
         (a, b) => panic!(
@@ -135,10 +140,13 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
     field!(
         coverage,
         unread,
+        unread_sections,
         notes,
         bgp,
+        bgp_coverage,
         facts,
         seen,
+        cable_guard,
         fabric,
         guests,
         mtu,
@@ -148,8 +156,11 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
         links,
         ospf_ports,
         ospf_active,
+        ospf_contradicted,
         bridge_ports,
         channels,
+        member_links,
+        channel_min_links,
         vendors,
         previews,
         source_changes,
@@ -239,6 +250,55 @@ pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
         match (full.reply_for(&a), held.reply_for(&b)) {
             (Some(ReplyResult::Ran(x)), Some(ReplyResult::Ran(y))) => same_path(x, y),
             (x, y) => assert_eq!(x, y),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "incremental comparison requires a valid snapshot")]
+    fn broken_bases_are_not_successful_comparisons() {
+        let mut base = estate::assemble_with(vec![], &BTreeMap::new());
+        base.builder
+            .reject_routing_limit("synthetic resource refusal");
+        require_snapshot(base);
+    }
+
+    #[test]
+    fn zero_hits_still_require_the_held_build() {
+        let (_, report) =
+            held_scenario(vec![], &BTreeMap::new(), &SectionHashes::default(), &[]).unwrap();
+        assert!(report.unwrap().parsed.is_empty());
+    }
+
+    #[test]
+    fn unread_sections_and_channel_thresholds_are_part_of_the_result() {
+        let empty = || estate::assemble_with(vec![], &BTreeMap::new());
+        let twin = empty().builder.build().unwrap();
+        for change in 0..2 {
+            let mut changed = empty();
+            if change == 0 {
+                changed
+                    .unread_sections
+                    .entry("r1".into())
+                    .or_default()
+                    .insert("routes".into());
+            } else {
+                changed
+                    .channel_min_links
+                    .insert(("r1".into(), "Po1".into()), 2);
+            }
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| same(
+                    &empty(),
+                    &changed,
+                    &twin
+                )))
+                .is_err()
+            );
         }
     }
 }

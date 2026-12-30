@@ -37,7 +37,7 @@ it("uses the redirected full answer and its timing, then opens the map without a
   const map = await queryForMap(twin, qid, [], current);
   expect(map.trace).toBe(current);
   expect(overlayOf(map.drawing)).toEqual(overlayOf(drawing));
-  expect(send.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([["/v1/twins/store/queries?form=full&drawing=true", "POST"]]);
+  expect(send.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([["/v1/twins/store/queries?form=full&compact=true&drawing=true", "POST"]]);
 });
 
 it("does not request topology for query-only users and preserves link order", async () => {
@@ -46,7 +46,7 @@ it("does not request topology for query-only users and preserves link order", as
   const result = await runQuery(twin, {}, false, ["b:2", "a:1"]);
   expect(result.out.drawing).toBeUndefined();
   expect(send.mock.calls).toHaveLength(1);
-  expect(send.mock.calls[0]?.[0]).toBe(`/v1/twins/${twin}/queries?form=full&down=b%3A2&down=a%3A1`);
+  expect(send.mock.calls[0]?.[0]).toBe(`/v1/twins/${twin}/queries?form=full&compact=true&down=b%3A2&down=a%3A1`);
 });
 
 it("loads a deep link once and rejects reuse across query ids, twins and ordered layers", async () => {
@@ -56,7 +56,7 @@ it("loads a deep link once and rejects reuse across query ids, twins and ordered
   await queryForMap(twin, qid, [], { ...trace, qid: "other" });
   await queryForMap(twin, qid, [], { ...trace, twin: "other" });
   await queryForMap(twin, qid, ["a", "b"], { ...trace, down: ["b", "a"] });
-  const url = target + "?form=full&drawing=true";
+  const url = target + "?form=full&compact=true&drawing=true";
   expect(send.mock.calls.map(([u]) => u)).toEqual([url, url, url, url + "&down=a&down=b"]);
 });
 
@@ -68,7 +68,7 @@ it("can read a summary redirect and a separate drawing", async () => {
   const map = await queryForMap(twin, qid, [], { ...made, ms: 14, down: [] });
   expect(map.trace.out.drawing).toEqual(drawing);
   expect(send.mock.calls.map(([u]) => u)).toEqual([
-    `/v1/twins/${twin}/queries?form=full&drawing=true`, target + "?form=full&drawing=true", target + "/topology",
+    `/v1/twins/${twin}/queries?form=full&compact=true&drawing=true`, target + "?form=full&compact=true&drawing=true", target + "/topology",
   ]);
 });
 

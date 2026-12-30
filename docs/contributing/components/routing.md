@@ -8,6 +8,8 @@ The [installer](../../../crates/rsim-routing/src/install.rs) resolves gateways o
 
 When a default route is the longest match, `DefaultRules::of` uses the candidate kind and, for static routes, the destination family. Apply `ThroughDefault::allows` to the actual gateway at each recursive hop. A rule can permit IPv4 gateways and leave IPv6 gateways undecided. Preserve the cause and spans of an unknown route through recursion.
 
+Before accepting a recursive discard through a default, check the device profile and the address family of the gateway. If permission is unresolved, compare both continuations. Preserve an agreed action and report its rank only when the winning attributes also agree. Use the actual installed candidates for the route guard. A recursive static can forward as a discard while retaining its own distance. Check possible backups again when the rank or a dependency changes.
+
 At equal distance, give connected and local routes precedence. FRR compares metrics across the remaining protocols and then prefers the older route. Input order gives no evidence of arrival time. Return an unknown route if the winner depends on an unread metric or arrival order. Preserve equal-cost paths within one source, including a static discard alongside a forwarding path.
 
 ## OSPF databases and adjacencies
@@ -78,6 +80,10 @@ The [solver](../../../crates/rsim-routing/src/bgp/converge.rs) starts with no be
 | `NoConvergence` | A completed search finds no stable assignment and the forward pass has a cycle witness. A dispute wheel alone cannot establish a cycle. |
 | `Unknown` | Distinguish an incomplete search (`StepLimit`) from a limit outside the search (`ResourceLimit`), unresolved inputs and internal inconsistencies. Zero recorded outcomes after a limit proves nothing about stability. |
 
+Count EVPN Type 5 keys from sparse origins and reachable distinguishers before expanding the groups. [Admission](../../../crates/rsim-routing/src/bgp/converge/admission.rs) charges one visit per key and the logical queue size of the whole group. A pass has 1,000,000 visits and 256 MiB of queue space. A rejected group consumes neither allowance. Account separately for the complete result, including rejected rows, with 512 MiB of logical storage and a 128 MiB key index limit. Refuse an unrepresentable result before expansion. Preserve the affected prefix and source evidence through installation for a representable rejection.
+
+The [search](../../../crates/rsim-routing/src/bgp/converge/search.rs) shares immutable derivations during unit propagation. Reuse a successful derivation only when the next assignment fills an empty slot. Retry failed reads and discard scratch state before descending into a branch. Compare ordered outcomes, steps and both budgets with the uncached search.
+
 Keep independent components decidable. For an unresolved component, include possible routes absent from the sampled cycle. Check the [convergence cases](../../../crates/rsim-routing/tests/integration/bgp_convergence.rs) for multiple stable schedules, incomplete searches and effects on forwarding.
 
 ## Reuse and withdrawals
@@ -94,6 +100,6 @@ The [first underlay calculation](../../../crates/rsim-routing/src/bgp/converge/u
 
 ## Cross-protocol rounds
 
-The [estate](../../../crates/rsim-ingest/src/estate.rs) uses installed BGP state to rebuild OSPF and the IGP view for the next BGP calculation. Include next hops, metrics and unknown prefixes when comparing states. The [round runner](../../../crates/rsim-routing/src/rounds.rs) retains the initial state, the two most recent states and one hash per round. Replay older hash matches deterministically from the start. Only exact equality proves a cycle. Keep replay within the logical round bound.
+The [estate](../../../crates/rsim-ingest/src/estate.rs) uses installed BGP state to rebuild OSPF and the IGP view for the next BGP calculation. Include next hops, metrics, unknown prefixes and import ranges with their evidence when comparing states. The [round runner](../../../crates/rsim-routing/src/rounds.rs) records up to 64 transitions for this calculation. A hash locates a possible repeat and exact equality proves a cycle. Never rerun a recorded transition against a live scenario cursor or charge its budget twice. Reuse the previous OSPF result only while all the mutable redistribution inputs remain equal. When a scenario takes more rounds than its base, check the current observations against the final base dependencies before using any mark.
 
 On a cycle, mark oscillating prefixes and their dependants unknown. Include aggregates whose contributing route disappeared. At `MAX_ROUNDS` (64) without a repeat, return `Rounds::NotSettled`. Mark the BGP prefixes of each unsettled component unknown, including changes that have yet to reach every member. Sessions, VRF leaks and OSPF domains connect the component. Check [mutual redistribution](../../../crates/rsim-routing/tests/integration/bgp_redistribution.rs) with and without a policy that breaks the cycle.

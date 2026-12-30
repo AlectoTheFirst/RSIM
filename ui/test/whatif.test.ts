@@ -93,6 +93,9 @@ const sampleScenario = (layers: ScenarioOut["layers"]): ScenarioOut => ({
 describe("scenario names and session twin resolution", () => {
   it("validates scenario names against the API grammar", () => {
     expect(scenarioNameError("dc-move-2")).toBeNull();
+    expect(scenarioNameError("d-0123456789abcdef")).toBe("this name is reserved for drafts");
+    expect(scenarioNameError("d-0123456789abcdeg")).toBeNull();
+    expect(draftOfTwin("snapshot-2026-12-04-070000~shared.d-0123456789abcdef~abcdef012345")).toBeNull();
     expect(scenarioNameError("a".repeat(63))).toBeNull();
     expect(scenarioNameError("")).not.toBeNull();
     expect(scenarioNameError("a".repeat(64))).not.toBeNull();

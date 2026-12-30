@@ -12,6 +12,18 @@ import { pickerLimit } from "../page/pick";
 /** The most devices of a scope that the map draws. */
 export const MAX_DRAWN = 300;
 
+/** Page whole neighbours, preserving every link to a visible peer. */
+export function outsideScope(rows: readonly OutsideNeighbour[], requested: number) {
+  const peers = [...new Set(rows.map(r => r.neighbour))].sort(natural);
+  const total = peers.length;
+  const page = Math.max(0, Math.min(requested, Math.ceil(total / MAX_DRAWN) - 1));
+  const first = page * MAX_DRAWN;
+  const last = Math.min(first + MAX_DRAWN, total);
+  const selected = new Set(peers.slice(first, last));
+  const links = total <= MAX_DRAWN ? rows : rows.filter(r => selected.has(r.neighbour));
+  return { page, first, last, total, links };
+}
+
 export type Scope =
   | { kind: "twin" }
   | { kind: "site"; site: string }
@@ -130,30 +142,30 @@ export interface ScopeApi {
 }
 
 /** The reads of a scope through the client of the API. */
-export function scopeApi(twin: string): ScopeApi {
+export function scopeApi(twin: string, signal?: AbortSignal, physical = false): ScopeApi {
   return {
     async deviceTotal() {
-      return (await tableRows(twin, "devices", { columns: "device", limit: "1" })).total;
+      return (await tableRows(twin, "devices", { columns: "device", limit: "1" }, signal)).total;
     },
     async devicesWhere(column, values, limit) {
-      const out = await tableRows(twin, "devices", { [column]: values.join(","), columns: "device", limit: String(limit) });
+      const out = await tableRows(twin, "devices", { [column]: values.join(","), columns: "device", limit: String(limit) }, signal);
       const i = out.columns.indexOf("device");
       return { devices: out.rows.map((r) => r[i]).filter((d): d is string => typeof d === "string"), total: out.total };
     },
-    topology: (params) => getTopology(twin, params),
+    topology: (params) => getTopology(twin, physical ? { ...params, layer: "physical" } : params, signal),
     neighbourhood(centres) {
-      const params = new URLSearchParams({ layer: MAP_LAYERS, hops: "1" });
+      const params = new URLSearchParams({ layer: physical ? "physical" : MAP_LAYERS, hops: "1" });
       for (const centre of centres) params.append("around", centre);
-      return getTopology(twin, params);
+      return getTopology(twin, params, signal);
     },
     async endpointCounts(devices) {
       if (devices.length === 0) return new Map();
-      const out = await tableUnique(twin, "attachments", { columns: "device", device: devices.join(",") });
+      const out = await tableUnique(twin, "attachments", { columns: "device", device: devices.join(",") }, signal);
       return countsOf(out.columns, out.rows);
     },
     async outside(devices) {
       if (devices.length === 0) return [];
-      const { columns, rows } = await allRows(twin, "neighbours", { device: devices.join(",") });
+      const { columns, rows } = await allRows(twin, "neighbours", { device: devices.join(",") }, signal);
       return neighboursOf(columns, rows);
     },
     async paths(qid) {
@@ -229,6 +241,7 @@ export async function resolveScope(
   api: ScopeApi,
   inventory: readonly { name: string; site?: string | null }[] | null,
   paths: readonly MapPath[] | null,
+  canReadDevices = true,
 ): Promise<ScopeResult> {
   const byList = async (devices: string[]): Promise<ScopeResult> => {
     if (devices.length === 0) return { state: "none" };
@@ -260,11 +273,24 @@ export async function resolveScope(
   };
   switch (scope.kind) {
     case "twin": {
-      const total = await api.deviceTotal();
-      if (total === 0) return { state: "none" };
-      if (total > MAX_DRAWN) return { state: "too-many", count: total };
-      const topology = await api.topology({ layer: MAP_LAYERS });
-      return { state: "draw", topology, devices: deviceNames(topology), neighbours: true };
+      if (canReadDevices) {
+        const total = await api.deviceTotal().catch((e) => {
+          if (e instanceof ApiProblem && (e.status === 401 || e.status === 410)) throw e;
+          return null;
+        });
+        if (total !== null && total > MAX_DRAWN) return { state: "too-many", count: total };
+      }
+      try {
+        const topology = await api.topology({ layer: MAP_LAYERS });
+        const devices = deviceNames(topology);
+        if (!devices.length) return { state: "none" };
+        if (devices.length > MAX_DRAWN) return { state: "too-many", count: devices.length };
+        return { state: "draw", topology, devices, neighbours: true };
+      } catch (e) {
+        const count = tooManyNodes(e);
+        if (count !== undefined) return { state: "too-many", count };
+        throw e;
+      }
     }
     case "site": {
       const names = (inventory ?? []).filter((d) => d.site === scope.site).map((d) => d.name);
@@ -292,8 +318,27 @@ export async function resolveScope(
   }
 }
 
-/** The endpoint counts and the neighbours outside the twin of the devices of a scope. */
-export async function scopeExtras(api: ScopeApi, devices: readonly string[]): Promise<{ endpoints: Map<string, number>; outside: OutsideNeighbour[] }> {
-  const [endpoints, outside] = await Promise.all([api.endpointCounts(devices), api.outside(devices)]);
-  return { endpoints, outside };
+/** Reads one optional source and preserves why its data is absent. */
+export async function enrichment<T>(name: string, allowed: boolean, read: () => Promise<T>, fallback: T) {
+  if (!allowed) return { value: fallback, gap: name + " access denied" };
+  try {
+    return { value: await read(), gap: null };
+  } catch (e) {
+    if (e instanceof ApiProblem && (e.status === 401 || e.status === 410)) throw e;
+    if (e instanceof Error && e.name === "AbortError") throw e;
+    return { value: fallback, gap: name + " unavailable. " + (e instanceof Error ? e.message : String(e)) };
+  }
+}
+
+/** Enrich only the devices of the physical scope on its served snapshot. */
+export async function routingLayers(topology: TopologyOut, devices: readonly string[], signal: AbortSignal): Promise<TopologyOut> {
+  const extra = await getTopology(topology.twin.id, { device: devices.join(","), layer: "overlay,underlay" }, signal);
+  if (extra.twin.id !== topology.twin.id) throw new ApiProblem(410, "snapshot_replaced", "The routing layers belong to another snapshot.");
+  return {
+    ...topology,
+    layers: [...topology.layers, ...extra.layers],
+    nodes: [...topology.nodes, ...extra.nodes.filter((n) => !isTwinDevice(n))],
+    edges: [...topology.edges, ...extra.edges],
+    underlay: extra.underlay,
+  };
 }

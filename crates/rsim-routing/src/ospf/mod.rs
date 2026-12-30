@@ -859,7 +859,7 @@ pub struct Route {
 }
 
 /// A permitted range of BGP routes whose receipt cannot be verified.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImportRange {
     pub prefix: Prefix,
     pub min_len: u8,

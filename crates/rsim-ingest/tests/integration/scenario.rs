@@ -4483,3 +4483,44 @@ fn reordering_a_numbered_xe_filter_rechecks_the_bgp_session_and_the_packet() {
         }
     }
 }
+
+#[test]
+fn a_long_ordered_source_history_keeps_every_preview_and_restores_the_original_path() {
+    // Repeatedly move transit off and back to the original interface.
+    let mut layers = Vec::new();
+    for _ in 0..32 {
+        for cost in [100, 10] {
+            layers.push(merge(
+                "r1",
+                &format!("interface Ethernet1/1\n  ip ospf cost {cost}\n"),
+            ));
+        }
+    }
+    let build = |edits: &[Layer]| {
+        let (e, held) =
+            delta::held_scenario(inputs(false), &BTreeMap::new(), &hashes(), edits).unwrap();
+        assert!(held.is_some());
+        assert_eq!(
+            e.previews.iter().map(|p| p.layer).collect::<Vec<_>>(),
+            (1..=edits.len()).collect::<Vec<_>>()
+        );
+        twin(e)
+    };
+    let before = build(&layers[..layers.len() - 1]);
+    let restored = build(&layers);
+    let base = twin(scenario(false, &[]));
+    let dst = "203.0.113.74";
+    assert_eq!(path(&run(&before, dst)).0, ["r1", "r3", "r2"]);
+    delta::same_path(&run(&base, dst), &run(&restored, dst));
+    let mut conflict = layers;
+    conflict.push(replace("r1", "stale", &candidate()));
+    conflict.push(Layer::parse("device-down missing").unwrap());
+    assert_eq!(
+        delta::held_scenario(inputs(false), &BTreeMap::new(), &hashes(), &conflict)
+            .err()
+            .as_deref(),
+        Some(
+            "replace-section r1/config: the base hash of the layer is not the hash of the section"
+        )
+    );
+}

@@ -666,6 +666,29 @@ fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
             if u.reason == Reason::ConvergenceNotDetermined && u.details.contains(&text)
     ));
     assert!(r.affected.contains(&key(SPP_PREFIX)));
+    let cause = |result: &BgpResult| {
+        let installed = rsim_routing::bgp::installation(result, &lab.input, false);
+        let row = &installed.unicast[&("r1".into(), "default".into())][0];
+        row.route.unknown_code().unwrap().0
+    };
+    assert_eq!(cause(&r), rsim_core::ReasonCode::RoutingBudget);
+    assert_eq!(cause(&full), rsim_core::ReasonCode::IncompleteTable);
+    // Replacing a limited row with another uncertainty under the same key
+    // must clear its limit marker without mutating the held result.
+    let mut changed = r.clone();
+    let at = changed
+        .routes
+        .at("r1", "default", &key(SPP_PREFIX))
+        .unwrap();
+    changed.routes.set(
+        at,
+        RouteState::Unknown(rsim_routing::bgp::Unknown::new(
+            Reason::ConvergenceNotDetermined,
+            "a different unresolved path",
+        )),
+    );
+    assert_eq!(cause(&changed), rsim_core::ReasonCode::IncompleteTable);
+    assert_eq!(cause(&r), rsim_core::ReasonCode::RoutingBudget);
 }
 
 #[test]

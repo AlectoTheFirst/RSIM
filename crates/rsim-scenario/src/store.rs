@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rsim_contract::error::{ErrorCode, QueryError};
-use rsim_contract::scenario::{ScenarioMeta, ScenarioOrigin, is_scenario_name};
+use rsim_contract::scenario::{
+    MAX_DRAFTS, ScenarioBrief, ScenarioMeta, ScenarioOrigin, is_draft_name, is_scenario_name,
+};
 
 use crate::file::File;
 
@@ -29,9 +31,53 @@ pub trait ScenarioStore: Send + Sync + std::fmt::Debug {
     /// The scenario `name`, or `unknown_scenario`.
     fn read(&self, name: &str) -> Result<Stored, QueryError>;
 
-    /// Calls `change` once with the scenario `name`, and writes the
-    /// scenario that it gives as `author`. No other write of the scenario
-    /// runs in that time. A change that fails writes nothing.
+    /// Drafts use a separate namespace and a per-owner limit.
+    fn drafts_only(&self) -> bool {
+        false
+    }
+
+    /// Bind a database store to the signed-in user for the final permission check.
+    fn for_user(&self, _user: i64, _token: Option<i64>) -> Option<Arc<dyn ScenarioStore>> {
+        None
+    }
+
+    /// Passive summaries. A database store can select the visible heads directly.
+    fn summaries(&self) -> Result<Vec<ScenarioBrief>, QueryError> {
+        let mut out = Vec::new();
+        for name in self.names()? {
+            let stored = match self.read(&name) {
+                Ok(s) => s,
+                Err(e) if e.code == ErrorCode::UnknownScenario => continue,
+                Err(e) => return Err(e),
+            };
+            let mut brief = crate::layers::brief(&stored.file)?;
+            brief.meta = stored.meta;
+            out.push(brief);
+        }
+        Ok(out)
+    }
+
+    /// Validate once and publish against the same source revision. A stale
+    /// result or occupied destination must leave both names unchanged.
+    fn publish(
+        &self,
+        from: &str,
+        to: &str,
+        author: &str,
+        change: &mut Change<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        if from != to {
+            return Err(QueryError::new(
+                ErrorCode::ScenarioStore,
+                "this store cannot rename a changed scenario",
+            ));
+        }
+        self.update(from, author, change)?;
+        self.read(from).map(|s| s.meta)
+    }
+
+    /// Calls `change` once. Stores either serialize writers or refuse a
+    /// stale publication. A change that fails writes nothing.
     fn update(&self, name: &str, author: &str, change: &mut Change<'_>) -> Result<(), QueryError>;
 
     /// Removes the scenario `name` as `author`. False if the store has no
@@ -118,16 +164,51 @@ impl ScenarioStore for MemoryStore {
         })
     }
 
-    fn update(&self, name: &str, _author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
-        if !is_scenario_name(name) {
-            return Err(not_a_name(name));
+    fn drafts_only(&self) -> bool {
+        self.origin == ScenarioOrigin::Draft
+    }
+
+    fn update(&self, name: &str, author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
+        self.publish(name, name, author, change).map(drop)
+    }
+
+    fn publish(
+        &self,
+        from: &str,
+        to: &str,
+        _author: &str,
+        change: &mut Change<'_>,
+    ) -> Result<ScenarioMeta, QueryError> {
+        if !is_scenario_name(from) {
+            return Err(not_a_name(from));
+        }
+        if !is_scenario_name(to) {
+            return Err(not_a_name(to));
         }
         let _write = self.lock();
-        let old = self.files().get(name).cloned();
-        if let Some(file) = change(old)? {
-            self.files_mut().insert(name.to_string(), file);
+        let old = self.files().get(from).cloned();
+        if (from != to || old.is_none()) && is_draft_name(to) != self.drafts_only() {
+            return Err(not_a_name(to));
         }
-        Ok(())
+        if from != to && self.files().contains_key(to) {
+            return Err(exists(to));
+        }
+        if old.is_none() && self.drafts_only() && self.files().len() >= MAX_DRAFTS {
+            return Err(QueryError::new(
+                ErrorCode::DraftLimit,
+                format!("a user has at most {MAX_DRAFTS} drafts"),
+            ));
+        }
+        if let Some(file) = change(old)? {
+            check_destination(&file, to)?;
+            let mut files = self.files_mut();
+            files.remove(from);
+            files.insert(to.to_string(), file);
+        }
+        Ok(ScenarioMeta {
+            origin: self.origin,
+            ..ScenarioMeta::default()
+        })
     }
 
     fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
@@ -135,17 +216,25 @@ impl ScenarioStore for MemoryStore {
         Ok(self.files_mut().remove(name).is_some())
     }
 
-    fn rename(&self, from: &str, to: &str, _author: &str) -> Result<(), QueryError> {
-        let _write = self.lock();
-        let mut files = self.files_mut();
-        if files.contains_key(to) {
-            return Err(exists(to));
+    fn rename(&self, from: &str, to: &str, author: &str) -> Result<(), QueryError> {
+        if is_draft_name(to) {
+            return Err(not_a_name(to));
         }
-        let file = files.get(from).ok_or_else(|| unknown(from))?.renamed(to)?;
-        files.remove(from);
-        files.insert(to.to_string(), file);
-        Ok(())
+        self.publish(from, to, author, &mut |old| {
+            old.ok_or_else(|| unknown(from))?.renamed(to).map(Some)
+        })
+        .map(drop)
     }
+}
+
+pub(crate) fn check_destination(file: &File, to: &str) -> Result<(), QueryError> {
+    if file.name != to {
+        return Err(QueryError::new(
+            ErrorCode::InvalidQuery,
+            "the name in the scenario does not match the destination",
+        ));
+    }
+    file.check().map_err(crate::file::invalid)
 }
 
 #[cfg(test)]

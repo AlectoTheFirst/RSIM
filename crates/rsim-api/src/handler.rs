@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use rsim_cli::commands::{self, Loaded};
 use rsim_cli::{ErrorCode, QueryError, args, claims, diff, tables};
+use rsim_cli::{commands, model::Loaded, service};
 use rsim_contract::args::Form;
 use rsim_contract::claim::ClaimArgs;
-use rsim_contract::json::{AnswerJson, VERSION, to_text};
+use rsim_contract::json::{AnswerJson, VERSION};
 use rsim_contract::table::{Selection, TableOut};
 use rsim_contract::twin::TwinJson;
 use rsim_ingest::coverage::State as CoverageState;
@@ -216,15 +216,32 @@ enum Resolved {
 }
 
 fn json_response<T: Serialize>(v: &T) -> Response {
+    if crate::server::cancelled() {
+        return problem(503, "time_limit", "request cancelled".into()).response();
+    }
+    let mut body = service::Buffer::new(crate::server::MAX_RESPONSE_BYTES);
+    if serde_json::to_writer(&mut body, v).is_err() {
+        return if body.exceeded {
+            problem(
+                503,
+                "resource_limit",
+                "response exceeds 64 MiB, narrow the request".into(),
+            )
+            .response()
+        } else {
+            problem(500, "internal", "could not encode the response".into()).response()
+        };
+    }
     Response {
         status: 200,
         headers: vec![("content-type".into(), "application/json".into())],
-        body: to_text(v, false).into_bytes(),
+        body: body.into_bytes(),
     }
 }
 
 pub(crate) fn from_query_error(e: QueryError) -> Problem {
     let status = match e.code {
+        ErrorCode::ResourceLimit => 503,
         ErrorCode::UnknownTopology
         | ErrorCode::NoSuchStep
         | ErrorCode::UnknownTable
@@ -274,11 +291,14 @@ impl State {
         }
         if let Some(r) = rsim_contract::twin::ScenarioRef::parse(segment) {
             let no_twin = || unknown(format!("{segment} is not a twin of a scenario"));
-            crate::github::rebase_held(self, &r.scenario)?;
-            let scenarios = if rsim_contract::scenario::is_draft_name(&r.scenario) {
-                self.drafts.as_ref().and_then(|d| d.of(user))
-            } else {
-                self.mcp.scenarios().ok().cloned()
+            let scenarios = match r.key() {
+                rsim_contract::twin::ScenarioKey::Draft(_) => {
+                    self.drafts.as_ref().and_then(|d| d.of(user))
+                }
+                rsim_contract::twin::ScenarioKey::Shared(name) => {
+                    crate::github::rebase_held(self, name)?;
+                    self.mcp.scenarios().ok().cloned()
+                }
             }
             .ok_or_else(no_twin)?;
             let revision = scenarios
@@ -510,7 +530,7 @@ fn answer_query(req: &Request) -> String {
         suffix.push('=');
         suffix.push_str(&percent_encode(value));
     };
-    for key in ["form", "drawing"] {
+    for key in ["form", "drawing", "against", "compact"] {
         if let Some(value) = p.get(key) {
             append(key, value);
         }
@@ -522,10 +542,13 @@ fn answer_query(req: &Request) -> String {
 }
 
 #[derive(Serialize)]
-struct WithDrawing<T> {
+struct QueryViews<T> {
     #[serde(flatten)]
     answer: T,
-    drawing: rsim_contract::topology::TopologyOut,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drawing: Option<rsim_contract::topology::TopologyOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<rsim_contract::diff::QueryDiffOut>,
 }
 
 fn form(req: &Request) -> Result<Form, Problem> {
@@ -953,7 +976,26 @@ fn route(
             // Check both scopes before a conditional GET can return 304.
             if matches!(rest, ["queries"] | ["queries", _]) {
                 let f = form(req)?;
-                match params(req).get("drawing").copied() {
+                let params = params(req);
+                if params.contains_key("against") && f != Form::Full {
+                    return Err(problem(
+                        422,
+                        "invalid_query",
+                        "against requires form=full on query answers".into(),
+                    ));
+                }
+                match params.get("compact").copied() {
+                    None | Some("false") => {}
+                    Some("true") if f == Form::Full => contract.push_str(".compact"),
+                    _ => {
+                        return Err(problem(
+                            422,
+                            "invalid_query",
+                            "compact must be true or false and requires form=full when true".into(),
+                        ));
+                    }
+                }
+                match params.get("drawing").copied() {
                     None | Some("false") => {}
                     Some("true") if f == Form::Full => {
                         if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_TOPOLOGY)) {
@@ -1027,6 +1069,17 @@ fn route(
             // gets none.
             let restricted_search =
                 rest == ["search"] && user.is_some_and(|u| u.allowed_tables.is_some());
+            // Keep the exact compared model from authorization through
+            // validation and rendering, even if a store alias rolls over.
+            let compared =
+                if req.method == "GET" && matches!(rest, ["queries", _] | ["queries", _, "diff"]) {
+                    params(req)
+                        .get("against")
+                        .map(|a| state.held(a, user))
+                        .transpose()?
+                } else {
+                    None
+                };
             let etag = match params(req).get("against") {
                 _ if crate::openapi::reads_suites(rest)
                     || restricted_search
@@ -1035,15 +1088,16 @@ fn route(
                     None
                 }
                 None => Some(format!("{}.{contract}", t.loaded.identity.id)),
-                Some(a) => state
-                    .held(a, user)
-                    .ok()
-                    .map(|(_, o)| format!("{}.{}.{contract}", t.loaded.identity.id, o.identity.id)),
+                Some(a) => compared
+                    .as_ref()
+                    .map(|(_, o)| Arc::clone(o))
+                    .or_else(|| state.held(a, user).ok().map(|(_, o)| o))
+                    .map(|o| format!("{}.{}.{contract}", t.loaded.identity.id, o.identity.id)),
             };
             if let Some(res) = etag.as_deref().and_then(|e| not_modified(req, e)) {
                 return Ok(res);
             }
-            let res = twin_route(state, req, &t, rest, user)?;
+            let res = twin_route(state, req, &t, rest, user, compared.as_ref())?;
             Ok(match etag {
                 Some(e) if res.status == 200 && req.method == "GET" => cached(req, e, res),
                 _ => res,
@@ -1124,6 +1178,7 @@ fn twin_route(
     t: &TwinRef,
     rest: &[&str],
     user: Option<&rsim_inventory::Principal>,
+    compared: Option<&(String, Arc<Loaded>)>,
 ) -> Result<Response, Problem> {
     let top = t.topology.as_str();
     let l = t.loaded.as_ref();
@@ -1150,12 +1205,10 @@ fn twin_route(
         ["search"] => {
             method(req, "GET")?;
             let q = p.get("q").copied().unwrap_or_default();
-            let mut out = tables::search(top, l, q).map_err(err)?;
-            if let Some(u) = user
-                && u.allowed_tables.is_some()
-            {
-                out.groups.retain(|g| u.allows_table(&g.table));
-            }
+            let out = tables::search_permitted(top, l, q, |table| {
+                user.is_none_or(|u| u.allows_table(table))
+            })
+            .map_err(err)?;
             Ok(json_response(&out))
         }
         ["coverage"] => {
@@ -1224,7 +1277,14 @@ fn twin_route(
                 )),
                 "export" => {
                     let format = get("format").unwrap_or_else(|| "csv".into());
-                    let (body, kind) = tables::export(l, table, &format, &sel).map_err(err)?;
+                    let (body, kind) = tables::export_bounded(
+                        l,
+                        table,
+                        &format,
+                        &sel,
+                        crate::server::MAX_RESPONSE_BYTES,
+                    )
+                    .map_err(err)?;
                     Ok(Response {
                         status: 200,
                         headers: vec![
@@ -1293,33 +1353,64 @@ fn twin_route(
             method(req, "GET")?;
             let (a, set) = query_args(state.recall(q)?, top)?;
             let f = form(req)?;
-            let drawing = p.get("drawing") == Some(&"true");
-            if set {
-                let input = args::set_query(&a, &[]).map_err(err)?;
-                Ok(match f {
-                    Form::Full if drawing => {
-                        let answer = commands::run_set(&input, l).map_err(err)?;
-                        json_response(&WithDrawing {
-                            answer: commands::set_output(&input, l, &answer).map_err(err)?,
-                            drawing: rsim_cli::topology::drawing(top, l, &answer),
-                        })
-                    }
-                    Form::Full => json_response(&commands::set(&input, l).map_err(err)?),
-                    f => json_response(&commands::set_brief(&input, l, f).map_err(err)?),
-                })
+            let path_input;
+            let set_input;
+            let query = if set {
+                set_input = args::set_query(&a, &[]).map_err(err)?;
+                if f != Form::Full {
+                    return Ok(json_response(
+                        &commands::set_brief(&set_input, l, f).map_err(err)?,
+                    ));
+                }
+                service::Request::Set(&set_input)
             } else {
-                let input = args::query(&a, &[]).map_err(err)?;
-                Ok(match f {
-                    Form::Full if drawing => {
-                        let answer = commands::run(&input, l).map_err(err)?;
-                        json_response(&WithDrawing {
-                            answer: commands::path_output(&input, l, &answer).map_err(err)?,
-                            drawing: rsim_cli::topology::drawing(top, l, &answer),
-                        })
-                    }
-                    Form::Full => json_response(&commands::path(&input, l).map_err(err)?),
-                    f => json_response(&commands::path_brief(&input, l, f).map_err(err)?),
-                })
+                path_input = args::query(&a, &[]).map_err(err)?;
+                if f != Form::Full {
+                    return Ok(json_response(
+                        &commands::path_brief(&path_input, l, f).map_err(err)?,
+                    ));
+                }
+                service::Request::Path(&path_input)
+            };
+            let execution = query.execute(l).map_err(err)?;
+            let answer = execution.full().map_err(err)?;
+            let drawing = (p.get("drawing") == Some(&"true"))
+                .then(|| rsim_cli::topology::drawing(top, l, &execution.answer));
+            drop(execution);
+            let comparison = if let Some((_, other)) = compared {
+                let identity = &other.identity;
+                let before;
+                let baseline = if std::ptr::eq(l, other.as_ref()) {
+                    answer.answer()
+                } else {
+                    before = query.execute(other).and_then(|e| e.full()).map_err(err)?;
+                    before.answer()
+                };
+                Some(diff::query(
+                    top,
+                    q,
+                    &l.identity,
+                    identity,
+                    baseline,
+                    answer.answer(),
+                ))
+            } else {
+                None
+            };
+            if p.get("compact") == Some(&"true") {
+                Ok(json_response(&QueryViews {
+                    answer: rsim_cli::json::compact(answer).map_err(err)?,
+                    drawing,
+                    comparison,
+                }))
+            } else if drawing.is_some() || comparison.is_some() {
+                Ok(json_response(&QueryViews {
+                    answer,
+                    drawing,
+                    comparison,
+                }))
+            } else {
+                Ok(json_response(&answer))
             }
         }
         ["queries", q, "branches", b, "steps", s] => {
@@ -1369,7 +1460,13 @@ fn twin_route(
         }
         ["queries", q, "diff"] => {
             method(req, "GET")?;
-            let (other_top, other) = state.against(&p, user)?;
+            let (other_top, other) = compared.ok_or_else(|| {
+                problem(
+                    422,
+                    "invalid_query",
+                    "the parameter against is missing".into(),
+                )
+            })?;
             let m = state.recall(q)?;
             let answer = |top: &str, tw: &Loaded| -> Result<AnswerJson, Problem> {
                 let (a, set) = query_args(m.clone(), top)?;
@@ -1383,7 +1480,7 @@ fn twin_route(
                         .answer
                 })
             };
-            let before = answer(&other_top, &other)?;
+            let before = answer(other_top, other)?;
             let after = answer(top, l)?;
             Ok(json_response(&diff::query(
                 top,
@@ -1596,10 +1693,13 @@ fn twin_route(
                         format!("{} is not a twin of a scenario", l.identity.id),
                     )
                 };
-                let scenarios = if rsim_contract::scenario::is_draft_name(&sr.scenario) {
-                    state.drafts.as_ref().and_then(|d| d.of(user))
-                } else {
-                    state.mcp.scenarios().ok().cloned()
+                let scenarios = match sr.key() {
+                    rsim_contract::twin::ScenarioKey::Draft(_) => {
+                        state.drafts.as_ref().and_then(|d| d.of(user))
+                    }
+                    rsim_contract::twin::ScenarioKey::Shared(_) => {
+                        state.mcp.scenarios().ok().cloned()
+                    }
                 }
                 .ok_or_else(no_twin)?;
                 let rev = scenarios.resolve(&sr).map_err(err)?.ok_or_else(no_twin)?;
@@ -1735,9 +1835,13 @@ fn batch(
         ));
     }
     let _ = state;
-    let mut out = String::new();
+    use std::io::Write;
+    let mut out = service::Buffer::new(crate::server::MAX_RESPONSE_BYTES);
     for item in items {
-        let line = (|| -> Result<String, Problem> {
+        if crate::server::cancelled() {
+            return Err(problem(503, "time_limit", "batch cancelled".into()));
+        }
+        let line = (|| -> Result<serde_json::Result<()>, Problem> {
             let err = from_query_error;
             match item["op"].as_str() {
                 Some("query") => {
@@ -1771,14 +1875,26 @@ fn batch(
                     Ok(if set {
                         let input = args::set_query(&a, &[]).map_err(err)?;
                         match f {
-                            Form::Full => to_text(&commands::set(&input, l).map_err(err)?, false),
-                            f => to_text(&commands::set_brief(&input, l, f).map_err(err)?, false),
+                            Form::Full => serde_json::to_writer(
+                                &mut out,
+                                &commands::set(&input, l).map_err(err)?,
+                            ),
+                            f => serde_json::to_writer(
+                                &mut out,
+                                &commands::set_brief(&input, l, f).map_err(err)?,
+                            ),
                         }
                     } else {
                         let input = args::query(&a, &[]).map_err(err)?;
                         match f {
-                            Form::Full => to_text(&commands::path(&input, l).map_err(err)?, false),
-                            f => to_text(&commands::path_brief(&input, l, f).map_err(err)?, false),
+                            Form::Full => serde_json::to_writer(
+                                &mut out,
+                                &commands::path(&input, l).map_err(err)?,
+                            ),
+                            f => serde_json::to_writer(
+                                &mut out,
+                                &commands::path_brief(&input, l, f).map_err(err)?,
+                            ),
                         }
                     })
                 }
@@ -1795,7 +1911,10 @@ fn batch(
                     m.insert("topology".into(), json!(top));
                     let a: ClaimArgs = serde_json::from_value(Value::Object(m))
                         .map_err(|e| problem(422, "invalid_query", e.to_string()))?;
-                    Ok(to_text(&claims::run(top, l, &a).map_err(err)?, false))
+                    Ok(serde_json::to_writer(
+                        &mut out,
+                        &claims::run(top, l, &a).map_err(err)?,
+                    ))
                 }
                 Some("table") => {
                     if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_TABLES)) {
@@ -1821,21 +1940,24 @@ fn batch(
                     let s = &a.selection;
                     use rsim_contract::args::TableVerb;
                     Ok(match a.verb.unwrap_or_default() {
-                        TableVerb::Show => {
-                            to_text(&tables::show(top, l, &a.table, s).map_err(err)?, false)
-                        }
-                        TableVerb::Summarize => {
-                            to_text(&tables::summarize(top, l, &a.table, s).map_err(err)?, false)
-                        }
+                        TableVerb::Show => serde_json::to_writer(
+                            &mut out,
+                            &tables::show(top, l, &a.table, s).map_err(err)?,
+                        ),
+                        TableVerb::Summarize => serde_json::to_writer(
+                            &mut out,
+                            &tables::summarize(top, l, &a.table, s).map_err(err)?,
+                        ),
                         TableVerb::Unique => {
                             let mut sel = s.clone();
                             let cols = sel.columns.take().unwrap_or_default();
-                            to_text(
+                            serde_json::to_writer(
+                                &mut out,
                                 &tables::unique(top, l, &a.table, &cols, &sel).map_err(err)?,
-                                false,
                             )
                         }
-                        TableVerb::Top => to_text(
+                        TableVerb::Top => serde_json::to_writer(
+                            &mut out,
                             &tables::top(
                                 top,
                                 l,
@@ -1846,9 +1968,9 @@ fn batch(
                                 s,
                             )
                             .map_err(err)?,
-                            false,
                         ),
-                        TableVerb::Lpm => to_text(
+                        TableVerb::Lpm => serde_json::to_writer(
+                            &mut out,
                             &tables::lpm(
                                 top,
                                 l,
@@ -1858,7 +1980,6 @@ fn batch(
                                 s,
                             )
                             .map_err(err)?,
-                            false,
                         ),
                     })
                 }
@@ -1869,8 +1990,24 @@ fn batch(
                 )),
             }
         })();
-        out.push_str(&line.unwrap_or_else(|p| to_text(&p, false)));
-        out.push('\n');
+        // Each item writes directly to the shared bounded response. A
+        // domain error gets its own line. Encoding or capacity failure
+        // discards the entire response, including the incomplete line.
+        let encoded = line.unwrap_or_else(|p| serde_json::to_writer(&mut out, &p));
+        if encoded.is_err() && !out.exceeded {
+            return Err(problem(
+                500,
+                "internal",
+                "could not encode a batch result".into(),
+            ));
+        }
+        if out.exceeded || out.write_all(b"\n").is_err() {
+            return Err(problem(
+                503,
+                "resource_limit",
+                "batch exceeds 64 MiB, submit fewer items".into(),
+            ));
+        }
     }
     Ok(Response {
         status: 200,
@@ -1967,19 +2104,34 @@ fn mcp(
         }
     }
     let tools = match user {
-        Some(u) => state.mcp.clone().with_access(rsim_mcp::tools::ToolAccess {
-            author: u.name.clone(),
-            scopes: Some(u.scopes.clone()),
-            allowed_tables: u.allowed_tables.clone(),
-        }),
+        Some(u) => {
+            let tools = state.mcp.clone().with_access(rsim_mcp::tools::ToolAccess {
+                author: u.name.clone(),
+                scopes: Some(u.scopes.clone()),
+                allowed_tables: u.allowed_tables.clone(),
+            });
+            match state.mcp.scenarios() {
+                Ok(s) => tools.with_scenarios(crate::scenarios::for_user(s, u)),
+                Err(_) => tools,
+            }
+        }
         None => state.mcp.clone().for_author(rsim_mcp::tools::AUTHOR, true),
     };
     let mut server = rsim_mcp::server::Server::without_handshake(tools);
-    Ok(match server.handle_line(&req.body) {
-        Some(line) => Response {
+    let body = server
+        .handle_line_bounded(&req.body, crate::server::MAX_RESPONSE_BYTES)
+        .map_err(|_| {
+            problem(
+                503,
+                "resource_limit",
+                "MCP response exceeds 64 MiB, narrow the request".into(),
+            )
+        })?;
+    Ok(match body {
+        Some(body) => Response {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: line.trim_end().as_bytes().to_vec(),
+            body,
         },
         None => Response {
             status: 202,

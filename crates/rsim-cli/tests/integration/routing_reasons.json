@@ -1,0 +1,30 @@
+[
+  {
+    "reason": {
+      "code": "routing_budget",
+      "detail": "route 10.4.0.0/24 (bgp) in VRF default, BGP resource limit: prefix group admission, spine1 default 10.4.0.0/24"
+    },
+    "provenance": [{"file": "spine1.conf", "first_line": 10, "last_line": 10}]
+  },
+  {
+    "reason": {
+      "code": "routing_internal",
+      "detail": "route 10.4.0.0/24 (bgp) in VRF default, internal error: no stable outcome at the fixed point of the forward pass, spine1 default 10.4.0.0/24"
+    },
+    "provenance": [{"file": "spine1.conf", "first_line": 10, "last_line": 10}]
+  },
+  {
+    "reason": {
+      "code": "incomplete_table",
+      "detail": "route 10.4.0.0/24 (bgp) in VRF default, alternatives not collected: neighbor 192.0.2.1 at spine1 default for 10.4.0.0/24"
+    },
+    "provenance": []
+  },
+  {
+    "reason": {
+      "code": "incomplete_table",
+      "detail": "route 10.4.0.0/24 (bgp) in VRF default, no convergence: a cycle of 3 rounds from round 1"
+    },
+    "provenance": []
+  }
+]

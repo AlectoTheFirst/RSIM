@@ -367,6 +367,21 @@ function fakeApi(t: TopologyOut, opts: { total?: number; refuseAround?: string }
 }
 
 describe("the reads of a scope", () => {
+  it("draws authorized physical links without the device table or optional enrichment", async () => {
+    const { enrichment } = await import("../src/topology/scope");
+    const api = fakeApi(site());
+    const draw = await resolveScope({ kind: "twin" }, api, null, null, false);
+    expect(draw.state).toBe("draw");
+    expect(api.calls).not.toContain("total");
+    const denied = await enrichment("Neighbours", false, api.deviceTotal, 0);
+    expect(denied).toEqual({ value: 0, gap: "Neighbours access denied" });
+    expect(api.calls).not.toContain("total");
+    const failed = async () => { throw new ApiProblem(503, "time_limit", "Timed out"); };
+    expect(await enrichment("Endpoints", true, failed, [])).toEqual({ value: [], gap: "Endpoints unavailable. Timed out" });
+    const replaced = async () => { throw new ApiProblem(410, "snapshot_replaced", "Expired"); };
+    await expect(enrichment("Endpoints", true, replaced, [])).rejects.toMatchObject({ status: 410 });
+  });
+
   it("draws a twin of at most 300 devices and counts a larger twin with no read of its topology", async () => {
     expect((await resolveScope({ kind: "twin" }, fakeApi(site()), null, null)).state).toBe("draw");
     const big = fakeApi(site(), { total: MAX_DRAWN + 1 });

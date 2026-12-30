@@ -959,3 +959,28 @@ fn the_cables_of_a_port_channel_to_a_fabric_port_fold_into_1_link() {
     assert_eq!(port(&c.links[0].b[0]), ("rtr1", "port-channel10"));
     assert_eq!(c.links[0].cables.len(), 2);
 }
+
+#[test]
+fn a_unique_router_name_at_the_wrong_site_cannot_supply_a_cable() {
+    let b = branch(
+        json!([
+            with(device("leaf1"), &[("rack_id", json!("rk-f1"))]),
+            device("spine1")
+        ]),
+        json!([]),
+        json!([cable(
+            "c1",
+            iface("leaf1", "Ethernet1/1"),
+            iface("spine1", "Ethernet1/1")
+        )]),
+    );
+    let mut leaf = twin("leaf1", "leaf1");
+    leaf.site = Some("ktw-1".into());
+    let spine = twin("spine1", "spine1");
+    let wrong = infrahub::match_devices(&b, &[leaf.clone(), spine.clone()]);
+    assert!(!wrong.devices.contains_key("d-leaf1"));
+    assert!(wrong.devices.contains_key("d-spine1"));
+    leaf.site = Some("fra-1".into());
+    let right = infrahub::match_devices(&b, &[leaf, spine]);
+    assert_eq!(right.devices["d-leaf1"].rule, Rule::SiteName);
+}

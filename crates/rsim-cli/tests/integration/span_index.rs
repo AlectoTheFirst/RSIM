@@ -124,6 +124,46 @@ fn each_step_span_of_the_fixture_store_is_served_whole() {
             .unwrap_or_else(|e| panic!("{file}:{a}-{b}: {}", e.detail));
         assert!(t.left_out.is_empty(), "{file}:{a}-{b}: {:?}", t.left_out);
         assert_eq!(t.lines.len() as u32, (b - a + 1).min(200), "{file}:{a}-{b}");
+        let span = |file: &str, first_line, last_line| rsim_contract::json::SpanJson {
+            file: file.into(),
+            first_line,
+            last_line,
+        };
+        let single = span(file, *a, *b);
+        let batch = sources::of_spans(
+            &twin,
+            &[
+                single.clone(),
+                span(file, *a, *a),
+                span(file, u32::MAX, u32::MAX),
+                span(&format!("{file}missing"), *a, *a),
+                single,
+            ],
+        );
+        use rsim_contract::source::StepSourceJson::{Lines, Refused};
+        let [
+            Lines(first),
+            Lines(overlap),
+            Refused { error: outside, .. },
+            Refused {
+                error: unavailable, ..
+            },
+            Lines(last),
+        ] = batch.as_slice()
+        else {
+            panic!("expected masked ranges interleaved with two refusals");
+        };
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(&t).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(last).unwrap(),
+            serde_json::to_value(&t).unwrap()
+        );
+        assert_eq!(overlap.lines.len(), 1);
+        assert_eq!(outside.code.as_str(), "not_a_source_span");
+        assert_eq!(unavailable.code.as_str(), "no_source_text");
         served += 1;
     }
     assert!(served > 0);
