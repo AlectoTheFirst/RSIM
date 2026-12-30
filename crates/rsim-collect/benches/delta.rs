@@ -1,3 +1,4 @@
+//! Set `RSIM_ROUTING_PHASES=1` for the split of WAN timing with delta-routing.
 //! Set `RSIM_DELTA_MODELS=1` to compare retained model allocations with
 //! request cache charges on a fresh and a prepared scenario base.
 //! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
@@ -8,6 +9,9 @@
 
 #[path = "support/heap.rs"]
 mod heap;
+#[cfg(feature = "delta-metrics")]
+#[path = "../../rsim-test-support/benches/support/routing_phases.rs"]
+mod phases;
 #[path = "../../rsim-test-support/benches/support/run.rs"]
 mod run;
 
@@ -318,6 +322,8 @@ fn wan_preflight(store: &Store, snap: &Snapshot, layers: &[Layer]) {
 fn wan(store: &Store, snap: &Snapshot, counting: bool) {
     fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
         drain();
+        #[cfg(feature = "delta-metrics")]
+        phases::begin(COUNT.load(Ordering::Relaxed));
         let before = LIVE.load(Ordering::Relaxed);
         PEAK.store(before, Ordering::Relaxed);
         let start = Instant::now();
@@ -331,6 +337,7 @@ fn wan(store: &Store, snap: &Snapshot, counting: bool) {
         );
         #[cfg(feature = "delta-metrics")]
         {
+            phases::finish(name);
             for counters in rsim_routing::bgp::converge::search_metrics::take() {
                 println!("{name} {counters:?}");
             }
@@ -443,6 +450,11 @@ fn measure_models(dir: &Path, demo: &Path) {
         let (one, s) = heap(|| load_on(&base, folder, std::slice::from_ref(&edit), None).unwrap());
         let (two, t) = heap(|| load_on(&base, folder, std::slice::from_ref(&acl), None).unwrap());
         COUNT.store(false, Ordering::Relaxed);
+        println!(
+            "prepared {prepared} parent_charge {} B total_retained {} B",
+            base.preparation_bytes(),
+            b.held + s.held + t.held
+        );
         for (name, twin, h) in [("base", &base, b), ("port", &one, s), ("ACL", &two, t)] {
             println!(
                 "prepared {prepared} {name} {} functions peak {} B retained {} B charge {} B",

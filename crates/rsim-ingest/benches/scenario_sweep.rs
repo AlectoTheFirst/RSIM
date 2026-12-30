@@ -17,6 +17,12 @@ mod capped;
 #[path = "../../rsim-test-support/benches/support/run.rs"]
 mod run;
 
+fn drain() -> routing_metrics::Counters {
+    drop(rsim_routing::bgp::converge::search_metrics::take());
+    rsim_routing::bgp::converge::domain_metrics::take();
+    routing_metrics::take()
+}
+
 #[allow(clippy::disallowed_methods)]
 fn main() {
     let counted = std::env::var("RSIM_SWEEP_COUNT").as_deref() != Ok("0");
@@ -55,7 +61,7 @@ fn main() {
         }
         for sample in 0..4 {
             for shared in [sample % 2 == 1, sample % 2 == 0] {
-                routing_metrics::take();
+                drain();
                 let start_heap = capped::reset_peak();
                 let start = Instant::now();
                 let sweep = ScenarioSweep::new(&base, twin, &store, &snap, &prefix, None);
@@ -70,7 +76,7 @@ fn main() {
                     std::hint::black_box(out.builder.build().unwrap());
                 }
                 let took = start.elapsed();
-                let counts = routing_metrics::take();
+                let counts = drain();
                 let peak = capped::PEAK.load(Ordering::Relaxed) - start_heap;
                 let retained = capped::LIVE.load(Ordering::Relaxed) - start_heap;
                 let expected = if shared { 1 } else { members.len() };

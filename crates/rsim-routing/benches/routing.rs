@@ -33,6 +33,8 @@
 //! just below and above each tested limit, with a small reset control.
 //! `RSIM_ROUTING_CASE=med` measures order-dependent decisions across the
 //! tied candidate limit, with strict and dominated controls.
+//! `RSIM_ROUTING_CASE=closure` compares uncertainty propagation in both
+//! prefix orders over recursive chains of `RSIM_ROUTING_ROWS` hops.
 //! `RSIM_ROUTING_CASE=guard` compares the heap and all installed routes of
 //! a guarded ECMP table (`RSIM_ROUTING_ROWS` prefixes, default 50,000).
 //! `RSIM_ROUTING_CASE=networks` measures reuse at one speaker with
@@ -46,6 +48,8 @@
 //! `RSIM_ROUTING_SPEAKERS`, `RSIM_ROUTING_ROWS`, `RSIM_ROUTING_PEERS`,
 //! `RSIM_ROUTING_DIVERSE` and `RSIM_ROUTING_TIE_EVERY` to vary the load.
 //! `RSIM_ROUTING_CASE=withdrawal` uses that fabric with fixed exits.
+//! Set `RSIM_ROUTING_PHASES=1` for coordinator timings. Compare with
+//! `RSIM_ROUTING_VALIDATE_SPARSE=1` to validate even sparse singletons.
 //! Withdraw zero, one and all prefixes of the first external peer.
 //! Compare held and full calculations and every installation candidate.
 //! `RSIM_ROUTING_CASE=vrfs` varies `RSIM_ROUTING_SPEAKERS`,

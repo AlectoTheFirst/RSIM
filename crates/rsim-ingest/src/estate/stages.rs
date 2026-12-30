@@ -14,6 +14,8 @@ pub(super) fn read(
     store: &Store,
     snap: &Snapshot,
 ) -> Result<(Read, BTreeMap<String, DeviceFacts>), StoreError> {
+    #[cfg(feature = "routing-metrics")]
+    let _ingest = crate::routing_metrics::phase("snapshot_read");
     let facts = facts::of_snapshot(store, snap)?;
     let (mut inputs, skipped) = inputs_with_facts(store, snap, &facts)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
@@ -255,11 +257,11 @@ impl ProtocolState {
         } = inputs;
         let mut round_note = None;
         let mut resolving = crate::bgp_build::Rounds::new();
-        let mut first = match calls.calculate(&bgp_devices, peers, &resolving) {
+        let mut first = match calls.calculate(&bgp_devices, peers, &resolving, None) {
             std::ops::ControlFlow::Continue(full) => full,
             std::ops::ControlFlow::Break(next) => {
                 resolving = next;
-                calls.build(&bgp_devices, peers, &resolving)
+                calls.build(&bgp_devices, peers, &resolving, None)
             }
         };
         // The first round with an unknown route runs again with the routes of
@@ -271,7 +273,7 @@ impl ProtocolState {
                 break;
             }
             drop(first);
-            first = calls.build(&bgp_devices, peers, &next);
+            first = calls.build(&bgp_devices, peers, &next, None);
             resolving = next;
         }
         let mut bgp_build = Some(first);
@@ -324,7 +326,7 @@ impl ProtocolState {
                     patches,
                     plan,
                 );
-                last = calls.build(&bgp_devices, peers, state);
+                last = calls.build(&bgp_devices, peers, state, Some(&last));
                 let next = RoutingRound::take(&mut last);
                 add_changed(&mut changed, state, &next.installed);
                 earlier_imports.record(round, &next);
@@ -369,7 +371,7 @@ impl ProtocolState {
                         patches,
                         plan,
                     );
-                    last = calls.build(&bgp_devices, peers, &settled);
+                    last = calls.build(&bgp_devices, peers, &settled, None);
                     retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,
@@ -422,7 +424,7 @@ impl ProtocolState {
                         patches,
                         plan,
                     );
-                    last = calls.build(&bgp_devices, peers, &settled);
+                    last = calls.build(&bgp_devices, peers, &settled, None);
                     retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,

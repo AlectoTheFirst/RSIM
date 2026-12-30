@@ -36,6 +36,10 @@ name = "seed_edits"
 harness = false
 
 [[bench]]
+name = "component_masks"
+harness = false
+
+[[bench]]
 name = "scenario_sweep"
 harness = false
 required-features = ["routing-metrics"]

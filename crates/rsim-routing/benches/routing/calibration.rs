@@ -15,6 +15,8 @@ use rsim_routing::bgp::{
 
 use super::{COUNT, LIVE, PEAK, neighbor, out, reset_peak, v4};
 
+#[path = "calibration/closure.rs"]
+mod closure;
 #[path = "calibration/evpn.rs"]
 mod evpn;
 #[path = "calibration/fabric.rs"]
@@ -104,8 +106,12 @@ pub(super) fn drain() -> (usize, (usize, usize, usize, usize)) {
     (search_metrics::take().len(), domain_metrics::take())
 }
 
+#[path = "../../../rsim-test-support/benches/support/routing_phases.rs"]
+mod phases;
+
 fn measure(label: &str, f: impl FnOnce() -> BgpResult) -> BgpResult {
     drain();
+    phases::begin(COUNT.load(Ordering::Relaxed));
     let start = reset_peak();
     let t = Instant::now();
     let (r, workers) = search_metrics::with_workers(
@@ -114,6 +120,7 @@ fn measure(label: &str, f: impl FnOnce() -> BgpResult) -> BgpResult {
     );
     let us = t.elapsed().as_micros();
     let peak = PEAK.load(Ordering::Relaxed) - start;
+    phases::finish(label);
     let (reports, (budgets, visits, bytes, rejected)) = drain();
     let held = LIVE.load(Ordering::Relaxed) - start;
     let parts = || r.groups.iter().flat_map(|g| &g.parts);
@@ -223,6 +230,7 @@ pub(super) fn run(case: &str) {
             }
         }
         "fabric" | "withdrawal" => fabric::run(case),
+        "closure" => closure::run(),
         "guard" => guard::run(),
         "limits" => limits::run(),
         "med" => med::run(),

@@ -324,6 +324,7 @@ impl BgpCalls<'_> {
         devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
+        previous: Option<&crate::bgp_build::BgpBuild>,
     ) -> std::ops::ControlFlow<crate::bgp_build::Rounds, crate::bgp_build::BgpBuild> {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
         use crate::bgp_build::Stage;
@@ -341,6 +342,7 @@ impl BgpCalls<'_> {
             stage,
             self.scenario.as_ref(),
             held,
+            previous.filter(|_| self.held.is_some() && self.scenario.is_some()),
             Some(&self.paths),
             &mut self.budget,
         ) {
@@ -378,8 +380,9 @@ impl BgpCalls<'_> {
         devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
+        previous: Option<&crate::bgp_build::BgpBuild>,
     ) -> crate::bgp_build::BgpBuild {
-        self.calculate(devices, facts, before)
+        self.calculate(devices, facts, before, previous)
             .continue_value()
             .expect("only the initial snapshot calculation can defer hosts")
     }
@@ -3680,6 +3683,8 @@ fn assemble_pass(
     patches: &Patches,
     reuse: Reuse,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
+    #[cfg(feature = "routing-metrics")]
+    let setup = crate::routing_metrics::phase("estate_inputs");
     let mut e = empty_estate(reuse.builder);
     let mut tree = match &plan {
         Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
@@ -5165,6 +5170,10 @@ fn assemble_pass(
         ospf_in,
         ospf_notes,
     };
+    #[cfg(feature = "routing-metrics")]
+    drop(setup);
+    #[cfg(feature = "routing-metrics")]
+    let protocols = crate::routing_metrics::phase("protocols");
     let stages::Converged {
         state:
             stages::ProtocolState {
@@ -5634,6 +5643,10 @@ fn assemble_pass(
         .join
         .as_deref()
         .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
+    #[cfg(feature = "routing-metrics")]
+    drop(protocols);
+    #[cfg(feature = "routing-metrics")]
+    let _lower = crate::routing_metrics::phase("final_lowering");
     let stage = lowering::Stage {
         held: reuse.lowerings.as_deref().filter(|_| scenario_pass),
         off: &off,

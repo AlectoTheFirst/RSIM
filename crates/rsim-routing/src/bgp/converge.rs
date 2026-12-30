@@ -3263,6 +3263,8 @@ fn reusable_group(
     equal_processes: &mut [Option<bool>],
 ) -> bool {
     if base.used_observed {
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(keys, "observed_decision");
         return false;
     }
     if keys.iter().any(|k| k.family.is_evpn()) {
@@ -3295,6 +3297,8 @@ fn reusable_group(
     let g = Group::new(net, keys);
     let bg = Group::new(base_net, keys);
     if g.vars.len() != bg.vars.len() {
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(keys, "domain_size");
         return false;
     }
     // Both nets require unique device and VRF pairs. After identity
@@ -3302,20 +3306,28 @@ fn reusable_group(
     // has the same base counterpart, even if its index changed.
     for v in 0..g.vars.len() {
         if var_id(net, &g, v) != var_id(base_net, &bg, v) {
+            #[cfg(feature = "bgp-metrics")]
+            search_metrics::group(keys, "variable_order");
             return false;
         }
         let pi = g.vars[v].0;
         let bpi = bg.vars[v].0;
         if !*equal_processes[pi].get_or_insert_with(|| net.procs[pi] == base_net.procs[bpi]) {
+            #[cfg(feature = "bgp-metrics")]
+            search_metrics::group(keys, "process");
             return false;
         }
     }
     // The candidate sets coexist during comparison. Decline reuse when
     // either expansion would exceed their joint allowance.
     let Ok(dom) = expand_domains(&g, &readers_graph(&g), &mut budget) else {
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(keys, "expansion_budget");
         return false;
     };
     let Ok(base_dom) = expand_domains(&bg, &readers_graph(&bg), &mut budget) else {
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(keys, "prior_expansion_budget");
         return false;
     };
 
@@ -3366,6 +3378,8 @@ fn reusable_group(
         // collected state or change the explanation of a search limit.
         let observed = net.observed.get(&g.vars[v]);
         if observed != base_net.observed.get(&bg.vars[v]) && (!unique || observed.is_some()) {
+            #[cfg(feature = "bgp-metrics")]
+            search_metrics::group(keys, "observation");
             return false;
         }
         // Variable identities already agree at every position, so
@@ -3381,6 +3395,8 @@ fn reusable_group(
             || g.inlinks[v].len() != bg.inlinks[v].len()
             || g.inleaks[v].len() != bg.inleaks[v].len()
         {
+            #[cfg(feature = "bgp-metrics")]
+            search_metrics::group(keys, "candidate_inputs");
             return false;
         }
     }
@@ -3398,6 +3414,8 @@ fn reusable_group(
                     .iter()
                     .any(|p| g.transfer(l, w, p) != bg.transfer(bl, bw, p))
             {
+                #[cfg(feature = "bgp-metrics")]
+                search_metrics::group(keys, "transfer");
                 return false;
             }
         }
@@ -3407,6 +3425,8 @@ fn reusable_group(
                 || budget.visit(dom[w].len()).is_err()
                 || dom[w].iter().any(|p| g.leak(l, w, p) != bg.leak(bl, bw, p))
             {
+                #[cfg(feature = "bgp-metrics")]
+                search_metrics::group(keys, "leak");
                 return false;
             }
         }
@@ -3443,11 +3463,7 @@ type Slot = (GroupResult, Rows, Vec<Event>);
 
 /// Group reports and events are public. Check their positions against
 /// the original private table before applying any process or key map.
-fn valid_positions(
-    group: &GroupResult,
-    events: &[&Event],
-    valid: impl Fn(RouteAt) -> bool,
-) -> bool {
+fn valid_positions(group: &GroupResult, events: &[Event], valid: impl Fn(RouteAt) -> bool) -> bool {
     let wheel = |spokes: &[WheelSpoke]| spokes.iter().all(|w| valid(w.at) && valid(w.through));
     let cycle = |c: &CycleWitness| c.changing.keys().copied().all(&valid);
     let witnesses = match &group.convergence {
@@ -3469,6 +3485,42 @@ fn valid_positions(
         })
 }
 
+fn event_group(e: &Event) -> usize {
+    let (Event::Round { group, .. } | Event::Search { group, .. }) = e;
+    *group
+}
+
+impl BaseBgp<'_> {
+    /// Each private key position identifies one table. Verify the public
+    /// report against the complete key set before using that table.
+    fn prior(&self, keys: &BTreeSet<RouteKey>) -> Option<(usize, &GroupResult)> {
+        let routes = &self.result.routes;
+        let key = routes.keys.binary_search(keys.first()?).ok()?;
+        let i = *routes.table_of.get(key)? as usize;
+        let group = self.result.groups.get(i)?;
+        (&group.keys == keys).then_some((i, group))
+    }
+
+    /// Reconstructing the entire prior network for one isolated prefix
+    /// costs more than a forward pass. Keep validation for dense changes
+    /// and for independent groups with a prior search to save.
+    fn validate(&self, units: &[Vec<Member<'_>>], keys: &[BTreeSet<RouteKey>]) -> bool {
+        let mut independent = units.iter().filter(|u| u.len() == 1).peekable();
+        if independent.peek().is_none() {
+            return false;
+        }
+        #[cfg(feature = "bgp-metrics")]
+        if search_metrics::validating_sparse() {
+            return true;
+        }
+        independent.clone().count() >= keys.len().div_ceil(2)
+            || independent.any(|u| {
+                self.prior(&keys[u[0].0])
+                    .is_some_and(|(_, g)| g.parts.iter().any(|p| p.steps > 0))
+            })
+    }
+}
+
 /// The slots of the groups of `net` that take the result of their group in
 /// `b`, by group.
 fn reused(
@@ -3477,17 +3529,16 @@ fn reused(
     b: &BaseBgp<'_>,
     independent: impl Iterator<Item = usize>,
 ) -> Vec<OnceLock<Slot>> {
+    #[cfg(feature = "bgp-metrics")]
+    let _validate = search_metrics::phase("validation");
     let mut slots: Vec<OnceLock<Slot>> = (0..groups_keys.len()).map(|_| OnceLock::new()).collect();
+    #[cfg(feature = "bgp-metrics")]
+    let prior = search_metrics::phase("prior_network");
     let Ok(base_net) = Net::new(b.input, b.igp) else {
         return slots;
     };
-    let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
-        .result
-        .groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| (&g.keys, i))
-        .collect();
+    #[cfg(feature = "bgp-metrics")]
+    drop(prior);
     let routes = &b.result.routes;
     if routes.keys != base_net.key_list
         || routes.processes.len() != base_net.procs.len()
@@ -3518,18 +3569,19 @@ fn reused(
             })
             .collect::<Vec<u32>>()
     });
-    let mut base_events: BTreeMap<usize, Vec<&Event>> = BTreeMap::new();
-    for ev in &b.result.events {
-        let (Event::Round { group, .. } | Event::Search { group, .. }) = ev;
-        base_events.entry(*group).or_default().push(ev);
+    // Emission follows group order. An edited report may violate it.
+    let events = &b.result.events;
+    if !events.is_sorted_by_key(event_group) {
+        return slots;
     }
     let mut equal_processes = vec![None; net.procs.len()];
     for gi in independent {
         let keys = &groups_keys[gi];
-        let Some(&bgi) = base_by_keys.get(keys) else {
+        let Some((bgi, res)) = b.prior(keys) else {
             continue;
         };
-        let res = &b.result.groups[bgi];
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(keys, "candidate");
         if matches!(&res.convergence, Convergence::Unknown { reason }
             if reason.reason == Reason::ResourceLimit && reason.details.contains(UNEXAMINED))
         {
@@ -3573,7 +3625,8 @@ fn reused(
         }) {
             continue;
         }
-        let evs = base_events.get(&bgi).map_or(&[][..], Vec::as_slice);
+        let tail = &events[events.partition_point(|e| event_group(e) < bgi)..];
+        let evs = &tail[..tail.partition_point(|e| event_group(e) == bgi)];
         let retained = |at: RouteAt| {
             owns(at.key)
                 && (at.process as usize) < routes.processes.len()
@@ -3624,7 +3677,7 @@ fn reused(
         slots[gi] = OnceLock::from((
             map.group(res, |k| k),
             Rows::Own(table),
-            map.events(evs.iter().copied(), gi),
+            map.events(evs.iter(), gi),
         ));
     }
     slots
@@ -3845,6 +3898,8 @@ fn compute_round(
     workers: impl FnOnce() -> usize,
     jobs: &mut WorkBudget<false>,
 ) -> Result<BgpResult, InputError> {
+    #[cfg(feature = "bgp-metrics")]
+    let grouping = search_metrics::phase("grouping");
     let (net, groups_keys, admitted) = plan_groups(input, igp, jobs)?;
     let total = groups_keys.len();
     // When the previous calculation had no shared tables, compare its
@@ -3896,6 +3951,8 @@ fn compute_round(
         BTreeSet::new()
     };
     work_units.extend(pec_map.into_values());
+    #[cfg(feature = "bgp-metrics")]
+    drop(grouping);
 
     // Comparing two domains for each class member can cost more than
     // solving one fresh representative. Reuse held tables only for
@@ -3903,7 +3960,7 @@ fn compute_round(
     // key translation to a single step.
     let slots: Vec<OnceLock<Slot>> = match (prefilled, base) {
         (Some(slots), _) => slots,
-        (None, Some(b)) if work_units.iter().any(|unit| unit.len() == 1) => {
+        (None, Some(b)) if b.validate(&work_units, &groups_keys) => {
             let independent = work_units.iter().filter_map(|unit| match unit.as_slice() {
                 [(gi, _)] => Some(*gi),
                 _ => None,
@@ -3917,6 +3974,17 @@ fn compute_round(
 
     let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     for (gi, allowed) in admitted.into_iter().enumerate() {
+        #[cfg(feature = "bgp-metrics")]
+        search_metrics::group(
+            &groups_keys[gi],
+            if !allowed {
+                "rejected"
+            } else if from_base[gi] {
+                "reused"
+            } else {
+                "fresh"
+            },
+        );
         if !allowed {
             assert!(slots[gi].set(unexamined(&net, &groups_keys[gi])?).is_ok());
         }
@@ -4005,6 +4073,8 @@ fn compute_round(
         publish(rep_gi, (rep_res, rep_rows, rep_events));
     };
 
+    #[cfg(feature = "bgp-metrics")]
+    let solving = search_metrics::phase("solving");
     let num_threads = worker_count(work_units.len(), workers);
     if num_threads == 1 {
         for unit in &work_units {
@@ -4032,6 +4102,10 @@ fn compute_round(
         });
     }
     drop(work_units);
+    #[cfg(feature = "bgp-metrics")]
+    drop(solving);
+    #[cfg(feature = "bgp-metrics")]
+    let _transfer = search_metrics::phase("evidence_transfer");
 
     let mut table_of = vec![u32::MAX; net.key_list.len()];
     let mut groups = Vec::with_capacity(total);
