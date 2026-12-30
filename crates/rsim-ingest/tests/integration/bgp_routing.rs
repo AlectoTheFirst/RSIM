@@ -17,6 +17,7 @@
 
 mod backup_coverage;
 mod communities;
+mod import_scope;
 mod independent_rounds;
 mod multihop;
 mod multihop_scope;

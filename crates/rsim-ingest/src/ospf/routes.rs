@@ -841,6 +841,27 @@ impl OspfRoutes {
         }
     }
 
+    /// External import ranges that reached this VRF through OSPF.
+    pub(crate) fn import_ranges(
+        &self,
+        v: Version,
+    ) -> impl Iterator<Item = &rsim_routing::ospf::ImportRange> {
+        self.0
+            .by_version
+            .get(&v)
+            .and_then(|r| r.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .flat_map(|c| &c.gaps)
+            .filter_map(|gap| {
+                if let GapReach::Import(range) = &gap.reach {
+                    Some(range)
+                } else {
+                    None
+                }
+            })
+    }
+
     /// Each prefix that a gap of a calculation of the version `v` reaches
     /// alone (`GapReach::Prefixes`), with the reason of its first gap.
     pub fn gap_prefixes(&self, v: Version) -> BTreeMap<Prefix, String> {

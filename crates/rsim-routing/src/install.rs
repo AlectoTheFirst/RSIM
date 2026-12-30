@@ -1043,6 +1043,7 @@ fn install_recording(
     let mut current_hash: u64 = 0;
     let mut dirty: Vec<Prefix> = by_prefix.keys().copied().collect();
     let mut unsettled: BTreeSet<Prefix> = BTreeSet::new();
+    let mut cycle_length = None;
 
     for pass in 0..PASSES {
         let table = Table {
@@ -1097,7 +1098,6 @@ fn install_recording(
         }
         pass_undo.push(undo);
 
-        let mut cycled = false;
         for (first, &h) in state_hashes.iter().enumerate() {
             if h != current_hash {
                 continue;
@@ -1113,11 +1113,11 @@ fn install_recording(
                 .all(|(p, old)| routes.get(p) == old.as_ref())
             {
                 unsettled.extend(first_old.keys().copied());
-                cycled = true;
+                cycle_length = Some(pass_undo.len() - first);
                 break;
             }
         }
-        if cycled {
+        if cycle_length.is_some() {
             break;
         }
         if pass + 1 == PASSES {
@@ -1141,6 +1141,16 @@ fn install_recording(
     }
 
     if !unsettled.is_empty() {
+        let (code, why) = match cycle_length {
+            Some(length) => (
+                ReasonCode::RoutingCycle,
+                format!("next hop resolution repeats a cycle of {length} passes"),
+            ),
+            None => (
+                ReasonCode::RoutingBudget,
+                format!("next hop resolution reached the limit of {PASSES} passes"),
+            ),
+        };
         let mut closure_trie: TriePrefixTable<bool> = TriePrefixTable::new();
         for &p in routes.keys() {
             closure_trie.insert(p, false);
@@ -1192,11 +1202,7 @@ fn install_recording(
             routes.insert(
                 *p,
                 (
-                    Route::unknown(
-                        list[0].route.kind,
-                        "next hop resolution does not settle",
-                        spans,
-                    ),
+                    Route::unknown_with(list[0].route.kind, code, why.clone(), spans),
                     BTreeSet::new(),
                 ),
             );
@@ -1326,7 +1332,13 @@ mod tests {
         let second = "203.0.113.0/24";
         let kind = RouteKind::Learned(RouteProtocol::Bgp);
         let evidence = SourceSpan::new("r/bgp", 5, 6);
-        for code in [ReasonCode::NotCollected, ReasonCode::IncompleteTable] {
+        for code in [
+            ReasonCode::NotCollected,
+            ReasonCode::IncompleteTable,
+            ReasonCode::RoutingBudget,
+            ReasonCode::RoutingCycle,
+            ReasonCode::RoutingInternal,
+        ] {
             for tied in [false, true] {
                 let mut candidates = vec![
                     Candidate::new(
@@ -2003,25 +2015,66 @@ mod tests {
 
     #[test]
     fn pass_limit_cutoff_marks_dependent_prefix_with_backup_route_unknown() {
-        let mut cands = Vec::new();
-        cands.push(cand("10.0.0.0/24", 0, RouteKind::Connected, &["eth0"]));
-        for i in 1..=PASSES {
-            let p = format!("10.0.{i}.0/24");
-            let prev = format!("10.0.{}.1", i - 1);
-            cands.push(gw(&p, 1, &prev));
+        for depth in [60, 63, 64, 65, 66] {
+            let origin = "10.0.0.0/24";
+            let mut cands = vec![cand(origin, 0, RouteKind::Connected, &["eth0"])];
+            for i in 1..=depth {
+                let p = format!("10.0.{i}.0/24");
+                let prev = format!("10.0.{}.1", i - 1);
+                cands.push(gw(&p, 1, &prev));
+            }
+            let last = format!("10.0.{depth}.0/24");
+            cands.push(cand(&last, 200, RouteKind::Static, &["eth_backup"]));
+            let fib = install(cands, false);
+            assert_eq!(get(&fib, origin).unwrap().next_hops(), [hop("eth0")]);
+            let r = get(&fib, &last).unwrap();
+            if depth == 60 {
+                assert!(r.unknown_code().is_none());
+                assert_eq!(r.next_hops()[0].interface.as_str(), "eth0");
+            } else {
+                assert!(r.next_hops().is_empty());
+                assert_eq!(
+                    r.unknown_code(),
+                    Some((
+                        ReasonCode::RoutingBudget,
+                        "next hop resolution reached the limit of 64 passes"
+                    ))
+                );
+                assert!(!r.spans.is_empty());
+            }
         }
-        cands.push(cand(
-            &format!("10.0.{PASSES}.0/24"),
-            200,
-            RouteKind::Static,
-            &["eth_backup"],
-        ));
-        let fib = install(cands, false);
-        let r = get(&fib, &format!("10.0.{PASSES}.0/24")).unwrap();
-        assert!(r.next_hops().is_empty());
-        assert_eq!(
-            r.unknown_reason(),
-            Some("next hop resolution does not settle")
-        );
+    }
+
+    #[test]
+    fn mutually_recursive_primaries_alternate_with_backups() {
+        let a = "192.0.2.0/24";
+        let b = "198.51.100.0/24";
+        let dependent = "203.0.113.0/24";
+        let stable = "10.0.0.0/24";
+        let mut candidates = vec![
+            gw(a, 1, "198.51.100.1"),
+            gw(b, 1, "192.0.2.1"),
+            gw(dependent, 1, "192.0.2.2"),
+            cand(a, 200, RouteKind::Static, &["eth1"]),
+            cand(b, 200, RouteKind::Static, &["eth2"]),
+            cand(stable, 0, RouteKind::Connected, &["eth0"]),
+        ];
+        for _ in 0..2 {
+            let fib = install(candidates.clone(), false);
+            assert_eq!(get(&fib, stable).unwrap().next_hops(), [hop("eth0")]);
+            for prefix in [a, b, dependent] {
+                let r = get(&fib, prefix).unwrap();
+                assert!(r.next_hops().is_empty());
+                assert_eq!(
+                    r.unknown_code(),
+                    Some((
+                        ReasonCode::RoutingCycle,
+                        "next hop resolution repeats a cycle of 2 passes"
+                    ))
+                );
+                assert!(!r.spans.is_empty());
+            }
+            candidates.reverse();
+        }
     }
 }

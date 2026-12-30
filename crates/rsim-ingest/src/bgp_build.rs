@@ -107,6 +107,8 @@ pub struct IgpTable {
     /// reaches alone, with the reason. A route of such a prefix can be
     /// missing from `cands`.
     pub gap_prefixes: BTreeMap<Prefix, String>,
+    /// Possible external routes in the OSPF flooding scope of this VRF.
+    pub import_ranges: Arc<[rsim_routing::ospf::ImportRange]>,
     /// The process and the route type of each computed OSPF route, or the
     /// reason why the route is unknown.
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
@@ -329,6 +331,12 @@ impl IgpTable {
         if let Some((g, why)) = self.first_gap(addr, min_len) {
             return Break(Resolution::Unknown(format!("route {g} unknown: {why}")));
         }
+        if let Some(gap) = self.import_gap(addr, min_len) {
+            return Break(Resolution::Unknown(format!(
+                "OSPF import in {} unknown: {}",
+                gap.prefix, gap.reason
+            )));
+        }
         let Some((p, r)) = found else {
             return Break(Resolution::Unknown("no computed route".to_string()));
         };
@@ -391,11 +399,20 @@ impl IgpTable {
         (min_len..=max_len).find_map(|len| self.gap_prefixes.get_key_value(&Prefix::new(addr, len)))
     }
 
+    /// A more specific external route can supersede an existing lookup.
+    /// For an OSPF winner, SPF already considered the exact prefix.
+    fn import_gap(&self, addr: IpAddr, min_len: u8) -> Option<&rsim_routing::ospf::ImportRange> {
+        self.import_ranges
+            .iter()
+            .find(|r| r.max_len >= min_len && r.prefix.contains(addr))
+    }
+
     /// True if there is no transport route and no OSPF gap can hide one.
     pub fn no_route(&self, addr: IpAddr) -> bool {
         self.lookup(addr).is_none()
             && !self.incomplete.contains_key(&addr.is_ipv4())
             && self.first_gap(addr, 0).is_none()
+            && self.import_gap(addr, 0).is_none()
     }
 
     /// Whether the routes of the candidates alone hold a route of `prefix`.
@@ -416,7 +433,11 @@ impl IgpTable {
         match r {
             Some(r) if unknown_route(r) => None,
             Some(_) => Some(true),
-            None if self.gap_prefixes.contains_key(&prefix) => None,
+            None if self.gap_prefixes.contains_key(&prefix)
+                || self.import_ranges.iter().any(|r| r.includes(prefix)) =>
+            {
+                None
+            }
             None => Some(false),
         }
     }
@@ -1529,6 +1550,7 @@ impl Components {
     }
 }
 
+mod imports;
 mod observed;
 
 fn event_notes(r: &BgpResult, notes: &mut BTreeMap<String, Vec<String>>) {
@@ -3017,8 +3039,9 @@ pub(crate) fn build_round(
                 }
             }
         } else {
-            let ranges = import_ranges(p, name, families, &mut ranges_left);
-            broad_imports.push((i, a, ranges, cause));
+            let mut sources = Vec::new();
+            let ranges = import_ranges(p, name, families, &mut ranges_left, &mut sources);
+            broad_imports.push((i, a, ranges, cause, sources));
         }
     };
     if let Some(sc) = scenario {
@@ -4237,7 +4260,7 @@ pub(crate) fn build_round(
     if !broad_imports.is_empty() {
         use rsim_routing::ospf::ImportRange;
         let mut scopes = BTreeMap::<usize, Vec<ImportRange>>::new();
-        for (i, peer, ranges, cause) in broad_imports {
+        for (i, peer, ranges, cause, sources) in broad_imports {
             let p = &input.processes[i];
             if p.neighbors.get(&peer).is_none_or(|n| n.shutdown) {
                 continue;
@@ -4258,6 +4281,7 @@ pub(crate) fn build_round(
                 .into_iter()
                 .flat_map(|s| s.spans)
                 .chain(&p.neighbors[&peer].spans)
+                .chain(&sources)
                 .cloned()
                 .collect();
             for (prefix, min_len, max_len) in ranges {
@@ -4381,10 +4405,8 @@ pub(crate) fn build_round(
                 .or_default();
             let process = index.get(&(d.clone(), v.clone())).copied();
             for mut c in cands {
-                if let Some((
-                    rsim_core::ReasonCode::RoutingBudget | rsim_core::ReasonCode::RoutingInternal,
-                    detail,
-                )) = c.route.unknown_code()
+                if let Some((code, detail)) = c.route.unknown_code()
+                    && code.is_routing_failure()
                 {
                     entry
                         .classes
@@ -4718,7 +4740,13 @@ fn import_ranges(
     name: Option<&str>,
     families: &BTreeSet<Family>,
     remaining: &mut usize,
+    spans: &mut Vec<SourceSpan>,
 ) -> Vec<(Prefix, u8, u8)> {
+    if let Some(name) = name
+        && let Some(ranges) = imports::project(p, name, families, remaining, spans)
+    {
+        return ranges;
+    }
     let mut ranges = Vec::new();
     if let Some(name) = name
         && import_bounds(p, name, |entry| {
@@ -6264,6 +6292,39 @@ mod tests {
         assert_eq!(t.has_route(pfx("10.0.0.0/16")), Some(true));
         assert_eq!(t.has_route(pfx("10.0.5.0/24")), None);
         assert_eq!(t.has_route(pfx("10.0.6.0/24")), Some(false));
+    }
+
+    #[test]
+    fn transport_distinguishes_a_missing_import_from_proven_absence() {
+        use rsim_routing::ospf::ImportRange;
+        let mut table = IgpTable::new(vec![static_on("10.1.0.128/25", 1, "eth0")], false, 20);
+        table.install(&BTreeSet::new(), None);
+        let base = table.clone();
+        let peer = ip("10.1.0.1");
+        assert!(base.no_route(peer));
+        table.import_ranges = vec![ImportRange {
+            prefix: pfx("10.1.0.0/16"),
+            min_len: 20,
+            max_len: 24,
+            reason: "missing alternatives".into(),
+            spans: vec![SourceSpan::line("export", 3)].into(),
+        }]
+        .into();
+        let state = |addr| transport(Some(&base), Some(&table), addr, true, false);
+        assert!(!table.no_route(peer));
+        assert!(
+            matches!(state(peer), Transport::Unknown(why) if why.contains("missing alternatives"))
+        );
+        assert_eq!(state(ip("10.1.0.129")), Transport::Up);
+        assert_eq!(state(ip("10.2.0.1")), Transport::Down);
+        assert_eq!(state(ip("2001:db8::1")), Transport::Down);
+        for len in 0..=32 {
+            let prefix = Prefix::new(peer, len);
+            assert_eq!(
+                table.has_route(prefix),
+                (!(20..=24).contains(&len)).then_some(false)
+            );
+        }
     }
 
     #[test]

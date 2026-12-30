@@ -1029,6 +1029,19 @@ pub enum Input {
 /// names also gives an [`Input::Names`], and a device with an HA setting
 /// other than `none` an [`Input::Ha`].
 pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
+    let facts = if snap.devices.values().any(|m| m.vendor == "infrahub") {
+        facts::of_snapshot(store, snap)?
+    } else {
+        BTreeMap::new()
+    };
+    inputs_with_facts(store, snap, &facts)
+}
+
+fn inputs_with_facts(
+    store: &Store,
+    snap: &Snapshot,
+    facts: &BTreeMap<String, DeviceFacts>,
+) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
@@ -1286,7 +1299,7 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 out.push(Input::Infrahub {
                     name: device.clone(),
                     sections,
-                    facts: facts::of_snapshot(store, snap)?,
+                    facts: facts.clone(),
                 });
             }
             other => skip_device(
@@ -1421,7 +1434,7 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
 /// Only the metadata read by both the service and the next pass is copied.
 pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base), StoreError> {
     share_span_files(|| {
-        let decoded = read(store, snap)?;
+        let (decoded, facts) = read(store, snap)?;
         let reuse = Reuse {
             keep: true,
             ..Default::default()
@@ -1447,7 +1460,7 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
         snapshot.mtu = std::mem::take(&mut source.mtu);
         snapshot.spanning_tree = std::mem::take(&mut source.spanning_tree);
         snapshot.control = std::mem::take(&mut source.control);
-        snapshot.facts = facts::of_snapshot(store, snap)?;
+        snapshot.facts = facts;
         snapshot.guard = source.guard.clone();
         snapshot.unguarded = source.unguarded.clone();
         snapshot.ospf_guard = source.ospf_guard.clone();
@@ -1478,14 +1491,10 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
-        let mut e = assemble_with(inputs, &sessions);
-        e.facts = facts::of_snapshot(store, snap)?;
-        for s in skipped {
+        let (decoded, facts) = read(store, snap)?;
+        let mut e = assemble_with(decoded.inputs, &decoded.sessions);
+        e.facts = facts;
+        for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
         }
         Ok(e)
@@ -1517,16 +1526,13 @@ pub fn build_scenario_as(
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
+        let (decoded, facts) = read(store, snap)?;
         let hashes = section_hashes(snap);
-        let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
-            .map_err(ScenarioError::Layer)?;
-        e.facts = facts::of_snapshot(store, snap)?;
-        for s in skipped {
+        let mut e =
+            assemble_scenario_as(decoded.inputs, &decoded.sessions, &hashes, layers, labels)
+                .map_err(ScenarioError::Layer)?;
+        e.facts = facts;
+        for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
         }
         Ok(e)
@@ -1770,19 +1776,11 @@ impl BaseParts {
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
-        let Read {
-            inputs,
-            skipped,
-            sessions,
-        } = read(store, snap)?;
-        let mut base = assemble_base(inputs.clone(), &sessions, twin);
+        let (decoded, facts) = read(store, snap)?;
+        let mut base = assemble_base(decoded.inputs.clone(), &decoded.sessions, twin);
         base.cycle = Some(snap.manifest.cycle);
-        base.facts = facts::of_snapshot(store, snap)?;
-        base.read = Some(Read {
-            inputs,
-            skipped,
-            sessions,
-        });
+        base.facts = facts;
+        base.read = Some(decoded);
         Ok(base)
     })
 }
@@ -1855,7 +1853,7 @@ pub fn build_scenario_on(
         let decoded = match &base.read {
             Some(held) => held,
             None => {
-                current = read(store, snap)?;
+                current = read(store, snap)?.0;
                 &current
             }
         };
@@ -6937,10 +6935,21 @@ fn mark_oscillating(
     }
     // A repeat of the outer synchronous rounds does not prove that the
     // inner BGP problem lacks a stable assignment.
-    let reason = match kind {
-        ConvergenceKind::Unknown => Reason::ResourceLimit,
-        ConvergenceKind::NoConvergence => Reason::ConvergenceNotDetermined,
-        _ => Reason::Internal,
+    use rsim_core::ReasonCode;
+    let (reason, code) = match kind {
+        ConvergenceKind::Unknown => (Reason::ResourceLimit, ReasonCode::RoutingBudget),
+        ConvergenceKind::NoConvergence => {
+            (Reason::ConvergenceNotDetermined, ReasonCode::RoutingCycle)
+        }
+        _ => (Reason::Internal, ReasonCode::RoutingInternal),
+    };
+    let unresolved_route = |spans| {
+        rsim_functions::Route::unknown_with(
+            rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+            code,
+            why,
+            spans,
+        )
     };
     let unknown = Unknown::new(reason, why.to_string());
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
@@ -7034,11 +7043,7 @@ fn mark_oscillating(
         for c in &mut vb.candidates {
             if prefixes.contains(&c.prefix) {
                 c.distance = dist;
-                c.route = rsim_functions::Route::unknown(
-                    rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                    why,
-                    c.route.spans.clone(),
-                );
+                c.route = unresolved_route(c.route.spans.clone());
                 c.gateways.clear();
             }
         }
@@ -7048,11 +7053,7 @@ fn mark_oscillating(
                 moved.push(rsim_routing::Candidate::new(
                     o.prefix,
                     dist,
-                    rsim_functions::Route::unknown(
-                        rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why,
-                        o.spans.clone(),
-                    ),
+                    unresolved_route(o.spans.clone()),
                 ));
                 false
             } else {
@@ -7075,11 +7076,7 @@ fn mark_oscillating(
                 vb.candidates.push(rsim_routing::Candidate::new(
                     p,
                     dist,
-                    rsim_functions::Route::unknown(
-                        rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why,
-                        aggregate.cloned().unwrap_or_default(),
-                    ),
+                    unresolved_route(aggregate.cloned().unwrap_or_default()),
                 ));
             }
             if direct || has_cand || vb.classes.contains_key(&p) {
@@ -7095,13 +7092,79 @@ fn mark_oscillating(
 }
 
 type VrfImports = BTreeMap<String, std::sync::Arc<[rsim_routing::ospf::ImportRange]>>;
+type RoundImports = BTreeMap<String, VrfImports>;
+
+/// At the limit the runner returns only the final two states. Record the
+/// old import slices once per change so an early withdrawal remains visible.
+#[derive(Default)]
+struct ImportHistory(Vec<RoundImports>);
+
+impl ImportHistory {
+    fn record(&mut self, before: &RoutingRound, after: &RoutingRound) {
+        if before.imports != after.imports {
+            self.0.push(before.imports.clone());
+        }
+    }
+
+    fn at_limit(&self, last: &RoutingRound) -> RoundImports {
+        combined_imports(self.0.iter().chain([&last.imports]))
+    }
+}
+
+/// Keep exact ranges and sources together. A range present in only one
+/// state can still suppress a translation or originate a default route.
+fn combined_imports<'a>(states: impl IntoIterator<Item = &'a RoundImports>) -> RoundImports {
+    let mut ranges = BTreeMap::<(&str, &str), BTreeSet<_>>::new();
+    for state in states {
+        for (device, vrfs) in state {
+            for (vrf, imports) in vrfs {
+                ranges
+                    .entry((device, vrf))
+                    .or_default()
+                    .extend(imports.iter());
+            }
+        }
+    }
+    let mut merged = RoundImports::new();
+    for ((device, vrf), imports) in ranges {
+        merged
+            .entry(device.to_string())
+            .or_default()
+            .insert(vrf.to_string(), imports.into_iter().cloned().collect());
+    }
+    merged
+}
+
+/// Repeating BGP with uncertain transport can withdraw one of the
+/// possible imports. Retain its lookup scope without adding a solver row.
+fn retain_imports(build: &mut crate::bgp_build::BgpBuild, history: RoundImports) {
+    for (device, vrfs) in history {
+        let current = build.vrfs.entry(device).or_default();
+        for (vrf, ranges) in vrfs {
+            let view = current.entry(vrf).or_default();
+            if view.imports == ranges {
+                continue;
+            }
+            for range in ranges.iter() {
+                view.include_import(range);
+            }
+            view.imports = ranges
+                .iter()
+                .chain(view.imports.iter())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .cloned()
+                .collect();
+        }
+    }
+}
 
 /// All mutable BGP inputs to the next OSPF and IGP projections. Move the
 /// installed rows into the history and share the immutable import evidence.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RoutingRound {
     installed: crate::bgp_build::Rounds,
-    imports: BTreeMap<String, VrfImports>,
+    imports: RoundImports,
 }
 
 impl RoutingRound {
@@ -8386,6 +8449,7 @@ fn igp_tables(
                 incomplete.insert(v4, crate::route_tables::TABLE_NOT_COLLECTED.to_owned());
             }
             let mut gap_prefixes = BTreeMap::new();
+            let mut import_ranges = BTreeSet::new();
             for (v4, version) in [(true, Version::V2), (false, Version::V3)] {
                 let runs = input.is_some_and(|i| {
                     i.config
@@ -8400,6 +8464,7 @@ fn igp_tables(
                     incomplete.insert(v4, why);
                 }
                 gap_prefixes.extend(routes.gap_prefixes(version));
+                import_ranges.extend(routes.import_ranges(version).cloned());
             }
             let mut t = crate::bgp_build::IgpTable::new(
                 fib.cands,
@@ -8412,6 +8477,7 @@ fn igp_tables(
             t.ospf_tags = routes.tags().into_iter().collect();
             t.incomplete = incomplete;
             t.gap_prefixes = gap_prefixes;
+            t.import_ranges = import_ranges.into_iter().collect();
             (vrf, t)
         })
         .collect()
@@ -9440,6 +9506,96 @@ mod layer_tests {
     }
 
     #[test]
+    fn recovery_unions_exact_import_evidence_on_every_cycle_rotation_and_at_the_limit() {
+        use rsim_routing::{
+            ospf::ImportRange,
+            rounds::{self, MAX_ROUNDS},
+        };
+        let range = |prefix: &str, min_len, max_len, line| ImportRange {
+            prefix: prefix.parse().unwrap(),
+            min_len,
+            max_len,
+            reason: "uncollected".into(),
+            spans: vec![SourceSpan::line("policy", line)].into(),
+        };
+        let early = range("10.1.0.0/16", 19, 22, 1);
+        let second = range("10.1.0.0/16", 24, 24, 2);
+        let default = range("0.0.0.0/0", 0, 0, 3);
+        let state = |n: usize| {
+            let mut imports = RoundImports::new();
+            let vrfs = imports.entry("r1".into()).or_default();
+            let red = match n {
+                0 => Some(early.clone()),
+                1 => Some(second.clone()),
+                _ => None,
+            };
+            if let Some(red) = red {
+                vrfs.insert("red".into(), vec![red].into());
+            }
+            vrfs.insert("blue".into(), vec![default.clone()].into());
+            RoutingRound {
+                imports,
+                installed: Default::default(),
+            }
+        };
+        let check = |imports: RoundImports| {
+            let vrfs = &imports["r1"];
+            assert_eq!(vrfs["blue"].as_ref(), std::slice::from_ref(&default));
+            let red = &vrfs["red"];
+            assert_eq!(red.as_ref(), [early.clone(), second.clone()]);
+            for len in 0..=32 {
+                let p = Prefix::new("10.1.0.1".parse().unwrap(), len);
+                assert_eq!(
+                    red.iter().any(|r| r.includes(p)),
+                    matches!(len, 19..=22 | 24)
+                );
+                assert_eq!(vrfs["blue"][0].includes(p), len == 0);
+            }
+            assert!(
+                red.iter()
+                    .all(|r| !r.includes("10.2.0.0/24".parse().unwrap()))
+            );
+        };
+        for start in 0..3 {
+            let mut n = start;
+            let rounds::Rounds::Cycle { states, first: 0 } = rounds::run_recorded(state(n), |_| {
+                n = (n + 1) % 3;
+                state(n)
+            }) else {
+                panic!("expected an import-only cycle")
+            };
+            assert!(
+                oscillating_prefixes(&states.iter().map(|s| &s.installed).collect::<Vec<_>>())
+                    .is_empty()
+            );
+            check(combined_imports(states.iter().map(|s| &s.imports)));
+        }
+        let mut n = 0;
+        let mut earlier = ImportHistory::default();
+        let rounds::Rounds::NotSettled {
+            rounds: MAX_ROUNDS,
+            last,
+            prev,
+        } = rounds::run_recorded(state(n), |before| {
+            n += 1;
+            let mut next = state(n);
+            next.installed
+                .entry(("other".into(), "default".into()))
+                .or_default()
+                .metrics
+                .insert("192.0.2.0/24".parse().unwrap(), n as u32);
+            earlier.record(before, &next);
+            next
+        })
+        else {
+            panic!("expected to exhaust the rounds")
+        };
+        assert_eq!(last.imports, prev.imports);
+        assert!(!last.imports["r1"].contains_key("red"));
+        check(earlier.at_limit(&last));
+    }
+
+    #[test]
     fn the_collected_default_is_the_default_external_lsa_of_the_own_router() {
         use rsim_routing::ospf::build::ExternalType;
         use rsim_routing::ospf::{Body, Database, Lsa, LsaType, Version};
@@ -9614,6 +9770,10 @@ mod layer_tests {
         );
         let c_still = &build.vrfs["r3"]["default"].candidates[0];
         assert_eq!(c_still.route.unknown_reason(), Some(why));
+        assert_eq!(
+            c_still.route.unknown_code(),
+            Some((rsim_core::ReasonCode::RoutingBudget, why))
+        );
         let c_apart = &build.vrfs["r4"]["default"].candidates[0];
         assert_eq!(c_apart.route.unknown_reason(), None);
     }
@@ -10069,6 +10229,10 @@ mod layer_tests {
         let c_osc = cands.iter().find(|c| c.prefix == p_osc).unwrap();
         let c_stable = cands.iter().find(|c| c.prefix == p_stable).unwrap();
         assert_eq!(c_osc.route.unknown_reason(), Some(why));
+        assert_eq!(
+            c_osc.route.unknown_code(),
+            Some((rsim_core::ReasonCode::RoutingCycle, why))
+        );
         assert!(c_osc.route.next_hops().is_empty());
         assert_eq!(c_stable.route.unknown_reason(), None);
         assert_eq!(c_stable.route.next_hops().len(), 1);

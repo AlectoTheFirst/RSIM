@@ -10,8 +10,12 @@ pub(super) struct Read {
     pub(super) sessions: BTreeMap<String, SessionSections>,
 }
 
-pub(super) fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
-    let (mut inputs, skipped) = inputs(store, snap)?;
+pub(super) fn read(
+    store: &Store,
+    snap: &Snapshot,
+) -> Result<(Read, BTreeMap<String, DeviceFacts>), StoreError> {
+    let facts = facts::of_snapshot(store, snap)?;
+    let (mut inputs, skipped) = inputs_with_facts(store, snap, &facts)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
     for i in &mut inputs {
         match i {
@@ -31,11 +35,14 @@ pub(super) fn read(store: &Store, snap: &Snapshot) -> Result<Read, StoreError> {
         }
     }
     let sessions = session_inputs(store, snap)?;
-    Ok(Read {
-        inputs,
-        skipped,
-        sessions,
-    })
+    Ok((
+        Read {
+            inputs,
+            skipped,
+            sessions,
+        },
+        facts,
+    ))
 }
 
 /// Parse only unchanged device sections against retained vendor results.
@@ -266,6 +273,7 @@ impl ProtocolState {
             let start = RoutingRound::take(&mut last);
             let mut changed: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> =
                 BTreeMap::new();
+            let mut earlier_imports = ImportHistory::default();
             let rounds = rsim_routing::rounds::run_recorded(start, |round| {
                 let state = &round.installed;
                 let mut ospf_changed = false;
@@ -306,6 +314,7 @@ impl ProtocolState {
                 last = calls.build(&bgp_devices, peers, state);
                 let next = RoutingRound::take(&mut last);
                 add_changed(&mut changed, state, &next.installed);
+                earlier_imports.record(round, &next);
                 next
             });
             let note = match rounds {
@@ -322,9 +331,9 @@ impl ProtocolState {
                     let installed: Vec<_> = states.iter().map(|s| &s.installed).collect();
                     let oscillating = oscillating_prefixes(&installed);
                     let settled = settled_with_unknown(installed[0], &oscillating);
+                    let imports = combined_imports(states.iter().map(|state| &state.imports));
                     for (d, input) in ospf_in.iter_mut() {
-                        input.bgp =
-                            bgp_routes(&settled, d, bgp_vrfs.get(d), states[0].imports.get(d));
+                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
                         .run(
@@ -348,6 +357,7 @@ impl ProtocolState {
                         plan,
                     );
                     last = calls.build(&bgp_devices, peers, &settled);
+                    retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,
                         &bgp_devices,
@@ -374,8 +384,9 @@ impl ProtocolState {
                         &adj,
                     );
                     let settled = settled_with_unknown(&prev.installed, &oscillating);
+                    let imports = earlier_imports.at_limit(&last_state);
                     for (d, input) in ospf_in.iter_mut() {
-                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), prev.imports.get(d));
+                        input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
                         .run(
@@ -399,6 +410,7 @@ impl ProtocolState {
                         plan,
                     );
                     last = calls.build(&bgp_devices, peers, &settled);
+                    retain_imports(&mut last, imports);
                     mark_oscillating(
                         &mut last,
                         &bgp_devices,

@@ -189,7 +189,7 @@ fn storage_limits_reject_overflow_without_consuming_any_visit() {
 
 #[test]
 fn installation_preserves_distinct_causes_without_inventing_sources() {
-    use rsim_core::ReasonCode::{IncompleteTable, RoutingBudget, RoutingInternal};
+    use rsim_core::ReasonCode::{IncompleteTable, RoutingBudget, RoutingCycle, RoutingInternal};
     let mut input = fabric(1, 2, false);
     let mut result = compute(&input, &FlatIgp).unwrap();
     let at = result
@@ -203,7 +203,7 @@ fn installation_preserves_distinct_causes_without_inventing_sources() {
     for (reason, expected) in [
         (Reason::Internal, RoutingInternal),
         (Reason::ResourceLimit, RoutingBudget),
-        (Reason::NoConvergence, IncompleteTable),
+        (Reason::NoConvergence, RoutingCycle),
         (Reason::AlternativesNotCollected, IncompleteTable),
         (Reason::PolicyClauseNotEvaluated, IncompleteTable),
     ] {
