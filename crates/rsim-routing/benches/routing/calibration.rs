@@ -6,14 +6,14 @@ use std::time::Instant;
 
 use rsim_core::Prefix;
 use rsim_routing::Platform;
-use rsim_routing::bgp::converge::domain_metrics;
+use rsim_routing::bgp::converge::{domain_metrics, search_metrics};
 use rsim_routing::bgp::{
     Aggregate, AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, ComputeOptions, Convergence,
     Family, IgpView, Method, NetworkRoute, Peer, Resolution, RouteKey, RouteState, Seed,
     SessionKind, compute_with,
 };
 
-use super::{LIVE, PEAK, neighbor, out, reset_peak, v4};
+use super::{COUNT, LIVE, PEAK, neighbor, out, reset_peak, v4};
 
 #[path = "calibration/evpn.rs"]
 mod evpn;
@@ -98,15 +98,21 @@ fn seed(device: &str, key: RouteKey, i: u8) -> Seed {
     }
 }
 
+// Call after all group workers have joined. Drop the reports before
+// sampling retained bytes, including any capacity in the report vector.
+pub(super) fn drain() -> (usize, (usize, usize, usize, usize)) {
+    (search_metrics::take().len(), domain_metrics::take())
+}
+
 fn measure(label: &str, f: impl FnOnce() -> BgpResult) -> BgpResult {
-    domain_metrics::take();
+    drain();
     let start = reset_peak();
     let t = Instant::now();
-    let r = f();
+    let (r, workers) = search_metrics::with_workers(super::env_num("RSIM_ROUTING_WORKERS", 8), f);
     let us = t.elapsed().as_micros();
     let peak = PEAK.load(Ordering::Relaxed) - start;
+    let (reports, (budgets, visits, bytes, rejected)) = drain();
     let held = LIVE.load(Ordering::Relaxed) - start;
-    let (budgets, visits, bytes, rejected) = domain_metrics::take();
     let parts = || r.groups.iter().flat_map(|g| &g.parts);
     let steps: usize = parts().map(|p| p.steps).sum();
     let largest = parts().map(|p| p.variables).max().unwrap_or_default();
@@ -115,8 +121,13 @@ fn measure(label: &str, f: impl FnOnce() -> BgpResult) -> BgpResult {
         .count();
     let rounds: usize = r.groups.iter().map(|g| g.rounds).sum();
     let cycles = r.groups.iter().flat_map(|g| g.forward_cycles()).count();
+    let measurement = if COUNT.load(Ordering::Relaxed) {
+        format!("heap_start={start} peak_delta={peak} held_delta={held}")
+    } else {
+        format!("us={us}")
+    };
     out(format!(
-        "{label} us={us} heap_start={start} peak_delta={peak} held_delta={held} budgets={budgets} max_visits={visits} max_bytes={bytes} rejected={rejected} groups={} rows={} rounds={rounds} cycles={cycles} largest_part={largest} steps={steps} capped={capped} affected={} worst={:?}",
+        "{label} {measurement} workers={workers} search_reports={reports} budgets={budgets} max_visits={visits} max_bytes={bytes} rejected={rejected} groups={} rows={} rounds={rounds} cycles={cycles} largest_part={largest} steps={steps} capped={capped} affected={} worst={:?}",
         r.groups.len(),
         r.routes.len(),
         r.affected.len(),
@@ -202,6 +213,12 @@ pub(super) fn run(case: &str) {
         std::thread::available_parallelism().unwrap()
     ));
     match case {
+        "repeat" => {
+            for _ in 0..4 {
+                ambiguity(2, 2, false, 2048);
+                assert_eq!(drain(), (0, (0, 0, 0, 0)));
+            }
+        }
         "fabric" | "withdrawal" => fabric::run(case),
         "guard" => guard::run(),
         "limits" => limits::run(),

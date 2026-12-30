@@ -1,3 +1,4 @@
+//! Set `RSIM_SCALE_COUNT=0` for timing without heap accounting or the heap cap.
 //! The scale benchmark: a generated estate of `RSIM_SCALE_PERCENT` % of
 //! 10,000 routers, 1,000 firewalls with 60,000 rules and 60,000 endpoints
 //! (default 1 %). A counting allocator measures the live heap bytes and the
@@ -18,10 +19,12 @@
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[path = "support/pages.rs"]
+mod pages;
+
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rsim_cli::commands::Loaded;
@@ -32,48 +35,22 @@ use rsim_core::{Header, PROTO_TCP, PROTO_UDP, PacketSet, SetSpec, VerdictKind};
 use rsim_engine::{Answer, ExecOptions, Executor, Query, Twin};
 use rsim_topologies::{ScaleOpts, dmz_network, scale_estate, server, user, user_network};
 
-struct Counting;
+#[path = "../../rsim-test-support/benches/support/capped.rs"]
+mod capped;
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
+use capped::{CAP, COUNT, LIVE, PEAK, reset_peak};
 
-static LIVE: AtomicIsize = AtomicIsize::new(0);
-static PEAK: AtomicIsize = AtomicIsize::new(0);
-static CAP: AtomicIsize = AtomicIsize::new(isize::MAX);
-
-fn grew(by: isize) {
-    let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
-    PEAK.fetch_max(now, Ordering::Relaxed);
-    if now > CAP.load(Ordering::Relaxed) {
-        let _ = std::io::stderr().write_all(b"the live heap passed the cap; stop\n");
-        std::process::abort();
+fn page_measurement(took: Duration, peak: isize, returned: usize, held: Option<isize>) -> String {
+    if !COUNT.load(Ordering::Relaxed) {
+        return format!("us={}", took.as_micros());
     }
+    let held = held.map(|n| format!(" held_bytes={n}")).unwrap_or_default();
+    format!("peak_bytes={peak} ({}){held}", pages::cost(peak, returned))
 }
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size() as isize);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        grew(n as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, n) }
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
 
 fn live() -> isize {
     LIVE.load(Ordering::Relaxed)
-}
-
-/// Sets the peak to the live heap, and gives the live heap.
-fn reset_peak() -> isize {
-    let now = live();
-    PEAK.store(now, Ordering::Relaxed);
-    now
 }
 
 fn mib(b: isize) -> f64 {
@@ -100,6 +77,10 @@ fn median(n: usize, mut f: impl FnMut()) -> Duration {
             t.elapsed()
         })
         .collect();
+    out(format!(
+        "samples_ns={:?}",
+        v.iter().map(Duration::as_nanos).collect::<Vec<_>>()
+    ));
     v.sort();
     v[n / 2]
 }
@@ -118,6 +99,9 @@ fn kinds(a: &Answer) -> Vec<String> {
 }
 
 fn main() {
+    let count = std::env::var("RSIM_SCALE_COUNT").as_deref() != Ok("0");
+    COUNT.store(count, Ordering::Relaxed);
+    run::report("scale", count, false);
     let percent: f64 = env("RSIM_SCALE_PERCENT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
@@ -307,16 +291,23 @@ fn main() {
         let peak = PEAK.load(Ordering::Relaxed) - before;
         let held = live() - before;
         out(format!(
-            "fib table, a first page of 100 rows with the build of the columns: {} rows of {}, {:.2} s, peak heap {:.1} MiB ({:.0} B per row of the table), columns held {:.1} MiB ({:.0} B per row)",
+            "fib cold page returned={} matches={} {}",
             r.rows.len(),
             r.total,
-            took.as_secs_f64(),
-            mib(peak),
-            peak as f64 / r.total as f64,
-            mib(held),
-            held as f64 / r.total as f64
+            page_measurement(took, peak, r.rows.len(), Some(held)),
         ));
-        let device = r.rows[0][0].as_str().unwrap_or_default().to_string();
+        let Some(device) = r
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            assert_eq!(r.total, 0);
+            let export = pages::export(|sel| tables::show("scale", &loaded, "fib", sel).unwrap());
+            out(format!("fib export {export:?}"));
+            return;
+        };
         drop(r);
         let mut device_page = page.clone();
         device_page
@@ -349,22 +340,29 @@ fn main() {
         let before = reset_peak();
         let t = Instant::now();
         let r = tables::show("scale", &loaded, "fib", &Selection::default()).unwrap();
-        let rows_took = t.elapsed();
-        let rows_peak = PEAK.load(Ordering::Relaxed) - before;
-        let held = live() - before;
         let json = serde_json::to_vec(&r).unwrap();
         let took = t.elapsed();
         let peak = PEAK.load(Ordering::Relaxed) - before;
         out(format!(
-            "fib table, all rows as JSON: {} rows, {:.1} MiB of JSON; rows {:.2} s, peak heap {:.1} MiB, answer held {:.1} MiB; with the JSON {:.2} s, peak heap {:.1} MiB ({:.0} B per row)",
+            "fib JSON page returned={} matches={} json_bytes={} {}",
+            r.rows.len(),
             r.total,
-            mib(json.len() as isize),
-            rows_took.as_secs_f64(),
-            mib(rows_peak),
-            mib(held),
-            took.as_secs_f64(),
-            mib(peak),
-            peak as f64 / r.total as f64
+            json.len(),
+            page_measurement(took, peak, r.rows.len(), None)
+        ));
+        drop((r, json));
+        let before = reset_peak();
+        let t = Instant::now();
+        let export = pages::export(|sel| tables::show("scale", &loaded, "fib", sel).unwrap());
+        let took = t.elapsed();
+        let peak = PEAK.load(Ordering::Relaxed) - before;
+        out(format!(
+            "fib JSON export pages={} returned={} matches={} json_bytes={} {}",
+            export.pages,
+            export.rows,
+            export.matches,
+            export.bytes,
+            page_measurement(took, peak, export.rows, None),
         ));
     }
 }

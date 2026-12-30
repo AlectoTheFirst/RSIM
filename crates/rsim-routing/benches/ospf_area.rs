@@ -2,7 +2,9 @@
 //! (default 1,000) in a grid of `RSIM_OSPF_COLUMNS` columns (default 32).
 //! Each router has a loopback and a point-to-point link of cost 10 to the
 //! router on its right and to the router below it, so the area has many
-//! equal-cost paths. A counting allocator measures the peak heap above the
+//! equal-cost paths. Set `RSIM_OSPF_COLUMNS=1` for a chain or
+//! `RSIM_OSPF_SHAPE=star` for links from the first router to all others.
+//! A counting allocator measures the peak heap above the
 //! start of each measure and the count of allocations.
 //! Counting updates shared counters for every successful allocation.
 //! For timing without counter contention, use `RSIM_OSPF_COUNT=0`.
@@ -154,8 +156,8 @@ fn interface(
     }
 }
 
-/// The OSPF inputs of a grid of `routers` routers in `columns` columns.
-fn grid(routers: usize, columns: usize) -> BTreeMap<String, RouterInput> {
+/// The OSPF inputs of a grid or a star, with the same link costs.
+fn area(routers: usize, columns: usize, star: bool) -> BTreeMap<String, RouterInput> {
     let mut interfaces: Vec<Vec<OspfInterface>> = (0..routers)
         .map(|i| {
             vec![interface(
@@ -168,30 +170,36 @@ fn grid(routers: usize, columns: usize) -> BTreeMap<String, RouterInput> {
         })
         .collect();
     let mut k = 0;
-    for i in 0..routers {
-        let right = (i % columns + 1 < columns).then_some(i + 1);
-        let below = Some(i + columns);
-        for j in [right, below]
-            .into_iter()
-            .flatten()
-            .filter(|j| *j < routers)
-        {
-            let (a, b) = link(k);
-            interfaces[i].push(interface(
-                format!("eth{k}"),
-                a,
-                31,
-                NetworkType::PointToPoint,
-                10,
-            ));
-            interfaces[j].push(interface(
-                format!("eth{k}"),
-                b,
-                31,
-                NetworkType::PointToPoint,
-                10,
-            ));
-            k += 1;
+    let mut connect = |i: usize, j: usize| {
+        let (a, b) = link(k);
+        interfaces[i].push(interface(
+            format!("eth{k}"),
+            a,
+            31,
+            NetworkType::PointToPoint,
+            10,
+        ));
+        interfaces[j].push(interface(
+            format!("eth{k}"),
+            b,
+            31,
+            NetworkType::PointToPoint,
+            10,
+        ));
+        k += 1;
+    };
+    if star {
+        for j in 1..routers {
+            connect(0, j);
+        }
+    } else {
+        for i in 0..routers {
+            if i % columns + 1 < columns && i + 1 < routers {
+                connect(i, i + 1);
+            }
+            if columns < routers - i {
+                connect(i, i + columns);
+            }
         }
     }
     interfaces
@@ -232,20 +240,34 @@ fn grid(routers: usize, columns: usize) -> BTreeMap<String, RouterInput> {
         .collect()
 }
 
+#[path = "../../rsim-test-support/benches/support/run.rs"]
+mod run;
+
 fn main() {
     // The heap stays counted or not counted for the whole run, so a free
     // after the switch matches its allocation.
     COUNT.store(env_num("RSIM_OSPF_COUNT", 1) != 0, Ordering::Relaxed);
+    run::report(
+        "ospf_area",
+        COUNT.load(Ordering::Relaxed),
+        cfg!(feature = "bgp-metrics"),
+    );
     let routers = env_num("RSIM_OSPF_ROUTERS", 1000).max(1);
     let columns = env_num("RSIM_OSPF_COLUMNS", 32).max(1);
     let threads = env_num("RSIM_OSPF_THREADS", threads_for(routers));
-    let inputs = grid(routers, columns);
+    let shape = std::env::var("RSIM_OSPF_SHAPE").unwrap_or_else(|_| "grid".into());
+    let layout = match shape.as_str() {
+        "grid" => format!("in {columns} columns"),
+        "star" => "in a star".to_string(),
+        _ => panic!("RSIM_OSPF_SHAPE must be grid or star"),
+    };
+    let inputs = area(routers, columns, shape == "star");
 
     let start = reset_peak();
     let t = Instant::now();
     let built = build(&inputs);
     out(format!(
-        "ospf area: {routers} routers in {columns} columns, build of {} databases in {:.3} s, {}",
+        "ospf area: {routers} routers {layout}, build of {} databases in {:.3} s, {}",
         built.databases.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)

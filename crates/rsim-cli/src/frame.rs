@@ -18,6 +18,7 @@
 //! A text column of type address or prefix has its distinct values in the
 //! prefix table of `rsim-core`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -236,8 +237,8 @@ impl FrameBuilder {
             .iter()
             .filter_map(|k| def.columns.iter().position(|c| c.name == *k))
             .map(|i| {
-                let (kind, _, values) = &parts[i];
-                (i, key_ranks(*kind, values, key_text))
+                let values = &parts[i].2;
+                (i, key_ranks(def.columns[i].kind, values, key_text))
             })
             .collect();
         let slot = |k: u32| if k == NULL { 0 } else { k as usize + 1 };
@@ -328,33 +329,69 @@ fn list_json(values: &ArrayRef, e: usize) -> String {
     .to_string()
 }
 
-/// The ranks of the slots of a key column: by the text of each value, with
-/// null as the text `null`.
+// A numeric sort key can coincide with a literal value. Only a typed
+// prefix can discard the spelling of an equivalent address.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identity<'a> {
+    Null,
+    Prefix,
+    Literal(&'a str),
+    Value,
+}
+
+type Slot<'a> = (Cow<'a, str>, Identity<'a>);
+
+fn slot_keys<'a>(
+    ty: ColumnType,
+    values: &'a ArrayRef,
+    key_text: &(dyn Fn(&str) -> Option<String> + Sync),
+    ordered: bool,
+) -> Vec<Slot<'a>> {
+    let mut keys = Vec::with_capacity(values.len() + 1);
+    keys.push((Cow::Borrowed("null"), Identity::Null));
+    let entry = |e| match kind(ty) {
+        Kind::Text => {
+            let raw = values.as_string::<i32>().value(e);
+            if (ordered || ty == ColumnType::Prefix)
+                && let Some(order) = key_text(raw)
+            {
+                let identity = if ty == ColumnType::Prefix {
+                    Identity::Prefix
+                } else {
+                    Identity::Literal(raw)
+                };
+                (Cow::Owned(order), identity)
+            } else {
+                (Cow::Borrowed(raw), Identity::Literal(raw))
+            }
+        }
+        Kind::Integer => (
+            Cow::Owned(values.as_primitive::<UInt64Type>().value(e).to_string()),
+            Identity::Value,
+        ),
+        Kind::Boolean => (
+            Cow::Owned(values.as_boolean().value(e).to_string()),
+            Identity::Value,
+        ),
+        Kind::List => (Cow::Owned(list_json(values, e)), Identity::Value),
+    };
+    keys.par_extend(
+        (0..values.len())
+            .into_par_iter()
+            .with_min_len(CHUNK)
+            .map(entry),
+    );
+    keys
+}
+
 fn key_ranks(
-    kind: Kind,
+    ty: ColumnType,
     values: &ArrayRef,
     key_text: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Vec<u32> {
-    let n = values.len();
-    let mut texts: Vec<String> = (0..n)
-        .into_par_iter()
-        .with_min_len(CHUNK)
-        .map(|e| match kind {
-            Kind::Text => {
-                let s = values.as_string::<i32>().value(e);
-                key_text(s).unwrap_or_else(|| s.to_string())
-            }
-            Kind::Integer => values.as_primitive::<UInt64Type>().value(e).to_string(),
-            Kind::Boolean => values.as_boolean().value(e).to_string(),
-            Kind::List => list_json(values, e),
-        })
-        .collect();
-    texts.push("null".to_string());
-    // The null text is the last value; its rank goes to slot 0.
-    let all = dense_ranks(n + 1, |a, b| texts[a].cmp(&texts[b]));
-    let mut ranks = Vec::with_capacity(n + 1);
-    ranks.push(all[n + 1]);
-    ranks.extend_from_slice(&all[1..=n]);
+    let slots = slot_keys(ty, values, key_text, true);
+    let mut ranks = dense_ranks(slots.len(), |a, b| slots[a].cmp(&slots[b]));
+    ranks.remove(0);
     ranks
 }
 
@@ -1214,37 +1251,11 @@ pub enum Change {
     Changed(u32, u32),
 }
 
-/// The text of each slot of a column: slot 0 has the text `null`, and a
-/// value has the text of [`key_ranks`].
-fn slot_texts(
-    c: &FrameColumn,
-    key_text: &(dyn Fn(&str) -> Option<String> + Sync),
-    null: &str,
-) -> Vec<String> {
-    let n = c.slots() - 1;
-    let mut t = Vec::with_capacity(n + 1);
-    t.push(null.to_string());
-    for e in 0..n {
-        t.push(match c.kind {
-            Kind::Text => {
-                let s = c.text(e);
-                key_text(s).unwrap_or_else(|| s.to_string())
-            }
-            Kind::Integer => c.integer(e).to_string(),
-            Kind::Boolean => c.boolean(e).to_string(),
-            Kind::List => list_json(c.data.values(), e),
-        });
-    }
-    t
-}
-
-/// The ids of the slots of 1 column in 2 frames: equal texts have equal
-/// ids, and the ids are in the order of the texts.
-fn joint_ids(a: &[String], b: &[String]) -> (Vec<u32>, Vec<u32>) {
-    let mut all: Vec<&str> = a.iter().chain(b).map(String::as_str).collect();
+fn joint_ids<T: Ord>(a: &[T], b: &[T]) -> (Vec<u32>, Vec<u32>) {
+    let mut all: Vec<_> = a.iter().chain(b).collect();
     all.sort_unstable();
     all.dedup();
-    let id = |t: &String| all.binary_search(&t.as_str()).unwrap_or(0) as u32;
+    let id = |t: &T| all.binary_search(&t).expect("slot in combined dictionary") as u32;
     (a.iter().map(id).collect(), b.iter().map(id).collect())
 }
 
@@ -1270,19 +1281,19 @@ pub fn diff(
         .collect();
     // For each column: its index and the ids of its slots in each frame.
     type Ids = Vec<(usize, Vec<u32>, Vec<u32>)>;
-    let ids = |cols: &[usize], null: &str| -> Ids {
+    let ids = |cols: &[usize], ordered: bool| -> Ids {
         cols.iter()
             .map(|i| {
-                let a = slot_texts(&before.columns[*i], key_text, null);
-                let b = slot_texts(&after.columns[*i], key_text, null);
+                let ty = def.columns[*i].kind;
+                let a = slot_keys(ty, before.columns[*i].data.values(), key_text, ordered);
+                let b = slot_keys(ty, after.columns[*i].data.values(), key_text, ordered);
                 let (x, y) = joint_ids(&a, &b);
                 (*i, x, y)
             })
             .collect()
     };
-    let kid = ids(&keys, "null");
-    // A null value is not equal to the text `null`.
-    let vid = ids(&values, "\0");
+    let kid = ids(&keys, true);
+    let vid = ids(&values, false);
     // The ids of a row of `before` (side 0) or `after` (side 1).
     let id = |ids: &Ids, side: usize, row: usize| -> Vec<u32> {
         ids.iter()
