@@ -242,6 +242,21 @@ fn check_routes(e: &Env, withdrawn: bool, recovered: bool) {
     if withdrawn {
         assert_eq!(store.read_blob(&v4.blob.unwrap()).unwrap(), WITHDRAWN);
         assert_eq!(v6.status == SectionStatus::Fresh, recovered);
+        // A valid but stale IPv6 row still belongs to the historical table.
+        // An invalid contributor supplies no rows, even after pruning.
+        let batches = store.read_table(&snapshot, &rsim_store::ROUTES).unwrap();
+        let mut count = 0;
+        for (_, batch) in batches {
+            let column = |name| batch.column_by_name(name).unwrap().as_any();
+            for i in 0..batch.num_rows() {
+                let source = column("blob").downcast_ref::<StringArray>().unwrap();
+                let index = column("index").downcast_ref::<UInt64Array>().unwrap();
+                assert_eq!(source.value(i), v6.blob.unwrap().to_string());
+                assert_eq!(index.value(i), 0);
+                count += 1;
+            }
+        }
+        assert_eq!(count, usize::from(v6.change_hash.is_some()));
     }
     let (inputs, _) = estate::inputs(&store, &snapshot).unwrap();
     let estate::Input::Vyos {

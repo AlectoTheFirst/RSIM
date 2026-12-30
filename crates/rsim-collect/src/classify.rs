@@ -159,7 +159,8 @@ pub(crate) fn classify_with_reader<E>(
                 rsim_store::transport::WIREGUARD | rsim_store::transport::WIREGUARD_STATS
             ) && o.blob.is_some()
                 && !forced
-                && (o.change_hash == Some(hash) || spec.class == Class::Volatile)
+                && (o.change_hash == Some(hash)
+                    || (spec.class == Class::Volatile && o.change_hash.is_some()))
         };
         // An incomplete extract has a blob for ingestion but no reusable hash.
         let mut partial = false;
@@ -808,6 +809,37 @@ mod tests {
             &none,
         );
         assert!(later.changed.contains(&Class::Observation));
+    }
+
+    #[test]
+    fn a_rejected_retained_contributor_is_retried_even_if_its_bytes_match() {
+        let keys = Keys::new([1; 32], [2; 32]);
+        let mut input = sections(vec![
+            observed("a", false, SPEEDS, Ok(b"eth0 1")),
+            observed("b", false, SPEEDS, Ok(b"eth1 2")),
+        ]);
+        input.sections[1].spec.class = Class::Volatile;
+        let first = classify(&keys, &input, None, false, &|_| None);
+        input.sections[0].result = Ok(Vec::new());
+        let reduced = classify(&keys, &input, Some(&manifest(&first)), false, &|_| {
+            Some(b"malformed".to_vec())
+        });
+        assert_eq!(table_rows(&reduced), [("a".into(), vec![])]);
+        assert!(matches!(
+            reduced.sections[1].status,
+            SectionStatus::Old { .. }
+        ));
+        assert_eq!(reduced.sections[1].change_hash, None);
+        let stored = blobs(&keys, &[&first, &reduced]);
+        let recovered = classify(&keys, &input, Some(&manifest(&reduced)), false, &|h| {
+            stored.get(h).cloned()
+        });
+        assert_eq!(recovered.sections[1], first.sections[1]);
+        assert_eq!(
+            table_rows(&recovered),
+            [("a".into(), vec![]), ("b".into(), vec!["eth1".into()])]
+        );
+        assert!(recovered.extract_errors.is_empty());
     }
 
     #[test]

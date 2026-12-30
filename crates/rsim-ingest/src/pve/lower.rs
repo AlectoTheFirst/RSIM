@@ -154,16 +154,16 @@ impl Membership {
         self.native.iter().chain(self.tagged.values())
     }
 
-    /// The tag of a bridge domain on the port, `None` for the untagged
-    /// frames.
-    fn tag_of(&self, d: &BridgeDomainId) -> Option<Option<u16>> {
-        if self.native.as_ref() == Some(d) {
-            return Some(None);
+    /// The native domain takes precedence, then the lowest tag on the port.
+    fn tags_by_domain(&self) -> BTreeMap<&BridgeDomainId, Option<u16>> {
+        let mut tags = BTreeMap::new();
+        if let Some(native) = &self.native {
+            tags.insert(native, None);
         }
-        self.tagged
-            .iter()
-            .find(|(_, x)| *x == d)
-            .map(|(v, _)| Some(*v))
+        for (tag, domain) in &self.tagged {
+            tags.entry(domain).or_insert(Some(*tag));
+        }
+        tags
     }
 }
 
@@ -435,6 +435,7 @@ pub(crate) fn guest_links(
                         .extend(br.addresses.iter().map(|(a, _)| (*a, br.span.clone())));
                 }
             }
+            let tags = std::cell::LazyCell::new(|| m.tags_by_domain());
             for p in &lay.ports {
                 let (Some(mac), Some(pm)) = (p.nic.mac, &p.membership) else {
                     continue;
@@ -442,7 +443,7 @@ pub(crate) fn guest_links(
                 let Some(bd) = &pm.native else {
                     continue;
                 };
-                if let Some(tag) = m.tag_of(bd) {
+                if let Some(&tag) = tags.get(bd) {
                     links
                         .entry((dev.clone(), name.clone(), tag, mac))
                         .and_modify(|owner| *owner = None)
@@ -786,8 +787,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let Some(peer) = ext.and_then(|e| e.peers.get(name)).and_then(|p| p.first()) else {
             continue;
         };
-        for d in m.domains() {
-            let tag = m.tag_of(d).flatten();
+        for (d, tag) in m.tags_by_domain() {
             if let Some(seg) = joins
                 .segments
                 .get(&(peer.far.0.clone(), peer.far.1.clone(), tag))
@@ -1447,8 +1447,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             };
             let meta = l.meta(&format!("{port}/vids"), vec![span.clone()]);
             let pid = PortId::new(port);
+            let tags = m.tags_by_domain();
             for d in &domains {
-                if m.tag_of(d).is_none() {
+                if !tags.contains_key(d) {
                     flood
                         .entry(d.clone())
                         .or_default()
@@ -1523,5 +1524,56 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 stacked: stacked_bds,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_tags(membership: &Membership) -> usize {
+        let mut scans = 0;
+        let mut reference = BTreeMap::new();
+        for domain in membership.domains() {
+            let tag = if membership.native.as_ref() == Some(domain) {
+                None
+            } else {
+                membership.tagged.iter().find_map(|(tag, candidate)| {
+                    scans += 1;
+                    (domain == candidate).then_some(*tag)
+                })
+            };
+            reference.insert(domain, tag);
+        }
+        assert_eq!(membership.tags_by_domain(), reference);
+        scans
+    }
+
+    #[test]
+    fn default_vlan_range_visits_each_tag_once_and_duplicates_keep_the_first_match() {
+        let (first, last) = profile::VLAN_AWARE_VIDS;
+        let native = BridgeDomainId::new("vmbr0");
+        let mut membership = Membership {
+            native: Some(native.clone()),
+            tagged: (first..=last)
+                .map(|v| (v, BridgeDomainId::new(format!("vmbr0v{v}"))))
+                .collect(),
+            ..Membership::default()
+        };
+        assert_eq!(membership.tagged.len(), 4093);
+        assert_eq!(check_tags(&membership), 8_378_371);
+        let duplicate = membership.tagged[&first].clone();
+        membership.tagged = BTreeMap::from([
+            (first, duplicate.clone()),
+            (4, native.clone()),
+            (9, duplicate.clone()),
+        ]);
+        membership.invalid_vids = Some(SourceSpan::line("network", 2));
+        check_tags(&membership);
+        let tags = membership.tags_by_domain();
+        assert_eq!(tags.get(&native), Some(&None));
+        assert_eq!(tags.get(&duplicate), Some(&Some(first)));
+        assert_eq!(tags.len(), 2);
+        assert!(Membership::default().tags_by_domain().is_empty());
     }
 }

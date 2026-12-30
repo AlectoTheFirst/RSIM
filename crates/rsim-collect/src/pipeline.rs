@@ -511,8 +511,8 @@ impl Collector {
             .map(|(id, job)| (id.clone(), job.forced))
             .collect();
         let (approve, approval) = tokio::sync::oneshot::channel();
-        let (cap_tx, cap_rx) = mpsc::channel::<(Capture, bool)>(cap);
-        let (cls_tx, cls_rx) = mpsc::channel::<(Result<Classified, StoreError>, bool)>(cap);
+        let (cap_tx, cap_rx) = mpsc::channel(cap);
+        let (cls_tx, cls_rx) = mpsc::channel(cap);
 
         let fetch = fetch_stage(
             due.into_values(),
@@ -579,7 +579,15 @@ impl Collector {
         self.requested.clear();
 
         for r in &results {
-            self.scheduler.record(&r.device.id, now, r.forced, r.failed);
+            // Successful reads keep the cycle cadence. Backoff starts when
+            // the device finishes, before any wait for classification.
+            let at = if r.failed {
+                r.attempt.completed_at
+            } else {
+                now
+            };
+            self.scheduler
+                .record(&r.device.id, at, r.attempt.forced, r.failed);
             if r.failed {
                 report.failed.push(r.device.id.clone());
             } else {
@@ -628,9 +636,9 @@ impl Collector {
 /// Fetches the due devices within the limits. A device in `times` gets its
 /// own time limits. A fetch keeps its permits until the next stage takes
 /// its capture, so a full channel stops new fetches.
-pub(crate) async fn fetch_stage(
+async fn fetch_stage(
     jobs: impl IntoIterator<Item = Due>,
-    out: mpsc::Sender<(Capture, bool)>,
+    out: mpsc::Sender<(Capture, Attempt)>,
     sources: BTreeMap<Vendor, Arc<dyn Source>>,
     limits: Limits,
     times: Arc<BTreeMap<String, TimeLimits>>,
@@ -693,7 +701,11 @@ pub(crate) async fn fetch_stage(
                 collected_at,
                 sections,
             };
-            out.send((capture, job.forced))
+            let attempt = Attempt {
+                forced: job.forced,
+                completed_at: clock.now_ms(),
+            };
+            out.send((capture, attempt))
                 .await
                 .map_err(|_| CollectError::Stage("classification stopped".into()))?;
             Ok::<_, CollectError>(vendor)
@@ -710,15 +722,15 @@ fn worker_error(error: tokio::task::JoinError) -> CollectError {
 /// `workers` captures at the same time. The blobs are written before the
 /// snapshot that names them.
 async fn process_stage(
-    mut captures: mpsc::Receiver<(Capture, bool)>,
-    out: mpsc::Sender<(Result<Classified, StoreError>, bool)>,
+    mut captures: mpsc::Receiver<(Capture, Attempt)>,
+    out: mpsc::Sender<(Result<Classified, StoreError>, Attempt)>,
     store: Arc<Store>,
     state: Arc<BTreeMap<String, DeviceManifest>>,
     workers: usize,
 ) -> Result<(), CollectError> {
     let permits = Arc::new(Semaphore::new(workers));
     let mut tasks = JoinSet::new();
-    while let Some((capture, forced)) = captures.recv().await {
+    while let Some((capture, attempt)) = captures.recv().await {
         let Ok(permit) = permits.clone().acquire_owned().await else {
             break;
         };
@@ -734,7 +746,7 @@ async fn process_stage(
                     store.keys(),
                     &capture,
                     prev,
-                    forced,
+                    attempt.forced,
                     &old,
                     &mut |_, bytes| store.put_blob(bytes).map(|_| ()),
                 )
@@ -745,7 +757,7 @@ async fn process_stage(
                     "device {dev_id}: classification worker panicked"
                 )))
             });
-            let sent = out.send((classified, forced)).await;
+            let sent = out.send((classified, attempt)).await;
             drop(permit);
             sent.map_err(|_| CollectError::Stage("storage stopped".into()))
         });
@@ -759,9 +771,15 @@ async fn process_stage(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Attempt {
+    forced: bool,
+    completed_at: u64,
+}
+
 struct DeviceResult {
     device: Device,
-    forced: bool,
+    attempt: Attempt,
     failed: bool,
     changed: Vec<Class>,
     extract_errors: Vec<(String, String)>,
@@ -807,7 +825,7 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 /// before `cutoff`.
 #[allow(clippy::too_many_arguments)]
 fn store_stage(
-    mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
+    mut rx: mpsc::Receiver<(Result<Classified, StoreError>, Attempt)>,
     expected: BTreeMap<String, bool>,
     approval: tokio::sync::oneshot::Receiver<Result<(), CollectError>>,
     store: &Store,
@@ -847,11 +865,11 @@ fn store_stage(
         cycle.remove(d);
     }
     let mut results = BTreeMap::new();
-    while let Some((c, forced)) = rx.blocking_recv() {
+    while let Some((c, attempt)) = rx.blocking_recv() {
         let c = c?;
         let unexpected =
             || StoreError::Invalid(format!("unexpected collection result for {}", c.device.id));
-        if expected.get(&c.device.id) != Some(&forced) {
+        if expected.get(&c.device.id) != Some(&attempt.forced) {
             return Err(unexpected().into());
         }
         let std::collections::btree_map::Entry::Vacant(slot) = results.entry(c.device.id.clone())
@@ -901,7 +919,7 @@ fn store_stage(
         )?;
         slot.insert(DeviceResult {
             device: c.device,
-            forced,
+            attempt,
             failed: c.failed,
             changed: c.changed.into_iter().collect(),
             extract_errors: c.extract_errors,
@@ -1067,6 +1085,53 @@ mod tests {
             route: Default::default(),
             interval: crate::DEFAULT_INTERVAL,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_retry_from_each_completion_and_successes_keep_the_cycle_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let transport = Arc::new(FakeTransport::new(Duration::from_secs(15)));
+        transport.reply("a", "show", Ok(b"config".to_vec()));
+        let devices = ["a", "b", "c", "d", "e", "f"].map(vyos);
+        let clock = Arc::new(TokioClock::new(0));
+        let mut collector = Collector::new(
+            store,
+            Box::new(devices.to_vec()),
+            Schedule {
+                spread: false,
+                slack: Duration::ZERO,
+                ..Schedule::default()
+            },
+            Limits {
+                devices: 1,
+                ..Limits::default()
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_source(Arc::new(OneSection(transport)));
+
+        let report = collector.run_cycle().await.unwrap();
+        assert_eq!(report.collected, ["a"]);
+        assert_eq!(report.failed, ["b", "c", "d", "e", "f"]);
+        assert_eq!(clock.now_ms(), 90_000);
+        let schedule = &collector.scheduler;
+        assert_eq!(schedule.due_at(&devices[0]), 60_000);
+        assert_eq!(schedule.due_at(&devices[1]), 90_000);
+        assert_eq!(schedule.due_at(&devices[5]), 150_000);
+        assert!(schedule.due(149_999, &devices[5..]).is_empty());
+        assert!(schedule.due(150_000, &devices[5..])[0].forced);
+        assert!(!schedule.due(899_999, &devices[..1])[0].forced);
+        assert!(schedule.due(900_000, &devices[..1])[0].forced);
+
+        let second = collector.run_cycle().await.unwrap();
+        assert_eq!(second.collected, ["a"]);
+        assert_eq!(second.failed, ["b"]);
+        assert_eq!(clock.now_ms(), 120_000);
+        assert_eq!(collector.scheduler.due_at(&devices[0]), 150_000);
+        assert_eq!(collector.scheduler.due_at(&devices[1]), 240_000);
+        assert_eq!(collector.scheduler.due_at(&devices[5]), 150_000);
     }
 
     struct CycleSource {
@@ -1272,7 +1337,14 @@ mod tests {
                     if invalid_table {
                         result.tables.insert("absent-table".into(), Vec::new());
                     }
-                    tx.blocking_send((Ok(result), true)).unwrap();
+                    tx.blocking_send((
+                        Ok(result),
+                        Attempt {
+                            forced: true,
+                            completed_at: 1,
+                        },
+                    ))
+                    .unwrap();
                 }
                 drop(tx);
                 if let Some(value) = approval {
