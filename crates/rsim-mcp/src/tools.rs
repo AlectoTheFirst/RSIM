@@ -458,6 +458,8 @@ struct Reload<T> {
     held: Mutex<Held<T>>,
     /// Signals the end of a build.
     idle: Condvar,
+    /// Outlives the worker's reference to the snapshots during publication.
+    publishing: Arc<Mutex<()>>,
     load: Load<T>,
     version: fn(&T) -> Option<u64>,
     on_retire: Option<OnRetire<T>>,
@@ -488,6 +490,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
                 head_error: None,
             }),
             idle: Condvar::new(),
+            publishing: Arc::new(Mutex::new(())),
             load,
             version,
             on_retire: None,
@@ -536,12 +539,15 @@ impl<T: Send + Sync + 'static> Reload<T> {
             .cloned()
     }
 
-    /// Waits until no build runs.
+    /// Waits for the build and for the worker to release its snapshot pins.
     fn wait(&self) {
         let mut h = self.lock();
         while h.building.is_some() {
             h = self.idle.wait(h).unwrap_or_else(|p| p.into_inner());
         }
+        drop(h);
+        // The worker clears building before it can drop its own reference.
+        drop(self.publishing.lock().unwrap_or_else(|p| p.into_inner()));
     }
 
     /// The build of a version, with a panic as an error.
@@ -605,6 +611,8 @@ impl<T: Send + Sync + 'static> Reload<T> {
                     let mut h = self.lock();
                     h.building = None;
                     h.failed = Some((head, format!("the build thread does not start: {e}")));
+                    drop(h);
+                    self.idle.notify_all();
                 }
             }
             return Ok(v);
@@ -638,8 +646,10 @@ impl<T: Send + Sync + 'static> Reload<T> {
     }
 
     /// The build of the version `head` on the build thread.
-    fn background(&self, head: u64) {
+    fn background(self: Arc<Self>, head: u64) {
         let out = self.build(head);
+        let publishing = Arc::clone(&self.publishing);
+        let _publication = publishing.lock().unwrap_or_else(|p| p.into_inner());
         let mut h = self.lock();
         match out {
             Ok(v) => {
@@ -652,6 +662,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
         h.building = None;
         drop(h);
         self.idle.notify_all();
+        drop(self);
     }
 }
 
@@ -1952,6 +1963,25 @@ mod tests {
         assert_eq!(*old, 1);
         drop(old);
         assert!(released.upgrade().is_none());
+    }
+
+    #[test]
+    fn waiting_releases_the_workers_reference_on_success_and_failure() {
+        let s = Arc::new(Source::default());
+        s.bad(&[3]);
+        let r = reload(&s);
+        s.set(1);
+        assert_eq!(newest(&r, &s), Ok(1));
+        for (version, previous) in [(2, Some(1)), (3, None)] {
+            s.set(version);
+            assert_eq!(newest(&r, &s), Ok(version - 1));
+            r.wait();
+            assert_eq!(Arc::strong_count(&r), 1);
+            assert_eq!(held(&r), (Some(2), previous));
+        }
+        let current = Arc::downgrade(&r.find(|v| v == 2).unwrap());
+        drop(r);
+        assert!(current.upgrade().is_none());
     }
 
     #[test]
