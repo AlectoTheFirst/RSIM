@@ -710,6 +710,13 @@ impl std::ops::Deref for Column {
 }
 
 impl Column {
+    fn kind(&self) -> Kind {
+        match &self.chunks {
+            Some((chunks, j)) => kind(chunks.def.columns[*j].kind),
+            None => self.kind,
+        }
+    }
+
     fn at(&self, row: usize) -> (&FrameColumn, usize) {
         if let Some((chunks, j)) = &self.chunks {
             let part = chunks.ends.partition_point(|end| *end <= row);
@@ -1191,7 +1198,10 @@ pub struct Page {
 }
 
 /// The columns of the output, with their indexes.
-fn projection(def: &TableDef, sel: &Selection) -> Result<(Vec<String>, Vec<usize>), String> {
+pub(crate) fn projection(
+    def: &TableDef,
+    sel: &Selection,
+) -> Result<(Vec<String>, Vec<usize>), String> {
     let names: Vec<String> = match &sel.columns {
         Some(c) => c.clone(),
         None => def.columns.iter().map(|c| c.name.to_string()).collect(),
@@ -1208,7 +1218,7 @@ fn projection(def: &TableDef, sel: &Selection) -> Result<(Vec<String>, Vec<usize
 pub const MAX_ROWS: usize = 10_000;
 
 /// The first and the end match of the page.
-fn bounds(sel: &Selection, total: usize) -> Result<(usize, usize), String> {
+pub(crate) fn bounds(sel: &Selection, total: usize) -> Result<(usize, usize), String> {
     let start = match &sel.cursor {
         None => 0,
         Some(c) => c
@@ -2049,8 +2059,8 @@ pub(crate) fn write_csv(
             if j > 0 {
                 out.write_all(b",")?;
             }
-            let c = &frame.columns[*i];
-            let slot = c.slot(*r as usize);
+            let (c, row) = frame.columns[*i].at(*r as usize);
+            let slot = c.slot(row);
             if slot == 0 {
                 continue;
             }
@@ -2067,24 +2077,27 @@ pub(crate) fn write_csv(
 }
 
 /// The values of a column for some rows as a plain Arrow array.
-fn plain(c: &FrameColumn, rows: &[u32]) -> ArrayRef {
-    let slot = |r: &u32| c.slot(*r as usize).checked_sub(1);
-    match c.kind {
+fn plain(column: &Column, rows: &[u32]) -> ArrayRef {
+    let slot = |r: &u32| {
+        let (c, row) = column.at(*r as usize);
+        c.slot(row).checked_sub(1).map(|e| (c, e))
+    };
+    match column.kind() {
         Kind::Text => Arc::new(StringArray::from_iter(
-            rows.iter().map(|r| slot(r).map(|e| c.text(e))),
+            rows.iter().map(|r| slot(r).map(|(c, e)| c.text(e))),
         )),
         Kind::Integer => Arc::new(UInt64Array::from_iter(
-            rows.iter().map(|r| slot(r).map(|e| c.integer(e))),
+            rows.iter().map(|r| slot(r).map(|(c, e)| c.integer(e))),
         )),
         Kind::Boolean => Arc::new(BooleanArray::from_iter(
-            rows.iter().map(|r| slot(r).map(|e| c.boolean(e))),
+            rows.iter().map(|r| slot(r).map(|(c, e)| c.boolean(e))),
         )),
         Kind::List => {
             let mut b = ListBuilder::new(StringBuilder::new());
             for r in rows {
                 match slot(r) {
                     None => b.append(false),
-                    Some(e) => {
+                    Some((c, e)) => {
                         for v in c.list(e) {
                             b.values().append_value(v);
                         }
@@ -2122,7 +2135,7 @@ pub(crate) fn write_parquet(
         .iter()
         .zip(&e.columns)
         .map(|(i, name)| {
-            let t = match frame.columns[*i].kind {
+            let t = match frame.columns[*i].kind() {
                 Kind::Text => DataType::Utf8,
                 Kind::Integer => DataType::UInt64,
                 Kind::Boolean => DataType::Boolean,

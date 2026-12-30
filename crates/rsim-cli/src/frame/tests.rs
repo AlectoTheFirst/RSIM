@@ -1210,6 +1210,22 @@ fn a_device_projection_only_adds_the_indexes_needed_for_the_filter_and_sort() {
         page_parts(show(def, &merged, &sel).unwrap())
     );
     assert_eq!(bytes(&projected), 0);
+    // Both exporters can read projected cells from the original parts,
+    // including nulls and lists. No global dictionaries are needed.
+    let columns = Selection {
+        columns: sel.columns.clone(),
+        ..Default::default()
+    };
+    for selection in [columns, Selection::default()] {
+        let full = export(def, &merged, &selection).unwrap();
+        let narrow = export(def, &projected, &selection).unwrap();
+        assert_eq!(csv(&merged, &full), csv(&projected, &narrow));
+        assert_eq!(
+            parquet(&merged, &full).unwrap(),
+            parquet(&projected, &narrow).unwrap()
+        );
+        assert_eq!(bytes(&projected), 0);
+    }
     let first = retained(&projected);
     assert!(first < retained(&merged));
     sel.filters.insert("device".into(), vec!["leaf2".into()]);

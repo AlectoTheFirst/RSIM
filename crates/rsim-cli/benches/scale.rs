@@ -7,10 +7,11 @@
 //! The benchmark prints the generation and build times and the heap of the
 //! twin, the time of a path query and of a set query, and the time and
 //! peak heap of requests of the table `fib`: a first page of 100 rows with
-//! the build of the columns and the heap that the columns hold, a page of
-//! 100 rows, a page of the rows of one device, a page sorted by prefix, and
+//! the heap that the request holds, a second page of 100 rows, a page of
+//! one device, a prefix projection, a page sorted by prefix, and
 //! all rows as JSON. `RSIM_SCALE_PHASES` selects the parts, a list of `twin`,
-//! `path`, `set`, `table` and `fulltable`. The default is all. Compare
+//! `path`, `set`, `table` and `fulltable`. Add `joins` to measure a store
+//! with MAC rows across 16 devices and neighbours on another device. Compare
 //! `fulltable` with `RSIM_SCALE_FULL_ROUTERS=0` and `1` in fresh processes
 //! for the heap of one full table. `RSIM_SCALE_FILL=0` builds the route tables
 //! with only the routes of the estate. When the live heap passes
@@ -118,6 +119,12 @@ fn main() {
         (cap_gib * 1024.0 * 1024.0 * 1024.0) as isize,
         Ordering::Relaxed,
     );
+    if on("joins") {
+        joins();
+        if phases.len() == 1 {
+            return;
+        }
+    }
     let mut opts = ScaleOpts::percent(percent);
     opts.fill_tables = env("RSIM_SCALE_FILL").as_deref() != Some("0");
     out(format!("scale {percent} %: {opts:?}"));
@@ -317,24 +324,30 @@ fn main() {
             sort: Some(vec!["-prefix".into()]),
             ..page.clone()
         };
+        let projected = Selection {
+            columns: Some(vec!["prefix".into()]),
+            ..device_page.clone()
+        };
         for (what, sel) in [
-            ("a page of 100 rows".to_string(), &page),
-            (
-                format!("a page of 100 rows of the device {device}"),
-                &device_page,
-            ),
-            ("a page of 100 rows sorted by -prefix".to_string(), &sorted),
+            ("warm page", &page),
+            ("device", &device_page),
+            ("device prefix projection", &projected),
+            ("sorted by -prefix", &sorted),
         ] {
             let before = reset_peak();
             let t = Instant::now();
             let r = tables::show("scale", &loaded, "fib", sel).unwrap();
             let took = t.elapsed();
             out(format!(
-                "fib table, {what}: {} rows of {}, {:.3} s, peak heap {:.1} MiB",
+                "fib {what} returned={} matches={} {}",
                 r.rows.len(),
                 r.total,
-                took.as_secs_f64(),
-                mib(PEAK.load(Ordering::Relaxed) - before)
+                page_measurement(
+                    took,
+                    PEAK.load(Ordering::Relaxed) - before,
+                    r.rows.len(),
+                    Some(live() - before)
+                )
             ));
         }
         let before = reset_peak();
@@ -363,6 +376,75 @@ fn main() {
             export.matches,
             export.bytes,
             page_measurement(took, peak, export.rows, None),
+        ));
+    }
+}
+
+fn joins() {
+    use rsim_test_support::fixture_store;
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("joins");
+    fixture_store::write_mac_estate(&dir, 16, 1024);
+    let topology = format!("store:{}", dir.display());
+    let loaded = rsim_cli::commands::load(&topology).unwrap();
+    let mut scoped = Selection {
+        columns: Some(vec!["mac".into(), "port".into()]),
+        filters: BTreeMap::from([("device".into(), vec!["switch1".into()])]),
+        limit: Some(100),
+        ..Default::default()
+    };
+    let measure = |what, selection: &Selection, matches| {
+        let before = reset_peak();
+        let start = Instant::now();
+        let page = tables::show(&topology, &loaded, "mac", selection).unwrap();
+        let measured = page_measurement(
+            start.elapsed(),
+            PEAK.load(Ordering::Relaxed) - before,
+            page.rows.len(),
+            Some(live() - before),
+        );
+        assert_eq!(page.total, matches);
+        assert_eq!(page.rows.len(), 100);
+        out(format!(
+            "mac {what} returned={} matches={} {measured}",
+            page.rows.len(),
+            page.total
+        ));
+    };
+    measure("projected device", &scoped, 1024);
+    let before = reset_peak();
+    let start = Instant::now();
+    let empty = tables::search_permitted(&topology, &loaded, "mac:02:00:00:00:00:ff", |name| {
+        name == "mac"
+    })
+    .unwrap();
+    let measured = page_measurement(
+        start.elapsed(),
+        PEAK.load(Ordering::Relaxed) - before,
+        0,
+        Some(live() - before),
+    );
+    assert!(empty.groups.is_empty());
+    out(format!("mac absent returned=0 matches=0 {measured}"));
+    scoped.columns = Some(vec!["mac".into(), "ip".into(), "ip_reason".into()]);
+    measure("device addresses", &scoped, 1024);
+    measure("warm device addresses", &scoped, 1024);
+    scoped.filters.clear();
+    measure("all device addresses", &scoped, 16 * 1024);
+    scoped.limit = None;
+    for format in ["csv", "parquet"] {
+        let before = reset_peak();
+        let start = Instant::now();
+        let (bytes, _) = tables::export(&loaded, "mac", format, &scoped).unwrap();
+        let measured = page_measurement(
+            start.elapsed(),
+            PEAK.load(Ordering::Relaxed) - before,
+            16 * 1024,
+            Some(live() - before),
+        );
+        out(format!(
+            "mac {format} returned=16384 bytes={} {measured}",
+            bytes.len()
         ));
     }
 }

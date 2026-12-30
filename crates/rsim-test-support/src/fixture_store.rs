@@ -118,6 +118,59 @@ pub fn write_join_snapshot(dir: &Path, failed: Option<&str>) {
     write_with(dir, true, failed, true);
 }
 
+/// Each switch sees the same MAC addresses. A separate router observes
+/// two addresses of the first MAC, including a duplicate observation.
+pub fn write_mac_estate(dir: &Path, devices: usize, rows: usize) {
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let config = store.put_blob(b"{}").unwrap();
+    let mac = store.put_blob(b"mac_table").unwrap();
+    let neighbours = store.put_blob(b"neighbours").unwrap();
+    let mut cycle = store.begin(TIME).unwrap();
+    for i in 0..=devices {
+        let (device, table, hash, values) = if i == 0 {
+            let addresses = ["2001:db8::10", "192.0.2.10", "192.0.2.10"];
+            let entries = addresses
+                .into_iter()
+                .map(|ip| vec![s("eth0"), s(ip), s("02:00:00:00:00:10"), s("reachable")])
+                .collect();
+            ("router".into(), "neighbours", neighbours, entries)
+        } else {
+            let entries = (0..rows)
+                .map(|port| {
+                    vec![
+                        Cell::U64(10),
+                        s(if port % 2 == 0 {
+                            "02:00:00:00:00:10"
+                        } else {
+                            "02:00:00:00:00:11"
+                        }),
+                        s(&format!("eth{port}")),
+                        s("dynamic"),
+                    ]
+                })
+                .collect();
+            (format!("switch{i}"), "mac_table", mac, entries)
+        };
+        cycle
+            .add(DeviceUpdate {
+                device,
+                vendor: "vyos".into(),
+                collected_at: TIME,
+                sections: vec![
+                    entry("config", config, Class::Configuration),
+                    entry(table, hash, Class::Observation),
+                ],
+                tables: BTreeMap::from([(table.into(), vec![(hash, values)])]),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: rsim_store::HaSetting::None,
+            })
+            .unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
 #[allow(clippy::disallowed_methods)]
 fn write_with(dir: &Path, l2: bool, failed: Option<&str>, hop: bool) {
     std::fs::create_dir_all(dir).unwrap();

@@ -43,6 +43,46 @@ struct PartKey {
 /// the store table.
 type StoreRows = Vec<(&'static str, Vec<(String, RecordBatch)>)>;
 
+struct Scope {
+    devices: Vec<String>,
+    frame: Arc<Frame>,
+}
+
+/// Retain just the last device selection of each collected table. The
+/// frame shares its raw parts with every other selection and snapshot.
+#[derive(Default)]
+pub(super) struct Scopes(Mutex<HashMap<&'static str, Scope>>);
+
+impl Scopes {
+    pub(super) fn get(
+        &self,
+        t: &Loaded,
+        def: &'static TableDef,
+        ids: BTreeSet<&str>,
+    ) -> Result<Arc<Frame>, String> {
+        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(scope) = lock().get(def.name)
+            && scope
+                .devices
+                .iter()
+                .map(String::as_str)
+                .eq(ids.iter().copied())
+        {
+            return Ok(Arc::clone(&scope.frame));
+        }
+        let frame = Arc::new(build(t, def, Some(&ids))?.0);
+        let devices = ids.into_iter().map(str::to_string).collect();
+        lock().insert(
+            def.name,
+            Scope {
+                devices,
+                frame: Arc::clone(&frame),
+            },
+        );
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static BATCH_PROBES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
@@ -124,6 +164,7 @@ fn parts() -> &'static Mutex<HashMap<PartKey, Weak<Frame>>> {
 pub(super) fn build(
     t: &Loaded,
     def: &'static TableDef,
+    only: Option<&BTreeSet<&str>>,
 ) -> Result<(Frame, Vec<Arc<Frame>>), String> {
     let Some(src) = &t.source else {
         let mut f = FrameBuilder::new(def).finish(&key_text);
@@ -137,7 +178,11 @@ pub(super) fn build(
         .collect::<Result<Vec<_>, _>>()?;
     // The devices with rows, in the key order of the device.
     let mut devices: Vec<(String, PartKey)> = Vec::new();
+    let selected = |d: &str| only.is_none_or(|ids| ids.contains(d));
     for (device, m) in &src.snapshot.devices {
+        if !selected(device) {
+            continue;
+        }
         let rows: Vec<_> = schemas
             .iter()
             .filter_map(|s| {
@@ -176,7 +221,7 @@ pub(super) fn build(
         // 2 devices with the same key text: the rows of all devices in 1
         // frame, in the key order of the rows.
         let mut b = FrameBuilder::new(def);
-        rows_of(&src.snapshot, def, &read(&|_| true)?, &mut b);
+        rows_of(&src.snapshot, def, &read(&selected)?, &mut b);
         let mut f = b.finish(&key_text);
         defer_joins(def, &mut f);
         return Ok((f, Vec::new()));
@@ -258,7 +303,7 @@ pub(super) struct Joins {
     domains: OnceLock<Lookup<(String, u64)>>,
     links: Lazy<Links>,
     addresses: Lazy<Lookup<IpAddr>>,
-    neighbours: Lazy<Lookup<String>>,
+    neighbours: Lazy<HashMap<String, Vec<String>>>,
     access: Lazy<Lookup<String, (String, String)>>,
 }
 
@@ -421,17 +466,23 @@ impl Joins {
             .map_err(Clone::clone)
     }
 
-    fn neighbours(&self, t: &Loaded) -> Result<&Lookup<String>, String> {
+    fn neighbours(&self, t: &Loaded) -> Result<&HashMap<String, Vec<String>>, String> {
         self.neighbours
             .get_or_init(|| {
-                collect(t, "neighbours", |out: &mut Lookup<String>, _, b, r| {
+                let addresses = collect(t, "neighbours", |out: &mut Lookup<String>, _, b, r| {
                     if let (Some(ip), Some(mac)) = (
                         text(store_value(b, "ip", r)),
                         text(store_value(b, "mac", r)),
                     ) {
                         out.entry(mac.to_ascii_lowercase()).or_default().insert(ip);
                     }
-                })
+                })?;
+                // The same MAC can occur on many ports. Keep one ordered
+                // list per MAC that each of those rows can borrow.
+                Ok(addresses
+                    .into_iter()
+                    .map(|(mac, ips)| (mac, ips.into_iter().collect()))
+                    .collect())
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -586,9 +637,11 @@ pub(super) fn fill_joins(
     match def.name {
         "mac" => {
             let vlan = col("vlan");
-            let mac: Vec<Option<String>> = (0..n)
-                .map(|r| text_of(f, "mac", r).map(|m| m.to_ascii_lowercase()))
-                .collect();
+            let mac = std::cell::LazyCell::new(|| {
+                (0..n)
+                    .map(|r| Some(f.text(r, col("mac")?)?.to_ascii_lowercase()))
+                    .collect::<Vec<_>>()
+            });
             if needed(&["host", "host_reason"]) {
                 let mac_devices = &j.links(t)?.devices;
                 let mac_addresses = j.neighbours(t)?;
@@ -617,15 +670,12 @@ pub(super) fn fill_joins(
             }
             if needed(&["ip", "ip_reason"]) {
                 let mac_addresses = j.neighbours(t)?;
-                let ips: Vec<Option<Vec<String>>> = mac
+                let ips: Vec<Option<&[String]>> = mac
                     .iter()
-                    .map(|m| {
-                        let s = mac_addresses.get(m.as_deref()?)?;
-                        Some(s.iter().cloned().collect())
-                    })
+                    .map(|m| mac_addresses.get(m.as_deref()?).map(Vec::as_slice))
                     .collect();
                 if let (Some(c), Some(w)) = (col("ip"), col("ip_reason")) {
-                    f.join(def, c, |r| ips[r].as_deref().map_or(Cell::Null, Cell::List));
+                    f.join(def, c, |r| ips[r].map_or(Cell::Null, Cell::List));
                     f.join(def, w, |r| {
                         if mac[r].is_some() && ips[r].is_none() {
                             Cell::Text(NOT_FOUND)
@@ -749,4 +799,101 @@ fn fill_peer(f: &Frame, def: &TableDef, devices: &[Join], interfaces: &[Join]) {
         _ => Cell::Null,
     });
     f.join(def, w, |r| devices[r].as_ref().map_or(Cell::Null, reason));
+}
+
+#[test]
+fn selective_mac_requests_share_only_matching_parts_and_keep_remote_addresses() {
+    use super::{export, search_permitted, show};
+    use rsim_test_support::fixture_store;
+    use serde_json::json;
+
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("joins");
+    fixture_store::write_mac_estate(&dir, 4, 20);
+    let topology = format!("store:{}", dir.display());
+    let t = crate::commands::load(&topology).unwrap();
+    let query = |device: &str| Selection {
+        filters: BTreeMap::from([("device".into(), vec![device.into()])]),
+        columns: Some(vec![
+            "device".into(),
+            "mac".into(),
+            "ip".into(),
+            "ip_reason".into(),
+        ]),
+        sort: Some(vec!["mac".into()]),
+        ..Default::default()
+    };
+    let allowed = |name: &str| name == "mac";
+    let search = |q| search_permitted(&topology, &t, q, allowed).unwrap();
+    let mac = "mac:02:00:00:00:00:10";
+    assert!(
+        search_permitted(&topology, &t, mac, |_| false)
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+    assert!(t.tables.frames.iter().all(|v| v.get().is_none()));
+
+    let mut scoped = query("switch1");
+    scoped.columns = Some(vec!["mac".into()]);
+    let result = show(&topology, &t, "mac", &scoped).unwrap();
+    assert_eq!(result.total, 20);
+    assert_eq!(t.tables.scopes.0.lock().unwrap()["mac"].frame.len(), 20);
+    assert!(t.tables.frames.iter().all(|v| v.get().is_none()));
+    assert!(search("mac:02:00:00:00:00:ff").groups.is_empty());
+    assert_eq!(
+        t.tables.frames.iter().filter(|v| v.get().is_some()).count(),
+        1
+    );
+    let joins = &t.tables.joins;
+    assert!(joins.neighbours.get().is_none());
+    assert!(joins.ports.get().is_none());
+    assert!(joins.addresses.get().is_none());
+    assert!(joins.links.get().is_none());
+    assert!(joins.hosts.get().is_none());
+    assert!(joins.domains.get().is_none());
+
+    for d in ["switch1", "switch3", "switch1"] {
+        let q = query(d);
+        let result = show(&topology, &t, "mac", &q).unwrap();
+        assert_eq!(result.total, 20);
+        for row in &result.rows[..10] {
+            assert_eq!(
+                json!(row),
+                json!([d, "02:00:00:00:00:10", ["192.0.2.10", "2001:db8::10"], null])
+            );
+        }
+        for row in &result.rows[10..] {
+            assert_eq!(
+                json!(row),
+                json!([d, "02:00:00:00:00:11", null, "not_found"])
+            );
+        }
+        assert_eq!(t.tables.scopes.0.lock().unwrap().len(), 1);
+        assert!(joins.links.get().is_none());
+        assert!(joins.hosts.get().is_none());
+        for format in ["csv", "parquet"] {
+            let (bytes, _) = export(&t, "mac", format, &q).unwrap();
+            let def = super::def("mac").unwrap();
+            let global = super::selected_frame(&t, def, Some(&q)).unwrap();
+            let e = frame::export(def, global, &q).unwrap();
+            let expected = if format == "csv" {
+                frame::csv(global, &e)
+            } else {
+                frame::parquet(global, &e).unwrap()
+            };
+            assert_eq!(bytes, expected);
+        }
+    }
+    assert!(
+        show(&topology, &t, "mac", &query("other"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    let found = search(mac);
+    assert_eq!(found.groups.len(), 1);
+    assert_eq!(found.groups[0].table, "mac");
+    assert_eq!(found.groups[0].total, 40);
+    assert!(joins.links.get().is_some());
 }

@@ -295,6 +295,25 @@ impl Fib {
         self.trie.is_empty()
     }
 
+    /// Walk prefixes in numeric order without sorting the whole table or
+    /// expanding any routes. Visiting an entry before its zero child puts
+    /// the shorter prefix first when the two network addresses coincide.
+    pub fn prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        let mut stack: Vec<_> = [true, false]
+            .into_iter()
+            .filter_map(|ipv6| self.trie.walk_root(ipv6))
+            .collect();
+        std::iter::from_fn(move || {
+            loop {
+                let node = self.trie.walk_node(stack.pop()?);
+                stack.extend(node.children.into_iter().rev().flatten());
+                if let Some((_, p, _)) = node.entry {
+                    return Some(p);
+                }
+            }
+        })
+    }
+
     /// The next-hop groups, in the order of their first use.
     pub fn groups(&self) -> &[NextHopGroup] {
         &self.groups
@@ -806,6 +825,31 @@ mod tests {
             }],
             vec![SourceSpan::line("r1/routes", 1)],
         )
+    }
+
+    #[test]
+    fn prefix_walk_matches_sorted_entries_in_both_families() {
+        let mut f = Fib::new();
+        assert_eq!(f.prefixes().next(), None);
+        for raw in [
+            "2001:db8::1/128",
+            "192.0.2.0/25",
+            "::/0",
+            "2001:db8::/32",
+            "0.0.0.0/0",
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "192.0.2.0/25",
+            "::/64",
+            "192.0.2.0/32",
+            "198.51.100.10/32",
+        ] {
+            f.insert(raw.parse().unwrap(), route("out"));
+            assert_eq!(
+                f.prefixes().collect::<Vec<_>>(),
+                f.entries().into_iter().map(|(p, _)| p).collect::<Vec<_>>()
+            );
+        }
     }
 
     fn set(dst: &str) -> PacketSet {
