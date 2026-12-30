@@ -5,7 +5,41 @@ slow-timeout = { period = "10s", terminate-after = 18 }
 fail-fast = false
 slow-timeout = { period = "10s", terminate-after = 18 }
 
+# Start the budget comparison before the shorter engine cases.
+[[profile.ci.overrides]]
+filter = 'binary_id(=rsim-engine::integration) & test(=set_mode::a_query_near_the_node_budget_gives_the_same_answer_with_each_sweep)'
+priority = 10
+
 # The deep property-test sweeps of nightly.yml, with PROPTEST_CASES 1000 or 2000.
 [profile.deep]
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 20 }
+
+# Start the longest path and set comparisons first in both property runs.
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_the_session_loop)'
+priority = 7
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_the_shared_subtrees_of_the_fan)'
+priority = 6
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_the_mac_loop)'
+priority = 5
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_the_routing_loop)'
+priority = 4
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_a_layer_2_twin)'
+priority = 3
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree_on_the_tags_of_a_circuit)'
+priority = 2
+
+[[profile.deep.overrides]]
+filter = 'test(=set_mode::concrete_mode_and_set_mode_agree)'
+priority = 1

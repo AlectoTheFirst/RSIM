@@ -23,8 +23,20 @@ For a single step, use `explain` or `explain-set` with the branch and step from 
 ## CI and benchmarks
 
 - The [CI workflow](../../.github/workflows/ci.yml) sets `RSIM_TEST_DATABASE_URL` for [inventory tests](components/inventory.md). Use a disposable PostgreSQL database. Check browser types and the generated API fields with the [browser commands](../src/content/docs/rsim/crates-and-build.md#browser-and-documentation).
-- Run the [engine sweeps](components/execution-engine.md#resource-limits-and-sweeps) separately. Check [Deep verification](../../.github/workflows/nightly.yml) for routing, scenarios and solver changes. The [nextest profiles](../../.config/nextest.toml) set timeouts and retries. The [CI commands](../src/content/docs/rsim/crates-and-build.md#ci-checks) include the ignored end-to-end cases.
+- Run the [engine sweeps](components/execution-engine.md#resource-limits-and-sweeps) separately. Check [Deep verification](../../.github/workflows/nightly.yml) for routing, scenarios and solver changes. The [nextest profiles](../../.config/nextest.toml) set timeouts and test priorities. The [CI commands](../src/content/docs/rsim/crates-and-build.md#ci-checks) include the ignored end-to-end cases.
 - Compare the same workload, build profile and thread count. Measure collection, compilation, convergence and query time separately where applicable. Record peak memory and the fixture revision. Keep benchmark reports private.
+
+Run `python3 -B -m unittest discover -s tests/ci` after changing the [CI scripts](../../.github/ci/). Check the workflow files with `actionlint`. The [path rules](../../.github/ci/changes.py) apply to both sides of each rename. When the [Containerfile](../../Containerfile) or [build context](../../.dockerignore) changes, include every new input in the image check.
+
+The [merge check](../../.github/ci/evidence.py) requires a successful pull request run for the same head commit and Git tree. A missing or mismatched record blocks publication. Run CI manually on `main` to verify its current commit and record a new result.
+
+For a [version-only change](../../.github/ci/version_only.py), run `npm --prefix ui run api:check`, `npm --prefix ui test` and `npm --prefix ui run build`. Then run `RSIM_UI_REQUIRED=1 python3 .github/ci/version_checks.py`. The command checks the locked package versions, the version in the built UI, CLI and MCP server and the selected API, CLI and reload tests.
+
+## Rust dependency caches
+
+Pull requests restore dependencies from `main`. Both sweep jobs share the engine cache with the scheduled property checks. The workspace, frame and slow tests, and release checks each use separate caches. The [Rust dependencies workflow](../../.github/workflows/rust-cache.yml) refreshes workspace dependencies after changes to manifests, the lockfile or cache inputs. It compiles the locked graph with empty local targets and removes those targets before saving. An exact release substitution skips this refresh.
+
+Select `benchmark` in the Rust dependencies workflow to compare dependency, workspace, incremental and compiler caches for the same package and revision. Each strategy runs three cold builds and five restores from the same seed. The [benchmark](../../.github/ci/benchmark.py) records elapsed time, Cargo build time, summed linker time, test time, archive size and local compression and restore times. Linker invocations can overlap each other and compilation. Use the Actions job timeline to measure runner time and remote cache transfers separately. The benchmark leaves the shared caches unchanged.
 
 ## Containers and Helm
 
@@ -34,6 +46,12 @@ Build each target from the [Containerfile](../../Containerfile). For a proxy wit
 podman build --target rsim -t localhost/rsim:dev .
 podman build --target rsim-collect -t localhost/rsim-collect:dev .
 ```
+
+With Docker, run `docker buildx bake -f docker-bake.hcl` and `bash .github/ci/smoke.sh`. Both targets use the same Rust build. Changes to workspace sources reuse the compiled external dependencies when the toolchain, manifests, target paths and lockfile match.
+
+The [Image workflow](../../.github/workflows/image.yml) publishes commit tags from `main` on request. The [Release workflow](../../.github/workflows/release.yml) checks the tag against the workspace and Helm versions and requires the commit on `main`. It promotes published images by digest. Otherwise, the image workflow checks the archive from the verified run, adds the revision and version labels and runs the binaries before registry login.
+
+The candidate archive expires after seven days. A missing archive, a fork or a change to the build instructions requires a build from the verified commit. A digest mismatch stops publication.
 
 Lint and render each [chart fixture](../../deploy/helm/rsim/ci/). Check mount permissions, image tags, trusted proxies and network policies in the output.
 

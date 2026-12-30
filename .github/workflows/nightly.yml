@@ -3,93 +3,96 @@ name: Deep verification
 on:
   schedule:
     - cron: '17 2 * * *'
-  push:
-    branches: [main]
-    paths-ignore: ['**.md', 'docs/**']
   pull_request:
-    types: [labeled, synchronize, reopened]
+    types: [labeled]
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Checks to run
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - deep-oracles
+          - slow-e2e
+          - release-invariants
 
 permissions:
   contents: read
 
+# Keep manual and scheduled runs independent. An unrelated label must never
+# replace a pending or running full-checks request on the same pull request.
 concurrency:
-  group: deep-${{ github.ref }}
-  cancel-in-progress: true
+  group: deep-${{ github.event.label.name == 'full-checks' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event.label.name == 'full-checks' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  release-invariants:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
+  deep-oracles:
+    if: >-
+      github.event_name == 'schedule' || github.event.label.name == 'full-checks' ||
+      inputs.scope == 'all' || inputs.scope == 'deep-oracles'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: tools
+        uses: ./.github/actions/test-tools
         with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+          family: engine-test
+      - name: Run 2000 cases per decision diagram, packet and engine property
+        run: python3 .github/ci/suites.py properties
+      - name: Run 1000 cases per engine property with a sweep at each step and no slot reuse
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python3 .github/ci/suites.py sweep
+
+  frames-and-slow:
+    if: >-
+      github.event_name == 'schedule' || github.event.label.name == 'full-checks' ||
+      inputs.scope == 'all' || inputs.scope == 'deep-oracles' || inputs.scope == 'slow-e2e'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
+          persist-credentials: false
+      - uses: ./.github/actions/test-tools
+        with:
+          family: frames-test
+      - name: Run the frame comparisons and slow cases in one build
+        if: inputs.scope != 'deep-oracles' && inputs.scope != 'slow-e2e'
+        run: python3 .github/ci/suites.py frames-and-slow
+      - name: Run only the slow API, collector and ingestion tests
+        if: inputs.scope == 'slow-e2e'
+        run: python3 .github/ci/suites.py slow
+      - name: Compare frame queries with JSON rows and partitioned frames
+        if: inputs.scope == 'deep-oracles'
+        run: python3 .github/ci/suites.py frames
+
+  release-invariants:
+    if: >-
+      github.event_name == 'schedule' || github.event.label.name == 'full-checks' ||
+      inputs.scope == 'all' || inputs.scope == 'release-invariants' || inputs.scope == 'slow-e2e'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tools
+        uses: ./.github/actions/test-tools
+        with:
+          family: invariants-release
       - name: Decision diagram validator in release mode
+        if: inputs.scope != 'slow-e2e'
         run: cargo nextest run -p rsim-dd --release --locked --features dd-check --profile ci
       - name: Engine tests in release mode with the contract check
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.scope != 'slow-e2e' }}
         run: cargo nextest run -p rsim-engine --release --locked --features contract-check --profile ci
-
-  deep-oracles:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
-      - name: Deep property-test sweeps
-        env:
-          PROPTEST_CASES: "2000"
-        run: cargo nextest run -p rsim-dd -p rsim-core -p rsim-engine --locked --profile deep
-      - name: Deep engine property tests with a sweep at each step and no slot reuse
-        env:
-          PROPTEST_CASES: "1000"
-        run: cargo nextest run -p rsim-engine --locked --features sweep-check --profile deep
-      - name: Deep CLI frame oracle tests
-        env:
-          RSIM_DEEP_TESTS: "1"
-        run: cargo nextest run -p rsim-cli --lib --locked --profile ci frame::tests
-
-  slow-e2e:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.99 --profile minimal
-          rustup default 1.99
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-workspace-crates: true
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-nextest@0.9.152,mold@3.0.0
-      - name: Slow end-to-end tests
-        run: cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only
+      - name: Check the million-key EVPN admission boundary serially in release mode
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.scope != 'release-invariants' }}
+        run: python3 .github/ci/suites.py evpn

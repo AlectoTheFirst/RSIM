@@ -1,0 +1,108 @@
+# Each key identifies a nextest binary. Each value lists exact test names.
+
+[properties]
+"rsim-core" = [
+    "predicate::tests::a_sparse_match_equals_its_fields",
+]
+"rsim-core::integration" = [
+    "explicit_oracle::a_decapsulation_agrees_with_the_decapsulation_of_each_header",
+    "explicit_oracle::a_prefix_partition_agrees_with_the_longest_match",
+    "explicit_oracle::a_prefix_partition_of_an_encapsulated_pair_reads_the_outer_address",
+    "explicit_oracle::a_reply_agrees_with_the_reply_header",
+    "explicit_oracle::a_rewrite_agrees_with_the_rewrite_of_each_header",
+    "explicit_oracle::a_rewrite_of_an_encapsulated_pair_changes_the_outer_header",
+    "explicit_oracle::a_session_lookup_agrees_with_the_relation_of_the_flows",
+    "explicit_oracle::a_session_lookup_of_encapsulated_pairs_reads_the_outer_flow",
+    "explicit_oracle::a_split_agrees_with_the_concrete_classification",
+    "explicit_oracle::a_split_of_an_encapsulated_pair_reads_the_outer_header",
+    "explicit_oracle::a_sweep_keeps_each_root_set_and_the_operations_after_it_give_the_same_sets",
+    "explicit_oracle::an_encapsulation_agrees_with_the_encapsulation_of_each_header",
+    "explicit_oracle::an_encapsulation_and_then_a_decapsulation_give_the_same_set",
+    "explicit_oracle::set_algebra_agrees_with_the_explicit_lists",
+    "explicit_oracle::the_members_of_a_description_are_disjoint_and_cover_the_set",
+    "explicit_oracle::the_members_of_the_description_of_encapsulated_pairs_are_disjoint_and_cover_the_set",
+    "explicit_oracle::the_reply_of_an_encapsulated_pair_is_the_reply_of_its_outer_header",
+    "explicit_oracle::the_set_algebra_agrees_with_lists_of_encapsulated_pairs",
+    "explicit_oracle::the_tag_operations_agree_with_the_tags_of_each_header",
+    "prefix_oracle::a_split_and_a_partition_of_each_address_field_agree_with_brute_force",
+    "prefix_oracle::lookups_agree_with_brute_force",
+    "prefix_oracle::the_address_partition_agrees_with_the_host_prefixes",
+    "prefix_oracle::the_group_partition_agrees_with_brute_force",
+    "prefix_oracle::the_group_partition_agrees_with_the_walk_from_the_root",
+    "prefix_oracle::the_prefix_partition_agrees_with_brute_force",
+    "prefix_oracle::the_vni_partition_agrees_with_the_vni_split",
+]
+"rsim-dd" = [
+    "unique::tests::the_table_finds_each_node_as_a_hash_map_does",
+]
+"rsim-dd::integration" = [
+    "algebra::a_scratch_arena_on_a_frozen_arena_stays_valid",
+    "algebra::a_sweep_keeps_each_root_and_changes_no_result",
+    "algebra::an_import_gives_the_same_function",
+    "algebra::literals_give_their_conjunction",
+    "algebra::operation_sequences_keep_the_arena_valid",
+    "algebra::set_algebra_holds",
+    "algebra::the_caches_do_not_change_a_result",
+    "bottom_up::a_bottom_up_build_gives_the_edge_of_the_top_down_build",
+    "bottom_up::a_bottom_up_build_with_a_complement_child_gives_the_edge_of_ite",
+    "exhaustive::each_operation_agrees_with_the_explicit_set",
+    "exhaustive::formulas_on_12_levels_agree_with_the_explicit_set",
+    "exhaustive::formulas_on_16_levels_agree_with_the_explicit_set",
+    "exhaustive::the_literal_queries_and_the_first_split_level_agree_with_the_explicit_set",
+    "oracle::a_scratch_arena_with_sweeps_released_tables_and_imports_gives_the_same_sets_as_oxidd",
+    "oracle::a_swap_of_the_2_fields_gives_the_same_sets_as_oxidd",
+    "oracle::the_engine_and_oxidd_give_the_same_sets",
+]
+"rsim-engine::integration" = [
+    "properties::a_host_port_partitions_its_input",
+    "properties::a_host_resolution_with_2_or_more_gateways_partitions_each_candidate",
+    "properties::an_egress_with_2_or_more_links_partitions_each_alternative",
+    "properties::ordered_rules_partition_and_agree_with_the_first_match_regions",
+    "properties::queries_keep_the_contract_and_are_deterministic",
+    "properties::the_functions_of_a_stacked_bridge_domain_partition_their_input",
+    "set_mode::concrete_mode_and_set_mode_agree",
+    "set_mode::concrete_mode_and_set_mode_agree_on_a_layer_2_twin",
+    "set_mode::concrete_mode_and_set_mode_agree_on_the_mac_loop",
+    "set_mode::concrete_mode_and_set_mode_agree_on_the_routing_loop",
+    "set_mode::concrete_mode_and_set_mode_agree_on_the_session_loop",
+    "set_mode::concrete_mode_and_set_mode_agree_on_the_shared_subtrees_of_the_fan",
+    "set_mode::concrete_mode_and_set_mode_agree_on_the_tags_of_a_circuit",
+]
+
+# This masking property runs in the workspace suite at its normal case count.
+[standard]
+"rsim-ingest" = [
+    "mask::tests::no_run_of_8_bytes_of_a_secret_in_a_block_stays_in_the_masked_text",
+]
+
+[frames]
+"rsim-cli" = [
+    "frame::tests::the_parts_of_the_devices_in_key_order_give_the_answers_of_1_frame",
+    "frame::tests::the_selection_on_columns_gives_the_answer_of_the_selection_on_json_rows",
+]
+
+[slow]
+"rsim-api::integration" = [
+    "blast::a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_store",
+    "blast::rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios",
+    "impact::one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change",
+    "impact::two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply",
+]
+"rsim-collect::integration" = [
+    "demo::a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_build",
+    "demo::an_added_trunk_between_2_switches_builds_on_the_held_base",
+    "demo::scale::scaled_global_replays_all_cycles",
+    "demo::the_global_store_seeds_builds_and_answers_the_planned_queries",
+    "demo::wan_withdrawal_checks_the_other_exit_and_the_shop_reply",
+]
+"rsim-ingest" = [
+    "scenario::fhrp::topology::tests::repeated_gateway_domains_at_estate_scale",
+]
+"rsim-ingest::integration" = [
+    "iosxe_links::gateway_elections_survive_edits_reversal_and_reordering",
+]
+
+[evpn]
+"rsim-routing" = [
+    "bgp::converge::tests::admission::million_key_type_five_admission_and_exhausted_budget",
+]
