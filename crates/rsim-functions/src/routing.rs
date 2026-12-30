@@ -570,29 +570,31 @@ impl RouteLookup {
         }
         // The key of the choice comes from the content of the group, so it
         // is the same in each run.
-        let key = if g.count == 1 && g.exact {
-            format!("{vrf} {what}")
-        } else {
-            let mut key = format!("{vrf:?} group {:?}", g.group.selection);
-            for nh in hops {
-                use std::fmt::Write;
-                write!(
-                    &mut key,
-                    " {:?}@{:?}->{:?}",
-                    nh.gateway,
-                    nh.interface.as_str(),
-                    nh.next.as_str()
-                )
-                .expect("writing to a string");
-            }
-            if g.group.discard {
-                key.push_str(" discard");
-            }
-            key
-        };
-        let key: std::sync::Arc<str> = key.into();
+        let key = (count > 1).then(|| {
+            let key = if g.count == 1 && g.exact {
+                format!("{vrf} {what}")
+            } else {
+                let mut key = format!("{vrf:?} group {:?}", g.group.selection);
+                for nh in hops {
+                    use std::fmt::Write;
+                    write!(
+                        &mut key,
+                        " {:?}@{:?}->{:?}",
+                        nh.gateway,
+                        nh.interface.as_str(),
+                        nh.next.as_str()
+                    )
+                    .expect("writing to a string");
+                }
+                if g.group.discard {
+                    key.push_str(" discard");
+                }
+                key
+            };
+            std::sync::Arc::<str>::from(key)
+        });
         let emit = |mut b: Branch, index: u32, label: String| {
-            if count > 1 {
+            if let Some(key) = &key {
                 if let Some(why) = &g.group.selection {
                     b = b.with_assumption(why.clone());
                 }

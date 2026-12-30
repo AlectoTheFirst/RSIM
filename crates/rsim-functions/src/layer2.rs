@@ -1787,7 +1787,7 @@ impl PortEgress {
                     let mut peers: Vec<&PortPeer> = self.peers.iter().collect();
                     peers.sort_by(|a, b| a.target.cmp(&b.target));
                     let count = u32::try_from(peers.len()).expect("too many peers");
-                    let key: std::sync::Arc<str> = self.port.as_str().into();
+                    let key = (count > 1).then(|| std::sync::Arc::<str>::from(self.port.as_str()));
                     let mut out = Vec::new();
                     for (i, p) in peers.into_iter().enumerate() {
                         let facts = p
@@ -1803,7 +1803,7 @@ impl PortEgress {
                             state,
                         );
                         b = b.with_spans(p.spans()).with_mtu(link);
-                        if count > 1 {
+                        if let Some(key) = &key {
                             b = b.with_alternative(Alternative {
                                 kind: AlternativeKind::Choice,
                                 choice: self.meta.id.clone(),

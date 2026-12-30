@@ -159,6 +159,7 @@ impl Tools {
     fn sweep_layers(
         &self,
         layers: &Layers,
+        preview: bool,
     ) -> Result<(Arc<Loaded>, rsim_cli::blast::Layers), QueryError> {
         Ok(match &layers.scenario {
             Some(name) => {
@@ -178,7 +179,11 @@ impl Tools {
                 )
             }
             None => (
-                self.twin_with(STORE, layers)?,
+                if !preview && layers.down.is_empty() {
+                    self.models.for_changes(STORE)?
+                } else {
+                    self.twin_with(STORE, layers)?
+                },
                 rsim_cli::blast::Layers {
                     layers: commands::layers(&layers.down)?,
                     named: None,
@@ -692,7 +697,8 @@ impl Tools {
                         "a sweep needs the topology store".to_string(),
                     ));
                 };
-                let (twin, layers) = self.sweep_layers(down)?;
+                let options = args::sweep_options(arguments)?;
+                let (twin, layers) = self.sweep_layers(down, options.preview)?;
                 observe(&twin);
                 let base = if layers.layers.is_empty() {
                     twin.clone()
@@ -710,7 +716,6 @@ impl Tools {
                         rsim_contract::blast::MEMBER_LIMIT_MAX,
                     )
                 };
-                let options = args::sweep_options(arguments)?;
                 self.models
                     .sweep(&base, options.preview, || {
                         rsim_cli::blast::sweep_with_cap(

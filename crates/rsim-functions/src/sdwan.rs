@@ -158,7 +158,6 @@ impl OverlaySelect {
             }
             _ => format!("{}, {by}", self.far),
         };
-        let alt_key: std::sync::Arc<str> = alt_key.into();
         let attach = |mut b: Branch| -> Branch {
             b.spans.extend(spans.iter().cloned());
             b
@@ -255,6 +254,7 @@ impl OverlaySelect {
             }
             many => {
                 let count = u32::try_from(many.len()).expect("too many tunnels");
+                let alt_key: std::sync::Arc<str> = alt_key.into();
                 for (i, t) in many.iter().enumerate() {
                     out.push(attach(
                         self.meta

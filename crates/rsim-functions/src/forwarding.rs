@@ -478,7 +478,7 @@ impl Egress {
             }
         };
         let count = u32::try_from(peered.len()).expect("too many links");
-        let key: std::sync::Arc<str> = self.interface.as_str().into();
+        let key = (count > 1).then(|| std::sync::Arc::<str>::from(self.interface.as_str()));
         peered
             .into_iter()
             .enumerate()
@@ -500,7 +500,7 @@ impl Egress {
                 if let Some(f) = &l.facts {
                     b.spans.extend(f.spans());
                 }
-                if count > 1 {
+                if let Some(key) = &key {
                     b = b.with_alternative(Alternative {
                         kind: AlternativeKind::Choice,
                         choice: self.meta.id.clone(),
@@ -622,6 +622,7 @@ impl NetFunction for Egress {
         let links = matches!(self.mode, EgressMode::Transparent)
             || matches!(ctx.neighbour, Attr::Known(NeighbourTarget::Link));
         if links
+            && self.links.len() > room
             && !input.is_empty()
             && self
                 .links
