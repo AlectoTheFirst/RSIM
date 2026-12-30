@@ -5,19 +5,42 @@ description: Connect to rsim-api, trace traffic and inspect network tables in a 
 
 ## Connect to a server
 
-The terminal client connects to [rsim-api](/RSIM/rsim/rest-api/). For a [local server](/RSIM/rsim/installation/#add-a-local-browser-ui) without sign-in, run this command from the repository root in another terminal.
+The terminal UI connects to [rsim-api](/RSIM/rsim/rest-api/). Snapshot keys stay on the server. To open local snapshot files directly, use the [CLI](/RSIM/rsim/cli/#open-a-store).
+
+### Shared instance
+
+[Create an API token](/RSIM/rsim/authentication/#create-an-api-token) with `rsim.twin.query` for traces. At startup the client also requests the table and claim catalogs. Those requests use `rsim.twin.tables` and `rsim.twin.claims`. Add `rsim.twin.topology` to view the map.
+
+If a secret manager already supplies `RSIM_TOKEN` in the environment, replace the example URL with the instance URL and run the client from the repository root.
 
 ```sh
-RSIM_URL=http://127.0.0.1:8787 cargo run --locked -p rsim-tui
+RSIM_URL=https://rsim.example.com cargo run --locked -p rsim-tui
 ```
 
-For a shared instance, set `RSIM_URL` and `RSIM_TOKEN` in the environment or an env file. Set `RSIM_CA_FILE` if the client needs an additional certificate authority.
+Alternatively, create a private file at `$HOME/rsim-client.env` outside the repository. On Unix, set its mode to `0600` before adding the token. Replace the example URL and token. Use the instance root URL and paste the token without the `Bearer` prefix.
+
+```dotenv
+RSIM_URL=https://rsim.example.com
+RSIM_TOKEN=<paste the token here>
+```
+
+If the server uses a private certificate authority, add `RSIM_CA_FILE` with the path to its PEM file. Start the client and check the twin and snapshot in the top bar.
 
 ```sh
 cargo run --locked -p rsim-tui -- --env-file "$HOME/rsim-client.env"
 ```
 
-By default, the terminal client reads `.env` in the current directory if it exists. An explicit `--env-file` must exist. Process environment variables override file values. On Unix, the client refuses a file readable by the group or other users. Mode `0600` works.
+Process variables override file values. An explicit `--env-file` must exist. By default the client reads `.env` in the current directory if present. On Unix, the client rejects any group or other permissions on the file.
+
+### Local server without sign-in
+
+For a [loopback server](/RSIM/rsim/installation/#add-a-local-browser-ui) started without an inventory database, open another terminal in the repository root. An empty `RSIM_TOKEN` overrides any token in `.env`.
+
+```sh
+RSIM_URL=http://127.0.0.1:8787 RSIM_TOKEN= cargo run --locked -p rsim-tui
+```
+
+## Client options and snapshot status
 
 `--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
 

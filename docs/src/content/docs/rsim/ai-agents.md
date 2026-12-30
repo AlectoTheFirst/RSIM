@@ -18,12 +18,14 @@ Choose one transport. The configuration files use the [VS Code MCP configuration
 ### Local store
 
 1. Build [`rsim-mcp`](/RSIM/rsim/mcp/#setup). Put the binary on the client's search path or set `command` to its absolute path.
-2. Use [mcp-stdio.json](https://github.com/AlectoTheFirst/RSIM/blob/main/examples/ai/mcp-stdio.json). Enter the absolute store directory when prompted. The server process needs access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys).
+2. Use [mcp-stdio.json](https://github.com/AlectoTheFirst/RSIM/blob/main/examples/ai/mcp-stdio.json). Enter the absolute store directory when prompted. If the keys are outside the default directory, [set both key paths in the server configuration](/RSIM/rsim/mcp/#local-store).
 3. Start the server from the client. Stdio accepts MCP revisions `2025-11-25` and `2026-07-28`. The example omits `--scenarios`, so the agent cannot write scenario files.
 
 ### Shared instance
 
-Use [mcp-http.json](https://github.com/AlectoTheFirst/RSIM/blob/main/examples/ai/mcp-http.json) with a client that supports Streamable HTTP revision `2026-07-28`. Replace `rsim.example.com` with the instance host before connecting. Enter a read-only [API token](/RSIM/rsim/browser-ui/#access-and-settings) in the password prompt. Keep tokens out of chat and configuration files.
+Use [mcp-http.json](https://github.com/AlectoTheFirst/RSIM/blob/main/examples/ai/mcp-http.json) with a client that supports Streamable HTTP revision `2026-07-28`. Replace `rsim.example.com` with the instance host before connecting.
+
+[Create an API token](/RSIM/rsim/authentication/#create-an-api-token) with `rsim.mcp` and `rsim.twin.query` for the trace. The link failure in the comparison below also requires `rsim.whatif.read`. Enter the token in the password prompt. Keep tokens out of chat and configuration files.
 
 If the client lacks that protocol revision, use the [REST API](/RSIM/rsim/rest-api/) or connect over stdio with a local store.
 

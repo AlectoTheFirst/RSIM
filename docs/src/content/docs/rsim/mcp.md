@@ -3,17 +3,61 @@ title: MCP server
 description: Connect to rsim over stdio or HTTP, check snapshot freshness and select an MCP tool.
 ---
 
-`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
-
-For HTTP, connect to the [Streamable HTTP endpoint](/RSIM/rsim/rest-api/#streamable-http-mcp-and-snapshot-reload) on `rsim-api`. The [AI agent guide](/RSIM/rsim/ai-agents/) includes client configurations for both transports.
+Use Model Context Protocol (MCP) over stdio when the client can start a local process with access to the snapshot files. Use HTTP to connect to a running server.
 
 ## Setup
 
-Give the server read access to the [snapshot keys](/RSIM/rsim/deployment/#snapshot-keys) for its store.
+### Local store
 
-1. Build the server with `cargo build --release --locked -p rsim-mcp`.
-2. Register `target/release/rsim-mcp` as a stdio server in the client. Pass `--store <data folder>` to expose the store as `store`.
-3. Optionally add `--scenarios <folder>` for named scenarios or `--suites <folder>` for guardrail suites.
+Build the server with `cargo build --release --locked -p rsim-mcp`. Register the binary as a stdio server in the client. The process needs read access to the data directory and both [snapshot key files](/RSIM/rsim/authentication/#open-an-existing-store).
+
+This example uses the [VS Code configuration format](/RSIM/rsim/ai-agents/#local-store). Put `target/release` on the client’s search path or set `command` to the absolute path of the binary. Replace the three example paths. Omit the `env` block when the keys are in the default directory.
+
+```json
+{
+  "servers": {
+    "rsim": {
+      "type": "stdio",
+      "command": "rsim-mcp",
+      "args": ["--store", "/srv/rsim-data"],
+      "env": {
+        "RSIM_STORE_ENVELOPE": "/srv/rsim-keys/envelope.cms",
+        "RSIM_STORE_PRIVATE_KEY": "/srv/rsim-keys/private.key"
+      }
+    }
+  }
+}
+```
+
+The server exposes the store as `store`. Stdio supports protocol revisions `2026-07-28` and `2025-11-25`. Add `--suites <folder>` for guardrail suites. Adding `--scenarios <folder>` enables tools that write named scenarios. Without it, `rsim-mcp` writes no files.
+
+### Shared instance
+
+Use the [Streamable HTTP endpoint](/RSIM/rsim/rest-api/#streamable-http-mcp-and-snapshot-reload) with a client that supports revision `2026-07-28`. [Create a token](/RSIM/rsim/authentication/#create-an-api-token) with `rsim.mcp` and `rsim.twin.query` for the trace below. Add `rsim.twin.topology` for the map.
+
+Replace the example host in this VS Code configuration. Enter the token alone at the password prompt. The client adds the `Bearer` prefix.
+
+```json
+{
+  "servers": {
+    "rsim": {
+      "type": "http",
+      "url": "https://rsim.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${input:rsim-token}" }
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "rsim-token",
+      "description": "Read-only rsim API token",
+      "password": true
+    }
+  ]
+}
+```
+
+HTTP 403 on `/mcp` can indicate a missing `rsim.mcp` scope. If the connection succeeds but a tool is absent from `tools/list`, check the token’s scope for that tool.
 
 ## Trace a connection
 
