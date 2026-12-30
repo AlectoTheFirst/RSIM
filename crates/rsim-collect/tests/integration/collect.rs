@@ -7,6 +7,8 @@
 //! changed device, the SSH host key pin of a device, the other names of a
 //! device and the HA setting of a device.
 
+mod evidence;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

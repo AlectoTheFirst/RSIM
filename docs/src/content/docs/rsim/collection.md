@@ -39,7 +39,7 @@ The default SSH time limits are 45 seconds per device and 20 seconds per section
 - For Equinix, enable Network Edge to read devices, device link groups and connections. Inventory bindings map Fabric ports to local device ports and Network Edge devices to local devices.
 - For Proxmox VE, the collector requests interface data for running containers and running QEMU guests with the guest agent enabled. A guest without that data can lack an observed IP address. Even with a known guest IP, a trace can return `Unknown` at the guest NIC. Check whether the firewall options were readable, whether the API denied access and whether rsim can evaluate the enabled policy.
 
-In Inventory, the HTTPS request timeout applies to each request. The retries setting for VeloCloud and Equinix applies to HTTP 429 responses. After a failed device collection, the automatic schedule starts with a 60-second delay and doubles it after each failure up to 900 seconds.
+In Inventory, the HTTPS request timeout applies to each request. The retries setting for VeloCloud and Equinix applies to HTTP 429 responses. The automatic schedule measures the retry delay from the end of each failed device read. The delay starts at 60 seconds and doubles after each failure up to 900 seconds.
 
 ### Equinix bindings
 
@@ -66,6 +66,8 @@ When a switch reports its parent switch and the parent port but omits its own up
 ## UniFi wireless clients
 
 For a wireless client with conflicting network information, collect the client, WLAN, access point and network records along with the connected router's ARP and IPv6 neighbour tables. [Simulation assumptions and limitations](/RSIM/rsim/assumptions/) describes when a neighbour can confirm the client's VLAN.
+
+On VyOS, the collector refreshes the neighbour table when a state change affects forwarding or WLAN confirmation. A transition from `REACHABLE` to `STALE` can reuse the previous observation until the next full read. A transition to `FAILED` or `INCOMPLETE` invalidates it immediately.
 
 ## VyOS WireGuard
 
@@ -105,7 +107,7 @@ When an API inventory read fails, retained records can identify VeloCloud edges,
 
 For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing.
 
-A failed operational section with a current configuration leaves the other current sections available. A deliberately absent section does not count as a failed read.
+A failed operational section with a current configuration leaves the other current sections available. For example, an empty IPv4 route table withdraws the previous IPv4 routes even if the collector cannot extract the retained IPv6 rows. A deliberately absent section does not count as a failed read.
 
 ## PostgreSQL inventory
 
