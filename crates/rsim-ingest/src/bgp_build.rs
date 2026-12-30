@@ -1550,6 +1550,7 @@ impl Components {
     }
 }
 
+mod edit_index;
 mod imports;
 mod observed;
 
@@ -3046,6 +3047,19 @@ pub(crate) fn build_round(
     };
     if let Some(sc) = scenario {
         let mut not_received = policy_changed.clone();
+        let mut positions = edit_index::Positions::new(
+            &seeds,
+            sc.routes.iter().map(|e| {
+                let r = &e.route;
+                (
+                    RouteKey::unicast(r.prefix),
+                    r.neighbor,
+                    r.device.as_str(),
+                    r.vrf.as_str(),
+                )
+            }),
+        );
+        let mut removed = Vec::new();
         for e in sc.routes {
             let r = &e.route;
             let at = (r.device.clone(), r.vrf.clone(), r.neighbor);
@@ -3076,10 +3090,9 @@ pub(crate) fn build_round(
                 ));
                 continue;
             }
-            let mine = |s: &Seed| {
-                s.device == r.device && s.vrf == r.vrf && s.neighbor == r.neighbor && s.key == key
-            };
-            let held = seeds.iter().any(mine);
+            let target = (key, r.neighbor, r.device.as_str(), r.vrf.as_str());
+            let paths = positions.paths(&seeds, target);
+            let held = !paths.is_empty();
             match &r.change {
                 RouteChange::Inject(_) if held => refused.push((
                     e.index,
@@ -3134,6 +3147,7 @@ pub(crate) fn build_round(
                     path.as_path_known = known;
                     set_attributes(&mut path, a);
                     path.spans = spans;
+                    paths.push(seeds.len());
                     seeds.push(Seed {
                         device: r.device.clone(),
                         vrf: r.vrf.clone(),
@@ -3152,7 +3166,8 @@ pub(crate) fn build_round(
                             r.neighbor,
                         ));
                     }
-                    for s in seeds.iter_mut().filter(|s| mine(s)) {
+                    for &i in paths.iter() {
+                        let s = &mut seeds[i];
                         s.path.export_witness = None;
                         if !s.received {
                             if n.import_policy.is_some() {
@@ -3183,10 +3198,11 @@ pub(crate) fn build_round(
                         r.prefix,
                         r.neighbor,
                     ));
-                    seeds.retain(|s| !mine(s));
+                    positions.withdraw(&mut seeds, target, &mut removed);
                 }
             }
         }
+        edit_index::compact(&mut seeds, removed);
         let mut invalidated = BTreeSet::new();
         for (d, v, a) in not_received {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {

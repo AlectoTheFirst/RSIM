@@ -31,5 +31,14 @@ rsim-test-support.workspace = true
 name = "mac_table"
 harness = false
 
+[[bench]]
+name = "seed_edits"
+harness = false
+
+[[bench]]
+name = "scenario_sweep"
+harness = false
+required-features = ["routing-metrics"]
+
 [lints]
 workspace = true
