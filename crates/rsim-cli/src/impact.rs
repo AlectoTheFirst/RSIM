@@ -18,6 +18,7 @@ use rsim_ingest::scenario::{
     BGP_NOT_COMPUTED, GUARD_MISMATCH, NOT_RECOMPUTED, STP_AFTER_LINK_DOWN,
     STP_AFTER_TOPOLOGY_CHANGE,
 };
+#[cfg(test)]
 use serde_json::json;
 
 use crate::error::{ErrorCode, QueryError};
@@ -128,6 +129,8 @@ pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> 
         Some(cause("routing_budget"))
     } else if code == Some(ReasonCode::RoutingInternal) {
         Some(cause("routing_internal"))
+    } else if code == Some(ReasonCode::RoutingCycle) {
+        Some(cause("convergence"))
     } else if text.contains(GUARD_MISMATCH) {
         Some(cause("U15"))
     } else if text.contains(BGP_NOT_COMPUTED) {
@@ -190,7 +193,7 @@ fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
         && a.selection == b.selection
         && a.discard == b.discard
-        && a.unknown.as_ref().map(|(_, text)| text) == b.unknown.as_ref().map(|(_, text)| text)
+        && a.unknown == b.unknown
         && a.next_hops
             .iter()
             .map(|h| (h.gateway, &h.interface))
@@ -552,14 +555,7 @@ pub fn report(
     for (i, suite) in suites.iter().enumerate() {
         for (j, assertion) in suite.assertions.iter().enumerate() {
             if let Some(q) = &assertion.query {
-                let mut args = q.clone();
-                args.insert("topology".into(), json!(topology));
-                // Reject inconsistent aliases before building the normalized
-                // key. An echo has only one protocol even if a caller supplied two.
-                let input = match crate::args::query(&args, &[]).and_then(|input| {
-                    input.validate()?;
-                    Ok(input)
-                }) {
+                let (key, input) = match crate::suites::query(topology, q) {
                     Ok(input) => input,
                     Err(mut error) => {
                         // Surface errors in suite order, even when an earlier
@@ -572,9 +568,6 @@ pub fn report(
                         continue;
                     }
                 };
-                let mut echo = input.echo();
-                echo.reply = Some(input.reply.unwrap_or(true));
-                let key = serde_json::to_string(&echo).expect("query echo serializes");
                 if !queries.contains_key(&key) {
                     inputs.insert((i, j), (key.clone(), input));
                 }
@@ -597,11 +590,19 @@ pub fn report(
                     })
                 };
                 let (old, new) = (run(against)?, run(t)?);
+                let old_scope = crate::claims::PathScope::new(against, &old);
+                let new_scope = crate::claims::PathScope::new(t, &new);
                 for (si, ai) in queries.remove(&key).unwrap() {
                     let suite = &suites[si];
                     let assertion = &suite.assertions[ai];
-                    let pair =
-                        evaluate_pair(topology, suite, assertion, against, t, Some((&old, &new)));
+                    let pair = evaluate_pair(
+                        topology,
+                        suite,
+                        assertion,
+                        against,
+                        t,
+                        Some((&old_scope, &new_scope)),
+                    );
                     evaluated.insert((si, ai), pair);
                 }
                 let old_rows = crate::claims::symmetry(&old);
@@ -710,7 +711,7 @@ fn evaluate_pair(
     assertion: &suite::Assertion,
     before: &Loaded,
     after: &Loaded,
-    answers: Option<(&rsim_engine::Answer, &rsim_engine::Answer)>,
+    answers: Option<(&crate::claims::PathScope<'_>, &crate::claims::PathScope<'_>)>,
 ) -> Result<(ClaimOut, ClaimOut), QueryError> {
     let args = rsim_contract::claim::ClaimArgs {
         topology: topology.to_string(),
@@ -719,7 +720,7 @@ fn evaluate_pair(
         query: assertion.query.clone(),
         min: assertion.min,
     };
-    let claim = |twin, answer| {
+    let claim = |twin, answer: Option<&crate::claims::PathScope<'_>>| {
         crate::claims::evaluate(topology, twin, &args, answer).map_err(|mut e| {
             e.detail = format!(
                 "suite {}, assertion {}: {}",
@@ -855,6 +856,11 @@ mod tests {
         assert!(!same_side(a, b));
         assert!(!same_side(b, a));
         assert_ne!(side(a), side(b));
+        let mut budget = group.clone();
+        budget.unknown = Some((ReasonCode::RoutingBudget, "routing rounds".into()));
+        let mut cycle = group;
+        cycle.unknown = Some((ReasonCode::RoutingCycle, "routing rounds".into()));
+        assert!(!same_side((budget.kind, &budget), (cycle.kind, &cycle)));
     }
 
     fn loaded(control: Control) -> Loaded {
@@ -995,6 +1001,10 @@ mod tests {
         assert_eq!(of(None, "path attributes not collected"), Some("U17"));
         assert_eq!(of(None, "routing not recomputed"), Some("W0"));
         let limit = "convergence not determined: the search ends at the limit";
+        assert_eq!(
+            of(Some(ReasonCode::RoutingCycle), GUARD_MISMATCH),
+            Some("convergence")
+        );
         assert_eq!(
             of(Some(ReasonCode::RoutingBudget), limit),
             Some("routing_budget")

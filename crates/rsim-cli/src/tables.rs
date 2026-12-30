@@ -14,7 +14,7 @@ use rsim_contract::table::{
     self, ColumnType, SEARCH_ROWS, SearchFilter, SearchGroup, SearchKind, SearchOp, SearchOut,
     Selection, SummarizeOut, TableDef, TableDiffOut, TableOut, TablesOut, UniqueOut,
 };
-use rsim_core::{FunctionId, SourceSpan};
+use rsim_core::{FunctionId, NetFunction, SourceSpan};
 use rsim_functions::{
     Egress, LinkEnd, LinkFacts, OverlaySelect, PortEgress, PortIngress, RouteLookup, TunnelState,
     VcmpEncap,
@@ -452,6 +452,13 @@ impl TwinLink {
 /// The links of the twin in the order of the functions: each `Egress` with
 /// a peer, and each peer of each `PortEgress`.
 pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
+    links_of(t, t.functions().map(Arc::as_ref))
+}
+
+pub(crate) fn links_of<'a>(
+    t: &Loaded,
+    functions: impl Iterator<Item = &'a dyn NetFunction>,
+) -> Vec<TwinLink> {
     let far = |id: &FunctionId| -> (Option<String>, Option<String>) {
         let Some(f) = t.function(id) else {
             return (None, None);
@@ -466,8 +473,8 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
         (f.device().map(|d| d.to_string()), interface)
     };
     let mut out = Vec::new();
-    for f in t.functions() {
-        let any: &dyn Any = f.as_ref();
+    for f in functions {
+        let any: &dyn Any = f;
         let device = f.device().map(|d| d.to_string());
         if let Some(e) = any.downcast_ref::<Egress>() {
             for l in &e.links {
@@ -521,9 +528,15 @@ pub struct OpenEnd {
 /// The egress interfaces of the twin with no far end, in the order of the
 /// functions.
 pub fn open_ends(t: &Loaded) -> Vec<OpenEnd> {
+    open_ends_of(t.functions().map(Arc::as_ref))
+}
+
+pub(crate) fn open_ends_of<'a>(
+    functions: impl Iterator<Item = &'a dyn NetFunction>,
+) -> Vec<OpenEnd> {
     let mut out = Vec::new();
-    for f in t.functions() {
-        let any: &dyn Any = f.as_ref();
+    for f in functions {
+        let any: &dyn Any = f;
         let interface = if let Some(e) = any.downcast_ref::<Egress>() {
             e.links
                 .iter()
