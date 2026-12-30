@@ -47,6 +47,13 @@ enum NetKey {
 }
 
 impl NetKey {
+    fn transit(version: Version, link: &RouterLink) -> Option<Self> {
+        match version {
+            Version::V2 => Some(Self::V2(link.id)),
+            Version::V3 => link.neighbor_interface_id.map(|i| Self::V3(link.id, i)),
+        }
+    }
+
     fn lsid(self) -> Ipv4Addr {
         match self {
             NetKey::V2(a) => a,
@@ -68,8 +75,34 @@ enum Vid {
 #[derive(Debug)]
 struct RouterV {
     links: Vec<RouterLink>,
+    /// Ordered by neighbour and then by position across active LSAs.
+    reverse: Option<Box<[(Vid, usize)]>>,
     expired: bool,
     span: SourceSpan,
+}
+
+impl RouterV {
+    fn peer(version: Version, link: &RouterLink) -> Option<Vid> {
+        Some(match link.kind {
+            LinkKind::Stub => return None,
+            LinkKind::Transit => Vid::Network(NetKey::transit(version, link)?),
+            LinkKind::PointToPoint | LinkKind::Virtual => Vid::Router(link.id),
+        })
+    }
+
+    fn links_to(&self, version: Version, peer: Vid) -> impl Iterator<Item = &RouterLink> {
+        let mut scan = self.links.iter();
+        let mut indexed = self.reverse.as_ref().map(|entries| {
+            let start = entries.partition_point(|(id, _)| *id < peer);
+            entries[start..]
+                .iter()
+                .take_while(move |(id, _)| *id == peer)
+        });
+        std::iter::from_fn(move || match &mut indexed {
+            Some(entries) => entries.next().map(|&(_, i)| &self.links[i]),
+            None => scan.find(|link| Self::peer(version, link) == Some(peer)),
+        })
+    }
 }
 
 /// The router, network and link LSAs of one area while a store is read.
@@ -93,6 +126,7 @@ impl AreaLsas {
                     .entry(lsa.adv_router)
                     .or_insert_with(|| RouterV {
                         links: Vec::new(),
+                        reverse: None,
                         expired: true,
                         span: lsa.span.clone(),
                     });
@@ -122,7 +156,19 @@ impl AreaLsas {
         }
     }
 
-    fn index(self) -> AreaIndex {
+    fn index(mut self, version: Version) -> AreaIndex {
+        // A chain needs only a few comparisons per neighbour. Keep those
+        // links inline and index the routers with longer adjacency lists.
+        for router in self.routers.values_mut().filter(|r| r.links.len() > 8) {
+            let mut entries: Vec<_> = router
+                .links
+                .iter()
+                .enumerate()
+                .filter_map(|(i, link)| Some((RouterV::peer(version, link)?, i)))
+                .collect();
+            entries.sort_unstable();
+            router.reverse = Some(entries.into_boxed_slice());
+        }
         AreaIndex {
             networks: self.networks.into_iter().collect(),
             routers: self.routers.into_iter().collect(),
@@ -215,7 +261,7 @@ impl StoreIndex {
             version,
             areas: areas
                 .into_iter()
-                .map(|(a, x)| (a, Arc::new(x.index())))
+                .map(|(a, x)| (a, Arc::new(x.index(version))))
                 .collect(),
             nssa,
             asbr_summaries,
@@ -271,7 +317,7 @@ impl Index {
                         for lsa in db.iter_lsas().filter(|l| l.area == Some(a)) {
                             merged.add(db.version, lsa);
                         }
-                        Arc::new(merged.index())
+                        Arc::new(merged.index(db.version))
                     }
                 };
                 (a, index)
@@ -332,13 +378,6 @@ struct Cx<'a> {
 impl Cx<'_> {
     fn version(&self) -> Version {
         self.db.version
-    }
-
-    fn net_key(&self, link: &RouterLink) -> Option<NetKey> {
-        match self.version() {
-            Version::V2 => Some(NetKey::V2(link.id)),
-            Version::V3 => link.neighbor_interface_id.map(|i| NetKey::V3(link.id, i)),
-        }
     }
 
     /// The interface of the calculating router at the root end of a link.
@@ -940,11 +979,7 @@ fn direct_hops(
     let own = cx
         .index
         .router(area, cx.root)
-        .and_then(|r| {
-            r.links
-                .iter()
-                .find(|l| l.kind == LinkKind::Transit && cx.net_key(l) == Some(key))
-        })
+        .and_then(|r| r.links_to(cx.version(), Vid::Network(key)).next())
         .and_then(|l| cx.own_interface(l));
     match cx.version() {
         Version::V2 => {
@@ -1165,7 +1200,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
                             );
                         }
                         LinkKind::Transit => {
-                            let Some(key) = cx.net_key(link) else {
+                            let Some(key) = NetKey::transit(version, link) else {
                                 out.note(
                                     "malformed-lsa",
                                     format!("{rid}"),
@@ -1217,18 +1252,12 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
                             if far.expired {
                                 continue;
                             }
-                            let backs: Vec<&RouterLink> = far
-                                .links
-                                .iter()
-                                .filter(|b| {
-                                    matches!(b.kind, LinkKind::PointToPoint | LinkKind::Virtual)
-                                        && b.id == rid
-                                })
-                                .collect();
-                            if backs.is_empty() {
+                            let mut backs = far.links_to(version, Vid::Router(rid)).peekable();
+                            if backs.peek().is_none() {
                                 continue;
                             }
                             let hops = if rid == root {
+                                let backs: Vec<_> = backs.collect();
                                 pool.intern(p2p_hops(cx, out, area, link, &backs, next))
                             } else {
                                 vertex.hops
@@ -1284,16 +1313,13 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
                     if far.expired {
                         continue;
                     }
-                    let backs: Vec<&RouterLink> = far
-                        .links
-                        .iter()
-                        .filter(|b| b.kind == LinkKind::Transit && cx.net_key(b) == Some(key))
-                        .collect();
-                    if backs.is_empty() {
+                    let mut backs = far.links_to(cx.version(), Vid::Network(key)).peekable();
+                    if backs.peek().is_none() {
                         continue;
                     }
                     let mut hops = vertex.hops;
                     if direct {
+                        let backs: Vec<_> = backs.collect();
                         let own = pool.intern(direct_hops(cx, out, area, key, rid, &backs, cost));
                         hops = pool.union(hops, own);
                     }
@@ -2570,6 +2596,80 @@ mod tests {
             metric,
             interface_id: None,
             neighbor_interface_id: None,
+        }
+    }
+
+    #[test]
+    fn reverse_links_preserve_lsa_order_and_only_match_the_right_vertex() {
+        let rid = "192.0.2.1";
+        let peer = "192.0.2.2";
+        let area = "0.0.0.1";
+        let first = p2p_link(peer, "198.51.100.1", 30);
+        let second = RouterLink {
+            kind: LinkKind::Virtual,
+            metric: 10,
+            ..first.clone()
+        };
+        let transit = |id| RouterLink {
+            kind: LinkKind::Transit,
+            neighbor_interface_id: id,
+            ..first.clone()
+        };
+        let mut expired = router_lsa(rid, area, vec![first.clone()]);
+        expired.age = Some(3600);
+        let mut lsas = vec![
+            router_lsa(
+                rid,
+                area,
+                vec![transit(Some(3)), first.clone(), transit(None)],
+            ),
+            expired,
+            router_lsa(
+                rid,
+                area,
+                vec![second.clone(), transit(Some(2)), transit(Some(3))],
+            ),
+            router_lsa(rid, "0.0.0.0", vec![second.clone()]),
+        ];
+        for indexed in [false, true] {
+            if indexed {
+                lsas.push(router_lsa(
+                    rid,
+                    area,
+                    vec![p2p_link("192.0.2.4", "203.0.113.1", 1); 8],
+                ));
+            }
+            for version in [Version::V2, Version::V3] {
+                let index = StoreIndex::new(version, lsas.iter());
+                let router = index.area(v4(area)).unwrap().router(v4(rid)).unwrap();
+                assert_eq!(router.reverse.is_some(), indexed);
+                let backs = |peer| router.links_to(version, peer).cloned().collect::<Vec<_>>();
+                assert_eq!(
+                    backs(Vid::Router(v4(peer))),
+                    [first.clone(), second.clone()]
+                );
+                assert!(backs(Vid::Router(v4("192.0.2.3"))).is_empty());
+                if version == Version::V2 {
+                    assert_eq!(
+                        backs(Vid::Network(NetKey::V2(v4(peer)))),
+                        [
+                            transit(Some(3)),
+                            transit(None),
+                            transit(Some(2)),
+                            transit(Some(3))
+                        ]
+                    );
+                } else {
+                    assert_eq!(
+                        backs(Vid::Network(NetKey::V3(v4(peer), 3))),
+                        [transit(Some(3)), transit(Some(3))]
+                    );
+                    assert_eq!(
+                        backs(Vid::Network(NetKey::V3(v4(peer), 2))),
+                        [transit(Some(2))]
+                    );
+                }
+            }
         }
     }
 
