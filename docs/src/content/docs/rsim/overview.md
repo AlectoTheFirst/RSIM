@@ -1,54 +1,43 @@
 ---
-title: Overview
-description: How rsim collects device state, builds an immutable digital twin and evaluates path and packet-set queries.
+title: Introduction
+description: How rsim uses network snapshots to trace connections and test changes.
 ---
 
-rsim builds an in-memory digital twin of a network from [collected device configs and operational state](/RSIM/rsim/collection/). It compiles each device directly into [typed network functions](/RSIM/rsim/architecture/#function-graph), computes OSPF and BGP routing, and runs reachability queries, guardrail claims and [what-if scenarios](/RSIM/rsim/what-if/) on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
+rsim builds a model of a network from device configurations and operational data. Use it to trace traffic, check whether replies reach the sender and test changes without touching the live network.
 
-The [platform matrix](/RSIM/rsim/feature-support/) lists the operations rsim supports on each platform.
+For example, a workstation can reach a web server through two WAN links. A [path query](/RSIM/rsim/first-query/) shows which routers carry the request and the reply. Repeat the query with one link down to check whether the other link can carry both directions.
 
-## Pipeline
+<span id="pipeline"></span>
 
-```mermaid
-flowchart LR
-  DEV["Network devices<br/>read-only SSH and HTTPS"] -->|"rsim-collect"| STORE[("Snapshot store<br/>versioned configs and tables")]
-  LAYERS["What-if layers<br/>config patches, failures, routing edits"]
+## How a trace works
 
-  subgraph BUILD["Twin build (rsim-ingest, rsim-routing, rsim-guard)"]
-    direction TB
-    LOW["Classify stanzas and lower<br/>into typed functions"] --> CONV["Join links across vendors<br/>and converge OSPF and BGP"]
-    CONV --> GUARD["Compare computed routes and OSPF<br/>against collected tables"]
-  end
+1. Collect a snapshot. The [collector](/RSIM/rsim/collection/) reads configurations and tables such as routes, MAC addresses and neighbours. A snapshot records the observations from one collection cycle.
+2. Build the twin. A twin is the in-memory model of one snapshot. rsim connects devices, computes OSPF and BGP routes and checks them against the collected tables.
+3. Run a query. A path query follows a connection. A set query checks a range of addresses, ports or other packet fields together. Each trace records the forwarding decisions and the available configuration lines or table rows behind them.
+4. Read the result. A path can deliver traffic, drop it or leave the model. If the evidence cannot establish an outcome, rsim reports `Unknown` with a reason. [Understand the results](/RSIM/rsim/results/) explains how to check the reply and investigate uncertainty.
 
-  STORE -->|"snapshot"| LOW
-  LAYERS -.->|"scenario twin<br/>store unchanged"| LOW
-  CONV --> TWIN["Immutable twin in memory"]
-  GUARD --> TWIN
+## Test a change
 
-  subgraph EVAL["Evaluation (rsim-engine)"]
-    direction TB
-    Q["Path or packet-set query"] --> EX["Executor<br/>forward branches and reply with FlowState"]
-    EX --> ANS["Traced outcome<br/>Deliver, Drop, Exit or Unknown"]
-    ANL["Tables, claims, suites,<br/>impact reports and sweeps"]
-  end
+A [what-if scenario](/RSIM/rsim/what-if/) applies edits to a separate twin. Compare the same query on the base snapshot and the scenario to find broken connections or changes in the path. The original snapshot stays unchanged.
 
-  TWIN --> EX
-  TWIN --> ANL
-  ANS --> OUT["CLI, MCP, REST API, browser UI, TUI"]
-  ANL --> OUT
-```
+A claim checks a requirement such as reachability or isolation. A [guardrail suite](/RSIM/rsim/what-if/#guardrail-suites) groups checks that should hold after a change.
 
-1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps [30 days of history](/RSIM/rsim/snapshot-management/#snapshot-retention) by default and always keeps the newest snapshot. A loaded twin keeps its source files and tables until the last reader releases it.
-2. `rsim-ingest` loads one snapshot and classifies every config stanza as handled, known-irrelevant or unhandled. It lowers the handled stanzas and collected rows into function instances, joins links across all vendors, computes OSPF and BGP routes with `rsim-routing`, and compares them against collected tables with `rsim-guard`.
-3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
-4. The executor sends a single packet or a packet set from the resolved ingress function. An ordinary split assigns each input packet to exactly one branch. Forwarding alternatives and flood copies can include the same packet. The partition rule applies separately within each alternative or copy. With replies enabled, the executor attempts a reply for each delivered branch using the sessions and NAT translations in `FlowState`. It reports when a reply cannot start.
+## Choose an interface
+
+| Task | Interface |
+|---|---|
+| Inspect a trace and its network map | [Browser UI](/RSIM/rsim/browser-ui/) |
+| Run a query directly against a local store | [Command line](/RSIM/rsim/cli/) |
+| Inspect a running server from a terminal | [Terminal UI](/RSIM/rsim/tui/) |
+| Automate queries against a server | [REST API guide](/RSIM/rsim/rest-api/) |
+| Give an agent access to the twin | [MCP server](/RSIM/rsim/mcp/) and [AI agents](/RSIM/rsim/ai-agents/) |
 
 <span id="decisions-and-assumptions"></span>
 
 ## Simulation assumptions and limitations
 
-rsim prefers collected operational state over inference, validates computed routes and spanning trees against collected tables before a scenario relies on them, and returns `Unknown` with a cause when evidence or vendor documentation does not settle an outcome. [Simulation assumptions and limitations](/RSIM/rsim/assumptions/) lists the vendor profile rules, unconfirmed profile defaults and fail-closed `Unknown` cases.
+Check [platform support](/RSIM/rsim/feature-support/) for the features available on each vendor. The [simulation rules](/RSIM/rsim/assumptions/) explain how rsim handles missing observations and vendor defaults. The [architecture diagrams](/RSIM/rsim/architecture/#from-snapshot-to-trace) show how rsim builds and queries a twin.
 
 ## License
 
-Apache-2.0. The text is in `LICENSE` in the repository root.
+rsim uses the [Apache License 2.0](https://github.com/AlectoTheFirst/RSIM/blob/main/LICENSE).

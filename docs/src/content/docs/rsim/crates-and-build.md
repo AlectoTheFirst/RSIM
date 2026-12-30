@@ -1,5 +1,5 @@
 ---
-title: Crates and build
+title: Building and testing
 description: The 19 Cargo workspace crates and the build, test, lint and benchmark commands.
 ---
 

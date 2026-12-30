@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { apiSections } from './api-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = resolve(root, '../crates/rsim-api/openapi.json');
@@ -58,6 +59,66 @@ function walk(node) {
 }
 
 walk(doc);
+
+// Keep presentation metadata in the site copy. Operation IDs determine published URLs.
+const operations = new Map();
+for (const path of Object.values(doc.paths)) {
+  for (const operation of Object.values(path)) {
+    if (!operation.operationId) continue;
+    operations.set(operation.operationId, operation);
+    for (const parameter of operation.parameters ?? []) {
+      if (parameter.in === 'path' && parameter.name === 'twin') parameter.example = 'store';
+    }
+  }
+}
+
+const query = operations.get('createQuery');
+const summaries = new Set();
+doc.tags = Object.keys(apiSections).map(name => ({ name }));
+for (const [section, labels] of Object.entries(apiSections)) {
+  for (const [id, summary] of Object.entries(labels)) {
+    const operation = operations.get(id);
+    if (!operation) throw new Error(`Missing or repeated API operation: ${id}`);
+    // The endpoint index matches the sidebar label to the operation summary.
+    if (summaries.has(summary)) throw new Error(`Repeated endpoint label: ${summary}`);
+    summaries.add(summary);
+    operation.tags = [section];
+    operation.summary = summary;
+    operations.delete(id);
+  }
+}
+if (operations.size) throw new Error(`Assign ${[...operations.keys()].join(', ')} to a section in api-sections.mjs`);
+
+query.description = 'Send a path or packet set to a twin. The [REST API guide](/RSIM/rsim/rest-api/#submit-a-query) shows how to retrieve the answer.';
+const request = {
+  mode: 'path',
+  'source.ip': '10.22.110.21',
+  'source.port': 40000,
+  'destination.ip': '10.11.10.11',
+  'destination.port': 443,
+  'network.transport': 'tcp',
+};
+query.requestBody.content['application/json'].example = request;
+
+// For this short query, the identifier encodes the arguments in sorted key order.
+const qid = 'q' + Buffer.from(JSON.stringify(request, Object.keys(request).sort())).toString('base64url');
+const href = `/v1/twins/snapshot-2026-11-02-100000/queries/${qid}`;
+const redirect = query.responses['303'];
+redirect.description = 'Follow the URL in the Location header with GET to retrieve the answer on the selected snapshot.';
+redirect.headers = {
+  Location: { description: 'Query URL on the resolved snapshot', schema: { type: 'string' }, example: href },
+};
+redirect.content['application/json'].example = { rsim_json: 2, kind: 'query_ref', qid, href };
+redirect.content['application/json'].schema = {
+  type: 'object',
+  required: ['rsim_json', 'kind', 'qid', 'href'],
+  properties: {
+    rsim_json: { type: 'integer', const: 2 },
+    kind: { type: 'string', const: 'query_ref' },
+    qid: { type: 'string', description: 'Query identifier' },
+    href: { type: 'string', description: 'The URL in the Location header' },
+  },
+};
 
 mkdirSync(dirname(target), { recursive: true });
 writeFileSync(target, JSON.stringify(doc, null, 2) + '\n', 'utf8');

@@ -1,5 +1,5 @@
 ---
-title: Collection
+title: Device collection
 description: Device collection with rsim-collect, vendor credentials, PostgreSQL inventory and the synthetic demo estate.
 ---
 

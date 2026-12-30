@@ -3,6 +3,43 @@ title: Architecture
 description: Workspace modules, 9 collection sources and the forwarding functions of 8 platforms.
 ---
 
+## From snapshot to trace
+
+```mermaid
+flowchart LR
+  DEV["Network devices<br/>read-only SSH and HTTPS"] -->|"rsim-collect"| STORE[("Snapshot store<br/>versioned configs and tables")]
+  LAYERS["What-if layers<br/>config patches, failures, routing edits"]
+
+  subgraph BUILD["Twin build (rsim-ingest, rsim-routing, rsim-guard)"]
+    direction TB
+    LOW["Convert configuration and<br/>tables to network functions"] --> CONV["Join links across vendors<br/>and converge OSPF and BGP"]
+    CONV --> GUARD["Compare computed routes and OSPF<br/>against collected tables"]
+  end
+
+  STORE -->|"snapshot"| LOW
+  LAYERS -.->|"scenario twin<br/>store unchanged"| LOW
+  CONV --> TWIN["Immutable twin in memory"]
+  GUARD --> TWIN
+
+  subgraph EVAL["Evaluation (rsim-engine)"]
+    direction TB
+    Q["Path or packet-set query"] --> EX["Executor<br/>Trace each branch and its reply"]
+    EX --> ANS["Traced outcome<br/>Deliver, Drop, Exit or Unknown"]
+    ANL["Tables, claims, suites,<br/>impact reports and sweeps"]
+  end
+
+  TWIN --> EX
+  TWIN --> ANL
+  ANS --> OUT["CLI, MCP, REST API, browser UI, TUI"]
+  ANL --> OUT
+```
+
+The collector stores read-only SSH and HTTPS observations in [snapshots](/RSIM/rsim/snapshot-management/). By default it keeps 30 days of history and always retains the newest snapshot. A loaded twin holds its sources until its last reader releases them.
+
+`rsim-ingest` classifies each configuration stanza as handled, known-irrelevant or unhandled. It turns handled stanzas and collected rows into network functions and connects the links between devices. `TwinBuilder` checks how the functions fit together before creating the immutable twin. A scenario applies its layers to a separate twin.
+
+The executor starts at the resolved ingress. Each ordinary split assigns every input packet to one branch. Alternative paths and flood copies can carry the same packet. The split rule applies separately within each alternative or copy. For a delivered branch, the executor uses the sessions and NAT translations in that branch’s `FlowState` to trace the reply. If it cannot start a reply, it reports the reason.
+
 ## Modules
 
 The [collector](/RSIM/rsim/collection/) reads [8 forwarding platforms](/RSIM/rsim/feature-support/) and [Infrahub](/RSIM/rsim/collection/#infrahub). Infrahub supplies cabling and patch panel data. The link builder uses it to identify the ports at each end of a connection. An Infrahub branch adds no forwarding device to the twin.

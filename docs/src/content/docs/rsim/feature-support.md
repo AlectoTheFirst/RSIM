@@ -1,9 +1,9 @@
 ---
-title: Feature support by platform
+title: Platform support
 description: Compare collection, forwarding, routing and What-If support across Cisco NX-OS, IOS-XE, IOS-XR, VyOS, UniFi, VeloCloud, Equinix, Proxmox VE and Infrahub.
 ---
 
-`No` means rsim lacks the operation. `N/A` marks a technology or device role that does not apply to that column.
+Each table compares one group of features across the platforms that can provide them. `No` means rsim lacks support for the feature. `N/A` marks a technology or device role that does not apply to that platform.
 
 ## Collection
 

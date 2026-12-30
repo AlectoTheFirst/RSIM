@@ -3,23 +3,53 @@ title: What-if scenarios
 description: Scenario layers and edits, scenario files, guardrail suites, impact reports, blast radius and sweeps in rsim.
 ---
 
-A scenario is a list of layers on a snapshot of the store. rsim builds the twin of the scenario in memory, computes OSPF and BGP again, and writes nothing to the store. A layer holds 1 to 256 edits and has a toggle.
+A scenario tests a change against a snapshot. rsim builds a separate twin in memory and recalculates the affected routes. The original snapshot stays unchanged.
 
-A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
+## Test a link failure
+
+Run the [first query](/RSIM/rsim/first-query/#on-the-command-line) to establish the normal path and reply. Repeat it with the same packet fields and add `--down` to disable one WAN link for this run.
+
+```sh
+rsim path "store:$data" \
+  --source.ip 10.22.110.21 --source.port 40000 \
+  --destination.ip 10.11.10.11 --destination.port 443 \
+  --network.transport tcp \
+  --down fra-wan2:TenGigE0/0/0/0
+```
+
+On the bundled network the request still reaches the web server and the reply reaches Paris. The surviving WAN connection crosses `par-wan1` and `fra-wan1`. Compare the devices on both the forward and return paths. Delivery alone cannot show whether traffic moved to a different link.
 
 ## Scenario kinds
 
-| Kind | Layers | Interfaces |
+| Task | Kind | Where to use it |
 |---|---|---|
-| Unnamed scenario | `link-down` only | `--down <device>:<interface>` of `rsim`, the argument `down` of the MCP tools and the query parameter `down` of the REST API |
-| Named scenario | Each edit kind | `rsim scenario`, the [scenario tools of `rsim-mcp`](/RSIM/rsim/mcp/#tools), [`/v1/scenarios`](/RSIM/rsim/rest-api/#scenarios-drafts-and-suites) and the [What-If view](/RSIM/rsim/browser-ui/#views) |
-| Draft | Each edit kind | `/v1/drafts` and the view What-If |
+| Test one or more failed links for a single request | Unnamed scenario | CLI `--down`, MCP `down` or the REST query parameter `down` |
+| Try edits privately before sharing them | Draft | What-If in the browser or `/v1/drafts` |
+| Save revisions and share changes | Named scenario | What-If, `rsim scenario`, [MCP tools](/RSIM/rsim/mcp/#tools) or the [REST API](/RSIM/rsim/rest-api/#scenarios-drafts-and-suites) |
 
-The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
+Drafts and named scenarios group edits into layers. Each layer holds 1 to 256 edits and can be enabled or disabled. The twin ID `<snapshot>~<scenario>~<hash>` selects the resulting state for queries, tables, claims and comparisons.
 
 Use a draft to try edits privately. If the API drops the base snapshot, open What-If and select Rebase to apply the layers to the newest built snapshot. Review the result before promotion. Promotion creates a shared named scenario and requires `rsim.whatif.write` when sign-in is enabled.
 
 Scenarios synchronized from a [GitHub source](/RSIM/rsim/rest-api/#github-sources) are read-only in rsim. Edit them in the repository and sync the source.
+
+### Save a scenario
+
+To keep the WAN failure for another run, create a named scenario in a folder outside the store. Start with a new folder for this example.
+
+```sh
+scenarios="$(mktemp -d)"
+rsim scenario create wan-maintenance --store "$data" --scenarios "$scenarios"
+rsim scenario add-layer wan-maintenance --store "$data" --scenarios "$scenarios" \
+  --title "WAN link down" --edit "link-down fra-wan2:TenGigE0/0/0/0"
+rsim path "store:$data" \
+  --source.ip 10.22.110.21 --source.port 40000 \
+  --destination.ip 10.11.10.11 --destination.port 443 \
+  --network.transport tcp \
+  --scenario wan-maintenance --scenarios "$scenarios"
+```
+
+`rsim scenario create` creates revision `r1`. Adding the layer creates `r2`. The last command runs the original connection on the saved scenario. Use either a named scenario or `--down` for a query.
 
 ## Edit kinds
 
@@ -33,15 +63,15 @@ An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` an
 |---|---|
 | `link-down <device>:<interface>` | The interface and the far end of each of its links are down |
 | `device-down <device>` | Each interface of the device and the far end of each of its links are down |
-| `link-add <device>:<interface> <device>:<interface>` | A link between 2 ports that have no link |
-| `link-override <device>:<interface> mtu <68 to 65535>` | The MTU of the interface and of the far end of each of its links |
+| `link-add <device>:<interface> <device>:<interface>` | Connects two unlinked ports |
+| `link-override <device>:<interface> mtu <68 to 65535>` | Sets the MTU at both ends of each link on the interface |
 | `session-down bgp <device> <vrf> <neighbor>` | The BGP session is down at both ends |
 | `session-up bgp <device> <vrf> <neighbor>` | A BGP session that is shut down comes up |
 | `session-down ospf <device>:<interface>` | The interface and the far end of its link are passive |
 | `session-up ospf <device>:<interface>` | A passive OSPF interface forms its adjacency |
-| `external-route inject <device> <vrf> <neighbor> <prefix>` | A route from a BGP neighbour outside the twin |
-| `external-route modify <device> <vrf> <neighbor> <prefix>` | Other attributes for a route of that neighbour |
-| `external-route withdraw <device> <vrf> <neighbor> <prefix>` | No route of that prefix from that neighbour |
+| `external-route inject <device> <vrf> <neighbor> <prefix>` | Adds a route from a BGP neighbour outside the twin |
+| `external-route modify <device> <vrf> <neighbor> <prefix>` | Changes the attributes of the route from that neighbour |
+| `external-route withdraw <device> <vrf> <neighbor> <prefix>` | Removes the neighbour’s route to that prefix |
 
 `inject` and `modify` take the optional attributes `next-hop`, `as-path`, `origin`, `med`, `local-pref` and `communities` in this order, each as a name and a value.
 
@@ -70,31 +100,31 @@ rsim applies edits to the `config` section of a VyOS, NX-OS, IOS-XR or IOS-XE de
 |---|---|---|
 | `replace-section` | `device`, `section`, `base_hash`, `text` | The text replaces the config. `base_hash` is the hash of the section in the base snapshot. |
 | `merge-snippet` | `device`, `section`, `text` | The text merges into the config. The text is a JSON object on VyOS and config lines on the other vendors. |
-| `patch-stanza` | `device`, `section`, `path`, `op`, `text` | The operation `set`, `delete`, `insert-before` or `insert-after` on the stanza at the path of keys |
-| `add-device` | `device`, `vendor`, `text` | A new device of the vendor `vyos`, `nxos`, `iosxr` or `iosxe` with the config of the text and no collected state |
+| `patch-stanza` | `device`, `section`, `path`, `op`, `text` | Applies `set`, `delete`, `insert-before` or `insert-after` to the stanza identified by `path`. |
+| `add-device` | `device`, `vendor`, `text` | Creates a device with the configuration in `text` and no collected state. Set `vendor` to `vyos`, `nxos`, `iosxr` or `iosxe`. |
 
-The answer of a write has a preview of each config edit: the stanzas that it adds, changes and removes, the unhandled stanzas, and the impact domains `ForwardingOnly`, `Filter`, `L2Topology`, `Igp`, `Bgp` and `LinkAttributes`.
+When rsim saves a configuration edit, it returns a preview of the added, changed, removed and unhandled stanzas. The preview identifies the affected areas as `ForwardingOnly`, `Filter`, `L2Topology`, `Igp`, `Bgp` or `LinkAttributes`.
 
 ## Revisions
 
-Each change of the layers or of the base adds a revision and removes none. The revision `r1` of a new scenario has no layer.
+Changing the layers or base snapshot creates a new revision. Previous revisions remain available.
 
-| Operation | Rule |
+| Operation | Result |
 |---|---|
-| Create | The base is a snapshot name, or the newest snapshot |
-| Add layer | The layer goes after the layers of the newest revision |
-| Change layer, delete layer | The request gives the ETag of the layer. Another ETag is the error `twin_changed`. |
-| Rebase | The new revision has the new base. `base_hashes` sets the base hash of each `replace-section` edit. |
-| Revert | The new revision has the base and the layers of an older revision. The revision name `base` gives no layer. |
-| Clone | The revision `r1` of the new scenario has the base and the layers of one revision of the source |
+| Create | Start at `r1` with no layers. Choose a base snapshot or use the newest one. |
+| Add layer | Append a layer to the latest revision. |
+| Edit or delete a layer | Send its current ETag. A mismatch returns `twin_changed`. |
+| Rebase | Apply the layers to a new snapshot. Supply `base_hashes` for each `replace-section` edit. |
+| Revert | Restore the base and layers of an earlier revision. Use `base` to remove all layers. |
+| Clone | Copy the selected revision’s base and layers into `r1` of a new scenario. |
 
-A write builds the twin of the new revision before it stores the scenario. A layer that the build refuses is the error `layer_conflict` with the label of the layer, and the scenario does not change. The label is `<n>` for the layer `n`, and `<n>.<k>` for the edit `k` of a layer with 2 or more edits.
+rsim builds the new twin before saving the revision. If the build rejects an edit, the scenario stays unchanged. The `layer_conflict` error identifies layer `n` or, for a layer with several edits, edit `k` as `n.k`.
 
 ## Scenario files
 
-A scenario folder holds one file `<name>.json` for each scenario, with `rsim_scenario` set to 1, the layers, the revisions, an optional description and the suite names. A name has 1 to 63 lower-case letters, digits and `-`. The file holds the config text of its edits and has the mode 0600. rsim refuses a scenario folder that is in the data folder of a store.
+A scenario folder holds one `<name>.json` file per named scenario. Names contain 1 to 63 lowercase letters, digits or hyphens. Keep the folder outside the snapshot store. Each file contains the configuration text from its edits and has mode 0600.
 
-The portable scenario holds the layers of one revision with no base and no revision list. The export and the import of the REST API and of the view What-If use it, and a GitHub source reads it.
+The full file includes `rsim_scenario` set to 1, the layers, revision history, optional description and suite names. A portable file contains the layers of one revision and omits the base snapshot and revision history. The REST API and What-If view use this portable format for imports and exports. GitHub sources read the same format.
 
 ```json
 {
@@ -117,7 +147,7 @@ The portable scenario holds the layers of one revision with no base and no revis
 
 ## Guardrail suites
 
-A suite is a named list of assertions. An assertion is a claim with its scope and the result that it must give.
+A guardrail suite checks a set of requirements. Each assertion names a claim, its scope and the expected result. The example checks the path MTU, the BGP peers on two devices and guest isolation.
 
 ```json
 {
@@ -147,23 +177,25 @@ A suite is a named list of assertions. An assertion is a claim with its scope an
 | `min` | The minimum MTU of `path-mtu` |
 | `expect` | `confirmed`, `refuted` or `unknown`. The default is `confirmed`. |
 
-An assertion passes when the claim gives the expected result. It is unknown when the claim is unknown and another result is expected. Each other result is a failure. A suite fails with a failed assertion, is unknown with an unknown assertion and no failure, and else passes.
+An assertion passes when the claim matches the expected result. An unexpected `unknown` makes the assertion unknown. Any other mismatch fails.
+
+A suite fails if any assertion fails. If none fail and at least one assertion is unknown, the result is unknown. Otherwise the suite passes.
+
+A `reachable` claim needs delivery on every path. An exit at a known boundary leaves delivery outside the estate unverified. It refutes `isolated`, which requires every path to drop.
+
+The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
+
+A delivered TCP reset requires no automatic reply. Both `stateful-symmetry` and `no-unknown` treat that absence as expected. For a mix of SYN and reset requests the engine checks the SYN-ACK reply. An explicit `reply_tcp_flags` value asks for a hypothetical response even to a reset. If a required reply could not be calculated, both claims retain the uncertainty in suite and impact results.
 
 ## Impact report
 
-The impact report compares the twin of a scenario with its base. It has 3 buckets.
+The impact report compares a scenario with its base snapshot. Check the confirmed changes first, then inspect the evidence needed to resolve uncertain results.
 
-| Bucket | Content |
+| Group | Contents |
 |---|---|
-| `confirmed` | The changed routes with a known route, the changed BGP sessions and OSPF adjacencies with a known state, the changed convergence states, the assertions whose result changes to pass or fail, and the flows whose stateful symmetry changes to a known state |
-| `uncertain` | One entry for each cause and reason, with the data needed to resolve it and the affected routes, sessions, convergence states, ports, unhandled lines, assertions and flows |
-| `unchanged` | The compared items, the devices with no difference, and the VRFs with an equal forwarding table on the devices with a difference |
-
-A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
-
-For directly connected VyOS eBGP peers, rsim can verify local equal-cost forwarding even when accepted routes omit communities or local preference. Each path must be valid and marked as multipath, with exactly one best path. The peers must match the complete set of installed gateways and fit within the configured path limit. A policy that needs a missing attribute still returns unknown.
-
-The route guard skips IPv6 link-local prefixes. A scenario keeps an unchanged connected link-local route while its outgoing interface stays up. On VyOS, rsim can also use a collected kernel IPv6 default with a single link-local gateway on a PPPoE interface when no computed route competes for that prefix. Loss of the underlying link invalidates that path.
+| `confirmed` | Known changes to routes, peer state, convergence, assertion results or stateful symmetry |
+| `uncertain` | Affected items grouped by cause and reason, with the evidence needed to resolve each group |
+| `unchanged` | Compared items, devices with no differences and VRFs whose forwarding tables stayed the same on changed devices |
 
 The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
@@ -171,17 +203,30 @@ Each route list has a maximum of 1,000 rows by default and of 100,000 rows with 
 
 An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline. Otherwise it returns 3 for an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
 
-A `reachable` claim needs delivery on every path. An exit at a known boundary leaves delivery outside the estate unverified. It refutes `isolated`, which requires every path to drop.
+The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 
 ## Blast radius and sweep
 
-Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to vary unspecified fields. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
+Use a blast radius report to find traffic affected by one scenario. Use a sweep to test a series of failures against the same packet set.
+
+Both reports and guardrail queries use [connection defaults](/RSIM/rsim/cli/#connection-defaults). The same constraints apply to the base and the scenario. To vary unspecified fields, select All packet combinations under Packet assumptions in the browser, pass `--unstated all` on the command line or use `"unstated": "all"` in JSON. A path query still defaults to an unfragmented packet. A set query can include all three fragment states.
+
+### Read a blast radius report
 
 The blast radius compares the same packet set before and after the scenario. The report omits changes to MTU or packet markings alone.
 
 In the browser, Summary counts causes, Results counts changed results and Raw paths counts paths. If a switch floods a frame to multiple ports, several paths can end at unused ports for the same reason. Summary groups those copies under one cause.
 
-It reports a path change as `rerouted` when the forwarding path changes with the same verdict kind. A change to the reason on an unchanged path gives `reason_changed`. This includes a different reason for two `unknown` verdicts. When the path and reasons agree, a change to the recorded sources or assumptions gives `evidence_changed`. A newly delivered flow can give `recovered`. A new external handoff gives `changed` because the destination remains unverified. A removed flow gives `changed`. A previously delivered flow that now drops gives `broken`.
+| Change | Meaning |
+|---|---|
+| `rerouted` | The forwarding path changed and the verdict kind stayed the same. |
+| `reason_changed` | The path stayed the same but the reason changed, including a change between two unknown results. |
+| `evidence_changed` | Only the recorded sources or assumptions changed. |
+| `recovered` | A flow now has proven delivery. |
+| `broken` | A previously delivered flow now drops. |
+| `changed` | A flow was removed or gained an external handoff with delivery beyond it unverified. |
+
+### Choose sweep targets
 
 A sweep selects failure targets with `--device` and `--link`. The default `--unit logical` tests each link group. The option `--unit physical` tests individual port channel members, legs of a shared link and ordinary links. A cable with both member ports confirmed counts once. Selecting either port tests the same cable loss. A member without a proven partner remains a local failure target and the result identifies the missing endpoint. Selecting a port channel by name includes its active local members for physical sweeps. The option `--unit both` includes both selections.
 
@@ -189,13 +234,17 @@ The default depth is 1. Use `--depth 2` for every distinct pair of selected targ
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. For example, a report limited to 10 rows can still count 25 changes. When `incomplete` includes forwarding causes, the cause count is unavailable.
 
-The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
-
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
 
-The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
+## Routing after a change
 
-A delivered TCP reset requires no automatic reply. Both `stateful-symmetry` and `no-unknown` treat that absence as expected. For a mix of SYN and reset requests the engine checks the SYN-ACK reply. An explicit `reply_tcp_flags` value asks for a hypothetical response even to a reset. If a required reply could not be calculated, both claims retain the uncertainty in suite and impact results.
+A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
+
+A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
+
+For directly connected VyOS eBGP peers, rsim can verify local equal-cost forwarding even when accepted routes omit communities or local preference. Each path must be valid and marked as multipath, with exactly one best path. The peers must match the complete set of installed gateways and fit within the configured path limit. A policy that needs a missing attribute still returns unknown.
+
+The route guard skips IPv6 link-local prefixes. A scenario keeps an unchanged connected link-local route while its outgoing interface stays up. On VyOS, rsim can also use a collected kernel IPv6 default with a single link-local gateway on a PPPoE interface when no computed route competes for that prefix. Loss of the underlying link invalidates that path.
 
 ## HSRP and VRRP changes
 
@@ -236,7 +285,7 @@ A scenario gives `Unknown` where the collected state of the base does not prove 
 | `port channel state not known after a member link down` | A port channel whose member state after a layer cannot be established |
 | `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPFv2 or OSPFv3 adjacency, and the packets of the session do not have one result |
 
-A next hop on a link of a `link-add` layer with no collected ARP row resolves through a synthesized neighbour, and the trace step has the assumption.
+If a new link lacks an ARP entry for the next hop, rsim creates a neighbour for the simulation. The trace step records this assumption.
 
 ## Limits
 
