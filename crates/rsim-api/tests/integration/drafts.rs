@@ -16,7 +16,10 @@ use rsim_test_support::fixture_store;
 const PORT: u16 = 8787;
 const HOST: &str = "127.0.0.1:8787";
 const ORIGIN: &str = "http://127.0.0.1:8787";
-const PASSWORD: &str = "a long test password";
+
+fn test_password() -> String {
+    rsim_inventory::new_secret("").unwrap().0
+}
 
 /// A data folder with the triangle store.
 #[allow(clippy::disallowed_methods)]
@@ -298,6 +301,7 @@ fn session(r: &Response) -> String {
 
 /// An API token of a new user with the scopes `scopes`.
 fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
+    let password = test_password();
     let tier = format!("{name}-tier");
     let r = send_cookie(
         s,
@@ -311,7 +315,7 @@ fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         s,
         "PUT",
         &format!("/v1/admin/users/{name}"),
-        &json!({"tier": tier, "password": PASSWORD, "manage_own_api_keys": true}),
+        &json!({"tier": tier, "password": password, "manage_own_api_keys": true}),
         admin,
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -319,7 +323,7 @@ fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         s,
         "POST",
         "/v1/auth/login",
-        &json!({"name": name, "password": PASSWORD}),
+        &json!({"name": name, "password": password}),
         "",
     );
     let c = session(&login);
@@ -349,7 +353,7 @@ fn a_draft_is_private_to_its_user_and_a_promotion_needs_the_write_scope() {
         &s,
         "POST",
         "/v1/auth/setup",
-        &json!({"name": "admin", "password": PASSWORD}),
+        &json!({"name": "admin", "password": test_password()}),
         "",
     );
     let admin = session(&setup);
@@ -529,7 +533,7 @@ fn two_connections_compete_for_one_draft_slot_and_only_the_owner_can_renew() {
     let Some(db) = rt.block_on(rsim_inventory::test_database("api_draft_quota")) else {
         return;
     };
-    let hash = rsim_inventory::hash_password(PASSWORD).unwrap();
+    let hash = rsim_inventory::hash_password(&test_password()).unwrap();
     let (_, session) = rsim_inventory::new_secret("").unwrap();
     let user = rt
         .block_on(db.setup("admin", &hash, &session, "127.0.0.1"))
