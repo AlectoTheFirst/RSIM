@@ -4,5 +4,6 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub mod lifecycle;
 pub mod server;
 pub mod tools;

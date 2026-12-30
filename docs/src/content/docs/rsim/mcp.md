@@ -175,3 +175,12 @@ In any form, `set_query` can include `answer.forwarding_groups` for exit paths w
 | `list_scenarios` | `{}` | The named scenarios |
 | `get_scenario` | Scenario name | The saved scenario |
 | `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits as specified by the tool | These operations write to the scenario folder. |
+
+For `add_layer`, `change_layer` and `delete_layer`, send a unique
+`idempotency_key` for each change. If the connection closes or a response
+exceeds the size limit, retry with the same key and arguments, including
+the original ETag. Set `receipt` to `true` to get a small `layer_receipt`
+with the scenario name and revision. You can request the receipt on a
+retry even if you originally requested the full scenario. Use
+`get_scenario` with that revision to read the result. Reusing the key
+for another change in the same scenario fails.

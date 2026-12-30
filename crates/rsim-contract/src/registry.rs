@@ -353,7 +353,10 @@ pub const OPERATIONS: &[Operation] = &[
         http: Some((Method::Post, "/v1/scenarios/{scenario}/layers")),
         input: Some(schema::<AddLayerArgs>),
         layers: false,
-        outputs: &[schema::<ScenarioOut>],
+        outputs: &[
+            schema::<ScenarioOut>,
+            schema::<crate::scenario::LayerReceipt>,
+        ],
     },
     Operation {
         id: "changeLayer",
@@ -364,7 +367,10 @@ pub const OPERATIONS: &[Operation] = &[
         http: Some((Method::Patch, "/v1/scenarios/{scenario}/layers/{n}")),
         input: Some(schema::<ChangeLayerArgs>),
         layers: false,
-        outputs: &[schema::<ScenarioOut>],
+        outputs: &[
+            schema::<ScenarioOut>,
+            schema::<crate::scenario::LayerReceipt>,
+        ],
     },
     Operation {
         id: "deleteLayer",
@@ -375,7 +381,10 @@ pub const OPERATIONS: &[Operation] = &[
         http: Some((Method::Delete, "/v1/scenarios/{scenario}/layers/{n}")),
         input: Some(schema::<DeleteLayerArgs>),
         layers: false,
-        outputs: &[schema::<ScenarioOut>],
+        outputs: &[
+            schema::<ScenarioOut>,
+            schema::<crate::scenario::LayerReceipt>,
+        ],
     },
 ];
 

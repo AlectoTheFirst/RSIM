@@ -1412,6 +1412,13 @@ mod deadline_tests {
                 })
             });
             computing.recv().unwrap();
+            let held = slot.blocking_lock();
+            let acquisition = limit.call(rt, async {
+                let _guard = slot.lock().await;
+                Ok::<_, Error>(())
+            });
+            assert!(matches!(acquisition, Err(Error::Database(_))));
+            drop(held);
             let wait = limit.call(rt, async {
                 let _guard = slot.lock().await;
                 tokio::time::sleep(Duration::from_millis(95)).await;

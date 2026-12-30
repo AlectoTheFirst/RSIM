@@ -1315,6 +1315,19 @@ async fn overlapping_collections_keep_the_first_actor_and_reject_missing_names_a
     )
     .await;
     let devices = (1..=20_000).map(|i| format!("n{i:05}")).collect::<Vec<_>>();
+    let small = &devices[..500];
+    let begin = std::time::Instant::now();
+    let (requested, version) = tokio::join!(db.request_collection("small", small), async {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let wait = std::time::Instant::now();
+        let version = db.version().await.unwrap();
+        eprintln!("500 devices competing version wait {:?}", wait.elapsed());
+        version
+    });
+    eprintln!("500 devices request and version {:?}", begin.elapsed());
+    assert_eq!(requested.unwrap(), small);
+    assert!(version > 0);
+    assert_eq!(db.take_collection_requests().await.unwrap(), small);
     let mut bad = devices.clone();
     bad.extend(["missing".into(), "absent".into()]);
     assert!(
@@ -1346,8 +1359,8 @@ async fn overlapping_collections_keep_the_first_actor_and_reject_missing_names_a
     raw_sql(
         name,
         "DO $$ BEGIN
-        ASSERT (SELECT count(*) FROM batches) = 3;
-        ASSERT (SELECT sum(n) FROM batches) = 20000;
+        ASSERT (SELECT count(*) FROM batches) = 4;
+        ASSERT (SELECT sum(n) FROM batches) = 20500;
         ASSERT (SELECT count(*) FROM collection_requests WHERE actor = 'first') = 2;
     END $$",
     )

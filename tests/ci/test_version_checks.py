@@ -58,8 +58,8 @@ class VersionChecks(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs["check"])
         run.reset_mock()
         tests = report["rust-suites"]["rsim-mcp"]["testcases"]
-        for name in ("tools::tests::a_build_releases_the_previous_value_so_at_most_2_values_are_held",
-                     "tools::tests::waiting_releases_the_workers_reference_on_success_and_failure"):
+        for name in ("lifecycle::tests::a_build_releases_the_previous_value_so_at_most_2_values_are_held",
+                     "lifecycle::tests::waiting_releases_the_workers_reference_on_success_and_failure"):
             self.assertIn(f"test(={name})", cmd[-1])
             case = tests.pop(name)
             listing.return_value = json.dumps(report)

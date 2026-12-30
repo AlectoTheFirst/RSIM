@@ -39,6 +39,14 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 // A branch with both folders at the per-file limit fits in one pass.
 // A later poll can skip it and finish the remaining pull requests.
 const MAX_SYNC_BYTES: usize = 2 * MAX_SCENARIO_FILES * MAX_FILE_BYTES;
+
+fn file_budget(remaining: usize) -> Result<usize, String> {
+    if remaining == 0 {
+        return Err(format!("the sync reached its {MAX_SYNC_BYTES} byte limit"));
+    }
+    Ok(remaining.min(MAX_FILE_BYTES))
+}
+
 const MAX_DIRECTORY_ENTRIES: usize = 1000;
 
 /// The most open pull requests of a source that a sync reads.
@@ -864,17 +872,10 @@ impl Github<'_> {
         sha: &str,
         remaining: &mut usize,
     ) -> Result<String, String> {
-        if *remaining == 0 {
-            return Err(format!("the sync reached its {MAX_SYNC_BYTES} byte limit"));
-        }
+        let limit = file_budget(*remaining)?;
         let p = format!("contents/{path}?ref={sha}");
         let r = self
-            .get(
-                &p,
-                "application/vnd.github.raw+json",
-                None,
-                MAX_FILE_BYTES.min(*remaining),
-            )
+            .get(&p, "application/vnd.github.raw+json", None, limit)
             .await?;
         if r.status != 200 {
             return Err(format!("GET {p}: HTTP {}", r.status));
@@ -1650,6 +1651,18 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_reads_obey_both_the_file_and_aggregate_sync_limits() {
+        let mut remaining = MAX_SYNC_BYTES;
+        for _ in 0..(2 * MAX_SCENARIO_FILES - 1) {
+            assert_eq!(file_budget(remaining), Ok(MAX_FILE_BYTES));
+            remaining -= MAX_FILE_BYTES;
+        }
+        remaining -= MAX_FILE_BYTES - 1;
+        assert_eq!(file_budget(remaining), Ok(1));
+        assert!(file_budget(remaining - 1).is_err());
+    }
 
     fn sign(secret: &str, body: &[u8]) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());

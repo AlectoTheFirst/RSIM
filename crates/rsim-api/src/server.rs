@@ -34,6 +34,7 @@ const QUERY_PAGES: usize = 8 * MAX_RESPONSE_BYTES / PAGE;
 const READ_PAGES: usize = 2 * MAX_RESPONSE_BYTES / PAGE;
 
 thread_local! {
+    static ENCODING: std::cell::RefCell<Option<Encoding>> = const { std::cell::RefCell::new(None) };
     static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -42,6 +43,34 @@ pub(crate) fn cancelled() -> bool {
     CANCEL.with_borrow(|flag| {
         flag.as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
+// Scoped to a blocking handler. Only read-only twin resources defer the
+// reservation. Writes reserve before the transaction can publish anything.
+struct Encoding {
+    limits: Arc<Limits>,
+    kind: Pool,
+    pages: Option<OwnedSemaphorePermit>,
+}
+
+/// Obtain response space before allocating the first encoded byte. Direct
+/// calls to the handler have no HTTP page pool.
+pub(crate) fn begin_encoding() -> Result<(), Response> {
+    ENCODING.with_borrow_mut(|current| {
+        if let Some(state) = current
+            && state.pages.is_none()
+        {
+            if cancelled() {
+                return Err(problem(503, "time_limit", "request cancelled".into()).response());
+            }
+            state.pages =
+                tokio::runtime::Handle::current().block_on(state.limits.reserve(state.kind))?;
+            if cancelled() {
+                return Err(problem(503, "time_limit", "request cancelled".into()).response());
+            }
+        }
+        Ok(())
     })
 }
 
@@ -130,11 +159,15 @@ pub fn pool(method: &str, path: &str) -> Pool {
 /// A cold load, a comparison or an edit can run convergence even on
 /// a metadata endpoint. Classify them before starting the blocking task.
 fn work_pool(req: &Request, cold: bool) -> Pool {
-    let kind = pool(&req.method, &req.path);
+    let decoded = crate::inventory::decode(&req.path).ok();
+    let path = decoded
+        .as_deref()
+        .unwrap_or(&req.path)
+        .trim_end_matches('/');
+    let kind = pool(&req.method, path);
     if kind != Pool::Reads {
         return kind;
     }
-    let path = req.path.trim_end_matches('/');
     let builds = (path.starts_with("/v1/twins/") || path == "/v1/twins")
         && (cold
             || path.contains('~')
@@ -143,7 +176,17 @@ fn work_pool(req: &Request, cold: bool) -> Pool {
                 .query
                 .iter()
                 .any(|(key, _)| matches!(key.as_str(), "down" | "against")));
-    if builds || (path.starts_with("/v1/scenarios") && req.method != "GET") {
+    let scenario = path == "/v1/scenarios" || path.starts_with("/v1/scenarios/");
+    let write = req.method != "GET"
+        && (scenario
+            || path == "/v1/drafts"
+            || path.starts_with("/v1/drafts/")
+            || path.starts_with("/v1/github-sources/")
+            || path == "/v1/github-sources"
+            || path.starts_with("/v1/webhooks/github/"));
+    // Reading a Git-backed scenario by name can trigger a rebase.
+    let rebase = scenario && path.split('/').count() == 4;
+    if builds || write || rebase {
         Pool::Queries
     } else {
         kind
@@ -447,29 +490,46 @@ async fn serve_one(
         Ok(p) => p,
         Err(r) => return Ok(to_hyper(r)),
     };
-    let reservation = match limits.reserve(kind).await {
-        Ok(p) => p,
-        Err(r) => return Ok(to_hyper(r)),
+    let deferred = request.method == "GET"
+        && (request.path == "/v1/twins" || request.path.starts_with("/v1/twins/"));
+    let reservation = if deferred {
+        None
+    } else {
+        match limits.reserve(kind).await {
+            Ok(p) => p,
+            Err(r) => return Ok(to_hyper(r)),
+        }
     };
+    let encoding = Arc::clone(&limits);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
-    // Keep the reservation with the worker until computation ends even
-    // when the client disconnects or the handler hits the time limit.
+    // A disconnect cannot release permits still in use by the worker.
     let (send, receive) = tokio::sync::oneshot::channel();
     let work = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
         CANCEL.set(Some(flag));
+        ENCODING.set(Some(Encoding {
+            limits: encoding,
+            kind,
+            pages: reservation,
+        }));
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
                 CANCEL.set(None);
+                ENCODING.set(None);
             }
         }
         let _clear = Clear;
         let mut r = handler::handle(&state, &request);
         add_server_timing(&request, &mut r, start.elapsed());
         drop(permit);
-        let _ = send.send(reservation);
+        // Redirects, empty results and small problems need no bulk encoder.
+        let pages = ENCODING.take().and_then(|state| state.pages);
+        if deferred && pages.is_none() && !r.body.is_empty() && r.status < 400 {
+            return problem(500, "internal", "missing response reservation".into()).response();
+        }
+        let _ = send.send(pages);
         r
     });
     let _running = Running {
@@ -808,6 +868,105 @@ mod response_tests {
         request.query.clear();
         request.path = "/v1/twins/base~edit~1/tables/devices/rows".into();
         assert_eq!(work_pool(&request, false), Pool::Queries);
+        request.method = "POST".into();
+        for path in [
+            "/v1/drafts",
+            "/v1/drafts/id/layers",
+            "/v1/%64rafts/id/promote",
+            "/v1/github-sources/name/sync",
+            "/v1/webhooks/github/name",
+        ] {
+            request.path = path.into();
+            assert_eq!(work_pool(&request, false), Pool::Queries, "{path}");
+        }
+        request.method = "GET".into();
+        request.path = "/v1/drafts".into();
+        assert_eq!(work_pool(&request, false), Pool::Reads);
+    }
+
+    #[tokio::test]
+    async fn retry_after_a_post_commit_timeout_returns_the_original_revision() {
+        use serde_json::json;
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let tools = rsim_mcp::tools::Tools::with_store(dir.display().to_string())
+            .with_scenarios(rsim_cli::scenarios::Scenarios::memory());
+        let call = move || {
+            let client = tools.clone();
+            move |name: &str, args: serde_json::Value| {
+                let answer = client.call(name, args.as_object().unwrap()).unwrap();
+                assert!(!answer.is_error, "{}", answer.json);
+                serde_json::from_str::<serde_json::Value>(&answer.json).unwrap()
+            }
+        };
+        let request = json!({"scenario":"a","receipt":true,"idempotency_key":"pending",
+            "edits":[{"kind":"state","text":"link-down r1:Ethernet1/1"}]});
+        let (published, committed) = tokio::sync::oneshot::channel();
+        let (release, drain) = std::sync::mpsc::channel();
+        let limits =
+            Limits::new(1, 1, Duration::from_secs(2)).with_request(Duration::from_millis(10));
+        let permit = limits.admit(Pool::Queries).await.unwrap();
+        let first = call();
+        let args = request.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            assert_eq!(
+                first("create_scenario", json!({"scenario":"a"}))["revision"],
+                "r1"
+            );
+            let out = first("add_layer", args);
+            published.send(out).unwrap();
+            drain.recv_timeout(Duration::from_secs(15)).unwrap();
+            drop(permit);
+            Response {
+                status: 200,
+                headers: vec![],
+                body: Vec::new(),
+            }
+        });
+        let receipt = committed.await.unwrap();
+        assert_eq!(limits.answer(work).await.status, 503);
+        assert_eq!(limits.queries.available_permits(), 0);
+        release.send(()).unwrap();
+        let _next = limits.admit(Pool::Queries).await.unwrap();
+        let retry = call();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(retry("add_layer", request), receipt);
+            let current = retry("get_scenario", json!({"scenario":"a"}));
+            assert_eq!(current["revision"], "r2");
+            assert_eq!(current["layers"].as_array().unwrap().len(), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_response_pool_leaves_metadata_and_compute_capacity_available() {
+        let limits = Arc::new(Limits::new(16, 64, Duration::from_millis(10)));
+        let all = Arc::clone(&limits.query_pages)
+            .acquire_many_owned(QUERY_PAGES as u32)
+            .await
+            .unwrap();
+        let other = Arc::clone(&limits);
+        let work = tokio::task::spawn_blocking(move || {
+            ENCODING.set(Some(Encoding {
+                limits: other,
+                kind: Pool::Queries,
+                pages: None,
+            }));
+            let result = begin_encoding();
+            ENCODING.take();
+            result
+        });
+        let mut permits = Vec::new();
+        for _ in 0..16 {
+            permits.push(limits.admit(Pool::Queries).await.unwrap());
+        }
+        assert!(limits.reserve(Pool::Reads).await.is_ok());
+        assert_eq!(work.await.unwrap().unwrap_err().status, 503);
+        drop((all, permits));
+        assert_eq!(limits.queries.available_permits(), 16);
+        assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES);
     }
 
     #[tokio::test]

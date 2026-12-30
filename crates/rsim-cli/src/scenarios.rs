@@ -555,9 +555,7 @@ impl Scenarios {
         etag: &str,
         body: &LayerChange,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, author, None, "", |f| {
-            f.change_layer(author, layer, etag, body)
-        })
+        self.edit_layer(bases, author, None, name, (layer, etag), Some(body))
     }
 
     pub fn delete_layer(
@@ -568,8 +566,29 @@ impl Scenarios {
         layer: usize,
         etag: &str,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, author, None, "", |f| {
-            f.delete_layer(author, layer, etag)
+        self.edit_layer(bases, author, None, name, (layer, etag), None)
+    }
+
+    /// Check the persisted key before the precondition, since the original
+    /// write may have changed the ETag or removed the layer completely.
+    pub fn edit_layer(
+        &self,
+        bases: &dyn Bases,
+        author: &str,
+        key: Option<&str>,
+        name: &str,
+        (layer, etag): (usize, &str),
+        change: Option<&LayerChange>,
+    ) -> Result<Written, QueryError> {
+        let operation = if change.is_some() {
+            "changeLayer"
+        } else {
+            "deleteLayer"
+        };
+        let request = request_hash(operation, &(layer, etag, change));
+        self.write(name, bases, author, key, &request, |file| match change {
+            Some(body) => file.change_layer(author, layer, etag, body),
+            None => file.delete_layer(author, layer, etag),
         })
     }
 

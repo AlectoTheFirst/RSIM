@@ -96,7 +96,7 @@ pub struct State {
 impl State {
     /// Waits until no build of the twin `store` runs.
     pub fn wait_store(&self) {
-        self.mcp.wait_store();
+        self.models().wait_store();
     }
 
     pub fn new(settings: Settings) -> Self {
@@ -160,6 +160,10 @@ impl State {
         self
     }
 
+    pub(crate) fn models(&self) -> &rsim_mcp::lifecycle::Models {
+        self.mcp.models()
+    }
+
     /// The tools of the MCP transport, which hold the twins.
     pub(crate) fn tools(&self) -> &rsim_mcp::tools::Tools {
         &self.mcp
@@ -219,6 +223,9 @@ fn json_response<T: Serialize>(v: &T) -> Response {
     if crate::server::cancelled() {
         return problem(503, "time_limit", "request cancelled".into()).response();
     }
+    if let Err(response) = crate::server::begin_encoding() {
+        return response;
+    }
     let mut body = service::Buffer::new(crate::server::MAX_RESPONSE_BYTES);
     if serde_json::to_writer(&mut body, v).is_err() {
         return if body.exceeded {
@@ -270,18 +277,27 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
 impl State {
     /// The twin of a topology name of the MCP tools.
     fn load(&self, topology: &str) -> Result<Arc<Loaded>, Problem> {
-        self.mcp.twin(topology).map_err(from_query_error)
+        self.models().twin(topology).map_err(from_query_error)
     }
 
     /// The twin of a path segment: `snapshot-YYYY-MM-DD-HHMMSS`, the alias
     /// `store`, `<snapshot>~<scenario>~<hash>` for a revision of a named
     /// scenario or of a draft of `user`, or `builtin.<topology>` for a
     /// hand-built topology of the tests.
-    fn twin(&self, segment: &str, user: Option<&Principal>) -> Result<Resolved, Problem> {
+    fn twin(
+        &self,
+        segment: &str,
+        user: Option<&Principal>,
+        changes: bool,
+    ) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
             match &s.settings.store {
-                Some(_) => s.load(rsim_mcp::tools::STORE),
+                Some(_) if changes => s
+                    .models()
+                    .for_changes(rsim_mcp::lifecycle::STORE)
+                    .map_err(from_query_error),
+                Some(_) => s.load(rsim_mcp::lifecycle::STORE),
                 None => Err(unknown("the server has no store".into())),
             }
         };
@@ -305,7 +321,7 @@ impl State {
                 .resolve(&r)
                 .map_err(from_query_error)?
                 .ok_or_else(no_twin)?;
-            let loaded = self.mcp.named(&revision).map_err(from_query_error)?;
+            let loaded = self.models().named(&revision).map_err(from_query_error)?;
             return Ok(Resolved::Twin(TwinRef {
                 topology: "store".into(),
                 loaded,
@@ -330,7 +346,10 @@ impl State {
                 if self.settings.store.is_none() {
                     return Err(unknown("the server has no store".into()));
                 }
-                let (found, current) = self.mcp.store_snapshot(second).map_err(from_query_error)?;
+                let (found, current) = self
+                    .models()
+                    .snapshot(second, changes)
+                    .map_err(from_query_error)?;
                 if let Some(loaded) = found {
                     return Ok(Resolved::Twin(TwinRef {
                         topology: "store".into(),
@@ -363,9 +382,9 @@ impl State {
         segment: &str,
         user: Option<&Principal>,
     ) -> Result<(String, Arc<Loaded>), Problem> {
-        Ok(match self.twin(segment, user)? {
+        Ok(match self.twin(segment, user, false)? {
             Resolved::Twin(r) => (r.topology, r.loaded),
-            Resolved::Redirect(t) => (rsim_mcp::tools::STORE.to_string(), t),
+            Resolved::Redirect(t) => (rsim_mcp::lifecycle::STORE.to_string(), t),
         })
     }
 
@@ -850,7 +869,7 @@ fn route(
                 .map(|n| json!({"id": format!("builtin.{n}"), "href": format!("/v1/twins/builtin.{n}")}))
                 .collect();
             if state.settings.store.is_some() {
-                let status = state.mcp.store_status();
+                let status = state.models().store_status();
                 let held = status.as_ref().and_then(|s| s.held.clone());
                 let previous = status.as_ref().and_then(|s| s.previous.clone());
                 let newest = status.as_ref().and_then(|s| s.newest.clone());
@@ -1041,7 +1060,7 @@ fn route(
                     "what-if twins require the scope rsim.whatif.read".into(),
                 ));
             }
-            let t = match state.twin(twin, user)? {
+            let t = match state.twin(twin, user, !down.is_empty() || rest == ["sweep"])? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
                 // at once, with no redirect before the 303.
@@ -1103,7 +1122,7 @@ fn route(
             }
             let t = TwinRef {
                 loaded: state
-                    .mcp
+                    .models()
                     .scenario(t.loaded, &down)
                     .map_err(from_query_error)?,
                 topology: t.topology,
@@ -1297,6 +1316,9 @@ fn twin_route(
                 )),
                 "export" => {
                     let format = get("format").unwrap_or_else(|| "csv".into());
+                    if let Err(response) = crate::server::begin_encoding() {
+                        return Ok(response);
+                    }
                     let (body, kind) = tables::export_bounded(
                         l,
                         table,
@@ -1626,7 +1648,7 @@ fn twin_route(
             method(req, "GET")?;
             let other = match compared {
                 Some((_, other)) => Arc::clone(other),
-                None => state.mcp.base_of(l).map_err(err)?,
+                None => state.models().base_of(l).map_err(err)?,
             };
             let names: Option<Vec<String>> = p
                 .get("suite")
@@ -1660,7 +1682,7 @@ fn twin_route(
             let limit = args::count(&m, "limit").map_err(err)?;
             let other = match compared {
                 Some((_, other)) => Arc::clone(other),
-                None => state.mcp.base_of(l).map_err(err)?,
+                None => state.models().base_of(l).map_err(err)?,
             };
             Ok(json_response(
                 &rsim_cli::blast::radius(&q, l, &other, limit).map_err(err)?,
@@ -1685,7 +1707,7 @@ fn twin_route(
             let Some(data) = state
                 .mcp
                 .store_path()
-                .filter(|_| top == rsim_mcp::tools::STORE)
+                .filter(|_| top == rsim_mcp::lifecycle::STORE)
             else {
                 return Err(problem(
                     422,
@@ -1724,23 +1746,28 @@ fn twin_route(
             let base = if layers.layers.is_empty() {
                 std::sync::Arc::clone(&t.loaded)
             } else {
-                state.mcp.base_of(l).map_err(err)?
+                state.models().base_of(l).map_err(err)?
             };
+            let options = args::sweep_options(&m).map_err(err)?;
             Ok(json_response(
-                &rsim_cli::blast::sweep_with_cap(
-                    &q,
-                    l,
-                    &base,
-                    data,
-                    &layers,
-                    &select,
-                    members,
-                    limit,
-                    rsim_contract::blast::SERVER_MEMBER_LIMIT,
-                    rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
-                    args::sweep_options(&m).map_err(err)?,
-                )
-                .map_err(err)?,
+                &state
+                    .models()
+                    .sweep(&base, options.preview, || {
+                        rsim_cli::blast::sweep_with_cap(
+                            &q,
+                            l,
+                            &base,
+                            data,
+                            &layers,
+                            &select,
+                            members,
+                            limit,
+                            rsim_contract::blast::SERVER_MEMBER_LIMIT,
+                            rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
+                            options,
+                        )
+                    })
+                    .map_err(err)?,
             ))
         }
         ["claims", claim, "diff"] => {
@@ -1793,6 +1820,9 @@ fn export(
             "invalid_query",
             "The path drawing exceeds the branch limit.".into(),
         ));
+    }
+    if let Err(response) = crate::server::begin_encoding() {
+        return Ok(response);
     }
     let (body, kind) = match format.unwrap_or("json") {
         "json" => return Ok(json_response(out)),
