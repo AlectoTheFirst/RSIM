@@ -929,9 +929,11 @@ struct Router {
 }
 
 mod devices;
+mod lowering;
 mod stages;
 mod summaries;
 mod unavailable;
+use lowering::{GatewayInput, Inputs};
 use stages::{Read, read};
 pub use unavailable::Unavailable;
 
@@ -5757,17 +5759,6 @@ fn assemble_pass(
         }
     }
 
-    // The final lowerings of the base for a scenario pass, and the final
-    // lowerings that a base pass keeps.
-    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
-    // A device takes the final lowering of the base when it takes the
-    // parsed input of the base and a layer takes no interface of it down.
-    let held_for = |device: &String, reused: &Reused| {
-        held_lowerings
-            .and_then(|h| h.get(device))
-            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
-    };
-
     // The routers, with the layer 2 links and the addresses of the devices
     // of the twin.
     let profile = vyos::profile();
@@ -5817,20 +5808,12 @@ fn assemble_pass(
         .join
         .as_deref()
         .is_some_and(|h| h.gateway_causes == gateway_causes && h.addresses == twin_addresses);
-    let same_gateway_evidence = |device: &str, held: &Lowering| {
-        // Only the local port's neighbour can invalidate a gateway mark.
-        // A pure bridge has no routed handoff to invalidate at all.
-        (same_addresses
-            && reuse.join.as_deref().is_some_and(|h| {
-                h.result.internal_peers.get(device) == joined.internal_peers.get(device)
-            }))
-            || !held.added.functions.iter().any(|f| {
-                let any: &dyn std::any::Any = f.as_ref();
-                any.downcast_ref::<rsim_functions::Egress>()
-                    .is_some_and(|out| {
-                        out.mode == rsim_functions::EgressMode::Routed && out.links.is_empty()
-                    })
-            })
+    let stage = lowering::Stage {
+        held: reuse.lowerings.as_deref().filter(|_| scenario_pass),
+        off: &off,
+        same_addresses,
+        previous: reuse.join.as_deref().map(|h| &h.result.internal_peers),
+        peers: &joined.internal_peers,
     };
     if let Some((next_hops, result)) = original {
         e.join = Some(std::sync::Arc::new(HeldJoin {
@@ -5873,23 +5856,15 @@ fn assemble_pass(
             .get(device)
             .map(|e| e.added_neighbours.as_slice())
             .unwrap_or(&[]);
-        let tunnels = || {
-            r.cfg
-                .interfaces
-                .iter()
-                .filter(|i| i.kind == vyos::config::Kind::Wireguard)
+        let inputs = Inputs::Vyos {
+            cfg: &r.cfg,
+            col: &col,
+            pass: &pass,
+            bgp: &bgp_routes,
+            links: &links,
+            added: added_neighbours,
         };
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&pass, false)
-                && h.bgp == bgp_routes
-                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Vyos(v) if v.wireguard.iter().eq(tunnels()) && v.links == links
-                    && v.neighbours == col.neighbours && v.added == added_neighbours)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, inputs) {
             continue;
         }
         let mut low = vyos::lower_in(
@@ -5905,7 +5880,7 @@ fn assemble_pass(
             &bgp_routes,
             added_neighbours,
         );
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &profile,
             &twin_addresses,
@@ -5921,11 +5896,12 @@ fn assemble_pass(
                 device.clone(),
                 Lowering {
                     joins: Joins::Vyos(Box::new(VyosInputs {
-                        wireguard: tunnels().cloned().collect(),
+                        wireguard: lowering::tunnels(&r.cfg).cloned().collect(),
                         links,
                         neighbours: col.neighbours,
                         added: added_neighbours.to_vec(),
                     })),
+                    gateway,
                     bgp: bgp_routes,
                     ospf: col.ospf,
                     steady,
@@ -5944,16 +5920,7 @@ fn assemble_pass(
         ext.fhrp = plan.fhrp_of(device);
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, true)
-                && h.bgp == ext.bgp
-                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Nxos(&ext, col.ospf.as_ref())) {
             continue;
         }
         let (mut low, _) = nxos::lower::lower_state(
@@ -5966,7 +5933,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = col.ospf.clone();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &nx_profile,
             &twin_addresses,
@@ -5975,7 +5942,7 @@ fn assemble_pass(
             Some(col),
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     // The IOS-XR routers, with their links.
@@ -5987,16 +5954,7 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, false)
-                && h.bgp == ext.bgp
-                && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Iosxr(&ext)) {
             continue;
         }
         let (mut low, _) = iosxr::lower::lower_state(
@@ -6008,7 +5966,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &xr_profile,
             &twin_addresses,
@@ -6017,7 +5975,7 @@ fn assemble_pass(
             None,
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     // The IOS-XE routers and switches, with their links and endpoints.
@@ -6029,16 +5987,7 @@ fn assemble_pass(
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
         ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
-        let held = held_for(device, &e.reused).filter(|h| {
-            same_gateway_evidence(device, h)
-                && h.steady_in(&ext.pass, true)
-                && h.bgp == ext.bgp
-                && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && h.joins.same_joins(&ext)
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
+        if stage.reuse(&mut e, device, Inputs::Iosxe(&ext)) {
             continue;
         }
         let (mut low, _) = iosxe::lower::lower_state(
@@ -6050,7 +5999,7 @@ fn assemble_pass(
             &ext,
         );
         let ospf = ext.ospf.take();
-        mark_gateways(
+        let gateway = mark_gateways(
             &mut low,
             &xe_profile,
             &twin_addresses,
@@ -6059,7 +6008,7 @@ fn assemble_pass(
             None,
             joined.internal_peers.get(device),
         );
-        lowered(&mut e, device, low, ext, ospf, keep_lowerings);
+        lowered(&mut e, device, low, ext, ospf, gateway, keep_lowerings);
     }
 
     stages::ExternalNetworks {
@@ -7570,6 +7519,7 @@ impl Joins {
 pub(crate) struct Lowering {
     /// The facts of the link join, with no OSPF, no BGP and the snapshot pass.
     joins: Joins,
+    gateway: GatewayInput,
     bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
     ospf: Option<crate::ospf::DeviceOspf>,
     steady: crate::scenario::Steady,
@@ -7698,11 +7648,12 @@ fn mark_gateways(
     ext: Option<&crate::links::External>,
     col: Option<&Collected>,
     internal_peers: Option<&BTreeMap<String, &'static str>>,
-) {
+) -> GatewayInput {
     use rsim_functions::{Egress, EgressMode, ExitMark, RouteLookup};
     let Some(vrf) = &profile.default_vrf else {
-        return;
+        return GatewayInput::Routed;
     };
+    let mut gateway = GatewayInput::Unused;
     let mut gateways: BTreeMap<rsim_core::InterfaceId, BTreeSet<IpAddr>> = BTreeMap::new();
     let mut refused: BTreeMap<rsim_core::InterfaceId, BTreeMap<IpAddr, String>> = BTreeMap::new();
     for f in &low.functions {
@@ -7757,10 +7708,14 @@ fn mark_gateways(
     }
     for f in &mut low.functions {
         let any: &dyn std::any::Any = f.as_ref();
-        if let Some(out) = any.downcast_ref::<Egress>()
-            && out.mode == EgressMode::Routed
-            && out.links.is_empty()
-            && !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
+        let Some(out) = any.downcast_ref::<Egress>() else {
+            continue;
+        };
+        if out.mode != EgressMode::Routed || !out.links.is_empty() {
+            continue;
+        }
+        gateway = GatewayInput::Routed;
+        if !matches!(out.exit, Some(ExitMark::AccessLink | ExitMark::Owner))
             && (out.exit.is_some()
                 || gateways.contains_key(&out.interface)
                 || refused.contains_key(&out.interface))
@@ -7811,6 +7766,7 @@ fn mark_gateways(
             *f = std::sync::Arc::new(out);
         }
     }
+    gateway
 }
 
 /// Adds the final lowering `low` of an NX-OS, IOS-XR or IOS-XE device with
@@ -7822,6 +7778,7 @@ fn lowered(
     low: vyos::Lowered,
     mut ext: crate::links::External,
     ospf: Option<crate::ospf::DeviceOspf>,
+    gateway: GatewayInput,
     keep: bool,
 ) {
     let steady = low.steady;
@@ -7834,6 +7791,7 @@ fn lowered(
             device.to_string(),
             Lowering {
                 joins: Joins::External(Box::new(ext)),
+                gateway,
                 bgp,
                 ospf,
                 steady,
