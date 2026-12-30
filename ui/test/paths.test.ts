@@ -9,7 +9,7 @@ import type { BranchChange } from "../src/whatif/model";
 import { listing, partAnswer, partList, recentOutcome, resultRows } from "../src/ladder/setLayout";
 import { ladder } from "../src/ladder/layout";
 import { collapseFloodAnswer, deviceSite, forwardPaths, pathIndex, replyPaths, selectedPath, stripOf, tally, withKind } from "../src/ladder/paths";
-import { type SummaryPart, collapseDiffBranches, summarizeDiffParts } from "../src/ladder/traceDiff";
+import { type SummaryPart, collapseDiffBranches, replyDiffSummary, summarizeDiffParts } from "../src/ladder/traceDiff";
 
 function golden(name: string): PathAnswer {
   const url = new URL(`../../crates/rsim-cli/tests/golden/${name}.json`, import.meta.url);
@@ -483,6 +483,35 @@ describe("collapsing L2 flood copies", () => {
     expect(cd.rows[0]!.beforeVerdict).toBe("exit");
     expect(cd.rows[0]!.afterVerdict).toBe("unknown");
     expect(cd.rows[0]!.detail).toContain("flooded across 3 ports");
+  });
+
+  it("shows skipped reply causes and changed ingress, including on later flood copies", () => {
+    const cause = {
+      before_ran: false,
+      ran: false,
+      before_not_run_reason: "no reply ingress",
+      not_run_reason: "reply over the node budget 1",
+      diff: null,
+    };
+    const ingress = {
+      before_ran: true,
+      ran: true,
+      diff: { counts: { changed: 0, added: 0, removed: 0 }, added_parts: [], removed_parts: [], branches: [], ingress_changed: true },
+    };
+    expect(replyDiffSummary(null)).toBe("same");
+    expect(replyDiffSummary({ before_ran: true, ran: false })).toBe("stopped running");
+    expect(replyDiffSummary(cause)).toBe("before: no reply ingress, after: reply over the node budget 1");
+    expect(replyDiffSummary(ingress)).toBe("ingress changed");
+    const branches = [0, 1, 2].map((i) => floodBranch(i, `port/${i}`, 3, "drop"));
+    const answer = { ...baseAnswer, branches, replies: [] };
+    const changes = branches.map((b, i): BranchChange => {
+      const branch = { index: b.index, verdict: b.verdict, packets: b.packets, delay: b.delay, step: null };
+      return { change: "changed", branch, before: branch, first_step: null, reply: [null, cause, ingress][i]! };
+    });
+    const diff = collapseDiffBranches(changes, answer, collapseFloodAnswer(answer), false);
+    expect(diff.rows).toHaveLength(1);
+    expect(diff.rows[0]!.reply).toContain(replyDiffSummary(cause));
+    expect(diff.rows[0]!.reply).toContain("ingress changed");
   });
 
   it("keeps a changed copy separate from the delivered copy", () => {

@@ -662,7 +662,13 @@ fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous
     assert_eq!(entry["previous"], second.as_str());
     let mut again = req("GET", &alias);
     again.headers.insert("if-none-match".into(), tag);
-    assert_eq!(handle(&s, &again).status, 200);
+    let updated = handle(&s, &again);
+    assert_eq!(updated.status, 200);
+    let changed = updated.header("etag").unwrap();
+    assert!(changed.starts_with(&format!("\"{second}.{third}.")));
+    assert_eq!(json(&updated)["against"]["id"], third);
+    again.headers.insert("if-none-match".into(), changed.into());
+    assert_eq!(handle(&s, &again).status, 304);
     let gone = get(&s, &held);
     assert_eq!(gone.status, 410);
     assert_eq!(json(&gone)["code"], "snapshot_replaced");

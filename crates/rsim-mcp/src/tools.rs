@@ -468,6 +468,10 @@ struct Reload<T> {
 struct Held<T> {
     current: Option<Arc<T>>,
     previous: Option<Arc<T>>,
+    /// Sequence numbers distinguish reads completed out of order, even
+    /// when a read returns an error or an absent pointer.
+    issued: u64,
+    observed: u64,
     /// Last observed version of the source.
     newest: Option<u64>,
     /// The version that builds now.
@@ -484,6 +488,8 @@ impl<T: Send + Sync + 'static> Reload<T> {
             held: Mutex::new(Held {
                 current: None,
                 previous: None,
+                issued: 0,
+                observed: 0,
                 newest: None,
                 building: None,
                 failed: None,
@@ -521,6 +527,8 @@ impl<T: Send + Sync + 'static> Reload<T> {
         Held {
             current: h.current.clone(),
             previous: h.previous.clone(),
+            issued: h.issued,
+            observed: h.observed,
             newest: h.newest,
             building: h.building,
             failed: h.failed.clone(),
@@ -572,10 +580,23 @@ impl<T: Send + Sync + 'static> Reload<T> {
         self: &Arc<Self>,
         head: impl FnOnce(Option<&T>) -> Result<Option<u64>, String>,
     ) -> Result<Arc<T>, String> {
-        let current = self.lock_built().current.clone();
+        let (ticket, current) = {
+            let mut h = self.lock_built();
+            h.issued += 1;
+            (h.issued, h.current.clone())
+        };
         let head = head(current.as_deref());
         let mut h = self.lock_built();
         let current = h.current.clone();
+        if ticket < h.observed {
+            return current.ok_or_else(|| {
+                h.head_error
+                    .clone()
+                    .or_else(|| h.failed.as_ref().map(|(_, text)| text.clone()))
+                    .unwrap_or_else(|| "the store has no snapshot".into())
+            });
+        }
+        h.observed = ticket;
         let head = match head {
             Ok(head) => {
                 h.head_error = None;
@@ -1239,17 +1260,22 @@ impl Tools {
     /// starts its build. `None` with no such store.
     pub fn store_status(&self) -> Option<StoreStatus> {
         let r = self.reload.as_ref()?;
-        if r.lock().current.is_some() {
+        // Before the first call, report the pointer without starting a build.
+        let initial = r.lock().current.is_none().then(|| self.store_head(None));
+        if initial.is_none() {
             let _ = self.twin(STORE);
         }
         let st = r.status();
         let id = |t: Option<Arc<Loaded>>| t.map(|t| t.identity.id.clone());
-        let head = self.store_head(st.current.as_deref());
+        let head = match initial {
+            Some(head) if st.observed == 0 => head,
+            _ => st.head_error.map_or(Ok(st.newest), Err),
+        };
         let source = st.current.as_deref().and_then(|t| t.source.as_ref());
         Some(StoreStatus {
             changed_devices: source.and_then(|s| s.changed_devices()),
             removed_devices: source.map(|s| s.removed_devices()),
-            head_error: st.head_error.or_else(|| head.as_ref().err().cloned()),
+            head_error: head.as_ref().err().cloned(),
             newest: head.ok().flatten().map(snapshot_name),
             held: id(st.current),
             previous: id(st.previous),
@@ -1908,6 +1934,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_newer_observation_can_set_or_clear_a_head_error() {
+        let s = Arc::new(Source::default());
+        let r = reload(&s);
+        r.newest(|_| Ok(Some(1))).unwrap();
+        r.newest(|_| {
+            r.newest(|_| Err("unavailable".into())).unwrap();
+            Ok(Some(2))
+        })
+        .unwrap();
+        assert_eq!(r.status().head_error.as_deref(), Some("unavailable"));
+        assert_eq!(r.status().building, None);
+        r.newest(|_| {
+            r.newest(|_| Ok(Some(1))).unwrap();
+            Err("stale".into())
+        })
+        .unwrap();
+        assert_eq!(r.status().head_error, None);
+        assert_eq!(r.status().newest, Some(1));
+    }
+
+    #[test]
     fn a_late_head_read_cannot_replace_the_newer_snapshot_or_revive_its_scenarios() {
         let s = Arc::new(Source::default());
         let reload = reload(&s);
@@ -1932,6 +1979,7 @@ mod tests {
             published.wait();
             assert_eq!(during, Ok(1));
             assert_eq!(*late.join().unwrap().unwrap(), 2);
+            assert_eq!(reload.status().newest, Some(2));
             assert_eq!(held(&reload), (Some(2), Some(1)));
         });
         // A retired scenario may finish for its original reader, but

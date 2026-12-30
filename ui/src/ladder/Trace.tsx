@@ -827,7 +827,8 @@ export function TraceView(props: {
       diffOut.diff.counts.added +
       diffOut.diff.counts.removed +
       diffOut.diff.added_parts.length +
-      diffOut.diff.removed_parts.length
+      diffOut.diff.removed_parts.length +
+      Number(!!diffOut.diff.ingress_changed)
     : 0;
   const diffPartRows = useMemo(
     () => (diffOut && answer ? summarizeDiffParts(answer.input, diffOut.diff.removed_parts, diffOut.diff.added_parts) : []),
@@ -1007,6 +1008,7 @@ export function TraceView(props: {
                 </span>
               )
             ) : null}
+            {diffOut?.diff.ingress_changed ? <Pill tone="parameter">Ingress changed</Pill> : null}
             {diffOut?.diff.incomplete?.length ? (
               <Pill tone="unknown">Incomplete comparison of {diffOut.diff.incomplete.join(", ")}</Pill>
             ) : null}

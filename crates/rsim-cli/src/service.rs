@@ -2,7 +2,10 @@
 //! own authentication, selection of models and encoding of the response.
 use crate::error::{ErrorCode, QueryError};
 use crate::{QueryInput, SetInput, model::Loaded};
-use rsim_contract::json::{FullResult, PathAnswerOut, QueryJson, SetAnswerOut, StepOut, VERSION};
+use rsim_contract::json::{
+    AnswerJson, CompactTraceOut, FullResult, PathAnswerOut, QueryJson, SetAnswerOut, StepOut,
+    VERSION,
+};
 use rsim_contract::twin::TwinJson;
 use rsim_engine::{Answer, Executor, Twin};
 
@@ -36,13 +39,18 @@ impl<'a> Request<'a> {
 
 impl Execution<'_> {
     pub fn full(&self) -> Result<FullResult, QueryError> {
+        Ok(self.result(crate::json::try_answer_json(&self.answer)?))
+    }
+
+    pub fn compact(&self) -> Result<CompactTraceOut, QueryError> {
+        let (answer, trace) = crate::json::compact_answer(&self.answer)?;
+        Ok(crate::json::compact_envelope(self.result(answer), trace))
+    }
+
+    fn result(&self, answer: AnswerJson) -> FullResult {
         match self.request {
-            Request::Path(p) => path_output(p, self.model, &self.answer)
-                .map(Box::new)
-                .map(FullResult::Path),
-            Request::Set(s) => set_output(s, self.model, &self.answer)
-                .map(Box::new)
-                .map(FullResult::Set),
+            Request::Path(p) => FullResult::Path(Box::new(path_json(p, self.model, answer))),
+            Request::Set(s) => FullResult::Set(Box::new(set_json(s, self.model, answer))),
         }
     }
 }
@@ -73,15 +81,23 @@ pub fn path_output(
     twin: &Loaded,
     answer: &Answer,
 ) -> Result<PathAnswerOut, QueryError> {
-    Ok(PathAnswerOut {
+    Ok(path_json(
+        input,
+        twin,
+        crate::json::try_answer_json(answer)?,
+    ))
+}
+
+fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswerOut {
+    PathAnswerOut {
         rsim_json: VERSION,
         kind: "path_answer".into(),
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
         notes: input.notes(),
-        answer: crate::json::try_answer_json(answer)?,
-    })
+        answer,
+    }
 }
 
 /// The answer of a path query in a brief form, with no description of the
@@ -150,14 +166,18 @@ pub fn set_output(
     twin: &Loaded,
     answer: &Answer,
 ) -> Result<SetAnswerOut, QueryError> {
-    Ok(SetAnswerOut {
+    Ok(set_json(input, twin, crate::json::try_answer_json(answer)?))
+}
+
+fn set_json(input: &SetInput, twin: &Loaded, answer: AnswerJson) -> SetAnswerOut {
+    SetAnswerOut {
         rsim_json: VERSION,
         kind: "set_answer".into(),
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        answer: crate::json::try_answer_json(answer)?,
-    })
+        answer,
+    }
 }
 
 /// Runs the query again and gives one trace step of the answer.

@@ -100,16 +100,22 @@ export function summarizeDiffParts(
 export function replyDiffSummary(reply: BranchChange["reply"], change?: BranchChange["change"]): string {
   if (change === "added" || change === "removed") return "unpaired";
   if (!reply) return "same";
+  if (reply.before_not_run_reason || reply.not_run_reason) {
+    const before = reply.before_ran ? "ran" : reply.before_not_run_reason ?? "not run";
+    const after = reply.ran ? "ran" : reply.not_run_reason ?? "not run";
+    return `before: ${before}, after: ${after}`;
+  }
   if (reply.before_ran && !reply.ran) return "stopped running";
   if (!reply.before_ran && reply.ran) return "started running";
   if (reply.diff) {
     const c = reply.diff.counts;
     const total = c.changed + c.added + c.removed;
-    if (total === 0) {
-      if (reply.diff.added_parts.length || reply.diff.removed_parts.length) return "result changed";
-      return reply.diff.incomplete?.length ? "incomplete" : "unchanged";
-    }
-    return `${c.changed} changed, ${c.added} added, ${c.removed} removed`;
+    const details: string[] = [];
+    if (reply.diff.ingress_changed) details.push("ingress changed");
+    if (total > 0) details.push(`${c.changed} changed, ${c.added} added, ${c.removed} removed`);
+    else if (reply.diff.added_parts.length || reply.diff.removed_parts.length) details.push("result changed");
+    if (reply.diff.incomplete?.length) details.push("incomplete");
+    return details.join(", ") || "unchanged";
   }
   return "changed";
 }
@@ -155,7 +161,7 @@ export function collapseDiffBranches(
   for (const b of answer.branches) rawByIdx.set(b.index, b);
 
   // Collect best change metadata for each collapsed representative branch.
-  const groupBest = new Map<number, { change: string; beforeVerdict: string; reply: string; raw: BranchChange }>();
+  const groupBest = new Map<number, { change: string; beforeVerdict: string; replies: Set<string>; raw: BranchChange }>();
   for (const b of diffBranches) {
     if (b.change === "removed") continue;
     const candidate = collapsed.representativeOf.get(b.branch.index);
@@ -163,12 +169,13 @@ export function collapseDiffBranches(
     if (repIdx === undefined) continue;
     const cur = groupBest.get(repIdx);
     const beforeV = b.before ? b.before.verdict.kind : "none";
-    const rep = replyDiffSummary(b.reply, b.change);
+    const replies = cur?.replies ?? new Set<string>();
+    if (b.change === "changed" && b.reply) replies.add(replyDiffSummary(b.reply, b.change));
     if (!cur || (cur.change !== "changed" && b.change === "changed") || (cur.beforeVerdict === "none" && beforeV !== "none")) {
       groupBest.set(repIdx, {
         change: cur?.change === "changed" || b.change === "changed" ? "changed" : b.change,
         beforeVerdict: cur && cur.beforeVerdict !== "none" ? cur.beforeVerdict : beforeV,
-        reply: cur && cur.reply !== "same" ? cur.reply : rep,
+        replies,
         raw: cur?.change === "changed" ? cur.raw : b,
       });
     }
@@ -214,7 +221,7 @@ export function collapseDiffBranches(
         afterVerdict: repBranch?.verdict.kind ?? b.branch.verdict.kind,
         packets: branchPacketsLabel(answer.input, repBranch, setMode),
         detail,
-        reply: best.reply,
+        reply: best.replies.size ? [...best.replies].join(". ") : replyDiffSummary(null, best.raw.change),
         floodCopies: flood?.copies ?? 1,
         raw: best.raw,
       });

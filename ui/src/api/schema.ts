@@ -1791,6 +1791,8 @@ export interface components {
             counts: components["schemas"]["DiffCounts"];
             /** @description Evidence missing from the comparison */
             incomplete?: string[];
+            /** @description Ingress attribution changed, ignoring source spans. */
+            ingress_changed?: boolean;
             /** @description The summary parts of `against` that the twin does not have. */
             removed_parts: components["schemas"]["PartJson"][];
         };
@@ -3515,10 +3517,14 @@ export interface components {
         };
         /** @description Reply change */
         ReplyChange: {
+            /** @description Why the reply did not run on the compared twin. */
+            before_not_run_reason?: string | null;
             /** @description Reply ran on the compared twin */
             before_ran: boolean;
             /** @description The difference of the 2 reply answers, if both replies have an answer. */
             diff?: components["schemas"]["AnswerDiff"] | null;
+            /** @description Why the reply did not run on the selected twin. */
+            not_run_reason?: string | null;
             /** @description Reply ran */
             ran: boolean;
         };

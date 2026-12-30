@@ -4,6 +4,7 @@
 mod compact;
 mod forwarding;
 pub use compact::compact;
+pub(crate) use compact::envelope as compact_envelope;
 
 use crate::error::{ErrorCode, QueryError};
 use std::collections::HashMap;
@@ -139,6 +140,16 @@ impl FromEngine<Answer> for AnswerJson {
 pub fn try_answer_json(a: &Answer) -> Render<AnswerJson> {
     let mut left = LISTED_BRANCHES;
     answer_json(a, &mut left, true, &mut Shared::default())
+}
+
+pub(crate) fn compact_answer(a: &Answer) -> Render<(AnswerJson, TraceDictionary)> {
+    let mut shared = Shared {
+        compact: Some(compact::Index::default()),
+        ..Default::default()
+    };
+    let mut left = LISTED_BRANCHES;
+    let answer = answer_json(a, &mut left, true, &mut shared)?;
+    Ok((answer, shared.compact.expect("compact rendering").trace))
 }
 
 /// The JSON of an answer. A top answer lists [`LISTED_BRANCHES`] branches,
@@ -339,10 +350,10 @@ impl<'a> FromEngine<BranchView<'a>> for BranchJson {
 #[derive(Default)]
 struct Shared {
     steps: HashMap<(*const TraceStep, usize), TraceStepJson>,
+    compact: Option<compact::Index>,
     packets: RenderedPackets,
-    /// A reply answer with no reply, by its address and the number of its
-    /// listed branches.
-    replies: HashMap<(*const Answer, usize), AnswerJson>,
+    /// A leaf reply and the start of its branch IDs in the compact dictionary.
+    replies: HashMap<(*const Answer, usize), (AnswerJson, usize)>,
     sessions: HashMap<*const Answer, Option<u32>>,
 }
 
@@ -379,12 +390,22 @@ fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> Render<Answe
         a.branch_count().min(*left)
     };
     let key = (std::ptr::from_ref(a), listed);
-    if let Some(j) = shared.replies.get(&key) {
+    if let Some((j, start)) = shared.replies.get(&key) {
         *left -= listed;
+        if let Some(index) = &mut shared.compact {
+            index
+                .trace
+                .branches
+                .extend_from_within(*start..*start + listed);
+        }
         return Ok(j.clone());
     }
+    let start = shared
+        .compact
+        .as_ref()
+        .map_or(0, |index| index.trace.branches.len());
     let j = answer_json(a, left, false, shared)?;
-    shared.replies.insert(key, j.clone());
+    shared.replies.insert(key, (j.clone(), start));
     Ok(j)
 }
 
@@ -403,6 +424,10 @@ fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> Render<BranchJson> {
 
 fn branch_steps(steps: &[&TraceStep], shared: &mut Shared) -> Render<Vec<TraceStepJson>> {
     use std::collections::hash_map::Entry;
+    if let Some(index) = &mut shared.compact {
+        index.branch(steps, &mut shared.packets)?;
+        return Ok(Vec::new());
+    }
     let mut rendered = Vec::<TraceStepJson>::with_capacity(steps.len());
     for (i, &step) in steps.iter().enumerate() {
         let row = match shared.steps.entry((std::ptr::from_ref(step), i)) {

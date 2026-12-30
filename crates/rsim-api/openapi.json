@@ -256,6 +256,10 @@
             },
             "type": "array"
           },
+          "ingress_changed": {
+            "description": "Ingress attribution changed, ignoring source spans.",
+            "type": "boolean"
+          },
           "removed_parts": {
             "description": "The summary parts of `against` that the twin does not have.",
             "items": {
@@ -5839,6 +5843,13 @@
       "ReplyChange": {
         "description": "Reply change",
         "properties": {
+          "before_not_run_reason": {
+            "description": "Why the reply did not run on the compared twin.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "before_ran": {
             "description": "Reply ran on the compared twin",
             "type": "boolean"
@@ -5853,6 +5864,13 @@
               }
             ],
             "description": "The difference of the 2 reply answers, if both replies have an answer."
+          },
+          "not_run_reason": {
+            "description": "Why the reply did not run on the selected twin.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ran": {
             "description": "Reply ran",

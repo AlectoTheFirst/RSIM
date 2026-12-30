@@ -56,6 +56,12 @@ pub struct ReplyChange {
     pub ran: bool,
     /// Reply ran on the compared twin
     pub before_ran: bool,
+    /// Why the reply did not run on the compared twin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_not_run_reason: Option<String>,
+    /// Why the reply did not run on the selected twin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_reason: Option<String>,
     /// The difference of the 2 reply answers, if both replies have an answer.
     pub diff: Option<Box<AnswerDiff>>,
 }
@@ -77,6 +83,9 @@ pub struct BranchChange {
 /// Answer difference
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerDiff {
+    /// Ingress attribution changed, ignoring source spans.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ingress_changed: bool,
     /// The summary parts of the twin that `against` does not have.
     pub added_parts: Vec<PartJson>,
     /// The summary parts of `against` that the twin does not have.

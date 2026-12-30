@@ -197,6 +197,8 @@ fn reply(before: Option<&ReplyJson>, after: Option<&ReplyJson>) -> Option<ReplyC
     Some(ReplyChange {
         ran: ran(after),
         before_ran: ran(before),
+        before_not_run_reason: before.and_then(|r| r.not_run_reason.clone()),
+        not_run_reason: after.and_then(|r| r.not_run_reason.clone()),
         diff,
     })
 }
@@ -274,6 +276,7 @@ pub fn answer(before: &AnswerJson, after: &AnswerJson) -> AnswerDiff {
     removed.sort_by_key(|c| c.branch.index);
     changes.extend(removed);
     AnswerDiff {
+        ingress_changed: plain(&before.ingress) != plain(&after.ingress),
         incomplete: coverage([before, after].map(|a| {
             (
                 a.branches_cut.is_some(),

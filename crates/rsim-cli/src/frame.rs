@@ -18,6 +18,8 @@
 //! A text column of type address or prefix has its distinct values in the
 //! prefix table of `rsim-core`.
 
+mod pairing;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -1336,20 +1338,16 @@ pub fn diff(
                 while je < nb && id(&kid, 1, je) == k {
                     je += 1;
                 }
-                let bv: Vec<Vec<u32>> = (j..je).map(|r| id(&vid, 1, r)).collect();
-                let mut used = vec![false; bv.len()];
-                let mut left_a = Vec::new();
-                for r in i..ie {
-                    let v = id(&vid, 0, r);
-                    match (0..bv.len()).find(|x| !used[*x] && bv[*x] == v) {
-                        Some(x) => used[x] = true,
-                        None => left_a.push(r as u32),
+                if ie == i + 1 && je == j + 1 {
+                    if id(&vid, 0, i) != id(&vid, 1, j) {
+                        out.push(Change::Changed(i as u32, j as u32));
                     }
+                    i = ie;
+                    j = je;
+                    continue;
                 }
-                let left_b: Vec<u32> = (0..bv.len())
-                    .filter(|x| !used[*x])
-                    .map(|x| (j + x) as u32)
-                    .collect();
+                let (left_a, left_b) =
+                    pairing::unmatched(i..ie, j..je, |side, r| id(&vid, side, r));
                 if let ([a], [b]) = (left_a.as_slice(), left_b.as_slice()) {
                     out.push(Change::Changed(*a, *b));
                 } else {
