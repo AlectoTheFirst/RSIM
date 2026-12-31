@@ -31,9 +31,9 @@ impl ScenarioPlan {
         if !self.ospf.is_empty() || !self.ospf_gaps.is_empty() {
             return;
         }
-        if let Some([a, b]) = &self.only_cable {
+        if let Some([a, b]) = self.only_cables.first() {
             if let (Some(left), Some(right)) = (parsed.get(&a.0), parsed.get(&b.0))
-                && let Some(changes) = OspfExits::cable((&left.ospf, &a.1), (&right.ospf, &b.1))
+                && let Some(changes) = OspfExits::cables(&left.ospf, &right.ospf, &self.only_cables)
             {
                 for (end, change) in [a, b].into_iter().zip(changes) {
                     if let Some(local) = self.devices.get_mut(&end.0) {

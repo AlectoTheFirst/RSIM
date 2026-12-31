@@ -469,8 +469,8 @@ struct ScenarioPlan {
     costs: Vec<CostEdit>,
     /// All original layers set OSPF costs, with no other kind of edit.
     only_costs: bool,
-    /// The only change is the loss of one routed point-to-point cable.
-    only_cable: Option<[SwitchPort; 2]>,
+    /// The only changes are cuts to routed cables between the same two routers.
+    only_cables: Vec<[SwitchPort; 2]>,
     /// A single administrative BGP withdrawal, without a transport change.
     only_session_down: bool,
     ospf_gaps: Vec<OspfGap>,
@@ -2358,32 +2358,27 @@ fn assemble_layers(
             _ => None,
         })
         .collect();
-    let only_cable = match layers {
-        [layer @ Layer::State(StateOp::LinkDown { device, interface })]
-            if downs.len() == 2
-                && partial.is_empty()
-                && uncertain.is_empty()
-                && lost_vlans.is_empty() =>
-        {
-            ospf_ends(&topo, layer, device, interface)
-                .ok()
-                .filter(|ends| {
-                    ends[0].0 != ends[1].0
-                        && ends.iter().all(|end| {
-                            downs
-                                .get(&end.0)
-                                .is_some_and(|ports| ports.len() == 1 && ports.contains(&end.1))
-                                && base.ospf_active.contains(end)
-                                && membership(end).is_none()
-                                && !base.channels.contains_key(end)
-                                && !base.member_links.contains_key(end)
-                        })
-                })
-        }
-        _ => None,
+    // A selector and its explicit cuts remove the same directed edges.
+    // Keep the original layer ordinals in first and named for attribution.
+    let only_cables = if downs.len() == 2
+        && partial.is_empty()
+        && uncertain.is_empty()
+        && lost_vlans.is_empty()
+        && flat
+            .iter()
+            .all(|(_, layer)| matches!(layer, Layer::State(StateOp::LinkDown { .. })))
+        && first.keys().all(|end| {
+            base.ospf_active.contains(end)
+                && membership(end).is_none()
+                && !base.channels.contains_key(end)
+                && !base.member_links.contains_key(end)
+        }) {
+        paired_cables(&topo, &first)
+    } else {
+        Vec::new()
     };
     let mut plan = ScenarioPlan {
-        only_cable,
+        only_cables,
         only_session_down: matches!(
             layers,
             [Layer::State(StateOp::SessionDown(Adjacency::Bgp { .. }))]
@@ -2972,6 +2967,34 @@ fn far_ends(topo: &Topology, key: &(String, String)) -> BTreeSet<(String, String
         }
     }
     far
+}
+
+/// Pair every disabled port of the two routers, including reports made
+/// only at the far end. One unpaired or shared port rules out the proof.
+fn paired_cables(topo: &Topology, down: &BTreeMap<SwitchPort, usize>) -> Vec<[SwitchPort; 2]> {
+    let mut peers = BTreeMap::new();
+    for (a, ends) in &topo.links {
+        for b in ends {
+            match (down.contains_key(a), down.contains_key(b)) {
+                (false, false) => continue,
+                (true, true) if a.0 != b.0 => {}
+                _ => return Vec::new(),
+            }
+            for (end, far) in [(a, b), (b, a)] {
+                if peers.insert(end, far).is_some_and(|p| p != far) {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    if peers.len() != down.len() {
+        return Vec::new();
+    }
+    peers
+        .into_iter()
+        .filter(|(a, b)| a.0 < b.0)
+        .map(|(a, b)| [a.clone(), b.clone()])
+        .collect()
 }
 
 /// The 2 ends of the link of the interface of an OSPF adjacency layer. The
@@ -9137,6 +9160,32 @@ mod layer_tests {
             .iter()
             .map(|(d, ps)| (d.to_string(), ps.iter().map(|p| p.to_string()).collect()))
             .collect()
+    }
+
+    #[test]
+    fn a_cable_proof_needs_a_unique_peer_for_each_failed_port() {
+        let first = [end("a", "1"), end("b", "2")];
+        let second = [end("a", "2"), end("b", "1")];
+        let failed = first
+            .iter()
+            .chain(&second)
+            .cloned()
+            .map(|p| (p, 0))
+            .collect();
+        let mut topo = estate(&[
+            (("a", "1"), &[("b", "2")]),
+            (("b", "1"), &[("a", "2")]),
+            (("b", "2"), &[("a", "1")]),
+            (("c", "1"), &[("d", "1")]),
+        ]);
+        assert_eq!(paired_cables(&topo, &failed), [first, second]);
+        topo.links.insert(end("a", "2"), vec![end("b", "2")]);
+        assert!(paired_cables(&topo, &failed).is_empty());
+        topo.links.remove(&end("a", "2"));
+        topo.links.remove(&end("b", "1"));
+        assert!(paired_cables(&topo, &failed).is_empty());
+        topo.links.insert(end("b", "1"), vec![end("c", "1")]);
+        assert!(paired_cables(&topo, &failed).is_empty());
     }
 
     #[test]

@@ -5,7 +5,10 @@ use rsim_ingest::estate;
 /// Complete the source LAN, so a return to the client needs a handoff
 /// from r1 and a local delivery at the far end of that link.
 fn connected(mismatch: bool) -> Vec<Input> {
-    let mut devices = triangle::devices(mismatch);
+    with_sender(triangle::devices(mismatch))
+}
+
+fn with_sender(mut devices: Vec<triangle::Device>) -> Vec<Input> {
     let r1 = devices.iter_mut().find(|d| d.name == "r1").unwrap();
     let mac = r1
         .arp
@@ -298,4 +301,255 @@ fn the_unused_cable_can_be_cut_at_either_end_with_a_disputed_base_route() {
         &["r1", "r3", "r2"],
         &["r2", "r1", "sender"],
     );
+}
+
+/// A second routed cable on Ethernet1/4 at both ends. Its cost 25
+/// exceeds both the direct cost 10 and the two-hop cost 20 via r3.
+fn parallel() -> Vec<Input> {
+    let mut devices = triangle::devices(true);
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let d = &mut devices[n - 1];
+        let port = "Ethernet1/4";
+        let ip = |id: usize| format!("198.51.100.{}", 12 + id);
+        d.config.push_str(&format!(
+            "interface {port}\n  no switchport\n  ip address {}/30\n  ip ospf network point-to-point\n  ip ospf cost 25\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
+            ip(n)
+        ));
+        d.links.push((port.into(), triangle::mac(n, 4)));
+        d.arp.push((port.into(), ip(peer), triangle::mac(peer, 4)));
+        let mut lldp: serde_json::Value = serde_json::from_str(&d.lldp).unwrap();
+        lldp["TABLE_nbor_detail"]["ROW_nbor_detail"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                serde_json::json!({"l_port_id":"Eth1/4", "sys_name":format!("r{peer}"),
+                "chassis_id":format!("0000.5e00.53{peer}0"), "port_id":port, "ttl":120}),
+            );
+        d.lldp = lldp.to_string();
+        d.routes.push((
+            "198.51.100.12/30".into(),
+            "direct".into(),
+            None,
+            Some(port.into()),
+        ));
+        d.routes.push((
+            format!("{}/32", ip(n)),
+            "local".into(),
+            None,
+            Some(port.into()),
+        ));
+    }
+    for (via, port) in [
+        ("198.51.100.5", "Ethernet1/1"),
+        ("198.51.100.9", "Ethernet1/2"),
+    ] {
+        devices[2].routes.push((
+            "198.51.100.12/30".into(),
+            "ospf-1".into(),
+            Some(via.into()),
+            Some(port.into()),
+        ));
+    }
+    with_sender(devices)
+}
+
+/// Independent observation with only the r1-r3 and r3-r2 links.
+fn observed_after_cut() -> Twin {
+    let mut devices = triangle::devices(true);
+    for d in &mut devices {
+        d.routes.retain(|route| route.0 != "198.51.100.0/30");
+        if d.name == "r3" {
+            continue;
+        }
+        let start = d.config.find("interface Ethernet1/1\n").unwrap();
+        let end = d.config.find("interface Ethernet1/2\n").unwrap();
+        d.config.replace_range(start..end, "");
+        d.links.retain(|(port, _)| port != "Ethernet1/1");
+        d.arp.retain(|(port, _, _)| port != "Ethernet1/1");
+        let mut lldp: serde_json::Value = serde_json::from_str(&d.lldp).unwrap();
+        lldp["TABLE_nbor_detail"]["ROW_nbor_detail"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["l_port_id"] != "Eth1/1");
+        d.lldp = lldp.to_string();
+        d.routes
+            .retain(|route| route.3.as_deref() != Some("Ethernet1/1"));
+        if d.name == "r2" {
+            d.routes.push((
+                "203.0.113.0/26".into(),
+                "ospf-1".into(),
+                Some("198.51.100.10".into()),
+                Some("Ethernet1/2".into()),
+            ));
+        }
+    }
+    let estate = assemble(with_sender(devices));
+    for (device, destination) in [("r1", DEST), ("r2", "203.0.113.10")] {
+        let row = estate.guard[device]
+            .iter()
+            .find(|r| r.prefix.contains(ip(destination)))
+            .unwrap();
+        assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+    }
+    twin(estate)
+}
+
+fn check_cut(t: &Twin, expected_layers: &[&str]) {
+    let answer = query(t, DEST);
+    delivered(&answer, &["r1", "r3", "r2"], &["r2", "r3", "r1", "sender"]);
+    for (a, function) in [
+        (&answer, "r1/route"),
+        (answer.reply_of(0).unwrap(), "r2/route"),
+    ] {
+        let branch = a.branches().next().unwrap();
+        let route = branch
+            .steps
+            .iter()
+            .find(|step| step.function.as_str() == function)
+            .unwrap();
+        let labels: std::collections::BTreeSet<_> = route
+            .provenance
+            .iter()
+            .map(|s| s.file.as_ref())
+            .filter(|file| file.starts_with("layer "))
+            .collect();
+        assert_eq!(
+            labels,
+            expected_layers
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "{:#?}",
+            text(a)
+        );
+        if function == "r1/route" {
+            assert_eq!(route.rib_guard, RibGuardFlag::DiffersFromCollected);
+            assert!(route.reason.detail.contains("198.51.100.6 on Ethernet1/2"));
+            assert!(
+                route
+                    .provenance
+                    .contains(&row_span("r1", "routes", "b1", 6))
+            );
+        }
+    }
+    let other = query(t, "203.0.113.129");
+    delivered(&other, &["r1", "r3"], &["r3", "r1", "sender"]);
+}
+
+#[test]
+fn the_selector_keeps_the_disputed_exit_and_its_original_label_in_both_directions() {
+    let build = |text| {
+        let layer = Layer::parse(text).unwrap();
+        twin(
+            assemble_scenario(
+                connected(true),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[layer],
+            )
+            .unwrap(),
+        )
+    };
+    for selector in ["fail-selector links r1,r2", "fail-selector links r2,r1"] {
+        // The layer parser orders the device pair. Neither route should
+        // cite a generated link-down instead of the operator's selector.
+        check_cut(&build(selector), &["layer 1: fail-selector links r1,r2"]);
+    }
+    let named = estate::assemble_scenario_as(
+        connected(true),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[Layer::parse("fail-selector links r2,r1").unwrap()],
+        &["wan-cut".into()],
+    )
+    .unwrap();
+    check_cut(&twin(named), &["layer wan-cut: fail-selector links r1,r2"]);
+    // Cutting the observed exit cannot prove the previously unused
+    // adjacency is up. With a matching observation the direct path works.
+    let other = "fail-selector links r1,r3";
+    let a = query(&build(other), DEST);
+    assert_eq!(path(&a).1, VerdictKind::Unknown);
+    assert!(last_reason(&a).contains(GUARD_MISMATCH));
+    assert!(a.reply_of(0).is_none());
+    assert!(names_layer(&a, "layer 1: fail-selector links r1,r3"));
+    let matched = twin(
+        assemble_scenario(
+            connected(false),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[Layer::parse(other).unwrap()],
+        )
+        .unwrap(),
+    );
+    delivered(
+        &query(&matched, DEST),
+        &["r1", "r2"],
+        &["r2", "r1", "sender"],
+    );
+}
+
+#[test]
+fn a_selector_removes_every_parallel_cable_and_preserves_the_surviving_gateway() {
+    let base = parallel();
+    let pin = twin(assemble(base.clone()));
+    let old = query(&pin, DEST);
+    delivered(&old, &["r1", "r3", "r2"], &["r2", "r1", "sender"]);
+    let after = |layers: &[Layer]| {
+        twin(assemble_scenario(base.clone(), &BTreeMap::new(), &BTreeMap::new(), layers).unwrap())
+    };
+    let first = Layer::parse("link-down r1:Ethernet1/1").unwrap();
+    let second = Layer::parse("link-down r2:Ethernet1/4").unwrap();
+    let single = after(std::slice::from_ref(&first));
+    check_cut(&single, &["layer 1: link-down r1:Ethernet1/1"]);
+    // The second cable still carries its connected subnet after one loss.
+    let far = query(&single, "198.51.100.14");
+    delivered(&far, &["r1", "r2"], &["r2", "r3", "r1", "sender"]);
+    assert!(step(&far, "r1/route").contains("Ethernet1/4"));
+    let observed = observed_after_cut();
+    delivered(
+        &query(&observed, DEST),
+        &["r1", "r3", "r2"],
+        &["r2", "r3", "r1", "sender"],
+    );
+    let pair = after(&[first, second]);
+    check_cut(
+        &pair,
+        &[
+            "layer 1: link-down r1:Ethernet1/1",
+            "layer 2: link-down r2:Ethernet1/4",
+        ],
+    );
+    for selector in ["fail-selector links r1,r2", "fail-selector links r2,r1"] {
+        let t = after(&[Layer::parse(selector).unwrap()]);
+        check_cut(&t, &["layer 1: fail-selector links r1,r2"]);
+        let route = step(&query(&t, DEST), "r1/route");
+        for device in ["r1", "r2"] {
+            for line in [3, 25] {
+                assert!(
+                    route.contains(&format!("{device}/config:{line}-")),
+                    "{route}"
+                );
+            }
+        }
+        for destination in ["198.51.100.2", "198.51.100.14"] {
+            let removed = query(&t, destination);
+            assert_eq!(
+                path(&removed),
+                (vec!["r1".to_string()], VerdictKind::Drop),
+                "{:#?}",
+                text(&removed)
+            );
+            assert!(removed.reply_of(0).is_none());
+            assert_eq!(
+                last_reason(&removed),
+                last_reason(&query(&observed, destination))
+            );
+            assert_eq!(
+                last_reason(&removed),
+                last_reason(&query(&pair, destination))
+            );
+        }
+    }
+    delta::same_path(&old, &query(&pin, DEST));
+    delta::same_path(&old, &query(&after(&[]), DEST));
 }

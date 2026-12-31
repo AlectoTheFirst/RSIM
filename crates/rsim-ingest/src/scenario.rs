@@ -357,8 +357,8 @@ pub(crate) struct OspfExits {
     version: rsim_routing::ospf::Version,
     process: String,
     changed: BTreeMap<String, SourceSpan>,
-    /// Removed stub network and the far interface.
-    cable: Option<(Prefix, SourceSpan)>,
+    /// Removed stub networks and the corresponding far interfaces.
+    cables: Vec<(Prefix, SourceSpan)>,
 }
 
 impl OspfExits {
@@ -399,31 +399,47 @@ impl OspfExits {
             version: p.version,
             process: p.process.clone(),
             changed,
-            cable: None,
+            cables: Vec::new(),
         })
     }
 
-    pub(crate) fn cable(
-        left: (&RouterConfig, &str),
-        right: (&RouterConfig, &str),
+    /// Each pair connects the same two routers, ordered by device name.
+    pub(crate) fn cables(
+        left: &RouterConfig,
+        right: &RouterConfig,
+        pairs: &[[SwitchPort; 2]],
     ) -> Option<[Self; 2]> {
-        use rsim_routing::ospf::config::NetworkType;
-        let endpoint = |(cfg, port): (&RouterConfig, &str)| {
-            let [p] = cfg.processes.as_slice() else {
-                return None;
-            };
-            let i = p.interfaces.iter().find(|i| i.name == port)?;
+        use rsim_routing::ospf::config::{NetworkType, Process};
+        let ([left], [right]) = (left.processes.as_slice(), right.processes.as_slice()) else {
+            return None;
+        };
+        if left.version != right.version || pairs.is_empty() {
+            return None;
+        }
+        let root = |p: &Process| {
             if p.areas.len() != 1
                 || !p.unhandled.is_empty()
                 || !p.redistribute.is_empty()
                 || p.default_originate.is_some()
-                || p.interfaces.iter().any(|other| {
-                    other
-                        .name
-                        .strip_prefix(port)
-                        .is_some_and(|s| s.starts_with('.'))
-                })
-                || !i.up
+            {
+                return None;
+            }
+            Some(Self {
+                vrf: p.vrf.clone(),
+                version: p.version,
+                process: p.process.clone(),
+                changed: BTreeMap::new(),
+                cables: Vec::new(),
+            })
+        };
+        let endpoint = |p: &Process, port: &str| {
+            let i = p.interfaces.iter().find(|i| i.name == port)?;
+            if p.interfaces.iter().any(|other| {
+                other
+                    .name
+                    .strip_prefix(port)
+                    .is_some_and(|s| s.starts_with('.'))
+            }) || !i.up
                 || i.loopback
                 || i.passive
                 || i.unnumbered
@@ -433,42 +449,35 @@ impl OspfExits {
                 return None;
             }
             let (address, len) = i.address?;
-            Some((
-                address,
-                Prefix::new(address, len),
-                i.area,
-                i.span.clone(),
-                Self {
-                    vrf: p.vrf.clone(),
-                    version: p.version,
-                    process: p.process.clone(),
-                    changed: BTreeMap::from([(port.to_string(), i.span.clone())]),
-                    cable: None,
-                },
-            ))
+            Some((address, Prefix::new(address, len), i.area, i.span.clone()))
         };
-        let (a, network, area, near, mut first) = endpoint(left)?;
-        let (b, other, peer_area, far, mut second) = endpoint(right)?;
-        if a == b || network != other || area != peer_area || first.version != second.version {
-            return None;
+        let (mut first, mut second) = (root(left)?, root(right)?);
+        for [near, far] in pairs {
+            let (a, network, area, here) = endpoint(left, &near.1)?;
+            let (b, other, peer_area, there) = endpoint(right, &far.1)?;
+            if a == b || network != other || area != peer_area {
+                return None;
+            }
+            first.changed.insert(near.1.clone(), here.clone());
+            second.changed.insert(far.1.clone(), there.clone());
+            first.cables.push((network, there));
+            second.cables.push((network, here));
         }
-        first.cable = Some((network, far));
-        second.cable = Some((network, near));
         Some([first, second])
     }
 
     fn applies(&self, down: &BTreeSet<String>, unchanged: bool) -> bool {
-        if self.cable.is_some() {
-            down.len() == 1 && self.changed.keys().all(|i| down.contains(i))
+        if !self.cables.is_empty() {
+            down.len() == self.changed.len() && self.changed.keys().all(|i| down.contains(i))
         } else {
             down.is_empty() && (!self.changed.is_empty() || unchanged)
         }
     }
 
     /// The shortest path cannot return through its own root (RFC 2328
-    /// section 16.1). Raising costs on unused exits or removing one such
-    /// exit and the return edge cannot displace an observed winner. The
-    /// removed stub itself must be excluded. The edited model must independently
+    /// section 16.1). Raising costs on unused exits or removing them and
+    /// their return edges cannot displace an observed winner. Exclude
+    /// every removed stub. The edited model must independently
     /// agree on every next hop, including the resolved physical handoff.
     fn retain(
         &self,
@@ -485,9 +494,10 @@ impl OspfExits {
                 .fields
                 .iter()
                 .any(|f| !matches!(*f, "next_hops" | "metric"))
-            || self.cable.as_ref().is_some_and(|(stub, _)| {
-                stub.contains(prefix.addr()) || prefix.contains(stub.addr())
-            })
+            || self
+                .cables
+                .iter()
+                .any(|(stub, _)| stub.contains(prefix.addr()) || prefix.contains(stub.addr()))
             || row.vrf != self.vrf
             || base.backups.contains_key(&prefix)
             || !base.ospf.intra_area(prefix, self.version, &self.process)
@@ -517,7 +527,7 @@ impl OspfExits {
             .iter()
             .chain(&predicted.spans)
             .chain(self.changed.values())
-            .chain(self.cable.iter().map(|(_, span)| span))
+            .chain(self.cables.iter().map(|(_, span)| span))
         {
             if !kept.spans.contains(span) {
                 kept.spans.push(span.clone());
