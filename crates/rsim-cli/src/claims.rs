@@ -1110,46 +1110,45 @@ pub fn symmetry_state(a: &Answer, rows: &[Evidence]) -> &'static str {
     }
 }
 
-/// The detail of the state of [`symmetry_state`]: the detail of the first
-/// row that is not confirmed, or of the answer with no row.
+/// Explain the same row that determines the state, even when its reason
+/// identifies a specific piece of missing work.
 pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
     if rows.is_empty() {
         return no_delivery(a);
     }
-    let state = rows_state(rows);
-    let reason = match state {
-        Some("reply fails") => "reply_fails",
-        Some("asymmetric") => "asymmetric",
-        Some("policy disagreement") => "acl_conflict",
-        Some("unknown") if rows.iter().any(|e| e.reason == "acl_unverified") => "acl_unverified",
-        Some("unknown") => "unknown",
-        _ => return String::new(),
-    };
-    rows.iter()
-        .find(|e| e.reason == reason)
-        .map(|e| e.detail.clone())
+    symmetry_cause(rows)
+        .map(|(_, row)| row.detail.clone())
         .unwrap_or_default()
 }
 
-/// A failed or uncertain return takes precedence over a successful reply.
-/// A set of resets has no return path to compare.
+/// A proved failure outranks an unresolved return. The result carries
+/// uncertainty even for reasons such as a skipped reply or a path limit.
+fn symmetry_cause(rows: &[Evidence]) -> Option<(&'static str, &Evidence)> {
+    for (reason, state) in [
+        ("reply_fails", "reply fails"),
+        ("asymmetric", "asymmetric"),
+        ("acl_conflict", "policy disagreement"),
+        ("acl_unverified", "unknown"),
+    ] {
+        if let Some(row) = rows.iter().find(|row| row.reason == reason) {
+            return Some((state, row));
+        }
+    }
+    rows.iter()
+        .find(|row| row.result == ClaimResult::Unknown)
+        .map(|row| ("unknown", row))
+}
+
 fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
-    let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
-    Some(if rows.is_empty() {
-        return None;
-    } else if has("reply_fails") {
-        "reply fails"
-    } else if has("asymmetric") {
-        "asymmetric"
-    } else if has("acl_conflict") {
-        "policy disagreement"
-    } else if has("unknown") || has("acl_unverified") {
-        "unknown"
+    if rows.is_empty() {
+        None
+    } else if let Some((state, _)) = symmetry_cause(rows) {
+        Some(state)
     } else if rows.iter().all(|e| e.reason == "tcp_reset") {
-        "no reply expected"
+        Some("no reply expected")
     } else {
-        "symmetric"
-    })
+        Some("symmetric")
+    }
 }
 
 /// Sets the result of each row of `bgp-peers-up` whose session has a state
@@ -2292,7 +2291,11 @@ mod tests {
             if expected == ClaimResult::Refuted {
                 assert_eq!(rows[0].reason, "reply_fails");
                 assert!(rows[0].detail.contains("did not return"));
+                assert_eq!(symmetry_state(&answer, &rows), "reply fails");
+            } else {
+                assert_eq!(symmetry_state(&answer, &rows), "unknown");
             }
+            assert_eq!(symmetry_detail(&answer, &rows), rows[0].detail);
             let mut rows = Vec::new();
             no_unknown(&answer, "", &mut rows);
             // Return ownership can be wrong or unknown even though
@@ -2776,6 +2779,11 @@ mod tests {
         let fails = row(ClaimResult::Refuted, "reply_fails");
         assert_eq!(rows_state(&[]), None);
         assert_eq!(rows_state(std::slice::from_ref(&ok)), Some("symmetric"));
+        for reason in ["reply_not_run", "evidence_budget", "acl_unverified"] {
+            let missing = row(ClaimResult::Unknown, reason);
+            assert_eq!(rows_state(&[ok.clone(), missing.clone()]), Some("unknown"));
+            assert_eq!(rows_state(&[missing, fails.clone()]), Some("reply fails"));
+        }
         assert_eq!(rows_state(&[ok.clone(), unknown.clone()]), Some("unknown"));
         assert_eq!(
             rows_state(&[ok.clone(), unknown.clone(), other.clone()]),

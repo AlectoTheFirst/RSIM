@@ -2265,6 +2265,12 @@ mod tests {
         let one = symmetry(&complete, &omitted, 1);
         assert_eq!(one.incomplete, ["after symmetry"]);
         assert_eq!(one.before, "symmetric");
+        let rows = crate::claims::symmetry(&omitted);
+        assert_eq!(rows[0].reason, "reply_not_run");
+        assert_eq!(
+            crate::claims::symmetry_detail(&omitted, &rows),
+            "the query has no reply"
+        );
         assert_eq!(one.after, "unknown");
     }
 
