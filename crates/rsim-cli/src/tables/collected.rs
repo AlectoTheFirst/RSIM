@@ -35,8 +35,78 @@ struct PartKey {
     store: PathBuf,
     table: &'static str,
     device: String,
+    text_rib: Option<TextRib>,
     stale: BTreeSet<String>,
     rows: Vec<(&'static str, u64, u32, u64, u64)>,
+}
+
+/// Text RIBs have no Arrow table. Pin the exact usable observations
+/// and include the platform in the identity of the cached part.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextRib {
+    vendor: String,
+    blobs: Vec<(&'static str, rsim_store::Hash)>,
+}
+
+impl TextRib {
+    fn of(m: &rsim_store::DeviceManifest) -> Option<Self> {
+        if !matches!(m.vendor.as_str(), "iosxe" | "iosxr") {
+            return None;
+        }
+        let blobs: Vec<_> = ["rib", "rib_global"]
+            .into_iter()
+            .filter_map(|name| {
+                let entry = m.section(name)?;
+                if entry.status != rsim_store::SectionStatus::Fresh {
+                    return None;
+                }
+                Some((name, entry.blob?))
+            })
+            .collect();
+        (!blobs.is_empty()).then(|| Self {
+            vendor: m.vendor.clone(),
+            blobs,
+        })
+    }
+
+    fn append(
+        &self,
+        device: &str,
+        store: &rsim_store::Store,
+        out: &mut FrameBuilder,
+    ) -> Result<(), String> {
+        let mut sections = BTreeMap::new();
+        for (name, blob) in &self.blobs {
+            let bytes = store.read_blob(blob).map_err(|e| e.to_string())?;
+            let file = format!("{device}/{name}@{:.12}", blob.to_string());
+            sections.insert(name.to_string(), (bytes, file));
+        }
+        let names = Names::default();
+        let rib = match self.vendor.as_str() {
+            "iosxe" => rsim_ingest::iosxe::state::read(&sections, &names).l3.rib,
+            "iosxr" => rsim_ingest::iosxr::state::read(&sections, &names).rib,
+            _ => unreachable!(),
+        };
+        if let Some(Ok(rib)) = rib {
+            for path in rib.paths {
+                out.push_values(&[
+                    serde_json::json!(device),
+                    serde_json::json!(path.vrf),
+                    serde_json::json!(path.prefix.to_string()),
+                    serde_json::json!(path.protocol),
+                    serde_json::json!(!path.backup),
+                    serde_json::json!(path.distance),
+                    serde_json::json!(path.metric),
+                    serde_json::json!(path.gateway),
+                    serde_json::json!(path.interface),
+                    serde_json::Value::Null,
+                    serde_json::Value::Null,
+                    serde_json::json!(super::spans(&[path.span])),
+                ]);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The rows of each device in each store table of a table, by the name of
@@ -191,10 +261,16 @@ pub(super) fn build(
                     .map(|r| (s.name, r.cycle, r.version, r.first_row, r.rows))
             })
             .collect();
-        if rows.is_empty() {
+        let text_rib = if def.name == "routes" && rows.is_empty() {
+            TextRib::of(m)
+        } else {
+            None
+        };
+        if rows.is_empty() && text_rib.is_none() {
             continue;
         }
         let key = PartKey {
+            text_rib,
             store: src.store.dir().to_path_buf(),
             table: def.name,
             device: device.clone(),
@@ -222,6 +298,11 @@ pub(super) fn build(
         // frame, in the key order of the rows.
         let mut b = FrameBuilder::new(def);
         rows_of(&src.snapshot, def, &read(&selected)?, &mut b);
+        for (_, k) in &devices {
+            if let Some(rib) = &k.text_rib {
+                rib.append(&k.device, &src.store, &mut b)?;
+            }
+        }
         let mut f = b.finish(&key_text);
         defer_joins(def, &mut f);
         return Ok((f, Vec::new()));
@@ -242,14 +323,21 @@ pub(super) fn build(
     if !missing.is_empty() {
         let tables = read(&|d| missing.contains(d))?;
         let by_device = index_batches(&missing, tables);
+        let text: BTreeMap<_, _> = devices
+            .iter()
+            .filter_map(|(_, k)| Some((k.device.as_str(), k.text_rib.as_ref()?)))
+            .collect();
         let built: BTreeMap<&str, Arc<Frame>> = by_device
             .into_par_iter()
             .map(|(d, own)| {
                 let mut b = FrameBuilder::new(def);
                 rows_of(&src.snapshot, def, &own, &mut b);
-                (d, Arc::new(b.finish(&key_text)))
+                if let Some(rib) = text.get(d) {
+                    rib.append(d, &src.store, &mut b)?;
+                }
+                Ok((d, Arc::new(b.finish(&key_text))))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let mut map = parts().lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, w| w.strong_count() > 0);
         for ((_, k), h) in devices.iter().zip(held.iter_mut()) {

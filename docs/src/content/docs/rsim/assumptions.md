@@ -37,6 +37,12 @@ Route coverage is per VRF and address family. An explicit empty table has no sel
 
 On IOS-XE the collector requests the global IPv6 routing table and the tables of all VRFs. It also requests the IPv6 table of each named VRF with an active IPv6 unicast family. The reader counts prefixes before excluding multicast routes. A complete table takes precedence over a truncated one. When both are complete, the command for the individual VRF takes precedence. A zero count proves the table is empty only when no routes follow it. A damaged read remains visible in collection health even if another command supplies the route.
 
+The `routes` table lists stored route rows and the IPv4 paths in fresh IOS-XE and IOS-XR text RIBs. It keeps each path and its source. Protocol codes in a text RIB use the device's spelling. The `fib` table shows forwarding entries, including locally active virtual addresses that can be absent from the RIB.
+
+In `bgp-sessions`, `state`, `established` and the prefix counters describe the observation. The `route_commands` column gives each command's family, direction and outcome, with a path count for a usable result. For example, `ipv4-unicast received-routes complete-empty 0` means that the read established an empty pre-policy table. An unavailable command supplies no count. The `simulated_state` and `simulation_reason` columns describe the model. The `state_agreement` column is empty when either state cannot be determined.
+
+At the same observation time an Idle peer cannot advertise routes under [RFC 4271 section 8.2.2](https://www.rfc-editor.org/rfc/rfc4271.html#section-8.2.2). Removing a default route while keeping the same directly connected peer and session settings does not start the peer. An edit that enables a session can allow new advertisements. An empty table from the inactive peer cannot establish what it will advertise.
+
 ## Routing between VRFs
 
 On NX-OS, IOS-XE and IOS-XR, rsim compares the route targets that a VRF exports with those that another VRF imports. For example, if both use `65000:10`, a selected route can enter the importing VRF. Forwarding still requires a usable next hop. The calculation does not cover every import policy. A separate set of IPv6 route targets can leave IPv6 routes unresolved.

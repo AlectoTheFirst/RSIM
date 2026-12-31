@@ -709,3 +709,40 @@ fn route_ownership_requires_a_fresh_address_on_the_same_device() {
     check(&old, false);
     check(&original, true);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn text_rib_paths_come_from_the_pinned_fresh_section() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-text-rib");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_xe_single_trunk(&dir);
+    let topology = format!("store:{}", dir.display());
+    let original = commands::load(&topology).unwrap();
+    let before = rows(&topology, &original, "routes");
+    assert_eq!(before.len(), 8);
+    let route = before
+        .iter()
+        .find(|r| r[0] == "r1" && r[2] == "192.0.2.0/24")
+        .unwrap();
+    assert_eq!(route[3], "C");
+    assert_eq!(route[4], true);
+    assert_eq!(route[8], "GigabitEthernet1/0/2");
+    assert!(route[11][0].as_str().unwrap().starts_with("r1/rib_global@"));
+    let mut failed = commands::load(&topology).unwrap();
+    let source = failed.source.as_mut().unwrap();
+    let r1 = source.snapshot.devices.get_mut("r1").unwrap();
+    let rib = r1
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "rib_global")
+        .unwrap();
+    rib.status = rsim_store::SectionStatus::Old {
+        error: "timeout".into(),
+    };
+    let current = rows(&topology, &failed, "routes");
+    assert_eq!(current.len(), 4);
+    assert!(current.iter().all(|r| r[0] == "r2"));
+    assert_eq!(before, rows(&topology, &original, "routes"));
+    drop((failed, original));
+    std::fs::remove_dir_all(dir).unwrap();
+}

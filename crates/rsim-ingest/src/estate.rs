@@ -9604,6 +9604,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),
@@ -10041,6 +10042,7 @@ mod layer_tests {
             Route::new(bgp_kind, vec![hop], Vec::new()),
         ));
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::from([(("r1".into(), "default".into()), IgpTable::default())]),
@@ -10351,6 +10353,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),

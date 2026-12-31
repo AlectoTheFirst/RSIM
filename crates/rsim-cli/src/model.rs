@@ -640,7 +640,8 @@ fn loaded(
         }
     };
     let previews = estate.previews;
-    let control = estate.control;
+    let mut control = estate.control;
+    control.bgp_coverage = estate.bgp_coverage;
     let links = estate.links;
     let channels = estate.channels;
     let coverage = estate.coverage;

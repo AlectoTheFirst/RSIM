@@ -1011,11 +1011,13 @@ fn a_session_up_layer_to_a_peer_outside_the_twin_is_a_gap() {
     let b = s.bgp_routing.as_ref().unwrap();
     assert_eq!(
         b.gaps["n1"],
-        ["bgp gap: neighbor 203.0.113.2: the routes of the peer are not collected on n1"]
+        [
+            "bgp gap: neighbor 203.0.113.2: the peer was inactive, future advertisements are unknown on n1"
+        ]
     );
     let (detail, _) = lookup(s, "x3", "TenGigE0/0/0/0", "203.0.113.70");
     assert!(
-        detail.contains("the routes of the peer are not collected"),
+        detail.contains("the peer was inactive, future advertisements are unknown"),
         "{detail}"
     );
 }
@@ -1426,7 +1428,7 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
 }
 
 #[test]
-fn a_collected_down_session_of_a_device_with_a_source_layer_is_a_gap() {
+fn an_ospf_cost_edit_that_keeps_the_same_transport_preserves_the_idle_session() {
     // Change the cost toward x2. Repeating the current hostname would
     // leave the effective configuration and its collected state intact.
     let layer = Layer::Source(SourcePatch::MergeSnippet {
@@ -1446,14 +1448,10 @@ fn a_collected_down_session_of_a_device_with_a_source_layer_is_a_gap() {
             .neighbors[&n.parse::<IpAddr>().unwrap()]
             .shutdown
     };
-    assert!(!shut("x1", "192.0.2.2") && !shut("x2", "192.0.2.1"));
-    let gaps = gaps(&e);
-    for g in [
-        "x1: bgp gap: neighbor 192.0.2.2: the collected session state is Idle, and a source layer changes the config on x1",
-        "x2: bgp gap: neighbor 192.0.2.1: the collected session state is Idle, and a source layer changes the config on x2",
-    ] {
-        assert!(gaps.iter().any(|x| x == g), "{gaps:#?}");
-    }
+    assert!(shut("x1", "192.0.2.2") && shut("x2", "192.0.2.1"));
+    assert!(!shut("x1", "192.0.2.3"));
+    assert!(gaps(&e).iter().all(|g| !g.contains("Idle")));
+    assert!(!installed(&e, "n1").contains(&"192.0.2.64/27".to_string()));
 }
 
 /// The scenario with `text` merged into the config of x1.

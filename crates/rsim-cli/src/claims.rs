@@ -977,8 +977,16 @@ fn layer_sessions(control: &rsim_ingest::control::Control, evidence: &mut [Evide
         };
         e.result = result;
         e.reason = reason.into();
+        let observed = e
+            .observed
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), Value::to_string);
         e.observed = Some(json!(s.state.name()));
-        e.detail = s.cause.clone();
+        e.detail = format!(
+            "simulated {} ({}), observed {observed}",
+            s.state.name(),
+            s.cause
+        );
     }
 }
 
@@ -2633,17 +2641,17 @@ mod tests {
                 (
                     ClaimResult::Refuted,
                     "scenario",
-                    "session-down bgp r1 default 192.0.2.1"
+                    "simulated down (session-down bgp r1 default 192.0.2.1), observed \"collected\""
                 ),
                 (
                     ClaimResult::Unknown,
                     "unknown",
-                    "session transport not known"
+                    "simulated unknown (session transport not known), observed \"collected\""
                 ),
                 (
                     ClaimResult::Confirmed,
                     "match",
-                    "session-up bgp r1 default 192.0.2.3"
+                    "simulated up (session-up bgp r1 default 192.0.2.3), observed \"collected\""
                 ),
                 (ClaimResult::Confirmed, "collected", "collected"),
                 (ClaimResult::Confirmed, "collected", "collected"),

@@ -100,6 +100,7 @@ fn convergence_report_keeps_observation_and_search_qualifications() {
     }
     assert_eq!(group.forward_cycles().count(), 0);
     let build = BgpBuild {
+        inactive_inputs: Default::default(),
         as_path_sources: Default::default(),
         input,
         result: Some(Ok(result).into()),

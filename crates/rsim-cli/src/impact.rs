@@ -1250,6 +1250,7 @@ mod tests {
             detail: detail.into(),
         };
         let against = loaded(Control {
+            bgp_coverage: Default::default(),
             sessions: vec![
                 session("192.0.2.1", SessionState::Up, ""),
                 session("192.0.2.2", SessionState::Up, ""),
@@ -1263,6 +1264,7 @@ mod tests {
         });
         let limit = "unknown: convergence not determined: the search ends at the limit";
         let t = loaded(Control {
+            bgp_coverage: Default::default(),
             sessions: vec![
                 session("192.0.2.1", SessionState::Down, "interface down"),
                 session(

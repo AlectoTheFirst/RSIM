@@ -19,6 +19,8 @@ For known routes, use `only_computed` or `only_collected` when one side is missi
 
 `mark` sets `MatchesCollected` for a match and `DiffersFromCollected` for `differ` or `only_collected`. It leaves `not_computed` and `seeded` routes untouched.
 
+Partition packet sets by the combination of forwarding action and route agreement. Even with the same next hop, two adjacent prefixes can have different guard results. Keep their source spans with the matching packets.
+
 Keep `only_computed` prefixes separate in the [forwarding table](../../../crates/rsim-functions/src/fib.rs). At [route lookup](../../../crates/rsim-functions/src/routing.rs), set `DiffersFromCollected` for destinations where such a prefix would win, even without a collected route. Sibling prefixes and more specific collected routes retain their flags.
 
 ## OSPF databases

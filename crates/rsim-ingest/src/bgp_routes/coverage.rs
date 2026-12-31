@@ -42,6 +42,34 @@ pub struct Command {
     pub paths: usize,
 }
 
+impl Command {
+    /// The address family of the command, independently of other
+    /// families configured on the same transport.
+    pub fn family_name(&self) -> &'static str {
+        match self.family {
+            Family::Ipv4Unicast => "ipv4-unicast",
+            Family::Ipv6Unicast => "ipv6-unicast",
+            Family::EvpnIpPrefix | Family::EvpnMacIp => "l2vpn-evpn",
+        }
+    }
+}
+
+impl Capture {
+    /// A public status without the device response or transport error.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::NotCaptured => "not-captured",
+            Self::Off => "off",
+            Self::NotRequested => "not-requested",
+            Self::SessionsOnly => "sessions-only",
+            Self::Absent(_) => "absent",
+            Self::Failed(_) => "failed",
+            Self::Stale(_) => "stale",
+            Self::Fresh(_) => "fresh",
+        }
+    }
+}
+
 /// One section per device. The section time is the time recorded for the
 /// combined answer, not an inferred timestamp for an individual command.
 #[derive(Clone, Debug, PartialEq, Eq)]
