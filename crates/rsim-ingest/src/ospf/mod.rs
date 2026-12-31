@@ -17,6 +17,7 @@ mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::ospf::{
@@ -114,13 +115,34 @@ pub type OspfSections = BTreeMap<String, Collected>;
 /// version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceOspf {
+    inputs: Arc<DeviceInputs>,
+    routes: routes::Cache,
+}
+
+/// The inputs to one generation of device routes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceInputs {
     /// The databases by version, VRF and process.
     pub databases: Vec<Database>,
     pub(crate) neighbor_tables: BTreeSet<(String, Version, String)>,
     pub outcomes: BTreeMap<Version, SectionOutcome>,
-    /// The OSPF routes of each VRF and platform that [`routes::fill`]
-    /// computes. The clones of the value share it.
-    routes: routes::Cache,
+}
+
+impl std::ops::Deref for DeviceOspf {
+    type Target = DeviceInputs;
+
+    fn deref(&self) -> &DeviceInputs {
+        &self.inputs
+    }
+}
+
+impl std::ops::DerefMut for DeviceOspf {
+    fn deref_mut(&mut self) -> &mut DeviceInputs {
+        // Detach before exposing any mutable field, even when this is the
+        // only remaining owner of a filled cache.
+        self.routes = routes::Cache::default();
+        Arc::make_mut(&mut self.inputs)
+    }
 }
 
 impl DeviceOspf {
@@ -132,13 +154,20 @@ impl DeviceOspf {
             scope: Scope(BTreeSet::new()),
             detail: None,
         };
-        DeviceOspf {
+        let inputs = DeviceInputs {
             neighbor_tables: databases
                 .iter()
                 .map(|d| (d.vrf.clone(), d.version, d.process.clone()))
                 .collect(),
             databases,
             outcomes: BTreeMap::from([(V2.version, complete()), (V3.version, complete())]),
+        };
+        DeviceOspf::new(inputs)
+    }
+
+    pub fn new(inputs: DeviceInputs) -> Self {
+        Self {
+            inputs: Arc::new(inputs),
             routes: routes::Cache::default(),
         }
     }
@@ -160,12 +189,7 @@ impl DeviceOspf {
 /// The databases of a device of a vendor from its OSPF sections.
 pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
     let a = |name: &str| s.get(name).map_or(Answer::NotCollected, Collected::answer);
-    let mut out = DeviceOspf {
-        neighbor_tables: BTreeSet::new(),
-        databases: Vec::new(),
-        outcomes: BTreeMap::new(),
-        routes: routes::Cache::default(),
-    };
+    let mut out = DeviceInputs::default();
     for v in [V2, V3] {
         let mut b = match vendor {
             "nxos" => json::nxos(&v, &a),
@@ -179,7 +203,7 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
         out.outcomes.insert(v.version, o);
         out.databases.extend(b.dbs.into_values());
     }
-    out
+    DeviceOspf::new(out)
 }
 
 /// The OSPF sections of each device of a snapshot.
@@ -254,18 +278,6 @@ impl Build {
             Ok(lsa) => {
                 self.lsas += 1;
                 let db = self.db(version, &raw.vrf, &raw.process);
-                if version == Version::V2
-                    && lsa_type == LsaType::Router
-                    && let Some(area) = lsa.area
-                    && db.lsas.get(&lsa.key()).is_none_or(|held| lsa.fresher(held))
-                {
-                    let endpoint = (area, lsa.adv_router);
-                    if raw.virtual_link_endpoint && !lsa.expired() {
-                        db.virtual_link_endpoints.insert(endpoint);
-                    } else {
-                        db.virtual_link_endpoints.remove(&endpoint);
-                    }
-                }
                 db.insert(lsa);
             }
             Err(e) => self
@@ -378,6 +390,7 @@ pub(crate) struct RawLsa {
     pub lsid: Option<String>,
     pub adv: Option<String>,
     pub seq: Option<String>,
+    pub checksum: Option<String>,
     pub age: Option<String>,
     pub links: Vec<RawLink>,
     /// An attached router is empty when its row has no router field.
@@ -410,6 +423,7 @@ impl RawLsa {
             lsid: None,
             adv: None,
             seq: None,
+            checksum: None,
             age: None,
             links: Vec::new(),
             attached: Vec::new(),
@@ -752,7 +766,21 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
         area,
         lsid,
         adv_router: adv,
-        seq: raw.seq.as_deref().and_then(num),
+        seq: raw
+            .seq
+            .as_deref()
+            .and_then(num)
+            .filter(|s| *s != 0x8000_0000),
+        checksum: raw
+            .checksum
+            .as_deref()
+            .and_then(num)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| *v != 0),
+        generated: false,
+        virtual_link_endpoint: version == Version::V2
+            && lsa_type == LsaType::Router
+            && raw.virtual_link_endpoint,
         age: raw.age.as_deref().and_then(num),
         body,
         span: raw.span.clone(),

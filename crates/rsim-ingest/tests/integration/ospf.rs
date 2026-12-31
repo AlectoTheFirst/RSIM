@@ -1472,3 +1472,81 @@ fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
         }
     }
 }
+
+#[test]
+fn editing_a_filled_device_withdraws_only_the_expired_external() {
+    use rsim_ingest::ospf::routes::{OspfRoutes, fill};
+    use rsim_routing::ospf::MAX_AGE;
+
+    let original = ospf::read("nxos", &sections("nxos"));
+    let routes = |o: &DeviceOspf| OspfRoutes::of(Some(o), "default", Platform::Nxos);
+    let expire = |o: &mut DeviceOspf| {
+        let db = o
+            .databases
+            .iter_mut()
+            .find(|d| d.version == Version::V2)
+            .unwrap();
+        db.lsas
+            .values_mut()
+            .find(|l| l.lsa_type == LsaType::External)
+            .unwrap()
+            .age = Some(MAX_AGE);
+    };
+    let mut fresh = ospf::read("nxos", &sections("nxos"));
+    expire(&mut fresh);
+    let expected = routes(&fresh);
+    let reference = routes(&original);
+    assert_eq!(reference.metrics().len(), expected.metrics().len() + 1);
+    fill(&[(&original, Platform::Nxos)]);
+    let mut copy = original.clone();
+    assert!(OspfRoutes::shared(&routes(&copy), &routes(&original)));
+    expire(&mut copy);
+    assert_eq!(routes(&copy).metrics(), expected.metrics());
+    assert_eq!(routes(&original).metrics(), reference.metrics());
+    fill(&[(&copy, Platform::Nxos)]);
+    copy.databases = original.databases.clone();
+    assert_eq!(routes(&copy).metrics(), reference.metrics());
+    copy.outcomes.get_mut(&Version::V2).unwrap().outcome = Outcome::Failed;
+    assert!(routes(&copy).metrics().iter().all(|(p, _)| !p.is_ipv4()));
+}
+
+#[test]
+fn observed_checksums_preserve_platform_encoding_and_missingness() {
+    for vendor in VENDORS {
+        let sections = sections(vendor);
+        let d = ospf::read(vendor, &sections);
+        for version in [Version::V2, Version::V3] {
+            let db = d.of(version, "default").next().unwrap();
+            let lsa = db
+                .lsas
+                .values()
+                .find(|l| l.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(
+                lsa.checksum,
+                (vendor != "nxos").then_some(0x1a2b),
+                "{vendor} {version:?}"
+            );
+            assert_eq!(lsa.seq, Some(0x8000_0001));
+            assert!(!lsa.generated);
+        }
+    }
+    for key in ["checksum", "cksum", "lsa_cksum"] {
+        let inputs = edited(
+            "nxos",
+            "ospf_lsdb_external",
+            "\"age\": \"100\"",
+            &format!("\"age\": \"100\", \"{key}\": \"0xfe17\""),
+        );
+        let d = ospf::read("nxos", &inputs);
+        let db = d.of(Version::V2, "default").next().unwrap();
+        assert_eq!(
+            db.lsas
+                .values()
+                .find(|l| l.lsa_type == LsaType::External)
+                .unwrap()
+                .checksum,
+            Some(0xfe17)
+        );
+    }
+}

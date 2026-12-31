@@ -15,6 +15,9 @@ fn lsa(lsa_type: LsaType, area: Option<&str>, lsid: &str, adv: &str, body: Body,
         lsid: ip(lsid),
         adv_router: ip(adv),
         seq: Some(0x8000_0000 + line),
+        checksum: Some(0x1a2b),
+        generated: false,
+        virtual_link_endpoint: false,
         age: Some(line),
         body,
         span: SourceSpan::new("r1/ospf", line, line),
@@ -1086,4 +1089,28 @@ fn a_prefix_gap_of_a_router_lsa_does_not_reach_a_summary_lsa_of_its_prefix() {
         vec![("192.0.2.0/24 from 198.51.100.1", Category::Differ)]
     );
     assert_eq!(rows[0].fields, vec!["metric"]);
+}
+
+#[test]
+fn equally_recent_conflicting_bodies_do_not_certify_the_first_row() {
+    let a = external(LsaType::External, None, "203.0.113.0/24", R1, 10, 1, None);
+    let mut b = a.clone();
+    b.span = SourceSpan::line("observed", 40);
+    if let Body::External { metric, .. } = &mut b.body {
+        *metric = 20;
+    }
+    let built = db(Version::V2, vec![a.clone()]);
+    for rows in [vec![a.clone(), b.clone()], vec![b, a]] {
+        let comparison = compare_databases(&built, &db(Version::V2, rows));
+        assert_eq!(comparison.len(), 1);
+        assert_eq!(comparison[0].category, Category::NotComputed);
+        assert_eq!(comparison[0].collected_spans.len(), 2);
+        assert!(
+            comparison[0]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("conflicting")
+        );
+    }
 }

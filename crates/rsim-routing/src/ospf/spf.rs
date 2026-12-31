@@ -2331,6 +2331,124 @@ fn context<'a>(db: &'a Database, router_id: RouterId, profile: &OspfProfile) -> 
 /// the router gives no route and a gap. The gaps of the calculation include
 /// the gaps of the database.
 pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    let conflicts: Vec<_> = db.conflicts().collect();
+    if conflicts.is_empty() {
+        return compute_selected(db, router_id, profile);
+    }
+    let mut resolved = db.clone();
+    resolved.alternatives.clear();
+    let mut positions = vec![0; conflicts.len()];
+    let mut first = None;
+    let mut routes = BTreeMap::<Prefix, Vec<Option<Route>>>::new();
+    loop {
+        for ((key, choices), pos) in conflicts.iter().zip(&positions) {
+            resolved.select(*key, choices[*pos].clone());
+        }
+        let mut calc = compute_selected(&resolved, router_id, profile);
+        for prefix in routes.keys().copied().collect::<Vec<_>>() {
+            if calc.route(prefix).is_none() {
+                let found = routes.get_mut(&prefix).unwrap();
+                if !found.contains(&None) {
+                    found.push(None);
+                }
+            }
+        }
+        for r in std::mem::take(&mut calc.routes) {
+            let found = routes.entry(r.prefix).or_insert_with(|| {
+                if first.is_some() {
+                    vec![None]
+                } else {
+                    Vec::new()
+                }
+            });
+            let one = Some(r);
+            if !found.contains(&one) {
+                found.push(one);
+            }
+        }
+        let base = first.get_or_insert_with(|| calc.clone());
+        base.router_costs
+            .retain(|k, c| calc.router_costs.get(k) == Some(c));
+        base.external_advertisers
+            .retain(|k, c| calc.external_advertisers.get(k) == Some(c));
+        base.notes.extend(calc.notes);
+        let mut more = false;
+        for (pos, (_, choices)) in positions.iter_mut().zip(&conflicts) {
+            *pos += 1;
+            if *pos < choices.len() {
+                more = true;
+                break;
+            }
+            *pos = 0;
+        }
+        if !more {
+            break;
+        }
+    }
+    let mut calc = first.unwrap();
+    let mut evidence = Vec::new();
+    for (_, choices) in conflicts {
+        let detail = choices[0].describe(db.version);
+        let spans = choices
+            .iter()
+            .map(|l| l.span.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        calc.notes.push(Note::new(
+            "conflicting-lsa",
+            detail,
+            format!("conflicting instances at {spans}"),
+        ));
+        evidence.extend(choices.iter().map(|l| l.span.clone()));
+    }
+    calc.notes.sort();
+    calc.notes.dedup();
+    for outcomes in routes.into_values() {
+        calc.routes
+            .push(reconcile(outcomes, "conflicting LSA instances", &evidence));
+    }
+    calc
+}
+
+/// Project forwarding separately from the attributes used to rank and
+/// redistribute the route. Two alternative winners are never ECMP peers.
+fn reconcile(mut outcomes: Vec<Option<Route>>, reason: &str, evidence: &[SourceSpan]) -> Route {
+    if outcomes.len() == 1 {
+        return outcomes.pop().unwrap().unwrap();
+    }
+    let mut route = outcomes.iter().flatten().next().unwrap().clone();
+    let mut spans = BTreeSet::new();
+    for other in &outcomes {
+        let Some(r) = other else {
+            route.unknown = Some(format!("{reason} could withdraw {}", route.prefix));
+            continue;
+        };
+        spans.extend(r.spans.iter().cloned());
+        if r.advertising_router != route.advertising_router {
+            route.advertising_router = None;
+        }
+        if r.tag != route.tag {
+            route.tag = None;
+        }
+        if r.unknown != route.unknown
+            || r.next_hops != route.next_hops
+            || r.selection != route.selection
+        {
+            route.unknown = Some(format!("{reason} give different paths to {}", route.prefix));
+        }
+    }
+    if route.unknown.is_some() {
+        route.next_hops.clear();
+        route.advertising_router = None;
+        route.selection = None;
+    }
+    spans.extend(evidence.iter().cloned());
+    route.spans = spans.into_iter().collect();
+    route.alternatives = outcomes;
+    route
+}
+
+fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
     let cx = context(db, router_id, profile);
     let mut out = Out::default();
     let root = router_id;
@@ -2473,6 +2591,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             )
         });
         calc.routes.push(Route {
+            alternatives: Vec::new(),
             prefix,
             path_type: e.path_type,
             metric: e.cost,
@@ -2571,6 +2690,9 @@ mod tests {
             lsid: v4(rid),
             adv_router: v4(rid),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::Router { links },
             span: SourceSpan::line("lsdb", 1),
@@ -2714,6 +2836,9 @@ mod tests {
             lsid: v4("203.0.113.0"),
             adv_router: v4(adv),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: ext_pfx,
@@ -2818,6 +2943,9 @@ mod tests {
                 lsid: v4("192.0.2.128"),
                 adv_router: v4(r2),
                 seq: None,
+                checksum: None,
+                generated: true,
+                virtual_link_endpoint: false,
                 age: None,
                 body: Body::External {
                     prefix: ext_pfx,
@@ -2996,6 +3124,9 @@ mod tests {
             lsid: v4(dr),
             adv_router: v4(attached[0]),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::Network {
                 mask: Some(v4("255.255.255.0")),

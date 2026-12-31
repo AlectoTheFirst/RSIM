@@ -3,13 +3,15 @@
 //! link-state database. Each section is optional: a device with no OSPF
 //! refuses the command, and the section is absent.
 //!
-//! The age, the sequence number and the checksum of an LSA, the timers and
-//! the counters are volatile, so a refresh of an LSA gives no new snapshot.
+//! Publish instance headers and expiry. Suppress clock movement that
+//! preserves the relative ages of instances of one key.
 //! The OSPFv2 commands are the commands of the HST collector. The OSPFv3
 //! commands follow the command names of each vendor. No command is
 //! confirmed on a device.
 
-use rsim_store::{Class, Format};
+use std::collections::BTreeMap;
+
+use rsim_store::{Class, Format, Hash, Keys};
 use serde_json::Value;
 
 use crate::bgp::Part;
@@ -63,8 +65,8 @@ macro_rules! cisco {
     };
 }
 
-/// The age, the sequence number and the checksum of each LSA.
-const CISCO_LSDB: &[&str] = cisco!["LS age:", "LS Seq Number:", "Checksum:"];
+/// The change hash below also includes the effective ages.
+const CISCO_LSDB: &[&str] = cisco!["LS age:"];
 /// The SPF runs, the counts, the checksum sums and the elapsed times of
 /// the process. An elapsed time is `00:00:22`, `1d02h`, `1w6d`, `1y2w` or
 /// `5h12m`.
@@ -96,26 +98,11 @@ const CISCO_INTERFACES: &[&str] = cisco![
 /// The dead times and the up times of the neighbours.
 const CISCO_NEIGHBORS: &[&str] = cisco!["~#:#:#", "~#d#h", "~#w#d", "~#y#w", "~#h#m", "~#ms"];
 
-/// The age, the sequence number and the checksum of each NX-OS LSA, below
-/// an area row and right below the context row, with each key that HST
-/// reads for them.
 const NXOS_LSDB: &[&str] = &[
     "/*/*/*/*/*/*/*/*/*/age",
     "/*/*/*/*/*/*/*/*/*/lsa_age",
-    "/*/*/*/*/*/*/*/*/*/seqno",
-    "/*/*/*/*/*/*/*/*/*/seq",
-    "/*/*/*/*/*/*/*/*/*/seq_no",
-    "/*/*/*/*/*/*/*/*/*/seqnum",
-    "/*/*/*/*/*/*/*/*/*/*cksum*",
-    "/*/*/*/*/*/*/*/*/*/*checksum*",
     "/*/*/*/*/*/*/age",
     "/*/*/*/*/*/*/lsa_age",
-    "/*/*/*/*/*/*/seqno",
-    "/*/*/*/*/*/*/seq",
-    "/*/*/*/*/*/*/seq_no",
-    "/*/*/*/*/*/*/seqnum",
-    "/*/*/*/*/*/*/*cksum*",
-    "/*/*/*/*/*/*/*checksum*",
 ];
 /// The times and the counters of the NX-OS process, interface and
 /// neighbour rows, and of the area rows of the process.
@@ -144,16 +131,7 @@ macro_rules! frr_v2 {
     };
 }
 
-/// The age, the sequence number and the checksum of each FRR OSPFv2 LSA in
-/// the answer of each VRF.
-const FRR_V2_LSDB: &[&str] = frr_v2![
-    "*/areas/*/*/lsaAge",
-    "*/areas/*/*/lsaSeqNumber",
-    "*/areas/*/*/checksum",
-    "asExternalLinkStates/*/lsaAge",
-    "asExternalLinkStates/*/lsaSeqNumber",
-    "asExternalLinkStates/*/checksum",
-];
+const FRR_V2_LSDB: &[&str] = frr_v2!["*/areas/*/*/lsaAge", "asExternalLinkStates/*/lsaAge"];
 /// The timers and the counters of the FRR OSPFv2 process, interfaces and
 /// neighbours of each VRF.
 const FRR_V2_STATE: &[&str] = frr_v2![
@@ -174,14 +152,7 @@ const FRR_V2_STATE: &[&str] = frr_v2![
     "neighbors/*/*/*Count*",
     "neighbors/*/*/upTime*",
 ];
-/// The age, the sequence number, the checksum and the duration of each FRR
-/// OSPFv3 LSA in its scope list.
-const FRR_V3_LSDB: &[&str] = &[
-    "/*/*/lsa/*/age",
-    "/*/*/lsa/*/lsSequenceNumber",
-    "/*/*/lsa/*/checksum",
-    "/*/*/lsa/*/duration",
-];
+const FRR_V3_LSDB: &[&str] = &["/*/*/lsa/*/age", "/*/*/lsa/*/duration"];
 /// The timers and the counters of the FRR OSPFv3 process, interfaces and
 /// neighbours.
 const FRR_V3_STATE: &[&str] = &[
@@ -220,6 +191,115 @@ fn spec(
 
 fn is_lsdb(name: &str) -> bool {
     name.contains("_lsdb_")
+}
+
+/// Retain the difference between live ages for every pair of records
+/// that could describe the same instance. A common tick cannot change a
+/// comparison. Expiry is independent of every other record.
+#[derive(Default)]
+struct Ages {
+    rows: Vec<((String, String), Option<u32>)>,
+}
+
+impl Ages {
+    fn json(&mut self, value: &Value) {
+        match value {
+            Value::Object(map) => {
+                let first = |keys: &[&str]| keys.iter().find_map(|k| map.get(*k));
+                if let Some(adv) = first(&[
+                    "advrouter",
+                    "adv_router",
+                    "adv_rtr",
+                    "advrtr",
+                    "advertisedRouter",
+                    "advertisingRouter",
+                ]) {
+                    let id = first(&["lsid", "id", "link_id", "ls_id", "lsId", "linkStateId"]);
+                    let age = first(&["age", "lsa_age", "lsaAge"]).and_then(|v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), str::to_owned)
+                            .parse()
+                            .ok()
+                    });
+                    self.rows.push((
+                        (
+                            adv.to_string(),
+                            id.map(Value::to_string).unwrap_or_default(),
+                        ),
+                        age,
+                    ));
+                }
+                for v in map.values() {
+                    self.json(v);
+                }
+            }
+            Value::Array(values) => {
+                for v in values {
+                    self.json(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, bytes: &[u8]) {
+        for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
+            if let Some(value) = line.strip_prefix("LS age:") {
+                let age = value
+                    .split(|c: char| !c.is_ascii_digit())
+                    .find(|s| !s.is_empty())
+                    .and_then(|s| s.parse().ok());
+                self.rows.push((Default::default(), age));
+            } else if let Some(((adv, id), _)) = self.rows.last_mut() {
+                let word = |s: &str| s.split_whitespace().next().unwrap_or_default().to_owned();
+                if let Some(value) = line.strip_prefix("Link State ID:") {
+                    *id = word(value);
+                }
+                if let Some(value) = line.strip_prefix("Advertising Router:") {
+                    *adv = word(value);
+                }
+            }
+        }
+    }
+
+    fn hash(&self, keys: &Keys, body: Hash) -> Hash {
+        let mut youngest = BTreeMap::<_, u32>::new();
+        for (key, age) in &self.rows {
+            if let Some(age) = age {
+                youngest
+                    .entry(key)
+                    .and_modify(|v| *v = (*v).min(*age))
+                    .or_insert(*age);
+            }
+        }
+        let mut identity = format!("ospf:instances-v1:{body}").into_bytes();
+        for (key, age) in &self.rows {
+            let code = match age {
+                None => u32::MAX,
+                Some(3600..) => 3600,
+                Some(v) => v - youngest[key],
+            };
+            identity.extend_from_slice(&code.to_le_bytes());
+        }
+        keys.hash(&identity)
+    }
+}
+
+pub(crate) fn instance_hash(
+    keys: &Keys,
+    spec: &SectionSpec,
+    bytes: &[u8],
+    body: Hash,
+) -> Result<Hash, String> {
+    if !is_lsdb(spec.name) || !is_ospf(spec.name) {
+        return Ok(body);
+    }
+    let mut ages = Ages::default();
+    match spec.format {
+        Format::Json => ages.json(&serde_json::from_slice(bytes).map_err(|e| e.to_string())?),
+        Format::Text => ages.text(bytes),
+    }
+    Ok(ages.hash(keys, body))
 }
 
 /// The OSPF sections of an NX-OS switch: JSON for all VRFs.

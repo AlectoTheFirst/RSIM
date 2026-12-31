@@ -9469,6 +9469,9 @@ mod layer_tests {
             lsid: prefix.split('/').next().unwrap().parse().unwrap(),
             adv_router: adv.parse().unwrap(),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: prefix.parse().unwrap(),
@@ -10115,6 +10118,9 @@ mod layer_tests {
             lsid: rid,
             adv_router: rid,
             seq: Some(0x8000_0001),
+            checksum: Some(0x1a2b),
+            generated: false,
+            virtual_link_endpoint: false,
             age: Some(10),
             body: Body::Router {
                 links: vec![RouterLink {

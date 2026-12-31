@@ -165,9 +165,15 @@ fn swap(vendor: &str, section: &str, pairs: &[(&str, &str)]) -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ios_xe_stores_each_lsa_type_and_an_lsa_refresh_makes_no_snapshot() {
+async fn ios_xe_publishes_instance_changes_and_suppresses_live_clock_ticks() {
     let mut e = env(Vendor::Iosxe, "iosxe");
     let first = e.c.run_cycle().await.unwrap().snapshot.unwrap();
+    let section = "ospf_lsdb_external";
+    let ticks = swap("iosxe", section, &[(r#"LS age: 100"#, r#"LS age: 110"#)]);
+    set(&e.t, Vendor::Iosxe, section, &ticks);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+    assert_eq!(latest(&e).manifest.cycle, first);
     for n in rsim_collect::ospf::V2
         .iter()
         .chain(rsim_collect::ospf::V3.iter())
@@ -201,11 +207,14 @@ async fn ios_xe_stores_each_lsa_type_and_an_lsa_refresh_makes_no_snapshot() {
     );
     tokio::time::advance(Duration::from_secs(60)).await;
     let r = e.c.run_cycle().await.unwrap();
-    assert_eq!(r.snapshot, None, "{r:?}");
-    assert_eq!(latest(&e).manifest.cycle, first);
+    assert!(r.snapshot.is_some(), "{r:?}");
+    assert_ne!(latest(&e).manifest.cycle, first);
 
-    let router =
-        fixture("iosxe", "ospf_lsdb_router").replacen("TOS 0 Metrics: 10", "TOS 0 Metrics: 30", 1);
+    let router = swap("iosxe", "ospf_lsdb_router", &refresh).replacen(
+        "TOS 0 Metrics: 10",
+        "TOS 0 Metrics: 30",
+        1,
+    );
     set(&e.t, Vendor::Iosxe, "ospf_lsdb_router", &router);
     tokio::time::advance(Duration::from_secs(60)).await;
     let r = e.c.run_cycle().await.unwrap();
@@ -243,9 +252,15 @@ async fn a_refused_command_fails_and_a_missing_feature_is_not_captured() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nx_os_json_ages_and_sequence_numbers_make_no_snapshot() {
+async fn nx_os_publishes_sequence_numbers_and_suppresses_live_clock_ticks() {
     let mut e = env(Vendor::Nxos, "nxos");
     let first = e.c.run_cycle().await.unwrap().snapshot.unwrap();
+    let section = "ospf_lsdb_external";
+    let ticks = swap("nxos", section, &[(r#""age": "100""#, r#""age": "110""#)]);
+    set(&e.t, Vendor::Nxos, section, &ticks);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+    assert_eq!(latest(&e).manifest.cycle, first);
     let d = read(&e, "nxos");
     assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
     assert_eq!(d.outcomes[&Version::V3].outcome, Outcome::Complete);
@@ -267,8 +282,8 @@ async fn nx_os_json_ages_and_sequence_numbers_make_no_snapshot() {
     }
     tokio::time::advance(Duration::from_secs(60)).await;
     let r = e.c.run_cycle().await.unwrap();
-    assert_eq!(r.snapshot, None, "{r:?}");
-    assert_eq!(latest(&e).manifest.cycle, first);
+    assert!(r.snapshot.is_some(), "{r:?}");
+    assert_ne!(latest(&e).manifest.cycle, first);
 }
 
 #[tokio::test(start_paused = true)]
@@ -293,9 +308,15 @@ async fn vyos_combines_the_vrfs_of_the_config_and_reads_ospfv3() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn vyos_ages_and_sequence_numbers_make_no_snapshot() {
+async fn vyos_publishes_instance_changes_and_suppresses_live_clock_ticks() {
     let mut e = env(Vendor::Vyos, "vyos");
     let first = e.c.run_cycle().await.unwrap().snapshot.unwrap();
+    let section = "ospf_lsdb_external";
+    let ticks = swap("vyos", section, &[(r#""lsaAge": 100"#, r#""lsaAge": 110"#)]);
+    set(&e.t, Vendor::Vyos, section, &ticks);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+    assert_eq!(latest(&e).manifest.cycle, first);
     for n in rsim_collect::ospf::V2 {
         if n.contains("_lsdb_") {
             let t = swap(
@@ -332,8 +353,8 @@ async fn vyos_ages_and_sequence_numbers_make_no_snapshot() {
     }
     tokio::time::advance(Duration::from_secs(60)).await;
     let r = e.c.run_cycle().await.unwrap();
-    assert_eq!(r.snapshot, None, "{r:?}");
-    assert_eq!(latest(&e).manifest.cycle, first);
+    assert!(r.snapshot.is_some(), "{r:?}");
+    assert_ne!(latest(&e).manifest.cycle, first);
 }
 
 /// The change hash of a text as the answer of an OSPF section.
@@ -431,7 +452,16 @@ fn frr_timers_and_lsa_ages_of_a_named_vrf_do_not_change_the_hash() {
             metric,
         )
     };
-    assert_eq!(refresh("\"metric\": 10"), first);
+    assert_eq!(
+        lsa(
+            "\"lsaAge\": 1799",
+            "\"lsaSeqNumber\": \"80000001\"",
+            "\"checksum\": \"1a2b\"",
+            "\"metric\": 10"
+        ),
+        first
+    );
+    assert_ne!(refresh("\"metric\": 10"), first);
     assert_ne!(refresh("\"metric\": 30"), first);
 
     let spf = |msecs: &str| {
@@ -463,4 +493,79 @@ fn frr_timers_and_lsa_ages_of_a_named_vrf_do_not_change_the_hash() {
         neighbor("\"deadTimeMsecs\": 31000", "\"nbrState\": \"Init/-\""),
         full
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_collection_publishes_external_expiry_and_recovery() {
+    let mut e = env(Vendor::Iosxe, "iosxe");
+    let section = "ospf_lsdb_external";
+    for age in [100, 3600, 100] {
+        let text = fixture("iosxe", section).replace("LS age: 100", &format!("LS age: {age}"));
+        set(&e.t, Vendor::Iosxe, section, &text);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(
+            e.c.run_cycle().await.unwrap().snapshot.is_some(),
+            "age {age}"
+        );
+        let d = read(&e, "iosxe");
+        let db = d.of(Version::V2, "default").next().unwrap();
+        let routes = rsim_routing::ospf::compute(
+            db,
+            db.router_id.unwrap(),
+            &rsim_routing::ospf::OspfProfile::of(rsim_routing::Platform::Iosxe),
+        );
+        let target = routes.route("203.0.113.64/26".parse().unwrap());
+        assert_eq!(target.is_some(), age != 3600);
+        if let Some(target) = target {
+            assert_eq!(target.next_hops[0].gateway.to_string(), "192.0.2.2");
+        }
+        assert_eq!(
+            routes
+                .route("203.0.113.0/26".parse().unwrap())
+                .unwrap()
+                .next_hops[0]
+                .gateway
+                .to_string(),
+            "192.0.2.10"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checksum_change_replaces_the_winner_without_rewriting_the_other_sections() {
+    use rsim_routing::{
+        Platform,
+        ospf::{OspfProfile, compute},
+    };
+    let mut e = env(Vendor::Iosxe, "iosxe");
+    let section = "ospf_lsdb_external";
+    let original = fixture("iosxe", section);
+    let mut first = None;
+    for (sum, expected_cost) in [("0001", 40), ("ffff", 50), ("0001", 40)] {
+        let other = original
+            .replace("0x1A2B", &format!("0x{sum}"))
+            .replace("Metric: 20", "Metric: 30");
+        set(
+            &e.t,
+            Vendor::Iosxe,
+            section,
+            &format!("{original}\n{other}"),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        let snap = latest(&e);
+        let control = snap.devices["r1"]
+            .sections
+            .iter()
+            .find(|s| s.name == "ospf_lsdb_router")
+            .unwrap();
+        assert_eq!(*first.get_or_insert(control.blob), control.blob);
+        let d = read(&e, "iosxe");
+        let db = d.of(Version::V2, "default").next().unwrap();
+        let routes = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let target = routes.route("203.0.113.64/26".parse().unwrap()).unwrap();
+        assert_eq!(target.known_metric(), Some(expected_cost));
+        assert_eq!(target.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert!(target.spans.iter().any(|s| s.file.contains(section)));
+    }
 }

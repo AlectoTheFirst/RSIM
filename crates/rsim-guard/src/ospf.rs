@@ -72,6 +72,7 @@ type Fields = Vec<(&'static str, BTreeSet<String>)>;
 /// in a fixed order, and the spans of the LSAs.
 #[derive(Default)]
 struct Entry {
+    conflict: bool,
     fields: Fields,
     spans: Vec<SourceSpan>,
     /// The advertising router and the prefix of each LSA.
@@ -456,6 +457,28 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        for (_, choices) in self.db.conflicts() {
+            for lsa in &choices {
+                if lsa.expired() {
+                    continue;
+                }
+                let (key, fields) = self.entry(lsa);
+                let k = (
+                    lsa.area.is_none(),
+                    lsa.area.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                    lsa.lsa_type,
+                    key,
+                );
+                let e = out.entry(k).or_default();
+                if e.fields.is_empty() {
+                    e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
+                }
+                e.conflict = true;
+                e.spans.extend(choices.iter().map(|l| l.span.clone()));
+                e.spans.sort();
+                e.spans.dedup();
+            }
+        }
         out
     }
 }
@@ -647,6 +670,11 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
             let c = theirs.get(k);
             let mut reason = None;
             let (category, fields) = match (b, c) {
+                (Some(Entry { conflict: true, .. }), _)
+                | (_, Some(Entry { conflict: true, .. })) => {
+                    reason = Some("conflicting LSA instances".to_string());
+                    (Category::NotComputed, Vec::new())
+                }
                 (Some(b), Some(c)) => {
                     let fields: Vec<&'static str> = b
                         .fields

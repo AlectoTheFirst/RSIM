@@ -123,6 +123,20 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
     r.adv = first(lsa, &["advrouter", "adv_router", "adv_rtr", "advrtr"]);
     r.seq = first(lsa, &["seqno", "seq", "seq_no", "seqnum"]);
     r.age = first(lsa, &["age", "lsa_age"]);
+    r.checksum = first(
+        lsa,
+        &["checksum", "cksum", "lsa_checksum", "lsa_cksum", "chksum"],
+    )
+    .map(|s| {
+        if s.bytes().any(|b| b.is_ascii_alphabetic())
+            && !s.starts_with("0x")
+            && !s.starts_with("0X")
+        {
+            format!("0x{s}")
+        } else {
+            s
+        }
+    });
     r.links = rows(lsa, "link").into_iter().map(nx_link).collect();
     r.attached = match lsa.get("attached_rtr").map(|a| &a.body) {
         Some(Body::Array(items)) => items
@@ -426,6 +440,13 @@ fn frr_lsa(
                 }
             });
             r.age = first(lsa, &["lsaAge", "age"]);
+            r.checksum = first(lsa, &["checksum", "lsaChecksum"]).map(|s| {
+                if s.starts_with("0x") || s.starts_with("0X") {
+                    s
+                } else {
+                    format!("0x{s}")
+                }
+            });
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
             r.metric_type = first(lsa, &["metricType"]);
@@ -442,6 +463,7 @@ fn frr_lsa(
             r.lsid = first(lsa, &["linkStateId"]);
             r.adv = first(lsa, &["advertisingRouter"]);
             r.seq = first(lsa, &["lsSequenceNumber"]);
+            r.checksum = first(lsa, &["checksum", "lsChecksum"]);
             r.age = first(lsa, &["age"]);
             r.metric = first(lsa, &["metric"]);
             r.metric_type =

@@ -344,6 +344,14 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
         r.lsid = first(v);
     } else if let Some(v) = field(t, "Advertising Router:") {
         r.adv = first(v);
+    } else if let Some(v) = field(t, "Checksum:").or_else(|| field(t, "LS Checksum:")) {
+        r.checksum = first(v).map(|s| {
+            if s.starts_with("0x") || s.starts_with("0X") {
+                s
+            } else {
+                format!("0x{s}")
+            }
+        });
     } else if let Some(v) = field(t, "LS Seq Number:") {
         r.seq = first(v).map(|s| {
             if s.starts_with("0x") || s.starts_with("0X") {

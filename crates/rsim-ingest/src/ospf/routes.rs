@@ -627,6 +627,9 @@ impl OspfRoutes {
                         let r = &calcs[*i].routes[*j];
                         match &r.unknown {
                             Some(why) => Err(why.clone()),
+                            None if r.known_type().is_none() => {
+                                Err(format!("OSPF route types differ for {prefix}"))
+                            }
                             None => {
                                 let nssa = r.lsa_type == Some(LsaType::NssaExternal);
                                 let route_type = match (r.path_type, nssa) {
@@ -683,8 +686,8 @@ impl OspfRoutes {
                     [(i, j)] => {
                         let r = &calcs[*i].routes[*j];
                         let c = Candidate::new(*prefix, distance, route(r, hop, interface_of));
-                        if r.unknown.is_none() {
-                            c.with_metric(r.metric)
+                        if let Some(metric) = r.known_metric() {
+                            c.with_metric(metric)
                         } else {
                             c
                         }
@@ -767,7 +770,7 @@ impl OspfRoutes {
             return None;
         };
         let route = &self.0.by_version.get(&version)?.as_ref().ok()?[*calc].routes[*index];
-        route.unknown.is_none().then_some(route.metric)
+        route.known_metric()
     }
 
     /// The metric of each computed route of each version that is computed,
@@ -782,7 +785,9 @@ impl OspfRoutes {
                         let r = &calcs[*i].routes[*j];
                         match &r.unknown {
                             Some(why) => Err(why.clone()),
-                            None => Ok(r.metric),
+                            None => r
+                                .known_metric()
+                                .ok_or_else(|| format!("OSPF metrics differ for {prefix}")),
                         }
                     }
                     _ => Err("more than one OSPF process gives the route".to_string()),
@@ -894,6 +899,14 @@ impl OspfRoutes {
                 let found: Vec<_> = calcs.iter().filter_map(|c| c.route(prefix)).collect();
                 if let Some(why) = found.iter().find_map(|r| r.unknown.as_ref()) {
                     return rsim_guard::Class::NotComputed(why.clone());
+                }
+                if found
+                    .iter()
+                    .any(|r| r.known_metric().is_none() || r.known_type().is_none())
+                {
+                    return rsim_guard::Class::NotComputed(format!(
+                        "OSPF route attributes differ for {prefix}"
+                    ));
                 }
                 if !found.is_empty() {
                     return rsim_guard::Class::Compared;

@@ -223,6 +223,8 @@ fn classify_sections<'a, E>(
                 }
                 let h = change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
                     .map_err(|e| format!("the reply is not valid: {e}"))?;
+                #[cfg(feature = "ssh")]
+                let h = crate::ospf::instance_hash(keys, spec, b, h)?;
                 // Recheck affected captures even if the device returns the same bytes.
                 #[cfg(feature = "vyos")]
                 let versioned = capture.device.vendor == crate::Vendor::Vyos

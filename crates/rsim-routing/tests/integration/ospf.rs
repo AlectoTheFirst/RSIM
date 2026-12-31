@@ -40,6 +40,9 @@ fn lsa(lsa_type: LsaType, lsid: &str, adv: &str, area: Option<&str>, body: Body)
         lsid: ip(lsid),
         adv_router: ip(adv),
         seq: Some(0x8000_0001),
+        checksum: Some(0x1a2b),
+        generated: false,
+        virtual_link_endpoint: false,
         age: Some(100),
         body,
         span: SourceSpan::line("lsdb", 1),
@@ -1395,7 +1398,7 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
     let none_seq = make(None, Some(10));
     assert!(wrapped.fresher(&initial));
     assert!(!initial.fresher(&wrapped));
-    assert!(initial.fresher(&none_seq));
+    assert!(!initial.fresher(&none_seq));
     assert!(!none_seq.fresher(&initial));
 
     let max_age = make(Some(0x8000_0005), Some(MAX_AGE));
@@ -1403,7 +1406,7 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
     let older = make(Some(0x8000_0005), Some(20));
     assert!(max_age.fresher(&fresh));
     assert!(!fresh.fresher(&max_age));
-    assert!(fresh.fresher(&older));
+    assert!(!fresh.fresher(&older));
     assert!(!older.fresher(&fresh));
 }
 
@@ -1446,6 +1449,9 @@ fn external_ecmp_deduplicates_per_forwarding_address_without_clobbering_other_ho
             adv_router: ip(adv),
             area: None,
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: pfx("203.0.113.0/26"),
@@ -1491,6 +1497,9 @@ fn external_tie_ranks_type7_p_bit_over_type5_over_type7_without_p_bit() {
         lsid: ip("203.0.113.0"),
         adv_router: ip(adv),
         seq: None,
+        checksum: None,
+        generated: true,
+        virtual_link_endpoint: false,
         age: None,
         body: Body::External {
             prefix: pfx("203.0.113.0/26"),
@@ -1992,4 +2001,83 @@ fn a_border_router_in_a_transit_area_takes_the_better_path_of_its_summaries() {
     d.virtual_link_endpoints.clear();
     d.virtual_link_endpoints.insert((ip(AREA_1), ip(R4)));
     assert_eq!(gateways(&run(&d, R1, Platform::Nxos), net), ["192.0.2.2"]);
+}
+
+#[test]
+fn the_younger_lsa_does_not_win_within_max_age_diff() {
+    let mut young = external("203.0.113.0/24", 10, R2, 2, None);
+    young.age = Some(10);
+    for difference in [10, 899, 900, 901] {
+        let mut old = young.clone();
+        old.age = Some(10 + difference);
+        assert_eq!(
+            young.fresher(&old),
+            difference > 900,
+            "difference {difference}"
+        );
+        assert!(!old.fresher(&young));
+    }
+}
+
+#[test]
+fn checksum_precedes_expiry_and_an_unknown_header_does_not_break_a_tie() {
+    let dst = "203.0.113.0/26";
+    let mut withdrawn = external(dst, 10, R2, 2, None);
+    withdrawn.age = Some(MAX_AGE);
+    withdrawn.checksum = Some(0x7fff);
+    let mut live = withdrawn.clone();
+    live.age = Some(10);
+    live.checksum = Some(0x8000);
+    live.span = SourceSpan::line("live", 8);
+    assert!(live.fresher(&withdrawn));
+    for reverse in [false, true] {
+        let mut d = db(single_area());
+        for lsa in if reverse {
+            [live.clone(), withdrawn.clone()]
+        } else {
+            [withdrawn.clone(), live.clone()]
+        } {
+            d.insert(lsa);
+        }
+        let c = run(&d, R1, Platform::Nxos);
+        assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+        let mut unknown = withdrawn.clone();
+        unknown.checksum = None;
+        assert_eq!(unknown.recency(&live), None);
+        d.insert(unknown);
+        let c = run(&d, R1, Platform::Nxos);
+        let result = route(&c, dst);
+        assert!(result.unknown.as_ref().unwrap().contains("withdraw"));
+        assert!(result.next_hops.is_empty());
+        assert_eq!(result.alternatives.len(), 2);
+        assert_eq!(result.spans.len(), 2);
+        assert!(route(&c, "198.51.100.128/26").unknown.is_none());
+        let mut restored = live.clone();
+        restored.seq = Some(0x8000_0002);
+        d.insert(restored);
+        assert_eq!(d.conflicts().count(), 0);
+        assert_eq!(gateways(&run(&d, R1, Platform::Nxos), dst), ["192.0.2.2"]);
+    }
+}
+
+#[test]
+fn same_instance_with_conflicting_costs_preserves_the_next_hop() {
+    let dst = "203.0.113.0/26";
+    let mut d = db(single_area());
+    d.insert(external(dst, 10, R2, 2, None));
+    d.insert(external(dst, 20, R2, 2, None));
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, dst);
+    assert!(r.unknown.is_none());
+    assert_eq!(r.known_metric(), None);
+    assert_eq!(r.known_type(), Some(PathType::External2));
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+    assert_eq!(
+        r.alternatives
+            .iter()
+            .flatten()
+            .map(|r| r.metric)
+            .collect::<Vec<_>>(),
+        [10, 20]
+    );
 }
