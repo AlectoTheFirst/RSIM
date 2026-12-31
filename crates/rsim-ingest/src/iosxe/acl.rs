@@ -12,7 +12,7 @@ use crate::estate::{EvidenceProblem, Validation};
 use crate::nxos::{
     self,
     config::{Ace, Acl},
-    lower::{L, icmp_type, ipv4, protocol_number},
+    lower::{L, icmp_type, ipv4, protocol_number, tcp_flag_alternatives},
     names::Names,
 };
 use crate::source::SourceFile;
@@ -179,6 +179,26 @@ fn icmp(value: &(String, Option<String>)) -> Option<(u8, Option<u8>)> {
     ))
 }
 
+fn same_flags(a: &Ace, b: &Ace) -> bool {
+    if a.established == b.established && a.tcp_flags == b.tcp_flags {
+        return true;
+    }
+    // A mix of established and explicit flags has no supported equivalence.
+    if [a, b]
+        .iter()
+        .any(|e| e.established && !e.tcp_flags.is_empty())
+    {
+        return false;
+    }
+    let alternatives = |e| {
+        let mut v = tcp_flag_alternatives(e);
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    alternatives(a) == alternatives(b)
+}
+
 fn differences(l: &L, cfg: &Ace, obs: &Ace) -> Vec<&'static str> {
     let mut fields = Vec::new();
     let mut compare = |different, field| {
@@ -217,10 +237,7 @@ fn differences(l: &L, cfg: &Ace, obs: &Ace) -> Vec<&'static str> {
         };
         compare(a != b && ranges(a) != ranges(b), field);
     }
-    compare(
-        cfg.established != obs.established || cfg.tcp_flags != obs.tcp_flags,
-        "TCP flags",
-    );
+    compare(!same_flags(cfg, obs), "TCP flags");
     compare(cfg.fragments != obs.fragments, "fragments");
     compare(cfg.dscp != obs.dscp, "DSCP");
     compare(

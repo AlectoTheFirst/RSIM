@@ -2104,6 +2104,23 @@ fn port(p: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("port {p}"))
 }
 
+/// The Cisco IOS Security Command Reference, permit (IP), defines
+/// established as ACK or RST. Keep both alternatives in the same entry.
+pub(crate) fn tcp_flag_alternatives(e: &super::config::Ace) -> Vec<rsim_core::FlagsCond> {
+    use rsim_core::FlagsCond::Bits;
+    let mut flags = e.tcp_flags.clone();
+    if e.established {
+        flags.extend([
+            Bits {
+                mask: 16,
+                value: 16,
+            },
+            Bits { mask: 4, value: 4 },
+        ]);
+    }
+    flags
+}
+
 /// A match of all IPv4 packets.
 pub(crate) fn ipv4() -> MatchFields {
     MatchFields {
@@ -2364,21 +2381,10 @@ impl L<'_> {
                 None => problems.push("ICMP type".into()),
             }
         }
-        let mut flags = e.tcp_flags.clone();
-        if e.established {
-            if !flags.is_empty() {
-                unsupported = Some("established with other TCP flags");
-            }
-            // An established packet has ACK or RST set (Cisco IOS XE 17,
-            // Creating an IP Access List and Applying It to an Interface).
-            flags.extend([
-                FlagsCond::Bits {
-                    mask: 16,
-                    value: 16,
-                },
-                FlagsCond::Bits { mask: 4, value: 4 },
-            ]);
+        if e.established && !e.tcp_flags.is_empty() {
+            unsupported = Some("established with other TCP flags");
         }
+        let mut flags = tcp_flag_alternatives(e);
         if flags.is_empty() {
             flags.push(FlagsCond::Any);
         }

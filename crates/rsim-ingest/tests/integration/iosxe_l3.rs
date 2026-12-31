@@ -3652,6 +3652,67 @@ fn an_observed_ipv4_filter_is_checked_on_the_packet_before_translation() {
 }
 
 #[test]
+fn observed_tcp_flags_ignore_alternative_order_and_distinguish_match_all() {
+    let source = include_str!("../fixtures/iosxe/acls.txt");
+    let rule = "20 permit tcp any host 203.0.113.20 eq 443";
+    let config = config_with(rule, &format!("{rule} ack rst"));
+    for (flags, differs) in [
+        ("rst ack", false),
+        ("match-any +rst +ack", false),
+        ("established", false),
+        ("match-all +rst +ack", true),
+        ("ack rst", false),
+    ] {
+        let observed = source.replace(rule, &format!("{rule} {flags} (3 matches)"));
+        let estate = assemble(vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: with_section("acls", &observed),
+        }]);
+        let issues: Vec<_> = estate
+            .validation
+            .iter()
+            .filter(|v| v.object == "WAN2-IN")
+            .collect();
+        assert_eq!(issues.len(), usize::from(differs), "{flags}: {issues:?}");
+        if differs {
+            let item = issues[0];
+            assert!(matches!(&item.problem,
+                rsim_ingest::estate::EvidenceProblem::Acl { rule: Some(20), fields, .. }
+                if fields == &["TCP flags"]));
+            assert!(item.spans.contains(&SourceSpan::line("edge1/config", 282)));
+            assert!(item.spans.contains(&SourceSpan::line("edge1/acls", 24)));
+        }
+        let twin = estate.builder.build().unwrap();
+        for bits in [2, 4, 16, 20] {
+            let h = header("198.51.100.77", 40000, "203.0.113.20", 443).with_tcp_flags(bits);
+            let q = Query::path(&twin, &h)
+                .with_ingress("edge1", "GigabitEthernet0/0/4")
+                .without_reply();
+            let answer = Executor::new(&twin).run(&q).unwrap();
+            let mut seen = Vec::new();
+            answer.visit_steps(|s| {
+                if let Some(check) = &s.reason.acl {
+                    seen.push((check.configured, check.observed));
+                }
+            });
+            if differs && matches!(bits, 4 | 16) {
+                assert_eq!(seen, [("permit", "deny")]);
+            } else {
+                assert!(seen.is_empty(), "{flags} {bits} {seen:?}");
+            }
+            if bits == 2 {
+                assert!(has(&only(&answer).1, "WAN2-IN default action"));
+            } else {
+                assert!(has(&only(&answer).1, "rule WAN2-IN/20"));
+            }
+        }
+    }
+}
+
+#[test]
 fn observed_acl_order_duplicates_gaps_and_bindings_are_independent() {
     use rsim_ingest::estate::EvidenceProblem;
     let original = include_str!("../fixtures/iosxe/acls.txt");
