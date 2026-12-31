@@ -29,3 +29,6 @@ mod route;
 mod ssh;
 #[cfg(feature = "velocloud")]
 mod velocloud;
+
+#[cfg(any(feature = "equinix", feature = "infrahub", feature = "pve"))]
+mod refresh;

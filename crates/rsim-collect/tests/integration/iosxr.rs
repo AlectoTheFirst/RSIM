@@ -211,3 +211,67 @@ async fn the_time_lines_make_no_snapshot_and_a_config_change_makes_one() {
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_read_loss_retains_the_pin_but_only_a_complete_empty_read_proves_absence() {
+    use rsim_ingest::iosxr::ipv6::routes;
+    let mut e = env();
+    let good = fixture("rib_ipv6.txt");
+    let cmd = command(RIB_IPV6);
+    set(&e.t, RIB_IPV6, &good);
+    let read = |s: &Snapshot| s.devices["x1"].section(RIB_IPV6).unwrap().clone();
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+    let pinned = latest(&e);
+    let baseline = read(&pinned);
+    assert_eq!(baseline.status, SectionStatus::Fresh);
+    let ipv4 = pinned.devices["x1"].section("rib").unwrap().blob;
+    for (reply, expected) in [
+        (Err(TransportError::Timeout), None),
+        (Ok(good.as_bytes().to_vec()), Some((true, true))),
+        (
+            Ok(b"VRF: RED\nC    2001:db8:0:2::/64 is directly connected,\n".to_vec()),
+            Some((false, false)),
+        ),
+        (
+            Ok(b"% No matching routes found\n".to_vec()),
+            Some((true, false)),
+        ),
+        (Ok(good.as_bytes().to_vec()), Some((true, true))),
+    ] {
+        e.t.clear_log();
+        e.t.reply("x1", &cmd, reply);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(e.t.log().contains(&("x1".into(), cmd.clone())));
+        let snap = latest(&e);
+        let entry = read(&snap);
+        assert_eq!(snap.devices["x1"].section("rib").unwrap().blob, ipv4);
+        let Some((complete, populated)) = expected else {
+            assert!(matches!(entry.status, SectionStatus::Old { .. }));
+            assert_eq!(
+                (entry.blob, entry.collected_at),
+                (baseline.blob, baseline.collected_at)
+            );
+            continue;
+        };
+        assert_eq!(entry.status, SectionStatus::Fresh);
+        let bytes = e.c.store().read_blob(&entry.blob.unwrap()).unwrap();
+        let data = routes(
+            std::str::from_utf8(&bytes).unwrap(),
+            "x1/rib_ipv6",
+            &Default::default(),
+        );
+        assert_eq!(data.rib.unread.is_empty(), complete);
+        assert_eq!(data.vrfs.contains("default"), complete);
+        assert_eq!(data.vrfs.contains("RED"), populated || !complete);
+        assert_eq!(!data.rib.paths.is_empty(), populated);
+        if populated {
+            assert_eq!(entry.blob, baseline.blob);
+            assert!(entry.collected_at > baseline.collected_at);
+        }
+    }
+    assert_eq!(
+        e.c.store().read_blob(&read(&pinned).blob.unwrap()).unwrap(),
+        good.as_bytes()
+    );
+}
