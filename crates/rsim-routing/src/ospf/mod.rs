@@ -286,7 +286,8 @@ impl Lsa {
 
     /// A complete copy of the same instance settles a missing E bit.
     /// Neither a different instance nor an unrelated body is evidence.
-    fn supplies_metric_type(&self, incomplete: &Lsa) -> bool {
+    /// The caller establishes the flooding domain before comparing peers.
+    pub fn supplies_metric_type(&self, incomplete: &Lsa) -> bool {
         let Body::External {
             metric_type: Some(kind @ (1 | 2)),
             ..

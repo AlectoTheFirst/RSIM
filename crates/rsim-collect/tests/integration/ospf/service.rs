@@ -300,13 +300,10 @@ fn check_guard(model: &Loaded, kind: Option<u8>, conflict: bool, reports: usize)
     assert_eq!(sources.len(), reports, "{row:?}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_published_external_and_its_guard_preserve_the_request_and_return_owner() {
-    let root = tempfile::tempdir().unwrap();
-    let data = root.path().join("data");
+fn network(data: &std::path::Path) -> (Arc<FakeTransport>, Collector) {
     let store = Store::open(
         data.join("store"),
-        rsim_test_support::fixture_store::keys(&data),
+        rsim_test_support::fixture_store::keys(data),
     )
     .unwrap();
     let transport = Arc::new(FakeTransport::default());
@@ -316,7 +313,7 @@ async fn the_published_external_and_its_guard_preserve_the_request_and_return_ow
         address: "192.0.2.11".into(),
         ..device(Vendor::Iosxe)
     };
-    let mut collector = Collector::new(
+    let collector = Collector::new(
         store,
         Box::new(vec![device(Vendor::Iosxe), second]),
         Schedule {
@@ -330,6 +327,14 @@ async fn the_published_external_and_its_guard_preserve_the_request_and_return_ow
     .with_source(Arc::new(rsim_collect::iosxe::IosxeSource::new(
         transport.clone(),
     )));
+    (transport, collector)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_published_external_and_its_guard_preserve_the_request_and_return_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = network(&data);
     let original = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
     let partial = original.replace("Metric Type: 1", "Metric Type: unread");
     let complete = original.replace("LS age: 100", "LS age: 1000");
@@ -418,5 +423,98 @@ async fn the_published_external_and_its_guard_preserve_the_request_and_return_ow
         let first = load_store_at(data.to_str().unwrap(), initial, &[]).unwrap();
         check_guard(&first, Some(1), false, 2);
         packet(&first, "203.0.113.65", true);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_same_instance_on_a_reciprocal_full_peer_supplies_a_missing_e_bit() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = network(&data);
+    advertise(&transport, Some(1));
+    let local = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
+    let peer = local.replace(
+        "Router with ID (198.51.100.1)",
+        "Router with ID (198.51.100.2)",
+    );
+    reply(
+        &transport,
+        1,
+        EXTERNAL,
+        &local.replace("Metric Type: 1", "Metric Type: unread"),
+    );
+    let mut local_blob = None;
+    let mut first = None;
+    for (state, checksum, expected) in [
+        ("FULL", "1A2B", Some(30)),
+        ("FULL", "1A2C", None),
+        ("FULL", "1A2B", Some(30)),
+        ("INIT", "1A2B", None),
+        ("FULL", "1A2B", Some(30)),
+    ] {
+        reply(
+            &transport,
+            2,
+            "ospf_neighbors",
+            &format!(
+                "Neighbor ID     Pri   State           Dead Time   Address         Interface
+198.51.100.1      0   {state}/  -        00:00:35    192.0.2.1       GigabitEthernet1
+"
+            ),
+        );
+        reply(&transport, 2, EXTERNAL, &peer.replace("1A2B", checksum));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        first.get_or_insert(cycle);
+        let snap = collector.store().latest().unwrap().unwrap();
+        let blob = snap.devices["r1"].section(EXTERNAL).unwrap().blob.unwrap();
+        assert_eq!(*local_blob.get_or_insert(blob), blob);
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap()).unwrap();
+        assert_eq!(route.known_metric(), expected, "{state} {checksum}");
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert!(
+            route
+                .spans
+                .iter()
+                .any(|s| s.file.starts_with("r1/ospf_lsdb_external@"))
+        );
+        assert_eq!(
+            route
+                .spans
+                .iter()
+                .any(|s| s.file.starts_with("r2/ospf_lsdb_external@")),
+            expected.is_some()
+        );
+
+        // With Full adjacency the configured external and the RIB
+        // independently prove the same forwarding and reply. A different
+        // peer instance cannot certify agreement on the metric type.
+        if state == "FULL" {
+            let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+            let row = model.ospf_guard["r1"]
+                .iter()
+                .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+                .unwrap();
+            assert_eq!(
+                row.category.name(),
+                if expected.is_some() {
+                    "match"
+                } else {
+                    "not_computed"
+                }
+            );
+            assert_eq!(row.collected_spans, route.spans);
+            packet(&model, "203.0.113.65", true);
+        }
+        let pinned = load_store_at(data.to_str().unwrap(), first, &[]).unwrap();
+        let row = pinned.ospf_guard["r1"]
+            .iter()
+            .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+            .unwrap();
+        assert_eq!(row.category.name(), "match");
+        assert_eq!(row.collected_spans.len(), 2);
     }
 }

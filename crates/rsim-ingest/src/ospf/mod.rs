@@ -10,6 +10,7 @@
 //! VRF for OSPFv3. The OSPF commands and their fields are not confirmed on
 //! a device.
 
+mod companions;
 pub mod inputs;
 mod json;
 pub mod routes;
@@ -239,7 +240,7 @@ pub fn of_snapshot(
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceOspf>, StoreError> {
     let sections = inputs(store, snap)?;
-    Ok(snap
+    let mut devices = snap
         .devices
         .iter()
         .filter(|(_, m)| !self::sections(&m.vendor).is_empty())
@@ -247,7 +248,9 @@ pub fn of_snapshot(
             let none = OspfSections::new();
             (d.clone(), read(&m.vendor, sections.get(d).unwrap_or(&none)))
         })
-        .collect())
+        .collect();
+    companions::corroborate(&mut devices);
+    Ok(devices)
 }
 
 fn short(h: &Hash) -> String {
