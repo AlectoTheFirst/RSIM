@@ -1298,6 +1298,43 @@ fn a_disabled_network_is_in_no_bridge_domain() {
 }
 
 #[test]
+fn legacy_failed_site_replies_cannot_place_stations_even_when_the_payload_is_populated() {
+    for (status, current) in [("ok", true), ("error", false), ("ok", true)] {
+        let estate = estate_with(
+            |name, bytes| {
+                if name != "clients" {
+                    return bytes;
+                }
+                let mut reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                reply["meta"]["rc"] = serde_json::Value::from(status);
+                serde_json::to_vec(&reply).unwrap()
+            },
+            Vec::new(),
+        );
+        let twin = estate.builder.build().unwrap();
+        let rows: Vec<_> = twin
+            .attachments()
+            .iter()
+            .filter(|a| a.address == ip("192.0.2.70"))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            usize::from(current),
+            "controller status {status}"
+        );
+        if current {
+            assert_eq!(rows[0].device.as_str(), "ap1");
+        } else {
+            assert!(
+                estate.notes["site1"]
+                    .iter()
+                    .any(|n| n.contains("site1/clients") && n.contains("invalid UniFi response"))
+            );
+        }
+    }
+}
+
+#[test]
 fn a_client_of_a_guest_wlan_is_unknown() {
     let e = estate_replacing(
         "wlans",

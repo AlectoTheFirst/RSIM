@@ -425,7 +425,7 @@ impl Controllers<'_> {
                         Ok(v) => {
                             if !unifi::site::has_items(&v) {
                                 self.e.notes.entry(device.clone()).or_default().push(format!(
-                            "{file}: unexpected JSON shape (expected array or data array)"
+                            "{file}: invalid UniFi response (expected a successful list)"
                         ));
                             }
                             v

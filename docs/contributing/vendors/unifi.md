@@ -4,7 +4,7 @@ Follow the [ingestion rules](../components/ingestion.md). Check the [collector s
 
 The [lowerer](../../../crates/rsim-ingest/src/unifi/lower.rs) builds switches and access points (APs) for each site. Keep source spans on every function. Use the device row when no more specific row applies. Keep device identities consistent with [device facts](../../../crates/rsim-ingest/src/facts.rs). When labels collide, use the site and full chassis MAC.
 
-Check every site response before treating its data as a current list. An error envelope can contain an empty array. Keep the last valid rows marked old until the controller returns a successful response. Only use current rows when assigning stations to access points and WLANs.
+Check every site response before treating its data as a current list. An error envelope can contain an empty array. Keep the last valid rows marked old until the controller returns a successful response. Check the response status again when loading an older snapshot, even if its manifest marks the section fresh. Only use current rows when assigning stations to access points and WLANs.
 
 ## Port membership
 

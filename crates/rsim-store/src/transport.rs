@@ -5,6 +5,25 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Rows from a successful UniFi controller response. A failed request can
+/// still carry a populated data array. Older snapshots may contain such
+/// replies even if their manifest marked the section fresh.
+pub fn unifi_rows(reply: &Value) -> Option<&[Value]> {
+    if reply.get("error").is_some()
+        || reply
+            .get("meta")
+            .is_some_and(|meta| meta.get("rc").and_then(Value::as_str) != Some("ok"))
+    {
+        return None;
+    }
+    reply
+        .get("data")
+        .unwrap_or(reply)
+        .as_array()
+        .map(Vec::as_slice)
+}
 
 pub const WIREGUARD: &str = "wireguard";
 pub const WIREGUARD_STATS: &str = "wireguard_stats";

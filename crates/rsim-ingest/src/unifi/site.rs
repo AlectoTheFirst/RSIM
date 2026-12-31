@@ -251,26 +251,15 @@ impl Site {
     }
 }
 
-/// True if `v` is a JSON array or an object with a `data` array.
+/// A successful read can report an empty table.
 pub fn has_items(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => m.get("data").is_some_and(Value::is_array),
-        Value::Array(_) => true,
-        _ => false,
-    }
+    rsim_store::transport::unifi_rows(v).is_some()
 }
 
-/// The items of a section: the `data` array of the reply, or the reply if
-/// it is an array.
+/// Return only usable controller replies, including in older snapshots.
+/// Call `has_items` to distinguish an empty list from a failed response.
 pub fn items(v: &Value) -> &[Value] {
-    match v {
-        Value::Object(m) => m
-            .get("data")
-            .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice),
-        Value::Array(a) => a,
-        _ => &[],
-    }
+    rsim_store::transport::unifi_rows(v).unwrap_or_default()
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {

@@ -76,18 +76,7 @@ pub fn classify(
 fn validate_unifi_section(section: &str, bytes: &[u8]) -> Result<(), String> {
     let invalid = || format!("invalid UniFi response for {section}");
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if value.get("error").is_some()
-        || value
-            .get("meta")
-            .is_some_and(|meta| meta.get("rc").and_then(|rc| rc.as_str()) != Some("ok"))
-    {
-        return Err(invalid());
-    }
-    let rows = value
-        .get("data")
-        .unwrap_or(&value)
-        .as_array()
-        .ok_or_else(invalid)?;
+    let rows = rsim_store::transport::unifi_rows(&value).ok_or_else(invalid)?;
     if rows.iter().all(serde_json::Value::is_object) {
         Ok(())
     } else {
