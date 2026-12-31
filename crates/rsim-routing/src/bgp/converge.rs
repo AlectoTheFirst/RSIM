@@ -4780,7 +4780,7 @@ mod tests {
                                 local_of: &local_of,
                                 assign: &assign,
                                 silent: &silent,
-                                memo: RefCell::new(vec![Memo::Todo; 3]),
+                                memo: &RefCell::new(vec![Memo::Todo; 3]),
                             };
                             for i in order {
                                 if assign[i].is_some() {

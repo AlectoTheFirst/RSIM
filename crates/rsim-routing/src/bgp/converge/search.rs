@@ -26,6 +26,56 @@ pub(super) enum Memo {
     Done(Result<Rc<BestPath>, Fail>),
 }
 
+// A single stack of assignments owns all entries. Each level only fills
+// previously empty slots. A successful derivation has read its chosen
+// source and every prerequisite, so it remains valid until that level
+// returns. A verified choice also needs all competing offers to be known.
+struct BranchMemo {
+    entries: RefCell<Vec<Memo>>,
+    derived_at: Vec<u8>,
+    verified_at: Vec<u8>,
+}
+
+impl BranchMemo {
+    const UNSET: u8 = u8::MAX;
+
+    fn new(count: usize) -> Self {
+        Self {
+            entries: RefCell::new(vec![Memo::Todo; count]),
+            derived_at: vec![Self::UNSET; count],
+            verified_at: vec![Self::UNSET; count],
+        }
+    }
+
+    // Before filling one slot, preserve only successful reads. An assignment
+    // can make a missing read succeed or change the first failure of a cycle.
+    fn extend(&mut self, level: u8, reuse: bool) {
+        for (i, entry) in self.entries.get_mut().iter_mut().enumerate() {
+            if reuse && matches!(entry, Memo::Done(Ok(_))) {
+                if self.derived_at[i] == Self::UNSET {
+                    self.derived_at[i] = level;
+                }
+            } else {
+                *entry = Memo::Todo;
+            }
+        }
+    }
+
+    // Discard every child-specific path and proof before its sibling runs.
+    // Unmarked entries were read during the last scan at this level.
+    fn leave(&mut self, level: u8) {
+        for (i, entry) in self.entries.get_mut().iter_mut().enumerate() {
+            if self.derived_at[i] >= level {
+                *entry = Memo::Todo;
+                self.derived_at[i] = Self::UNSET;
+            }
+            if self.verified_at[i] >= level {
+                self.verified_at[i] = Self::UNSET;
+            }
+        }
+    }
+}
+
 /// Fixed paths belong to the immutable component. A derived path is shared
 /// only within an assignment and retains all its evidence.
 enum PathView<'a> {
@@ -60,7 +110,7 @@ pub(super) struct Derive<'s, 'g, 'n, 'a> {
     /// The links and leaks into a variable that give no path for each
     /// possible value of their source variable.
     pub(super) silent: &'s BTreeSet<(usize, Source)>,
-    pub(super) memo: RefCell<Vec<Memo>>,
+    pub(super) memo: &'s RefCell<Vec<Memo>>,
 }
 
 impl Derive<'_, '_, '_, '_> {
@@ -223,7 +273,12 @@ impl Derive<'_, '_, '_, '_> {
     /// returns `Ok(true)` if all dependencies are known and `v` is stable,
     /// `Ok(false)` if `v` is provably unstable under ANY completion of the
     /// unassigned variables, or `Err(Fail::Missing)` if still undecided.
+    #[cfg(test)]
     pub(super) fn partial_stable(&self, v: usize, transitive: bool) -> Result<bool, Fail> {
+        self.check(v, transitive, &mut false)
+    }
+
+    fn check(&self, v: usize, transitive: bool, complete: &mut bool) -> Result<bool, Fail> {
         #[cfg(feature = "bgp-metrics")]
         super::search_metrics::record(|m| m.stability_checks += 1);
         let cur = match self.view(v) {
@@ -241,6 +296,7 @@ impl Derive<'_, '_, '_, '_> {
         };
         let skip = |s: Source| self.silent.contains(&(v, s));
         if let Some(cands) = self.g.candidates_with(v, &get, &skip) {
+            *complete = true;
             let a = self.assign[self.local_of[&v]].expect("an assigned variable");
             return Ok(match (self.g.choose(v, &cands), a) {
                 (Choice::None, Assign::Empty) => true,
@@ -769,16 +825,26 @@ pub(super) fn bounded_search(
     limit: usize,
     budget: &mut WitnessBudget,
 ) -> Searched {
-    // The reference discards every derivation on a forced assignment.
+    // The reference repeats all derivations and checks after every assignment.
     // Compare the entire ordered result and both budgets on all test inputs.
     #[cfg(test)]
     let mut baseline = budget.clone();
+    #[cfg(test)]
+    let before = g.observed_used.get();
+    #[cfg(test)]
+    let ties = g.observed_ties.clone();
     *g.transfers.borrow_mut() = Some(Transfers::new(budget.bytes));
     let result = solve::<true>(g, sub, fixed, dom, limit, budget);
     g.transfers.borrow_mut().take();
     #[cfg(test)]
     {
+        let observed = g.observed_used.replace(before);
+        for (old, used) in ties.iter().zip(&g.observed_ties) {
+            old.swap(used);
+        }
         let expected = solve::<false>(g, sub, fixed, dom, limit, &mut baseline);
+        assert_eq!(observed, g.observed_used.get());
+        assert_eq!(ties, g.observed_ties);
         assert_eq!(result, expected);
         assert_eq!(
             (budget.visits, budget.bytes),
@@ -788,7 +854,7 @@ pub(super) fn bounded_search(
     result
 }
 
-fn solve<const REUSE: bool>(
+pub(super) fn solve<const REUSE: bool>(
     g: &Group<'_, '_>,
     sub: &[usize],
     fixed: &[Option<BestPath>],
@@ -885,6 +951,7 @@ fn solve<const REUSE: bool>(
     let sub_to_free: Vec<usize> = sub.iter().map(|v| local_of[v]).collect();
     struct Walk<'w, 'g, 'n, 'a> {
         reuse: bool,
+        memo: BranchMemo,
         resource: Option<&'static str>,
         budget: &'w mut WitnessBudget,
         g: &'g Group<'n, 'a>,
@@ -963,13 +1030,18 @@ fn solve<const REUSE: bool>(
                 return;
             }
             self.steps += 1;
+            let level = depth as u8; // The depth limit is 128.
+            self.scan(assigned_count, assign, level);
+            self.memo.leave(level);
+        }
+
+        fn scan(&mut self, assigned_count: usize, assign: &mut Vec<Option<Assign>>, level: u8) {
             let g = self.g;
             let k = self.free.len();
             // Unit-propagate variables whose dependencies are all resolved and
             // have <= 1 valid option, recording pushed indices to undo on return.
             let mut trail: Vec<usize> = Vec::new();
             let mut count = assigned_count;
-            let mut memo = vec![Memo::Todo; k];
             loop {
                 rsim_core::work::tick();
                 let Some(left) = self.budget.visits.checked_sub(k) else {
@@ -983,7 +1055,7 @@ fn solve<const REUSE: bool>(
                     local_of: self.local_of,
                     assign: &assign[..],
                     silent: self.silent,
-                    memo: RefCell::new(memo),
+                    memo: &self.memo.entries,
                 };
                 let mut complete = true;
                 for (li, &u) in self.free.iter().enumerate() {
@@ -991,8 +1063,21 @@ fn solve<const REUSE: bool>(
                         complete = false;
                         continue;
                     }
-                    match d.partial_stable(u, self.transitive[li]) {
-                        Ok(true) => {}
+                    if self.memo.verified_at[li] != BranchMemo::UNSET {
+                        #[cfg(feature = "bgp-metrics")]
+                        super::search_metrics::record(|m| m.stability_reuses += 1);
+                        continue;
+                    }
+                    let mut settled = false;
+                    match d.check(u, self.transitive[li], &mut settled) {
+                        Ok(true) => {
+                            // A partial check can also accept an unknown.
+                            // Only a complete offer set proves stability
+                            // under every extension of this assignment.
+                            if self.reuse && settled {
+                                self.memo.verified_at[li] = level;
+                            }
+                        }
                         Ok(false) => {
                             for li in trail {
                                 assign[li] = None;
@@ -1076,32 +1161,23 @@ fn solve<const REUSE: bool>(
                         best_pick = Some((li, opts));
                     }
                 }
-                memo = d.memo.into_inner();
                 if conflict {
                     for idx in trail {
                         assign[idx] = None;
                     }
                     return;
                 }
+                self.memo.extend(level, self.reuse);
                 if let Some((li, opt)) = unit {
-                    // A successful derivation read only assigned sources and
-                    // suppressors. A forced choice fills one previously empty
-                    // slot. Revisit failed reads and start each branch fresh.
-                    for entry in &mut memo {
-                        if !self.reuse || !matches!(entry, Memo::Done(Ok(_))) {
-                            *entry = Memo::Todo;
-                        }
-                    }
                     assign[li] = Some(opt);
                     trail.push(li);
                     count += 1;
                     continue;
                 }
-                drop(memo);
                 if let Some((pick_li, opts)) = best_pick {
                     for opt in opts {
                         assign[pick_li] = Some(opt);
-                        self.walk(count + 1, assign, depth + 1);
+                        self.walk(count + 1, assign, usize::from(level) + 1);
                         if self.limited || self.resource.is_some() {
                             break;
                         }
@@ -1117,6 +1193,7 @@ fn solve<const REUSE: bool>(
     }
     let mut w = Walk {
         reuse: REUSE,
+        memo: BranchMemo::new(k),
         resource: None,
         budget,
         g,

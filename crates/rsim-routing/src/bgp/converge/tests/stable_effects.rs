@@ -359,3 +359,115 @@ fn equal_routes_of_each_outcome_stay_known() {
     }
     assert!(checked > 0);
 }
+
+/// Each of three connected speakers has two equally good external exits.
+/// Relaying one over the line adds an AS, so the two direct exits win at
+/// every router. All eight choices are legal and their next hops differ.
+/// Once r2 picks a seed, deciding r3 cannot change any input read by r1.
+#[test]
+fn branch_extensions_reuse_only_settled_inputs_of_the_connected_line() {
+    use crate::bgp::propagate::NetworkRoute;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Reads(AtomicUsize);
+    impl IgpView for Reads {
+        fn resolve(&self, d: &str, vrf: &str, address: IpAddr) -> Resolution {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            FlatIgp.resolve(d, vrf, address)
+        }
+        fn network_route(&self, d: &str, vrf: &str, prefix: Prefix) -> NetworkRoute {
+            FlatIgp.network_route(d, vrf, prefix)
+        }
+    }
+
+    let mut input = chain(&[]);
+    let prefix = "203.0.113.0/24";
+    let key = RouteKey::unicast(prefix.parse().unwrap());
+    let exits = tie(&[(prefix, ip4(192, 0, 2, 1))]).seeds;
+    let mut expected = BTreeSet::from([Vec::<IpAddr>::new()]);
+    for (i, p) in input.processes.iter_mut().enumerate() {
+        let mut next = BTreeSet::new();
+        for (mut seed, last) in exits.iter().cloned().zip([1, 5]) {
+            let neighbor = ip4(198, 51, 100, i as u8 * 10 + last);
+            p.neighbors
+                .insert(neighbor, Neighbor::new(neighbor, Asn(64500)));
+            seed.device = p.device.clone();
+            seed.neighbor = neighbor;
+            seed.path.peer.address = Some(neighbor);
+            seed.path.next_hop = Some(neighbor);
+            seed.path.spans = vec![SourceSpan::new(&p.device, last.into(), last.into())];
+            input.seeds.push(seed);
+            for prior in &expected {
+                let mut tuple = prior.clone();
+                tuple.push(neighbor);
+                next.insert(tuple);
+            }
+        }
+        expected = next;
+    }
+    assert_eq!(expected.len(), 8);
+    let reads = Reads(AtomicUsize::new(0));
+    let net = Net::new(&input, &reads).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([key]));
+    let dom = domains(&g, &readers_graph(&g));
+    let fixed = [None, None, None];
+    let sub: Vec<_> = (0..3)
+        .map(|p| {
+            g.vars
+                .iter()
+                .position(|&(i, _)| g.net.procs[i].device == input.processes[p].device)
+                .unwrap()
+        })
+        .collect();
+    for (limit, visits, bytes) in [
+        (1, UNIT_SCAN_LIMIT, DOMAIN_BYTES),
+        (SEARCH_STEP_LIMIT, 2, DOMAIN_BYTES),
+        (SEARCH_STEP_LIMIT, UNIT_SCAN_LIMIT, 0),
+        (SEARCH_STEP_LIMIT, UNIT_SCAN_LIMIT, DOMAIN_BYTES),
+    ] {
+        let run = |reuse| {
+            let mut budget = WitnessBudget { visits, bytes };
+            g.observed_used.set(false);
+            reads.0.store(0, Ordering::Relaxed);
+            let result = if reuse {
+                solve::<true>(&g, &sub, &fixed, &dom, limit, &mut budget)
+            } else {
+                solve::<false>(&g, &sub, &fixed, &dom, limit, &mut budget)
+            };
+            let remaining = (budget.visits, budget.bytes, g.observed_used.get());
+            ((result, remaining), reads.0.load(Ordering::Relaxed))
+        };
+        let (reference, before) = run(false);
+        let (candidate, after) = run(true);
+        assert_eq!(candidate, reference);
+        let outcome = candidate.0;
+        if limit == 1 || visits == 2 || bytes == 0 {
+            assert!(outcome.limited || outcome.resource.is_some());
+            assert!(outcome.distinct.is_empty());
+            continue;
+        }
+        assert!(!outcome.limited && outcome.resource.is_none());
+        let actual: BTreeSet<Vec<IpAddr>> = outcome
+            .distinct
+            .iter()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|pick| {
+                        let BestPath::Path(path) = pick else {
+                            panic!("expected direct exit")
+                        };
+                        assert!(!path.spans.is_empty());
+                        path.next_hop.unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(outcome.distinct.len(), 8);
+        assert!(
+            after < before,
+            "next-hop reads before {before}, after {after}"
+        );
+    }
+}
