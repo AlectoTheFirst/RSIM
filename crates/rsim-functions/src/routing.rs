@@ -214,6 +214,14 @@ impl RouteLookup {
     pub fn heap_bytes(&self) -> usize {
         self.tables.values().map(Fib::heap_bytes).sum()
     }
+
+    /// Retention charge including indexes that a later lookup can build.
+    pub fn cache_bytes(&self) -> usize {
+        self.tables
+            .values()
+            .map(Fib::cache_bytes)
+            .fold(0, usize::saturating_add)
+    }
 }
 
 impl NetFunction for RouteLookup {

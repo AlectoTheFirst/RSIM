@@ -28,6 +28,8 @@ Impact and blast radius use `load_layered_on`. Sweeps use `load_for_sweep` and b
 
 Once the snapshot weight is known, check the minimum model budget before waiting for a build permit. Include a pinned comparison even when another caller supplied the completed model. Reserve the actual work under the preparation lock and keep snapshot reads available after a refusal.
 
+The route weight includes room for a summary of each trie node and a compact comparison index when the computed table has extra prefixes. Building either index on a query leaves the model weight unchanged. Use `heap_bytes` to measure the allocated route storage.
+
 ## Add a table or change a join
 
 Define the key, column types and semantics in the [table catalogue](../../../crates/rsim-contract/src/table.rs). Build each [table](../../../crates/rsim-cli/src/tables.rs) on first use in a twin. Preserve key order in the [Arrow dictionary columns](../../../crates/rsim-cli/src/frame.rs). Filter distinct values, use the row number to break sort ties and materialise JSON only for returned rows. Compare indexed selections, pages and exports with the [reference implementation on JSON rows](../../../crates/rsim-cli/src/frame/tests.rs).

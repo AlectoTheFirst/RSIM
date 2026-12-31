@@ -358,6 +358,7 @@ impl Fib {
                     index.insert(p, false);
                 }
             }
+            index.shrink_to_fit();
             index
         });
         input
@@ -573,12 +574,36 @@ impl Fib {
 
     /// The bytes that the table holds, for the memory benchmark.
     pub fn heap_bytes(&self) -> usize {
-        self.trie.heap_bytes()
-            + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
+        self.route_bytes()
             + self
                 .guard_index
                 .get()
                 .map_or(0, TriePrefixTable::heap_bytes)
+            + self
+                .summary
+                .get()
+                .map_or(0, |s| s.capacity() * std::mem::size_of::<Summary>())
+    }
+
+    /// Reading a table may allocate both indexes. Charge them before the
+    /// first read so that a query cannot change the cost of a later edit.
+    pub(crate) fn cache_bytes(&self) -> usize {
+        let guards = if self.computed_only.is_empty() {
+            0
+        } else {
+            self.trie
+                .compact_index_bytes::<bool>(self.computed_only.len())
+        };
+        self.route_bytes().saturating_add(guards).saturating_add(
+            self.trie
+                .node_count()
+                .saturating_mul(std::mem::size_of::<Summary>()),
+        )
+    }
+
+    fn route_bytes(&self) -> usize {
+        self.trie.heap_bytes()
+            + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.groups.capacity() * std::mem::size_of::<NextHopGroup>()
             + self
@@ -1208,6 +1233,33 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].sample, vec![deep]);
         assert_eq!(groups[0].guards, vec![RibGuardFlag::MatchesCollected]);
+    }
+
+    #[test]
+    fn lazy_route_indexes_preserve_the_cache_charge() {
+        let mut fib = Fib::new();
+        fib.insert("0.0.0.0/0".parse().unwrap(), route("default"));
+        fib.insert("192.0.2.0/26".parse().unwrap(), route("specific"));
+        let whole = set("192.0.2.0/24");
+        let initial = fib.cache_bytes();
+        assert!(fib.computed_difference(&whole).is_none());
+        fib.set_computed_only(["192.0.2.0/25".parse().unwrap()].into_iter());
+        let charge = fib.cache_bytes();
+        assert!(charge > initial);
+        assert!(fib.summary.get().is_none() && fib.guard_index.get().is_none());
+        let cold = fib.heap_bytes();
+        let expected = whole.in_prefix(AddrField::Dst, &"192.0.2.64/26".parse().unwrap());
+        assert_eq!(fib.computed_difference(&whole), Some(expected));
+        assert!(fib.heap_bytes() > cold);
+        assert_eq!(fib.cache_bytes(), charge);
+        let indexed = fib.heap_bytes();
+        fib.summary();
+        assert!(fib.heap_bytes() > indexed);
+        assert!(fib.heap_bytes() <= charge);
+        assert_eq!(fib.cache_bytes(), charge);
+        fib.set_computed_only(std::iter::empty());
+        assert_eq!(fib.cache_bytes(), initial);
+        assert!(fib.computed_difference(&whole).is_none());
     }
 
     #[test]

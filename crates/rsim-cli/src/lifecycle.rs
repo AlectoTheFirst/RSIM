@@ -2287,6 +2287,49 @@ mod capacity_tests {
     }
 
     #[test]
+    fn a_route_comparison_preserves_exact_fit_admission() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle_with_config(
+            &dir,
+            Some(("r1", "ip route 198.18.0.0/15 Null0\n")),
+        );
+        let folder = dir.display().to_string();
+        let weight = commands::load_store(&folder).unwrap().cache_bytes();
+        let models = Models::with_store_budget(folder, 6 * weight).reload_store();
+        let base = models.for_changes(STORE).unwrap();
+        assert!(
+            base.guard["r1"]
+                .iter()
+                .any(|row| row.prefix.to_string() == "198.18.0.0/15"
+                    && row.category == rsim_guard::Category::OnlyComputed)
+        );
+        let request = serde_json::json!({
+            "topology": STORE,
+            "ingress": "r1/Ethernet1/3",
+            "source.ip": "203.0.113.1",
+            "destination.ip": "203.0.113.65",
+            "network.transport": "tcp",
+            "source.port": 40000,
+            "destination.port": 443
+        });
+        let query = crate::args::query(request.as_object().unwrap(), &[]).unwrap();
+        let probe = || {
+            let answer = commands::path(&query, &base).unwrap();
+            assert_eq!(answer.answer.branches[0].verdict.kind, "deliver");
+            assert_eq!(base.cache_bytes(), weight);
+            assert_eq!(models.stats().parent_bytes, 3 * weight);
+        };
+        probe();
+        let child = models
+            .scenario(base.clone(), &["r1:Ethernet1/1".into()])
+            .unwrap();
+        assert_eq!(child.identity.layers, ["link-down r1:Ethernet1/1"]);
+        probe();
+        assert_eq!(models.stats().live_bytes, 3 * weight + child.cache_bytes());
+    }
+
+    #[test]
     fn permanent_oversize_precedes_worker_and_request_limits() {
         let (root, _) = rsim_test_support::fixture_store::temporary();
         let dir = root.path().join("triangle");

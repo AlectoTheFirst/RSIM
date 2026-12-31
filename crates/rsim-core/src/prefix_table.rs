@@ -302,6 +302,23 @@ impl<V> TriePrefixTable<V> {
             + self.values.capacity() * std::mem::size_of::<V>()
     }
 
+    /// Upper bound in bytes for a compact trie with values of type `W`,
+    /// any subset of these prefixes and up to `extra` additional prefixes.
+    /// Removing prefixes can only remove nodes. Each addition creates at
+    /// most a fork and a leaf, both in the same address family.
+    pub fn compact_index_bytes<W>(&self, extra: usize) -> usize {
+        let v4 = std::mem::size_of::<Node<u32>>();
+        let v6 = std::mem::size_of::<Node<Key6>>();
+        let entry = std::mem::size_of::<u32>().saturating_add(std::mem::size_of::<W>());
+        self.v4
+            .nodes
+            .len()
+            .saturating_mul(v4)
+            .saturating_add(self.v6.nodes.len().saturating_mul(v6))
+            .saturating_add(extra.saturating_mul(2 * v4.max(v6)))
+            .saturating_add(self.slots.len().saturating_add(extra).saturating_mul(entry))
+    }
+
     /// The values, in the order of insertion.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.values.iter_mut()
@@ -460,6 +477,28 @@ impl<V> PrefixTable<V> for TriePrefixTable<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compact_index_allows_new_branches_in_both_families() {
+        let mut table = TriePrefixTable::new();
+        let mut index = TriePrefixTable::new();
+        for prefix in ["192.0.2.1/32", "2001:db8::1/128", "2001:db8::/32"] {
+            let p = prefix.parse().unwrap();
+            table.insert(p, ());
+            index.insert(p, true);
+        }
+        index.shrink_to_fit();
+        assert_eq!(table.compact_index_bytes::<bool>(0), index.heap_bytes());
+        for (i, prefix) in ["2001:db8::2/128", "192.0.2.2/32", "2001:db8::1/128"]
+            .into_iter()
+            .enumerate()
+        {
+            index.insert(prefix.parse().unwrap(), false);
+            index.shrink_to_fit();
+            assert!(index.heap_bytes() <= table.compact_index_bytes::<bool>(i + 1));
+        }
+        assert_eq!(table.compact_index_bytes::<bool>(usize::MAX), usize::MAX);
+    }
 
     #[test]
     fn longest_match_prefers_longer() {

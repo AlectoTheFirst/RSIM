@@ -816,7 +816,7 @@ impl Loaded {
         for function in self.functions() {
             let any: &dyn std::any::Any = function.as_ref();
             if let Some(lookup) = any.downcast_ref::<rsim_functions::RouteLookup>() {
-                bytes = bytes.saturating_add(lookup.heap_bytes());
+                bytes = bytes.saturating_add(lookup.cache_bytes());
             }
         }
         for rows in self.guard.values() {
