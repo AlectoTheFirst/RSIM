@@ -673,10 +673,12 @@ impl BgpPeerFact {
 pub enum Flood {
     Down,
     Peers(BTreeSet<IpAddr>),
-    /// The VNI list is known, but some destinations lack a usable peer state.
+    /// Some destinations lack a usable address or peer state.
     PartialPeers {
         up: BTreeSet<IpAddr>,
         unresolved: BTreeMap<IpAddr, String>,
+        /// Unread addresses could refer to any other peer except one known down.
+        missing: Option<(BTreeSet<IpAddr>, String)>,
     },
     Multicast(IpAddr),
     Unknown(String),

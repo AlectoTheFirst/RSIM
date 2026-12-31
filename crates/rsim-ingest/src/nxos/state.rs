@@ -74,6 +74,21 @@ pub struct NveVni {
 /// VNI, or why the peers of the VNI are not read.
 pub type IrPeers = BTreeMap<u32, Result<Vec<(std::net::IpAddr, SourceSpan)>, String>>;
 
+/// The readable destinations and one-based peer positions with no address
+/// in a single ingress replication row. Its complete list remains an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialIr {
+    pub known: Vec<(std::net::IpAddr, SourceSpan)>,
+    pub missing: Vec<usize>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReplicationTable {
+    lists: IrPeers,
+    partial: BTreeMap<u32, PartialIr>,
+}
+
 /// The table name of the rows of `show nve vni ingress-replication | json`
 /// without the prefixes `TABLE_` and `ROW_`. No Cisco reference gives the
 /// answer, so the key is not confirmed on a device.
@@ -83,11 +98,11 @@ const IR_TABLE: &str = "nve_vni_ingr_repl";
 /// The keys `vni`, `TABLE_peer` and `repl-ip` are not confirmed on a device.
 /// A missing table key is an error, never an empty list. A VNI with more
 /// than one row has no peer list.
-fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
+fn nve_ir(bytes: &[u8], file: &str) -> Result<ReplicationTable, String> {
     let v: Value =
         serde_json::from_slice(bytes).map_err(|_| "the section nve_ir is not JSON".to_string())?;
     let rows = table_rows(&v, IR_TABLE, "nve_ir")?;
-    let mut out = IrPeers::new();
+    let mut out = ReplicationTable::default();
     let mut count: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         let vni = text(r, "vni")
@@ -95,20 +110,35 @@ fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
             .ok_or_else(|| format!("row {} of the section nve_ir has no VNI", i + 1))?;
         let span = SourceSpan::row(file, u32::try_from(i + 1).unwrap_or(u32::MAX));
         let peers = table_rows(r, "peer", "nve_ir").and_then(|ps| {
-            ps.iter()
-                .map(|p| {
-                    text(p, "repl-ip")
-                        .and_then(|a| a.parse().ok())
-                        .map(|a| (a, span.clone()))
-                        .ok_or_else(|| format!("a peer of VNI {vni} has no address"))
-                })
-                .collect()
+            let mut known = Vec::new();
+            let mut missing = Vec::new();
+            for (index, peer) in ps.iter().enumerate() {
+                if let Some(address) = text(peer, "repl-ip").and_then(|a| a.parse().ok()) {
+                    known.push((address, span.clone()));
+                } else {
+                    missing.push(index + 1);
+                }
+            }
+            if missing.is_empty() {
+                Ok(known)
+            } else {
+                out.partial.insert(
+                    vni,
+                    PartialIr {
+                        known,
+                        missing,
+                        span,
+                    },
+                );
+                Err(format!("a peer of VNI {vni} has no address"))
+            }
         });
         *count.entry(vni).or_default() += 1;
-        out.insert(vni, peers);
+        out.lists.insert(vni, peers);
     }
     for (vni, n) in count.into_iter().filter(|(_, n)| *n > 1) {
-        out.insert(
+        out.partial.remove(&vni);
+        out.lists.insert(
             vni,
             Err(format!("VNI {vni} has {n} rows in the section nve_ir")),
         );
@@ -211,6 +241,8 @@ pub struct State {
     /// why no VNI is read, and an error of a VNI the reason why its peers
     /// are not read.
     pub nve_ir: Option<Result<IrPeers, String>>,
+    /// Surviving peers in a uniquely identified but incomplete VNI row.
+    pub partial_ir: BTreeMap<u32, PartialIr>,
     /// The multicast routes, if the section was collected. An error names a
     /// row that is not read.
     pub mroutes: Option<Result<Vec<MrouteRow>, String>>,
@@ -1037,7 +1069,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         st.nve_vnis = Some(vnis);
     }
     if let Some((bytes, file)) = sections.get("nve_ir") {
-        st.nve_ir = Some(nve_ir(bytes, file));
+        st.nve_ir = Some(nve_ir(bytes, file).map(|table| {
+            st.partial_ir = table.partial;
+            table.lists
+        }));
     }
     // The keys of the multicast route section are not confirmed on a
     // device. The source and the group come from `source-addr` and
@@ -1294,11 +1329,40 @@ mod tests {
         let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": [
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
         ]}});
-        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir")
+            .unwrap()
+            .lists;
         assert_eq!(
             ir_peers_of(&m, 10010),
             Ok(vec!["192.0.2.2".parse().unwrap()])
         );
+    }
+
+    #[test]
+    fn incomplete_replication_rows_keep_every_readable_address_and_missing_ordinal() {
+        let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": [
+            {"vni": "10010", "TABLE_peer": {"ROW_peer": [{}, {"repl-ip":"192.0.2.2"}, {"repl-ip":"bad"}]}},
+            {"vni": "10020", "TABLE_peer": {"ROW_peer": [{"repl-ip":"192.0.2.9"}]}},
+            {"vni": "10030", "TABLE_peer": {"ROW_peer": []}}
+        ]}});
+        let table = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        assert_eq!(table.partial.len(), 1);
+        let row = &table.partial[&10010];
+        assert_eq!(row.span, SourceSpan::row("s1/nve_ir", 1));
+        assert_eq!(row.missing, [1, 3]);
+        assert_eq!(
+            row.known,
+            [(
+                "192.0.2.2".parse::<std::net::IpAddr>().unwrap(),
+                row.span.clone()
+            )]
+        );
+        assert!(table.lists[&10010].is_err());
+        assert_eq!(
+            ir_peers_of(&table.lists, 10020),
+            Ok(vec!["192.0.2.9".parse().unwrap()])
+        );
+        assert_eq!(ir_peers_of(&table.lists, 10030), Ok(vec![]));
     }
 
     #[test]
@@ -1319,7 +1383,9 @@ mod tests {
     #[test]
     fn an_empty_ingress_replication_table_has_no_vni() {
         let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": []}});
-        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir")
+            .unwrap()
+            .lists;
         assert!(m.is_empty());
     }
 
@@ -1355,7 +1421,9 @@ mod tests {
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.3"}]}},
             {"vni": "10020", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.4"}]}},
         ]}});
-        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir")
+            .unwrap()
+            .lists;
         assert_eq!(
             ir_peers_of(&m, 10010),
             Err("VNI 10010 has 2 rows in the section nve_ir".to_string())

@@ -1423,6 +1423,13 @@ fn gateway_flood_needs_an_operational_vni_and_replication() {
             ),
             Some("2 active routers"),
         ),
+        (
+            "Up",
+            Some(
+                r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{"vni":"10010","TABLE_peer":{"ROW_peer":[{},{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            ),
+            Some("2 active routers"),
+        ),
         ("Down", None, None),
         ("Up", Some(""), Some("replication")),
     ] {

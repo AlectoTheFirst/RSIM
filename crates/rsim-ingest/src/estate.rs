@@ -7345,7 +7345,14 @@ impl States {
                     ("vlans", unread(&s.vlan_ports)),
                     ("nve_peers", unread(&s.nve_peers)),
                     ("nve_vnis", unread(&s.nve_vnis)),
-                    ("nve_ir", unread(&s.nve_ir)),
+                    (
+                        "nve_ir",
+                        unread(&s.nve_ir)
+                            || s.nve_ir
+                                .iter()
+                                .flatten()
+                                .any(|rows| rows.values().any(Result::is_err)),
+                    ),
                     ("mroutes", unread(&s.mroutes)),
                 ],
             );

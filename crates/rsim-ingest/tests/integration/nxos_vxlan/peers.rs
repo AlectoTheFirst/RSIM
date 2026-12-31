@@ -236,3 +236,75 @@ fn one_unresolved_peer_keeps_the_other_peers_encapsulation_and_reply() {
         check(&run(&t, SRC, DST), expected, None);
     }
 }
+
+#[test]
+fn an_unread_replication_address_keeps_the_known_copy_and_row() {
+    use VerdictKind::{Deliver, Drop, Unknown};
+    let peers = [(2, "Up"), (9, "Up"), (8, "Down")];
+    for (known, verdict) in [(2, Deliver), (9, Drop)] {
+        for reverse in [false, true] {
+            let input =
+                |lost: Option<u8>| {
+                    let mut inputs = observations(&[known, lost.unwrap_or(8)], &peers, None);
+                    let Input::Nxos { sections, .. } = &mut inputs[0] else {
+                        unreachable!()
+                    };
+                    let bytes = &mut sections.get_mut("nve_ir").unwrap().0;
+                    let mut ir: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let rows = ir["TABLE_nve_vni_ingr_repl"]["ROW_nve_vni_ingr_repl"][0]
+                    ["TABLE_peer"]["ROW_peer"].as_array_mut().unwrap();
+                    if lost.is_none() {
+                        rows[1] = json!({"source":"BGP-IMET"});
+                    }
+                    if reverse {
+                        rows.reverse();
+                    }
+                    *bytes = serde_json::to_vec(&ir).unwrap();
+                    let e = assemble(inputs);
+                    let unread = e
+                        .unread_sections
+                        .get("leaf1")
+                        .is_some_and(|s| s.contains("nve_ir"));
+                    assert_eq!(unread, lost.is_none());
+                    run(&e.builder.build().unwrap(), SRC, DST)
+                };
+            let other = if known == 2 { 9 } else { 2 };
+            let a = input(None);
+            assert_eq!(a.branch_count(), 3, "{:#?}", show(&a));
+            let mut seen = std::collections::BTreeSet::new();
+            for b in a.branches() {
+                let copy = b.steps.iter().find_map(|s| s.flood_copy.as_ref()).unwrap();
+                assert_eq!(copy.count, 3);
+                assert!(seen.insert(copy.port.clone()));
+                packet(&b.packets.witness().unwrap().original, false);
+                if copy.port.as_str() == format!("nve1(192.0.2.{known})") {
+                    assert_eq!(b.verdict.kind(), verdict);
+                    check_tunnel(&b, 1, known, known == 2);
+                    if known == 2 {
+                        let reply = a.reply_of(b.index).unwrap();
+                        assert_eq!(reply.branch_count(), 1);
+                        check_tunnel(&reply.branches().next().unwrap(), 2, 1, true);
+                    }
+                } else if copy.port.as_str() == "svi/Vlan10" {
+                    assert_eq!(b.verdict.kind(), Drop);
+                } else {
+                    let ordinal = if reverse { 1 } else { 2 };
+                    assert_eq!(copy.port.as_str(), format!("nve1(unread peer {ordinal})"));
+                    let end = b.steps.last().unwrap();
+                    assert_eq!(b.verdict.kind(), Unknown);
+                    assert!(
+                        end.reason
+                            .detail
+                            .contains(&format!("peer {ordinal} of VNI 10010 has no address"))
+                    );
+                    assert!(end.provenance.contains(&SourceSpan::row("leaf1/nve_ir", 1)));
+                }
+                if b.verdict.kind() != Deliver {
+                    assert!(a.reply_for(&b).is_none());
+                }
+            }
+            check(&input(Some(8)), &[(known, verdict)], None);
+            check(&input(Some(other)), &[(2, Deliver), (9, Drop)], None);
+        }
+    }
+}

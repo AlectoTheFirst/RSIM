@@ -126,14 +126,26 @@ fn tunnel_path(s: &Summary, v: u16, t: &Summary, w: u16) -> Result<bool, String>
         match flood {
             Flood::Down => Ok(false),
             Flood::Peers(ps) => Ok(b.address.is_some_and(|p| ps.contains(&p))),
-            Flood::PartialPeers { up, unresolved } => {
+            Flood::PartialPeers {
+                up,
+                unresolved,
+                missing,
+            } => {
                 let Some(peer) = b.address else {
                     return Ok(false);
                 };
-                match unresolved.get(&peer) {
-                    Some(why) => Err(why.clone()),
-                    None => Ok(up.contains(&peer)),
+                if up.contains(&peer) {
+                    return Ok(true);
                 }
+                if let Some(why) = unresolved.get(&peer) {
+                    return Err(why.clone());
+                }
+                if let Some((down, why)) = missing
+                    && !down.contains(&peer)
+                {
+                    return Err(why.clone());
+                }
+                Ok(false)
             }
             Flood::Multicast(g) => {
                 Ok(matches!(b.flood.get(&w),Some((Flood::Multicast(h),_)) if h==g))
