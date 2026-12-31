@@ -270,6 +270,18 @@ const SPECS: &[Spec] = {
             Text,
             true,
         ),
+        row(
+            "bundle_detail",
+            "show port-channel database",
+            Observation,
+            Text,
+            true,
+        )
+        .volatile(&[
+            "Age of the port-channel",
+            "Time since last bundle",
+            "Time since last unbundle",
+        ]),
         row("vrfs", "show vrf | json", Configuration, Json, false),
         row(
             "rib",

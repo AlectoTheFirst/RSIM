@@ -2790,33 +2790,35 @@ fn acc1_notes_with_bundles(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_port_channel_whose_member_state_is_not_known_is_unknown() {
+fn a_proved_member_can_satisfy_the_minimum_despite_an_unread_peer() {
     let head = "Group  Port-channel  Protocol    Ports\n\
 ------+-------------+-----------+-----------------------------------------------\n";
     for (members, why) in [
         (
             "Gi1/0/47(P)     Gi1/0/48(I)",
-            "member state I of GigabitEthernet1/0/48 not known",
+            "member state I of Port-channel1 not known",
         ),
         (
             "Gi1/0/47(P*)    Gi1/0/48(P)",
-            "member state P* of GigabitEthernet1/0/47 not known",
+            "member state P* of Port-channel1 not known",
         ),
         (
             "Gi1/0/47(P)     Gi1/0/48(x)",
-            "member state x of GigabitEthernet1/0/48 not known",
+            "member state x of Port-channel1 not known",
         ),
     ] {
         let text = format!("{head}1      Po1(SU)         LACP      {members}\n");
         let notes = acc1_notes_with_bundles(&text);
-        let want = format!("Port-channel1: {why}");
-        assert!(notes.contains(&want), "{members}: {notes:#?}");
+        assert!(
+            notes.iter().any(|n| n.contains(why)),
+            "{members}: {notes:#?}"
+        );
         let (verdict, steps) = host_to_router_with_bundles(&text);
-        assert_eq!(verdict, VerdictKind::Unknown, "{members}: {steps:#?}");
+        assert_eq!(verdict, VerdictKind::Deliver, "{members}: {steps:#?}");
     }
     let notes = acc1_notes_with_bundles("% Invalid input detected at '^' marker.\n");
     let want = "Port-channel1: section bundle_members not read: the answer is an error";
-    assert!(notes.iter().any(|n| n == want), "{notes:#?}");
+    assert!(notes.iter().any(|n| n.starts_with(want)), "{notes:#?}");
     let (verdict, steps) = host_to_router_with_bundles("% Invalid input detected at '^' marker.\n");
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
 }
@@ -4101,8 +4103,9 @@ fn an_absent_spanning_tree_section_leaves_trunk_unicast_unknown() {
 #[test]
 fn conflicting_bundle_member() {
     for (a, b, want) in [
-        ("P", "I", VerdictKind::Unknown),
-        ("I", "P", VerdictKind::Unknown),
+        // The independent P on Gi1/0/47 proves the minimum in both orders.
+        ("P", "I", VerdictKind::Deliver),
+        ("I", "P", VerdictKind::Deliver),
         ("P", "P", VerdictKind::Deliver),
     ] {
         let text = format!(
@@ -4370,8 +4373,19 @@ fn missing_gateway_links_leave_the_affected_pair_unknown() {
 #[test]
 fn one_surviving_channel_member_keeps_a_single_gateway() {
     let layers = [Layer::parse("link-down acc1:GigabitEthernet1/0/47").unwrap()];
-    let build =
-        || assemble_scenario(gateway_pairs(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+    let build = || {
+        let mut inputs = gateway_pairs();
+        for input in &mut inputs {
+            let Input::Iosxe { name, sections, .. } = input else {
+                unreachable!()
+            };
+            sections.extend(text_sections(
+                name,
+                &[("bundle_members", "1 Po1(SU) LACP Gi1/0/47(P) Gi1/0/48(P)\n")],
+            ));
+        }
+        assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap()
+    };
     let e = build();
     for d in ["acc1", "acc2"] {
         assert!(
@@ -4384,6 +4398,23 @@ fn one_surviving_channel_member_keeps_a_single_gateway() {
     }
     assert!(!owns_gateway(&frame(e, "acc1", 10, GROUP_MAC), "acc1"));
     assert!(owns_gateway(&frame(build(), "acc2", 10, GROUP_MAC), "acc2"));
+}
+
+#[test]
+fn carrier_alone_does_not_prove_a_surviving_lacp_member() {
+    let layers = [Layer::parse("link-down acc1:GigabitEthernet1/0/47").unwrap()];
+    let e =
+        assemble_scenario(gateway_pairs(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+    assert!(
+        e.notes["acc1"]
+            .iter()
+            .any(|n| n.contains("0 to 1 active members"))
+    );
+    assert!(
+        e.notes["acc1"]
+            .iter()
+            .any(|n| n.contains("active router not known"))
+    );
 }
 
 #[test]
@@ -4641,19 +4672,9 @@ fn a_standby_attachment_and_two_active_routers_keep_the_gateway_internal() {
     }
 }
 
-/// IOS XE 17.x routers use 'lacp min-bundle'. A Catalyst uses
-/// 'port-channel min-links'. Both count active bundled links only.
-#[test]
-fn the_iosxe_lacp_minimum_withdraws_a_routed_channel_after_a_cable_loss() {
-    for (mode, minimum, failed) in [
-        ("active", " lacp min-bundle 2\n", true),
-        ("passive", " lacp min-bundle 2\n", true),
-        ("active", " port-channel min-links 2\n", true),
-        ("active", " lacp min-bundle 1\n", false),
-        ("on", "", false),
-    ] {
-        let config = format!(
-            "hostname edge
+fn routed_channel(mode: &str, minimum: &str, summary: Option<&str>) -> Input {
+    let config = format!(
+        "hostname edge
 ip routing
 interface Port-channel1
 {minimum} ip address 198.51.100.1 255.255.255.252
@@ -4672,40 +4693,58 @@ interface GigabitEthernet0/0/2
  no shutdown
 !
 "
-        );
-        let interfaces = [
-            ("Port-channel1", 3),
-            ("GigabitEthernet0/0/0", 0),
-            ("GigabitEthernet0/0/1", 1),
-            ("GigabitEthernet0/0/2", 2),
-        ]
-        .map(|(name, n)| {
-            format!(
-                "{name} is up, line protocol is up (connected)
+    );
+    let interfaces = [
+        ("Port-channel1", 3),
+        ("GigabitEthernet0/0/0", 0),
+        ("GigabitEthernet0/0/1", 1),
+        ("GigabitEthernet0/0/2", 2),
+    ]
+    .map(|(name, n)| {
+        format!(
+            "{name} is up, line protocol is up (connected)
   Hardware is Gigabit Ethernet, address is 0000.5e00.531{n} (bia 0000.5e00.531{n})
   MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
   Encapsulation ARPA, loopback not set
 "
-            )
-        })
-        .join("");
-        let protocol = if mode == "on" { "-" } else { "LACP" };
-        let members = format!(
-            "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(RU)         {protocol}      Gi0/0/0(P)     Gi0/0/1(P)\n"
-        );
-        let rib = "Gateway of last resort is not set\n\nC        198.51.100.0/30 is directly connected, Port-channel1\nL        198.51.100.1/32 is directly connected, Port-channel1\nC        192.0.2.0/24 is directly connected, GigabitEthernet0/0/2\nL        192.0.2.1/32 is directly connected, GigabitEthernet0/0/2\n";
-        let input = xe(
+        )
+    })
+    .join("");
+    let protocol = if mode == "on" { "-" } else { "LACP" };
+    let members = format!(
+        "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(RU)         {protocol}      Gi0/0/0(P)     Gi0/0/1(P)\n"
+    );
+    let rib = "Gateway of last resort is not set\n\nC        198.51.100.0/30 is directly connected, Port-channel1\nL        198.51.100.1/32 is directly connected, Port-channel1\nC        192.0.2.0/24 is directly connected, GigabitEthernet0/0/2\nL        192.0.2.1/32 is directly connected, GigabitEthernet0/0/2\n";
+    xe(
+        "edge",
+        config.as_bytes(),
+        text_sections(
             "edge",
-            config.as_bytes(),
-            text_sections(
-                "edge",
-                &[
-                    ("interfaces", &interfaces),
-                    ("bundle_members", &members),
-                    ("rib_global", rib),
-                ],
-            ),
-        );
+            &[
+                ("interfaces", &interfaces),
+                ("bundle_members", summary.unwrap_or(&members)),
+                (
+                    "arp",
+                    "Protocol  Address          Age (min)  Hardware Addr   Type   Interface\nInternet  192.0.2.2               0   0000.5e00.53c8  ARPA   GigabitEthernet0/0/2\n",
+                ),
+                ("rib_global", rib),
+            ],
+        ),
+    )
+}
+
+/// IOS XE 17.x routers use 'lacp min-bundle'. A Catalyst uses
+/// 'port-channel min-links'. Both count active bundled links only.
+#[test]
+fn the_iosxe_lacp_minimum_withdraws_a_routed_channel_after_a_cable_loss() {
+    for (mode, minimum, failed) in [
+        ("active", " lacp min-bundle 2\n", true),
+        ("passive", " lacp min-bundle 2\n", true),
+        ("active", " port-channel min-links 2\n", true),
+        ("active", " lacp min-bundle 1\n", false),
+        ("on", "", false),
+    ] {
+        let input = routed_channel(mode, minimum, None);
         for loss in [false, true] {
             let layers = if loss {
                 vec![Layer::link_down("edge:GigabitEthernet0/0/0").unwrap()]
@@ -4740,6 +4779,200 @@ interface GigabitEthernet0/0/2
                 "{mode} {minimum} {steps:?}"
             );
             assert_eq!(ask("192.0.2.1").0, VerdictKind::Deliver);
+        }
+    }
+}
+
+/// The same carrier is up with either LACP result. Only the negotiated
+/// state of the second cable distinguishes the two possible completions.
+#[test]
+fn the_surviving_member_decides_local_ownership_and_the_reply() {
+    use VerdictKind::{Deliver, Drop, Unknown};
+    let lost = Layer::link_down("edge:GigabitEthernet0/0/0").unwrap();
+    for (summary, outcome, partial) in [
+        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P)", Deliver, false),
+        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(x)", Unknown, false),
+        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(D)", Drop, false),
+        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(", Unknown, true),
+        (
+            "1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P) Gi0/0/1(D)",
+            Unknown,
+            false,
+        ),
+        (
+            "1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(D) Gi0/0/1(P)",
+            Unknown,
+            false,
+        ),
+        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(P)", Unknown, false),
+        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(P)", Unknown, false),
+        (
+            "Number of channel-groups in use: 2\n2 Po2(RU) LACP Gi0/0/4(P)",
+            Unknown,
+            true,
+        ),
+        (
+            "Number of channel-groups in use: 2\n1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P)",
+            Deliver,
+            true,
+        ),
+        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P)", Deliver, false),
+    ] {
+        for minimum in [1, 2] {
+            let line = format!(" lacp min-bundle {minimum}\n");
+            let input = routed_channel("active", &line, Some(summary));
+            let e = assemble_scenario(
+                vec![input],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                std::slice::from_ref(&lost),
+            )
+            .unwrap();
+            assert_eq!(
+                e.unread_sections
+                    .get("edge")
+                    .is_some_and(|s| s.contains("bundle_members")),
+                partial,
+                "{summary}"
+            );
+            let t = twin_of(e);
+            let request = Header::request(ip("192.0.2.2"), ip("198.51.100.1"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(0x02);
+            let q = Query::path(&t, &request).with_ingress("edge", "GigabitEthernet0/0/2");
+            let answer = Executor::new(&t).run(&q).unwrap();
+            let (verdict, trace) = only(&answer);
+            let expected = if minimum == 1 { outcome } else { Drop };
+            assert_eq!(verdict, expected, "{summary} min {minimum}: {trace:?}");
+            if expected == Deliver {
+                let reply = answer.reply_of(0).expect("a reply on the client interface");
+                let (_, steps) = only(reply);
+                assert!(says(&steps, "GigabitEthernet0/0/2"), "{steps:?}");
+            } else {
+                assert!(answer.replies.is_empty(), "{summary}");
+            }
+            if expected == Unknown {
+                assert!(says(&trace, "0 to 1 active members"), "{trace:?}");
+                assert!(
+                    answer
+                        .branches()
+                        .next()
+                        .unwrap()
+                        .steps
+                        .iter()
+                        .flat_map(|step| &step.provenance)
+                        .any(|span| span.file.contains("bundle_members")),
+                    "{trace:?}"
+                );
+            }
+            let control = query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", "192.0.2.1");
+            assert_eq!(only(&control).0, Deliver);
+        }
+    }
+}
+
+#[test]
+fn etherchannel_detail_recovers_the_survivor_in_the_same_observation_only() {
+    use VerdictKind::{Deliver, Drop, Unknown};
+    let lost = Layer::link_down("edge:GigabitEthernet0/0/0").unwrap();
+    for (status, group, expected) in [
+        ("Up Mstr In-Bndl", 1, Deliver),
+        ("Down", 1, Drop),
+        ("Up Mstr In-Bndl", 2, Unknown),
+        ("Up Mstr In-Bndl", 1, Deliver),
+    ] {
+        let mut input = routed_channel(
+            "active",
+            " lacp min-bundle 1\n",
+            Some("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(x)"),
+        );
+        let Input::Iosxe { sections, .. } = &mut input else {
+            unreachable!()
+        };
+        let detail = format!(
+            "Port: Gi0/0/1\nPort state = {status}\nChannel group = {group} Mode = Active\n"
+        );
+        sections.insert(
+            "bundle_detail".into(),
+            (detail.into_bytes(), "edge/bundle_detail".into()),
+        );
+        let e = assemble_scenario(
+            vec![input],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            std::slice::from_ref(&lost),
+        )
+        .unwrap();
+        let t = twin_of(e);
+        let ask = |dst| only(&query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst));
+        assert_eq!(ask("198.51.100.1").0, expected, "{status} {group}");
+        assert_eq!(ask("192.0.2.1").0, Deliver);
+    }
+}
+
+#[test]
+fn xr_bundle_status_conflicts_only_affect_the_dependent_ingress() {
+    let source = include_str!("../fixtures/iosxr/bundle_members.txt");
+    for (status, expected) in [
+        ("Up", VerdictKind::Deliver),
+        ("Down", VerdictKind::Unknown),
+        ("Unread", VerdictKind::Unknown),
+        ("Up", VerdictKind::Deliver),
+    ] {
+        let text = source.replacen(
+            "Status:                                    Up",
+            &format!("Status: {status}"),
+            1,
+        );
+        let mut router = pe1_with_bundles(&text);
+        let Input::Iosxr { config, .. } = &mut router else {
+            unreachable!()
+        };
+        *config = b"hostname pe1
+interface Bundle-Ether10
+ ipv4 address 198.51.100.1 255.255.255.252
+ bundle minimum-active links 1
+!
+interface GigabitEthernet0/0/0/0
+ bundle id 10 mode active
+!
+interface GigabitEthernet0/0/0/1
+ bundle id 10 mode active
+!
+interface GigabitEthernet0/0/0/3
+ ipv4 address 203.0.113.2 255.255.255.0
+!
+interface Loopback0
+ ipv4 address 203.0.113.1 255.255.255.255
+!
+"
+        .to_vec();
+        let t = twin_of(assemble(vec![router]));
+        for (port, sender, want) in [
+            ("Bundle-Ether10", "198.51.100.2", expected),
+            (
+                "GigabitEthernet0/0/0/3",
+                "203.0.113.4",
+                VerdictKind::Deliver,
+            ),
+        ] {
+            let answer = query(&t, "pe1", port, sender, "203.0.113.1");
+            let (kind, steps) = only(&answer);
+            assert_eq!(kind, want, "{status} {steps:?}");
+            if kind == VerdictKind::Unknown {
+                assert!(
+                    answer
+                        .branches()
+                        .next()
+                        .unwrap()
+                        .steps
+                        .iter()
+                        .flat_map(|s| &s.provenance)
+                        .any(|span| span.file.contains("bundle_members")),
+                    "{steps:?}"
+                );
+            }
         }
     }
 }

@@ -135,7 +135,7 @@ impl Network {
                 old.clone()
             } else {
                 let mut data = cisco::read(vendor, config, file, Some(section), base.is_some());
-                data.read_members(vendor, sections.get("bundle_members"));
+                data.read_members(vendor, sections);
                 if let Some(map) = patch {
                     let source = SourceFile::patched(file, Some(map));
                     let remap = |span: &mut SourceSpan| {

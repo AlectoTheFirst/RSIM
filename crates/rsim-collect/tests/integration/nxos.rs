@@ -1438,3 +1438,35 @@ async fn disabled_nxos_discovery_is_absent_and_a_malformed_reply_does_not_replac
         assert_eq!(rows(&e, &LINKS).len(), 3);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn channel_database_recovers_members_only_after_a_successful_update() {
+    let mut e = env();
+    assert_eq!(command("bundle_detail"), "show port-channel database");
+    set(
+        &e.t,
+        "bundle_members",
+        "1 Po1(SU) Eth LACP Ethernet1/1(x) Ethernet1/2(P)\n",
+    );
+    for (update, active) in [
+        ("successful", Some(true)),
+        ("failed", None),
+        ("successful", Some(true)),
+    ] {
+        let detail = format!(
+            "port-channel1\n Last membership update is {update}\n Ports: Ethernet1/1 [active ] [up]\n        Ethernet1/2 [active ] [up] *\n"
+        );
+        set(&e.t, "bundle_detail", &detail);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "bundle_detail"), SectionStatus::Fresh);
+        let sections = ["bundle_members", "bundle_detail"]
+            .map(|name| (name.into(), (blob(&e, name).into_bytes(), name.into())))
+            .into_iter()
+            .collect();
+        let state = rsim_ingest::nxos::state::read(&sections, &Default::default());
+        let members = state.bundles.unwrap().unwrap();
+        assert_eq!(members["Ethernet1/1"].bundled, active);
+        assert_eq!(members["Ethernet1/2"].bundled, Some(true));
+    }
+}

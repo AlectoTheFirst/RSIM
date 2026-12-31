@@ -138,6 +138,12 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 40);
     let e = estate::build(&store, &snap).unwrap();
+    for (device, sections) in &e.unread_sections {
+        assert!(
+            !sections.contains("bundle_members"),
+            "{device}: {sections:?}"
+        );
+    }
     // The only unhandled stanza is the control plane policy of NX-OS, which
     // makes each packet to its device unknown.
     let local_input = ["copp profile strict"];

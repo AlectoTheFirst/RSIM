@@ -957,3 +957,44 @@ async fn an_active_named_ipv6_table_has_an_independent_read_and_line_numbers() {
     assert_eq!(log.iter().filter(|s| *s == command).count(), 3);
     assert!(!log.iter().any(|s| s == "show ipv6 route vrf RED"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn etherchannel_detail_is_scheduled_and_recovers_a_partial_summary() {
+    let mut e = env();
+    assert_eq!(command("bundle_detail"), "show etherchannel detail");
+    set(
+        &e.t,
+        "bundle_members",
+        "1 Po1(RU) LACP Gi1/0/1(P) Gi1/0/2(\n",
+    );
+    for (state, active) in [
+        ("Up Mstr In-Bndl", true),
+        ("Down", false),
+        ("Up Mstr In-Bndl", true),
+    ] {
+        let detail = format!(
+            "Port: Gi1/0/2\nPort state    = {state}\nChannel group = 1        Mode = Active\n"
+        );
+        set(&e.t, "bundle_detail", &detail);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "bundle_detail"), SectionStatus::Fresh);
+        let sections = ["bundle_members", "bundle_detail"]
+            .map(|name| (name.into(), (blob(&e, name).into_bytes(), name.into())))
+            .into_iter()
+            .collect();
+        let state = rsim_ingest::iosxe::state::read(&sections, &Default::default());
+        let members = state.l3.bundles.unwrap().unwrap();
+        assert_eq!(members["Gi1/0/2"].bundled, Some(active));
+        assert_eq!(members["Gi1/0/1"].bundled, Some(true));
+        assert!(state.l3.bundle_coverage.incomplete);
+        assert!(
+            state.l3.bundle_coverage.groups["Po1"]
+                .spans
+                .iter()
+                .any(|span| span.file.as_ref() == "bundle_detail"
+                    && span.first_line == 1
+                    && span.last_line == 3)
+        );
+    }
+}

@@ -159,6 +159,7 @@ pub struct State {
     /// The members of the section `bundle_members`, if it is in the
     /// snapshot.
     pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
+    pub bundle_coverage: crate::bundles::Coverage,
     /// The VLAN state of the section `vlans`, with the allowed lists of the
     /// section `trunks`, if the section `vlans` is in the snapshot. An error
     /// is the reason why the section `vlans` is not read.
@@ -768,8 +769,11 @@ pub(crate) fn surviving_rate(
 /// file name. A section that is not JSON reads as absent, except the
 /// sections `vlans` and `trunks`, which then give an error.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
+    let (bundles, bundle_coverage) =
+        crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
     let mut st = State {
-        bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
+        bundles,
+        bundle_coverage,
         ipv6_routes: sections.contains_key("rib_ipv6"),
         rib_vrfs: rib_vrfs(sections),
         rib_ipv6_vrfs: rib_ipv6_vrfs(sections),

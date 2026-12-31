@@ -66,7 +66,7 @@ pub(crate) struct L<'a> {
     pub(crate) dev: &'a str,
     file: SourceFile<'a>,
     pub(super) profile: &'a VendorProfile,
-    pub(super) cfg: &'a Config,
+    pub(crate) cfg: &'a Config,
     /// Implicit ICMPv6 rules of an IPv6 ACL, initialised from `cfg.acl6_implicit`
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
@@ -80,6 +80,7 @@ pub(crate) struct L<'a> {
     /// The interface and the span of each gate of an interface
     /// ([`Collected::interface_gates`]), with the full interface names.
     pub(crate) iface_gates: Vec<(String, SourceSpan)>,
+    pub(crate) channels: crate::bundles::Selection,
     pub(crate) out: Lowered,
 }
 
@@ -109,6 +110,7 @@ impl<'a> L<'a> {
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
+            channels: crate::bundles::Selection::default(),
             out: Lowered::default(),
         }
     }
@@ -451,7 +453,15 @@ fn active_interfaces(
     added: bool,
 ) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
-    let bundle_unknown = super::layer2::bundle_unknown(cfg, st);
+    l.channels = super::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+        let observed = st.interfaces.get(name);
+        crate::bundles::Port {
+            shut: observed.is_some_and(|s| s.admin_up == Some(false)),
+            oper: observed.and_then(|s| s.oper_up),
+            span: observed.and_then(|s| s.span.clone()),
+            minimum: None,
+        }
+    });
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
         let admin = i
@@ -462,9 +472,10 @@ fn active_interfaces(
         // A port channel whose member state is not known stays when it is
         // operationally down.
         let down =
-            oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+            oper == Some(false) && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
         if admin == Some(false)
             || down
+            || crate::scenario::is_down(&l.channels.down, &i.name)
             || (i.addresses.is_empty()
                 && !i.dynamic_address
                 && !i.ip_forward
@@ -502,7 +513,7 @@ fn active_interfaces(
             i.unhandled
                 .push("ip access-group out on an interface with a NAT role".into());
         }
-        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
             i.unhandled.push(why.clone());
         }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
@@ -2573,7 +2584,13 @@ impl L<'_> {
             if dir == "in" {
                 self.note(msg.clone());
             }
-            rules.push(FRule::unhandled(msg, self.span(i.lines)));
+            let span = self
+                .channels
+                .spans(&i.name)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.span(i.lines));
+            rules.push(FRule::unhandled(msg, span));
         }
         let bound6 = if dir == "in" { &i.acl6_in } else { &i.acl6_out }.clone();
         let bound6 = bound6.as_ref();
@@ -3473,15 +3490,19 @@ impl L<'_> {
                 }
             }
         }
+        let mut owners = Vec::new();
         let mut locals = Vec::new();
         let mut local = |prefix, route| locals.push((prefix, route));
+        let local_route = |name: &str, span| {
+            let mut spans = vec![span];
+            spans.extend_from_slice(self.channels.spans(name));
+            Route::new(RouteKind::Local, Vec::new(), spans)
+        };
         for i in active.iter().filter(|i| vrf_of(i) == vrf) {
             for a in &i.addresses {
                 if let Some((ip, _)) = iface_addr(&a.prefix) {
-                    local(
-                        Prefix::host(ip),
-                        Route::new(RouteKind::Local, Vec::new(), vec![self.span(a.lines)]),
-                    );
+                    owners.push((Prefix::host(ip), i.name.as_str(), self.span(a.lines)));
+                    local(Prefix::host(ip), local_route(&i.name, self.span(a.lines)));
                 }
             }
         }
@@ -3494,10 +3515,8 @@ impl L<'_> {
         if v6 {
             for i in active.iter().filter(|i| vrf_of(i) == vrf) {
                 for (ip, _, lines) in ipv6_addresses(i) {
-                    local(
-                        Prefix::host(ip),
-                        Route::new(RouteKind::Local, Vec::new(), vec![self.span(lines)]),
-                    );
+                    owners.push((Prefix::host(ip), i.name.as_str(), self.span(lines)));
+                    local(Prefix::host(ip), local_route(&i.name, self.span(lines)));
                 }
             }
         }
@@ -3562,6 +3581,7 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
+        self.channels.apply(&mut t, vx.pass, &owners);
         t
     }
 

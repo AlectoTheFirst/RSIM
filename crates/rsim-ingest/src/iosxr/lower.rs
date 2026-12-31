@@ -460,22 +460,27 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
 fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
-    let bundle_unknown = match &st.bundles {
-        Some(m) => {
-            let channel: BTreeMap<String, String> = cfg
-                .interfaces
-                .iter()
-                .filter_map(|i| {
-                    Some((
-                        i.name.clone(),
-                        format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
-                    ))
-                })
-                .collect();
-            crate::bundles::unknown(&channel, m)
-        }
-        None => BTreeMap::new(),
-    };
+    let channel = cfg
+        .interfaces
+        .iter()
+        .filter_map(|i| {
+            Some((
+                i.name.clone(),
+                format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
+            ))
+        })
+        .collect();
+    l.channels =
+        crate::bundles::select(&channel, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+            let observed = states.and_then(|m| m.get(name));
+            let config = cfg.interfaces.iter().find(|i| i.name == name);
+            crate::bundles::Port {
+                shut: config.is_some_and(|i| i.shutdown) || observed.is_some_and(|s| s.admin_down),
+                oper: observed.and_then(|s| s.oper_up),
+                span: observed.map(|s| s.span.clone()),
+                minimum: config.and_then(|i| i.min_links),
+            }
+        });
     for i in &cfg.interfaces {
         let s = states.and_then(|m| m.get(&i.name));
         let admin = if i.shutdown {
@@ -485,7 +490,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         } else {
             None
         };
-        if admin == Some(false) {
+        if admin == Some(false) || crate::scenario::is_down(&l.channels.down, &i.name) {
             continue;
         }
         if s.is_some_and(|s| s.admin_down) {
@@ -497,14 +502,14 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         // A bundle whose member state is not known stays when it is
         // operationally down.
         let down = s.and_then(|s| s.oper_up) == Some(false)
-            && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+            && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
         let ipv6 = !st.ipv6_vrfs.is_empty() && i.ipv6.iter().any(|a| global_ipv6(&a.0).is_some());
         if down || (i.addresses.is_empty() && !ipv6) {
             continue;
         }
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
-        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
             p.unhandled.push(why.clone());
         }
         if admin.is_none() {
@@ -1131,6 +1136,13 @@ pub(crate) fn routed_summary(
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     for i in ports {
         if let Some(c) = &i.channel {
+            if i.shut
+                || states
+                    .and_then(|m| m.get(i.name))
+                    .is_some_and(|s| s.admin_down || s.oper_up == Some(false))
+            {
+                sum.down_ports.insert(i.name.to_string());
+            }
             sum.channel.insert(i.name.to_string(), c.clone());
         }
     }
@@ -2297,12 +2309,14 @@ pub(crate) fn fib(
             }
         }
     }
+    let mut owners = Vec::new();
     let mut locals = Vec::new();
     let mut local = |prefix, route| locals.push((prefix, route));
     for p in active.iter().filter(|p| p.vrf() == vrf) {
         let local_route = |ip, len, lines| {
             let host = Prefix::host(ip);
             let mut spans = vec![l.span(lines)];
+            spans.extend_from_slice(l.channels.spans(&p.i.name));
             // Configured XR physical addresses become local only when
             // the port is live. A selected local or connected row on the
             // same port is independent evidence if show interfaces failed.
@@ -2337,10 +2351,12 @@ pub(crate) fn fib(
         };
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
+                owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(a.lines)));
                 local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
         for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+            owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(p.i.lines)));
             local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
     }
@@ -2384,6 +2400,7 @@ pub(crate) fn fib(
             t.insert(p, r);
         }
     }
+    l.channels.apply(&mut t, hops.pass, &owners);
     t
 }
 

@@ -808,26 +808,20 @@ fn vrf_span(l: &L, cfg: &Config, rib: Option<&crate::iosxr::state::Rib>, vrf: &s
 fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
     let states = st.l3.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active = Vec::new();
-    let bundle_unknown = match &st.l3.bundles {
-        Some(m) => {
-            let channel: BTreeMap<String, String> = cfg
-                .interfaces
-                .iter()
-                .filter_map(|i| {
-                    let n = i.channel_group.as_ref()?.0;
-                    let want = format!("port-channel{n}");
-                    let name = cfg
-                        .interfaces
-                        .iter()
-                        .find(|x| x.name.eq_ignore_ascii_case(&want))
-                        .map_or_else(|| format!("Port-channel{n}"), |x| x.name.clone());
-                    Some((i.name.clone(), name))
-                })
-                .collect();
-            crate::bundles::unknown(&channel, m)
-        }
-        None => BTreeMap::new(),
-    };
+    l.channels = nxos::layer2::channels(
+        l.cfg,
+        st.l3.bundles.as_ref(),
+        &st.l3.bundle_coverage,
+        |name| {
+            let observed = states.and_then(|m| m.get(name));
+            crate::bundles::Port {
+                shut: observed.is_some_and(|s| s.admin_down),
+                oper: observed.and_then(|s| s.oper_up),
+                span: observed.map(|s| s.span.clone()),
+                minimum: None,
+            }
+        },
+    );
     let shut_parents: BTreeSet<&str> = cfg
         .interfaces
         .iter()
@@ -852,7 +846,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
                 None => None,
             }
         };
-        if admin == Some(false) {
+        if admin == Some(false) || crate::scenario::is_down(&l.channels.down, &i.name) {
             continue;
         }
         if s.is_some_and(|s| s.admin_down) {
@@ -864,7 +858,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         // A port channel whose member state is not known stays when it is
         // operationally down.
         if s.and_then(|s| s.oper_up) == Some(false)
-            && crate::bundles::reason(&bundle_unknown, &i.name).is_none()
+            && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none()
         {
             continue;
         }
@@ -882,7 +876,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
             continue;
         }
         let mut lowered = port(i, admin, cfg, st);
-        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
             lowered.unhandled.push(why.clone());
         }
         active.push(Port {

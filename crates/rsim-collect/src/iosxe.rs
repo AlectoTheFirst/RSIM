@@ -212,6 +212,17 @@ const SPECS: &[Spec] = {
             true,
             ROUTES,
         ),
+        (
+            "bundle_detail",
+            "show etherchannel detail",
+            Observation,
+            true,
+            &[
+                "Age of the port",
+                "Age of the Port-channel",
+                "Time since last port",
+            ],
+        ),
         (ARP_VRFS, "show ip arp vrf <name>", Observation, true, ARP),
         (
             IPV6_NEIGHBORS_VRFS,

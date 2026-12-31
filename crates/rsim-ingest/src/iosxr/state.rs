@@ -151,6 +151,7 @@ pub struct State {
     /// The members of the section `bundle_members`, if it is in the
     /// snapshot.
     pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
+    pub bundle_coverage: crate::bundles::Coverage,
 }
 
 /// The templates that the crate carries.
@@ -421,6 +422,7 @@ pub(crate) fn read_with_routes(
     let lldp = sections
         .get("lldp")
         .map(|(bytes, file)| lldp_section(bytes, file, names, &mut lldp_unread));
+    let (bundles, bundle_coverage) = bundles(sections, &super::profile::BUNDLE, names);
     State {
         interfaces: section(sections, "interfaces", |p| Ok(interfaces(p, names))),
         vrfs: section(sections, "vrfs", |p| Ok(vrfs(p, names))),
@@ -435,7 +437,8 @@ pub(crate) fn read_with_routes(
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
         vrrp: section(sections, "vrrp", |p| hsrp(p, names)),
-        bundles: bundles(sections, &super::profile::BUNDLE, names),
+        bundles,
+        bundle_coverage,
     }
 }
 
@@ -559,13 +562,36 @@ pub(crate) fn bundles(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
     rules: &crate::bundles::Rules,
     names: &Names,
-) -> Option<Result<BTreeMap<String, crate::bundles::Member>, String>> {
-    let (b, _) = sections.get("bundle_members")?;
-    Some(crate::bundles::read(
-        &String::from_utf8_lossy(b),
-        rules,
-        names,
-    ))
+) -> (Option<crate::bundles::Members>, crate::bundles::Coverage) {
+    let (mut members, mut coverage) = match sections.get("bundle_members") {
+        Some((bytes, file)) => {
+            let (rows, coverage) =
+                crate::bundles::observe(&String::from_utf8_lossy(bytes), file, rules, names);
+            (Some(rows), coverage)
+        }
+        None => (None, crate::bundles::Coverage::default()),
+    };
+    if rules.form == crate::bundles::Form::Summary
+        && let Some((bytes, file)) = sections.get("bundle_detail")
+    {
+        let mut fallback = BTreeMap::new();
+        let rows = members
+            .as_mut()
+            .and_then(|r| r.as_mut().ok())
+            .unwrap_or(&mut fallback);
+        crate::bundles::detail(
+            &String::from_utf8_lossy(bytes),
+            file,
+            names,
+            rows,
+            &mut coverage,
+        );
+        if !fallback.is_empty() {
+            coverage.incomplete |= members.is_some();
+            members = Some(Ok(fallback));
+        }
+    }
+    (members, coverage)
 }
 
 /// The VRFs with a path or a line of the route table section, if the

@@ -3173,19 +3173,21 @@ fn layer_downs(
         if down.contains(*channel) {
             continue;
         }
-        let Some(n) = ms
+        let mut losses: Vec<_> = ms
             .iter()
-            .filter_map(|m| first.get(&(d.to_string(), m.to_string())))
-            .min()
-            .copied()
-        else {
+            .filter_map(|m| first.get(&(d.to_string(), m.to_string())).copied())
+            .collect();
+        losses.sort_unstable();
+        let Some(&n) = losses.first() else {
             continue;
         };
         let key = (d.to_string(), channel.to_string());
         let up_count = ms.iter().filter(|m| !down.contains(**m)).count();
         let req = min_links.get(&key).copied().unwrap_or(1) as usize;
         if up_count == 0 || up_count < req {
-            gone.push((key, n));
+            // The layer that crossed the threshold owns the withdrawal.
+            let crossing = ms.len().saturating_sub(req.max(1));
+            gone.push((key, losses.get(crossing).copied().unwrap_or(n)));
         } else {
             // The loss of a cable to one chassis does not reduce a
             // different chassis's bundle. On a shared port the physical
@@ -7246,7 +7248,10 @@ impl States {
                     ("cdp", unread(&s.cdp)),
                     ("hsrp", unread(&s.hsrp)),
                     ("vrrp", unread(&s.vrrp)),
-                    ("bundle_members", unread(&s.bundles)),
+                    (
+                        "bundle_members",
+                        unread(&s.bundles) || s.bundle_coverage.incomplete,
+                    ),
                 ],
             );
         }
@@ -7273,7 +7278,10 @@ impl States {
             add(
                 d,
                 &[
-                    ("bundle_members", unread(&s.bundles)),
+                    (
+                        "bundle_members",
+                        unread(&s.bundles) || s.bundle_coverage.incomplete,
+                    ),
                     ("spanning_tree", s.stp_unread.is_some()),
                     ("lldp", s.neighbour_unread.contains("lldp")),
                     ("cdp", s.neighbour_unread.contains("cdp")),

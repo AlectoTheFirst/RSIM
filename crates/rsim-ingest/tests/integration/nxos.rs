@@ -3118,7 +3118,7 @@ fn bundle_sections(members: &str, down: Option<&str>) -> BTreeMap<String, (Vec<u
 }
 
 #[test]
-fn a_routed_port_channel_with_a_standalone_member_is_unknown() {
+fn a_bundled_member_keeps_the_routed_channel_live_alongside_a_standalone_port() {
     let sections = bundle_sections(
         "2     Po2(RU)     Eth      LACP      Eth1/3(P)    Eth1/4(I)\n",
         None,
@@ -3132,11 +3132,7 @@ fn a_routed_port_channel_with_a_standalone_member_is_unknown() {
         PROTO_TCP,
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        has(&steps, "member state I of Ethernet1/4 not known"),
-        "{steps:#?}"
-    );
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
 }
 
 #[test]

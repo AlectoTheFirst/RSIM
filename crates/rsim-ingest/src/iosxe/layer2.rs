@@ -186,6 +186,8 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 selective_qinq: i.selective_qinq.clone(),
                 vlan_mapping_enabled: super::profile::VLAN_MAPPING_ENABLED,
                 channel_group: i.channel_group.map(|c| c.0),
+                lacp: i.lacp,
+                min_links: i.min_links,
                 fhrp_unread: i.glbp.iter().map(|x| ("GLBP", *x)).collect(),
                 unhandled,
                 lines: i.lines,
@@ -228,6 +230,7 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
         stp_conflicts,
         stp_unread: crate::iosxr::lower::error(&st.stp).map(str::to_string),
         bundles: st.l3.bundles.clone(),
+        bundle_coverage: st.l3.bundle_coverage.clone(),
         ..nxos::state::State::default()
     };
     if let Some(Ok(m)) = &st.l3.interfaces {

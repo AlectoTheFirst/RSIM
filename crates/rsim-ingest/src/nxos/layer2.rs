@@ -90,13 +90,31 @@ pub(crate) fn config_channel(cfg: &Config) -> BTreeMap<String, String> {
     channel
 }
 
-/// The port channels of the config whose member state the section
-/// `bundle_members` does not give, with the reason ([`crate::bundles::unknown`]).
-pub(crate) fn bundle_unknown(cfg: &Config, st: &State) -> BTreeMap<String, String> {
-    match &st.bundles {
-        Some(m) => crate::bundles::unknown(&config_channel(cfg), m),
-        None => BTreeMap::new(),
-    }
+/// The same configured LACP threshold applies to routed and switched
+/// ports, including IOS-XE ports lowered through this representation.
+pub(crate) fn channels(
+    cfg: &Config,
+    members: Option<&crate::bundles::Members>,
+    coverage: &crate::bundles::Coverage,
+    state: impl Fn(&str) -> crate::bundles::Port,
+) -> crate::bundles::Selection {
+    let channel = config_channel(cfg);
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| channel.get(&i.name))
+        .collect();
+    crate::bundles::select(&channel, members, coverage, |name| {
+        let mut port = state(name);
+        if let Some(i) = cfg.interfaces.iter().find(|i| i.name == name) {
+            port.shut |= i.admin_up == Some(false);
+            if lacp.contains(&i.name) {
+                port.minimum = i.min_links;
+            }
+        }
+        port
+    })
 }
 
 /// The plan of a switch port.
@@ -509,7 +527,6 @@ impl L<'_> {
         let l3: BTreeSet<&str> = active.iter().map(|i| i.name.as_str()).collect();
 
         let mut channel = config_channel(cfg);
-        let bundle_unknown = bundle_unknown(cfg, st);
         if let Some(m) = &st.bundles {
             for n in crate::bundles::keep_bundled(&mut channel, m) {
                 self.note(n);
@@ -537,6 +554,15 @@ impl L<'_> {
             .collect();
         sum.names = names.clone();
         sum.channel = channel.clone();
+        for i in &cfg.interfaces {
+            let state = st.interfaces.get(&i.name);
+            if i.channel_group.is_some()
+                && (i.admin_up == Some(false)
+                    || state.is_some_and(|s| s.admin_up == Some(false) || s.oper_up == Some(false)))
+            {
+                sum.down_ports.insert(i.name.clone());
+            }
+        }
         sum.neighbours = st.neighbours.clone();
         sum.neighbour_section = st.neighbours_collected;
         sum.neighbour_protocols.clone_from(&st.neighbour_protocols);
@@ -596,9 +622,12 @@ impl L<'_> {
             let oper = collected.and_then(|s| s.oper_up);
             // A port channel whose member state is not known stays when it is
             // operationally down.
-            let down =
-                oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
-            if admin == Some(false) || down {
+            let down = oper == Some(false)
+                && crate::bundles::reason(&self.channels.uncertain, &i.name).is_none();
+            if admin == Some(false)
+                || down
+                || crate::scenario::is_down(&self.channels.down, &i.name)
+            {
                 inactive.insert(i.name.as_str());
                 continue;
             }
@@ -627,8 +656,18 @@ impl L<'_> {
                     Plan::Unknown(crate::collected::LINKS_NOT_READ.into(), span.clone())
                 }
                 None => Plan::Unknown("port mode not known".into(), self.span(i.lines)),
-                Some(true) if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) => {
-                    Plan::Unknown(why.clone(), self.span(i.lines))
+                Some(true)
+                    if let Some(why) =
+                        crate::bundles::reason(&self.channels.uncertain, &i.name) =>
+                {
+                    Plan::Unknown(
+                        why.clone(),
+                        self.channels
+                            .spans(&i.name)
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| self.span(i.lines)),
+                    )
                 }
                 Some(true) if i.vpc.is_some() && !vpc_ok => {
                     Plan::Unknown("vPC domain not known".into(), self.span(i.lines))

@@ -163,6 +163,8 @@ pub(crate) fn read_with_routes(
     let mut ipv6_routes = super::ipv6::Evidence::default();
     let ipv6 = super::ipv6::select(sections, names, &mut ipv6_routes);
     let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
+    let (bundles, bundle_coverage) =
+        crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
     State {
         ipv6_routes,
         l3: crate::iosxr::state::State {
@@ -192,7 +194,8 @@ pub(crate) fn read_with_routes(
             }),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
             hsrp: section(sections, "hsrp", |p, _| hsrp(p, names)),
-            bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
+            bundles,
+            bundle_coverage,
             ..Default::default()
         },
         acls: section(sections, "acls", |p, _| acls(p)),

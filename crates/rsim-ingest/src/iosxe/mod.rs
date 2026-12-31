@@ -47,6 +47,7 @@ pub const SECTIONS: &[&str] = &[
     "hsrp_detail",
     "vrrp_detail",
     "bundle_members",
+    "bundle_detail",
     "arp_vrfs",
 ];
 

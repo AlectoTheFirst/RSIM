@@ -93,7 +93,13 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
     for s in specs.iter().filter(|s| !derived(s)) {
         let Some(text) = replies.remove(s.name) else {
             assert!(
-                IPV6_SECTIONS.contains(&s.name),
+                IPV6_SECTIONS.contains(&s.name)
+                    || s.name == "bundle_detail"
+                    || (s.name == "bundle_members"
+                        && !dev
+                            .ifaces
+                            .iter()
+                            .any(|i| matches!(i.mode, model::Mode::Member(..)))),
                 "{}: no reply of {}",
                 dev.name,
                 s.name
