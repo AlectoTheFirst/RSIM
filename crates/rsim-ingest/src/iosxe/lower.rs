@@ -110,7 +110,12 @@ pub fn lower(
 /// The parsed sections of an IOS-XE device for [`lower_state`] and
 /// [`igp_tables`].
 pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) -> State {
-    state::read(sections, &super::names(cfg))
+    state::read_with_routes(
+        sections,
+        &super::names(cfg),
+        state::routes(sections, &Default::default()),
+        cfg.mst.as_ref(),
+    )
 }
 
 /// The config that the functions of the lowering share with NX-OS.
@@ -125,6 +130,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     }
     let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
     nxos::Config {
+        mst: cfg.mst.clone(),
         marking: cfg.marking.clone(),
         acls,
         address_groups: cfg.address_groups.clone(),

@@ -533,6 +533,26 @@ fn selected(path: &Value) -> bool {
 }
 
 impl State {
+    /// Preserve duplicate observations from the IOS-XE and MST readers.
+    pub(crate) fn set_stp(&mut self, ports: &crate::iosxe::state::Stp) {
+        use crate::iosxe::state::StpState;
+        let mut mapped = StpPorts::new();
+        for (key, (state, span)) in ports {
+            let forward = match state {
+                StpState::Forwarding => Some(true),
+                StpState::NotForwarding => Some(false),
+                StpState::Unknown(_) => None,
+                StpState::Conflict(other) => {
+                    self.stp_conflicts
+                        .insert(key.clone(), [span.clone(), other.clone()]);
+                    None
+                }
+            };
+            mapped.insert(key.clone(), (forward, span.clone()));
+        }
+        self.stp = Some(mapped);
+    }
+
     pub fn unread_family(&self, vrf: &str, ipv4: bool) -> Option<&Vec<SourceSpan>> {
         let gaps = self.unread_families.get(&ipv4)?;
         gaps.get("").or_else(|| gaps.get(vrf))
@@ -849,6 +869,14 @@ pub(crate) fn surviving_rate(
 /// file name. A section that is not JSON reads as absent, except the
 /// sections `vlans` and `trunks`, which then give an error.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
+    read_with_mst(sections, names, None)
+}
+
+pub(super) fn read_with_mst(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+    mst: Option<&crate::stp::Mst>,
+) -> State {
     let (bundles, bundle_coverage) =
         crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
     let mut st = State {
@@ -866,10 +894,16 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         let (b, f) = sections.get(n)?;
         Some((serde_json::from_slice(b).ok()?, f.as_str()))
     };
-    if let Some((bytes, file)) = sections.get("spanning_tree") {
-        match stp(bytes, file, names) {
-            Ok(m) => st.stp = Some(m),
-            Err(why) => st.stp_unread = Some(why),
+    if let Some(section) = sections.get("spanning_tree") {
+        match mst {
+            Some(m) => match m.ports(section, names) {
+                Ok(ports) => st.set_stp(&ports),
+                Err(why) => st.stp_unread = Some(why),
+            },
+            None => match stp(&section.0, &section.1, names) {
+                Ok(m) => st.stp = Some(m),
+                Err(why) => st.stp_unread = Some(why),
+            },
         }
     }
     if let Some((v, _)) = sections.get("vlans") {

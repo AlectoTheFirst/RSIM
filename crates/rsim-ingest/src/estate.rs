@@ -8164,7 +8164,12 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxe::state::read_with_routes(sections, &iosxe::names(&cfg), routes);
+                let st = iosxe::state::read_with_routes(
+                    sections,
+                    &iosxe::names(&cfg),
+                    routes,
+                    cfg.mst.as_ref(),
+                );
                 let collected_bgp = match &st.l3.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),

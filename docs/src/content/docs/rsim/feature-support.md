@@ -75,7 +75,7 @@ On IOS-XE, a complete IPv6 route table can resolve a truncated read of the same 
 
 IOS-XE, IOS-XR and VyOS can receive and send traffic on [routed subinterfaces with two VLAN tags](/RSIM/rsim/cli/#two-vlan-tags). Selective Q-in-Q mapping changes the tags on a switch port.
 
-For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. rsim can read the Cisco MST instance map. A change that needs a new tree for an MST instance gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
+For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. For IOS-XE and NX-OS, rsim joins each observed MST port state to the VLAN assignment on that switch. A change that needs a new tree for an MST instance gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
 
 ## Gateway redundancy
 

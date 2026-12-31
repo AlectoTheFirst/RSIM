@@ -555,8 +555,9 @@ pub(crate) fn read(
         _ => return evidence,
     };
     let mut global = Vec::new();
-    let mut configured_vlans: BTreeSet<u16> = BTreeSet::new();
-    let mut mst_region: Option<MstRegion> = None;
+    let mapping = super::Mst::read(&doc, &mut BTreeSet::new());
+    let configured_vlans: BTreeSet<_> = mapping.iter().flat_map(super::Mst::vlans).collect();
+    let mst_region = mapping.map(|m| m.region);
     for line in doc.root.children() {
         let lower = line.key.to_ascii_lowercase();
         if lower == "spanning-tree pathcost method long" {
@@ -568,43 +569,6 @@ pub(crate) fn read(
                 .entry(name.trim().to_owned())
                 .or_default();
             rows.extend(line.children().iter().filter_map(|s| setting(s, file)));
-        } else if lower == "spanning-tree mst configuration" {
-            let reg = mst_region.get_or_insert_with(MstRegion::default);
-            for child in line.children() {
-                let cw: Vec<&str> = child.key.split_whitespace().collect();
-                match cw.as_slice() {
-                    ["name", n] => reg.name = (*n).to_string(),
-                    ["revision", rev] => {
-                        if let Ok(r) = rev.parse::<u16>() {
-                            reg.revision = r;
-                        }
-                    }
-                    ["instance", inst, "vlan", rest @ ..] => {
-                        if let Ok(inst_id @ 0..=4094) = inst.parse::<u16>() {
-                            let joined = rest.join("");
-                            if let Some(ranges) = nxos::config::vlan_list(&joined) {
-                                for (lo, hi) in ranges {
-                                    for v in lo..=hi {
-                                        if inst_id == 0 {
-                                            reg.vlans.remove(&v);
-                                        } else {
-                                            reg.vlans.insert(v, inst_id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(rest) = lower.strip_prefix("vlan ") {
-            let trimmed = rest.trim();
-            if let Some(ranges) = nxos::config::vlan_list(trimmed) {
-                for (lo, hi) in ranges {
-                    configured_vlans.extend(lo..=hi);
-                }
-            }
         } else if let Some(item) = setting(line, file) {
             global.push(item);
         }

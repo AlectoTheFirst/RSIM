@@ -11,6 +11,8 @@ Pair each handled path in the [classification table](../../../crates/rsim-ingest
 - Interface `service-policy` supports input and output policies with or without `type qos`. Classify `type queuing` as irrelevant. Unsupported forms such as `type pbr` and `type epbr` make traffic through that interface uncertain in both directions.
 - Check [NX-OS 10.3(x) ePBR L3](https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/epbr/cisco-nexus-9000-series-nx-os-epbr-configuration-guide-103x/m-configuring-epbr-l3.html) for the interface association. Keep both forward and reverse bindings at ingress. Preserve the address family and binding line in the unsupported service chain result. Policy and service definitions alone cannot direct traffic.
 
+Use the local VLAN assignment and the current spanning tree port row for MST. The [NX-OS 10.3(x) MST guide](https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/layer-2-switching/cisco-nexus-9000-nx-os-layer-2-switching-configuration-guide-103x/m-configuring-mst.html) describes region identity. Check both ends of a boundary trunk independently.
+
 ## Routes and neighbours
 
 A partial extraction can replace a complete route blob with a `Fresh` blob that has no change hash. Check the extraction error and the [route lookup](../../../crates/rsim-ingest/src/nxos/lower.rs). An unread path or fewer selected paths than `ucast-nhops` makes the prefix uncertain. An unread prefix container can affect every nonlocal lookup in its VRF and address family. Preserve the spans of the unread rows.

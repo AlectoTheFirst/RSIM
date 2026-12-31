@@ -1,6 +1,8 @@
 //! Stable spanning trees for the connected instances affected by a scenario.
 
 mod cisco;
+mod mst;
+pub use mst::Mst;
 mod solver;
 
 use std::collections::{BTreeMap, BTreeSet};

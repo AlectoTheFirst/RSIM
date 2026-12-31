@@ -167,13 +167,14 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    read_with_routes(sections, names, routes(sections, &Names::default()))
+    read_with_routes(sections, names, routes(sections, &Names::default()), None)
 }
 
 pub(crate) fn read_with_routes(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
     names: &Names,
     mut rib: Section<Rib>,
+    mst: Option<&crate::stp::Mst>,
 ) -> State {
     if let Some(Ok(routes)) = &mut rib {
         for path in &mut routes.paths {
@@ -234,7 +235,10 @@ pub(crate) fn read_with_routes(
             groups(p, names, "VIRTUAL_IP_ADDRESS", "VIRTUAL_MAC_ADDRESS")
         }),
         mac_table: section(sections, "mac_table", |p, _| Ok(mac_table(p))),
-        stp: section(sections, "spanning_tree", |p, text| stp(p, text, names)),
+        stp: match mst {
+            Some(m) => sections.get("spanning_tree").map(|s| m.ports(s, names)),
+            None => section(sections, "spanning_tree", |p, text| stp(p, text, names)),
+        },
         vlans: section(sections, "vlans", |p, _| vlans(p)),
         arp_vrfs: sections.get("arp_vrfs").map(|(bytes, file)| {
             neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)

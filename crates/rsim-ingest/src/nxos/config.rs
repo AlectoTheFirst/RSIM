@@ -548,6 +548,8 @@ pub struct NatPool {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// VLAN instances for a current MST observation.
+    pub mst: Option<crate::stp::Mst>,
     /// Lines selecting the strict system control-plane policy.
     pub copp_strict: Vec<Lines>,
     /// Marking policies and class maps defined in the same running config.
@@ -665,6 +667,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         read: BTreeSet::new(),
     };
     let mut cfg = Config {
+        mst: crate::stp::Mst::read(doc, &mut r.read),
         marking: super::marking::Policies::read(doc),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..Config::default()

@@ -418,7 +418,7 @@ pub fn state_of(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
-    let mut st = super::state::read(sections, &names);
+    let mut st = super::state::read_with_mst(sections, &names, cfg.mst.as_ref());
     st.no_mac_table = !col.unread_macs().is_empty()
         || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st

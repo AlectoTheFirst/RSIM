@@ -202,6 +202,54 @@ fn arp_vrfs_text() -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ordinary_capture_pairs_the_local_mst_map_with_each_observed_port_state() {
+    use rsim_ingest::{iosxe, route_tables::RouteTables};
+    let mut e = env();
+    for (instance, forwarding) in [(1, true), (2, false), (1, true)] {
+        let config = format!(
+            "hostname e1\nspanning-tree mode mst\nspanning-tree mst configuration\n name LAB\n revision 2\n instance {instance} vlan 10\n!\nvlan 10\ninterface GigabitEthernet1/0/5\n switchport mode trunk\n"
+        );
+        let mut tree = String::new();
+        for (id, role) in [(1, "Desg FWD"), (2, "Altn BLK")] {
+            tree.push_str(&format!("\nMST{id}\n  Spanning tree enabled protocol mstp\nInterface Role Sts Cost Prio.Nbr Type\n----------------\nGi1/0/5 {role} 4 128.5 P2p\n"));
+        }
+        e.t.clear_log();
+        set(&e.t, "config", &config);
+        set(&e.t, "spanning_tree", &tree);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        for command in ["show running-config", "show spanning-tree"] {
+            assert!(e.t.log().contains(&("e1".into(), command.into())));
+        }
+        let stored = blob(&e, "config");
+        assert_eq!(stored.trim(), config.trim());
+        let doc = iosxe::read_text(stored.as_bytes());
+        let table = iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc)));
+        let cfg = iosxe::read(&doc, &table);
+        let observed = blob(&e, "spanning_tree");
+        assert_eq!(observed.trim(), tree.trim());
+        let sections = [(
+            "spanning_tree".into(),
+            (observed.into_bytes(), "e1/spanning_tree".into()),
+        )]
+        .into_iter()
+        .collect();
+        let key = ("GigabitEthernet1/0/5".to_owned(), 10);
+        let state = iosxe::lower::state_of(&cfg, &sections)
+            .stp
+            .unwrap()
+            .unwrap();
+        use iosxe::state::StpState;
+        let wanted = if forwarding {
+            StpState::Forwarding
+        } else {
+            StpState::NotForwarding
+        };
+        assert_eq!(state[&key].0, wanted);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_first_cycle_keeps_each_text_answer() {
     let mut e = env();
     let r = e.c.run_cycle().await.unwrap();

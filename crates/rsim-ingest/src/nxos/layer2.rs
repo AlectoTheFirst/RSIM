@@ -1302,6 +1302,38 @@ impl L<'_> {
                             }
                             continue;
                         }
+                        if let Some(mst) = &cfg.mst {
+                            let instance = mst.instance(v);
+                            let mut spans = vec![span.clone()];
+                            if let Some((_, row)) = state {
+                                spans.push(row.clone());
+                            }
+                            if let Some((_, lines)) = instance {
+                                spans.push(self.span(lines));
+                            }
+                            let forwarding = state.and_then(|(f, _)| *f);
+                            let reason = match (forwarding, instance) {
+                                (Some(fwd), Some((id, _))) => format!(
+                                    "{name}: MST{id} {} in VLAN {v}",
+                                    if fwd { "forwarding" } else { "blocked" }
+                                ),
+                                _ => format!(
+                                    "{name}: MST port state or mapping not known in VLAN {v}"
+                                ),
+                            };
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding,
+                                    reason,
+                                    spans,
+                                },
+                            );
+                            if forwarding != Some(false) {
+                                copies.push((v, true));
+                            }
+                            continue;
+                        }
                         match state {
                             Some((Some(false), row)) => {
                                 blocked.insert(self.bd(v), row.clone());
