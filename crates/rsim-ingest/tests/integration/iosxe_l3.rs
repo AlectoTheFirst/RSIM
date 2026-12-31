@@ -3811,3 +3811,113 @@ fn observed_acl_order_duplicates_gaps_and_bindings_are_independent() {
     .unwrap();
     assert!(candidate.validation.iter().all(|v| v.object != "WAN2-IN"));
 }
+
+#[test]
+fn a_configured_gre_tunnel_is_unsupported_only_on_the_selected_path() {
+    // The provider link is the physical path to the peer. The tunnel
+    // subnet is reachable only after encapsulation, outside this profile.
+    let native = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace(" ip access-group WAN2-IN in\n", "");
+    let ingress = "GigabitEthernet0/0/4";
+    let query = |t: &Twin, dst: &str| {
+        Executor::new(t)
+            .run(
+                &Query::path(t, &header("198.51.100.77", 40000, dst, 443))
+                    .with_ingress("edge1", ingress),
+            )
+            .unwrap()
+    };
+    let original = linked_config(native.as_bytes(), &sections());
+    let control = query(&original, "198.51.100.6");
+    assert_eq!(
+        only(&control).0,
+        VerdictKind::Deliver,
+        "{:?}",
+        show(&control)
+    );
+    assert_eq!(only_reply(&control).0, VerdictKind::Deliver);
+    let config = native.replace(
+        "interface Loopback0",
+        "interface Tunnel47
+ ip address 172.18.47.1 255.255.255.252
+ tunnel source GigabitEthernet0/0/4
+ tunnel destination 198.51.100.77
+ tunnel mode gre ip
+ no shutdown
+!
+interface Loopback0",
+    );
+    let rib = RIB.replace(
+        "S*    0.0.0.0/0",
+        "C     172.18.47.0/30 is directly connected, Tunnel47
+L     172.18.47.1/32 is directly connected, Tunnel47
+S*    0.0.0.0/0",
+    );
+    let mut obs = with_section("rib", &rib);
+    obs.get_mut("interfaces").unwrap().0.extend_from_slice(
+        b"\nTunnel47 is up, line protocol is up
+  Hardware is Tunnel
+  Internet address is 172.18.47.1/30
+  MTU 1476 bytes, BW 100 Kbit/sec, DLY 50000 usec,
+",
+    );
+    let t = linked_config(config.as_bytes(), &obs);
+    let inner = query(&t, "172.18.47.2");
+    let branch = inner.branches().next().unwrap();
+    let last = branch.steps.last().unwrap();
+    assert_eq!(
+        branch.verdict.kind(),
+        VerdictKind::Unknown,
+        "{:?}",
+        show(&inner)
+    );
+    assert_eq!(
+        last.reason.code,
+        rsim_core::ReasonCode::UnhandledStanza,
+        "{:?}",
+        show(&inner)
+    );
+    assert!(
+        last.reason.detail.contains("tunnel mode gre ip"),
+        "{:?}",
+        show(&inner)
+    );
+    assert!(last.provenance.iter().any(|s| &*s.file == "edge1/config"));
+    assert!(inner.replies.is_empty());
+    // Tunnel10 in the original capture has a fixed peer and default mode.
+    let default_mode = query(&original, "203.0.113.254");
+    let branch = default_mode.branches().next().unwrap();
+    let step = branch.steps.last().unwrap();
+    assert_eq!(
+        step.reason.code,
+        rsim_core::ReasonCode::UnhandledStanza,
+        "{:?}",
+        show(&default_mode)
+    );
+    assert!(step.reason.detail.contains("tunnel destination"));
+    let multipoint = config.replace("tunnel mode gre ip", "tunnel mode gre multipoint");
+    let doc = iosxe::read_text(multipoint.as_bytes());
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    assert!(
+        cfg.interfaces
+            .iter()
+            .find(|i| i.name == "Tunnel47")
+            .unwrap()
+            .gre_peer
+            .is_none()
+    );
+    let after = query(&t, "198.51.100.6");
+    assert_eq!(only(&control), only(&after));
+    assert_eq!(only_reply(&control), only_reply(&after));
+    delta::same_path(
+        &control,
+        &query(
+            &linked_config(native.as_bytes(), &sections()),
+            "198.51.100.6",
+        ),
+    );
+}

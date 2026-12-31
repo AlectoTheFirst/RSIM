@@ -43,6 +43,8 @@ const SHARED_ALL_IP: &str = "ip";
 /// functions.
 pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
+    /// A fixed peer on a point-to-point interface needs no ARP or ND.
+    pub(crate) peer: Option<String>,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
     pub(crate) oper_up: Option<bool>,
@@ -529,6 +531,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         active.push(Port {
             i: p,
+            peer: None,
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
             dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
@@ -1936,7 +1939,10 @@ pub(crate) fn next_hops(
                 (InterfaceId::new(&i.name), l.id(&f))
             })
             .collect(),
-        point_to_point: BTreeMap::new(),
+        point_to_point: active
+            .iter()
+            .filter_map(|p| Some((InterfaceId::new(&p.i.name), p.peer.clone()?)))
+            .collect(),
     });
     for p in active {
         let i = &p.i;

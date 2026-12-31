@@ -908,6 +908,9 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         }
         active.push(Port {
             i: lowered,
+            peer: i
+                .gre_peer
+                .map(|addr| format!("configured tunnel destination {addr}")),
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
             dot1q: i

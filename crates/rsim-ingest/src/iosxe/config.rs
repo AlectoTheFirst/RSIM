@@ -102,6 +102,8 @@ pub struct Interface {
     pub fhrp: Vec<FhrpGroup>,
     /// The lines of the `glbp` groups.
     pub glbp: Vec<Lines>,
+    /// Fixed GRE peer. The encapsulation lines remain unhandled.
+    pub gre_peer: Option<Ipv4Addr>,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
     /// The masked lines that the handlers do not read: the unhandled
@@ -666,12 +668,31 @@ fn ipv4_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
     Some((format!("{a}/{len}"), rest))
 }
 
+/// The IOS XE interface command reference, "tunnel mode", gives GRE as
+/// the default. A point-to-point tunnel resolves its inner next hop to
+/// the configured peer, without ARP. Leave multipoint modes separate.
+fn gre_peer(s: &Stanza) -> Option<Ipv4Addr> {
+    let mut source = false;
+    let mut peer = None;
+    for child in s.children() {
+        match words(&child.key).as_slice() {
+            ["tunnel", "source", _, ..] if !source => source = true,
+            ["tunnel", "destination", addr] if peer.is_none() => peer = Some(addr.parse().ok()?),
+            ["tunnel", "mode", "gre", "ip"] => {}
+            ["tunnel", "source" | "destination" | "mode", ..] => return None,
+            _ => {}
+        }
+    }
+    peer.filter(|_| source)
+}
+
 fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
     r.mark(s);
     let mut i = Interface {
         name: name.to_string(),
         lines: lines_of(s),
         unhandled: r.unhandled_children(s),
+        gre_peer: name.starts_with("Tunnel").then(|| gre_peer(s)).flatten(),
         ..Interface::default()
     };
     for c in s.children() {
