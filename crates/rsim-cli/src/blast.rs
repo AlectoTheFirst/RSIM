@@ -271,13 +271,7 @@ fn symmetry(before: &Answer, after: &Answer, limit: usize) -> SymmetryDiff {
 type Leg<'a> = (&'a BranchBriefJson, Option<&'a ReplyBriefJson>);
 
 fn legs(a: &AnswerBriefJson) -> Vec<Leg<'_>> {
-    a.branches
-        .iter()
-        .map(|b| {
-            let r = a.replies.iter().find(|r| r.forward_branch == b.index);
-            (b, r)
-        })
-        .collect()
+    crate::diff::pair_replies(&a.branches, &a.replies, |b| b.index, |r| r.forward_branch)
 }
 
 /// The reply of a leg with no branch index.

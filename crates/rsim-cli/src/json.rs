@@ -220,8 +220,7 @@ fn acl_checks(
 /// and a reply answer lists at most `left` branches and takes them from
 /// `left`. The replies of an answer take their branches from `left`.
 fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> Render<AnswerJson> {
-    let listed = listed_branches(a, left, top);
-    let total = a.checked_branch_count();
+    let (listed, total) = listed_branches(a, left, top);
     Ok(AnswerJson {
         acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
@@ -301,13 +300,24 @@ pub const LISTED_BRANCHES: usize = 1024;
 /// The listed branches of an answer: the first [`LISTED_BRANCHES`] of a
 /// top answer, and the first `left` of a reply answer, which they take
 /// from `left`.
-fn listed_branches<'a>(a: &'a Answer, left: &mut usize, top: bool) -> Vec<BranchView<'a>> {
-    if top {
-        return a.branches().take(LISTED_BRANCHES).collect();
+fn listed_branches<'a>(
+    a: &'a Answer,
+    left: &mut usize,
+    top: bool,
+) -> (Vec<BranchView<'a>>, Option<usize>) {
+    let limit = if top { LISTED_BRANCHES } else { *left };
+    let listed: Vec<_> = a.branches().take(limit).collect();
+    if !top {
+        *left -= listed.len();
     }
-    let listed: Vec<_> = a.branches().take(*left).collect();
-    *left -= listed.len();
-    listed
+    // A traversal ending before its listing limit already counted every
+    // branch. Only a saturated listing needs a separate DAG count.
+    let total = if listed.len() < limit {
+        Some(listed.len())
+    } else {
+        a.checked_branch_count()
+    };
+    (listed, total)
 }
 
 /// The index and the reply of each listed branch with a reply, in branch
@@ -316,9 +326,10 @@ fn listed_replies<'a>(
     a: &'a Answer,
     listed: &'a [BranchView<'a>],
 ) -> impl Iterator<Item = (usize, &'a ReplyResult)> {
+    let replies = a.reply_index();
     listed
         .iter()
-        .filter_map(move |b| a.reply_for(b).map(|r| (b.index, r)))
+        .filter_map(move |b| replies.get(b).map(|r| (b.index, r)))
 }
 
 /// The cut of the branch list, if the answer has more branches than
@@ -418,7 +429,7 @@ struct Shared {
     compact: Option<compact::Index>,
     packets: RenderedPackets,
     /// A leaf reply and the start of its branch IDs in the compact dictionary.
-    replies: HashMap<(*const Answer, usize), (AnswerJson, usize)>,
+    replies: HashMap<*const Answer, (AnswerJson, usize)>,
     sessions: HashMap<*const Answer, Option<u32>>,
 }
 
@@ -449,13 +460,11 @@ fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> Render<Answe
     if !a.replies.is_empty() {
         return answer_json(a, left, false, shared);
     }
-    let listed = if *left == 0 {
-        0
-    } else {
-        a.branch_count().min(*left)
-    };
-    let key = (std::ptr::from_ref(a), listed);
-    if let Some((j, start)) = shared.replies.get(&key) {
+    let key = std::ptr::from_ref(a);
+    if let Some((j, start)) = shared.replies.get(&key)
+        && j.branches.len() <= *left
+    {
+        let listed = j.branches.len();
         *left -= listed;
         if let Some(index) = &mut shared.compact {
             index
@@ -938,9 +947,10 @@ pub fn try_brief_json(a: &Answer, form: rsim_contract::args::Form) -> Render<Ans
     brief_answer_json(a, form, &mut left, true, &mut HashMap::new())
 }
 
-/// The brief reply answers that the replies of an answer share, by the
-/// address of the reply answer and the number of its listed branches.
-type BriefReplies = HashMap<(*const Answer, usize), AnswerBriefJson>;
+/// The listing budget only decreases during rendering. A cached reply
+/// fits when its listed branches fit. A partial reply exhausted the
+/// remaining budget, so it can only be reused if its listing is empty.
+type BriefReplies = HashMap<*const Answer, AnswerBriefJson>;
 
 /// The brief form of an answer, with the listed branches of
 /// [`answer_json`].
@@ -952,8 +962,7 @@ fn brief_answer_json(
     shared: &mut BriefReplies,
 ) -> Render<AnswerBriefJson> {
     let lines = form == rsim_contract::args::Form::Steps;
-    let listed = listed_branches(a, left, top);
-    let total = a.checked_branch_count();
+    let (listed, total) = listed_branches(a, left, top);
     Ok(AnswerBriefJson {
         acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
@@ -1037,14 +1046,11 @@ fn brief_reply_json(
     if !a.replies.is_empty() {
         return brief_answer_json(a, form, left, false, shared);
     }
-    let listed = if *left == 0 {
-        0
-    } else {
-        a.branch_count().min(*left)
-    };
-    let key = (std::ptr::from_ref(a), listed);
-    if let Some(j) = shared.get(&key) {
-        *left -= listed;
+    let key = std::ptr::from_ref(a);
+    if let Some(j) = shared.get(&key)
+        && j.branches.len() <= *left
+    {
+        *left -= j.branches.len();
         return Ok(j.clone());
     }
     let j = brief_answer_json(a, form, left, false, shared)?;

@@ -7,7 +7,10 @@ use rsim_contract::json::{
     SetAnswerOut, StepOut, VERSION,
 };
 use rsim_contract::twin::TwinJson;
-use rsim_engine::{Answer, Executor, Twin};
+use rsim_engine::{Answer, BranchView, ExecOptions, Executor, Twin};
+
+mod steps;
+pub use steps::Steps;
 
 /// Borrow the validated input for all views of a single interaction.
 #[derive(Clone, Copy)]
@@ -25,15 +28,41 @@ pub struct Execution<'a> {
 
 impl<'a> Request<'a> {
     pub fn execute(self, model: &'a Loaded) -> Result<Execution<'a>, QueryError> {
-        let answer = match self {
-            Request::Path(p) => run(p, model)?,
-            Request::Set(s) => run_set(s, model)?,
+        self.execute_with_run_limit(model, ExecOptions::default().max_runs)
+    }
+
+    /// Keep a set and all its reply owners together under an explicit
+    /// preparation limit. This changes neither the node and branch limits
+    /// nor the default service budget. Inspect refusals in the answer.
+    pub fn execute_with_run_limit(
+        self,
+        model: &'a Loaded,
+        max_runs: usize,
+    ) -> Result<Execution<'a>, QueryError> {
+        let options = ExecOptions {
+            max_runs,
+            ..ExecOptions::default()
         };
+        let answer = self.run(model, options)?;
         Ok(Execution {
             model,
             request: self,
             answer,
         })
+    }
+
+    fn run(self, twin: &Twin, options: ExecOptions) -> Result<Answer, QueryError> {
+        let query = match self {
+            Request::Path(input) => {
+                #[cfg(test)]
+                PATH_RUNS.set(PATH_RUNS.get() + 1);
+                input.to_query(twin)?
+            }
+            Request::Set(input) => input.to_query(twin)?,
+        };
+        Executor::with_options(twin, options)
+            .run(&query)
+            .map_err(|e| crate::error::from_exec(&e))
     }
 }
 
@@ -62,12 +91,7 @@ thread_local! {
 
 /// Runs the query on the twin and gives the engine answer.
 pub fn run(input: &QueryInput, twin: &Twin) -> Result<Answer, QueryError> {
-    #[cfg(test)]
-    PATH_RUNS.set(PATH_RUNS.get() + 1);
-    let q = input.to_query(twin)?;
-    Executor::new(twin)
-        .run(&q)
-        .map_err(|e| crate::error::from_exec(&e))
+    Request::Path(input).run(twin, ExecOptions::default())
 }
 
 pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryError> {
@@ -207,10 +231,7 @@ pub struct StepRef {
 
 /// Runs the set query on the twin and gives the engine answer.
 pub fn run_set(input: &SetInput, twin: &Twin) -> Result<Answer, QueryError> {
-    let q = input.to_query(twin)?;
-    Executor::new(twin)
-        .run(&q)
-        .map_err(|e| crate::error::from_exec(&e))
+    Request::Set(input).run(twin, ExecOptions::default())
 }
 
 pub fn set(input: &SetInput, twin: &Loaded) -> Result<SetAnswerOut, QueryError> {
@@ -290,13 +311,26 @@ fn step_of(
             count(answer)
         ))
     })?;
+    render_step(&branch, at, topology, twin, query)
+}
+
+fn render_step(
+    branch: &BranchView<'_>,
+    at: StepRef,
+    topology: &str,
+    twin: &TwinJson,
+    query: QueryJson,
+) -> Result<StepOut, QueryError> {
     let step = branch.steps.get(at.step).ok_or_else(|| {
-        no_such(format!(
-            "step {} is not in branch {}; the branch has {} steps",
-            at.step,
-            at.branch,
-            branch.steps.len()
-        ))
+        QueryError::new(
+            ErrorCode::NoSuchStep,
+            format!(
+                "step {} is not in branch {}; the branch has {} steps",
+                at.step,
+                at.branch,
+                branch.steps.len()
+            ),
+        )
     })?;
     Ok(StepOut {
         rsim_json: VERSION,

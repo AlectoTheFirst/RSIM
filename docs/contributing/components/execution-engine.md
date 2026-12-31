@@ -42,6 +42,8 @@ The nodes of a run form a directed acyclic graph. Use `Answer::visit_steps` for 
 
 ## Start and verify replies
 
+For repeated random access, borrow `Answer::branch_index()` once per immutable execution. Use `Answer::reply_index()` to look up multiple replies by run and terminal edge, including explicit refusals. Each index borrows its answer. Drop the index before changing any run or reply. The service's `Execution::steps()` keeps those indexes and builds a return index on first use of each shared reply.
+
 When replies are enabled, record one result per delivered terminal edge in order of first encounter within each run. An `Exit` has no reply. Resolve a path's reply by run, node and edge with `reply_for`. Share a reply within a run only when the destination, device, interface, device delivery VRF, routed egress status, packets and flow state agree.
 
 Build the [reply packets](../../../crates/rsim-core/src/packet_set.rs) with `trace_reply`. Copy the delivering branch's [flow state](../../../crates/rsim-core/src/flow_state.rs) into the reply arena and call `start_reply`. ICMP and ICMPv6 echo requests give echo replies. TCP SYN alone gives SYN-ACK and SYN-ACK gives ACK. A reset has no automatic response. Explicit reply flags model a hypothetical response. Leave other TCP flags, other ICMP types and codes, DSCP and ECN unstated.
@@ -61,6 +63,7 @@ Keep arenas local to each query. Give each walk its own arena and share one aren
 - `max_steps` applies per path. `max_branches` covers forward and reply walks together. Count a branch entering a shared subtree once. Preserve completed results and mark unresolved traffic `Unknown` with `StepBudget`.
 - Freed nodes still count against `node_budget`. If a walk exceeds the budget after freeing nodes, retry in a fresh arena with `Sweep::Off`. Avoid charging twice for the same attempt.
 - If a forward run still exceeds the budget, split on the first varying original bit, zero first. Reserve room for both parts and pending runs. An unsplittable or run-limited part gets `Unknown` with `SetBudget`. Apply `max_runs` separately to replies. Charge before preparing a distinct reply, including a failed start. Reusing an identical reply consumes no further run. Check `ReplyStats` for the number of preparations and reuses. A reply over its run or node limit gives `NotRun` with the cause.
+- The default preparation limit is 256. A library caller can use `Request::execute_with_run_limit` on a pinned model, or `Executor::with_options` with `ExecOptions::max_runs`. Choose a limit for the original request and the distinct returns before starting the execution. For example, 512 unique destinations with one return each need room for at least 512 preparations. Node and branch limits still apply. Inspect every result for refusals.
 - Check arena faults before interpreting empty sets. Propagate other packet set faults as `ExecError::PacketSet`.
 
 ## Regression tests

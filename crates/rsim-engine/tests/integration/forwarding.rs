@@ -1298,16 +1298,31 @@ mod dag {
     #[test]
     fn seeking_a_walk_skips_whole_subtrees_and_distinguishes_overflow() {
         let small = run(diamonds_10(), ExecOptions::default());
+        let index = small.branch_index();
+        assert_eq!(index.checked_branch_count(), Some(1024));
         for b in small.branches() {
             let got = small.branch_at(b.index).unwrap();
+            let selected = index.get(b.index).unwrap();
+            assert_eq!(selected.steps, b.steps);
+            assert_eq!(selected.end, b.end);
+            assert_eq!(selected.index, b.index);
+            assert_eq!(selected.delay, b.delay);
+            assert_eq!(selected.mtu, b.mtu);
             assert_eq!(got.steps, b.steps);
             assert_eq!(got.end, b.end);
             assert_eq!(got.index, b.index);
         }
         assert!(small.branch_at(1024).is_none());
+        assert!(index.get(1024).is_none());
         let mut a = run(&diamonds(usize::BITS as usize), ExecOptions::default());
         assert_eq!(a.checked_branch_count(), None);
         assert_eq!(a.branch_at(usize::MAX).unwrap().index, usize::MAX);
+        let index = a.branch_index();
+        assert_eq!(index.checked_branch_count(), None);
+        assert_eq!(
+            index.get(usize::MAX).unwrap().steps,
+            a.branch_at(usize::MAX).unwrap().steps
+        );
 
         // A chain with two successors per node and a single end has 2^n walks.
         // Replacing one subtree at each fork with one end gives 1 + 2 + ... + 2^(n-1).
@@ -1336,6 +1351,10 @@ mod dag {
         assert_eq!(a.checked_branch_count(), Some(usize::MAX));
         assert!(a.branch_at(usize::MAX).is_none());
         assert_eq!(a.branch_at(usize::MAX - 1).unwrap().steps.len(), 1);
+        let index = a.branch_index();
+        assert_eq!(index.checked_branch_count(), Some(usize::MAX));
+        assert!(index.get(usize::MAX).is_none());
+        assert_eq!(index.get(usize::MAX - 1).unwrap().steps.len(), 1);
     }
 
     #[test]

@@ -782,6 +782,7 @@ fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
         return vec![row];
     }
     let mut out = Vec::new();
+    let replies = a.reply_index();
     for b in a.branches() {
         if b.verdict.kind() != VerdictKind::Deliver {
             continue;
@@ -797,7 +798,7 @@ fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
             detail,
             provenance,
         };
-        let x = match a.reply_for(&b) {
+        let x = match replies.get(&b) {
             Some(ReplyResult::Ran(x)) => x,
             Some(ReplyResult::NotRun(why)) if why == ReplyResult::TCP_RESET => {
                 out.push(reset_reply(format!("branch {}", b.index)));
