@@ -756,6 +756,37 @@ impl OspfRoutes {
         out
     }
 
+    /// One fully resolved intra-area result, with no ambiguity about
+    /// the process, path limit, or route selection.
+    pub(crate) fn intra_area(&self, prefix: Prefix, version: Version, process: &str) -> bool {
+        let Some([name]) = self.0.processes.get(&version).map(Vec::as_slice) else {
+            return false;
+        };
+        let Some([calc]) = self
+            .0
+            .by_version
+            .get(&version)
+            .and_then(|r| r.as_deref().ok())
+        else {
+            return false;
+        };
+        let Some([(0, index)]) = self
+            .0
+            .by_prefix
+            .get(&version)
+            .and_then(|by_prefix| by_prefix.get(&prefix))
+            .map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let route = &calc.routes[*index];
+        name == process
+            && route.path_type == PathType::IntraArea
+            && route.unknown.is_none()
+            && route.selection.is_none()
+            && route.alternatives.is_empty()
+    }
+
     /// The selected metric when a single process computes the route.
     pub(crate) fn metric(&self, prefix: Prefix) -> Option<u32> {
         let version = if prefix.is_ipv4() {

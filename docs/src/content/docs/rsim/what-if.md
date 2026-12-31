@@ -268,6 +268,8 @@ For a saved scenario or private draft, blast radius and sweep return `scenario_v
 
 ## Routing after a change
 
+An OSPF cost increase on an unused point-to-point exit can leave a route certain even if the base calculation disagrees with the collected next hops. For a cost-only edit on one router in a single area, rsim checks that the collected intra-area route uses none of the changed exits and that the new calculation selects exactly those collected next hops. The trace keeps the original disagreement and the sources for both paths. Restoring the original costs restores the collected route.
+
 A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
 
 A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.

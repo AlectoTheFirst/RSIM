@@ -467,6 +467,8 @@ struct ScenarioPlan {
     /// The cost layers in the order of the scenario. A later layer of an
     /// interface replaces the cost of an earlier one.
     costs: Vec<CostEdit>,
+    /// All original layers set OSPF costs, with no other kind of edit.
+    only_costs: bool,
     ospf_gaps: Vec<OspfGap>,
     /// Surviving channels and peers whose observed bandwidth predates a member loss.
     partial: BTreeMap<SwitchPort, usize>,
@@ -755,7 +757,7 @@ impl Plan {
     /// Sets the cost of the OSPF interfaces of the cost layers of a device.
     /// `seen` gets each interface of a cost layer that the config has.
     fn costs(
-        &self,
+        &mut self,
         device: &str,
         cfg: &mut rsim_routing::ospf::config::RouterConfig,
         seen: &mut BTreeSet<(String, String)>,
@@ -763,6 +765,23 @@ impl Plan {
         let Plan::Scenario(sc) = self else {
             return;
         };
+        if sc.only_costs
+            && sc.ospf.is_empty()
+            && sc.ospf_gaps.is_empty()
+            && sc.costs.iter().all(|edit| edit.end.0 == device)
+            && let Some(local) = sc.devices.get_mut(device)
+        {
+            // A later layer replaces the earlier cost on the same
+            // interface. Compare the effective values with the original
+            // config before applying any of the edits.
+            let costs = sc
+                .costs
+                .iter()
+                .map(|edit| (edit.end.1.as_str(), edit.cost))
+                .collect();
+            local.ospf_increases =
+                crate::scenario::OspfIncreases::of(cfg, costs).map(std::sync::Arc::new);
+        }
         for edit in sc.costs.iter().filter(|e| e.end.0 == device) {
             if crate::scenario::set_cost(cfg, &edit.end.1, edit.cost) {
                 seen.insert(edit.end.clone());
@@ -2353,6 +2372,9 @@ fn assemble_layers(
         })
         .collect();
     let mut plan = ScenarioPlan {
+        only_costs: layers
+            .iter()
+            .all(|layer| matches!(layer, Layer::Semantic(SemanticPatch::OspfCost { .. }))),
         tree_base: parts.tree_base.clone(),
         gateways: parts.gateways.clone(),
         opaque_topology,
@@ -2681,6 +2703,7 @@ fn assemble_layers(
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
                     ospf_cost_conflicts: Default::default(),
+                    ospf_increases: None,
                 },
             )
         })

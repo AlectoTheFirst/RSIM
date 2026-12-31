@@ -350,7 +350,7 @@ impl DevicePass<'_> {
     }
 
     fn ospf(
-        &self,
+        &mut self,
         targets: &mut Targets,
         name: &str,
         cfg: &mut rsim_routing::ospf::config::RouterConfig,

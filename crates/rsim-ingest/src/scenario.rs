@@ -327,6 +327,113 @@ pub struct DeviceScenario {
     pub ospf_differs: Arc<OspfDiffers>,
     /// A lower cost changed the winner only under observed link metrics.
     pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
+    /// Evidence that only local point-to-point OSPF costs increased.
+    pub ospf_increases: Option<Arc<OspfIncreases>>,
+}
+
+/// A cost-only edit in one process. Keep the original interface evidence
+/// separate from the layer spans and the observed route.
+#[derive(Clone, Debug)]
+pub struct OspfIncreases {
+    vrf: String,
+    version: rsim_routing::ospf::Version,
+    process: String,
+    raised: BTreeMap<String, SourceSpan>,
+}
+
+impl OspfIncreases {
+    pub(crate) fn of(cfg: &RouterConfig, costs: BTreeMap<&str, u32>) -> Option<Self> {
+        use rsim_routing::ospf::config::NetworkType;
+        let mut affected = cfg.processes.iter().filter(|p| {
+            p.interfaces
+                .iter()
+                .any(|i| costs.contains_key(i.name.as_str()))
+        });
+        let p = affected.next()?;
+        if affected.next().is_some()
+            || p.areas.len() != 1
+            || !p.unhandled.is_empty()
+            || !p.redistribute.is_empty()
+        {
+            return None;
+        }
+        let mut raised = BTreeMap::new();
+        for (port, cost) in costs {
+            let interface = p.interfaces.iter().find(|i| i.name == port)?;
+            let old = interface.cost?;
+            if !interface.up
+                || interface.loopback
+                || interface.passive
+                || interface.network != NetworkType::PointToPoint
+                || old == 0
+                || cost < old
+            {
+                return None;
+            }
+            if cost > old {
+                raised.insert(port.to_string(), interface.span.clone());
+            }
+        }
+        Some(Self {
+            vrf: p.vrf.clone(),
+            version: p.version,
+            process: p.process.clone(),
+            raised,
+        })
+    }
+
+    /// The shortest path cannot return through its own root (RFC 2328
+    /// section 16.1). Raising costs only on other root exits cannot
+    /// displace an observed winner. The edited model must independently
+    /// agree on every next hop, including the resolved physical handoff.
+    fn retain(
+        &self,
+        base: &BaseVrf,
+        ospf: &crate::ospf::routes::OspfRoutes,
+        row: &Row,
+        observed: &Route,
+        predicted: &Route,
+    ) -> Option<Route> {
+        let prefix = row.prefix;
+        let kind = RouteKind::Learned(RouteProtocol::Ospf);
+        if row.category != Category::Differ
+            || row.fields != ["next_hops"]
+            || row.vrf != self.vrf
+            || base.backups.contains_key(&prefix)
+            || !base.ospf.intra_area(prefix, self.version, &self.process)
+            || !ospf.intra_area(prefix, self.version, &self.process)
+            || [observed, predicted].iter().any(|route| {
+                route.kind != kind
+                    || route.selection().is_some()
+                    || route.has_discard()
+                    || route.unknown_reason().is_some()
+                    || route.next_hops().is_empty()
+            })
+            || observed
+                .next_hops()
+                .iter()
+                .any(|h| h.gateway.is_none() || self.raised.contains_key(h.interface.as_str()))
+            || (!self.raised.is_empty() && observed.next_hops() != predicted.next_hops())
+        {
+            return None;
+        }
+        let original = base.collected.get(&prefix)?;
+        if original.next_hops() != observed.next_hops() || original.kind != kind {
+            return None;
+        }
+        let mut kept = observed.clone();
+        for span in row
+            .spans
+            .iter()
+            .chain(&predicted.spans)
+            .chain(self.raised.values())
+        {
+            if !kept.spans.contains(span) {
+                kept.spans.push(span.clone());
+            }
+        }
+        Some(kept)
+    }
 }
 
 impl Pass {
@@ -813,6 +920,7 @@ pub(crate) fn finish<'a>(
                         s.routing,
                         &doubt,
                         s.ospf_cost_conflicts.get(vrf),
+                        s.ospf_increases.as_deref().map(|edit| (edit, ospf)),
                         sides,
                     )
                 }
@@ -1126,6 +1234,7 @@ pub fn forward(
         routing,
         doubt,
         None,
+        None,
         &rsim_guard::Sides::default(),
     )
 }
@@ -1140,12 +1249,12 @@ fn forward_with_attributes(
     routing: bool,
     doubt: &BTreeSet<Prefix>,
     cost_conflicts: Option<&BTreeSet<Prefix>>,
+    ospf_increases: Option<(&OspfIncreases, &crate::ospf::routes::OspfRoutes)>,
     sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
-    let rows: BTreeMap<Prefix, Category> =
-        base.rows.iter().map(|r| (r.prefix, r.category)).collect();
+    let rows: BTreeMap<Prefix, &Row> = base.rows.iter().map(|r| (r.prefix, r)).collect();
     let mine: BTreeMap<Prefix, Route> = t.entries().into_iter().collect();
     let was: BTreeMap<Prefix, Route> = base.computed.entries().into_iter().collect();
     let now: BTreeMap<Prefix, Route> = computed.entries().into_iter().collect();
@@ -1167,7 +1276,7 @@ fn forward_with_attributes(
         }
         let collected_base = base.collected.get(&p);
         let same = || view(collected_base.as_ref()) == view(b) && known(b);
-        match rows.get(&p) {
+        match rows.get(&p).map(|row| row.category) {
             Some(Category::Match) => true,
             Some(Category::Seeded) => {
                 collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
@@ -1311,6 +1420,19 @@ fn forward_with_attributes(
                 let collected_base = base.collected.get(&p);
                 if matches(p) {
                     replace(p, s)
+                } else if let Some((costs, ospf)) = ospf_increases
+                    && (!costs.raised.is_empty() || unchanged)
+                    && !competing
+                    && !doubt.contains(&p)
+                    && down.is_empty()
+                    && matches!(class, Some(Class::Compared))
+                    && let (Some(row), Some(observed), Some(predicted)) = (rows.get(&p), col, s)
+                    && let Some(route) = costs.retain(base, ospf, row, observed, predicted)
+                {
+                    Some((
+                        with_layers(&route, spans),
+                        RibGuardFlag::DiffersFromCollected,
+                    ))
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());
                     from.map(|r| {
