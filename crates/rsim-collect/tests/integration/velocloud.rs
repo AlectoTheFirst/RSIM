@@ -1085,28 +1085,22 @@ async fn a_failed_refresh_keeps_the_module_with_its_first_time_as_stale() {
     assert_eq!(branch["_freshness"]["observed_at_ms"], json!(T0));
     assert_eq!(branch["_freshness"]["stale"], json!(true));
     assert_eq!(after["edge-hub"]["_freshness"]["stale"], json!(false));
-    // The stale flag does not change the hash of the section.
-    let spec = &section(&s, "edge_modules").spec;
     let keys = keys::keys();
-    let hash = |bytes: &[u8]| {
-        rsim_store::change_hash_kept(&keys, spec.format, bytes, spec.volatile, spec.keep).unwrap()
+    let hash = |v: &Value| {
+        let bytes = serde_json::to_vec_pretty(v).unwrap();
+        velocloud::module_hash(&keys, &bytes).unwrap()
     };
-    assert_eq!(
-        hash(
-            section(&first, "edge_modules")
-                .result
-                .as_ref()
-                .unwrap()
-                .as_slice()
-        ),
-        hash(
-            section(&s, "edge_modules")
-                .result
-                .as_ref()
-                .unwrap()
-                .as_slice()
-        )
-    );
+    assert_ne!(hash(&before), hash(&after));
+    let mut renamed = after.clone();
+    renamed["edge-branch"]["_freshness"] = json!({"modules":{"stale":true}});
+    assert_eq!(hash(&after), hash(&renamed));
+    renamed["edge-branch"]["_freshness"]["modules"]["stale"] = json!(false);
+    assert_eq!(hash(&before), hash(&renamed));
+    let mut later = before.clone();
+    later["edge-hub"]["_freshness"]["observed_at_ms"] = json!(T0 + 60000);
+    assert_eq!(hash(&before), hash(&later));
+    later["edge-hub"]["WAN"] = json!({"data":{"links":[]}});
+    assert_ne!(hash(&before), hash(&later));
     // A transport error is a failed refresh too.
     v.t.reply(&v.dev(0), &command, Err(TransportError::Timeout));
     let s = fetch(&src, &d).await;
@@ -1152,14 +1146,31 @@ async fn the_modules_of_an_edge_that_leaves_the_listing_are_dropped() {
     assert_eq!(memory.edges(&id), ["edge-branch", "edge-hub"]);
     let hub = v.ents[0].rows_mut().remove(1);
     v.load();
-    // A gap of another edge does not stop the eviction.
-    v.t.reply_status(&id, &post(MODULES, modules_body(12, 101)), 403, "denied");
+    // A permission gap revokes the surviving module too. It must not
+    // reappear on a later transient failure or a longer refresh interval.
+    let command = post(MODULES, modules_body(12, 101));
+    v.t.reply_status(&id, &command, 403, "denied");
     tokio::time::advance(Duration::from_secs(1801)).await;
-    fetch(&src, &d).await;
-    assert_eq!(memory.edges(&id), ["edge-branch"]);
+    let denied = fetch(&src, &d).await;
+    assert_eq!(
+        answer(&denied, "edge_modules")["edge-branch"]["_capability"]["status"],
+        "unavailable"
+    );
+    assert!(memory.edges(&id).is_empty());
+    v.t.reply_status(&id, &command, 503, "unavailable");
+    tokio::time::advance(MINUTE).await;
+    let failed = fetch(&src, &d).await;
+    assert_eq!(
+        answer(&failed, "edge_modules")["edge-branch"]["_capability"]["reason"],
+        "Observation refresh failed"
+    );
+    assert!(memory.edges(&id).is_empty());
     v.load();
     tokio::time::advance(MINUTE).await;
+    v.t.clear_log();
     fetch(&src, &d).await;
+    assert!(v.commands().contains(&command));
+    assert_eq!(memory.edges(&id), ["edge-branch"]);
     v.ents[0].rows_mut().push(hub);
     v.load();
     tokio::time::advance(MINUTE).await;
@@ -1569,4 +1580,261 @@ async fn probe_reads_one_edge_of_each_enterprise() {
         velocloud::probe(&t, &d, BASE, &[]).await,
         [("enterprises".to_string(), Ok(()))]
     );
+}
+
+fn forwarding_enterprise() -> Vco {
+    let read = |name: &str| -> Value {
+        let path = format!(
+            "{}/../rsim-ingest/tests/fixtures/velocloud/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let mut edges = read("edges");
+    for edge in edges.as_array_mut().unwrap() {
+        edge["configuration"]["enterprise"]["modules"][0]["edgeSpecificData"]["segments"][0]["bgp"]
+            ["neighbors"] = json!([]);
+    }
+    edges[0]["configuration"]["enterprise"]["modules"][3]["edgeSpecificData"]["segments"][0]["outbound"] = json!([
+        {"name":"deny-gre","ruleLogicalId":"fw-gre","match":{"proto":47},"action":{"allow_or_deny":"deny"}},
+        {"name":"allow-all","ruleLogicalId":"fw-all","match":{},"action":{"allow_or_deny":"allow"}}
+    ]);
+    let mut modules = read("edge_modules");
+    let peers = read("sdwan_peers");
+    let mut ent = Ent {
+        logical: "ent-1".into(),
+        id: json!(1),
+        edges,
+        profiles: read("profiles"),
+        route_table: read("route_table"),
+        modules: BTreeMap::new(),
+        peers: BTreeMap::new(),
+        bgp: read("bgp_sessions"),
+        bgp_peer_status: json!([]),
+        object_groups: read("object_groups"),
+    };
+    for (id, name) in [(1, "e-br"), (2, "e-hub")] {
+        modules[name].as_object_mut().unwrap().remove("_freshness");
+        ent.modules.insert(id, modules[name].take());
+        ent.peers.insert(id, peers[name].clone());
+    }
+    Vco {
+        t: Arc::new(FakeTransport::new(Duration::ZERO)),
+        ents: vec![ent],
+    }
+}
+
+fn check_overlay(folder: &str, device: &str, cycle: u64, stale: bool) {
+    use rsim_core::{Header, PROTO_TCP, Verdict};
+    use rsim_engine::{Executor, Query};
+    let t = rsim_cli::model::load_store_at(folder, Some(cycle), &[]).unwrap();
+    let prepared = rsim_cli::model::load_for_changes(folder, Some(cycle)).unwrap();
+    assert_eq!(prepared.validation, t.validation);
+    assert_eq!(prepared.identity, t.identity);
+    let br = format!("{device}/edge/e-br");
+    let out = rsim_cli::tables::show("lab", &t, "sdwan-paths", &Default::default()).unwrap();
+    let col = |key| out.columns.iter().position(|k| k == key).unwrap();
+    let select = format!("{br}/sdwan/select/1/e-hub");
+    let live = out
+        .rows
+        .iter()
+        .filter(|row| row[col("function")] == select && row[col("state")] == "up")
+        .count();
+    eprintln!(
+        "{} cycle {cycle}, stale {stale}, live {live}",
+        t.identity.id
+    );
+    assert_eq!(t.source.as_ref().unwrap().failed_devices(), 0);
+    assert_eq!(live, if stale { 0 } else { 2 });
+    let hub = format!("{device}/edge/e-hub");
+    let health = rsim_cli::commands::devices("lab", &t);
+    for edge in [&br, &hub] {
+        let c = health
+            .devices
+            .iter()
+            .find(|r| &r.device == edge)
+            .unwrap()
+            .collection
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            c.failed_sections
+                .iter()
+                .any(|r| r.section == "edge_modules" && r.state == "stale"),
+            stale && edge == &hub
+        );
+    }
+    let missing = out
+        .rows
+        .iter()
+        .find(|row| row[col("function")] == select && row[col("state_reason")] == "stale_modules");
+    assert_eq!(missing.is_some(), stale);
+    if let Some(row) = missing {
+        assert_eq!(row[col("far")], hub);
+        assert!(
+            row[col("provenance")]
+                .to_string()
+                .contains("/edge_modules@")
+        );
+    }
+    for (dst, proto) in [
+        ("10.20.20.1", PROTO_TCP),
+        ("10.10.10.1", PROTO_TCP),
+        ("10.20.20.1", 47),
+    ] {
+        let mut h = Header::request("10.10.10.20".parse().unwrap(), dst.parse().unwrap(), proto);
+        if proto == PROTO_TCP {
+            h = h.with_src_port(40000).with_dst_port(443).with_tcp_flags(2);
+        }
+        let a = Executor::new(&t.twin)
+            .run(&Query::path(&t.twin, &h).with_ingress(br.as_str(), "users"))
+            .unwrap();
+        let remote = dst == "10.20.20.1" && proto == PROTO_TCP;
+        assert_eq!(a.branches().count(), if remote && !stale { 2 } else { 1 });
+        for b in a.branches() {
+            let valid = if proto == 47 {
+                matches!(b.verdict, Verdict::Drop(_))
+            } else if remote && stale {
+                matches!(b.verdict,Verdict::Unknown(r) if r.detail.contains("stale"))
+            } else {
+                matches!(b.verdict, Verdict::Deliver(_))
+            };
+            assert!(valid, "{dst} protocol {proto}: {:?}", b.verdict);
+            if remote && stale {
+                assert!(b.steps.iter().any(|s| {
+                    s.reason.detail.contains(&hub)
+                        && s.provenance
+                            .iter()
+                            .any(|p| p.file.contains("/edge_modules@"))
+                }));
+            }
+            if matches!(b.verdict, Verdict::Deliver(_)) {
+                let reply = a
+                    .reply_of(b.index)
+                    .expect("reply for the delivered request");
+                assert!(reply.branches().all(|r|matches!(r.verdict,Verdict::Unknown(reason) if
+                    if remote {reason.detail.contains("tunnel state to e-br")} else {reason.detail.contains("10.10.10.20")})));
+            } else {
+                assert!(a.reply_for(&b).is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_module_failures_and_recovery_publish_pinned_overlay_decisions() {
+    let mut v = forwarding_enterprise();
+    let d = v.dev(0);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("store"),
+        rsim_store::Keys::provision_for(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let clock = Arc::new(TokioClock::new(T0));
+    let orch = Orchestrator {
+        refresh: Duration::ZERO,
+        ..orchestrator()
+    };
+    let mut c = Collector::new(
+        store,
+        Box::new(v.devices()),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        clock.clone(),
+    )
+    .unwrap()
+    .with_source(source(&v, &Arc::new(VelocloudMemory::new()), &clock, &orch));
+    let command = post(MODULES, modules_body(1, 2));
+    let mut last = 0;
+    let mut pins = Vec::new();
+    for (minute, stale, publish) in [
+        (0, false, true),
+        (1, true, true),
+        (2, true, true),
+        (3, true, false),
+        (15, true, true),
+        (16, false, true),
+        (17, false, true),
+        (18, false, false),
+        (30, false, true),
+    ] {
+        tokio::time::advance(MINUTE * (minute - last)).await;
+        last = minute;
+        if matches!(minute, 2 | 17) {
+            v.ents[0].edges[0]["site"]["name"] = json!(format!("Site {minute}"));
+        }
+        v.load();
+        if stale {
+            v.t.reply_status(&d, &command, 503, "busy");
+        }
+        v.t.clear_log();
+        let result = c.run_cycle().await.unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(result.due, 1);
+        assert!(v.commands().contains(&command));
+        assert_eq!(
+            result.snapshot.is_some(),
+            publish,
+            "minute {minute}: {result:?}"
+        );
+        let snapshot = c.store().latest().unwrap().unwrap();
+        let section = snapshot.devices[&d].section("edge_modules").unwrap();
+        let raw: Value =
+            serde_json::from_slice(&c.store().read_blob(&section.blob.unwrap()).unwrap()).unwrap();
+        assert_eq!(raw["e-hub"]["_freshness"]["stale"], stale);
+        assert_eq!(raw["e-br"]["_freshness"]["stale"], false);
+        if stale {
+            assert_eq!(raw["e-hub"]["_freshness"]["observed_at_ms"], T0);
+        }
+        let cycle = snapshot.manifest.cycle;
+        check_overlay(dir.path().to_str().unwrap(), &d, cycle, stale);
+        if publish {
+            pins.push((cycle, stale));
+        }
+    }
+    for (cycle, stale) in pins {
+        check_overlay(dir.path().to_str().unwrap(), &d, cycle, stale);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_retries_a_failed_module_even_inside_the_new_refresh_interval() {
+    let v = Vco::small(Duration::ZERO);
+    let mut e = env(
+        v,
+        Orchestrator {
+            refresh: Duration::ZERO,
+            ..orchestrator()
+        },
+    );
+    let device = e.v.dev(0);
+    let command = post(MODULES, modules_body(12, 101));
+    e.c.run_cycle().await.unwrap();
+    let before = e.json(&device, "edge_modules");
+    e.v.t.reply_status(&device, &command, 503, "busy");
+    tokio::time::advance(MINUTE).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+    let memory = Arc::new(VelocloudMemory::new());
+    assert_eq!(memory.warm_from(e.c.store()), Ok(1));
+    let src: Arc<dyn Source> = source(&e.v, &memory, &e.clock, &orchestrator());
+    e.c.reconfigure(Box::new(e.v.devices()), vec![src], BTreeMap::new());
+    for stale in [true, false] {
+        tokio::time::advance(MINUTE).await;
+        if !stale {
+            e.v.load();
+        }
+        e.v.t.clear_log();
+        let r = e.c.run_cycle().await.unwrap();
+        assert_eq!(e.v.count(MODULES), 1);
+        assert!(e.v.commands().contains(&command));
+        assert_eq!(r.snapshot.is_some(), !stale);
+        let after = e.json(&device, "edge_modules");
+        assert_eq!(after["edge-branch"]["_freshness"]["stale"], stale);
+        assert_eq!(after["edge-branch"]["WAN"], before["edge-branch"]["WAN"]);
+        assert_eq!(after["edge-hub"]["_freshness"]["stale"], false);
+    }
 }

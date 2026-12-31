@@ -216,6 +216,11 @@ fn classify_sections<'a, E>(
                 if capture.device.vendor == crate::Vendor::Vyos && spec.name == "neighbours" {
                     return crate::vyos::neighbour_hash(keys, b).map(|h| (b, h, true));
                 }
+                #[cfg(feature = "velocloud")]
+                if capture.device.vendor == crate::Vendor::Velocloud && spec.name == "edge_modules"
+                {
+                    return crate::velocloud::module_hash(keys, b).map(|h| (b, h, true));
+                }
                 let h = change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
                     .map_err(|e| format!("the reply is not valid: {e}"))?;
                 // Recheck affected captures even if the device returns the same bytes.

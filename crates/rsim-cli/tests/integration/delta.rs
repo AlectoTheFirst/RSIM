@@ -229,6 +229,7 @@ fn router_twin(estate: Estate, layers: &[Layer]) -> Loaded {
         mtu: estate.mtu,
         guard: estate.guard,
         unguarded: estate.unguarded,
+        validation: estate.validation,
         ospf_guard: estate.ospf_guard,
         guests: estate.guests,
         tables: Default::default(),

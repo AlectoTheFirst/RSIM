@@ -890,6 +890,27 @@ fn sdwan_rows(t: &Loaded) -> Vec<Vec<Value>> {
     let ends = crate::topology::vcmp_ends(t);
     let mut rows = Vec::new();
     for (device, id, s) in selects {
+        for (edge, span) in &s.stale_modules {
+            rows.push(vec![
+                json!(device),
+                json!(id),
+                json!(s.segment),
+                json!(format!("modules/{edge}")),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                if edge == &device {
+                    Value::Null
+                } else {
+                    json!(edge)
+                },
+                Value::Null,
+                Value::Null,
+                json!("stale_modules"),
+                Value::Null,
+                json!(spans(std::slice::from_ref(span))),
+            ]);
+        }
         for tunnel in &s.tunnels {
             let encap = encaps.get(&tunnel.next).copied();
             let far = encap.and_then(|v| {
@@ -1655,6 +1676,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             unguarded: BTreeMap::new(),
+            validation: Default::default(),
             ospf_guard: BTreeMap::new(),
             guests: Vec::new(),
             tables: Default::default(),

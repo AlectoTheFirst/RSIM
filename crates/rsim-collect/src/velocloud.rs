@@ -3,7 +3,7 @@
 //! orchestrator, and one read of the enterprise gives all its edges.
 //!
 //! The source keeps the modules of each edge across cycles and reads them
-//! again only for an edge whose signature changed, whose modules are older
+//! again after a failed refresh or for an edge whose signature changed, whose modules are older
 //! than the refresh ceiling, or whose modules it does not hold. The
 //! enterprise devices of one orchestrator share one `getAggregates` read in
 //! each cycle and the workers of the orchestrator.
@@ -207,11 +207,31 @@ pub fn signature(edge: &Value) -> String {
     blake3::hash(v.to_string().as_bytes()).to_hex().to_string()
 }
 
+fn stale(freshness: &Value) -> bool {
+    freshness["stale"] == true || freshness["modules"]["stale"] == true
+}
+
+/// Compare the authority and payload of each edge. Keep scheduling metadata
+/// in the original blob for restart. Both historical flag layouts are valid.
+pub fn module_hash(keys: &rsim_store::Keys, bytes: &[u8]) -> Result<rsim_store::Hash, String> {
+    let mut edges: Map<String, Value> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    for edge in edges.values_mut() {
+        let row = edge
+            .as_object_mut()
+            .ok_or("expected an edge module object")?;
+        let revoked = row.remove("_freshness").as_ref().is_some_and(stale);
+        row.insert("_freshness".into(), Value::Bool(revoked));
+    }
+    let identity = serde_json::to_vec(&("edge_modules/v2", edges)).map_err(|e| e.to_string())?;
+    Ok(keys.hash(&identity))
+}
+
 /// The modules of an edge from an earlier read.
 #[derive(Clone, Debug, PartialEq)]
 struct Module {
     value: Map<String, Value>,
     observed_at_ms: u64,
+    stale: bool,
     signature: String,
     /// The memory key of the run that read the module.
     key: String,
@@ -284,6 +304,7 @@ impl VelocloudMemory {
                 Module {
                     value,
                     observed_at_ms,
+                    stale: stale(&fresh),
                     signature: signature.to_string(),
                     key: key.to_string(),
                 },
@@ -459,14 +480,7 @@ pub fn sections(base: &str, enterprise: &str) -> Vec<SectionSpec> {
             &[],
             &[],
         ),
-        spec(
-            "edge_modules",
-            post(MODULES),
-            Configuration,
-            &["/*/_freshness"],
-            &[],
-            &[],
-        ),
+        spec("edge_modules", post(MODULES), Configuration, &[], &[], &[]),
         spec(
             "sdwan_peers",
             post(SDWAN_PEERS),
@@ -918,6 +932,7 @@ impl Run<'_> {
     ) -> Result<Map<String, Value>, String> {
         let now = self.now;
         let (Some(eid), Some(id)) = (enterprise_id, e.id) else {
+            self.forget(&e.logical);
             return Ok(with_freshness(
                 edge_gap("no numeric id for this edge"),
                 now,
@@ -929,6 +944,7 @@ impl Run<'_> {
         let held = self.held(&e.logical, &key);
         let refresh = u64::try_from(self.orch.refresh.as_millis()).unwrap_or(u64::MAX);
         if let Some(m) = &held
+            && !m.stale
             && m.signature == e.signature
             && now >= m.observed_at_ms
             && now - m.observed_at_ms < refresh
@@ -940,6 +956,9 @@ impl Run<'_> {
                 Some((m.signature.as_str(), key.as_str())),
             ));
         }
+        // An unsuccessful read must never make this entry eligible for reuse,
+        // even after a clock adjustment, a longer interval or a signature revert.
+        self.forget(&e.logical);
         let body = json!({"enterpriseId": eid, "edgeId": id, "modules": EDGE_MODULES});
         Ok(match self.read_module(body).await? {
             ModuleRead::Module(value) => {
@@ -948,6 +967,7 @@ impl Run<'_> {
                     Module {
                         value: value.clone(),
                         observed_at_ms: now,
+                        stale: false,
                         signature: e.signature.clone(),
                         key: key.clone(),
                     },
@@ -961,7 +981,9 @@ impl Run<'_> {
             }
             ModuleRead::Gap(g) => with_freshness(edge_gap(&g), now, false, None),
             ModuleRead::Transient => match held.filter(|m| m.signature == e.signature) {
-                Some(m) => {
+                Some(mut m) => {
+                    m.stale = true;
+                    self.hold(&e.logical, m.clone());
                     let signature = m.signature.clone();
                     with_freshness(
                         m.value,
@@ -1029,6 +1051,19 @@ impl Run<'_> {
             e.key = Some(key.to_string());
         }
         e.modules.get(edge).cloned()
+    }
+
+    fn forget(&self, edge: &str) {
+        if let Some(device) = self
+            .source
+            .memory
+            .devices
+            .lock()
+            .expect("the lock is not poisoned")
+            .get_mut(&self.device.id)
+        {
+            device.modules.remove(edge);
+        }
     }
 
     fn hold(&self, edge: &str, m: Module) {

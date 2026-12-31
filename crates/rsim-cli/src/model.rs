@@ -37,6 +37,8 @@ pub struct Loaded {
     /// The reason of each VRF of a route lookup whose table the RIB guard
     /// does not compare, by device and VRF.
     pub unguarded: BTreeMap<String, BTreeMap<String, String>>,
+    /// Model evidence specific to one device and object.
+    pub validation: std::collections::BTreeSet<rsim_ingest::estate::Validation>,
     /// The OSPF database guard rows of each device.
     pub ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
     /// The columns of the tables of the twin, built when a request first
@@ -304,6 +306,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         unguarded: BTreeMap::new(),
+        validation: Default::default(),
         ospf_guard: BTreeMap::new(),
         guests: Vec::new(),
         tables: Default::default(),
@@ -670,6 +673,7 @@ fn loaded(
         mtu,
         guard,
         unguarded,
+        validation: estate.validation,
         ospf_guard,
         guests,
         tables: Default::default(),
@@ -700,7 +704,30 @@ impl Loaded {
             .facts
             .get(device)
             .map_or(device, |facts| facts.store_device.as_str());
-        self.source.as_ref()?.collection(owner)
+        let mut health = self.source.as_ref()?.collection(owner)?;
+        for issue in self.validation.iter().filter(|v| v.device == device) {
+            let state = match issue.problem {
+                rsim_ingest::estate::EvidenceProblem::Stale => "stale",
+                rsim_ingest::estate::EvidenceProblem::Unavailable => "missing",
+            };
+            if health.state == "fresh" {
+                health.state = "partial".into();
+            }
+            if !health
+                .failed_sections
+                .iter()
+                .any(|s| s.section == issue.section)
+            {
+                health
+                    .failed_sections
+                    .push(rsim_contract::json::FailedSectionJson {
+                        section: issue.section.into(),
+                        state: state.into(),
+                        last_success: None,
+                    });
+            }
+        }
+        Some(health)
     }
 }
 

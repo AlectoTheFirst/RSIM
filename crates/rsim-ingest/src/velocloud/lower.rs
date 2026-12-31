@@ -1250,18 +1250,6 @@ impl<'a> L<'a> {
                         format!("edge {far_edge} not in the enterprise"),
                         spans,
                     ),
-                    Some(fe)
-                        if [e, fe].iter().any(|edge| {
-                            matches!(edge.modules, super::reader::Modules::Read { stale: true })
-                        }) =>
-                    {
-                        Route::unknown_with(
-                            kind,
-                            ReasonCode::NotCollected,
-                            "stale edge modules, overlay paths unavailable",
-                            spans,
-                        )
-                    }
                     Some(_) if lan => {
                         Route::unknown_with(kind, ReasonCode::NotCollected, LAN_LEARNED, spans)
                     }
@@ -1742,6 +1730,9 @@ impl<'a> L<'a> {
         let Some(fe) = ent.edge(far) else {
             return false;
         };
+        if matches!(fe.modules, super::reader::Modules::Read { stale: true }) {
+            return false;
+        }
         let mut complete = self.wan.len() == self.e.links.len()
             && self.e.links.iter().chain(&fe.links).all(|l| {
                 l.ambiguous.is_none()
@@ -1935,18 +1926,36 @@ impl<'a> L<'a> {
     /// commit of a stateful firewall and, for overlay traffic, after the
     /// QoS stanza of the business rules.
     fn select(&mut self, s: &EdgeSegment, far: &Far, traffic: Traffic) {
-        let mut tunnels = Vec::new();
-        let complete = match far {
-            Far::Edge(x) => self.edge_tunnels(x, &mut tunnels),
-            Far::Cluster { hubs, .. } => {
-                let mut complete = true;
-                for h in hubs {
-                    complete &= self.edge_tunnels(h, &mut tunnels);
-                }
-                complete
-            }
-            Far::Gateways => self.gateway_tunnels(s, &mut tunnels),
+        let targets = match far {
+            Far::Edge(id) => std::slice::from_ref(id),
+            Far::Cluster { hubs, .. } => hubs.as_slice(),
+            Far::Gateways => &[],
         };
+        let stale_modules: BTreeMap<_, _> = std::iter::once(self.e)
+            .chain(targets.iter().filter_map(|id| self.ent.edge(id)))
+            .filter(|edge| matches!(edge.modules, super::reader::Modules::Read { stale: true }))
+            .map(|edge| {
+                (
+                    edge.device.clone(),
+                    edge.module_span
+                        .clone()
+                        .unwrap_or_else(|| edge.span.clone()),
+                )
+            })
+            .collect();
+        let mut tunnels = Vec::new();
+        let complete = !stale_modules.contains_key(&self.e.device)
+            && match far {
+                Far::Edge(x) => self.edge_tunnels(x, &mut tunnels),
+                Far::Cluster { hubs, .. } => {
+                    let mut complete = true;
+                    for h in hubs {
+                        complete &= self.edge_tunnels(h, &mut tunnels);
+                    }
+                    complete
+                }
+                Far::Gateways => self.gateway_tunnels(s, &mut tunnels),
+            };
         if !complete {
             for tunnel in &mut tunnels {
                 if tunnel.state == TunnelState::Down {
@@ -1961,6 +1970,7 @@ impl<'a> L<'a> {
         let meta = self.meta(&id, self.span());
         self.add(OverlaySelect {
             meta,
+            stale_modules,
             far: far.name().to_string(),
             segment: s.id,
             tunnels,

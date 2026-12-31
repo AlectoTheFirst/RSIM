@@ -32,6 +32,23 @@ use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 /// The addresses observed for declared MACs in the base pass, by twin device.
 type SeenAddresses = BTreeMap<String, pve::lower::NodeSeen>;
 
+/// A scoped disagreement or gap in a collected model. The enclosing twin
+/// owns the snapshot pin. Spans refer to its masked sources.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Validation {
+    pub device: String,
+    pub section: &'static str,
+    pub object: String,
+    pub problem: EvidenceProblem,
+    pub spans: Vec<SourceSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvidenceProblem {
+    Stale,
+    Unavailable,
+}
+
 /// The twin builder of a snapshot, with the coverage, the unread handled
 /// stanzas, the lowering notes, the BGP peers and the facts of each device.
 pub struct Estate {
@@ -41,6 +58,7 @@ pub struct Estate {
     /// Collected sections the parser could read only partly or not at all.
     /// Only known section names, never a collector or parser message.
     pub unread_sections: BTreeMap<String, BTreeSet<String>>,
+    pub validation: BTreeSet<Validation>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with a BGP neighbour, a listen
     /// range or an observed peer.
@@ -1396,6 +1414,7 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
         source_changes: BTreeSet::new(),
         unread: BTreeMap::new(),
         unread_sections: BTreeMap::new(),
+        validation: BTreeSet::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),
         bgp_coverage: BTreeMap::new(),
@@ -1464,6 +1483,7 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
         snapshot.unread = std::mem::take(&mut source.unread);
         snapshot.unread_sections = std::mem::take(&mut source.unread_sections);
         snapshot.notes = std::mem::take(&mut source.notes);
+        snapshot.validation = source.validation.clone();
         snapshot.bgp = std::mem::take(&mut source.bgp);
         snapshot.bgp_coverage = std::mem::take(&mut source.bgp_coverage);
         snapshot.cable_guard = std::mem::take(&mut source.cable_guard);

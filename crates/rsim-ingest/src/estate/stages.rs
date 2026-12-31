@@ -511,6 +511,20 @@ impl ExternalNetworks<'_> {
         // The VeloCloud edges, with their links, and the transport networks.
         let vc_profile = velocloud::profile();
         for ent in ents {
+            for edge in &ent.edges {
+                let problem = match edge.modules {
+                    velocloud::reader::Modules::Read { stale: false } => continue,
+                    velocloud::reader::Modules::Read { stale: true } => EvidenceProblem::Stale,
+                    _ => EvidenceProblem::Unavailable,
+                };
+                e.validation.insert(Validation {
+                    device: edge.device.clone(),
+                    section: "edge_modules",
+                    object: edge.logical_id.clone(),
+                    problem,
+                    spans: edge.module_span.iter().cloned().collect(),
+                });
+            }
             if let Plan::Scenario(sc) = plan {
                 velocloud::apply_down(ent, scenario_down, off, &sc.spans);
             }

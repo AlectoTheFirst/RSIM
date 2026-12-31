@@ -105,7 +105,7 @@ When configuration collection fails on an NX-OS, IOS-XE, IOS-XR or VyOS device, 
 
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
-For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing.
+For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing. An ordinary cycle publishes both loss and recovery of module authority. The affected edge reports partial coverage even when the enterprise read succeeded. A stale module is retried on the next cycle, including after a restart.
 
 A failed operational section with a current configuration leaves the other current sections available. For example, an empty IPv4 route table withdraws the previous IPv4 routes even if the collector cannot extract the retained IPv6 rows. A deliberately absent section does not count as a failed read.
 

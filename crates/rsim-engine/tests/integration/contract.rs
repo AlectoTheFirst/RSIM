@@ -339,6 +339,7 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     let profile = generic_router();
     let wan1 = BTreeSet::from(["WAN1".to_string()]);
     let sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
         segment: 0,
@@ -1031,6 +1032,7 @@ fn overlay_select_disambiguates_same_named_steering_rules() {
         spans: Vec::new(),
     };
     let sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
         segment: 0,
@@ -3330,6 +3332,7 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
     let arena = SetArena::standalone();
     let input = single(&arena, udp("192.0.2.1", 40000, "198.51.100.1", 53));
     let mut sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &generic_router()),
         far: "hub1".into(),
         segment: 0,

@@ -39,6 +39,7 @@ fn loaded() -> Loaded {
         mtu: estate.mtu,
         guard: estate.guard,
         unguarded: estate.unguarded,
+        validation: estate.validation,
         ospf_guard: estate.ospf_guard,
         guests: estate.guests,
         tables: Default::default(),

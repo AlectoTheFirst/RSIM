@@ -97,7 +97,7 @@ Keep Portal gaps separate from device failures. Portal HTTP 400, 403, 404, 405 a
 
 Restore the module cache from the newest stored `edge_modules`. Scope it by address, API base, release, enterprise and token identity. Refresh missing modules and modules whose serial number, link identity or configuration changed. The default expiry is 1,800 seconds. A value of zero forces a refresh every cycle. Fetch SD-WAN peers each cycle for edges with numeric Portal IDs.
 
-After a transport failure, HTTP 429 or a server error outside the gap list, reuse only a matching module. Preserve its original observation time and set `_freshness.stale`. Without a match, record a gap. Never cache a gap. Evict unseen edges after a successful cycle. Test [separate tokens, refresh failures and restart](../../../crates/rsim-collect/tests/integration/velocloud.rs).
+After a transport failure, HTTP 429 or a server error outside the gap list, reuse only a matching module. Preserve its original observation time and set `_freshness.stale`. Without a match, record a gap. Never cache a gap. Retry a stale module on the next scheduled read, including after a restart. The edge identity, payload, capability and effective stale flag determine whether the module changed. Observation time, cache key and scheduling signature stay in the source blob. Evict unseen edges after a successful cycle. Test [separate tokens, refresh failures and restart](../../../crates/rsim-collect/tests/integration/velocloud.rs).
 
 ### UniFi and Proxmox VE
 

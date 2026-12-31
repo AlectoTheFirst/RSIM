@@ -483,6 +483,7 @@ pub struct Edge {
     pub gateways: Vec<Gateway>,
     pub peers: Peers,
     pub modules: Modules,
+    pub module_span: Option<SourceSpan>,
     pub firewall: Policy<Firewall>,
     pub snmp: Vec<SnmpAgent>,
     pub business: Policy<Business>,
@@ -556,6 +557,7 @@ struct Pre<'a> {
     wan: Option<J<'a>>,
     control: Option<J<'a>>,
     modules: Modules,
+    module_span: Option<SourceSpan>,
 }
 
 /// Reads an enterprise from its sections. `store_device` names the twin
@@ -644,7 +646,9 @@ pub fn read(
                     None => (Modules::NotCollected, None, None),
                     Some(m) => match gap(*m) {
                         Some(reason) => (Modules::Gap(reason), None, None),
-                        None if stale(*m) => (Modules::Read { stale: true }, None, None),
+                        None if stale_flag(*m).is_some() => {
+                            (Modules::Read { stale: true }, None, None)
+                        }
                         None => (
                             Modules::Read { stale: false },
                             module(*m, "WAN").map(body),
@@ -654,6 +658,10 @@ pub fn read(
                 },
             };
             Pre {
+                module_span: module_rows
+                    .as_ref()
+                    .and_then(|rows| rows.get(id.as_str()))
+                    .and_then(|m| m.get("_capability").or_else(|| stale_flag(*m)).map(J::span)),
                 state: states.get(&id).copied(),
                 settings: effective(row, profiles.as_ref(), "deviceSettings"),
                 qos: effective(row, profiles.as_ref(), "QOS"),
@@ -786,11 +794,13 @@ fn gap(j: J<'_>) -> Option<String> {
 }
 
 /// The stale flag of `_freshness`, also below its `modules` member.
-fn stale(j: J<'_>) -> bool {
-    let Some(f) = j.obj("_freshness") else {
-        return false;
-    };
-    f.bool("stale") == Some(true) || f.obj("modules").and_then(|m| m.bool("stale")) == Some(true)
+fn stale_flag(j: J<'_>) -> Option<J<'_>> {
+    let f = j.obj("_freshness")?;
+    [Some(f), f.obj("modules")]
+        .into_iter()
+        .flatten()
+        .find(|j| j.bool("stale") == Some(true))?
+        .get("stale")
 }
 
 /// The segments of the enterprise: the union of the segment blocks of the
@@ -1064,6 +1074,7 @@ fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
         gateways: gateways(e.control, &all),
         peers,
         modules: e.modules.clone(),
+        module_span: e.module_span.clone(),
         firewall: firewall(&e.firewall, ctx.groups),
         snmp: snmp_agents(body),
         business,

@@ -120,6 +120,7 @@ fn from_estate(estate: Estate, sections: &Sections) -> Loaded {
         mtu: estate.mtu,
         guard: estate.guard,
         unguarded: estate.unguarded,
+        validation: estate.validation,
         ospf_guard: estate.ospf_guard,
         guests: estate.guests,
         tables: Default::default(),
@@ -200,7 +201,24 @@ fn stale_hub_settings_cannot_supply_a_live_tunnel_and_recovery_restores_the_rows
     let fresh = states(&m);
     assert!(!fresh.is_empty());
     m.insert("edge_modules".into(), fixture("edge_modules"));
-    assert!(states(&m).is_empty());
+    assert_eq!(states(&m), [json!([null, "stale_modules", null])]);
+    let t = loaded(&m);
+    let issue = t
+        .validation
+        .iter()
+        .find(|v| v.device == HUB && v.section == "edge_modules")
+        .unwrap();
+    assert_eq!(issue.problem, estate::EvidenceProblem::Stale);
+    let out = table(&t, "sdwan-paths");
+    let row = select_rows(&out, SELECT, &["far", "provenance"]);
+    assert_eq!(row[0][0], HUB);
+    assert_eq!(
+        row[0][1][0],
+        format!(
+            "{STORE}/edge_modules@b1:{}-{}",
+            issue.spans[0].first_line, issue.spans[0].last_line
+        )
+    );
     m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
     assert_eq!(states(&m), fresh);
 }

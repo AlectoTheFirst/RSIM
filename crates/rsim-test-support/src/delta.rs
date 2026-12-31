@@ -194,6 +194,7 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
         coverage,
         unread,
         unread_sections,
+        validation,
         notes,
         bgp,
         bgp_coverage,

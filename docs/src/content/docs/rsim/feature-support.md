@@ -118,7 +118,7 @@ On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path 
 
 | Operation | VeloCloud |
 |---|---|
-| [Segment forwarding](/RSIM/rsim/architecture/#function-graph) | Each segment has its own interfaces and routes. |
+| [Segment forwarding](/RSIM/rsim/architecture/#function-graph) | Each segment has its own interfaces and routes. A stale module on a selected edge appears in `sdwan-paths` with reason `stale_modules`, its source span and no tunnel state. Local routes remain available. |
 | [Business policy](/RSIM/rsim/assumptions/#velocloud-hub-selection) | A matching rule can send traffic directly to the internet or through a hub. |
 | [Branch-to-hub tunnels](/RSIM/rsim/browser-ui/#topology-layers) | A trace follows the available VCMP tunnels and excludes tunnels reported down. |
 | [Hub clusters](/RSIM/rsim/assumptions/#velocloud-hub-selection) | rsim selects hubs with live paths from the branch. If peer records are unavailable, the inventory HA setting applies. |
