@@ -146,8 +146,9 @@ pub(crate) struct Hops<'a> {
     /// The VRFs whose IPv6 route table is in the route table section. The
     /// IPv6 routes of each other VRF are not used.
     pub(crate) ipv6: &'a BTreeSet<String>,
-    /// IOS XE can return a table even when IPv6 forwarding is disabled.
-    pub(crate) inactive_ipv6: Option<&'a BTreeSet<String>>,
+    /// In IPv6 host mode only local addresses apply. The lines identify
+    /// any dynamic assignments whose addresses the configuration omits.
+    pub(crate) ipv6_host: Option<Vec<Lines>>,
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
@@ -623,7 +624,7 @@ pub fn igp_tables(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
-        inactive_ipv6: None,
+        ipv6_host: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -787,7 +788,7 @@ pub fn lower_state(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
-        inactive_ipv6: None,
+        ipv6_host: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -2152,7 +2153,8 @@ fn line_of(s: &SourceSpan) -> String {
 /// IPv6 or a header in `Rib::tables`. In a VRF of `Hops::ipv6`, the IPv6
 /// packets follow the IPv6 routes, and the IPv6 addresses of the interfaces
 /// other than the link-local addresses are local routes, also with no IPv4
-/// table. In each other VRF, each IPv6 packet is unknown. The next hops go
+/// table. In host mode only local IPv6 addresses apply. With forwarding
+/// enabled, an absent table leaves nonlocal IPv6 unresolved. Next hops go
 /// to the function of `hops`. A VRF whose table header the section holds
 /// with no route has an empty collected table. The guard compares each
 /// collected family. A VRF with no IPv4 table or an unread line adds its
@@ -2359,7 +2361,12 @@ pub(crate) fn fib(
                 local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+        for (ip, len) in p
+            .ipv6
+            .iter()
+            .filter_map(|a| global_ipv6(a))
+            .filter(|_| v6 || hops.platform == Platform::Iosxe)
+        {
             owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(p.i.lines)));
             local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
@@ -2375,18 +2382,21 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !ipv6_read {
+    if let Some(dynamic) = &hops.ipv6_host {
+        if !dynamic.is_empty() {
+            t.insert(
+                "::/0".parse().expect("a valid prefix"),
+                Route::unknown_with(
+                    RouteKind::Local,
+                    rsim_core::ReasonCode::NotCollected,
+                    "IPv6 forwarding disabled, a dynamic local address can receive the packet, other destinations drop",
+                    dynamic.iter().map(|lines| l.span(*lines)).collect(),
+                ),
+            );
+        }
+    } else if !ipv6_read {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
-        let gap = if hops
-            .inactive_ipv6
-            .is_some_and(|tables| tables.contains(vrf))
-        {
-            Route::unknown(
-                RouteKind::Static,
-                "IPv6 table inactive without ipv6 unicast-routing",
-                vec![l.first_line()],
-            )
-        } else if gaps6.is_empty() {
+        let gap = if gaps6.is_empty() {
             not_collected(l)
         } else {
             unknown_all(gaps6)
@@ -2499,7 +2509,12 @@ fn guard(
             .map(|p| p.i.name.clone())
     };
     let mut igp = cands.clone();
-    igp.extend(ospf.candidates(hops.platform, true, &|i, gw| hop(l, i, gw), &interface_of));
+    igp.extend(ospf.candidates(
+        hops.platform,
+        hops.ipv6_host.is_none(),
+        &|i, gw| hop(l, i, gw),
+        &interface_of,
+    ));
     cands.extend(ospf.candidates(hops.platform, v6, &|i, gw| hop(l, i, gw), &interface_of));
     let bgp = hops.bgp.get(vrf).cloned();
     if let Some(b) = &bgp {

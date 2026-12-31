@@ -27,6 +27,8 @@ An [inventory route](/RSIM/rsim/remote-collection/#configure-a-route-in-inventor
 
 The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE and IOS-XR it also requests IPv6 unicast routes from IPv6 peers.
 
+On IOS-XE, IPv6 transit requires `ipv6 unicast-routing`. A configured global IPv6 address on an active interface can still receive local traffic with forwarding disabled.
+
 For SSH devices the snapshot records the inventory site used for cable matching. The UniFi site and VeloCloud enterprise select API data. A failed section can retain its last successful capture for inspection. Current tables and their joins exclude rows backed only by stale sections on that device.
 
 On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour state](/RSIM/rsim/collection/#unifi-wireless-clients) affects next-hop resolution and confirmation of a UniFi client's WLAN.

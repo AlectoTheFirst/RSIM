@@ -239,7 +239,7 @@ pub fn igp_tables(
             observed_rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
-            inactive_ipv6: (!cfg.ipv6_routing).then_some(&st.l3.ipv6_vrfs),
+            ipv6_host: ipv6_host(cfg, v),
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -569,8 +569,10 @@ pub fn lower_state(
     let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
     sum.routes = resolver.clone();
     let ipv6 = ipv6_vrfs(cfg, &st);
-    if !cfg.ipv6_routing && !st.l3.ipv6_vrfs.is_empty() {
-        l.note("no ipv6 unicast-routing line in the config, IPv6 routes not used".into());
+    if !cfg.ipv6_routing
+        && (!st.l3.ipv6_vrfs.is_empty() || cfg.interfaces.iter().any(|i| !i.ipv6.is_empty()))
+    {
+        l.note("IPv6 unicast forwarding disabled, local addresses still apply".into());
     }
     let mut tables = BTreeMap::new();
     let mut forwards = false;
@@ -600,7 +602,7 @@ pub fn lower_state(
             observed_rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
-            inactive_ipv6: (!cfg.ipv6_routing).then_some(&st.l3.ipv6_vrfs),
+            ipv6_host: ipv6_host(cfg, v),
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -631,7 +633,7 @@ pub fn lower_state(
         }
         tables.insert(VrfId::new(v), t);
     }
-    if ipv6.is_empty() {
+    if cfg.ipv6_routing && ipv6.is_empty() {
         l.note("IPv6 not lowered".into());
     }
     let meta = l.meta("route", vec![l.first_line()]);
@@ -767,6 +769,22 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
     out
 }
 
+/// Without unicast forwarding, an interface can still own an IPv6 address.
+/// Dynamic assignments in this VRF leave the local destination uncertain.
+fn ipv6_host(cfg: &Config, vrf: &str) -> Option<Vec<Lines>> {
+    (!cfg.ipv6_routing).then(|| {
+        cfg.interfaces
+            .iter()
+            .filter(|i| {
+                i.admin_up != Some(false)
+                    && i.switchport != Some(true)
+                    && i.vrf.as_ref().map_or(DEFAULT_VRF, |v| v.0.as_str()) == vrf
+            })
+            .filter_map(|i| i.ipv6_dynamic)
+            .collect()
+    })
+}
+
 /// The VRFs whose IPv6 routes the lowering uses: the VRFs of the IPv6 route
 /// tables of the sections, with the line `ipv6 unicast-routing` in the
 /// config.
@@ -805,7 +823,7 @@ fn vrf_span(l: &L, cfg: &Config, rib: Option<&crate::iosxr::state::Rib>, vrf: &s
 }
 
 /// The layer 3 interfaces that are lowered. A layer 3 interface has an IPv4
-/// address of the config, is not a switch port, is not shut and is not down
+/// or global IPv6 address, is not a switch port, is not shut and is not down
 /// in `show interfaces`. A line of an interface that the lowering does not
 /// model makes each packet in or out of it `Unknown`.
 fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
@@ -871,10 +889,10 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
                 i.name
             ));
         }
-        let ipv6 = !ipv6_vrfs(cfg, st).is_empty()
-            && i.ipv6
-                .iter()
-                .any(|a| crate::iosxr::lower::global_ipv6(&a.0).is_some());
+        let ipv6 = i
+            .ipv6
+            .iter()
+            .any(|a| crate::iosxr::lower::global_ipv6(&a.0).is_some());
         if i.addresses.is_empty() && !(ipv6 && i.dynamic_address.is_none()) {
             continue;
         }

@@ -217,6 +217,27 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
 
     let t = e.builder.build().expect("the twin builds");
 
+    // This IOS XE router has IPv6 forwarding disabled. The IOS XR
+    // router reports an empty IPv6 table. Neither can forward this flow.
+    for (device, interface) in [
+        ("fra-inet1", "TenGigabitEthernet0/1/0"),
+        ("fra-wan1", "TenGigE0/0/0/0"),
+    ] {
+        let header = Header::request(ip("2001:db8:aa::1"), ip("2001:db8:bb::2"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let query = Query::path(&t, &header).with_ingress(device, interface);
+        let answer = Executor::new(&t).run(&query).expect("the query runs");
+        let v = verdicts(&answer);
+        assert_eq!(v.len(), 1, "{device}: {v:?}");
+        assert_eq!(v[0].0, VerdictKind::Drop, "{device}: {v:?}");
+        assert!(
+            v[0].1.contains("no route in VRF default"),
+            "{device}: {v:?}"
+        );
+        assert!(answer.reply_of(0).is_none());
+    }
+
     // Each function of the demo twin has a source span, and the spans of one
     // file share one `Arc`.
     let empty: Vec<String> = t

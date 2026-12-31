@@ -387,6 +387,13 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(&t.ribs[d]));
     out.insert("arp", arp(dev, t, d));
+    // Both VRFs of the synthetic WAN routers are IPv4-only. Return
+    // complete empty tables for the all-VRF IPv6 query.
+    let mut v6 = TIME.to_string();
+    for vrf in ["MGMT", "default"] {
+        let _ = writeln!(v6, "\nVRF: {vrf}\n\n% No matching routes found");
+    }
+    out.insert("rib_ipv6", v6);
     out.insert("inventory", inventory(dev));
     out.insert("hsrp", TIME.to_string());
     out.insert("vrrp", TIME.to_string());

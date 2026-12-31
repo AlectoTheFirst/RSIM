@@ -997,7 +997,7 @@ fn the_unhandled_lines_of_an_interface_make_its_packets_unknown() {
         "GigabitEthernet0/0/1.200: options not lowered: ip policy route-map PBR-BLUE",
         "route 0.0.0.0/0 in VRF RED, next hop in VRF default not lowered",
         "static route 0.0.0.0/0 via 198.51.100.9 in VRF default, no such static path in the route table",
-        "IPv6 not lowered",
+        "IPv6 unicast forwarding disabled, local addresses still apply",
     ] {
         assert!(notes.iter().any(|x| x == n), "{n} is not in {notes:#?}");
     }
@@ -2251,7 +2251,7 @@ fn a_certificate_and_a_key_of_the_router_change_no_forwarding() {
 #[test]
 fn with_no_ipv6_route_table_an_ipv6_packet_is_unknown_at_the_route_lookup() {
     let reason = "route ::/0 in VRF default, vrf route table not collected";
-    let t = twin();
+    let t = twin_of_config(&config_and("ipv6 unicast-routing\n"));
     let a = run(
         &t,
         "GigabitEthernet0/0/5",
@@ -2506,7 +2506,11 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
 #[test]
 fn with_no_ipv6_routing_line_the_ipv6_routes_are_not_used() {
     let e = ipv6_estate(false);
-    assert!(e.notes["edge1"].iter().any(|n| n == "IPv6 not lowered"));
+    assert!(
+        e.notes["edge1"]
+            .iter()
+            .any(|n| n.contains("IPv6 unicast forwarding disabled"))
+    );
     let t = e.builder.build().expect("the twin builds");
     let a = run(
         &t,
@@ -2516,14 +2520,42 @@ fn with_no_ipv6_routing_line_the_ipv6_routes_are_not_used() {
         443,
     );
     let (verdict, steps) = only(&a);
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
+    let (v, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "2001:db8:5::9",
+        "2001:db8:5::1",
+        443,
+    ));
+    assert_eq!(v, VerdictKind::Deliver, "{steps:#?}");
     assert!(
-        has(
-            &steps,
-            "route ::/0 in VRF default, IPv6 table inactive without ipv6 unicast-routing"
-        ),
+        has(&steps, "2001:db8:5::1/128, address of edge1"),
         "{steps:#?}"
     );
+}
+
+#[test]
+fn disabling_ipv6_forwarding_preserves_the_local_host_and_ipv4() {
+    let source = config_with(
+        "interface GigabitEthernet0/0/5\n",
+        "interface GigabitEthernet0/0/5\n ipv6 address 2001:db8:5::1/64\n",
+    );
+    let control = show(&lan(&twin_of_config(&source)));
+    for (mode, expected) in [
+        ("", VerdictKind::Drop),
+        ("ipv6 unicast-routing", VerdictKind::Unknown),
+        ("no ipv6 unicast-routing", VerdictKind::Drop),
+        ("", VerdictKind::Drop),
+    ] {
+        let t = twin_of_config(&source.replace("ipv6 route ::/0 2001:db8:3::1", mode));
+        let ask = |dst| only(&run(&t, "GigabitEthernet0/0/5", "2001:db8:5::9", dst, 443));
+        assert_eq!(ask("2001:db8:100::1").0, expected, "{mode}");
+        let (v, steps) = ask("2001:db8:5::1");
+        assert_eq!(v, VerdictKind::Deliver, "{mode} {steps:#?}");
+        assert_eq!(show(&lan(&t)), control, "{mode}");
+    }
 }
 
 #[test]

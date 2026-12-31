@@ -538,6 +538,8 @@ pub const IMPACT: &ImpactTable = &[
     ),
     ("ip route ..", &[ForwardingOnly, Igp, Bgp]),
     ("ipv6 route ..", &[ForwardingOnly, Igp, Bgp]),
+    ("ipv6 unicast-routing", &[ForwardingOnly, Igp, Bgp]),
+    ("no ipv6 unicast-routing", &[ForwardingOnly, Igp, Bgp]),
     ("vrf definition ..", &[ForwardingOnly, Igp, Bgp]),
     ("hostname ..", &[]),
     ("banner ..", &[]),

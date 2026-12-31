@@ -381,9 +381,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.static_routes
                     .push(static_route("default", rest, lines_of(s)));
             }
-            ["ipv6", "unicast-routing"] => {
+            ["ipv6", "unicast-routing"] | ["no", "ipv6", "unicast-routing"] => {
                 r.mark(s);
-                cfg.ipv6_routing = true;
+                cfg.ipv6_routing = w[0] != "no";
             }
             ["ip", "routing"] => {
                 r.mark(s);

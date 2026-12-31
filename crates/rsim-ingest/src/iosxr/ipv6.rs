@@ -17,8 +17,6 @@ const VRF_LINE: &str = "VRF: ";
 /// The start of the legend of the route codes. The legend ends at an empty
 /// line.
 const CODES: &str = "Codes:";
-/// The start of the line of the default route of a table.
-const LAST_RESORT: &str = "Gateway of last resort";
 /// The start of a line with which the router states that a table has no
 /// route.
 const NOTE: char = '%';
@@ -157,7 +155,23 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             i += 1;
             continue;
         }
-        if legend || is_time_line(t) || t.starts_with(NOTE) || t.starts_with(LAST_RESORT) {
+        if legend || is_time_line(t) {
+            i += 1;
+            continue;
+        }
+        // A VRF header or time stamp alone is not an empty routing table.
+        // Count the command's explicit no-match answer or the completed
+        // gateway line. A positive default still needs its route row.
+        if matches!(
+            t,
+            "Gateway of last resort is not set" | "% No matching routes found"
+        ) {
+            out.vrfs
+                .insert(vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string());
+            i += 1;
+            continue;
+        }
+        if t.starts_with("Gateway of last resort is ") && t.contains(" to network ") {
             i += 1;
             continue;
         }
@@ -168,7 +182,6 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         }
         if let Some(v) = t.strip_prefix(VRF_LINE) {
             vrf = Some(v.trim().to_string());
-            out.vrfs.insert(v.trim().to_string());
             i += 1;
             continue;
         }
@@ -402,6 +415,27 @@ C    2001:db8:0:2::/64 is directly connected,
         assert_eq!(r.rib.unread.len(), 1);
         assert_eq!(r.rib.unread[0].prefix, "2001:db8:300::/48".parse().ok());
         assert_eq!(r.rib.unread[0].vrf.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn only_a_completed_empty_vrf_proves_no_ipv6_route() {
+        let start = "VRF: default\n\nGateway of last resort is not set\n\nVRF: RED\n";
+        for (tail, complete, errors) in [
+            ("Gateway of last resort is not set\n", true, 0),
+            ("", false, 0),
+            ("Gateway of last res", false, 1),
+            ("% Invalid input\n", false, 1),
+            ("% No matching routes found\n", true, 0),
+        ] {
+            let r = routes(&format!("{start}{tail}"), "f", &Names::default());
+            assert!(r.vrfs.contains("default"));
+            assert_eq!(r.vrfs.contains("RED"), complete, "{tail}");
+            assert_eq!(r.rib.unread.len(), errors, "{tail}");
+            for row in r.rib.unread {
+                assert_eq!(row.vrf.as_deref(), Some("RED"));
+                assert_eq!(row.span.first_line, 6);
+            }
+        }
     }
 
     #[test]

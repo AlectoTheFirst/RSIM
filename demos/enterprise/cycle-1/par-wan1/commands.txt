@@ -6,6 +6,7 @@ cdp.txt	show cdp neighbors detail
 vrfs.txt	show vrf all detail
 rib.txt	show route vrf all ipv4
 arp.txt	show arp vrf all
+rib_ipv6.txt	show route vrf all ipv6
 inventory.txt	show inventory
 hsrp.txt	show hsrp
 vrrp.txt	show vrrp

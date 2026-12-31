@@ -246,6 +246,7 @@ const FORWARDING: &[Entry] = &[
     e("vlan *", Handled, Node),
     e("vlan */name ..", Handled, Subtree),
     e("ipv6 unicast-routing", Handled, Subtree),
+    e("no ipv6 unicast-routing", Handled, Subtree),
     e("ipv6 multicast-routing ..", Unhandled, Subtree),
     e("ipv6 route ..", Handled, Subtree),
     e("ipv6 nat ..", Unhandled, Subtree),
