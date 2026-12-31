@@ -1138,6 +1138,162 @@ fn qos_not_evaluated_clears_all_qos_fields() {
 }
 
 #[test]
+fn one_unresolved_marking_survives_every_acl_miss() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let ctx = Context::default();
+    let state = FlowState::new();
+    let original = single(
+        &arena,
+        udp("192.0.2.1", 40000, "198.51.100.1", 53)
+            .with_dscp(14)
+            .with_ecn(3)
+            .untagged(),
+    );
+    let function = rsim_functions::QosNotEvaluated {
+        meta: Meta::new("r/qos", "r", &profile),
+        stanza: "policy".into(),
+        next: "r/acl".into(),
+    };
+    let marked = function
+        .apply(&original, &ctx, &state)
+        .pop()
+        .unwrap()
+        .packets;
+    let pair = marked.witness().unwrap();
+    assert_eq!(pair.original.dscp, FieldValue::Known(14));
+    assert_eq!(pair.current.dscp, FieldValue::Unknown);
+    assert_eq!(pair.current.l2_priority, FieldValue::Absent);
+    for (upper, singletons, reverse) in [
+        (63, false, false),
+        (63, false, true),
+        (63, true, false),
+        (62, true, true),
+    ] {
+        let mut groups: Vec<_> = if singletons {
+            (0..=upper).map(|n| (n, n)).collect()
+        } else {
+            vec![(0, 31), (32, upper)]
+        };
+        if reverse {
+            groups.reverse();
+        }
+        let rules: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| {
+                Rule::new(
+                    format!("allow-{lo}"),
+                    RulePredicate::exact(MatchFields {
+                        dscp: ValueCond::In((lo..=hi).collect()),
+                        ..MatchFields::any()
+                    }),
+                    RuleAction::Permit,
+                )
+                .with_span(SourceSpan::line("policy", u32::try_from(i + 1).unwrap()))
+            })
+            .collect();
+        let mut acl = AclMatch {
+            meta: Meta::new("r/acl", "r", &profile),
+            acl: "CODES".into(),
+            rules,
+            default: RuleAction::Deny,
+            next: fid("r/next"),
+            skips_local: false,
+        };
+        let apply = |acl: &AclMatch, set: &PacketSet| {
+            let out = acl.apply(set, &ctx, &state);
+            check_partition(set, &out).unwrap();
+            assert_eq!(out.len(), 1);
+            out.into_iter().next().unwrap()
+        };
+        for code in 0..64 {
+            let assignment = marked.rewrite(&Rewrite {
+                dscp: Some(FieldValue::Known(code)),
+                ..Rewrite::default()
+            });
+            assert_eq!(
+                apply(&acl, &assignment).outcome,
+                if code <= upper {
+                    Outcome::Forward(fid("r/next"))
+                } else {
+                    Outcome::Drop
+                }
+            );
+        }
+        let branch = apply(&acl, &marked);
+        assert_eq!(branch.packets, marked);
+        if upper == 63 {
+            assert_eq!(branch.outcome, Outcome::Forward(fid("r/next")));
+            assert_eq!(branch.spans.len(), groups.len());
+        } else {
+            assert_eq!(branch.outcome, Outcome::Unknown);
+            assert!(branch.reason.detail.contains("DSCP 63 gives Deny"));
+            assert!(branch.reason.detail.contains("gives Permit"));
+        }
+        acl.rules.insert(
+            0,
+            Rule::new(
+                "earlier deny",
+                RulePredicate::exact(Match::any().with_dscp(ValueCond::one(46))),
+                RuleAction::Deny,
+            ),
+        );
+        assert_eq!(apply(&acl, &marked).outcome, Outcome::Unknown);
+        acl.rules.clear();
+        assert_eq!(apply(&acl, &marked).outcome, Outcome::Drop);
+    }
+}
+
+#[test]
+fn a_second_marking_dimension_and_an_absent_tag_keep_their_own_domains() {
+    let arena = SetArena::standalone();
+    let mut packet = udp("192.0.2.1", 40000, "198.51.100.1", 53).untagged();
+    packet.dscp = FieldValue::Unknown;
+    packet.ecn = FieldValue::Unknown;
+    let input = single(&arena, packet);
+    let mut rules = vec![Rule::new(
+        "tagged",
+        RulePredicate::exact(MatchFields {
+            l2_priority: ValueCond::one(3),
+            ..MatchFields::any()
+        }),
+        RuleAction::Deny,
+    )];
+    for ecn in 0..4 {
+        for lo in [0, 32] {
+            rules.push(Rule::new(
+                format!("{lo}-{ecn}"),
+                RulePredicate::exact(MatchFields {
+                    dscp: ValueCond::In((lo..=lo + 31).collect()),
+                    ecn: ValueCond::one(ecn),
+                    ..MatchFields::any()
+                }),
+                RuleAction::Permit,
+            ));
+        }
+    }
+    let evaluate = |rules: &[Rule<RuleAction>]| {
+        let result = rsim_functions::rules::evaluate(rules, &RuleAction::Deny, &input, &|_| {
+            rsim_core::Tri::True
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, input);
+        result[0].1.clone()
+    };
+    use rsim_functions::rules::Decision;
+    assert!(matches!(
+        evaluate(&rules),
+        Decision::Action {
+            action: RuleAction::Permit,
+            ..
+        }
+    ));
+    rules.pop();
+    assert!(matches!(evaluate(&rules), Decision::Unknown { .. }));
+}
+
+#[test]
 fn route_lookup_local_none_marks_encapsulated_packets_unknown() {
     let arena = SetArena::standalone();
     let profile = generic_router();

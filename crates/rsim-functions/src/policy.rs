@@ -90,7 +90,7 @@ pub struct AclMatch {
 impl AclMatch {
     fn evaluate_acl(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let parts = evaluate_flow(state, &self.rules, &self.default, input, &|_| Tri::True);
-        branches_of(
+        let mut branches = branches_of(
             &self.meta,
             &self.rules,
             &format!("ACL {}", self.acl),
@@ -98,7 +98,88 @@ impl AclMatch {
             &self.next,
             ctx,
             state,
-        )
+        );
+        for branch in &mut branches {
+            if branch.reason.code == ReasonCode::MatchUnknown {
+                self.dscp_witnesses(branch, state);
+            }
+        }
+        branches
+    }
+
+    /// Show two feasible first matches for the same packet when the
+    /// unknown DSCP alone can change the action. The assignment is
+    /// temporary. The original marking stays unknown in the answer.
+    fn dscp_witnesses(&self, branch: &mut Branch, state: &FlowState) {
+        use rsim_core::FieldValue;
+        let (unknown, _) = branch.packets.by_unknown_field(HeaderField::Dscp);
+        if unknown.is_empty() || !self.qos_reads().contains(&HeaderField::Dscp) {
+            return;
+        }
+        let expand = Rewrite {
+            dscp: Some(FieldValue::Unstated),
+            ..Rewrite::default()
+        };
+        let restore = Rewrite {
+            dscp: Some(FieldValue::Unknown),
+            ..Rewrite::default()
+        };
+        let all = unknown.rewrite(&expand);
+        let mut permitted = all.empty();
+        let mut denied = all.empty();
+        let choices = evaluate_flow(state, &self.rules, &self.default, &all, &|_| Tri::True);
+        for (packets, choice) in &choices {
+            if let Decision::Action { action, .. } = choice {
+                let set = match action {
+                    RuleAction::Permit => &mut permitted,
+                    RuleAction::Deny => &mut denied,
+                };
+                *set = set.union(packets);
+            }
+        }
+        let common = permitted
+            .rewrite(&restore)
+            .intersect(&denied.rewrite(&restore));
+        if common.is_empty() {
+            return;
+        }
+        let mut same = common.rewrite(&expand);
+        for action in [RuleAction::Permit, RuleAction::Deny] {
+            for (packets, choice) in &choices {
+                let Decision::Action {
+                    action: result,
+                    decided_by,
+                } = choice
+                else {
+                    continue;
+                };
+                if *result != action {
+                    continue;
+                }
+                let candidate = same.intersect(packets);
+                if let Some(pair) = candidate.witness()
+                    && let FieldValue::Known(mark) = pair.current.dscp
+                {
+                    let matched = candidate
+                        .split(&RulePredicate::exact(
+                            rsim_core::Match::any().with_dscp(rsim_core::ValueCond::one(mark)),
+                        ))
+                        .matched;
+                    same = matched.rewrite(&restore).rewrite(&expand);
+                    let why = describe_all(&self.rules, "ACL", decided_by);
+                    branch
+                        .reason
+                        .detail
+                        .push_str(&format!(", DSCP {mark} gives {action:?} at {why}"));
+                    for span in spans_of(&self.rules, decided_by) {
+                        if !branch.spans.contains(&span) {
+                            branch.spans.push(span);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// The branches of the reply of the device: the unhandled rules apply,

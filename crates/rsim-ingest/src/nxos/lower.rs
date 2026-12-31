@@ -2536,14 +2536,21 @@ impl L<'_> {
         out
     }
 
-    /// The function of a QoS policy of an interface. It forwards the
-    /// packets, and the marking and the class become unknown.
-    pub(crate) fn qos(&self, f: &str, policy: &str, lines: Lines, next: &str) -> QosNotEvaluated {
-        QosNotEvaluated {
+    /// Bind the class definitions to this policy attachment. The rule
+    /// spans refer to the source of each class and write.
+    pub(crate) fn qos(
+        &self,
+        f: &str,
+        policy: &str,
+        lines: Lines,
+        next: &str,
+    ) -> rsim_functions::qos::MarkingPolicy {
+        let attachment = QosNotEvaluated {
             meta: self.meta(f, vec![self.span(lines)]),
             stanza: ObjectId::new(format!("{}:qos:{policy}", self.dev)),
             next: self.id(next),
-        }
+        };
+        self.cfg.marking.lower(self, policy, attachment)
     }
 
     /// The ACL function of an interface in one direction. In the `in`

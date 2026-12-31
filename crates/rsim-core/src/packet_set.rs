@@ -987,6 +987,15 @@ impl PacketSet {
         (none, only, other)
     }
 
+    /// Partition by the current unknown bit. Absent fields and known
+    /// values belong to the second set, with both header banks intact.
+    pub fn by_unknown_field(&self, field: HeaderField) -> (PacketSet, PacketSet) {
+        match bits::field_bits(field).unknown {
+            Some(bit) => self.by_unknown(bit),
+            None => (self.empty(), self.clone()),
+        }
+    }
+
     /// The members with an unknown current port and the other members.
     /// Use the source port if `source` is true and the destination port otherwise.
     pub fn by_unknown_port(&self, source: bool) -> (PacketSet, PacketSet) {

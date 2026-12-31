@@ -6,6 +6,7 @@ pub mod config;
 mod evpn;
 pub(crate) mod layer2;
 pub mod lower;
+pub mod marking;
 mod mask;
 mod mcast;
 pub mod names;

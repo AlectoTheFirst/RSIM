@@ -322,7 +322,7 @@ fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
     (i + n < w.len()).then_some(n + 1)
 }
 
-fn dscp_value(word: &str) -> Option<u8> {
+pub(super) fn dscp_value(word: &str) -> Option<u8> {
     match word.as_bytes() {
         b"default" => Some(0),
         b"ef" => Some(46),
@@ -538,6 +538,8 @@ pub struct NatPool {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// Marking policies and class maps defined in the same running config.
+    pub marking: crate::nxos::marking::Policies,
     /// The IPv6 access lists by name.
     pub acls6: BTreeMap<String, Acl>,
     /// The ICMPv6 types with an implicit rule of an IPv6 access list after
@@ -651,6 +653,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         read: BTreeSet::new(),
     };
     let mut cfg = Config {
+        marking: super::marking::Policies::read(doc),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..Config::default()
     };

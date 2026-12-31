@@ -136,6 +136,8 @@ pub struct Vlan {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// Marking policies and class maps defined in the same running config.
+    pub marking: crate::nxos::marking::Policies,
     /// The name of the line `hostname`.
     pub hostname: Option<String>,
     /// True with `ip routing`, false with `no ip routing`.
@@ -244,7 +246,10 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         table,
         read: BTreeSet::new(),
     };
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        marking: crate::nxos::marking::Policies::read(doc),
+        ..Config::default()
+    };
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {

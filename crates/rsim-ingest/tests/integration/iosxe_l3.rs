@@ -153,7 +153,11 @@ fn spans_of(a: &Answer, function: &str) -> Vec<String> {
 /// link from GigabitEthernet0/0/4 to eth0 of `isp`, and `isp` has a link
 /// back.
 fn linked() -> Twin {
-    let doc = iosxe::read_text(CONFIG);
+    linked_config(CONFIG, &sections())
+}
+
+fn linked_config(config: &[u8], observations: &Sections) -> Twin {
+    let doc = iosxe::read_text(config);
     let cfg = iosxe::read(
         &doc,
         &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
@@ -177,7 +181,7 @@ fn linked() -> Twin {
         "edge1/config".into(),
         &iosxe::profile(),
         &cfg,
-        &sections(),
+        observations,
         &ext,
     );
     let mut b = TwinBuilder::new();
@@ -550,6 +554,163 @@ fn a_packet_follows_a_static_route_and_the_overload_rule_translates_its_source()
             .any(|s| s.starts_with("edge1/config:251-")),
         "the line of the list rule"
     );
+}
+
+/// The office packet is marked on ingress before NAT, then filtered on
+/// the WAN egress. Match the collected ACL as well as the configured one.
+#[test]
+fn an_attached_mark_sets_only_dscp_before_the_egress_acl() {
+    use VerdictKind::{Deliver, Drop};
+    use rsim_core::FieldValue::Known;
+    let complete: Vec<u8> = (0..64).collect();
+    let except_ef: Vec<u8> = (0..64).filter(|n| *n != 46).collect();
+    for (binding, command, codes, expected, mark) in [
+        (true, "ef", complete.as_slice(), Deliver, 46),
+        (true, "ef", &complete[..63], Deliver, 46),
+        (true, "ef", &[46][..], Deliver, 46),
+        (true, "ef", except_ef.as_slice(), Drop, 46),
+        (true, "ef", &[][..], Drop, 46),
+        (true, "46", &[46][..], Deliver, 46),
+        (true, "af31", &[26][..], Deliver, 26),
+        (false, "ef", &[46][..], Drop, 7),
+        (true, "ef", &[46][..], Deliver, 46),
+    ] {
+        let mut config = config_with(
+            " ip access-group WAN2-IN in\n",
+            " ip access-group WAN2-IN in\n ip access-group CODES out\n",
+        );
+        if binding {
+            config = config.replace(
+                " description office users\n",
+                " description office users\n service-policy input MARK\n",
+            );
+        }
+        let mut rules = String::new();
+        for code in codes {
+            rules.push_str(&format!(
+                " {} permit ip any any dscp {code}\n",
+                10 * (u16::from(*code) + 1)
+            ));
+        }
+        rules.push_str(" 700 deny ip any any\n");
+        config = config.replace("ip access-list extended WAN2-IN\n",
+            &format!("policy-map MARK\n class class-default\n  set dscp {command}\n!\nip access-list extended CODES\n{rules}!\nip access-list extended WAN2-IN\n"));
+        let mut observed = sections();
+        observed
+            .get_mut("acls")
+            .unwrap()
+            .0
+            .extend_from_slice(format!("\nExtended IP access list CODES\n{rules}").as_bytes());
+        let t = linked_config(config.as_bytes(), &observed);
+        let packet = header("192.0.2.200", 40000, "198.51.100.77", 443)
+            .with_dscp(7)
+            .with_ecn(3)
+            .with_tcp_flags(2);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &packet).with_ingress("edge1", "GigabitEthernet0/0/5"))
+            .unwrap();
+        let (kind, steps) = only(&a);
+        assert_eq!(kind, expected, "{command} {steps:?}");
+        let branch = a.branches().next().unwrap();
+        let pair = branch.packets.witness().unwrap();
+        assert_eq!(pair.original.dscp, Known(7));
+        assert_eq!(pair.current.dscp, Known(mark));
+        assert_eq!(pair.current.ecn, Known(3));
+        if binding {
+            let at = |line: &str| {
+                u32::try_from(config.lines().position(|l| l == line).unwrap() + 1).unwrap()
+            };
+            let step = branch
+                .steps
+                .iter()
+                .find(|step| step.function.as_str().contains("qos-in"))
+                .unwrap();
+            for expected_line in [
+                at(" service-policy input MARK"),
+                at(&format!("  set dscp {command}")),
+            ] {
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|span| span.first_line == expected_line
+                            && span.file.as_ref() == "edge1/config"),
+                    "{step:?}"
+                );
+            }
+        } else {
+            assert!(!has(&steps, "qos-in"));
+        }
+        if expected == Drop {
+            assert!(has(&steps, "CODES/700"), "{steps:?}");
+            assert!(a.replies.is_empty());
+        } else {
+            assert!(has(&steps, "deliver to server on eth1"), "{steps:?}");
+            let (_, reply) = only_reply(&a);
+            assert!(
+                has(&reply, "session-lookup session 0, reply, translated"),
+                "{reply:?}"
+            );
+            assert!(has(&reply, "nexthop 192.0.2.200"), "{reply:?}");
+        }
+    }
+}
+
+#[test]
+fn class_order_and_a_second_write_use_the_current_dscp() {
+    use rsim_core::FieldValue::Known;
+    let config = config_with(
+        " description office users\n",
+        " description office users\n service-policy input FIRST\n",
+    )
+    .replace(
+        " ip access-group WAN2-IN in\n",
+        " ip access-group WAN2-IN in\n service-policy output SECOND\n",
+    )
+    .replace(
+        "ip access-list extended WAN2-IN\n",
+        "policy-map FIRST
+ class GREEN
+  set dscp af31
+ class class-default
+  set dscp cs1
+!
+class-map match-any GREEN
+ match dscp 7 11
+!
+policy-map SECOND
+ class PRIORITY
+  set dscp ef
+ class class-default
+  fair-queue
+!
+class-map match-all PRIORITY
+ match ip precedence 3
+!
+ip access-list extended WAN2-IN
+",
+    );
+    let t = linked_config(config.as_bytes(), &sections());
+    for (initial, first, last) in [(7, 26, 46), (11, 26, 46), (12, 8, 8)] {
+        let request = header("192.0.2.200", 40000, "198.51.100.77", 443)
+            .with_dscp(initial)
+            .with_ecn(2);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &request).with_ingress("edge1", "GigabitEthernet0/0/5"))
+            .unwrap();
+        assert_eq!(only(&a).0, VerdictKind::Deliver);
+        let branch = a.branches().next().unwrap();
+        let marks: Vec<_> = branch
+            .steps
+            .iter()
+            .filter(|s| s.function.as_str().contains("qos-"))
+            .map(|s| s.output.witness().unwrap().current.dscp)
+            .collect();
+        assert_eq!(marks, [Known(first), Known(last)]);
+        let pair = branch.packets.witness().unwrap();
+        assert_eq!(pair.original.dscp, Known(initial));
+        assert_eq!(pair.current.ecn, Known(2));
+        assert_eq!(pair.current.dscp, Known(last));
+    }
 }
 
 #[test]

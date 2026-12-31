@@ -63,7 +63,9 @@ On VyOS, IPv4 policy routing checks the original destination before destination 
 
 On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. rsim does not evaluate ePBR service chains bound with `epbr ip policy <name> [reverse]`.
 
-An ACL can match the packet’s existing DSCP value. If rsim cannot evaluate a marking policy, the trace identifies the policy and the resulting marking is unknown. A later rule that depends on the marking can change the verdict to `Unknown`. If a policer could drop the packet and rsim cannot evaluate it, the trace returns `Unknown` at the policer.
+An ACL matches the current [six-bit DSCP value](https://www.rfc-editor.org/rfc/rfc2474.html#section-3). For an attached Cisco service policy, rsim applies the first matching class and uses the default class for the remainder. It reads DSCP and numeric IP precedence matches, including match-any and match-all groups. A [DSCP write](https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/qos/b-quality-of-service/m_qos-mrkg.html) accepts numeric values, class selectors, assured forwarding codes, default and [EF (46)](https://www.rfc-editor.org/rfc/rfc3246.html#section-2.7). It preserves ECN and the original packet. Queue scheduling remains unevaluated.
+
+When a policy leaves the marking unknown, a packet has one possible value throughout an ordered filter until the next write. A miss rules out values for subsequent entries. Permits covering 0 through 63 prove acceptance. With a default deny, permits covering 0 through 62 leave a decision dependent on whether the value is 63. A known EF marking passes either list. If an unevaluated policer can drop the packet, rsim returns `Unknown` at the policer.
 
 A filter can match GRE by IP protocol 47 on the outer packet. rsim does not trace encapsulation and decapsulation through a configured GRE tunnel.
 

@@ -551,6 +551,7 @@ pub fn igp_tables(
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
     let names = super::names(cfg);
     let shared = nxos::Config {
+        marking: cfg.marking.clone(),
         acls: acls(cfg),
         acls6: acls6(cfg),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
@@ -661,6 +662,7 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let names = super::names(cfg);
     let shared = nxos::Config {
+        marking: cfg.marking.clone(),
         acls: acls(cfg),
         acls6: acls6(cfg),
         acl6_implicit: super::profile::ACL6_IMPLICIT,

@@ -97,7 +97,8 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | No | N/A | N/A | N/A | N/A |
 | [Match DSCP in a filter](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | No | Yes |
 | [Match GRE by IP protocol 47](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | Yes | Yes |
-| [Evaluate QoS marking and queue policies](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
+| [Apply service-policy DSCP writes](/RSIM/rsim/assumptions/#policy-and-qos) | DSCP and precedence classes | DSCP and precedence classes | DSCP and precedence classes | No | No |
+| [Evaluate queue scheduling](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
 
 ## Overlays and tunnels
 

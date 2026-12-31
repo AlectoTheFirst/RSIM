@@ -125,6 +125,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     }
     let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
     nxos::Config {
+        marking: cfg.marking.clone(),
         acls,
         address_groups: cfg.address_groups.clone(),
         acls6,
