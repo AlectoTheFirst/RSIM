@@ -100,10 +100,16 @@ impl State {
     }
 
     pub fn new(settings: Settings) -> Self {
+        Self::with_model_budget(settings, rsim_cli::lifecycle::CACHE_BYTES)
+    }
+
+    /// The budget covers prepared parents, change workers and scenario readers.
+    pub fn with_model_budget(settings: Settings, bytes: usize) -> Self {
         let mut application = rsim_cli::application::Application::default();
         if let Some(folder) = &settings.store {
             application.models =
-                rsim_cli::lifecycle::Models::with_store(folder.clone()).reload_store();
+                rsim_cli::lifecycle::Models::with_store_budget(folder.clone(), bytes)
+                    .reload_store();
         }
         State {
             settings,
@@ -334,7 +340,9 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
         | ErrorCode::ContractViolation
         | ErrorCode::Internal => 500,
     };
-    problem(status, e.code.as_str(), e.detail)
+    let mut result = problem(status, e.code.as_str(), e.detail);
+    result.capacity = e.capacity;
+    result
 }
 
 impl State {
@@ -351,16 +359,11 @@ impl State {
         &self,
         segment: &str,
         user: Option<&Principal>,
-        changes: bool,
         comparison: bool,
     ) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
             match &s.settings.store {
-                Some(_) if changes => s
-                    .models()
-                    .for_changes(rsim_cli::lifecycle::STORE)
-                    .map_err(from_query_error),
                 Some(_) => s.load(rsim_cli::lifecycle::STORE),
                 None => Err(unknown("the server has no store".into())),
             }
@@ -419,7 +422,7 @@ impl State {
                 }
                 let (found, current) = self
                     .models()
-                    .snapshot(second, changes)
+                    .snapshot(second, false)
                     .map_err(from_query_error)?;
                 if let Some(loaded) = found {
                     return Ok(Resolved::Twin(TwinRef {
@@ -455,7 +458,7 @@ impl State {
         user: Option<&Principal>,
         comparison: bool,
     ) -> Result<TwinRef, Problem> {
-        Ok(match self.twin(segment, user, false, comparison)? {
+        Ok(match self.twin(segment, user, comparison)? {
             Resolved::Twin(r) => r,
             Resolved::Redirect(loaded) => TwinRef {
                 topology: rsim_cli::lifecycle::STORE.to_string(),
@@ -1126,13 +1129,10 @@ fn route(
             checkpoint()?;
             #[cfg(test)]
             let resolving = std::time::Instant::now();
+            // Capture the revision once. Execution reserves preparation
+            // and worker costs together after a count-only preview returns.
             let comparison = matches!(rest, ["blast-radius"] | ["sweep"]);
-            let t = match state.twin(
-                twin,
-                user,
-                !down.is_empty() || rest == ["sweep"],
-                comparison,
-            )? {
+            let t = match state.twin(twin, user, comparison)? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
                 // at once, with no redirect before the 303.
@@ -1864,7 +1864,7 @@ fn twin_route(
             Ok(json_response(
                 &state
                     .models()
-                    .sweep(&base, options.preview, || {
+                    .sweep_on(&base, l, options.preview, || {
                         rsim_cli::blast::sweep_with_cap(
                             &q,
                             l,

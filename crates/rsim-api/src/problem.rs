@@ -13,6 +13,8 @@ pub struct Problem {
     pub status: u16,
     pub detail: String,
     pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Box<rsim_contract::error::ModelCapacity>>,
     pub rsim_json: u32,
 }
 
@@ -70,6 +72,7 @@ pub fn problem(status: u16, code: &str, detail: String) -> Problem {
         status,
         detail,
         code: code.to_string(),
+        capacity: None,
         rsim_json: rsim_contract::json::VERSION,
     }
 }
@@ -77,7 +80,7 @@ pub fn problem(status: u16, code: &str, detail: String) -> Problem {
 impl Problem {
     pub fn response(&self) -> Response {
         let mut headers = vec![("content-type".into(), "application/problem+json".into())];
-        if self.status == 503 {
+        if self.status == 503 && self.capacity.as_ref().is_none_or(|c| c.retryable) {
             headers.push(("retry-after".into(), "1".into()));
         }
         Response {
@@ -85,5 +88,39 @@ impl Problem {
             headers,
             body: rsim_contract::json::to_text(self, false).into_bytes(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::handler::from_query_error;
+    use rsim_contract::error::{ErrorCode, ModelCapacity, ModelPhase, QueryError};
+
+    #[test]
+    fn only_temporary_model_pressure_advises_retry() {
+        for (required, retryable) in [(101, false), (100, true)] {
+            let mut error = QueryError::new(ErrorCode::ResourceLimit, "scenario model");
+            error.capacity = Some(Box::new(ModelCapacity {
+                phase: ModelPhase::Change,
+                required_bytes: required,
+                budget_bytes: 100,
+                held_bytes: 1,
+                retryable,
+            }));
+            let response = from_query_error(error).response();
+            assert_eq!(response.status, 503);
+            assert_eq!(response.header("retry-after").is_some(), retryable);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["code"], "resource_limit");
+            assert_eq!(body["capacity"]["phase"], "change");
+            assert_eq!(body["capacity"]["required_bytes"], required);
+            assert_eq!(body["capacity"]["retryable"], retryable);
+        }
+        let old = r#"{"code":"resource_limit","detail":"model"}"#;
+        let old: QueryError = serde_json::from_str(old).unwrap();
+        assert!(old.capacity.is_none());
+        let response = from_query_error(old).response();
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(body.get("capacity").is_none());
     }
 }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use crate::scenarios::{Bases, Resolved, Written};
 use crate::{QueryError, commands, model::Loaded};
+use rsim_contract::error::{ModelCapacity, ModelPhase};
 use rsim_contract::twin::{Freshness, ReloadError, TwinJson, snapshot_name};
 
 #[cfg(feature = "test-fixtures")]
@@ -66,7 +67,30 @@ pub const SCENARIOS: usize = 4;
 
 const BUILD_LIMIT: usize = 4;
 const REQUEST_LIMIT: usize = 16;
-const CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Default service budget in bytes for change preparation and scenarios.
+pub const CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+struct Parent {
+    pin: Weak<rsim_ingest::estate::Base>,
+    slot: Weak<crate::model::PreparationSlot>,
+    bytes: usize,
+}
+
+impl Parent {
+    fn take_idle(&self) -> Option<Arc<rsim_ingest::estate::Base>> {
+        let slot = self.slot.upgrade()?;
+        // Never wait on an initializer while holding the ledger. A worker
+        // keeps its own Arc until it has finished reading this parent.
+        let mut held = match slot.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        held.take_if(|value| {
+            Arc::strong_count(value) == 1 && self.pin.ptr_eq(&Arc::downgrade(value))
+        })
+    }
+}
 
 /// Admission is separate from slot ownership. Completed values remain
 /// charged through the last external Arc, including after invalidation.
@@ -77,18 +101,47 @@ struct Accounting<T> {
     builds: u64,
     coalesced: u64,
     pins: Vec<(Weak<T>, usize)>,
-    parents: Vec<(Weak<dyn Send + Sync>, usize)>,
+    children: Vec<(Weak<()>, usize)>,
+    parents: Vec<Parent>,
+    reserved: usize,
 }
 
 impl<T> Accounting<T> {
     fn live_bytes(&mut self) -> usize {
         self.pins.retain(|(pin, _)| pin.strong_count() > 0);
-        self.parents.retain(|(pin, _)| pin.strong_count() > 0);
+        self.children.retain(|(pin, _)| pin.strong_count() > 0);
+        self.parents.retain(|parent| parent.pin.strong_count() > 0);
         self.pins
             .iter()
             .map(|(_, n)| *n)
-            .chain(self.parents.iter().map(|(_, n)| *n))
+            .chain(self.children.iter().map(|(_, n)| *n))
+            .chain(self.parents.iter().map(|p| p.bytes))
             .sum()
+    }
+}
+
+/// A worker owns the reservation until it either hands a charge to
+/// a retained value or exits, including unwinding and error paths.
+struct Reservation<'a, T> {
+    cache: &'a Recent<T>,
+    bytes: usize,
+}
+
+impl<T> Reservation<'_, T> {
+    fn transfer(&mut self, bytes: usize, record: impl FnOnce(&mut Accounting<T>)) {
+        let mut state = self.cache.account();
+        assert!(bytes <= self.bytes);
+        record(&mut state);
+        self.bytes -= bytes;
+        state.reserved -= bytes;
+    }
+}
+
+impl<T> Drop for Reservation<'_, T> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.cache.account().reserved -= self.bytes;
+        }
     }
 }
 
@@ -116,6 +169,8 @@ pub struct CacheStats {
     pub builds: u64,
     pub coalesced: u64,
     pub live_bytes: usize,
+    pub reserved_bytes: usize,
+    pub budget_bytes: usize,
     pub parent_bytes: usize,
     pub retired_pins: usize,
 }
@@ -157,7 +212,9 @@ impl<T> Recent<T> {
                 builds: 0,
                 coalesced: 0,
                 pins: Vec::new(),
+                children: Vec::new(),
                 parents: Vec::new(),
+                reserved: 0,
             }),
             available: Condvar::new(),
             slots: Mutex::new(VecDeque::new()),
@@ -183,8 +240,10 @@ impl<T> Recent<T> {
             builds: state.builds,
             coalesced: state.coalesced,
             live_bytes,
-            parent_bytes: state.parents.iter().map(|(_, n)| *n).sum(),
-            retired_pins: state.pins.len().saturating_sub(completed),
+            reserved_bytes: state.reserved,
+            budget_bytes: self.byte_limit,
+            parent_bytes: state.parents.iter().map(|p| p.bytes).sum(),
+            retired_pins: (state.pins.len() + state.children.len()).saturating_sub(completed),
         }
     }
 
@@ -214,36 +273,79 @@ impl<T> Recent<T> {
     }
 
     fn charge(&self, value: &Arc<T>, bytes: usize) -> Result<(), QueryError> {
-        self.retain(bytes, |state| {
-            state.pins.push((Arc::downgrade(value), bytes))
-        })
+        self.reserve(bytes, 0, ModelPhase::Retention)?
+            .transfer(bytes, |state| {
+                state.pins.push((Arc::downgrade(value), bytes))
+            });
+        Ok(())
     }
 
-    fn retain(
+    /// The fixed charge is already held and cannot be evicted during this
+    /// operation. Include it in the minimum fit, never charge it twice.
+    fn reserve(
         &self,
         bytes: usize,
-        record: impl FnOnce(&mut Accounting<T>),
-    ) -> Result<(), QueryError> {
-        if bytes > self.byte_limit {
-            return Err(busy());
-        }
+        fixed: usize,
+        phase: ModelPhase,
+    ) -> Result<Reservation<'_, T>, QueryError> {
+        let required = bytes.saturating_add(fixed);
+        let budget = self.byte_limit;
+        let fits = required != usize::MAX && required <= budget;
+        let refused = |held| {
+            let action = if fits {
+                "retry after other workers or readers release capacity"
+            } else {
+                "reduce the model or provision a larger model budget"
+            };
+            let mut error = QueryError::new(
+                crate::ErrorCode::ResourceLimit,
+                format!(
+                    "scenario model {phase:?} requires {required} bytes, budget {budget} bytes, held {held} bytes, {action}"
+                ),
+            );
+            error.capacity = Some(Box::new(ModelCapacity {
+                phase,
+                required_bytes: required,
+                budget_bytes: budget,
+                held_bytes: held,
+                retryable: fits,
+            }));
+            error
+        };
         loop {
             let mut state = self.account();
-            let held = state.live_bytes();
-            if held <= self.byte_limit - bytes {
-                record(&mut state);
-                return Ok(());
+            let held = state.live_bytes() + state.reserved;
+            if !fits {
+                return Err(refused(held));
+            }
+            if held <= budget - bytes {
+                state.reserved += bytes;
+                return Ok(Reservation { cache: self, bytes });
             }
             drop(state);
-            // Never drop a value under either lock. A reader can keep an
-            // evicted value alive, so check the ledger again after eviction.
+            // Drop outside both locks. An evicted key may still have
+            // readers. Recheck the weak pins before promising its bytes.
             let retired = {
                 let mut slots = self.lock();
-                let Some(i) = slots.iter().position(|e| e.ready) else {
-                    return Err(busy());
-                };
-                slots.remove(i)
+                slots
+                    .iter()
+                    .position(|e| e.ready)
+                    .and_then(|i| slots.remove(i))
             };
+            if retired.is_none() {
+                let mut state = self.account();
+                let held = state.live_bytes() + state.reserved;
+                if held <= budget - bytes {
+                    continue;
+                }
+                let parent = state
+                    .parents
+                    .iter()
+                    .find_map(Parent::take_idle)
+                    .ok_or_else(|| refused(held))?;
+                drop(state);
+                drop(parent);
+            }
             drop(retired);
         }
     }
@@ -266,6 +368,7 @@ impl<T> Recent<T> {
         load()
     }
 
+    #[cfg(test)]
     fn bounded(
         &self,
         key: &str,
@@ -409,30 +512,140 @@ impl Default for Models {
     }
 }
 
+/// A strong pin prevents eviction between initialization and the last use
+/// by a worker. The worker's separate reservation covers its high water mark.
+struct Work<'a> {
+    _parent: Arc<rsim_ingest::estate::Base>,
+    reserved: Reservation<'a, Loaded>,
+    parent_bytes: usize,
+}
+
+impl Work<'_> {
+    fn retain(mut self, child: &Loaded) -> Result<(), QueryError> {
+        let bytes = child.cache_bytes();
+        let cache = self.reserved.cache;
+        if bytes > self.reserved.bytes {
+            // An edit may add functions or routes. Extend admission before
+            // returning the model to a writer or making a cache slot ready.
+            let mut growth = cache.reserve(
+                bytes - self.reserved.bytes,
+                self.parent_bytes.saturating_add(self.reserved.bytes),
+                ModelPhase::Retention,
+            )?;
+            self.reserved.bytes = bytes;
+            growth.bytes = 0;
+        }
+        let source = child.source.as_ref().ok_or_else(|| {
+            QueryError::new(crate::ErrorCode::Internal, "a store change lost its source")
+        })?;
+        let pin = Arc::downgrade(&source.model_pin);
+        self.reserved
+            .transfer(bytes, |state| state.children.push((pin, bytes)));
+        Ok(())
+    }
+}
+
 impl Recent<Loaded> {
-    // All callers hold a build lease. Install the prepared base and its
-    // charge under the same initialization lock. A failed reservation
-    // leaves no parent behind, so a later request can try again.
-    fn prepare(&self, base: &Loaded) -> Result<(), QueryError> {
-        commands::prepare_with(base, |pin| {
-            if self
-                .account()
-                .parents
-                .iter()
-                .any(|(held, _)| held.ptr_eq(&pin))
-            {
-                return Ok(());
-            }
-            let bytes = base.preparation_bytes();
-            self.retain(bytes, |state| state.parents.push((pin, bytes)))
+    fn charged(&self, parent: &Arc<rsim_ingest::estate::Base>) -> bool {
+        let pin = Arc::downgrade(parent);
+        self.account()
+            .parents
+            .iter()
+            .any(|entry| entry.pin.ptr_eq(&pin))
+    }
+
+    fn work(&self, base: &Loaded, change: bool, pinned: usize) -> Result<Work<'_>, QueryError> {
+        let model = base.cache_bytes();
+        let parent_bytes = Loaded::preparation_weight(model);
+        let phase = if change {
+            ModelPhase::Change
+        } else {
+            ModelPhase::Preparation
+        };
+        let (parent, reserved) = crate::model::prepare_reserved(
+            base,
+            |existing| {
+                let charged = existing.is_some_and(|parent| self.charged(parent));
+                // Measurements on the 40-device estate with a 13.6 MB model
+                // charge found 45 MB peak during preparation and 32.3 MB
+                // on a held WAN change. Round up in whole model weights.
+                // These two temporary phases do not overlap in one worker.
+                let scratch = if change {
+                    model.saturating_mul(3)
+                } else if existing.is_none() {
+                    model
+                } else {
+                    0
+                };
+                let (extra, fixed) = if charged {
+                    (scratch, parent_bytes)
+                } else {
+                    (parent_bytes.saturating_add(scratch), 0)
+                };
+                Ok((
+                    self.reserve(extra, fixed.saturating_add(pinned), phase)?,
+                    charged,
+                ))
+            },
+            |(mut reserved, charged), parent| {
+                if !charged {
+                    reserved.transfer(parent_bytes, |state| {
+                        state.parents.push(Parent {
+                            pin: Arc::downgrade(parent),
+                            slot: Arc::downgrade(&base.scenario_base),
+                            bytes: parent_bytes,
+                        });
+                    });
+                }
+                Ok(reserved)
+            },
+        )?;
+        Ok(Work {
+            _parent: parent,
+            reserved,
+            parent_bytes,
         })
-        .map(drop)
+    }
+
+    fn prepare(&self, base: &Loaded) -> Result<(), QueryError> {
+        self.work(base, false, 0).map(drop)
+    }
+
+    fn change(
+        &self,
+        base: &Loaded,
+        load: impl FnOnce() -> Result<Loaded, QueryError>,
+    ) -> Result<Loaded, QueryError> {
+        let _request = self.request()?;
+        self.build_change(base, load)
+    }
+
+    fn build_change(
+        &self,
+        base: &Loaded,
+        load: impl FnOnce() -> Result<Loaded, QueryError>,
+    ) -> Result<Loaded, QueryError> {
+        let _builder = self.build_lease()?;
+        let work = self.work(base, true, 0)?;
+        let child = load()?;
+        work.retain(&child)?;
+        Ok(child)
+    }
+
+    fn cached_change(
+        &self,
+        key: &str,
+        base: &Loaded,
+        load: impl FnOnce() -> Result<Loaded, QueryError>,
+    ) -> Result<Arc<Loaded>, QueryError> {
+        let _request = self.request()?;
+        self.load_arc(key, || self.build_change(base, load).map(Arc::new))
     }
 }
 
 impl Bases for Models {
     fn newest(&self) -> Result<String, QueryError> {
-        Ok(self.for_changes(STORE)?.identity.base.clone())
+        Ok(self.twin(STORE)?.identity.base.clone())
     }
 
     fn check(&self, base: &str) -> Result<(), QueryError> {
@@ -447,7 +660,7 @@ impl Bases for Models {
     ) -> Result<Loaded, QueryError> {
         let twin = self.held(base)?;
         self.scenarios
-            .construct(|| self.load_named_on(&twin, name, plan))
+            .change(&twin, || self.load_named_on(&twin, name, plan))
     }
 }
 
@@ -464,11 +677,35 @@ impl Models {
         preview: bool,
         build: impl FnOnce() -> Result<V, QueryError>,
     ) -> Result<V, QueryError> {
+        self.sweep_on(base, base, preview, build)
+    }
+
+    /// The comparison twin remains pinned throughout a named or layered
+    /// sweep. Its charge is part of the minimum simultaneous requirement.
+    pub fn sweep_on<V>(
+        &self,
+        base: &Loaded,
+        comparison: &Loaded,
+        preview: bool,
+        build: impl FnOnce() -> Result<V, QueryError>,
+    ) -> Result<V, QueryError> {
         if preview {
             return build();
         }
         self.scenarios.construct(|| {
-            self.scenarios.prepare(base)?;
+            let pinned = comparison
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    let pin = Arc::downgrade(&source.model_pin);
+                    self.scenarios
+                        .account()
+                        .children
+                        .iter()
+                        .find_map(|(held, bytes)| held.ptr_eq(&pin).then_some(*bytes))
+                })
+                .unwrap_or(0);
+            let _work = self.scenarios.work(base, true, pinned)?;
             build()
         })
     }
@@ -481,7 +718,6 @@ impl Models {
     ) -> Result<Loaded, QueryError> {
         match (&self.store, &twin.source) {
             (Some(folder), Some(_)) => {
-                self.scenarios.prepare(twin)?;
                 commands::load_on(twin, folder, &plan.layers, Some((name, plan)))
             }
             _ => Err(QueryError::new(
@@ -797,15 +1033,8 @@ fn time_of(t: &Loaded) -> Option<u64> {
 
 /// A background reload follows HEAD if retention expired its target
 /// between the head read and the acquisition of the snapshot lock.
-fn load_at_time(folder: &str, time: u64, changes: bool) -> Result<Loaded, String> {
-    let load = |cycle| {
-        if changes {
-            commands::load_for_changes(folder, cycle)
-        } else {
-            commands::load_store_at(folder, cycle, &[])
-        }
-        .map_err(|e| e.detail)
-    };
+fn load_at_time(folder: &str, time: u64) -> Result<Loaded, String> {
+    let load = |cycle| commands::load_store_at(folder, cycle, &[]).map_err(|e| e.detail);
     let store = commands::open_store(folder).map_err(|e| e.detail)?;
     let cycle = || store.cycle_at(time / 1000).map_err(|e| e.to_string());
     let result = match cycle() {
@@ -827,7 +1056,16 @@ fn load_at_time(folder: &str, time: u64, changes: bool) -> Result<Loaded, String
 impl Models {
     /// Tools with the topology `store` for the store in a data folder.
     pub fn with_store(folder: String) -> Models {
+        Self::with_store_budget(folder, CACHE_BYTES)
+    }
+
+    /// Set the service budget for scenario preparation, builds and retention.
+    /// Snapshot reads are available even if no change can fit.
+    pub fn with_store_budget(folder: String, bytes: usize) -> Models {
+        let mut scenarios = Recent::new(SCENARIOS);
+        scenarios.byte_limit = bytes;
         Models {
+            scenarios: Arc::new(scenarios),
             store: Some(folder),
             ..Models::default()
         }
@@ -844,7 +1082,7 @@ impl Models {
     pub fn reload_store(mut self) -> Models {
         if let Some(folder) = self.store.clone() {
             let load: Load<Loaded> = Arc::new(move |time| {
-                load_at_time(&folder, time, false).inspect_err(|e| {
+                load_at_time(&folder, time).inspect_err(|e| {
                     eprintln!(
                         "rsim: {} of the store does not build: {e}",
                         snapshot_name(time)
@@ -930,7 +1168,16 @@ impl Models {
     }
 
     pub fn for_changes(&self, topology: &str) -> Result<Arc<Loaded>, QueryError> {
-        self.resolve(topology, true)
+        let twin = self.resolve(topology, true)?;
+        let charged = || {
+            let slot = twin.scenario_base.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref()
+                .is_some_and(|parent| self.scenarios.charged(parent))
+        };
+        if topology == STORE && !charged() {
+            self.scenarios.construct(|| self.scenarios.prepare(&twin))?;
+        }
+        Ok(twin)
     }
 
     fn resolve(&self, topology: &str, changes: bool) -> Result<Arc<Loaded>, QueryError> {
@@ -956,7 +1203,7 @@ impl Models {
                 let folder = self.store.clone().expect("store reload");
                 let cache = Arc::clone(&self.scenarios);
                 Some(Arc::new(move |time| {
-                    let twin = load_at_time(&folder, time, true)
+                    let twin = load_at_time(&folder, time)
                         .map_err(|detail| QueryError::new(crate::ErrorCode::Store, detail))?;
                     cache.prepare(&twin)?;
                     Ok(twin)
@@ -969,10 +1216,7 @@ impl Models {
         self.twins.get_or_load(topology, || {
             self.scenarios.construct(|| {
                 if changes && topology == STORE {
-                    prepare(commands::load_for_changes(
-                        self.store.as_deref().expect("store topology"),
-                        None,
-                    )?)
+                    prepare(commands::load(&source)?)
                 } else {
                     commands::load(&source)
                 }
@@ -1007,20 +1251,14 @@ impl Models {
         let texts: Vec<String> = layers.iter().map(|l| l.text()).collect();
         let manifest = &source.snapshot.manifest;
         let id = TwinJson::scenario(manifest.time, texts.clone()).id;
-        let load = || {
-            self.scenarios.prepare(&base)?;
-            commands::load_on(&base, folder, &layers, None)
-        };
-        let twin = self.scenarios.bounded(&id, load, Loaded::cache_bytes)?;
+        let load = || commands::load_on(&base, folder, &layers, None);
+        let twin = self.scenarios.cached_change(&id, &base, load)?;
         if twin.identity.layers == texts {
             return Ok(twin);
         }
         // Another list of layers with the same twin ID is held.
-        self.scenarios.bounded(
-            &format!("{}:{:?}", twin.identity.id, texts),
-            load,
-            Loaded::cache_bytes,
-        )
+        self.scenarios
+            .cached_change(&format!("{}:{:?}", twin.identity.id, texts), &base, load)
     }
 
     /// The configured store data folder, if any.
@@ -1043,7 +1281,7 @@ impl Models {
     /// or the previous twin of the store.
     fn held(&self, base: &str) -> Result<Arc<Loaded>, QueryError> {
         let second = crate::scenarios::base_second(base)?;
-        let (found, current) = self.snapshot(second, true)?;
+        let (found, current) = self.snapshot(second, false)?;
         if let Some(twin) = found {
             return Ok(twin);
         }
@@ -1076,17 +1314,15 @@ impl Models {
     pub fn named(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {
         let base = self.held(&r.base)?;
         let load = || self.load_named_on(&base, &r.name, &r.plan);
-        let twin = self
-            .scenarios
-            .bounded(&r.identity.id, load, Loaded::cache_bytes)?;
+        let twin = self.scenarios.cached_change(&r.identity.id, &base, load)?;
         if twin.identity.layers == r.identity.layers {
             return Ok(twin);
         }
         // Another list of layers with the same twin ID is held.
-        self.scenarios.bounded(
+        self.scenarios.cached_change(
             &format!("{}:{:?}", twin.identity.id, r.identity.layers),
+            &base,
             load,
-            Loaded::cache_bytes,
         )
     }
 
@@ -1113,7 +1349,17 @@ impl Models {
             let id = twin.identity.id.clone();
             let _ = self.scenarios.load_arc(&id, || {
                 let twin = Arc::new(twin);
-                self.scenarios.charge(&twin, twin.cache_bytes())?;
+                let charged = twin.source.as_ref().is_some_and(|source| {
+                    let pin = Arc::downgrade(&source.model_pin);
+                    self.scenarios
+                        .account()
+                        .children
+                        .iter()
+                        .any(|(held, _)| held.ptr_eq(&pin))
+                });
+                if !charged {
+                    self.scenarios.charge(&twin, twin.cache_bytes())?;
+                }
                 Ok::<_, QueryError>(twin)
             });
         }
@@ -1228,7 +1474,7 @@ mod tests {
                 entered.send(()).unwrap();
                 drop(wait.lock().unwrap_or_else(|e| e.into_inner()));
             }
-            super::load_at_time(&path, time, false)
+            super::load_at_time(&path, time)
         });
         let r = Arc::new(Reload::new(load, super::time_of));
         let current = r.newest(|_| Ok(Some(first))).unwrap();
@@ -1846,6 +2092,201 @@ mod capacity_tests {
         let other = Recent::<Loaded>::new(1);
         other.construct(|| other.prepare(&base)).unwrap();
         assert_eq!(other.stats().parent_bytes, base.preparation_bytes());
+    }
+
+    #[test]
+    fn mac_estate_cannot_fit_even_when_all_readers_leave() {
+        let cache = Recent::<usize>::new(4);
+        // 2,731 devices and 43,696 functions with one MAC row per switch.
+        // Even the retained parent alone exceeded an empty service budget.
+        let model = 358_953_828;
+        let parent = Loaded::preparation_weight(model);
+        assert_eq!(parent, 1_076_861_484);
+        for bytes in [parent, parent + model, parent + 3 * model, usize::MAX] {
+            let Err(error) = cache.reserve(bytes, 0, ModelPhase::Preparation) else {
+                panic!("oversized preparation was admitted")
+            };
+            assert_eq!(error.code, crate::ErrorCode::ResourceLimit);
+            assert!(!error.detail.contains("retry"));
+            assert_eq!(
+                error.capacity.as_deref(),
+                Some(&ModelCapacity {
+                    phase: ModelPhase::Preparation,
+                    required_bytes: bytes,
+                    budget_bytes: 536_870_912,
+                    held_bytes: 0,
+                    retryable: false,
+                })
+            );
+            assert_eq!(cache.stats().reserved_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn preparation_and_change_have_distinct_minimum_budgets() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let model = commands::load_store(&folder).unwrap().cache_bytes();
+        for (phase, required) in [
+            (ModelPhase::Preparation, 4 * model),
+            (ModelPhase::Change, 6 * model),
+        ] {
+            for budget in [required - 1, required, required + 1] {
+                let models = Models::with_store_budget(folder.clone(), budget).reload_store();
+                let base = models.twin(STORE).unwrap();
+                assert_eq!(base.cache_bytes(), model);
+                assert_eq!(models.sweep(&base, true, || Ok(7)).unwrap(), 7);
+                assert_eq!(models.stats().parent_bytes, 0);
+                assert!(base.scenario_base.lock().unwrap().is_none());
+                let result = if phase == ModelPhase::Preparation {
+                    models.for_changes(STORE).map(drop)
+                } else {
+                    models.sweep(&base, false, || {
+                        assert!(budget >= required);
+                        assert_eq!(models.stats().reserved_bytes, 3 * model);
+                        Ok(())
+                    })
+                };
+                if budget < required {
+                    let capacity = result.unwrap_err().capacity.unwrap();
+                    assert_eq!(capacity.phase, phase);
+                    assert_eq!(capacity.required_bytes, required);
+                    assert_eq!(capacity.budget_bytes, budget);
+                    assert!(!capacity.retryable);
+                    assert_eq!(models.stats().live_bytes, 0);
+                    assert!(base.scenario_base.lock().unwrap().is_none());
+                } else {
+                    result.unwrap();
+                    assert_eq!(models.stats().live_bytes, 3 * model);
+                    assert!(base.scenario_base.lock().unwrap().is_some());
+                }
+                assert_eq!(models.stats().reserved_bytes, 0);
+                assert!(Arc::ptr_eq(&base, &models.twin(STORE).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn required_comparison_is_permanent_but_an_unrelated_pin_can_leave() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let model = commands::load_store(&folder).unwrap().cache_bytes();
+        let models = Models::with_store_budget(folder, 6 * model).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let child = models
+            .scenario(base.clone(), &["r1:Ethernet1/1".into()])
+            .unwrap();
+        let refused = models
+            .sweep_on::<()>(&base, &child, false, || panic!("cannot fit"))
+            .unwrap_err();
+        let capacity = refused.capacity.unwrap();
+        assert_eq!(capacity.required_bytes, 6 * model + child.cache_bytes());
+        assert!(!capacity.retryable);
+        let busy = models
+            .sweep::<()>(&base, false, || panic!("still pinned"))
+            .unwrap_err();
+        let pressure = busy.capacity.unwrap();
+        assert!(pressure.retryable);
+        assert_eq!(pressure.required_bytes, 6 * model);
+        assert_eq!(pressure.held_bytes, 3 * model + child.cache_bytes());
+        assert_eq!(models.stats().retired_pins, 1);
+        assert!(Arc::ptr_eq(&base, &models.twin(STORE).unwrap()));
+        drop(child);
+        models.sweep(&base, false, || Ok(())).unwrap();
+        assert_eq!(models.stats().retired_pins, 0);
+        assert_eq!(models.stats().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn only_an_idle_preparation_can_be_evicted_to_admit_another() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let first = commands::load_store(&folder).unwrap();
+        let next = commands::load_store(&folder).unwrap();
+        let mut cache = Recent::new(4);
+        cache.byte_limit = 4 * first.cache_bytes();
+        cache.construct(|| cache.prepare(&first)).unwrap();
+        let reader = commands::prepared_base(&first).unwrap();
+        let refused = cache.construct(|| cache.prepare(&next)).unwrap_err();
+        assert!(refused.capacity.unwrap().retryable);
+        assert!(Arc::ptr_eq(
+            &reader,
+            &commands::prepared_base(&first).unwrap()
+        ));
+        assert!(next.scenario_base.lock().unwrap().is_none());
+        drop(reader);
+        cache.construct(|| cache.prepare(&next)).unwrap();
+        assert!(first.scenario_base.lock().unwrap().is_none());
+        assert!(next.scenario_base.lock().unwrap().is_some());
+        assert_eq!(cache.stats().parent_bytes, next.preparation_bytes());
+    }
+
+    #[test]
+    fn a_validated_writer_keeps_one_charge_through_publication() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let models = Models::with_store(folder.clone()).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let layers = commands::layers(&["r1:Ethernet1/1".into()]).unwrap();
+        let child = models
+            .scenarios
+            .change(&base, || commands::load_on(&base, &folder, &layers, None))
+            .unwrap();
+        let expected = base.preparation_bytes() + child.cache_bytes();
+        assert_eq!(models.stats().live_bytes, expected);
+        models.keep_twin(Some(child));
+        assert_eq!(models.stats().live_bytes, expected);
+        assert_eq!(models.stats().completed, 1);
+        models.scenarios.forget(|_| true);
+        assert_eq!(models.stats().live_bytes, base.preparation_bytes());
+    }
+
+    #[test]
+    fn reservations_follow_each_worker_through_failure_and_unwind() {
+        let mut cache = Recent::<usize>::new(4);
+        cache.byte_limit = 10;
+        let held = cache.reserve(6, 0, ModelPhase::Change).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _reservation = cache.reserve(4, 0, ModelPhase::Change).unwrap();
+            assert_eq!(cache.stats().reserved_bytes, 10);
+            assert!(cache.reserve(1, 0, ModelPhase::Change).is_err());
+            panic!("simulated worker panic")
+        });
+        assert!(result.is_err());
+        assert_eq!(cache.stats().reserved_bytes, 6);
+        drop(held);
+        assert_eq!(cache.stats().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn retired_first_of_five_models_is_charged_once_for_all_readers() {
+        for readers in [1, 4, 8] {
+            let mut cache = Recent::new(4);
+            cache.byte_limit = 5;
+            let load = |i: usize| cache.bounded(&i.to_string(), || Ok(i), |_| 1);
+            let held: Vec<_> = (0..readers).map(|_| load(1).unwrap()).collect();
+            for i in 2..=5 {
+                drop(load(i).unwrap());
+            }
+            assert_eq!(cache.stats().builds, 5);
+            assert_eq!(cache.stats().live_bytes, 5);
+            assert_eq!(cache.stats().retired_pins, 1);
+            assert_eq!(cache.keys(), ["2", "3", "4", "5"]);
+            let mut readers = held.into_iter();
+            let last = readers.next().unwrap();
+            drop(readers);
+            assert_eq!(cache.stats().live_bytes, 5);
+            drop(last);
+            assert_eq!(cache.stats().live_bytes, 4);
+        }
     }
 
     #[test]

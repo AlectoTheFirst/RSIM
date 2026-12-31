@@ -295,7 +295,7 @@ pub struct SweepOut {
     pub query: SetEcho,
     /// Link count of the twin
     pub links_total: usize,
-    /// Number of scenarios selected in a preview
+    /// Number of selected scenarios in a preview. Execution capacity is unchecked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combinations: Option<usize>,
     /// Execution counts. Absent for a cardinality preview or older output.

@@ -4815,6 +4815,51 @@
         ],
         "type": "object"
       },
+      "ModelCapacity": {
+        "description": "Admission weights in bytes. Required includes the shared parent when\nthe operation depends on it. Held includes reservations by active workers.",
+        "properties": {
+          "budget_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "held_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/ModelPhase"
+          },
+          "required_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retryable": {
+            "description": "Releasing other readers or workers can make this operation fit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "phase",
+          "required_bytes",
+          "budget_bytes",
+          "held_bytes",
+          "retryable"
+        ],
+        "title": "ModelCapacity",
+        "type": "object"
+      },
+      "ModelPhase": {
+        "description": "The operation blocked by the model budget.",
+        "enum": [
+          "preparation",
+          "change",
+          "retention"
+        ],
+        "type": "string"
+      },
       "MtuBoundJson": {
         "properties": {
           "bytes": {
@@ -5610,6 +5655,9 @@
       "Problem": {
         "description": "Problem",
         "properties": {
+          "capacity": {
+            "$ref": "#/components/schemas/ModelCapacity"
+          },
           "code": {
             "type": "string"
           },
@@ -5935,6 +5983,16 @@
       "QueryError": {
         "description": "Query error",
         "properties": {
+          "capacity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCapacity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "code": {
             "$ref": "#/components/schemas/ErrorCode"
           },
@@ -9888,7 +9946,7 @@
         "description": "Sweep of the link failures",
         "properties": {
           "combinations": {
-            "description": "Number of scenarios selected in a preview",
+            "description": "Number of selected scenarios in a preview. Execution capacity is unchecked.",
             "format": "uint",
             "minimum": 0,
             "type": [

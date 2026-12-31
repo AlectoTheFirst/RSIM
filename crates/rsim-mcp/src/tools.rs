@@ -139,11 +139,7 @@ impl Tools {
     /// The twin of a topology name with the layers of `layers`.
     fn twin_with(&self, topology: &str, layers: &Layers) -> Result<Arc<Loaded>, QueryError> {
         let Some(name) = &layers.scenario else {
-            let base = if layers.down.is_empty() {
-                self.twin(topology)?
-            } else {
-                self.application.models.for_changes(topology)?
-            };
+            let base = self.twin(topology)?;
             return self.scenario(base, &layers.down);
         };
         let invalid = |d: &str| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, d.to_string());
@@ -160,7 +156,6 @@ impl Tools {
     fn sweep_layers(
         &self,
         layers: &Layers,
-        preview: bool,
     ) -> Result<(Arc<Loaded>, rsim_cli::blast::Layers), QueryError> {
         Ok(match &layers.scenario {
             Some(name) => {
@@ -180,11 +175,7 @@ impl Tools {
                 )
             }
             None => (
-                if !preview && layers.down.is_empty() {
-                    self.application.models.for_changes(STORE)?
-                } else {
-                    self.twin_with(STORE, layers)?
-                },
+                self.twin_with(STORE, layers)?,
                 rsim_cli::blast::Layers {
                     layers: commands::layers(&layers.down)?,
                     named: None,
@@ -684,7 +675,7 @@ impl Tools {
             "blast_radius" => args::set_query(arguments, &["limit"]).and_then(|q| {
                 let limit = args::count(arguments, "limit")?;
                 let (twin, layers) = if q.topology == STORE && down.scenario.is_some() {
-                    let selected = self.sweep_layers(down, false)?;
+                    let selected = self.sweep_layers(down)?;
                     observe(&selected.0);
                     selected
                 } else {
@@ -712,7 +703,7 @@ impl Tools {
                     ));
                 };
                 let options = args::sweep_options(arguments)?;
-                let (twin, layers) = self.sweep_layers(down, options.preview)?;
+                let (twin, layers) = self.sweep_layers(down)?;
                 observe(&twin);
                 let base = if layers.layers.is_empty() {
                     twin.clone()
@@ -732,7 +723,7 @@ impl Tools {
                 };
                 self.application
                     .models
-                    .sweep(&base, options.preview, || {
+                    .sweep_on(&base, &twin, options.preview, || {
                         rsim_cli::blast::sweep_with_cap(
                             &q, &twin, &base, data, &layers, &select, members, limit, default,
                             maximum, options,

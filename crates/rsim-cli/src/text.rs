@@ -247,7 +247,11 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
 pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
     let mut s = String::new();
     if let Some(count) = o.combinations {
-        let _ = writeln!(s, "{count} scenarios selected for {}", o.twin.id);
+        let _ = writeln!(
+            s,
+            "{count} scenarios selected for {} (preview only, execution capacity unchecked)",
+            o.twin.id
+        );
         scenario_view(&mut s, o.scenario_view.as_ref());
         return s;
     }

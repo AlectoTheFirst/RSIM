@@ -3265,6 +3265,27 @@ export interface components {
             current: components["schemas"]["HeaderJson"];
             original: components["schemas"]["HeaderJson"];
         };
+        /**
+         * ModelCapacity
+         * @description Admission weights in bytes. Required includes the shared parent when
+         *     the operation depends on it. Held includes reservations by active workers.
+         */
+        ModelCapacity: {
+            /** Format: uint */
+            budget_bytes: number;
+            /** Format: uint */
+            held_bytes: number;
+            phase: components["schemas"]["ModelPhase"];
+            /** Format: uint */
+            required_bytes: number;
+            /** @description Releasing other readers or workers can make this operation fit. */
+            retryable: boolean;
+        };
+        /**
+         * @description The operation blocked by the model budget.
+         * @enum {string}
+         */
+        ModelPhase: "preparation" | "change" | "retention";
         MtuBoundJson: {
             /** Format: uint64 */
             bytes?: number | null;
@@ -3530,6 +3551,7 @@ export interface components {
         };
         /** @description Problem */
         Problem: {
+            capacity?: components["schemas"]["ModelCapacity"];
             code: string;
             detail: string;
             rsim_json: number;
@@ -3612,6 +3634,7 @@ export interface components {
         };
         /** @description Query error */
         QueryError: {
+            capacity?: components["schemas"]["ModelCapacity"] | null;
             code: components["schemas"]["ErrorCode"];
             detail: string;
         };
@@ -4820,7 +4843,7 @@ export interface components {
         SweepOut: {
             /**
              * Format: uint
-             * @description Number of scenarios selected in a preview
+             * @description Number of selected scenarios in a preview. Execution capacity is unchecked.
              */
             combinations?: number | null;
             /** @description Execution counts. Absent for a cardinality preview or older output. */

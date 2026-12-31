@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 /// The prefix of a topology name that names the data folder of a store.
 pub const STORE_PREFIX: &str = "store:";
 
+/// A shared slot allows the cache to release an idle prepared parent
+/// without releasing the snapshot or its source evidence.
+pub type PreparationSlot = std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>;
+
 /// A twin with its identity.
 pub struct Loaded {
     pub twin: Twin,
@@ -62,7 +66,7 @@ pub struct Loaded {
     pub member_links: BTreeMap<(String, String), (String, String)>,
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
-    pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
+    pub scenario_base: std::sync::Arc<PreparationSlot>,
 }
 
 impl std::ops::Deref for Loaded {
@@ -192,7 +196,8 @@ pub fn load_for_changes(folder: &str, cycle: Option<u64>) -> Result<Loaded, Quer
         .ok_or_else(|| QueryError::new(ErrorCode::Store, format!("{folder} has no snapshot")))?;
     let (estate, base) = rsim_ingest::estate::build_for_changes(&store, &snap).map_err(err)?;
     let mut twin = loaded(Ok(estate), store, snap, &[], None)?;
-    twin.scenario_base = std::sync::Mutex::new(Some(std::sync::Arc::new(base)));
+    twin.scenario_base =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(base))));
     Ok(twin)
 }
 
@@ -496,6 +501,24 @@ pub fn prepare_with(
     base: &Loaded,
     register: impl FnOnce(std::sync::Weak<dyn Send + Sync>) -> Result<(), QueryError>,
 ) -> Result<std::sync::Arc<rsim_ingest::estate::Base>, QueryError> {
+    prepare_reserved(
+        base,
+        |_| Ok(()),
+        |(), pin| {
+            let weak = std::sync::Arc::downgrade(pin);
+            register(weak)
+        },
+    )
+    .map(|(held, ())| held)
+}
+
+/// Reserve and register under one initialization lock. If creation or
+/// registration fails the reservation drops and the slot stays unchanged.
+pub(crate) fn prepare_reserved<R, W>(
+    base: &Loaded,
+    reserve: impl FnOnce(Option<&std::sync::Arc<rsim_ingest::estate::Base>>) -> Result<R, QueryError>,
+    register: impl FnOnce(R, &std::sync::Arc<rsim_ingest::estate::Base>) -> Result<W, QueryError>,
+) -> Result<(std::sync::Arc<rsim_ingest::estate::Base>, W), QueryError> {
     let err = |d: String| QueryError::new(ErrorCode::Store, d);
     let Some(source) = base
         .source
@@ -514,6 +537,7 @@ pub fn prepare_with(
             .scenario_base
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reservation = reserve(slot.as_ref())?;
         let parent = match slot.as_ref() {
             Some(held) => held.clone(),
             None => {
@@ -522,12 +546,11 @@ pub fn prepare_with(
                 std::sync::Arc::new(built)
             }
         };
-        let pin = std::sync::Arc::downgrade(&parent);
-        register(pin)?;
+        let work = register(reservation, &parent)?;
         if slot.is_none() {
             *slot = Some(parent.clone());
         }
-        parent
+        (parent, work)
     };
     Ok(held)
 }
@@ -805,6 +828,10 @@ impl Loaded {
     /// and the prepared routing state. The retained enterprise fixture used
     /// 2.9 times the snapshot weight. This is a cache weight, not an RSS cap.
     pub fn preparation_bytes(&self) -> usize {
-        self.cache_bytes().saturating_mul(3)
+        Self::preparation_weight(self.cache_bytes())
+    }
+
+    pub(crate) fn preparation_weight(model: usize) -> usize {
+        model.saturating_mul(3)
     }
 }
