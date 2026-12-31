@@ -104,7 +104,7 @@ pub struct AssertionOut {
     /// Detail
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    /// Non-confirmed claim rows and any additional policy checks for this query.
+    /// Non-confirmed claim rows, incomplete work and additional policy checks for this query.
     /// Counts refer to the claimed fact alone.
     pub evidence: Vec<Evidence>,
 }

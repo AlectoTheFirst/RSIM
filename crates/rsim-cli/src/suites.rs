@@ -303,24 +303,24 @@ pub fn claims(topology: &str, t: &Loaded, s: &SuiteFile) -> Result<Vec<ClaimOut>
     Ok(out)
 }
 
-/// A query can give the expected result while its actual interface
-/// filter would take the opposite action. This blocks unattended approval
-/// even for an assertion that explicitly expects a refutation.
-pub(crate) fn policy_gate(e: &Evidence) -> Option<SuiteResult> {
+/// An expected claim result cannot approve a query that stopped early
+/// or whose operational interface policy contradicts the simulation.
+pub(crate) fn validation_gate(e: &Evidence) -> Option<SuiteResult> {
     match e.reason.as_str() {
         "acl_conflict" => Some(SuiteResult::Fail),
-        "acl_unverified" => Some(SuiteResult::Unknown),
+        "acl_unverified" | "routing_budget" | "routing_internal" | "set_budget" | "step_budget"
+        | "reply_not_run" => Some(SuiteResult::Unknown),
         _ => None,
     }
 }
 
 pub(crate) fn checks(c: &ClaimOut) -> impl Iterator<Item = &Evidence> {
-    c.rows().filter(|e| policy_gate(e).is_some())
+    c.rows().filter(|e| validation_gate(e).is_some())
 }
 
 pub(crate) fn judge(expect: ClaimResult, c: &ClaimOut) -> SuiteResult {
     suite::combine(
-        std::iter::once(suite::judge(expect, c.result)).chain(c.rows().filter_map(policy_gate)),
+        std::iter::once(suite::judge(expect, c.result)).chain(c.rows().filter_map(validation_gate)),
     )
 }
 

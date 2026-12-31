@@ -327,6 +327,7 @@ pub(crate) struct PathScope<'a> {
     twin: &'a Loaded,
     answer: &'a Answer,
     functions: OnceCell<Vec<&'a dyn NetFunction>>,
+    incomplete: OnceCell<Vec<Evidence>>,
 }
 
 #[cfg(test)]
@@ -340,6 +341,7 @@ impl<'a> PathScope<'a> {
             twin,
             answer,
             functions: OnceCell::new(),
+            incomplete: OnceCell::new(),
         }
     }
 
@@ -593,6 +595,97 @@ fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
         .unwrap_or_default()
 }
 
+/// A query can finish one direction or copy and still run out of work
+/// on another. Inspect each terminal edge once, including losing flood
+/// copies. A shared reply carries every owning request terminal.
+fn unfinished(a: &Answer) -> Vec<Evidence> {
+    use rsim_core::{ReasonCode, Verdict};
+    use rsim_engine::RunBody;
+    let mut out = Vec::new();
+    let owners = LazyCell::new(|| {
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for r in &a.replies {
+            if let ReplyResult::Ran(x) = &r.result {
+                grouped
+                    .entry(std::sync::Arc::as_ptr(x))
+                    .or_default()
+                    .push((r.run, r.end));
+            }
+        }
+        grouped
+    });
+    let mut inspect = |answer: &Answer, reply: Option<usize>| {
+        for (run, r) in answer.runs.iter().enumerate() {
+            let mut check =
+                |end: &rsim_engine::End, edge: Option<(usize, usize, &rsim_core::TraceStep)>| {
+                    let Verdict::Unknown(why) = &end.verdict else {
+                        return;
+                    };
+                    let code = match why.code {
+                        ReasonCode::RoutingBudget => "routing_budget",
+                        ReasonCode::RoutingInternal => "routing_internal",
+                        ReasonCode::SetBudget => "set_budget",
+                        ReasonCode::StepBudget => "step_budget",
+                        _ => return,
+                    };
+                    let leg = reply.map_or_else(|| "request".into(), |i| format!("reply {i}"));
+                    let at = edge.map(|(n, e, _)| (n, e));
+                    let function = edge.map(|(_, _, step)| step.function.as_str());
+                    let origins = reply.and_then(|_| owners.get(&std::ptr::from_ref(answer)));
+                    out.push(Evidence {
+                        subject: format!(
+                            "{leg} run {run} {}",
+                            function.unwrap_or("before ingress")
+                        ),
+                        result: ClaimResult::Unknown,
+                        expected: None,
+                        observed: Some(json!({"complete":false,"reply":reply,"owners":origins,
+                        "run":run,"terminal":at,"function":function})),
+                        reason: code.into(),
+                        detail: why.detail.clone(),
+                        provenance: edge
+                            .map(|(_, _, step)| spans(&step.provenance))
+                            .unwrap_or_default(),
+                    });
+                };
+            match &r.body {
+                RunBody::Ended(end) => check(end, None),
+                RunBody::Walked(nodes) => {
+                    for (n, node) in nodes.iter().enumerate() {
+                        for (e, edge) in node.edges.iter().enumerate() {
+                            if let Some(end) = &edge.end {
+                                check(end, Some((n, e, &edge.step)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    inspect(a, None);
+    for (i, reply) in unique_replies(a) {
+        inspect(reply, Some(i));
+    }
+    for (i, reply) in a.replies.iter().enumerate() {
+        if let ReplyResult::NotRun(why) = &reply.result
+            && why != ReplyResult::TCP_RESET
+        {
+            out.push(Evidence {
+                subject: format!("reply {i}"),
+                result: ClaimResult::Unknown,
+                expected: None,
+                observed: Some(
+                    json!({"complete":false,"reply":i,"owners":[(reply.run,reply.end)]}),
+                ),
+                reason: "reply_not_run".into(),
+                detail: why.clone(),
+                provenance: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
 /// Keep return checks separate from facts about forward delivery.
 /// Each shared reply has one representative record in the evidence.
 fn policy_evidence(
@@ -736,7 +829,7 @@ pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
     let mut incomplete = false;
     let mut rows = configured_symmetry(a, &mut incomplete);
     policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
-    (rows, incomplete)
+    (rows, incomplete || !unfinished(a).is_empty())
 }
 
 fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
@@ -1809,7 +1902,9 @@ fn evaluate_scope<'a>(
         }
         _ => {}
     }
-    let mut validation = Vec::new();
+    let mut validation = path.map_or_else(Vec::new, |p| {
+        p.incomplete.get_or_init(|| unfinished(p.answer)).clone()
+    });
     if let Some(a) = answer
         && def.name != "stateful-symmetry"
     {

@@ -1916,7 +1916,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
-        /** @description Changed assertion or a candidate ACL check that blocks approval */
+        /** @description Changed assertion or candidate validation that blocks approval */
         AssertionChange: {
             /** @description Result of the twin */
             after: components["schemas"]["SuiteResult"];
@@ -1936,7 +1936,7 @@ export interface components {
             /** @description Suite name */
             suite: string;
             /**
-             * @description Candidate ACL checks that block approval, including differences
+             * @description Candidate policy checks and incomplete calculations that block approval, including issues
              *     already present on the baseline. The rows above remain a diff.
              */
             validation?: components["schemas"]["Evidence"][];
@@ -1950,7 +1950,7 @@ export interface components {
             /** @description Detail */
             detail?: string;
             /**
-             * @description Non-confirmed claim rows and any additional policy checks for this query.
+             * @description Non-confirmed claim rows, incomplete work and additional policy checks for this query.
              *     Counts refer to the claimed fact alone.
              */
             evidence: components["schemas"]["Evidence"][];
@@ -2329,8 +2329,8 @@ export interface components {
             topology: string;
             twin: components["schemas"]["TwinJson"];
             /**
-             * @description Checks of the same query outside the claimed fact, such as a
-             *     return filter on a forward reachability claim. Excluded from counts.
+             * @description Incomplete calculations and checks outside the claimed fact, such
+             *     as a return filter on a forward claim. Excluded from the counts.
              */
             validation?: components["schemas"]["Evidence"][];
         };

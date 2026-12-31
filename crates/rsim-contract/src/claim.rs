@@ -140,8 +140,8 @@ pub struct ClaimOut {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     pub evidence: Vec<Evidence>,
-    /// Checks of the same query outside the claimed fact, such as a
-    /// return filter on a forward reachability claim. Excluded from counts.
+    /// Incomplete calculations and checks outside the claimed fact, such
+    /// as a return filter on a forward claim. Excluded from the counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation: Vec<Evidence>,
 }

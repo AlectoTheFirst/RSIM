@@ -10,6 +10,7 @@ mod forwarding;
 mod impact;
 mod pve;
 mod restore;
+mod route_approval;
 mod scenario;
 mod schema;
 mod search;

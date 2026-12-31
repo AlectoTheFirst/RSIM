@@ -91,7 +91,7 @@ pub struct ConvergenceChange {
     pub detail: String,
 }
 
-/// Changed assertion or a candidate ACL check that blocks approval
+/// Changed assertion or candidate validation that blocks approval
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AssertionChange {
     /// Suite name
@@ -111,7 +111,7 @@ pub struct AssertionChange {
     pub after: SuiteResult,
     /// Changed evidence rows
     pub rows: Vec<EvidenceChange>,
-    /// Candidate ACL checks that block approval, including differences
+    /// Candidate policy checks and incomplete calculations that block approval, including issues
     /// already present on the baseline. The rows above remain a diff.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation: Vec<Evidence>,

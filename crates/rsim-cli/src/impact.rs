@@ -736,7 +736,15 @@ fn compare(
             };
             if c.result == ClaimResult::Unknown || ja == SuiteResult::Unknown {
                 let detail = unknown_detail(c);
-                groups.text(None, &detail).assertions.push(change);
+                let code = c
+                    .validation
+                    .iter()
+                    .find_map(|row| match row.reason.as_str() {
+                        "routing_budget" => Some(ReasonCode::RoutingBudget),
+                        "routing_internal" => Some(ReasonCode::RoutingInternal),
+                        _ => None,
+                    });
+                groups.text(code, &detail).assertions.push(change);
             } else {
                 out.confirmed.assertions.push(change);
             }
@@ -837,9 +845,13 @@ pub fn gate(o: &ImpactOut) -> SuiteResult {
         .iter()
         .chain(o.uncertain.iter().flat_map(|u| &u.assertions));
     suite::combine(changes.filter_map(|c| {
-        // The baseline can disprove a regression. It cannot certify
-        // operational agreement on a candidate with a conflicting ACL.
-        let validation = suite::combine(c.validation.iter().filter_map(crate::suites::policy_gate));
+        // A baseline cannot certify a candidate with a conflicting ACL
+        // or an unfinished calculation, even when both sides agree.
+        let validation = suite::combine(
+            c.validation
+                .iter()
+                .filter_map(crate::suites::validation_gate),
+        );
         if validation == SuiteResult::Fail {
             Some(SuiteResult::Fail)
         } else if c.before == SuiteResult::Pass {
