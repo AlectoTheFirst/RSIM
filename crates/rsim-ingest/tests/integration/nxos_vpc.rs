@@ -1443,6 +1443,36 @@ Eth1/2              {other} 1500      128.2      P2p
 }
 
 #[test]
+fn a_formerly_blocked_trunk_keeps_the_svi_only_after_the_new_election() {
+    // Po1 costs 1000, Ethernet1/2 costs 1500 and was Altn BLK on vpcb.
+    // Once Po1 is gone the independent cable is the only path to the root.
+    for edit in [
+        "link-down vpca:port-channel1",
+        "link-down vpcb:port-channel1",
+    ] {
+        let e = cut_vpc(parallel_nxos_trunks(false), &[edit]);
+        assert_eq!(e.spanning_tree.calculated, 1, "{edit} {:?}", e.notes);
+        let t = e.builder.build().unwrap();
+        let local = routed_by_b(&t, "192.0.2.2");
+        assert_eq!(local.len(), 1, "{edit} {local:#?}");
+        assert_eq!(local[0].0, VerdictKind::Deliver, "{edit} {local:#?}");
+        let paths = routed_by_b(&t, "192.0.2.43");
+        assert!(
+            paths
+                .iter()
+                .any(|(_, steps)| has(steps, "vpcb/port/Ethernet1/2/out")),
+            "{edit} {paths:#?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|(_, steps)| !has(steps, "vpcb/port/port-channel1/out")),
+            "{edit} {paths:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_single_10g_member_moves_the_nxos_root_port_only_for_automatic_cost() {
     for explicit in [false, true] {
         for edits in [
@@ -2006,6 +2036,262 @@ fn a_vpc_loop_drop_cites_its_member_command_and_the_matching_peer_row() {
     }
 }
 
+fn svi_inputs(system: &str, option: &str) -> Vec<Input> {
+    let mut inputs = paired_inputs();
+    let Input::Nxos {
+        name,
+        config,
+        sections: state,
+        collected,
+        ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(name, "acc1");
+    // The channel is the only bridge port carrying VLAN 10. The
+    // independent routed Ethernet1/3 remains a usable ingress.
+    let base = ACC1.split_once("interface Ethernet1/3").unwrap().0;
+    *config = format!("feature interface-vlan\nfeature lacp\nfeature lldp\n{system}{base}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\ninterface Vlan10\n{option}  ip address 192.0.2.50/26\n  no shutdown\n").into_bytes();
+    *state = sections(
+        name,
+        &[
+            ("Eth1/1", "vpca", "Ethernet1/20"),
+            ("Eth1/2", "vpcb", "Ethernet1/20"),
+        ],
+        &[
+            "port-channel30",
+            "Ethernet1/1",
+            "Ethernet1/2",
+            "Ethernet1/3",
+            "Vlan10",
+        ],
+        &[],
+    );
+    *collected = Collected {
+        links: vec![
+            link(name, "Vlan10", "00:00:5e:00:53:30"),
+            link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
+        ],
+        routes: vec![
+            route(name),
+            RouteRow {
+                prefix: "198.51.100.0/30".into(),
+                interface: Some("Ethernet1/3".into()),
+                ..route(name)
+            },
+        ],
+        ..Default::default()
+    };
+    inputs
+}
+
+/// Attach a synthetic routed peer `sender` (198.51.100.2/30) to acc1:Ethernet1/3
+/// so replies from acc1 traverse the link and deliver to the sender.
+fn with_sender(mut inputs: Vec<Input>) -> Vec<Input> {
+    let Input::Nxos {
+        name,
+        sections: acc_sections,
+        collected,
+        ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(name, "acc1");
+    let lldp_bytes = &mut acc_sections.get_mut("lldp").unwrap().0;
+    let mut lldp: serde_json::Value = serde_json::from_slice(lldp_bytes).unwrap();
+    lldp["TABLE_nbor_detail"]["ROW_nbor_detail"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "l_port_id": "Eth1/3",
+            "sys_name": "sender",
+            "port_id": "Ethernet1/1"
+        }));
+    *lldp_bytes = serde_json::to_vec(&lldp).unwrap();
+    collected.neighbours.push(arp(
+        name,
+        "Ethernet1/3",
+        "198.51.100.2",
+        "00:00:5e:00:53:32",
+        0,
+    ));
+    let sender_cfg = "hostname sender\nfeature lldp\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.2/30\n  no shutdown\n";
+    inputs.insert(
+        0,
+        Input::Nxos {
+            name: "sender".into(),
+            config: sender_cfg.as_bytes().to_vec(),
+            file: "sender/config".into(),
+            collected: Collected {
+                links: vec![link("sender", "Ethernet1/1", "00:00:5e:00:53:32")],
+                routes: vec![RouteRow {
+                    prefix: "198.51.100.0/30".into(),
+                    interface: Some("Ethernet1/1".into()),
+                    ..route("sender")
+                }],
+                neighbours: vec![arp(
+                    "sender",
+                    "Ethernet1/1",
+                    "198.51.100.1",
+                    "00:00:5e:00:53:31",
+                    0,
+                )],
+                ..Default::default()
+            },
+            sections: sections(
+                "sender",
+                &[("Eth1/1", "acc1", "Ethernet1/3")],
+                &["Ethernet1/1"],
+                &[],
+            ),
+        },
+    );
+    inputs
+}
+
+#[test]
+fn only_a_confirmed_local_carrier_in_the_same_vlan_settles_autostate() {
+    for (vlan, expected) in [
+        (10, VerdictKind::Deliver),
+        (20, VerdictKind::Unknown),
+        (10, VerdictKind::Deliver),
+    ] {
+        let mut inputs = with_sender(svi_inputs("", ""));
+        let Input::Nxos {
+            config, sections, ..
+        } = inputs.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        config.extend_from_slice(format!(
+            "vlan 20\ninterface Ethernet1/4\n  switchport\n  switchport access vlan {vlan}\n  no shutdown\n"
+        ).as_bytes());
+        let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+        let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        state["TABLE_interface"]["ROW_interface"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"interface":"Ethernet1/4", "admin_state":"up", "state":"up"}));
+        *bytes = serde_json::to_vec(&state).unwrap();
+        let t = cut_vpc(inputs, &["link-down vpca:port-channel20"])
+            .builder
+            .build()
+            .unwrap();
+        let answer = gateway_probe(&t, "192.0.2.50");
+        assert_eq!(
+            answer.single_summary().unwrap().kind(),
+            Some(expected),
+            "VLAN {vlan} {:#?}",
+            show(&answer)
+        );
+        if expected == VerdictKind::Deliver {
+            assert_eq!(
+                answer.reply_of(0).unwrap().single_summary().unwrap().kind(),
+                Some(VerdictKind::Deliver)
+            );
+        }
+    }
+}
+
+#[test]
+fn unresolved_channels_preserve_both_possible_carriers_of_the_svi() {
+    let mut inputs = svi_inputs("", "");
+    let Input::Nxos {
+        config, sections, ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    config.extend_from_slice(b"interface port-channel40\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  no shutdown\n");
+    for port in ["Ethernet1/4", "Ethernet1/5"] {
+        config.extend_from_slice(format!(
+            "interface {port}\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  channel-group 40 mode active\n  no shutdown\n"
+        ).as_bytes());
+    }
+    let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+    let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let rows = state["TABLE_interface"]["ROW_interface"]
+        .as_array_mut()
+        .unwrap();
+    for port in ["port-channel40", "Ethernet1/4", "Ethernet1/5"] {
+        rows.push(serde_json::json!({"interface":port, "admin_state":"up", "state":"up"}));
+    }
+    *bytes = serde_json::to_vec(&state).unwrap();
+    let a = "link-down vpca:port-channel20";
+    let b = "link-down acc1:Ethernet1/4";
+    for edits in [[a, b], [b, a]] {
+        let t = cut_vpc(inputs.clone(), &edits).builder.build().unwrap();
+        let answer = gateway_probe(&t, "192.0.2.50");
+        assert_eq!(
+            answer.single_summary().unwrap().kind(),
+            Some(VerdictKind::Unknown),
+            "{:#?}",
+            show(&answer)
+        );
+        let steps: Vec<_> = show(&answer).into_iter().flat_map(|b| b.1).collect();
+        for item in [
+            "Ethernet1/2",
+            "port-channel30",
+            "Ethernet1/5",
+            "port-channel40",
+        ] {
+            assert!(has(&steps, item), "{edits:?} {steps:#?}");
+        }
+    }
+}
+
+#[test]
+fn an_unread_surviving_vpc_member_affects_only_an_svi_with_autostate() {
+    let disabled = "no system default interface-vlan autostate\n";
+    for (system, option, keep) in [
+        ("", "", false),
+        ("", "  no autostate\n", true),
+        (disabled, "", true),
+        (disabled, "  autostate\n", false),
+    ] {
+        // The sender of both probes is reachable over a separate routed
+        // interface. Its ARP row cannot establish Po30 membership.
+        let inputs = with_sender(svi_inputs(system, option));
+        for (cut, member) in [
+            ("link-down vpca:port-channel20", "Ethernet1/2"),
+            ("link-down vpcb:port-channel20", "Ethernet1/1"),
+        ] {
+            let t = cut_vpc(inputs.clone(), &[cut]).builder.build().unwrap();
+            for dst in ["198.51.100.1", "192.0.2.50"] {
+                let answer = gateway_probe(&t, dst);
+                let paths = show(&answer);
+                if dst == "192.0.2.50" && !keep {
+                    // This is the only bridge port carrying VLAN 10. A
+                    // bundled survivor keeps the address, suspension removes it.
+                    assert_eq!(
+                        answer.single_summary().unwrap().kind(),
+                        Some(VerdictKind::Unknown),
+                        "{cut} {system} {option} {paths:#?}"
+                    );
+                    assert!(
+                        paths
+                            .iter()
+                            .any(|(_, steps)| has(steps, member) && has(steps, "port-channel30")),
+                        "{cut} {paths:#?}"
+                    );
+                } else {
+                    assert_eq!(paths.len(), 1, "{cut} {paths:#?}");
+                    assert_eq!(paths[0].0, VerdictKind::Deliver, "{cut} {paths:#?}");
+                    let reply = answer.reply_of(0).expect("reply to the independent sender");
+                    assert_eq!(
+                        reply.single_summary().unwrap().kind(),
+                        Some(VerdictKind::Deliver),
+                        "{cut} {:#?}",
+                        show(reply)
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_last_vpc_leg_withdraws_only_the_svi_with_autostate() {
     use rsim_core::VrfId;
@@ -2017,53 +2303,7 @@ fn the_last_vpc_leg_withdraws_only_the_svi_with_autostate() {
         (disabled, "", true),
         (disabled, "  autostate\n", false),
     ] {
-        let mut inputs = paired_inputs();
-        let Input::Nxos {
-            name,
-            config,
-            sections: state,
-            collected,
-            ..
-        } = inputs.last_mut().unwrap()
-        else {
-            unreachable!()
-        };
-        assert_eq!(name, "acc1");
-        // The channel is the only bridge port carrying VLAN 10. The
-        // independent routed Ethernet1/3 remains a usable ingress.
-        let base = ACC1.split_once("interface Ethernet1/3").unwrap().0;
-        *config = format!("feature interface-vlan\nfeature lacp\nfeature lldp\n{system}{base}interface Ethernet1/3\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\ninterface Vlan10\n{option}  ip address 192.0.2.50/26\n  no shutdown\n").into_bytes();
-        *state = sections(
-            name,
-            &[
-                ("Eth1/1", "vpca", "Ethernet1/20"),
-                ("Eth1/2", "vpcb", "Ethernet1/20"),
-            ],
-            &[
-                "port-channel30",
-                "Ethernet1/1",
-                "Ethernet1/2",
-                "Ethernet1/3",
-                "Vlan10",
-            ],
-            &[],
-        );
-        *collected = Collected {
-            links: vec![
-                link(name, "Vlan10", "00:00:5e:00:53:30"),
-                link(name, "Ethernet1/3", "00:00:5e:00:53:31"),
-            ],
-            routes: vec![
-                route(name),
-                RouteRow {
-                    prefix: "198.51.100.0/30".into(),
-                    interface: Some("Ethernet1/3".into()),
-                    ..route(name)
-                },
-            ],
-            ..Default::default()
-        };
-        let inputs = bundled_pair(inputs, false);
+        let inputs = bundled_pair(svi_inputs(system, option), false);
         let a = "device-down vpca";
         let b = "device-down vpcb";
         let left = "link-down vpca:port-channel20";

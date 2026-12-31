@@ -3732,6 +3732,7 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
+        self.channels.attach_svis(vx.pass);
         self.channels.apply(&mut t, vx.pass, &owners, &withdrawals);
         t
     }

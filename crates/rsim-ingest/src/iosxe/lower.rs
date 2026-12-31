@@ -120,7 +120,7 @@ pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) ->
 }
 
 /// The config that the functions of the lowering share with NX-OS.
-fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
+pub(crate) fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     let mut acls = cfg.acls.clone();
     for acl in acls.values_mut() {
         place_unreadable(acl);

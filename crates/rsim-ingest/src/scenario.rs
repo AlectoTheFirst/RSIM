@@ -109,9 +109,23 @@ pub(crate) struct StpPorts {
     pub(crate) reduced: BTreeSet<String>,
     /// Validated bridge links which disappeared from the new component.
     pub(crate) removed: BTreeSet<(u16, String)>,
+    /// SVIs whose only potential forwarding ports have unresolved state.
+    pub(crate) carriers: BTreeMap<String, SviCarrier>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SviCarrier {
+    pub(crate) reasons: Vec<String>,
+    pub(crate) spans: Vec<SourceSpan>,
+    /// A new election can admit these fully negotiated alternate ports.
+    pub(crate) alternates: Vec<String>,
 }
 
 impl StpChange {
+    pub(crate) fn carriers(&self) -> impl Iterator<Item = (&String, &SviCarrier)> {
+        self.ports.iter().flat_map(|p| &p.carriers)
+    }
+
     pub(crate) fn ports_mut(&mut self) -> &mut StpPorts {
         Arc::make_mut(self.ports.get_or_insert_with(Default::default))
     }

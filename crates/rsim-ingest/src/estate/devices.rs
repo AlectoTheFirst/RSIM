@@ -8,6 +8,61 @@ use std::sync::Arc;
 
 type Switch = (nxos::Config, Collected, String);
 
+impl ParsedConfig {
+    /// Apply the named physical losses to the same observation and LACP
+    /// thresholds as the forwarding pass, before it edits the port config.
+    pub(super) fn svi_channels(&self, down: &BTreeSet<String>) -> crate::bundles::Selection {
+        match self {
+            Self::Nxos(cfg, st) => {
+                nxos::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+                    let row = st.interfaces.get(name);
+                    crate::bundles::Port {
+                        shut: is_down(down, name) || row.is_some_and(|s| s.admin_up == Some(false)),
+                        oper: row.and_then(|s| s.oper_up),
+                        span: row.and_then(|s| s.span.clone()),
+                        minimum: None,
+                    }
+                })
+            }
+            Self::Iosxe(cfg, st) => {
+                let states = st.l3.interfaces.as_ref().and_then(|r| r.as_ref().ok());
+                nxos::layer2::channels(
+                    &iosxe::lower::shared_config(cfg, st),
+                    st.l3.bundles.as_ref(),
+                    &st.l3.bundle_coverage,
+                    |name| {
+                        let row = states.and_then(|m| m.get(name));
+                        crate::bundles::Port {
+                            shut: is_down(down, name) || row.is_some_and(|s| s.admin_down),
+                            oper: row.and_then(|s| s.oper_up),
+                            span: row.map(|s| s.span.clone()),
+                            minimum: None,
+                        }
+                    },
+                )
+            }
+            _ => unreachable!("only NX-OS and IOS-XE use SVI autostate"),
+        }
+    }
+
+    /// A reported alternate or conflicting state needs a new forwarding
+    /// decision. Retain the old row as evidence of that dependency.
+    pub(super) fn svi_alternate(&self, port: &str, vlan: u16) -> Option<&SourceSpan> {
+        let key = (port.to_owned(), vlan);
+        match self {
+            Self::Nxos(_, st) => {
+                let (state, span) = st.stp.as_ref()?.get(&key)?;
+                (*state != Some(true)).then_some(span)
+            }
+            Self::Iosxe(_, st) => {
+                let (state, span) = st.stp.as_ref()?.as_ref().ok()?.get(&key)?;
+                (*state != iosxe::state::StpState::Forwarding).then_some(span)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// All lowerings within a pass share these state records. The collected
 /// OSPF database stays separate from the computed database of the pass.
 #[derive(Default)]
@@ -638,8 +693,7 @@ impl DevicePass<'_> {
             .or_default()
             .extend(col.unread_notes());
         self.plan.svi_down(
-            &name,
-            doc,
+            p,
             cfg.interfaces.iter().map(|i| &i.name),
             cfg.default_autostate.unwrap_or(true),
             |v| cfg.segments.contains_key(&v),
@@ -813,13 +867,8 @@ impl DevicePass<'_> {
                 );
             }
         }
-        self.plan.svi_down(
-            &name,
-            doc,
-            cfg.interfaces.iter().map(|i| &i.name),
-            true,
-            |_| false,
-        );
+        self.plan
+            .svi_down(p, cfg.interfaces.iter().map(|i| &i.name), true, |_| false);
         let down = self.cisco_links(out, p, cfg.interfaces.iter().map(|i| &i.name), original);
         if let Some(down) = &down {
             for i in &mut cfg.interfaces {

@@ -2454,6 +2454,7 @@ pub(crate) fn fib(
         }
         Default::default()
     };
+    l.channels.attach_svis(hops.pass);
     l.channels.apply(&mut t, hops.pass, &owners, &withdrawals);
     t
 }

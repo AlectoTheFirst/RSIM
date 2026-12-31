@@ -679,6 +679,23 @@ impl Selection {
         out
     }
 
+    /// Each VRF can request this projection. An SVI has one carrier
+    /// decision across address families, including all its evidence.
+    pub(crate) fn attach_svis(&mut self, pass: &crate::scenario::Pass) {
+        let crate::scenario::Pass::Scenario(change) = pass else {
+            return;
+        };
+        for (name, carrier) in change.stp.carriers() {
+            if !self.uncertain.contains_key(name) {
+                self.uncertain.insert(
+                    name.clone(),
+                    format!("{name} autostate depends on {}", carrier.reasons.join(", ")),
+                );
+                self.spans.insert(name.clone(), carrier.spans.clone());
+            }
+        }
+    }
+
     pub fn spans(&self, name: &str) -> &[SourceSpan] {
         let base = name.split_once('.').map_or(name, |p| p.0);
         self.spans.get(base).map_or(&[], Vec::as_slice)

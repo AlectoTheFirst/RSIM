@@ -451,6 +451,76 @@ struct OspfGap {
     span: SourceSpan,
 }
 
+/// Affected local VLANs and the ports that still have a possible carrier.
+/// Keep each port once even when a trunk carries many affected VLANs.
+#[derive(Default)]
+struct SviPorts {
+    vlans: BTreeSet<u16>,
+    remaining: BTreeMap<String, Membership>,
+}
+
+impl SviPorts {
+    /// A confirmed forwarding port suffices. Otherwise retain all possible
+    /// local carriers, with an empty set proving withdrawal.
+    fn unresolved(
+        &self,
+        vlan: u16,
+        channels: &crate::bundles::Selection,
+        config: &ParsedConfig,
+    ) -> Option<crate::scenario::SviCarrier> {
+        let mut carrier = crate::scenario::SviCarrier::default();
+        for (port, member) in &self.remaining {
+            if member.as_ref().is_some_and(|vlans| !vlans.contains(&vlan))
+                || channels.down.contains(port)
+            {
+                continue;
+            }
+            if let Some(reason) = channels.uncertain.get(port) {
+                carrier.reasons.push(format!("{port}: {reason}"));
+            } else if member.is_none() {
+                carrier
+                    .reasons
+                    .push(format!("{port} membership in VLAN {vlan} not known"));
+            } else if let Some(span) = config.svi_alternate(port, vlan) {
+                carrier
+                    .reasons
+                    .push(format!("{port} forwarding in VLAN {vlan} after the change"));
+                carrier.spans.push(span.clone());
+                carrier.alternates.push(port.clone());
+            } else {
+                return None;
+            }
+            carrier.spans.extend_from_slice(channels.spans(port));
+        }
+        Some(carrier)
+    }
+
+    /// Old alternate ports may forward after a cut. Only a fresh tree
+    /// decision on a known usable port can settle that before routing.
+    fn resolve_alternates(device: &str, change: &mut DeviceScenario) {
+        let restored: Vec<_> = change
+            .stp
+            .carriers()
+            .filter_map(|(name, carrier)| {
+                let vlan = nxos::layer2::svi_vlan(name)?;
+                let tree = change.stp.tree(vlan)?.as_ref().ok()?;
+                carrier
+                    .alternates
+                    .iter()
+                    .any(|port| {
+                        tree.decision(device, port, vlan)
+                            .is_some_and(|p| p.forwarding == Some(true))
+                    })
+                    .then(|| name.clone())
+            })
+            .collect();
+        for name in restored {
+            change.stp.ports_mut().carriers.remove(&name);
+            change.uncertain.remove(&name);
+        }
+    }
+}
+
 /// The inputs of the pass of a scenario.
 #[derive(Default)]
 struct ScenarioPlan {
@@ -476,8 +546,7 @@ struct ScenarioPlan {
     ospf_gaps: Vec<OspfGap>,
     /// Surviving channels and peers whose observed bandwidth predates a member loss.
     partial: BTreeMap<SwitchPort, usize>,
-    /// VLANs with no surviving local port after the link layers.
-    lost_vlans: BTreeMap<String, BTreeSet<u16>>,
+    svi_ports: BTreeMap<String, SviPorts>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
     graceful: Vec<crate::bgp_build::GracefulEdit>,
     /// The VLANs whose spanning tree the layers change.
@@ -623,29 +692,30 @@ impl Plan {
     /// the SVI. Apply this before the forwarding and routing inputs diverge.
     fn svi_down<'a>(
         &mut self,
-        device: &str,
-        doc: &Document,
+        parsed: &Parsed,
         names: impl Iterator<Item = &'a String>,
         default_autostate: bool,
         overlay: impl Fn(u16) -> bool,
     ) {
         let Self::Scenario(sc) = self else { return };
-        let Some(vlans) = sc.lost_vlans.get(device) else {
+        let Some(ports) = sc.svi_ports.get(&parsed.name) else {
             return;
         };
-        let Some(change) = sc.devices.get_mut(device) else {
+        let Some(change) = sc.devices.get_mut(&parsed.name) else {
             return;
         };
+        let selection = std::cell::OnceCell::new();
         for name in names {
             let Some(vlan) = nxos::layer2::svi_vlan(name) else {
                 continue;
             };
-            if !vlans.contains(&vlan) || overlay(vlan) {
+            if !ports.vlans.contains(&vlan) || overlay(vlan) || is_down(&change.down, name) {
                 continue;
             }
             // NX-OS 9.3(x) gives the individual SVI setting precedence
             // over the system default, in either direction.
-            let autostate = doc
+            let autostate = parsed
+                .doc
                 .root
                 .children()
                 .iter()
@@ -664,8 +734,25 @@ impl Plan {
                         current
                     }
                 });
-            if autostate {
+            if !autostate {
+                continue;
+            }
+            if ports.remaining.is_empty() {
                 change.down.insert(name.clone());
+                continue;
+            }
+            let channels = selection.get_or_init(|| parsed.config.svi_channels(&change.down));
+            if let Some(carrier) = ports.unresolved(vlan, channels, &parsed.config) {
+                if carrier.reasons.is_empty() {
+                    change.down.insert(name.clone());
+                } else {
+                    change.uncertain.insert(name.clone());
+                    change
+                        .stp
+                        .ports_mut()
+                        .carriers
+                        .insert(name.clone(), carrier);
+                }
             }
         }
     }
@@ -2326,26 +2413,30 @@ fn assemble_layers(
             }
         }
     }
-    // Only a known membership can prove a VLAN lost its final port.
-    // A surviving access port keeps the SVI up even if the bridge splits.
-    let mut lost_vlans = BTreeMap::<String, BTreeSet<u16>>::new();
-    for end in first.keys() {
+    // Keep a partial aggregate until its surviving members have been
+    // selected. Cable identity by itself cannot establish VLAN carrier.
+    let mut svi_ports = BTreeMap::<String, SviPorts>::new();
+    for end in first.keys().chain(partial.keys()) {
         if let Some(Some(vlans)) = membership(end) {
-            lost_vlans.entry(end.0.clone()).or_default().extend(vlans);
+            svi_ports
+                .entry(end.0.clone())
+                .or_default()
+                .vlans
+                .extend(vlans);
         }
     }
     for (end, member) in effective.bridge_ports.iter().chain(&effective.access_ports) {
-        if let Some(lost) = lost_vlans.get_mut(&end.0)
+        if let Some(ports) = svi_ports.get_mut(&end.0)
             && !gone(end)
+            && member
+                .as_ref()
+                .is_none_or(|vs| !vs.is_disjoint(&ports.vlans))
         {
-            match member {
-                Some(vlans) => lost.retain(|v| !vlans.contains(v)),
-                None => lost.clear(),
-            }
+            ports.remaining.insert(end.1.clone(), member.clone());
         }
     }
-    lost_vlans.retain(|d, vlans| {
-        !vlans.is_empty()
+    svi_ports.retain(|d, ports| {
+        !ports.vlans.is_empty()
             && (edited.is_some() || !stacks.contains_key(d))
             && !added.iter().any(|a| &a.near.0 == d || &a.far.0 == d)
     });
@@ -2363,7 +2454,7 @@ fn assemble_layers(
     let only_cables = if downs.len() == 2
         && partial.is_empty()
         && uncertain.is_empty()
-        && lost_vlans.is_empty()
+        && svi_ports.is_empty()
         && flat
             .iter()
             .all(|(_, layer)| matches!(layer, Layer::State(StateOp::LinkDown { .. })))
@@ -2390,7 +2481,7 @@ fn assemble_layers(
         gateways: parts.gateways.clone(),
         opaque_topology,
         stp,
-        lost_vlans,
+        svi_ports,
         named,
         spans: spans.clone(),
         base_bgp: parts.bgp.clone(),
@@ -4296,9 +4387,6 @@ fn assemble_pass<'a>(
     // The addresses of the interfaces of each device that a layer takes
     // down.
     let mut down_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
-    // The addresses of the port channels whose state the scenario does not
-    // know, by device.
-    let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     let mut peer_addresses = Vec::new();
     let mut transport_interfaces = BTreeMap::new();
     let check_paths = bgp_devices.values().any(|d| !d.bgp.processes.is_empty());
@@ -4321,15 +4409,6 @@ fn assemble_pass<'a>(
             let set = on(&down);
             if !set.is_empty() {
                 down_addresses.insert(d.to_string(), set);
-            }
-        }
-        if let Plan::Scenario(sc) = &plan
-            && let Some(x) = sc.devices.get(d)
-            && !x.uncertain.is_empty()
-        {
-            let set = on(&x.uncertain);
-            if !set.is_empty() {
-                uncertain_addresses.insert(d.to_string(), set);
             }
         }
     };
@@ -4770,9 +4849,30 @@ fn assemble_pass<'a>(
                 &sc.opaque_topology,
                 &mut e.spanning_tree,
             );
+            for (device, change) in &mut sc.devices {
+                SviPorts::resolve_alternates(device, change);
+            }
         } else {
             network.validate_islands(&svis);
             e.tree_base = std::sync::Arc::new(network);
+        }
+    }
+    // A successful bridge election can restore a local BGP source address.
+    // Project uncertain addresses only after the new tree is available.
+    let mut uncertain_addresses = BTreeMap::new();
+    if let Plan::Scenario(sc) = &plan {
+        for (device, ports) in &transport_interfaces {
+            let Some(change) = sc.devices.get(device).filter(|c| !c.uncertain.is_empty()) else {
+                continue;
+            };
+            let addresses: BTreeSet<_> = ports
+                .iter()
+                .filter(|(name, _)| is_down(&change.uncertain, name))
+                .flat_map(|(_, (vrf, addresses))| addresses.iter().map(|a| (vrf.clone(), *a)))
+                .collect();
+            if !addresses.is_empty() {
+                uncertain_addresses.insert(device.clone(), addresses);
+            }
         }
     }
     if let Some(placement) = placement {
