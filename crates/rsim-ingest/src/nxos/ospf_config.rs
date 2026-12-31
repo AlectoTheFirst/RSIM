@@ -413,6 +413,7 @@ fn apply(p: &mut Process, w: &[&str], span: SourceSpan, default_metric: &mut Opt
                 _ => return false,
             };
             p.redistribute.push(Redistribute {
+                tag: None,
                 source: source(src),
                 metric: None,
                 metric_type: None,

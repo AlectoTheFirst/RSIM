@@ -6552,9 +6552,10 @@ fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
                         i.unknown.contains(&p),
                         i.next_hops.get(&p).cloned(),
                         i.metrics.get(&p).copied(),
+                        i.remote_as.get(&p).copied(),
                     )
                 })
-                .unwrap_or((None, false, None, None))
+                .unwrap_or((None, false, None, None, None))
         };
         for p in prefixes {
             let base = status(first, p);
@@ -6578,6 +6579,7 @@ fn settled_with_unknown(
         for &p in prefixes {
             entry.routes.remove(&p);
             entry.metrics.remove(&p);
+            entry.remote_as.remove(&p);
             entry.next_hops.remove(&p);
             entry.unknown.insert(p);
         }
@@ -6973,6 +6975,7 @@ fn mark_oscillating(
                     .insert(p, rsim_guard::Class::NotComputed(why.to_string()));
                 inst.routes.remove(&p);
                 inst.metrics.remove(&p);
+                inst.remote_as.remove(&p);
                 inst.next_hops.remove(&p);
                 inst.unknown.insert(p);
             }
@@ -7092,6 +7095,7 @@ fn bgp_routes(
             (
                 v.clone(),
                 rsim_routing::ospf::build::BgpRoutes {
+                    remote_as: i.map(|x| x.remote_as.clone()).unwrap_or_default(),
                     imports: previous.and_then(|m| m.get(v)).cloned().unwrap_or_default(),
                     routes: i.map(|x| x.routes.clone()).unwrap_or_default(),
                     unknown: i.map(|x| x.unknown.clone()).unwrap_or_default(),
@@ -9398,6 +9402,7 @@ mod layer_tests {
             Rounds::from([(
                 key.clone(),
                 Installed {
+                    remote_as: BTreeMap::new(),
                     routes,
                     unknown: BTreeSet::new(),
                     next_hops: BTreeMap::new(),
@@ -9558,6 +9563,7 @@ mod layer_tests {
         let dv = |d: &str| (d.to_string(), "default".to_string());
         let (r1, r2, r3, r4) = (dv("r1"), dv("r2"), dv("r3"), dv("r4"));
         let inst = |ps: &[Prefix]| Installed {
+            remote_as: BTreeMap::new(),
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),
@@ -9993,6 +9999,7 @@ mod layer_tests {
         s0.insert(
             ("r1".into(), "default".into()),
             Installed {
+                remote_as: BTreeMap::new(),
                 routes: BTreeMap::from([(p_osc, false), (p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
@@ -10003,6 +10010,7 @@ mod layer_tests {
         s1.insert(
             ("r1".into(), "default".into()),
             Installed {
+                remote_as: BTreeMap::new(),
                 routes: BTreeMap::from([(p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
@@ -10330,6 +10338,7 @@ mod layer_tests {
         let moving: Prefix = "203.0.113.0/24".parse().unwrap();
         let dv = |d: &str| (d.to_string(), "default".to_string());
         let inst = |ps: &[Prefix]| Installed {
+            remote_as: BTreeMap::new(),
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),

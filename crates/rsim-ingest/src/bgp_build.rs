@@ -710,6 +710,8 @@ impl VrfBgp {
 /// the install stage selects over the routes of the other protocols.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Installed {
+    /// Source AS used by IOS XE for the default external tag.
+    pub remote_as: BTreeMap<Prefix, u32>,
     /// The prefix of each installed BGP route, with true for a route from
     /// an iBGP or a confederation session or a local aggregate.
     pub routes: BTreeMap<Prefix, bool>,
@@ -2062,6 +2064,16 @@ fn installed(
             entry.unknown.insert(prefix);
         } else {
             entry.routes.insert(prefix, internal);
+            if profile.is_some_and(|p| p.platform == Platform::Iosxe)
+                && let RouteState::Selected(sel) = state
+                && sel.multipath().all(|p| {
+                    p.leaked.is_none()
+                        && p.peer.kind == SessionKind::Ebgp
+                        && p.peer.asn == sel.best.peer.asn
+                })
+            {
+                entry.remote_as.insert(prefix, sel.best.peer.asn.0);
+            }
             if let RouteState::Selected(sel) = state {
                 let hops: BTreeSet<std::net::IpAddr> =
                     sel.multipath().filter_map(|p| p.next_hop).collect();

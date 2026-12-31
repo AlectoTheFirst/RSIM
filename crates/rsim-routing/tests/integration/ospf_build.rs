@@ -1226,6 +1226,7 @@ fn a_stub_area_gets_a_default_summary_and_a_totally_stubby_area_gets_only_the_de
 
 fn redistribute(source: Source, metric: Option<u32>, metric_type: Option<u8>) -> Redistribute {
     Redistribute {
+        tag: None,
         source,
         metric,
         metric_type,
@@ -4475,6 +4476,115 @@ fn explicit_circuits_exchange_ospf_routes_across_different_local_vrf_names() {
                         .is_none()
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn the_external_tag_changes_reimport_without_changing_the_ospf_next_hop() {
+    use crate::bgp_common::Lab;
+    use rsim_routing::bgp::{
+        BaseBgp, Clause, Family, IgpRoute, IgpSource, MatchTerm, OspfRouteType, PolicyBody,
+        RedistSource, Redistribution, RouteKey, RoutePolicy, RouteState, compute_on,
+    };
+    use rsim_routing::ospf::build::BgpRoutes;
+    let prefix = pfx("203.0.113.64/26");
+    let key = RouteKey::unicast(prefix);
+    for platform in [
+        Platform::Iosxe,
+        Platform::Nxos,
+        Platform::Iosxr,
+        Platform::FrrTraditional,
+        Platform::FrrDatacenter,
+    ] {
+        let mut previous = None;
+        for (explicit, remote, expected) in [
+            (None, 65123, 65123),
+            (Some(7), 65123, 7),
+            (Some(0), 65123, 0),
+            (Some(65123), 65124, 65123),
+            (None, 65124, 65124),
+            (None, 65123, 65123),
+        ] {
+            let mut r = v2("203.0.113.1", vec![p2p("core", BACKBONE, "192.0.2.1/30")]);
+            r.platform = Platform::Iosxe;
+            let mut statement = redistribute(Source::Bgp, Some(37), Some(2));
+            statement.tag = explicit;
+            r.config.processes[0].redistribute = vec![statement];
+            let mut bgp = BgpRoutes::default();
+            bgp.routes.insert(prefix, false);
+            bgp.remote_as.insert(prefix, remote);
+            bgp.next_hops
+                .insert(prefix, ["198.51.100.1".parse().unwrap()].into());
+            r.bgp.insert("default".into(), bgp);
+            let mut other = v2("203.0.113.2", vec![p2p("uplink", BACKBONE, "192.0.2.2/30")]);
+            other.platform = platform;
+            let built = twin(vec![("source", r), ("remote", other)]);
+            let calculation = calc(&built, "remote", "203.0.113.2");
+            let route = calculation.route(prefix).unwrap();
+            assert_eq!(route.tag, Some(expected));
+            assert_eq!(route.next_hops.len(), 1);
+            assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.1");
+            assert_eq!(route.metric, 37);
+            let mut lab = Lab::default();
+            let receiver = lab.router("remote", platform, 65101, "203.0.113.2");
+            let mut permit = Clause::new(10, true);
+            permit.matches.push(MatchTerm::Tag(vec![65123]));
+            receiver.policy.policies.insert(
+                "ORIGIN".into(),
+                RoutePolicy {
+                    name: "ORIGIN".into(),
+                    body: PolicyBody::RouteMap(vec![permit]),
+                    spans: vec![],
+                },
+            );
+            receiver.redistributions.push(Redistribution {
+                family: Family::Ipv4Unicast,
+                source: RedistSource::Ospf(Some("1".into())),
+                ospf_match: Some([OspfRouteType::External2].into()),
+                policy: Some("ORIGIN".into()),
+                metric: None,
+                spans: vec![SourceSpan::line("reimport", 3)],
+            });
+            lab.input.igp_routes.push(IgpRoute {
+                device: "remote".into(),
+                vrf: "default".into(),
+                prefix,
+                distance: Some(110),
+                source: IgpSource::Ospf {
+                    process: "1".into(),
+                    route_type: OspfRouteType::External2,
+                },
+                metric: route.metric,
+                tag: route.tag,
+                next_hop: Some(route.next_hops[0].gateway),
+                unknown: route.unknown.clone(),
+                spans: route.spans.clone(),
+            });
+            let result = lab.run();
+            if let Some((input, base)) = &previous {
+                let held = compute_on(
+                    &lab.input,
+                    &lab.igp,
+                    &BaseBgp {
+                        input,
+                        result: base,
+                        igp: &lab.igp,
+                    },
+                )
+                .unwrap();
+                assert_eq!(held, result);
+            }
+            let state = result.routes.route("remote", "default", &key);
+            if expected == 65123 {
+                assert!(
+                    matches!(state.as_deref(), Some(RouteState::Selected(_))),
+                    "{platform:?} {state:?}"
+                );
+            } else {
+                assert!(state.is_none(), "{platform:?} {state:?}");
+            }
+            previous = Some((lab.input, result));
         }
     }
 }

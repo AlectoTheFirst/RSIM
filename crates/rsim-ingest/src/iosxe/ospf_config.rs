@@ -449,6 +449,7 @@ fn redistribute(w: &[&str], version: Version, sp: &SourceSpan) -> Option<Redistr
         _ => return None,
     };
     let mut r = Redistribute {
+        tag: None,
         source,
         metric: None,
         metric_type: None,
@@ -460,6 +461,10 @@ fn redistribute(w: &[&str], version: Version, sp: &SourceSpan) -> Option<Redistr
     while i < rest.len() {
         match &rest[i..] {
             ["subnets", ..] if version == Version::V2 && !subnets => subnets = true,
+            ["tag", value, ..] if r.tag.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                r.tag = Some(value.parse().ok()?);
+                i += 1;
+            }
             [k, v, ..] if option(k, v, &mut r.metric, &mut r.metric_type, &mut r.route_map) => {
                 i += 1;
             }
@@ -1207,6 +1212,30 @@ router ospf 1
     }
 
     #[test]
+    fn redistribution_retains_the_explicit_external_tag() {
+        for (command, tag) in [
+            ("static tag 7 subnets", Some(7)),
+            ("connected subnets metric-type 1 tag 0", Some(0)),
+            ("bgp 64512 metric 21 tag 4294967295 subnets", Some(u32::MAX)),
+            ("connected subnets", None),
+        ] {
+            let rc = read(&format!("router ospf 1\n redistribute {command}\n"));
+            let p = &rc.processes[0];
+            assert!(unhandled(p).is_empty(), "{p:?}");
+            assert_eq!(p.redistribute.len(), 1);
+            assert_eq!(p.redistribute[0].tag, tag);
+        }
+        for invalid in ["7 tag 0", "-1", "bad", "4294967296"] {
+            let rc = read(&format!(
+                "router ospf 1\n redistribute static tag {invalid} subnets\n"
+            ));
+            let p = &rc.processes[0];
+            assert!(p.redistribute.is_empty());
+            assert_eq!(unhandled(p).len(), 1);
+        }
+    }
+
+    #[test]
     fn a_line_that_is_not_read_is_unhandled() {
         let text = "\
 interface GigabitEthernet1
@@ -1222,7 +1251,7 @@ interface GigabitEthernet2
 router ospf 1
  redistribute connected
  redistribute rip subnets
- redistribute static tag 7 subnets
+ redistribute static tag 4294967296 subnets
  area 1 nssa default-information-originate
  area 0 range 192.0.2.0 255.255.255.0
  max-metric router-lsa
@@ -1236,7 +1265,7 @@ router ospf 1
             [
                 "redistribute connected",
                 "redistribute rip subnets",
-                "redistribute static tag 7 subnets",
+                "redistribute static tag 4294967296 subnets",
                 "area 1 nssa default-information-originate",
                 "area 0 range 192.0.2.0 255.255.255.0",
                 "max-metric router-lsa",

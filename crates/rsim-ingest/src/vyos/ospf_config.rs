@@ -680,6 +680,7 @@ impl Reader<'_> {
                 other => Source::Other(other.to_string()),
             };
             out.push(Redistribute {
+                tag: None,
                 source,
                 metric: self.value(r, "metric", &path),
                 metric_type: self.metric_type(r, &path),

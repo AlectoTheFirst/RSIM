@@ -241,6 +241,8 @@ impl RouterInput {
 /// The installed BGP routes of a VRF for a redistribution of BGP.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BgpRoutes {
+    /// Remote ASN when all installed eBGP paths agree on the source AS.
+    pub remote_as: BTreeMap<Prefix, u32>,
     pub imports: std::sync::Arc<[super::ImportRange]>,
     /// The prefix of each installed BGP route, with true for a route from
     /// an iBGP or a confederation session.
@@ -527,6 +529,7 @@ impl UnionFind {
 /// One external route of an ASBR.
 #[derive(Clone, Debug)]
 struct Ext {
+    tag: Option<u32>,
     metric: u32,
     metric_type: u8,
     /// True for a connected route. The next hop of a static route or of the
@@ -2657,6 +2660,13 @@ impl<'a> Builder<'a> {
             for (prefix, forwarding) in with_fa {
                 let gateways = gateways(&prefix).cloned().unwrap_or_default();
                 out.entry(prefix).or_insert(Ext {
+                    tag: r.tag.or_else(|| {
+                        if platform == Platform::Iosxe && r.source == Source::Bgp {
+                            bgp?.remote_as.get(&prefix).copied()
+                        } else {
+                            Some(0)
+                        }
+                    }),
                     metric,
                     metric_type: r.metric_type.unwrap_or(2),
                     connected: r.source == Source::Connected,
@@ -2700,6 +2710,7 @@ impl<'a> Builder<'a> {
                     default_prefix(version),
                     Ext {
                         metric,
+                        tag: Some(0),
                         metric_type: kind.number(),
                         connected: false,
                         forwarding: None,
@@ -2730,6 +2741,7 @@ impl<'a> Builder<'a> {
                             default_prefix(version),
                             Ext {
                                 metric,
+                                tag: Some(0),
                                 metric_type: d.metric_type.unwrap_or(2),
                                 connected: false,
                                 forwarding: None,
@@ -2944,7 +2956,7 @@ impl<'a> Builder<'a> {
                         metric: e.metric,
                         metric_type: Some(e.metric_type),
                         forwarding,
-                        tag: Some(0),
+                        tag: e.tag,
                         p_bit,
                     },
                     e.span.clone(),
@@ -4471,6 +4483,7 @@ mod tests {
             )],
         );
         asbr1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Connected,
             metric: Some(20),
             metric_type: Some(2),
@@ -4491,6 +4504,7 @@ mod tests {
             )],
         );
         asbr2.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Connected,
             metric: Some(20),
             metric_type: Some(2),
@@ -4591,6 +4605,7 @@ mod tests {
             ],
         );
         r1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Static,
             metric: Some(20),
             metric_type: Some(2),
@@ -4764,6 +4779,7 @@ mod tests {
             )],
         );
         r1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Static,
             metric: Some(20),
             metric_type: Some(2),

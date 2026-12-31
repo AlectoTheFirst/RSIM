@@ -134,6 +134,11 @@ Internet  192.0.2.{peer}              0   0000.5e00.531{peer}  ARPA   GigabitEth
 }
 
 fn advertise(t: &FakeTransport, kind: Option<u8>) {
+    advertise_tagged(t, kind, None)
+}
+
+fn advertise_tagged(t: &FakeTransport, kind: Option<u8>, tag: Option<u32>) {
+    let clause = tag.map_or_else(String::new, |v| format!(" tag {v}"));
     for n in [1, 2] {
         let (addr, mask, connected, settings) = if n == 1 {
             (
@@ -144,7 +149,9 @@ fn advertise(t: &FakeTransport, kind: Option<u8>) {
             )
         } else {
             let rule = kind
-                .map(|v| format!(" redistribute connected metric 20 metric-type {v} subnets\n"))
+                .map(|v| {
+                    format!(" redistribute connected metric 20 metric-type {v}{clause} subnets\n")
+                })
                 .unwrap_or_default();
             (
                 "203.0.113.65",
@@ -628,4 +635,82 @@ async fn cross_device_age_drift_publishes_only_a_changed_external_comparison() {
     assert_eq!(guard.category.name(), "match");
     assert_eq!(guard.collected_spans.len(), 2);
     packet(&pinned, "203.0.113.65", true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_observed_tag_and_configured_tag_are_independent_of_delivery() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = network(&data);
+    let zero = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
+    assert!(zero.contains("External Route Tag: 0"));
+    for (configured, reported) in [(7, 7), (7, 42), (42, 42), (0, 0), (7, 7)] {
+        advertise_tagged(&transport, Some(1), Some(configured));
+        let lsas = zero.replace(
+            "External Route Tag: 0",
+            &format!("External Route Tag: {reported}"),
+        );
+        reply(&transport, 1, EXTERNAL, &lsas);
+        reply(
+            &transport,
+            2,
+            EXTERNAL,
+            &lsas.replace(
+                "Router with ID (198.51.100.1)",
+                "Router with ID (198.51.100.2)",
+            ),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        let snap = collector.store().latest().unwrap().unwrap();
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap()).unwrap();
+        assert_eq!(route.tag, Some(reported));
+        assert_eq!(route.known_metric(), Some(30));
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+        let sel = Selection {
+            filters: [("device".into(), vec!["r1".into()])].into(),
+            columns: Some(
+                ["key", "category", "built", "collected"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            ..Selection::default()
+        };
+        let page = rsim_cli::tables::show("lab", &model, "ospf-guard", &sel).unwrap();
+        let mut rows = page
+            .rows
+            .iter()
+            .filter(|row| row[0] == "203.0.113.64/26 from 198.51.100.2");
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        assert_eq!(
+            row[1],
+            if configured == reported {
+                "match"
+            } else {
+                "differ"
+            },
+            "{row:?}"
+        );
+        assert!(
+            row[2]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("tag {configured}")),
+            "{row:?}"
+        );
+        assert!(
+            row[3]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("tag {reported}")),
+            "{row:?}"
+        );
+        packet(&model, "203.0.113.65", true);
+        packet(&model, "192.0.2.2", true);
+    }
 }

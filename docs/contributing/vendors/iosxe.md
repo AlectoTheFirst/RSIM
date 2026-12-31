@@ -48,6 +48,8 @@ The [IOS-XE switch reader](../../../crates/rsim-ingest/src/iosxe/layer2.rs) uses
 
 ## Routing protocols
 
+Preserve the [OSPF redistribution tag](https://www.cisco.com/E-Learning/bulk/public/tac/cim/cib/using_cisco_ios_software/cmdrefs/redistribute.htm) as an unsigned 32-bit value. An explicit zero overrides the source default. For BGP, use the remote AS when the installed paths agree. For connected and static routes, the statement defaults to zero. A missing tag in an observed LSA remains unavailable. A downstream redistribution policy can distinguish two external routes with the same cost and gateway.
+
 Keep the [BGP neighbour reader](../../../crates/rsim-ingest/src/iosxe/bgp.rs) and [BGP calculation](../../../crates/rsim-ingest/src/iosxe/bgp_config.rs) consistent. Direct settings take precedence. Fill missing options from peer-policy templates in descending sequence order, then from the peer group. Only IPv4 unicast in the default VRF activates implicitly, unless `no bgp default ipv4-unicast` disables it.
 
 Combine VRF-wide route targets with the targets of each family. Use the IPv4 result for the VRF and record a gap for differing IPv6 targets. Scope unsupported redistribution and route replication to affected families and VRFs. Include the default VRF when a policy exports into the global table.
