@@ -180,6 +180,9 @@ pub struct CollectedProcess {
     /// The metric and the metric type of the AS-external LSA of the default
     /// route that the process originates in the collected database.
     pub default_originate: Option<(u32, ExternalType)>,
+    /// External tag of that default. Zero is a reported tag. An unread
+    /// or disputed tag leaves the metric and external type usable.
+    pub default_originate_tag: Option<u32>,
 }
 
 /// The metric type of an AS-external LSA, the E bit.
@@ -2680,7 +2683,11 @@ impl<'a> Builder<'a> {
             .input
             .collected
             .get(&(vrf.clone(), version, p.cfg.process.clone()))
-            .and_then(|c| c.default_originate);
+            .filter(|c| c.router_id.is_none_or(|id| id == rid))
+            .and_then(|c| {
+                let (metric, kind) = c.default_originate?;
+                Some((metric, kind, c.default_originate_tag))
+            });
         if let Some(d) = &p.cfg.default_originate {
             let key = (vrf.clone(), version);
             let prefix = default_prefix(version);
@@ -2703,14 +2710,14 @@ impl<'a> Builder<'a> {
                     GapReach::Prefixes(vec![default_prefix(version)]),
                     format!("the external LSA of the default route by {rid} is left out"),
                 ));
-            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
+            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind, tag))) =
                 (&d.route_map, platform, active, collected_default)
             {
                 out.insert(
                     default_prefix(version),
                     Ext {
                         metric,
-                        tag: Some(0),
+                        tag,
                         metric_type: kind.number(),
                         connected: false,
                         forwarding: None,

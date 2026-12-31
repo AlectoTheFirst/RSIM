@@ -1464,7 +1464,7 @@ fn a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap() {
 
 #[test]
 fn a_default_route_with_a_route_map_on_nx_os_takes_the_metric_of_the_collected_default_lsa() {
-    let make = |platform: Platform, collected: Option<(u32, ExternalType)>| {
+    let make = |platform: Platform, collected: Option<(u32, ExternalType)>, owner: &str, tag| {
         let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
         r.platform = platform;
         r.config.processes[0].default_originate = Some(DefaultOriginate {
@@ -1474,10 +1474,13 @@ fn a_default_route_with_a_route_map_on_nx_os_takes_the_metric_of_the_collected_d
             route_map: Some("DEFAULT".to_string()),
             span: SourceSpan::line("default", 1),
         });
-        r.collected
+        let process = r
+            .collected
             .entry(("default".to_string(), Version::V2, "1".to_string()))
-            .or_default()
-            .default_originate = collected;
+            .or_default();
+        process.router_id = Some(ip(owner));
+        process.default_originate = collected;
+        process.default_originate_tag = tag;
         let built = twin(vec![("r1", r)]);
         let d = db(&built, "r1", Version::V2).clone();
         let gap = d
@@ -1491,25 +1494,125 @@ fn a_default_route_with_a_route_map_on_nx_os_takes_the_metric_of_the_collected_d
             .collect();
         (bodies, gap)
     };
+    let own = "203.0.113.1";
+    let metric = Some((50, ExternalType::E1));
+    for tag in [Some(0), Some(42), None, Some(u32::MAX)] {
+        assert_eq!(
+            make(Platform::Nxos, metric, own, tag),
+            (
+                vec![Body::External {
+                    prefix: pfx("0.0.0.0/0"),
+                    metric: 50,
+                    metric_type: Some(1),
+                    forwarding: None,
+                    tag,
+                    p_bit: false,
+                }],
+                false
+            )
+        );
+    }
+    assert_eq!(make(Platform::Nxos, None, own, None), (Vec::new(), true));
     assert_eq!(
-        make(Platform::Nxos, Some((50, ExternalType::E1))),
-        (
-            vec![Body::External {
-                prefix: pfx("0.0.0.0/0"),
-                metric: 50,
-                metric_type: Some(1),
-                forwarding: None,
-                tag: Some(0),
-                p_bit: false,
-            }],
-            false
-        )
-    );
-    assert_eq!(make(Platform::Nxos, None), (Vec::new(), true));
-    assert_eq!(
-        make(Platform::Iosxe, Some((50, ExternalType::E1))),
+        make(Platform::Nxos, metric, "203.0.113.2", Some(42)),
         (Vec::new(), true)
     );
+    for platform in [
+        Platform::Iosxe,
+        Platform::Iosxr,
+        Platform::FrrTraditional,
+        Platform::FrrDatacenter,
+    ] {
+        assert_eq!(make(platform, metric, own, Some(0)), (Vec::new(), true));
+    }
+}
+
+#[test]
+fn a_mapped_nxos_default_keeps_its_gateway_when_the_tag_changes_reimport() {
+    use rsim_routing::bgp::{
+        Asn, BgpProcess, Clause, Family, IgpRoute, IgpSource, MatchTerm, Offer, OspfRouteType,
+        PolicyBody, Reason, RedistSource, Redistribution, RouteKey, RoutePolicy,
+        redistribute_offer,
+    };
+
+    let mut receiver = BgpProcess::new(
+        "r2",
+        "default",
+        Some(Platform::Iosxe),
+        Asn(65001),
+        ip("203.0.113.2"),
+    );
+    receiver.default_originate.insert(Family::Ipv4Unicast);
+    let mut permit = Clause::new(10, true);
+    permit.matches.push(MatchTerm::Tag(vec![42]));
+    receiver.policy.policies.insert(
+        "TAGGED".into(),
+        RoutePolicy {
+            name: "TAGGED".into(),
+            body: PolicyBody::RouteMap(vec![permit]),
+            spans: vec![SourceSpan::line("r2/config", 1)],
+        },
+    );
+    let policy = Redistribution {
+        family: Family::Ipv4Unicast,
+        source: RedistSource::Ospf(Some("1".into())),
+        ospf_match: Some([OspfRouteType::External2].into()),
+        policy: Some("TAGGED".into()),
+        metric: None,
+        spans: vec![SourceSpan::line("r2/config", 3)],
+    };
+    let prefix = pfx("0.0.0.0/0");
+    for tag in [Some(42), Some(7), None, Some(0), Some(42)] {
+        let mut r1 = v2("203.0.113.1", vec![p2p("core", BACKBONE, "192.0.2.1/30")]);
+        r1.platform = Platform::Nxos;
+        r1.config.processes[0].default_originate = Some(DefaultOriginate {
+            always: true,
+            metric: None,
+            metric_type: None,
+            route_map: Some("DEFAULT".into()),
+            span: SourceSpan::line("r1/config", 5),
+        });
+        let c = r1
+            .collected
+            .entry(("default".into(), Version::V2, "1".into()))
+            .or_default();
+        c.router_id = Some(ip("203.0.113.1"));
+        c.default_originate = Some((37, ExternalType::E2));
+        c.default_originate_tag = tag;
+        let r2 = v2("203.0.113.2", vec![p2p("uplink", BACKBONE, "192.0.2.2/30")]);
+        let built = twin(vec![("r1", r1), ("r2", r2)]);
+        let calculation = calc(&built, "r2", "203.0.113.2");
+        let route = calculation.route(prefix).unwrap();
+        assert_eq!(route.tag, tag);
+        assert_eq!(route.metric, 37);
+        assert_eq!(route.known_type(), Some(PathType::External2));
+        assert_eq!(route.next_hops.len(), 1);
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.1");
+        assert!(route.unknown.is_none());
+        let installed = IgpRoute {
+            device: "r2".into(),
+            vrf: "default".into(),
+            prefix,
+            distance: Some(110),
+            source: IgpSource::Ospf {
+                process: "1".into(),
+                route_type: OspfRouteType::External2,
+            },
+            metric: route.metric,
+            tag: route.tag,
+            next_hop: Some(route.next_hops[0].gateway),
+            unknown: route.unknown.clone(),
+            spans: route.spans.clone(),
+        };
+        let offer = redistribute_offer(&receiver, &policy, &RouteKey::unicast(prefix), &installed);
+        match tag {
+            Some(42) => assert!(matches!(offer, Offer::Path(_))),
+            Some(_) => assert_eq!(offer, Offer::None),
+            None => assert!(
+                matches!(offer, Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated)
+            ),
+        }
+    }
 }
 
 #[test]

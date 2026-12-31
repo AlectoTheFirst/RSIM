@@ -2,6 +2,117 @@ use super::*;
 use rsim_core::RibGuardFlag;
 use rsim_ingest::estate;
 
+#[test]
+fn an_observed_tag_on_a_mapped_default_controls_import_across_a_cost_change() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+
+    let prefix = "0.0.0.0/0".parse::<Prefix>().unwrap();
+    let raise = Layer::parse("ospf-cost r1:Ethernet1/2 25").unwrap();
+    let restore = Layer::parse("ospf-cost r1:Ethernet1/2 10").unwrap();
+    for tag in [42, 7, 0, 42] {
+        let mut inputs = ospf_inputs(true, Lsdb::DefaultTag(Some(tag)), &[1, 2, 3]);
+        for input in &mut inputs {
+            let Input::Nxos { name, config, .. } = input else {
+                unreachable!()
+            };
+            if name == "r3" {
+                let mut text = std::str::from_utf8(config).unwrap().replace(
+                    "default-information originate always",
+                    "default-information originate always route-map ANNOUNCE",
+                );
+                text.push_str(&format!("route-map ANNOUNCE permit 10\n  set tag {tag}\n"));
+                *config = text.into_bytes();
+            } else if name == "r2" {
+                config.extend_from_slice(
+                    b"feature bgp
+route-map TAGGED permit 10
+  match tag 42
+router bgp 64502
+  router-id 192.0.2.2
+  address-family ipv4 unicast
+    default-information originate
+    redistribute ospf 1 route-map TAGGED
+",
+                );
+            }
+        }
+
+        let base = assemble(inputs.clone());
+        assert_eq!(guard_rows(&base).len(), 15);
+        assert!(all_match(&base), "{:?}", guard_rows(&base));
+        for device in ["r1", "r2", "r3"] {
+            let row = base.ospf_guard[device]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(
+                row.built,
+                Some(format!(
+                    "metric 1; metric_type 2; forwarding none; tag {tag}"
+                ))
+            );
+            assert_eq!(row.built, row.collected);
+            assert_eq!(
+                row.collected_spans,
+                [SourceSpan::line(format!("{device}/ospf"), 104)]
+            );
+        }
+
+        // The ASBR has no exit. The two paths to it cost 10 and 20.
+        // Raising only r1's direct cost leaves r2's gateway unchanged.
+        let check = |e: Estate, expected: &[&str]| {
+            let bgp = e.bgp_routing.as_ref().unwrap();
+            let route = bgp
+                .input
+                .igp_routes
+                .iter()
+                .find(|r| r.device == "r2" && r.vrf == "default" && r.prefix == prefix)
+                .unwrap();
+            assert_eq!(
+                (route.metric, route.tag, route.next_hop),
+                (1, Some(tag), Some(ip("198.51.100.10")))
+            );
+            let result = bgp.result.as_deref().unwrap().as_ref().unwrap();
+            let state = result
+                .routes
+                .route("r2", "default", &RouteKey::unicast(prefix));
+            if tag == 42 {
+                assert!(
+                    matches!(state.as_deref(), Some(RouteState::Selected(s)) if s.best.tag == Some(tag)),
+                    "{state:?}"
+                );
+            } else {
+                assert!(state.is_none(), "{state:?}");
+            }
+            let answer = run(&twin(e), "198.18.0.1");
+            let (devices, verdict) = path(&answer);
+            assert_eq!(devices, expected, "{:#?}", text(&answer));
+            assert_eq!(verdict, VerdictKind::Drop);
+            assert_eq!(
+                answer
+                    .branches()
+                    .next()
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .reason
+                    .code,
+                rsim_core::ReasonCode::NoRoute
+            );
+        };
+        check(base, &["r1", "r3"]);
+        for (layers, expected) in [
+            (vec![raise.clone()], vec!["r1", "r2", "r3"]),
+            (vec![raise.clone(), restore.clone()], vec!["r1", "r3"]),
+        ] {
+            let e = assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .unwrap();
+            check(e, &expected);
+        }
+    }
+}
+
 /// Complete the source LAN, so a return to the client needs a handoff
 /// from r1 and a local delivery at the far end of that link.
 fn connected(mismatch: bool) -> Vec<Input> {

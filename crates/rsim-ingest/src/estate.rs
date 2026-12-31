@@ -4244,7 +4244,9 @@ fn assemble_pass<'a>(
                     .iter()
                     .filter_map(|f| Some((f.name.clone(), f.cost?))),
             );
-            c.default_originate = collected_default(d);
+            let default_lsa = collected_default(d);
+            c.default_originate = default_lsa.map(|(cost, kind, _)| (cost, kind));
+            c.default_originate_tag = default_lsa.and_then(|(_, _, tag)| tag);
         }
     }
     match &plan {
@@ -9771,7 +9773,7 @@ mod layer_tests {
         d.insert(ext("192.0.2.1", "198.51.100.0/24", 40));
         assert_eq!(collected_default(&d), None);
         d.insert(ext("192.0.2.1", "0.0.0.0/0", 50));
-        assert_eq!(collected_default(&d), Some((50, ExternalType::E1)));
+        assert_eq!(collected_default(&d), Some((50, ExternalType::E1, None)));
         let mut with_fa = ext("192.0.2.1", "0.0.0.0/0", 50);
         with_fa.seq = Some(2);
         if let Body::External { forwarding, .. } = &mut with_fa.body {

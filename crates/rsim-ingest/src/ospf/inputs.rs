@@ -319,13 +319,12 @@ pub(crate) fn link_locals(input: &mut RouterInput, observations: &super::DeviceO
     }
 }
 
-/// Project the cost and type of the router's own default separately
-/// from the rest of the LSA. At least one key must always supply that
-/// default. Every possible source of it must agree on both fields and
-/// have no forwarding address.
+/// At least one key must always supply the router's own default.
+/// Every possible source must agree on cost and type and have no
+/// forwarding address. Only redistribution needs agreement on the tag.
 pub(crate) fn collected_default(
     d: &rsim_routing::ospf::Database,
-) -> Option<(u32, rsim_routing::ospf::build::ExternalType)> {
+) -> Option<(u32, rsim_routing::ospf::build::ExternalType, Option<u32>)> {
     use rsim_routing::ospf::{Body, LS_INFINITY, LsaType, build::ExternalType};
     let rid = d.router_id?;
     let alternatives: BTreeMap<_, _> = d.conflicts().collect();
@@ -345,6 +344,7 @@ pub(crate) fn collected_default(
                 metric,
                 metric_type,
                 forwarding,
+                tag,
                 ..
             } = report.body
             else {
@@ -358,11 +358,14 @@ pub(crate) fn collected_default(
             if forwarding.is_some_and(|a| !a.is_unspecified()) {
                 return None;
             }
-            let candidate = (metric, ExternalType::of(metric_type?)?);
-            if known.is_some_and(|other| other != candidate) {
+            let kind = ExternalType::of(metric_type?)?;
+            let (cost, ty, agreed_tag) = known.get_or_insert((metric, kind, tag));
+            if (*cost, *ty) != (metric, kind) {
                 return None;
             }
-            known = Some(candidate);
+            if *agreed_tag != tag {
+                *agreed_tag = None;
+            }
         }
         present |= required;
     }
@@ -484,7 +487,7 @@ mod tests {
             },
             span: rsim_core::SourceSpan::line("r1/ospf", 1),
         };
-        let expected = Some((50, ExternalType::E1));
+        let expected = Some((50, ExternalType::E1, Some(0)));
         for change in [
             "metric",
             "type",
@@ -517,7 +520,7 @@ mod tests {
                 }
                 "tag" => {
                     *tag = Some(7);
-                    expected
+                    Some((50, ExternalType::E1, None))
                 }
                 "unspecified" => {
                     *forwarding = Some("0.0.0.0".parse().unwrap());
