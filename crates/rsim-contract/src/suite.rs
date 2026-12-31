@@ -63,7 +63,8 @@ pub enum SuiteResult {
     Unknown,
 }
 
-/// The result of an assertion: `Pass` if the claim gives the expected
+/// The expectation check before validating the observed policy.
+/// Returns `Pass` if the claim gives the expected
 /// result, `Unknown` if the claim is unknown and another result is
 /// expected, else `Fail`.
 pub fn judge(expect: ClaimResult, result: ClaimResult) -> SuiteResult {
@@ -103,7 +104,8 @@ pub struct AssertionOut {
     /// Detail
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    /// Evidence rows with a result other than confirmed
+    /// Non-confirmed claim rows and any additional policy checks for this query.
+    /// Counts refer to the claimed fact alone.
     pub evidence: Vec<Evidence>,
 }
 

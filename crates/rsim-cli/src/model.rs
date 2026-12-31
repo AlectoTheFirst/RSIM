@@ -699,6 +699,36 @@ pub fn topology_names() -> Vec<&'static str> {
     Vec::new()
 }
 
+pub(crate) fn acl_check(
+    issue: &rsim_ingest::estate::Validation,
+) -> Option<crate::json::AclValidationJson> {
+    use crate::json::{AclValidationJson, FromEngine, SpanJson};
+    let rsim_ingest::estate::EvidenceProblem::Acl {
+        rule,
+        interface,
+        direction,
+        fields,
+        unread,
+    } = &issue.problem
+    else {
+        return None;
+    };
+    Some(AclValidationJson {
+        unlisted_reply: None,
+        device: issue.device.clone(),
+        family: "ipv4".into(),
+        list: issue.object.clone(),
+        rule: *rule,
+        interface: interface.clone(),
+        direction: direction.map(String::from),
+        fields: fields.iter().map(|f| (*f).into()).collect(),
+        unread: *unread,
+        configured: None,
+        observed: None,
+        provenance: issue.spans.iter().map(SpanJson::new).collect(),
+    })
+}
+
 impl Loaded {
     pub(crate) fn collection(&self, device: &str) -> Option<rsim_contract::json::CollectionJson> {
         let owner = self
@@ -708,27 +738,8 @@ impl Loaded {
         let mut health = self.source.as_ref()?.collection(owner)?;
         for issue in self.validation.iter().filter(|v| v.device == device) {
             let state = match &issue.problem {
-                rsim_ingest::estate::EvidenceProblem::Acl {
-                    rule,
-                    interface,
-                    direction,
-                    fields,
-                    unread,
-                } => {
-                    use crate::json::{AclValidationJson, FromEngine, SpanJson};
-                    health.acl_validation.push(AclValidationJson {
-                        device: device.into(),
-                        family: "ipv4".into(),
-                        list: issue.object.clone(),
-                        rule: *rule,
-                        interface: interface.clone(),
-                        direction: direction.map(String::from),
-                        fields: fields.iter().map(|f| (*f).into()).collect(),
-                        unread: *unread,
-                        configured: None,
-                        observed: None,
-                        provenance: issue.spans.iter().map(SpanJson::new).collect(),
-                    });
+                rsim_ingest::estate::EvidenceProblem::Acl { unread, .. } => {
+                    health.acl_validation.extend(acl_check(issue));
                     if *unread { "unread" } else { "conflict" }
                 }
                 rsim_ingest::estate::EvidenceProblem::Stale => "stale",

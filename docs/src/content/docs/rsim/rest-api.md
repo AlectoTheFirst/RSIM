@@ -152,6 +152,8 @@ To read current site assignments, use `rsim.inventory.read` and `rsim.twin.table
 
 Read `config_collected_at` and `failed_sections` in the `devices` table before relying on retained configuration. A fresh section can still be unreadable. The MCP tool `list_devices` marks such sections as `unread`. These records omit collector and parser messages.
 
+In a query, `answer.acl_validation` identifies a disagreement or an unread IPv4 interface policy for the requested packets. A listed reply carries its checks in its own `answer`, alongside its `forward_branch` owner. When a cut omits a return, the top-level check uses `unlisted_reply` to identify the reply record. That index is independent of branch numbering. The full, compact, steps and summary forms use the same checks. Older responses can omit these fields.
+
 Use [masked source lines](/RSIM/rsim/api-reference/operations/getsourcelines/) with `rsim.twin.sources` for trace evidence. [Stored configuration](/RSIM/rsim/api-reference/operations/getconfigtext/) requires `rsim.twin.config` when sign-in is enabled and can include secrets in clear text.
 
 For a rule with missing members, inspect `reason.code`, `reason.detail` and `provenance` on the trace step. A missing group can leave `match_unknown` on only the packets that reach it. An unsupported match option gives `unhandled_stanza`. The detail identifies both causes if they coincide.

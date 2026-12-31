@@ -1004,6 +1004,8 @@ async fn the_observed_first_match_can_refute_a_configured_delivery() {
     use rsim_contract::{
         args::Form,
         claim::{ClaimArgs, ClaimResult},
+        suite::{SuiteFile, SuiteResult},
+        table::Selection,
     };
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
@@ -1101,6 +1103,32 @@ async fn the_observed_first_match_can_refute_a_configured_delivery() {
             assert_eq!(item.interface.as_deref(), Some("GigabitEthernet1"));
             assert_eq!(item.direction.as_deref(), Some("in"));
         }
+        let pinned = rsim_cli::model::load_store_at(data.to_str().unwrap(), original, &[]).unwrap();
+        let coverage = rsim_cli::impact::report("lab", &model, &pinned, &[], None).unwrap();
+        assert_eq!(coverage.acl_validation.is_some(), !field.is_empty());
+        if let Some(checks) = coverage.acl_validation {
+            assert!(checks.before.is_empty());
+            assert_eq!(checks.after[0].fields, [field]);
+            assert!(!coverage.unchanged.devices.iter().any(|d| d == "e1"));
+        }
+        let selection = Selection {
+            filters: [("device".into(), vec!["e1".into()])].into(),
+            columns: Some(vec!["device".into(), "acl_validation".into()]),
+            ..Selection::default()
+        };
+        let page = rsim_cli::tables::show("lab", &model, "devices", &selection).unwrap();
+        let encoded = serde_json::to_string(&collection.acl_validation).unwrap();
+        assert_eq!(page.rows, vec![vec![json!("e1"), json!(&encoded)]]);
+        let (bytes, _) = rsim_cli::tables::export(&model, "devices", "csv", &selection).unwrap();
+        let cell = if field.is_empty() {
+            "[]".into()
+        } else {
+            format!("\"{}\"", encoded.replace('"', "\"\""))
+        };
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!("device,acl_validation\r\ne1,{cell}\r\n")
+        );
         for port in [443, 22] {
             let args = json!({"topology":"lab","source.ip":"198.51.100.4","source.port":40000,"destination.ip":"198.51.100.2","destination.port":port,"network.transport":"tcp","ingress":"e1/GigabitEthernet1"});
             let mut query = args.as_object().unwrap().clone();
@@ -1142,7 +1170,7 @@ async fn the_observed_first_match_can_refute_a_configured_delivery() {
                     topology: "lab".into(),
                     claim: if port == 443 { "reachable" } else { "isolated" }.into(),
                     devices: None,
-                    query: Some(query),
+                    query: Some(query.clone()),
                     min: None,
                 },
             )
@@ -1160,6 +1188,69 @@ async fn the_observed_first_match_can_refute_a_configured_delivery() {
                 claim.evidence.iter().any(|e| e.reason == "acl_conflict"),
                 compared
             );
+            let mut suite: SuiteFile = serde_json::from_value(json!({
+                "rsim_suite":1, "name":"acl-filter",
+                "assertions":[{"name":"inbound","claim":claim.claim,"query":query}]
+            }))
+            .unwrap();
+            let expected = if compared {
+                SuiteResult::Fail
+            } else {
+                SuiteResult::Pass
+            };
+            let run = rsim_cli::suites::run("lab", &model, &suite).unwrap();
+            assert_eq!(run.result, expected);
+            assert_eq!(run.assertions[0].claim_result, claim.result);
+            let report = |candidate, baseline| {
+                rsim_cli::impact::report(
+                    "lab",
+                    candidate,
+                    baseline,
+                    std::slice::from_ref(&suite),
+                    Some(0),
+                )
+                .unwrap()
+            };
+            let impact = report(&model, &pinned);
+            assert_eq!(impact.candidate, Some(expected));
+            assert_eq!(impact.regression, Some(expected));
+            let unchanged = report(&model, &model);
+            assert_eq!(unchanged.regression, Some(expected));
+            let restored = report(&pinned, &model);
+            assert_eq!(restored.candidate, Some(SuiteResult::Pass));
+            assert_eq!(restored.regression, Some(SuiteResult::Pass));
+            if compared {
+                let check = &run.assertions[0].evidence[0];
+                assert_eq!(check.reason, "acl_conflict");
+                assert_eq!(check.expected.as_ref().unwrap()["configured"], "permit");
+                let observed = check.observed.as_ref().unwrap();
+                assert_eq!(observed["observed"], "deny");
+                assert_eq!(observed["rule"], 10);
+                assert_eq!(observed["fields"], json!([field]));
+                for source in ["acls", "config", "acl_bindings"] {
+                    assert!(
+                        check
+                            .provenance
+                            .iter()
+                            .any(|s| s.starts_with(&format!("e1/{source}@")))
+                    );
+                }
+                let candidate = &impact.confirmed.assertions[0];
+                assert_eq!(candidate.validation, run.assertions[0].evidence);
+                assert!(
+                    candidate
+                        .rows
+                        .iter()
+                        .any(|r| r.row.reason == "acl_conflict")
+                );
+                let same = &unchanged.confirmed.assertions[0];
+                assert!(same.rows.is_empty());
+                assert_eq!(same.validation, candidate.validation);
+                assert!(restored.confirmed.assertions[0].validation.is_empty());
+                suite.assertions[0].expect = Some(ClaimResult::Refuted);
+                let explicit = rsim_cli::suites::run("lab", &model, &suite).unwrap();
+                assert_eq!(explicit.result, SuiteResult::Fail);
+            }
         }
     }
     let old = rsim_cli::model::load_store_at(data.to_str().unwrap(), original, &[]).unwrap();

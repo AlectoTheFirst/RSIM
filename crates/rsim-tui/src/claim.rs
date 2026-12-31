@@ -193,12 +193,14 @@ impl App {
                 match serde_json::from_value::<ClaimOut>(value) {
                     Ok(o) => {
                         c.changed = match c.compare.take() {
-                            Some(old) => (0..o.evidence.len())
-                                .filter(|&i| !old.contains(&o.evidence[i]))
+                            Some(old) => o
+                                .rows()
+                                .enumerate()
+                                .filter_map(|(i, e)| (!old.contains(e)).then_some(i))
                                 .collect(),
                             None => Vec::new(),
                         };
-                        c.row = c.row.min(o.evidence.len().saturating_sub(1));
+                        c.row = c.row.min(o.rows().count().saturating_sub(1));
                         let fade = !c.changed.is_empty();
                         self.claim_results.insert(c.claim.clone(), o.result);
                         c.out = Some(o);
@@ -244,7 +246,7 @@ impl App {
             self.screen = Screen::Tables;
             return Vec::new();
         };
-        let n = c.out.as_ref().map_or(0, |o| o.evidence.len());
+        let n = c.out.as_ref().map_or(0, |o| o.rows().count());
         match code {
             KeyCode::Esc => {
                 self.screen = c.back;
@@ -268,7 +270,7 @@ impl App {
 
 /// The panel of the selected evidence row: its values and its source spans.
 fn evidence_panel(c: &ClaimView) -> Option<Panel> {
-    let e = c.out.as_ref()?.evidence.get(c.row)?;
+    let e = c.out.as_ref()?.rows().nth(c.row)?;
     let value = |column: &str, value: Value| Item::Value {
         column: column.to_string(),
         value,

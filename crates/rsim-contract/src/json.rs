@@ -56,6 +56,10 @@ pub struct DeviceJson {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AclValidationJson {
+    /// Index of the reply record when the forward listing ends before
+    /// that reply. Listed replies carry checks inside their own answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted_reply: Option<usize>,
     pub device: String,
     pub family: String,
     pub list: String,

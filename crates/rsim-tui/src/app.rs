@@ -1236,7 +1236,7 @@ impl App {
             }
             Screen::Claim => {
                 if let Some(c) = &mut self.claim {
-                    c.compare = c.out.as_ref().map(|o| o.evidence.clone());
+                    c.compare = c.out.as_ref().map(|o| o.rows().cloned().collect());
                 }
             }
             _ => {}
@@ -2133,7 +2133,7 @@ impl App {
                 }
                 Screen::Claim => {
                     if let Some(c) = &mut self.claim {
-                        let n = c.out.as_ref().map_or(0, |o| o.evidence.len());
+                        let n = c.out.as_ref().map_or(0, |o| o.rows().count());
                         if i < n {
                             c.row = i;
                         }
@@ -2212,7 +2212,7 @@ pub(crate) fn shown_rows(columns: &[String], rows: &[Vec<Value>]) -> Vec<usize> 
         shown.retain(|&i| {
             !matches!(
                 columns[i].as_str(),
-                "collection_state" | "config_collected_at" | "failed_sections"
+                "collection_state" | "config_collected_at" | "failed_sections" | "acl_validation"
             )
         });
     }

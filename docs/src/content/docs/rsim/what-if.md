@@ -185,7 +185,11 @@ A guardrail suite checks a set of requirements. Each assertion names a claim, it
 | `min` | The minimum MTU of `path-mtu` |
 | `expect` | `confirmed`, `refuted` or `unknown`. The default is `confirmed`. |
 
-An assertion passes when the claim matches the expected result. An unexpected `unknown` makes the assertion unknown. Any other mismatch fails.
+An assertion first compares the claim with its expected result. A match passes, an unexpected `unknown` makes the assertion unknown and any other mismatch fails.
+
+For a query, the suite also checks the configured IPv4 interface filters against the collected actions on the packets in each direction. An `acl_conflict` fails the assertion even when the expected claim result matches. An `acl_unverified` blocks a pass until a capture resolves the filter. A difference that leaves the actions unchanged does not block the assertion.
+
+For example, a request can reach its destination while the return filter disagrees. The `reachable` result and its counts still describe forward delivery. The claim lists the return check in `validation`. The suite includes that check in the assertion evidence and fails the gate. Use `stateful-symmetry` to check the return path itself.
 
 A suite fails if any assertion fails. If none fail and at least one assertion is unknown, the result is unknown. Otherwise the suite passes.
 
@@ -219,7 +223,9 @@ The cause `S4` identifies uncertain spanning tree state. If a link loss and a to
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
 
-An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline. Otherwise it returns 3 for an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
+An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline or a conflicting ACL action on any candidate query. An existing conflict also blocks approval. Otherwise the gate returns 3 for an unverified ACL check, an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
+
+An assertion's `validation` lists candidate checks that block approval, including persistent checks with no changed evidence in `rows`. The optional `acl_validation` at report level compares snapshot checks on both sides, even without a suite. Only checks on the actual suite queries affect the gate.
 
 The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 

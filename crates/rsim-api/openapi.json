@@ -42,6 +42,28 @@
         "title": "AccessTier",
         "type": "object"
       },
+      "AclComparison": {
+        "description": "ACL checks for each observation, independent of the packets in any suite.",
+        "properties": {
+          "after": {
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
+          "before": {
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
       "AclValidationJson": {
         "properties": {
           "configured": {
@@ -92,6 +114,15 @@
           },
           "rule": {
             "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unlisted_reply": {
+            "description": "Index of the reply record when the forward listing ends before\nthat reply. Listed replies carry checks inside their own answer.",
+            "format": "uint",
             "minimum": 0,
             "type": [
               "integer",
@@ -485,7 +516,7 @@
         "type": "object"
       },
       "AssertionChange": {
-        "description": "Changed assertion",
+        "description": "Changed assertion or a candidate ACL check that blocks approval",
         "properties": {
           "after": {
             "$ref": "#/components/schemas/SuiteResult",
@@ -524,6 +555,13 @@
           "suite": {
             "description": "Suite name",
             "type": "string"
+          },
+          "validation": {
+            "description": "Candidate ACL checks that block approval, including differences\nalready present on the baseline. The rows above remain a diff.",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -557,7 +595,7 @@
             "type": "string"
           },
           "evidence": {
-            "description": "Evidence rows with a result other than confirmed",
+            "description": "Non-confirmed claim rows and any additional policy checks for this query.\nCounts refer to the claimed fact alone.",
             "items": {
               "$ref": "#/components/schemas/Evidence"
             },
@@ -1769,6 +1807,13 @@
           },
           "twin": {
             "$ref": "#/components/schemas/TwinJson"
+          },
+          "validation": {
+            "description": "Checks of the same query outside the claimed fact, such as a\nreturn filter on a forward reachability claim. Excluded from counts.",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4179,6 +4224,17 @@
       "ImpactOut": {
         "description": "Impact report",
         "properties": {
+          "acl_validation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AclComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Snapshot checks even for reports without suites."
+          },
           "against": {
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
@@ -9813,7 +9869,7 @@
             "type": "string"
           },
           "before": {
-            "description": "State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown",
+            "description": "State of the baseline, including policy disagreement on either leg",
             "type": "string"
           },
           "detail": {

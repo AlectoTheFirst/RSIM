@@ -593,50 +593,72 @@ fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
         .unwrap_or_default()
 }
 
-/// The configured path is still available. Operational agreement requires
-/// the first match of the collected list to admit the same packets.
-fn policy_evidence(a: &Answer, claim: &str, out: &mut Vec<Evidence>) {
-    let mut seen = BTreeSet::new();
-    let mut compare = |answer: &Answer, leg: &str| {
+/// Keep return checks separate from facts about forward delivery.
+/// Each shared reply has one representative record in the evidence.
+fn policy_evidence(
+    a: &Answer,
+    claim: &str,
+    evidence: &mut Vec<Evidence>,
+    validation: &mut Vec<Evidence>,
+) {
+    let mut compare = |answer: &Answer, reply: Option<usize>| {
+        let mut seen = BTreeSet::new();
         answer.visit_steps(|step| {
             let Some(check) = &step.reason.acl else {
                 return;
             };
-            if !seen.insert((
-                leg.to_owned(),
-                step.function.clone(),
-                check.clone(),
-                step.provenance.clone(),
-            )) {
+            if !seen.insert((&step.function, check, &step.provenance)) {
                 return;
             }
+            let leg = reply.map_or_else(|| "request".into(), |i| format!("reply {i}"));
+            let unread = check.observed == "unverified";
+            let relevant = match claim {
+                "stateful-symmetry" => true,
+                "reachable" | "isolated" => reply.is_none(),
+                "no-unknown" => unread,
+                _ => false,
+            };
             let decisive =
-                check.observed == "deny" && (claim == "reachable" || claim == "stateful-symmetry");
-            out.push(Evidence {
+                check.observed == "deny" && matches!(claim, "reachable" | "stateful-symmetry");
+            let row = Evidence {
                 subject: format!("{leg} {} IPv4 ACL {}", step.function, check.list),
-                result: if decisive {
+                result: if decisive || (!relevant && !unread) {
                     ClaimResult::Refuted
                 } else {
                     ClaimResult::Unknown
                 },
                 expected: Some(json!({"configured":check.configured})),
-                observed: Some(json!({"observed":check.observed,"fields":check.fields})),
-                reason: if check.observed == "unverified" {
+                observed: Some(json!({
+                    "device": step.device.as_ref().map(ToString::to_string),
+                    "family": "ipv4", "list": check.list, "rule": check.rule,
+                    "interface": check.interface, "direction": check.direction,
+                    "observed": check.observed, "fields": check.fields,
+                    "reply": reply
+                })),
+                reason: if unread {
                     "acl_unverified"
                 } else {
                     "acl_conflict"
                 }
                 .into(),
-                detail: step.reason.detail.clone(),
+                detail: format!(
+                    "Configured {}. Observed {}. Check {}.",
+                    check.configured,
+                    check.observed,
+                    check.fields.join(", ")
+                ),
                 provenance: spans(&step.provenance),
-            });
+            };
+            if relevant {
+                evidence.push(row);
+            } else {
+                validation.push(row);
+            }
         });
     };
-    compare(a, "request");
-    if claim == "stateful-symmetry" {
-        for (_, reply) in unique_replies(a) {
-            compare(reply, "reply");
-        }
+    compare(a, None);
+    for (i, reply) in unique_replies(a) {
+        compare(reply, Some(i));
     }
 }
 
@@ -705,6 +727,12 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
+    let mut rows = configured_symmetry(a);
+    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
+    rows
+}
+
+fn configured_symmetry(a: &Answer) -> Vec<Evidence> {
     use rsim_engine::ReturnTarget;
     const WRONG_RETURN: &str = "The reply did not return to the sender on the original connection.";
     if let Some(row) = evidence_limit(a) {
@@ -927,6 +955,8 @@ pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
     let reason = match state {
         Some("reply fails") => "reply_fails",
         Some("asymmetric") => "asymmetric",
+        Some("policy disagreement") => "acl_conflict",
+        Some("unknown") if rows.iter().any(|e| e.reason == "acl_unverified") => "acl_unverified",
         Some("unknown") => "unknown",
         _ => return String::new(),
     };
@@ -946,7 +976,9 @@ fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
         "reply fails"
     } else if has("asymmetric") {
         "asymmetric"
-    } else if has("unknown") {
+    } else if has("acl_conflict") {
+        "policy disagreement"
+    } else if has("unknown") || has("acl_unverified") {
         "unknown"
     } else if rows.iter().all(|e| e.reason == "tcp_reset") {
         "no reply expected"
@@ -1625,6 +1657,7 @@ pub fn out(
         counts,
         detail,
         evidence,
+        validation: Vec::new(),
     }
 }
 
@@ -1765,19 +1798,22 @@ fn evaluate_scope<'a>(
         }
         _ => {}
     }
+    let mut validation = Vec::new();
     if let Some(a) = answer
-        && matches!(def.name, "reachable" | "isolated" | "stateful-symmetry")
+        && def.name != "stateful-symmetry"
     {
-        policy_evidence(a, def.name, &mut evidence);
+        policy_evidence(a, def.name, &mut evidence, &mut validation);
     }
-    Ok(out(
+    let mut claim = out(
         topology,
         t.identity.clone(),
         def.name,
         scope,
         evidence,
         detail,
-    ))
+    );
+    claim.validation = validation;
+    Ok(claim)
 }
 
 #[cfg(test)]

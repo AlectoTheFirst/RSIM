@@ -966,6 +966,12 @@ fn impact_text(o: &ImpactOut) -> String {
                 "  assertion {} {}: {:?}, before {:?}\n",
                 a.suite, a.assertion, a.after, a.before
             ));
+            for check in &a.validation {
+                t.push_str(&format!(
+                    "    {} {} {}\n",
+                    check.subject, check.reason, check.detail
+                ));
+            }
         }
     };
     let symmetry = |t: &mut String, list: &[SymmetryChange]| {
@@ -980,6 +986,18 @@ fn impact_text(o: &ImpactOut) -> String {
         "impact of {} against {}\nconfirmed\n",
         o.twin.id, o.against.id
     );
+    if let Some(checks) = &o.acl_validation {
+        for (side, list) in [("before", &checks.before), ("after", &checks.after)] {
+            for c in list {
+                t.push_str(&format!(
+                    "  {side} {} IPv4 ACL {}. Check {}.\n",
+                    c.device,
+                    c.list,
+                    c.fields.join(", ")
+                ));
+            }
+        }
+    }
     let c = &o.confirmed;
     routes(&mut t, &c.routes, c.routes_total);
     sessions(&mut t, &c.sessions);
@@ -1664,6 +1682,12 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
                 e.subject,
                 e.reason,
                 e.detail
+            ));
+        }
+        for e in &o.validation {
+            t.push_str(&format!(
+                "validation {}  {} {}\n",
+                e.subject, e.reason, e.detail
             ));
         }
         t

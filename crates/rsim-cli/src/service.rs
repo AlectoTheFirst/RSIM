@@ -3,8 +3,8 @@
 use crate::error::{ErrorCode, QueryError};
 use crate::{QueryInput, SetInput, model::Loaded};
 use rsim_contract::json::{
-    AnswerJson, CompactTraceOut, FullResult, PathAnswerOut, QueryJson, SetAnswerOut, StepOut,
-    VERSION,
+    AclValidationJson, AnswerJson, CompactTraceOut, FullResult, PathAnswerOut, QueryJson,
+    SetAnswerOut, StepOut, VERSION,
 };
 use rsim_contract::twin::TwinJson;
 use rsim_engine::{Answer, Executor, Twin};
@@ -88,14 +88,19 @@ pub fn path_output(
     ))
 }
 
-fn path_notes(
-    input: &QueryInput,
-    checks: &[rsim_contract::json::AclValidationJson],
-) -> Vec<String> {
-    let mut notes = input.notes();
-    for check in checks {
+fn acl_notes<'a>(
+    notes: &mut Vec<String>,
+    checks: &[AclValidationJson],
+    replies: impl Iterator<Item = (usize, &'a [AclValidationJson])>,
+) {
+    let mut add = |check: &AclValidationJson, branch: Option<usize>| {
+        let leg = match (branch, check.unlisted_reply) {
+            (Some(i), _) => format!(" Reply of branch {i}."),
+            (_, Some(i)) => format!(" Unlisted reply {i}."),
+            _ => String::new(),
+        };
         notes.push(format!(
-            "IPv4 ACL {} on {} {} {}. Configured {}. Observed {}. Check {}.",
+            "IPv4 ACL {} on {} {} {}.{leg} Configured {}. Observed {}. Check {}.",
             check.list,
             check.device,
             check.interface.as_deref().unwrap_or_default(),
@@ -104,7 +109,28 @@ fn path_notes(
             check.observed.as_deref().unwrap_or_default(),
             check.fields.join(", ")
         ));
+    };
+    for check in checks {
+        add(check, None);
     }
+    for (branch, checks) in replies {
+        for check in checks {
+            add(check, Some(branch));
+        }
+    }
+}
+
+pub(crate) fn answer_notes(mut notes: Vec<String>, answer: &AnswerJson) -> Vec<String> {
+    acl_notes(
+        &mut notes,
+        &answer.acl_validation,
+        answer.replies.iter().filter_map(|r| {
+            Some((
+                r.forward_branch,
+                r.answer.as_ref()?.acl_validation.as_slice(),
+            ))
+        }),
+    );
     notes
 }
 
@@ -115,7 +141,7 @@ fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswe
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        notes: path_notes(input, &answer.acl_validation),
+        notes: answer_notes(input.notes(), &answer),
         answer,
     }
 }
@@ -129,6 +155,17 @@ pub fn path_brief(
 ) -> Result<rsim_contract::json::PathBriefOut, QueryError> {
     let answer = run(input, twin)?;
     let answer = crate::json::try_brief_json(&answer, form)?;
+    let mut notes = input.notes();
+    acl_notes(
+        &mut notes,
+        &answer.acl_validation,
+        answer.replies.iter().filter_map(|r| {
+            Some((
+                r.forward_branch,
+                r.answer.as_ref()?.acl_validation.as_slice(),
+            ))
+        }),
+    );
     Ok(rsim_contract::json::PathBriefOut {
         rsim_json: VERSION,
         kind: "path_brief".into(),
@@ -136,7 +173,7 @@ pub fn path_brief(
         twin: twin.identity.clone(),
         form,
         query: input.echo(),
-        notes: path_notes(input, &answer.acl_validation),
+        notes,
         answer,
     })
 }

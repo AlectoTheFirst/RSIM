@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult};
+use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult, Evidence};
 use rsim_contract::scenario::is_scenario_name;
 use rsim_contract::suite::{
-    self, AssertionOut, SUITE_VERSION, SuiteBrief, SuiteFile, SuiteOut, SuitesOut,
+    self, AssertionOut, SUITE_VERSION, SuiteBrief, SuiteFile, SuiteOut, SuiteResult, SuitesOut,
 };
 
 use crate::commands::Loaded;
@@ -303,6 +303,27 @@ pub fn claims(topology: &str, t: &Loaded, s: &SuiteFile) -> Result<Vec<ClaimOut>
     Ok(out)
 }
 
+/// A query can give the expected result while its actual interface
+/// filter would take the opposite action. This blocks unattended approval
+/// even for an assertion that explicitly expects a refutation.
+pub(crate) fn policy_gate(e: &Evidence) -> Option<SuiteResult> {
+    match e.reason.as_str() {
+        "acl_conflict" => Some(SuiteResult::Fail),
+        "acl_unverified" => Some(SuiteResult::Unknown),
+        _ => None,
+    }
+}
+
+pub(crate) fn checks(c: &ClaimOut) -> impl Iterator<Item = &Evidence> {
+    c.rows().filter(|e| policy_gate(e).is_some())
+}
+
+pub(crate) fn judge(expect: ClaimResult, c: &ClaimOut) -> SuiteResult {
+    suite::combine(
+        std::iter::once(suite::judge(expect, c.result)).chain(c.rows().filter_map(policy_gate)),
+    )
+}
+
 /// The result of a suite from the claims of its assertions.
 pub fn out(topology: &str, t: &Loaded, s: &SuiteFile, claims: Vec<ClaimOut>) -> SuiteOut {
     let assertions: Vec<AssertionOut> = s
@@ -312,15 +333,16 @@ pub fn out(topology: &str, t: &Loaded, s: &SuiteFile, claims: Vec<ClaimOut>) -> 
         .map(|(a, c)| AssertionOut {
             name: a.name.clone(),
             claim: a.claim.clone(),
+            result: judge(a.expected(), &c),
             scope: c.scope,
             expect: a.expected(),
             claim_result: c.result,
-            result: suite::judge(a.expected(), c.result),
             counts: c.counts,
             detail: c.detail,
             evidence: c
                 .evidence
                 .into_iter()
+                .chain(c.validation)
                 .filter(|e| e.result != ClaimResult::Confirmed)
                 .collect(),
         })
@@ -369,6 +391,153 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_reply_filter_blocks_approval_without_refuting_forward_delivery() {
+        use rsim_contract::args::Form;
+        use rsim_core::{FunctionId, MatchFields, ObjectId, PortCond, RulePredicate, SourceSpan};
+        use rsim_engine::Endpoint;
+        use rsim_functions::{AclMatch, InterfaceAcl, Meta, Rule, RuleAction, policy::ObservedAcl};
+
+        // An ordinary request and its return traverse the same stateless
+        // ACL. Only the return is destined to TCP port 40000.
+        let model = |action: Option<RuleAction>| {
+            let mut builder = rsim_topologies::fan_stages(1, 1);
+            builder.endpoint(Endpoint {
+                id: "host".into(),
+                addresses: vec![
+                    "192.0.2.1".parse().unwrap(),
+                    "198.51.100.1".parse().unwrap(),
+                ],
+            });
+            builder.replace(|f| {
+                let id = f.id().as_str();
+                if id != "p0-0" {
+                    return None;
+                }
+                let all = RulePredicate::exact(MatchFields::any());
+                let replies = RulePredicate::exact(MatchFields {
+                    dst_port: PortCond::In(vec![(40000, 40000)]),
+                    ..MatchFields::any()
+                });
+                let config = Rule::new("10", all.clone(), RuleAction::Permit)
+                    .with_span(SourceSpan::line("r1/config", 17));
+                let span = SourceSpan::line("r1/acls", 4);
+                let rule = match action {
+                    Some(a) => Rule::new("10", replies, a).with_span(span.clone()),
+                    None => Rule::unhandled_within("10", replies, span.clone()),
+                };
+                Some(Arc::new(InterfaceAcl {
+                    filter: AclMatch {
+                        meta: Meta::new(id, "r1", &rsim_topologies::generic_router()),
+                        acl: ObjectId::new(id),
+                        rules: vec![config],
+                        default: RuleAction::Deny,
+                        next: FunctionId::new("s1"),
+                        skips_local: false,
+                    },
+                    dependencies: Vec::new(),
+                    filter_local: None,
+                    observed: Some(Arc::new(ObservedAcl {
+                        rule: Some(10),
+                        name: "RETURN".into(),
+                        interface: "eth0".into(),
+                        direction: "in".into(),
+                        rules: vec![rule],
+                        default: RuleAction::Permit,
+                        family: all,
+                        fields: vec!["destination port"],
+                        spans: vec![span],
+                    })),
+                }))
+            });
+            let mut t = crate::model::load("leaf-spine").unwrap();
+            t.twin = builder.build().unwrap();
+            t
+        };
+        let fields = json!({
+            "ingress": "r1/eth0", "source.ip":"192.0.2.1", "destination.ip":"198.51.100.1",
+            "source.port":40000, "destination.port":443, "network.transport":"tcp"
+        });
+        let suite: SuiteFile = serde_json::from_value(json!({
+            "rsim_suite": 1, "name": "return",
+            "assertions":[{"name":"request","claim":"reachable","query":fields}]
+        }))
+        .unwrap();
+        let (_, input) = query("lab", fields.as_object().unwrap()).unwrap();
+        let healthy = model(Some(RuleAction::Permit));
+        for (observed, expected) in [
+            (Some(RuleAction::Deny), SuiteResult::Fail),
+            (None, SuiteResult::Unknown),
+            (Some(RuleAction::Permit), SuiteResult::Pass),
+        ] {
+            let t = model(observed);
+            let full = crate::service::path(&input, &t).unwrap();
+            assert!(full.answer.acl_validation.is_empty());
+            let reply = full.answer.replies[0].answer.as_ref().unwrap();
+            assert_eq!(reply.branches[0].verdict.kind, "deliver");
+            let conflict = expected != SuiteResult::Pass;
+            assert_eq!(reply.acl_validation.len(), usize::from(conflict));
+            assert_eq!(
+                full.notes.iter().any(|n| n.contains("Reply of branch 0.")),
+                conflict
+            );
+            for form in [Form::Steps, Form::Summary] {
+                let brief = crate::service::path_brief(&input, &t, form).unwrap();
+                assert_eq!(brief.notes, full.notes);
+                assert_eq!(
+                    brief.answer.replies[0]
+                        .answer
+                        .as_ref()
+                        .unwrap()
+                        .acl_validation
+                        .len(),
+                    reply.acl_validation.len()
+                );
+            }
+            let mut set_args = fields.clone();
+            set_args["topology"] = json!("lab");
+            set_args["unstated"] = json!("defaults");
+            set_args["source.port"] = json!("40000");
+            set_args["destination.port"] = json!("443");
+            let set = crate::args::set_query(set_args.as_object().unwrap(), &[]).unwrap();
+            let rendered = crate::text::set(&crate::service::set(&set, &t).unwrap());
+            assert_eq!(rendered.contains("Reply of branch 0."), conflict);
+
+            let checked = run("lab", &t, &suite).unwrap();
+            assert_eq!(checked.assertions[0].claim_result, ClaimResult::Confirmed);
+            assert_eq!(checked.result, expected);
+            if conflict {
+                let row = &checked.assertions[0].evidence[0];
+                assert_eq!(row.observed.as_ref().unwrap()["reply"], 0);
+                assert!(row.provenance.iter().any(|s| s == "r1/config:17-17"));
+                assert!(row.provenance.iter().any(|s| s == "r1/acls:4-4"));
+            }
+            let report =
+                crate::impact::report("lab", &t, &healthy, std::slice::from_ref(&suite), None)
+                    .unwrap();
+            assert_eq!(report.candidate, Some(expected));
+            assert_eq!(report.regression, Some(expected));
+            let mut symmetric = suite.clone();
+            symmetric.assertions[0].claim = "stateful-symmetry".into();
+            let symmetry = run("lab", &t, &symmetric).unwrap();
+            assert_eq!(symmetry.result, expected);
+            if observed.is_none() {
+                symmetric.assertions[0].expect = Some(ClaimResult::Unknown);
+                assert_eq!(
+                    run("lab", &t, &symmetric).unwrap().result,
+                    SuiteResult::Unknown
+                );
+            }
+            let mut forward = suite.clone();
+            forward.assertions[0]
+                .query
+                .as_mut()
+                .unwrap()
+                .insert("reply".into(), json!(false));
+            assert_eq!(run("lab", &t, &forward).unwrap().result, SuiteResult::Pass);
+        }
     }
 
     #[test]

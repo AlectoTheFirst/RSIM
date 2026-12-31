@@ -113,6 +113,9 @@ pub fn set(p: &SetAnswerOut) -> String {
         p.query.source_ip.as_deref().unwrap_or("all"),
         p.query.destination_ip.as_deref().unwrap_or("all")
     );
+    for note in crate::service::answer_notes(Vec::new(), &p.answer) {
+        let _ = writeln!(s, "note: {note}");
+    }
     answer(&mut s, &p.answer, "");
     replies(&mut s, &p.answer);
     s

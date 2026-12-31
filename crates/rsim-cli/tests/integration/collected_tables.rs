@@ -796,3 +796,60 @@ fn mtu_uses_the_cable_end_selected_before_ingress_handoffs() {
         }
     }
 }
+
+#[test]
+fn the_device_parquet_export_preserves_masked_acl_checks() {
+    use arrow_array::cast::AsArray;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use rsim_core::SourceSpan;
+    use rsim_ingest::estate::{EvidenceProblem, Validation};
+
+    let (_root, dir) = fixture_store::temporary();
+    let mut t = commands::load(&format!("store:{}", dir.display())).unwrap();
+    // Insert at the boundary under test. Scheduled acquisition is exercised
+    // by the collector's IOS XE integration test.
+    let item = Validation {
+        device: "r1".into(),
+        section: "acls",
+        object: "RETURN".into(),
+        problem: EvidenceProblem::Acl {
+            rule: Some(30),
+            interface: Some("eth0".into()),
+            direction: Some("out"),
+            fields: vec!["action", "source"],
+            unread: false,
+        },
+        spans: vec![
+            SourceSpan::line("r1/config", 8),
+            SourceSpan::line("r1/acls", 4),
+        ],
+    };
+    assert!(t.validation.insert(item.clone()));
+    assert!(!t.validation.insert(item));
+    let selection = Selection {
+        columns: Some(vec!["device".into(), "acl_validation".into()]),
+        filters: [("device".into(), vec!["r1".into()])].into(),
+        ..Selection::default()
+    };
+    let (bytes, _) = rsim_cli::tables::export(&t, "devices", "parquet", &selection).unwrap();
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    assert!(reader.next().is_none());
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_string::<i32>().value(0), "r1");
+    let checks: Vec<rsim_contract::json::AclValidationJson> =
+        serde_json::from_str(batch.column(1).as_string::<i32>().value(0)).unwrap();
+    let [c] = checks.as_slice() else {
+        panic!("unexpected ACL checks {checks:?}")
+    };
+    assert_eq!(c.rule, Some(30));
+    assert_eq!(c.list, "RETURN");
+    assert_eq!(c.fields, ["action", "source"]);
+    assert_eq!(c.direction.as_deref(), Some("out"));
+    assert!(c.observed.is_none() && c.configured.is_none());
+    assert_eq!(c.provenance[0].file, "r1/config");
+    assert_eq!(c.provenance[1].file, "r1/acls");
+}

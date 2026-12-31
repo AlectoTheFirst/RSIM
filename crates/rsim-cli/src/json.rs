@@ -154,7 +154,7 @@ pub(crate) fn compact_answer(a: &Answer) -> Render<(AnswerJson, TraceDictionary)
 
 /// Visit shared edges once. The same comparison may appear on several
 /// branches, including branches outside the displayed path list.
-pub(crate) fn acl_validation(answer: &Answer) -> Vec<AclValidationJson> {
+fn acl_validation(answer: &Answer, reply: Option<usize>) -> Vec<AclValidationJson> {
     let mut found = std::collections::BTreeMap::new();
     answer.visit_steps(|s| {
         let Some(check) = &s.reason.acl else {
@@ -162,6 +162,7 @@ pub(crate) fn acl_validation(answer: &Answer) -> Vec<AclValidationJson> {
         };
         let key = (&s.function, check, &s.provenance);
         found.entry(key).or_insert_with(|| AclValidationJson {
+            unlisted_reply: reply,
             device: s
                 .device
                 .as_ref()
@@ -182,6 +183,39 @@ pub(crate) fn acl_validation(answer: &Answer) -> Vec<AclValidationJson> {
     found.into_values().collect()
 }
 
+/// A cut in the forward list also removes the associated nested replies.
+/// Keep checks from distinct reply answers which would otherwise disappear.
+fn acl_checks(
+    a: &Answer,
+    listed: &[BranchView<'_>],
+    total: Option<usize>,
+) -> Vec<AclValidationJson> {
+    let mut checks = acl_validation(a, None);
+    if total == Some(listed.len()) || a.replies.is_empty() {
+        return checks;
+    }
+    let owners: std::collections::BTreeSet<_> = listed
+        .iter()
+        .filter_map(|b| b.end.map(|end| (b.run, end)))
+        .collect();
+    let mut seen: std::collections::BTreeSet<_> = a
+        .replies
+        .iter()
+        .filter_map(|r| match &r.result {
+            ReplyResult::Ran(reply) if owners.contains(&(r.run, r.end)) => Some(Arc::as_ptr(reply)),
+            _ => None,
+        })
+        .collect();
+    for (i, record) in a.replies.iter().enumerate() {
+        if let ReplyResult::Ran(reply) = &record.result
+            && seen.insert(Arc::as_ptr(reply))
+        {
+            checks.extend(acl_validation(reply, Some(i)));
+        }
+    }
+    checks
+}
+
 /// The JSON of an answer. A top answer lists [`LISTED_BRANCHES`] branches,
 /// and a reply answer lists at most `left` branches and takes them from
 /// `left`. The replies of an answer take their branches from `left`.
@@ -189,7 +223,7 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
     let listed = listed_branches(a, left, top);
     let total = a.checked_branch_count();
     Ok(AnswerJson {
-        acl_validation: acl_validation(a),
+        acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -920,7 +954,7 @@ fn brief_answer_json(
     let listed = listed_branches(a, left, top);
     let total = a.checked_branch_count();
     Ok(AnswerBriefJson {
-        acl_validation: acl_validation(a),
+        acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -1024,6 +1058,55 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_cut_keeps_evidence_from_an_unlisted_return_once() {
+        use rsim_engine::{Executor, Query, RunBody};
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let packet = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 443);
+        let q = Query::path(&twin, &packet).with_ingress("r1", "eth0");
+        let mut a = Executor::new(&twin).run(&q).unwrap();
+        let ReplyResult::Ran(reply) = &mut a.replies[0].result else {
+            panic!("reply did not run");
+        };
+        let RunBody::Walked(nodes) = &mut Arc::make_mut(reply).runs[0].body else {
+            panic!("missing reply path");
+        };
+        nodes[0].edges[0].step.reason.acl = Some(Box::new(rsim_core::AclDecision {
+            list: "RETURN".into(),
+            rule: Some(20),
+            interface: "eth0".into(),
+            direction: "in".into(),
+            configured: "permit",
+            observed: "deny",
+            fields: vec!["action"],
+        }));
+        let visible = try_answer_json(&a).unwrap();
+        assert!(visible.acl_validation.is_empty());
+        assert_eq!(
+            visible.replies[0]
+                .answer
+                .as_ref()
+                .unwrap()
+                .acl_validation
+                .len(),
+            1
+        );
+        let mut left = 0;
+        let cut = brief_answer_json(
+            &a,
+            rsim_contract::args::Form::Summary,
+            &mut left,
+            false,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert!(cut.replies.is_empty());
+        assert_eq!(cut.branches_cut.unwrap().total, 1);
+        assert_eq!(cut.acl_validation.len(), 1);
+        assert_eq!(cut.acl_validation[0].unlisted_reply, Some(0));
+        assert_eq!(cut.acl_validation[0].observed.as_deref(), Some("deny"));
     }
 
     #[test]

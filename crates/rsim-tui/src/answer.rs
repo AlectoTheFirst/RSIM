@@ -388,9 +388,14 @@ fn full_path(b: &BranchJson) -> Path {
     }
 }
 
-fn acl_warning(check: &rsim_contract::json::AclValidationJson) -> String {
+fn acl_warning(check: &rsim_contract::json::AclValidationJson, branch: Option<usize>) -> String {
+    let leg = match (branch, check.unlisted_reply) {
+        (Some(i), _) => format!("Reply of branch {i}. "),
+        (_, Some(i)) => format!("Unlisted reply {i}. "),
+        _ => String::new(),
+    };
     format!(
-        "ACL {} configured {}, observed {}",
+        "{leg}ACL {} configured {}, observed {}",
         check.list,
         check.configured.as_deref().unwrap_or("unverified"),
         check.observed.as_deref().unwrap_or("unverified")
@@ -419,12 +424,15 @@ impl Answer {
             acl_warning: a
                 .acl_validation
                 .first()
+                .map(|c| acl_warning(c, None))
                 .or_else(|| {
-                    a.replies
-                        .iter()
-                        .find_map(|r| r.answer.as_ref()?.acl_validation.first())
-                })
-                .map(acl_warning),
+                    a.replies.iter().find_map(|r| {
+                        Some(acl_warning(
+                            r.answer.as_ref()?.acl_validation.first()?,
+                            Some(r.forward_branch),
+                        ))
+                    })
+                }),
             groups: forwarding_groups(
                 &a.forwarding_groups,
                 a.branches.iter().map(|b| b.index),
@@ -491,12 +499,15 @@ impl Answer {
             acl_warning: a
                 .acl_validation
                 .first()
+                .map(|c| acl_warning(c, None))
                 .or_else(|| {
-                    a.replies
-                        .iter()
-                        .find_map(|r| r.answer.as_ref()?.acl_validation.first())
-                })
-                .map(acl_warning),
+                    a.replies.iter().find_map(|r| {
+                        Some(acl_warning(
+                            r.answer.as_ref()?.acl_validation.first()?,
+                            Some(r.forward_branch),
+                        ))
+                    })
+                }),
             groups: forwarding_groups(
                 &a.forwarding_groups,
                 a.branches.iter().map(|b| b.index),

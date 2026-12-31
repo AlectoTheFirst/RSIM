@@ -1098,6 +1098,13 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-label">unchanged devices</span>
                     </button>
                   </div>
+                  {(["before", "after"] as const).map((side) =>
+                    impact?.acl_validation?.[side].map((check) => (
+                      <div class="t-value">
+                        {side} {check.device} IPv4 ACL {check.list} {check.interface} {check.direction}. Check {check.fields.join(", ")}.
+                      </div>
+                    )),
+                  )}
                   {impact?.forwarding?.map((flow) => (
                     <div class="t-value">
                       {flow.suite} / {flow.assertion} {flow.changes?.map((c) => c.replaceAll("_", " ")).join(", ") ?? "incomplete comparison of forwarding causes"}
@@ -1449,7 +1456,9 @@ function ConfirmedTable(props: {
                   <td>
                     <Pill tone={suiteTone(a.after)}>{a.after}</Pill>
                   </td>
-                  <td class="t-index muted">{a.rows.length}</td>
+                  <td class="t-index muted">
+                    {a.rows.length}{a.validation?.length ? " changed, " + a.validation.length + " ACL checks" : ""}
+                  </td>
                 </tr>
               );
             })}
@@ -1769,6 +1778,12 @@ function DetailPanel(props: {
             <span class="t-label">after</span>
             <Pill tone={suiteTone(a.after)}>{a.after}</Pill>
           </div>
+          {a.validation?.map((check) => (
+            <div class="whatif-diff-block">
+              <div>{check.subject} {check.detail}</div>
+              <div class="t-value muted">{check.provenance.join(", ")}</div>
+            </div>
+          ))}
           {a.rows.length > 0 ? (
             <div class="whatif-section">
               <span class="t-label">Changed evidence ({a.rows.length})</span>

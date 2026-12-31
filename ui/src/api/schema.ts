@@ -1784,6 +1784,11 @@ export interface components {
             name: string;
             scopes: string[];
         };
+        /** @description ACL checks for each observation, independent of the packets in any suite. */
+        AclComparison: {
+            after: components["schemas"]["AclValidationJson"][];
+            before: components["schemas"]["AclValidationJson"][];
+        };
         AclValidationJson: {
             /** @description The local policy actions for this query. Snapshot checks have no packet. */
             configured?: string | null;
@@ -1797,6 +1802,12 @@ export interface components {
             provenance: components["schemas"]["SpanJson"][];
             /** Format: uint64 */
             rule?: number | null;
+            /**
+             * Format: uint
+             * @description Index of the reply record when the forward listing ends before
+             *     that reply. Listed replies carry checks inside their own answer.
+             */
+            unlisted_reply?: number | null;
             unread: boolean;
         };
         /**
@@ -1905,7 +1916,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
-        /** @description Changed assertion */
+        /** @description Changed assertion or a candidate ACL check that blocks approval */
         AssertionChange: {
             /** @description Result of the twin */
             after: components["schemas"]["SuiteResult"];
@@ -1924,6 +1935,11 @@ export interface components {
             rows: components["schemas"]["EvidenceChange"][];
             /** @description Suite name */
             suite: string;
+            /**
+             * @description Candidate ACL checks that block approval, including differences
+             *     already present on the baseline. The rows above remain a diff.
+             */
+            validation?: components["schemas"]["Evidence"][];
         };
         /** @description Assertion result */
         AssertionOut: {
@@ -1933,7 +1949,10 @@ export interface components {
             counts: components["schemas"]["Counts"];
             /** @description Detail */
             detail?: string;
-            /** @description Evidence rows with a result other than confirmed */
+            /**
+             * @description Non-confirmed claim rows and any additional policy checks for this query.
+             *     Counts refer to the claimed fact alone.
+             */
             evidence: components["schemas"]["Evidence"][];
             /** @description Expected result */
             expect: components["schemas"]["ClaimResult"];
@@ -2307,6 +2326,11 @@ export interface components {
             scope: string;
             topology: string;
             twin: components["schemas"]["TwinJson"];
+            /**
+             * @description Checks of the same query outside the claimed fact, such as a
+             *     return filter on a forward reachability claim. Excluded from counts.
+             */
+            validation?: components["schemas"]["Evidence"][];
         };
         /**
          * @description Claim result
@@ -3073,6 +3097,8 @@ export interface components {
          * @description Impact report
          */
         ImpactOut: {
+            /** @description Snapshot checks even for reports without suites. */
+            acl_validation?: components["schemas"]["AclComparison"] | null;
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
             /** @description Result of all assertions on the candidate */
@@ -4784,7 +4810,7 @@ export interface components {
             after: string;
             /** @description First assertion with the query of the flow */
             assertion: string;
-            /** @description State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown */
+            /** @description State of the baseline, including policy disagreement on either leg */
             before: string;
             detail: string;
             /** @description True for a symmetric flow whose reply fails or is asymmetric in the twin */

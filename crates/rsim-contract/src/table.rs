@@ -179,6 +179,12 @@ pub const TABLES: &[TableDef] = &[
                 "section",
                 "Failed sections",
             ),
+            col(
+                "acl_validation",
+                ColumnType::Text,
+                "json",
+                "IPv4 ACL checks as a JSON array",
+            ),
         ],
         verbs: BASE_VERBS,
         needs: "the twin and a store snapshot for the facts",

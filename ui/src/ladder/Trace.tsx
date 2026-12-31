@@ -39,6 +39,7 @@ import {
 import {
   type PathItem,
   type Strip,
+  aclChecks,
   collapseFloodAnswer,
   forwardPaths,
   pathIndex,
@@ -671,12 +672,9 @@ export function TraceView(props: {
 
   const boundary = answer && exitNotice(answer);
   const messages = out ? answerNotes(out) : [];
-  const aclChecks = [
-    ...(answer?.acl_validation ?? []),
-    ...(answer?.replies.flatMap((r) => r.answer?.acl_validation ?? []) ?? []),
-  ];
+  const checks = answer ? aclChecks(answer) : [];
   const notes = messages.filter((n) => noteLabel(n) !== "defaults"
-    && !(aclChecks.length && n.startsWith("IPv4 ACL ")));
+    && !(checks.length && n.startsWith("IPv4 ACL ")));
   const applied = messages.find((n) => noteLabel(n) === "defaults");
   const fwdItem = fwd ? fwdAll[pathIndex(fwdAll, fwd)] : undefined;
 
@@ -706,10 +704,10 @@ export function TraceView(props: {
         <div class="outcome-line"><Pill tone="unknown">Partial reply paths</Pill></div>
       ) : null}
       {boundary ? <div class="outcome-line muted">{boundary}</div> : null}
-      {aclChecks.map((c) => (
+      {checks.map(({ check: c, leg }) => (
         <div class="outcome-line">
-          <Pill tone="unknown">IPv4 ACL {c.list}</Pill>
-          {c.device} {c.interface} {c.direction}. Configured {c.configured}. Observed {c.observed}. Check {c.fields.join(", ")}.
+          <Pill tone={c.unread ? "unknown" : "drop"}>IPv4 ACL {c.list}</Pill>
+          {leg}. {c.device} {c.interface} {c.direction}. Configured {c.configured}. Observed {c.observed}. Check {c.fields.join(", ")}.
         </div>
       ))}
       {notes.length || noIngress(answer) ? (

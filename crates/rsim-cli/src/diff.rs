@@ -123,10 +123,16 @@ pub fn evidence(before: &[Evidence], after: &[Evidence]) -> Vec<EvidenceChange> 
     out
 }
 
+pub(crate) fn claim_rows(before: &ClaimOut, after: &ClaimOut) -> Vec<EvidenceChange> {
+    let mut rows = evidence(&before.evidence, &after.evidence);
+    rows.extend(evidence(&before.validation, &after.validation));
+    rows
+}
+
 /// The difference of a claim from `before`, the answer on the twin
 /// `against`, to `after`.
 pub fn claim(before: &ClaimOut, after: ClaimOut) -> ClaimDiffOut {
-    let rows = evidence(&before.evidence, &after.evidence);
+    let rows = claim_rows(before, &after);
     ClaimDiffOut {
         rsim_json: VERSION,
         kind: "claim_diff".into(),

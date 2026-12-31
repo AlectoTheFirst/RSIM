@@ -38,7 +38,7 @@ Keep the [claim scope](../../../crates/rsim-tui/src/claim.rs) explicit. Path fla
 
 Validate table columns against the catalog and preserve filter order. Use column semantics for navigation. A [search group](../../../crates/rsim-tui/src/search.rs) opens its first filter. A row opens the table with its scalar, non-null key values as filters. Return to the search when the table closes.
 
-In the [table and row panel](../../../crates/rsim-tui/src/view.rs), show the reason for a null value beside the hatch or use `not available` if the reason is missing. Hide a reason column when its value column is present. Use `shown_rows` for tables, row panels and search. On a nonempty page with both `store_device` and `collection_state`, check whether every state is null or missing. Only then omit `collection_state`, `config_collected_at` and `failed_sections`.
+In the [table and row panel](../../../crates/rsim-tui/src/view.rs), show the reason for a null value beside the hatch or use `not available` if the reason is missing. Hide a reason column when its value column is present. Use `shown_rows` for tables, row panels and search. On a nonempty page with both `store_device` and `collection_state`, check whether every state is null or missing. Only then omit `collection_state`, `config_collected_at`, `failed_sections` and `acl_validation`.
 
 ## Topology
 

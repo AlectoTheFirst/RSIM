@@ -246,6 +246,12 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                     .flat_map(|c| c.failed_sections.iter().map(|s| &s.section))
                     .collect();
                 row.push(json!(failed));
+                let checks = collection
+                    .as_ref()
+                    .map_or(&[][..], |c| c.acl_validation.as_slice());
+                row.push(Value::String(
+                    serde_json::to_string(checks).expect("ACL checks serialize"),
+                ));
                 b.push_values(&row);
             }
         }
