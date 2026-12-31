@@ -147,6 +147,8 @@ pub struct Config {
     /// The IPv4 access lists, named and numbered. An entry of a standard
     /// list is an entry of the protocol `ip` with any destination.
     pub acls: BTreeMap<String, Acl>,
+    pub standard_acls: BTreeSet<String>,
+    pub address_groups: BTreeMap<String, Vec<AddrSpec>>,
     /// The IPv6 access lists by name.
     pub acls6: BTreeMap<String, Acl>,
     /// Global output ACL switches for local IPv4 and IPv6 packets.
@@ -290,13 +292,52 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                     },
                 );
             }
+            ["object-group", "network", name] => {
+                let mut members = Vec::new();
+                for child in s.children() {
+                    let entry = words(&child.key);
+                    let prefix = match entry.as_slice() {
+                        ["host", address] => address
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .map(|ip| format!("{ip}/32")),
+                        [address, mask] => address
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .zip(mask_len(mask))
+                            .map(|(ip, bits)| format!("{ip}/{bits}")),
+                        ["description", ..] => continue,
+                        _ => None,
+                    };
+                    let Some(prefix) = prefix else {
+                        members.clear();
+                        break;
+                    };
+                    members.push(AddrSpec::Prefix(prefix));
+                }
+                if !members.is_empty() {
+                    r.mark(s);
+                    for c in s.children() {
+                        r.mark(c);
+                    }
+                    cfg.address_groups.insert((*name).into(), members);
+                }
+            }
             ["ip", "access-list", kind @ ("extended" | "standard"), name] => {
                 r.mark(s);
+                if *kind == "standard" {
+                    cfg.standard_acls.insert((*name).to_string());
+                }
                 let acl = named_acl(&mut r, s, name, *kind == "standard");
                 cfg.acls.insert((*name).to_string(), acl);
             }
             ["access-list", ..] => {
                 r.mark(s);
+                if let Some(name) = w.get(1)
+                    && name.parse().is_ok_and(standard_number)
+                {
+                    cfg.standard_acls.insert((*name).to_string());
+                }
                 numbered_acl_line(&r, s, &w, &mut cfg.acls);
             }
             [
@@ -909,7 +950,7 @@ fn sequence(acl: &Acl, explicit: Option<&str>) -> Option<String> {
 /// Reads an entry with its action and its words after the action, and adds
 /// it to the list. An entry with no sequence number gets the number of the
 /// entry before it plus 10, as IOS-XE numbers it.
-fn add_entry(
+pub(super) fn add_entry(
     acl: &mut Acl,
     seq: Option<&str>,
     action: &str,
@@ -930,6 +971,22 @@ fn add_entry(
     let entry = if standard {
         standard_ace(&seq, action, rest, lines)
     } else {
+        let translated;
+        let rest = if rest.contains(&"object-group") {
+            translated = rest
+                .iter()
+                .map(|w| {
+                    if *w == "object-group" {
+                        "addrgroup"
+                    } else {
+                        *w
+                    }
+                })
+                .collect::<Vec<_>>();
+            translated.as_slice()
+        } else {
+            rest
+        };
         ace(&seq, action, rest, lines, &super::profile::ACE_WORDS)
     };
     match entry {

@@ -1,6 +1,7 @@
 //! Cisco IOS-XE: the running config as indented text, and the collected
 //! text sections through the TextFSM templates.
 
+mod acl;
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
@@ -37,6 +38,7 @@ pub const SECTIONS: &[&str] = &[
     "ipv6_neighbors",
     "ipv6_neighbors_vrfs",
     "acls",
+    "acl_bindings",
     "lldp",
     "cdp",
     "hsrp",

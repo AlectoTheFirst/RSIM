@@ -1,9 +1,10 @@
 //! The collected text sections of an IOS-XE router or switch that the
-//! lowering reads, each parsed by its TextFSM template: the interface state,
+//! lowering reads. The TextFSM readers cover the interface state,
 //! the route table of each VRF, ARP of the global table and of each VRF, the
-//! access lists, the LLDP and CDP neighbours, the HSRP and VRRP groups, the
+//! LLDP and CDP neighbours, the HSRP and VRRP groups, the
 //! MAC table, the spanning tree and the VLANs. Each row keeps the line range
-//! of its record in the section.
+//! of its record in the section. The IPv4 filters use the same entry grammar
+//! as the configuration, keeping row errors separate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -49,10 +50,30 @@ pub const SECTIONS: &[(&str, &str)] = &[
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AclList {
     pub standard: bool,
-    /// The sequence number and the action of each entry.
+    /// The entries in reported order, including duplicates and unread rows.
+    pub ordered: Vec<ObservedEntry>,
+    pub duplicate: bool,
+    /// Legacy sequence and action projection. Use ordered for validation.
     pub entries: BTreeSet<(u64, String)>,
     pub span: Option<SourceSpan>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedEntry {
+    pub sequence: Option<u64>,
+    pub ace: Option<crate::nxos::config::Ace>,
+    pub active: Option<bool>,
+    pub span: SourceSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub name: Option<String>,
+    pub span: SourceSpan,
+    pub conflict: bool,
+}
+
+pub type AclBindings = BTreeMap<(String, &'static str), Binding>;
 
 /// An HSRP or VRRP group of `show standby` or `show vrrp`: the row of the
 /// brief form, the virtual MAC, and for HSRP whether the active router is
@@ -99,6 +120,7 @@ pub type VrfArp = BTreeMap<String, Result<Vec<ArpRow>, String>>;
 pub struct State {
     pub l3: crate::iosxr::state::State,
     pub acls: Section<BTreeMap<String, AclList>>,
+    pub acl_bindings: Section<AclBindings>,
     /// The VRRP groups of `show vrrp brief`.
     pub vrrp: Section<Vec<HsrpRow>>,
     /// The HSRP groups of `show standby`.
@@ -198,7 +220,12 @@ pub(crate) fn read_with_routes(
             bundle_coverage,
             ..Default::default()
         },
-        acls: section(sections, "acls", |p, _| acls(p)),
+        acls: sections
+            .get("acls")
+            .map(|(bytes, file)| super::acl::lists(bytes, file)),
+        acl_bindings: sections
+            .get("acl_bindings")
+            .map(|(bytes, file)| super::acl::bindings(bytes, file, names)),
         vrrp: section(sections, "vrrp", |p, _| hsrp(p, names)),
         hsrp_detail: section(sections, "hsrp_detail", |p, _| {
             groups(p, names, "VIRTUAL_IP", "ACTIVE_VIRTUAL_MAC")
@@ -538,26 +565,6 @@ fn arp(p: &Parsed, names: &Names) -> Vec<ArpRow> {
             })
         })
         .collect()
-}
-
-/// The access lists with their entries. A header record opens a list.
-fn acls(p: &Parsed) -> Result<BTreeMap<String, AclList>, String> {
-    let mut out: BTreeMap<String, AclList> = BTreeMap::new();
-    for (r, span) in p.records() {
-        let name = p.text(r, "ACL_NAME");
-        let list = out.entry(name.to_string()).or_default();
-        list.standard = p.text(r, "ACL_TYPE") == "Standard";
-        let seq = p.text(r, "LINE_NUM");
-        if seq.is_empty() {
-            list.span = Some(span);
-            continue;
-        }
-        let n = seq
-            .parse::<u64>()
-            .map_err(|_| format!("entry number {seq:?} of {name} not a number"))?;
-        list.entries.insert((n, p.text(r, "ACTION").to_string()));
-    }
-    Ok(out)
 }
 
 /// The route table of each line of the route table section, from line 1:

@@ -47,6 +47,13 @@ pub struct Validation {
 pub enum EvidenceProblem {
     Stale,
     Unavailable,
+    Acl {
+        rule: Option<u64>,
+        interface: Option<String>,
+        direction: Option<&'static str>,
+        fields: Vec<&'static str>,
+        unread: bool,
+    },
 }
 
 /// The twin builder of a snapshot, with the coverage, the unread handled
@@ -7263,6 +7270,7 @@ impl States {
                 d,
                 &[
                     ("acls", unread(&s.acls)),
+                    ("acl_bindings", unread(&s.acl_bindings)),
                     ("vrrp", unread(&s.vrrp)),
                     ("hsrp_detail", unread(&s.hsrp_detail)),
                     ("vrrp_detail", unread(&s.vrrp_detail)),
@@ -7352,6 +7360,7 @@ struct Added {
     endpoints: Vec<rsim_engine::Endpoint>,
     attachments: Vec<rsim_engine::AttachmentRecord>,
     notes: Vec<String>,
+    validation: Vec<Validation>,
 }
 
 impl Added {
@@ -7359,6 +7368,7 @@ impl Added {
     /// the attachment records to the estate, and gives them with the
     /// functions that the builder holds.
     fn put(self, e: &mut Estate, device: &str) -> Added {
+        e.validation.extend(self.validation.iter().cloned());
         e.notes
             .entry(device.to_string())
             .or_default()
@@ -7468,6 +7478,7 @@ fn add_lowering(e: &mut Estate, device: &str, low: vyos::Lowered) -> Added {
         endpoints: low.endpoints,
         attachments: low.attachments,
         notes: low.notes,
+        validation: low.validation,
     }
     .put(e, device)
 }

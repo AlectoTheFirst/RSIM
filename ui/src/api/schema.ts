@@ -1784,6 +1784,21 @@ export interface components {
             name: string;
             scopes: string[];
         };
+        AclValidationJson: {
+            /** @description The local policy actions for this query. Snapshot checks have no packet. */
+            configured?: string | null;
+            device: string;
+            direction?: string | null;
+            family: string;
+            fields: string[];
+            interface?: string | null;
+            list: string;
+            observed?: string | null;
+            provenance: components["schemas"]["SpanJson"][];
+            /** Format: uint64 */
+            rule?: number | null;
+            unread: boolean;
+        };
         /**
          * @description Change kind
          * @enum {string}
@@ -1823,6 +1838,11 @@ export interface components {
         };
         /** @description Brief answer */
         AnswerBriefJson: {
+            /**
+             * @description Distinct IPv4 interface policy checks. A configured result can differ
+             *     from the action in the collected list.
+             */
+            acl_validation?: components["schemas"]["AclValidationJson"][];
             branches: components["schemas"]["BranchBriefJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
@@ -1848,6 +1868,11 @@ export interface components {
             removed_parts: components["schemas"]["PartJson"][];
         };
         AnswerJson: {
+            /**
+             * @description Distinct IPv4 interface policy checks. A configured result can differ
+             *     from the action in the collected list.
+             */
+            acl_validation?: components["schemas"]["AclValidationJson"][];
             branches: components["schemas"]["BranchJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;

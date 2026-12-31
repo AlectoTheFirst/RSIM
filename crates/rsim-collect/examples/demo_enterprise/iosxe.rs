@@ -401,6 +401,23 @@ fn hardware(i: &Iface, dev: &Dev) -> &'static str {
     }
 }
 
+/// The operational attachment of each interface that processes IPv4.
+fn acl_bindings(dev: &Dev) -> String {
+    let mut s = String::new();
+    for i in &dev.ifaces {
+        let state = if i.up { "up" } else { "down" };
+        let _ = writeln!(s, "{} is {state}, line protocol is {state}", i.name);
+        if i.addr.is_none() {
+            s.push_str("  Internet protocol processing disabled\n");
+            continue;
+        }
+        let inbound = i.acl_in.as_deref().unwrap_or("not set");
+        s.push_str("  Outgoing access list is not set\n");
+        let _ = writeln!(s, "  Inbound  access list is {inbound}");
+    }
+    s
+}
+
 fn interfaces(dev: &Dev) -> String {
     let mut s = String::new();
     for i in &dev.ifaces {
@@ -911,6 +928,7 @@ pub fn render(
     out.insert("rib_global", rib(dev, &t.ribs[d], false));
     out.insert("arp", arp_rows(dev, t, d, "default"));
     out.insert("acls", acls(dev));
+    out.insert("acl_bindings", acl_bindings(dev));
     out.insert("inventory", inventory(dev));
     out.insert("hsrp", hsrp_brief(dev));
     out.insert("vrrp", String::new());

@@ -199,10 +199,91 @@ impl NetFunction for AclMatch {
     }
 }
 
+/// An independent operational filter for the same interface and direction.
+/// The bindings and rule spans refer to the current snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedAcl {
+    pub rule: Option<u64>,
+    pub name: String,
+    pub interface: String,
+    pub direction: String,
+    pub rules: Vec<Rule<RuleAction>>,
+    pub default: RuleAction,
+    pub family: RulePredicate,
+    pub fields: Vec<&'static str>,
+    pub spans: Vec<SourceSpan>,
+}
+
+impl ObservedAcl {
+    /// Compare on the packets as they enter this ACL, before a later rewrite.
+    /// Keep a configured branch intact when both filters take the same action.
+    fn compare(&self, branch: Branch, state: &FlowState, out: &mut Vec<Branch>) {
+        let configured = match branch.reason.code {
+            ReasonCode::Permitted => "permit",
+            ReasonCode::Denied => "deny",
+            _ => {
+                out.push(branch);
+                return;
+            }
+        };
+        let input = branch.packets.split(&self.family).matched;
+        if input.is_empty() {
+            out.push(branch);
+            return;
+        }
+        let mut unchanged = branch;
+        for (packets, d) in evaluate_flow(state, &self.rules, &self.default, &input, &|_| Tri::True)
+        {
+            let (observed, spans) = match d {
+                Decision::Action { action, decided_by } => {
+                    let action = match action {
+                        RuleAction::Permit => "permit",
+                        RuleAction::Deny => "deny",
+                    };
+                    if action == configured {
+                        continue;
+                    }
+                    (action, spans_of(&self.rules, &decided_by))
+                }
+                Decision::Unknown { .. } => ("unverified", Vec::new()),
+            };
+            let mut part = unchanged.clone();
+            unchanged.packets = unchanged.packets.difference(&packets);
+            part.packets = packets;
+            part.spans.extend(self.spans.iter().cloned());
+            for span in spans {
+                if !part.spans.contains(&span) {
+                    part.spans.push(span);
+                }
+            }
+            part.reason.detail = format!(
+                "configured {}. Observed IPv4 ACL {} on {} {} gives {observed}. Check {}.",
+                part.reason.detail,
+                self.name,
+                self.interface,
+                self.direction,
+                self.fields.join(", ")
+            );
+            part.reason.acl = Some(Box::new(rsim_core::AclDecision {
+                list: self.name.clone(),
+                rule: self.rule,
+                interface: self.interface.clone(),
+                direction: self.direction.clone(),
+                configured,
+                observed,
+                fields: self.fields.clone(),
+            }));
+            push_nonempty(out, part);
+        }
+        push_nonempty(out, unchanged);
+    }
+}
+
 /// The ACLs on an interface. The local filter selects which packets from
 /// the device take the same rules as transit packets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterfaceAcl {
+    pub observed: Option<std::sync::Arc<ObservedAcl>>,
     pub filter: AclMatch,
     pub dependencies: Vec<ObjectId>,
     pub filter_local: Option<RulePredicate>,
@@ -226,9 +307,18 @@ impl NetFunction for InterfaceAcl {
     }
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         self.filter.each_span(f);
+        if let Some(obs) = &self.observed {
+            each_rule_span(&obs.spans, &obs.rules, f);
+        }
     }
     fn qos_reads(&self) -> Vec<HeaderField> {
-        self.filter.qos_reads()
+        let mut reads = self.filter.qos_reads();
+        if let Some(obs) = &self.observed {
+            reads.extend(qos_reads_of(&obs.rules));
+            reads.sort();
+            reads.dedup();
+        }
+        reads
     }
     fn qos_writes(&self) -> Vec<HeaderField> {
         self.filter.qos_writes()
@@ -257,9 +347,27 @@ impl NetFunction for InterfaceAcl {
     fn predicates(&self) -> Vec<&RulePredicate> {
         let mut v = self.filter.predicates();
         v.extend(&self.filter_local);
+        if let Some(obs) = &self.observed {
+            v.push(&obs.family);
+            v.extend(predicates_of(&obs.rules));
+        }
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let configured = self.configured(input, ctx, state);
+        let Some(observed) = &self.observed else {
+            return configured;
+        };
+        let mut out = Vec::with_capacity(configured.len());
+        for branch in configured {
+            observed.compare(branch, state, &mut out);
+        }
+        out
+    }
+}
+
+impl InterfaceAcl {
+    fn configured(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if let Some(select) = &self.filter_local
             && matches!(ctx.session, Attr::Known(SessionMatch::Local))
         {

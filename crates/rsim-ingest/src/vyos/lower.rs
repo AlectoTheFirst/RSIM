@@ -84,6 +84,7 @@ pub struct Lowered {
     /// The parts that lowering could not change into a definite function,
     /// with the reason.
     pub notes: Vec<String>,
+    pub validation: Vec<crate::estate::Validation>,
     /// The RIB guard rows of each VRF with collected route rows.
     pub guard: Vec<rsim_guard::Row>,
     /// The reason of each VRF of a route lookup whose table the RIB guard

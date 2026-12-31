@@ -22,6 +22,21 @@ pub fn devices(d: &DevicesOut) -> String {
                 "  collection {} at {}",
                 collection.state, collection.manifest_time
             );
+            for check in &collection.acl_validation {
+                let _ = writeln!(
+                    s,
+                    "  {} IPv4 ACL {} on {} {}. Check {}.",
+                    if check.unread {
+                        "Unverified"
+                    } else {
+                        "Conflicting"
+                    },
+                    check.list,
+                    check.interface.as_deref().unwrap_or("device"),
+                    check.direction.as_deref().unwrap_or(""),
+                    check.fields.join(", ")
+                );
+            }
             for section in &collection.failed_sections {
                 let _ = write!(s, "  {} {}", section.section, section.state);
                 if let Some(time) = &section.last_success {

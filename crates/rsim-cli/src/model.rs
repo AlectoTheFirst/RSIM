@@ -706,7 +706,30 @@ impl Loaded {
             .map_or(device, |facts| facts.store_device.as_str());
         let mut health = self.source.as_ref()?.collection(owner)?;
         for issue in self.validation.iter().filter(|v| v.device == device) {
-            let state = match issue.problem {
+            let state = match &issue.problem {
+                rsim_ingest::estate::EvidenceProblem::Acl {
+                    rule,
+                    interface,
+                    direction,
+                    fields,
+                    unread,
+                } => {
+                    use crate::json::{AclValidationJson, FromEngine, SpanJson};
+                    health.acl_validation.push(AclValidationJson {
+                        device: device.into(),
+                        family: "ipv4".into(),
+                        list: issue.object.clone(),
+                        rule: *rule,
+                        interface: interface.clone(),
+                        direction: direction.map(String::from),
+                        fields: fields.iter().map(|f| (*f).into()).collect(),
+                        unread: *unread,
+                        configured: None,
+                        observed: None,
+                        provenance: issue.spans.iter().map(SpanJson::new).collect(),
+                    });
+                    if *unread { "unread" } else { "conflict" }
+                }
                 rsim_ingest::estate::EvidenceProblem::Stale => "stale",
                 rsim_ingest::estate::EvidenceProblem::Unavailable => "missing",
             };

@@ -1,0 +1,15 @@
+Loopback0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+TenGigabitEthernet0/1/0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+TenGigabitEthernet0/1/1 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+GigabitEthernet0/0/0 is down, line protocol is down
+  Outgoing access list is not set
+  Inbound  access list is not set
+GigabitEthernet0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set

@@ -40,7 +40,9 @@ pub use id::{
     VrfId, ZoneId,
 };
 pub use mtu::{MtuBound, MtuCondition, MtuGap, PathMtu, VLAN_TAG_BYTES};
-pub use outcome::{Destination, ExitPoint, Outcome, Reason, ReasonCode, Verdict, VerdictKind};
+pub use outcome::{
+    AclDecision, Destination, ExitPoint, Outcome, Reason, ReasonCode, Verdict, VerdictKind,
+};
 pub use packet_set::{
     AddrField, Decapsulated, Encapsulated, GroupPart, GroupPartition, MacPartition, PacketPair,
     PacketSet, PrefixPartition, Pushed, Rewrite, SessionDirection, SessionSplit, Split, Uniform,

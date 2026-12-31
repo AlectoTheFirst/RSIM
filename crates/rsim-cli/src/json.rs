@@ -152,6 +152,36 @@ pub(crate) fn compact_answer(a: &Answer) -> Render<(AnswerJson, TraceDictionary)
     Ok((answer, shared.compact.expect("compact rendering").trace))
 }
 
+/// Visit shared edges once. The same comparison may appear on several
+/// branches, including branches outside the displayed path list.
+pub(crate) fn acl_validation(answer: &Answer) -> Vec<AclValidationJson> {
+    let mut found = std::collections::BTreeMap::new();
+    answer.visit_steps(|s| {
+        let Some(check) = &s.reason.acl else {
+            return;
+        };
+        let key = (&s.function, check, &s.provenance);
+        found.entry(key).or_insert_with(|| AclValidationJson {
+            device: s
+                .device
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            family: "ipv4".into(),
+            list: check.list.clone(),
+            interface: Some(check.interface.clone()),
+            direction: Some(check.direction.clone()),
+            rule: check.rule,
+            fields: check.fields.iter().map(|f| (*f).into()).collect(),
+            unread: check.observed == "unverified",
+            configured: Some(check.configured.into()),
+            observed: Some(check.observed.into()),
+            provenance: s.provenance.iter().map(SpanJson::new).collect(),
+        });
+    });
+    found.into_values().collect()
+}
+
 /// The JSON of an answer. A top answer lists [`LISTED_BRANCHES`] branches,
 /// and a reply answer lists at most `left` branches and takes them from
 /// `left`. The replies of an answer take their branches from `left`.
@@ -159,6 +189,7 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
     let listed = listed_branches(a, left, top);
     let total = a.checked_branch_count();
     Ok(AnswerJson {
+        acl_validation: acl_validation(a),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -889,6 +920,7 @@ fn brief_answer_json(
     let listed = listed_branches(a, left, top);
     let total = a.checked_branch_count();
     Ok(AnswerBriefJson {
+        acl_validation: acl_validation(a),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),

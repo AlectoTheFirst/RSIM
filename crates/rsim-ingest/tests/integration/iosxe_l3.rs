@@ -888,8 +888,12 @@ fn the_access_lists_of_the_section_are_a_cross_check() {
     let acls =
         String::from_utf8(sections()["acls"].0.clone()).unwrap() + "    50 permit icmp any any\n";
     let notes = &estate_with(with_section("acls", &acls)).notes["edge1"];
-    assert!(notes.iter().any(|n| n
-        == "ACL WAN2-IN: entries 10 deny, 20 permit, 30 permit, 40 permit, 50 permit in show ip access-lists, 10 deny, 20 permit, 30 permit, 40 permit in the config, config used"), "{notes:#?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ACL WAN2-IN differs in entry. The simulation uses the configuration."),
+        "{notes:#?}"
+    );
     // The config decides: the entry is not lowered.
     let t = twin_with(with_section("acls", &acls));
     let (verdict, _) = only(&run(
@@ -1309,13 +1313,21 @@ fn a_numbered_acl_entry_merged_into_an_acl_with_no_numbers_goes_by_its_number() 
         " 10 deny   tcp any host 203.0.113.20 eq 22\n 20 permit tcp any host 203.0.113.20 eq 443\n 30 permit tcp any eq 443 host 203.0.113.20\n 40 permit tcp any eq 443 host 203.0.113.32\n",
         " permit tcp any any eq 179\n deny ip any any\n",
     );
+    // The base has been replaced. Keep its operational evidence consistent
+    // with the two retained rules whose provenance is compared after insertion.
+    let (others, _) = include_str!("../fixtures/iosxe/acls.txt")
+        .split_once("Extended IP access list WAN2-IN")
+        .unwrap();
+    let observed = format!(
+        "{others}Extended IP access list WAN2-IN\n    10 permit tcp any any eq 179\n    20 deny ip any any\n"
+    );
     let build = |text: &str, layers: &[Layer]| {
         let inputs = vec![Input::Iosxe {
             name: "edge1".into(),
             config: text.as_bytes().to_vec(),
             file: "edge1/config".into(),
             collected: Collected::default(),
-            sections: sections(),
+            sections: with_section("acls", &observed),
         }];
         let (e, held) =
             delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
@@ -3383,4 +3395,165 @@ fn an_unread_ipv6_path_does_not_hide_a_proven_more_specific_route() {
     let negative = route("2001:db9::1");
     assert_eq!(only(&negative).0, VerdictKind::Drop);
     assert!(has(&only(&negative).1, "no route in VRF default"));
+}
+
+#[test]
+fn an_observed_ipv4_filter_is_checked_on_the_packet_before_translation() {
+    let source = include_str!("../fixtures/iosxe/acls.txt");
+    let ace = "20 permit tcp any host 203.0.113.20 eq 443";
+    for (replacement, field) in [
+        ("20 deny tcp any host 203.0.113.20 eq 443", "action"),
+        (
+            "20 permit tcp any host 203.0.113.20 eq 8443",
+            "destination port",
+        ),
+        (
+            "20 permit 6 any 203.0.113.20 0.0.0.0 range 443 443 (12 matches)",
+            "",
+        ),
+        (ace, ""),
+    ] {
+        let estate = estate_with(with_section("acls", &source.replace(ace, replacement)));
+        let issues: Vec<_> = estate
+            .validation
+            .iter()
+            .filter(|v| v.object == "WAN2-IN")
+            .collect();
+        if field.is_empty() {
+            assert!(issues.is_empty(), "{issues:?}");
+        } else {
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            let issue = issues[0];
+            assert!(issue.spans.contains(&SourceSpan::line("edge1/config", 282)));
+            assert!(issue.spans.contains(&SourceSpan::line("edge1/acls", 24)));
+            assert!(matches!(&issue.problem,
+                rsim_ingest::estate::EvidenceProblem::Acl { rule: Some(20), fields, .. }
+                if fields == &[field]));
+        }
+        let twin = estate.builder.build().unwrap();
+        for port in [443, 22] {
+            let ans = run(
+                &twin,
+                "GigabitEthernet0/0/4",
+                "198.51.100.77",
+                "203.0.113.20",
+                port,
+            );
+            let mut seen = Vec::new();
+            ans.visit_steps(|s| {
+                if let Some(check) = &s.reason.acl {
+                    seen.push(check);
+                    assert!(s.provenance.contains(&SourceSpan::line("edge1/acls", 24)));
+                }
+            });
+            if port == 443 && !field.is_empty() {
+                assert_eq!(seen.len(), 1);
+                assert_eq!(seen[0].configured, "permit");
+                assert_eq!(seen[0].observed, "deny");
+                assert!(has(&only(&ans).1, "dnat translated"));
+            } else {
+                assert!(seen.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn observed_acl_order_duplicates_gaps_and_bindings_are_independent() {
+    use rsim_ingest::estate::EvidenceProblem;
+    let original = include_str!("../fixtures/iosxe/acls.txt");
+    let row = "20 permit tcp any host 203.0.113.20 eq 443";
+    let next = "30 permit tcp any eq 443 host 203.0.113.20";
+    let before = format!("{row}\n    {next}");
+    for (text, field, unread) in [
+        (
+            original.replace(&before, &format!("{next}\n    {row}")),
+            "sequence",
+            false,
+        ),
+        (
+            original.replace(row, &format!("{row}\n    {row}")),
+            "duplicate sequence",
+            true,
+        ),
+        (
+            original.replace(row, "20 permit tcp any host"),
+            "unread entry",
+            true,
+        ),
+        (
+            original.replace(
+                row,
+                "20 permit tcp host 198.51.100.100 host 203.0.113.20 eq 443",
+            ),
+            "source address",
+            false,
+        ),
+        (
+            original.replace(row, "20 permit udp any host 203.0.113.20 eq 443"),
+            "protocol",
+            false,
+        ),
+        (
+            original.replace(
+                row,
+                "20 permit tcp any host 203.0.113.20 eq 443 established",
+            ),
+            "TCP flags",
+            false,
+        ),
+        (
+            original.replace(
+                row,
+                "20 permit tcp any host 203.0.113.20 eq 443 time-range WEEKEND (inactive)",
+            ),
+            "time range state",
+            false,
+        ),
+        (
+            original
+                .split("Extended IP access list WAN2-IN")
+                .next()
+                .unwrap()
+                .into(),
+            "list unavailable",
+            true,
+        ),
+    ] {
+        let estate = estate_with(with_section("acls", &text));
+        assert!(estate.validation.iter().any(|issue|issue.object=="WAN2-IN" && matches!(&issue.problem,
+            EvidenceProblem::Acl {fields,unread:gap,..} if fields.contains(&field) && *gap==unread
+        )),"{field} {:?}",estate.validation);
+    }
+    let report = "GigabitEthernet0/0/4 is up, line protocol is up\n  Inbound access list is not set\n  Outgoing access list is not set\n";
+    let e = estate_with(with_section("acl_bindings", report));
+    let binding = e.validation.iter().find(|v| v.object == "WAN2-IN").unwrap();
+    assert!(
+        matches!(&binding.problem,EvidenceProblem::Acl{direction:Some("in"),fields,..} if fields==&["binding"])
+    );
+    assert!(
+        binding
+            .spans
+            .contains(&SourceSpan::line("edge1/acl_bindings", 2))
+    );
+    let t = e.builder.build().unwrap();
+    let ssh = run(
+        &t,
+        "GigabitEthernet0/0/4",
+        "198.51.100.77",
+        "203.0.113.20",
+        22,
+    );
+    assert_eq!(only(&ssh).0, VerdictKind::Drop);
+    let branch = ssh.branches().next().unwrap();
+    let compared = branch.steps.last().unwrap().reason.acl.as_ref().unwrap();
+    assert_eq!((compared.configured, compared.observed), ("deny", "permit"));
+    let candidate = layered(
+        &BTreeMap::new(),
+        &[merge(
+            "ip access-list extended WAN2-IN\n 20 deny tcp any host 203.0.113.20 eq 443\n",
+        )],
+    )
+    .unwrap();
+    assert!(candidate.validation.iter().all(|v| v.object != "WAN2-IN"));
 }

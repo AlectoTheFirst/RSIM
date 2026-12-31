@@ -593,6 +593,53 @@ fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
         .unwrap_or_default()
 }
 
+/// The configured path is still available. Operational agreement requires
+/// the first match of the collected list to admit the same packets.
+fn policy_evidence(a: &Answer, claim: &str, out: &mut Vec<Evidence>) {
+    let mut seen = BTreeSet::new();
+    let mut compare = |answer: &Answer, leg: &str| {
+        answer.visit_steps(|step| {
+            let Some(check) = &step.reason.acl else {
+                return;
+            };
+            if !seen.insert((
+                leg.to_owned(),
+                step.function.clone(),
+                check.clone(),
+                step.provenance.clone(),
+            )) {
+                return;
+            }
+            let decisive =
+                check.observed == "deny" && (claim == "reachable" || claim == "stateful-symmetry");
+            out.push(Evidence {
+                subject: format!("{leg} {} IPv4 ACL {}", step.function, check.list),
+                result: if decisive {
+                    ClaimResult::Refuted
+                } else {
+                    ClaimResult::Unknown
+                },
+                expected: Some(json!({"configured":check.configured})),
+                observed: Some(json!({"observed":check.observed,"fields":check.fields})),
+                reason: if check.observed == "unverified" {
+                    "acl_unverified"
+                } else {
+                    "acl_conflict"
+                }
+                .into(),
+                detail: step.reason.detail.clone(),
+                provenance: spans(&step.provenance),
+            });
+        });
+    };
+    compare(a, "request");
+    if claim == "stateful-symmetry" {
+        for (_, reply) in unique_replies(a) {
+            compare(reply, "reply");
+        }
+    }
+}
+
 /// An exit proves that the packet left the estate. It refutes isolation
 /// but leaves delivery beyond the boundary unverified.
 fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
@@ -1709,6 +1756,11 @@ fn evaluate_scope<'a>(
                 rib_fib_agree(&t.guard, &t.unguarded, &tables, devices.as_ref(), &in_scope);
         }
         _ => {}
+    }
+    if let Some(a) = answer
+        && matches!(def.name, "reachable" | "isolated" | "stateful-symmetry")
+    {
+        policy_evidence(a, def.name, &mut evidence);
     }
     Ok(out(
         topology,

@@ -573,6 +573,7 @@ fn exit_view() -> QueryView {
         "--source.ip 192.0.2.59 --destination.ip 198.51.100.1".into(),
     );
     q.answer = Some(Answer {
+        acl_warning: None,
         set: false,
         full: true,
         paths: vec![AnswerPath {

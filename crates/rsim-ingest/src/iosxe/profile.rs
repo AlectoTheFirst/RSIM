@@ -481,6 +481,10 @@ pub const IMPACT: &ImpactTable = &[
     ("ipv6 prefix-list ..", &[Igp, Bgp]),
     ("ip community-list ..", &[Bgp]),
     ("ip as-path access-list ..", &[Bgp]),
+    (
+        "object-group network ..",
+        &[Filter, ForwardingOnly, Igp, Bgp],
+    ),
     ("ip access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),

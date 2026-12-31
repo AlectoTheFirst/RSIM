@@ -81,6 +81,8 @@ pub(crate) struct L<'a> {
     /// ([`Collected::interface_gates`]), with the full interface names.
     pub(crate) iface_gates: Vec<(String, SourceSpan)>,
     pub(crate) channels: crate::bundles::Selection,
+    pub(crate) observed_acls:
+        BTreeMap<(String, String), std::sync::Arc<rsim_functions::policy::ObservedAcl>>,
     pub(crate) out: Lowered,
 }
 
@@ -111,6 +113,7 @@ impl<'a> L<'a> {
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
             channels: crate::bundles::Selection::default(),
+            observed_acls: BTreeMap::new(),
             out: Lowered::default(),
         }
     }
@@ -1837,7 +1840,7 @@ fn nat_acl_gates(
 
 /// The protocol number of a protocol of an ACL entry, or `None` for all
 /// IPv4 protocols.
-fn protocol_number(p: &str) -> Result<Option<u8>, String> {
+pub(crate) fn protocol_number(p: &str) -> Result<Option<u8>, String> {
     let n = match p {
         "ip" => return Ok(None),
         "icmp" => 1,
@@ -2046,7 +2049,7 @@ fn port(p: &str) -> Result<u16, String> {
 }
 
 /// A match of all IPv4 packets.
-fn ipv4() -> MatchFields {
+pub(crate) fn ipv4() -> MatchFields {
     MatchFields {
         src_ip: AddrCond::In(vec!["0.0.0.0/0".parse().expect("a valid prefix")]),
         ..MatchFields::any()
@@ -2089,7 +2092,7 @@ fn wildcard_prefix(addr: &str, wildcard: &str) -> Option<Prefix> {
 impl L<'_> {
     /// The prefixes of an address of an ACL entry, or `None` for any
     /// address.
-    fn addr(&self, a: &AddrSpec, depth: u8) -> Result<Option<Vec<Prefix>>, String> {
+    pub(crate) fn addr(&self, a: &AddrSpec, depth: u8) -> Result<Option<Vec<Prefix>>, String> {
         match a {
             AddrSpec::Any => Ok(None),
             AddrSpec::Prefix(p) => p
@@ -2120,7 +2123,7 @@ impl L<'_> {
 
     /// The port ranges of a port condition of an ACL entry, or `None` for
     /// any port.
-    fn ports(&self, p: &PortSpec, depth: u8) -> Result<Option<Vec<(u16, u16)>>, String> {
+    pub(crate) fn ports(&self, p: &PortSpec, depth: u8) -> Result<Option<Vec<(u16, u16)>>, String> {
         let v = match p {
             PortSpec::Any => return Ok(None),
             PortSpec::Eq(list) => {
@@ -2404,6 +2407,17 @@ impl L<'_> {
             out.push(rule);
         }
         out
+    }
+
+    pub(crate) fn observed_rules(&mut self, name: &str, bind: Lines) -> Vec<FRule<RuleAction>> {
+        self.acl_rules_in(
+            name,
+            bind,
+            Some(RuleAction::Permit),
+            Some(RuleAction::Deny),
+            AclUse::Ipv4,
+            None,
+        )
     }
 
     /// The rules of an interface or NAT ACL up to the optional tail.
@@ -2715,7 +2729,15 @@ impl L<'_> {
             || format!("{}:{fname}", self.dev),
             |(n, _)| format!("{}:acl:{n}", self.dev),
         );
+        let observed = if self.observed_acls.is_empty() {
+            None
+        } else {
+            self.observed_acls
+                .get(&(i.name.clone(), dir.to_owned()))
+                .cloned()
+        };
         rsim_functions::InterfaceAcl {
+            observed,
             dependencies,
             filter_local,
             filter: AclMatch {

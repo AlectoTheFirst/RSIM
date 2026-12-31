@@ -8,6 +8,7 @@ rib.txt	show ip route vrf *
 rib_global.txt	show ip route
 arp.txt	show ip arp
 acls.txt	show ip access-lists
+acl_bindings.txt	show ip interface
 inventory.txt	show inventory
 hsrp.txt	show standby brief
 vrrp.txt	show vrrp brief

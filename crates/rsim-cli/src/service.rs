@@ -88,6 +88,26 @@ pub fn path_output(
     ))
 }
 
+fn path_notes(
+    input: &QueryInput,
+    checks: &[rsim_contract::json::AclValidationJson],
+) -> Vec<String> {
+    let mut notes = input.notes();
+    for check in checks {
+        notes.push(format!(
+            "IPv4 ACL {} on {} {} {}. Configured {}. Observed {}. Check {}.",
+            check.list,
+            check.device,
+            check.interface.as_deref().unwrap_or_default(),
+            check.direction.as_deref().unwrap_or_default(),
+            check.configured.as_deref().unwrap_or_default(),
+            check.observed.as_deref().unwrap_or_default(),
+            check.fields.join(", ")
+        ));
+    }
+    notes
+}
+
 fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswerOut {
     PathAnswerOut {
         rsim_json: VERSION,
@@ -95,7 +115,7 @@ fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswe
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        notes: input.notes(),
+        notes: path_notes(input, &answer.acl_validation),
         answer,
     }
 }
@@ -108,6 +128,7 @@ pub fn path_brief(
     form: rsim_contract::args::Form,
 ) -> Result<rsim_contract::json::PathBriefOut, QueryError> {
     let answer = run(input, twin)?;
+    let answer = crate::json::try_brief_json(&answer, form)?;
     Ok(rsim_contract::json::PathBriefOut {
         rsim_json: VERSION,
         kind: "path_brief".into(),
@@ -115,8 +136,8 @@ pub fn path_brief(
         twin: twin.identity.clone(),
         form,
         query: input.echo(),
-        notes: input.notes(),
-        answer: crate::json::try_brief_json(&answer, form)?,
+        notes: path_notes(input, &answer.acl_validation),
+        answer,
     })
 }
 

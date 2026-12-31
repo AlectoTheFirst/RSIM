@@ -23,7 +23,9 @@ Preserve the [forwarding order](../../../crates/rsim-ingest/src/iosxe/lower.rs).
 
 Implicit ACL sequence numbers start at 10 and increase by 10 from the previous entry. Check for overflow. IPv6 accepts `sequence <n>` before the action or at the end. Use `ACE_WORDS` for IPv4 flags and fragment handling. Keep ICMPv6 types 135 and 136 `Unknown` at the implicit end of an IPv6 ACL because platform defaults differ. An IPv6 traffic filter on a switch port makes the port unresolved.
 
-Check `match-local-traffic` independently for IPv4 and IPv6. Test a locally generated reply and a transit packet against the same output ACL. Differences between `show ip access-lists` and the configured entries produce a diagnostic.
+Check `match-local-traffic` independently for IPv4 and IPv6. Test a locally generated reply and a transit packet against the same output ACL. Compare the ordered IPv4 entries of `show ip access-lists` with the configuration using the same address, protocol, port and option rules. Compare inbound and outgoing bindings in `show ip interface` independently. Check the sequence, fields and both masked sources in the device validation. A configured edit does not change the observed policy in that snapshot.
+
+When the observations disagree, run both policies on the packets at the interface. Check that the trace identifies a differing action before translation and that a reachable claim cannot confirm a path denied by the observed ACL. Include a packet on which the actions agree.
 
 Check the scope of unsupported lines against `GATE` in the profile. A control-plane input policy leaves local delivery `Unknown` at the policer. Transit traffic bypasses it. Test device-wide effects such as `crypto map` separately from IPv6-only local policy and VLAN-specific settings.
 

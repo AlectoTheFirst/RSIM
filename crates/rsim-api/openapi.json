@@ -42,6 +42,76 @@
         "title": "AccessTier",
         "type": "object"
       },
+      "AclValidationJson": {
+        "properties": {
+          "configured": {
+            "description": "The local policy actions for this query. Snapshot checks have no packet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": "string"
+          },
+          "direction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "family": {
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "list": {
+            "type": "string"
+          },
+          "observed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "items": {
+              "$ref": "#/components/schemas/SpanJson"
+            },
+            "type": "array"
+          },
+          "rule": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unread": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device",
+          "family",
+          "list",
+          "fields",
+          "unread",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "Action": {
         "description": "Change kind",
         "enum": [
@@ -169,6 +239,13 @@
       "AnswerBriefJson": {
         "description": "Brief answer",
         "properties": {
+          "acl_validation": {
+            "description": "Distinct IPv4 interface policy checks. A configured result can differ\nfrom the action in the collected list.",
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
           "branches": {
             "items": {
               "$ref": "#/components/schemas/BranchBriefJson"
@@ -278,6 +355,13 @@
       },
       "AnswerJson": {
         "properties": {
+          "acl_validation": {
+            "description": "Distinct IPv4 interface policy checks. A configured result can differ\nfrom the action in the collected list.",
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
           "branches": {
             "items": {
               "$ref": "#/components/schemas/BranchJson"

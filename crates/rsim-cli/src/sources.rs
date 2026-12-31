@@ -114,6 +114,7 @@ impl SourceStore {
             "partial"
         };
         Some(CollectionJson {
+            acl_validation: Vec::new(),
             state: state.into(),
             manifest_time: utc_time(manifest.collected_at),
             config_collected_at: manifest

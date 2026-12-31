@@ -126,6 +126,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
     nxos::Config {
         acls,
+        address_groups: cfg.address_groups.clone(),
         acls6,
         match_local: cfg.match_local,
         acl6_implicit: super::profile::ACL6_IMPLICIT,
@@ -371,7 +372,7 @@ pub fn lower_state(
     scoped_neighbours(&active, &mut st);
     let groups = groups(&mut l, cfg, &st, &active, &names, &ext.fhrp);
     let vips = vips(&groups, &active);
-    cross_check_acls(&mut l, &shared, &st);
+    super::acl::check(&mut l, cfg, &shared, &st, profile, file);
     cross_check_routes(&mut l, cfg, &st);
 
     // The summary: the switch ports from the layer 2 part, then the routed
@@ -1095,57 +1096,6 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config, st: &State) -> nxos::c
     };
     out.gates = crate::gate::of(&cfg.gates, &out, DEFAULT_VRF);
     out
-}
-
-/// Compares the entries of `show ip access-lists` with the ACLs of the
-/// config by their numbers and actions. Each difference gives a note; the
-/// config decides.
-fn cross_check_acls(l: &mut L, shared: &nxos::Config, st: &State) {
-    let Some(Ok(lists)) = &st.acls else {
-        return;
-    };
-    let entries = |acl: &nxos::config::Acl| -> BTreeSet<(u64, String)> {
-        acl.entries
-            .iter()
-            .filter_map(|e| {
-                let action = match e.action {
-                    nxos::config::AclAction::Permit => "permit",
-                    nxos::config::AclAction::Deny => "deny",
-                };
-                Some((e.seq.parse().ok()?, action.to_string()))
-            })
-            .collect()
-    };
-    let show = |set: &BTreeSet<(u64, String)>| {
-        set.iter()
-            .map(|(n, a)| format!("{n} {a}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    for (name, acl) in &shared.acls {
-        match lists.get(name) {
-            None => l.note(format!(
-                "ACL {name}: not in show ip access-lists, config used"
-            )),
-            Some(list) => {
-                let mine = entries(acl);
-                if mine != list.entries {
-                    l.note(format!(
-                        "ACL {name}: entries {} in show ip access-lists, {} in the config, config used",
-                        show(&list.entries),
-                        show(&mine)
-                    ));
-                }
-            }
-        }
-    }
-    for name in lists.keys() {
-        if !shared.acls.contains_key(name) {
-            l.note(format!(
-                "ACL {name}: in show ip access-lists, not in the config"
-            ));
-        }
-    }
 }
 
 /// Compares the VRFs and the static routes of the config with the route

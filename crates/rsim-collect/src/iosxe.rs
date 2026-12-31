@@ -178,6 +178,7 @@ const SPECS: &[Spec] = {
             ARP,
         ),
         ("acls", "show ip access-lists", Configuration, true, ACLS),
+        ("acl_bindings", "show ip interface", Observation, true, NONE),
         ("inventory", "show inventory", Configuration, true, NONE),
         ("hsrp", "show standby brief", Observation, true, NONE),
         ("vrrp", "show vrrp brief", Observation, true, NONE),

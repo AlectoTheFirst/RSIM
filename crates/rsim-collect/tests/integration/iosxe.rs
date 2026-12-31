@@ -998,3 +998,170 @@ async fn etherchannel_detail_is_scheduled_and_recovers_a_partial_summary() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_observed_first_match_can_refute_a_configured_delivery() {
+    use rsim_contract::{
+        args::Form,
+        claim::{ClaimArgs, ClaimResult},
+    };
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let store = Store::open(
+        data.join("store"),
+        rsim_test_support::fixture_store::keys(&data),
+    )
+    .unwrap();
+    let t = Arc::new(FakeTransport::default());
+    load(&t);
+    let acl = "10 permit tcp any host 198.51.100.2 eq 443";
+    let rules = format!("{acl}\n 20 deny ip any host 198.51.100.2\n 30 permit ip any any\n");
+    let cfg = fixture("config.txt")
+        .replace("HOST", "e1")
+        .replace(" description to-core", " ip access-group FROM-USERS in")
+        .replace(
+            "\nend\n",
+            &format!("\nip access-list extended FROM-USERS\n {rules}!\nend\n"),
+        );
+    set(&t, "config", &cfg);
+    set(
+        &t,
+        "acl_bindings",
+        "GigabitEthernet1 is up, line protocol is up\n  Outgoing access list is not set\n  Inbound  access list is FROM-USERS\n",
+    );
+    let mut collector = Collector::new(
+        store,
+        Box::new(vec![router()]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(IosxeSource::new(t.clone())));
+    let mut original = None;
+    for (row, field) in [
+        (acl, ""),
+        ("10 deny tcp any host 198.51.100.2 eq 443", "action"),
+        (
+            "10 permit tcp any host 198.51.100.2 eq 8443",
+            "destination port",
+        ),
+        (
+            "10 permit 6 any 198.51.100.2 0.0.0.0 eq 443 (7 matches)",
+            "",
+        ),
+        (acl, ""),
+    ] {
+        t.clear_log();
+        set(
+            &t,
+            "acls",
+            &format!(
+                "Extended IP access list FROM-USERS\n {}",
+                rules.replace(acl, row)
+            ),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let id = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        original.get_or_insert(id);
+        for command in [
+            "show ip interface",
+            "show ip access-lists",
+            "show running-config",
+        ] {
+            assert!(
+                t.log().contains(&("e1".to_string(), command.to_string())),
+                "{command}"
+            );
+        }
+        let model = rsim_cli::model::load_for_changes(data.to_str().unwrap(), Some(id)).unwrap();
+        let devices = rsim_cli::commands::devices("lab", &model);
+        let collection = devices
+            .devices
+            .iter()
+            .find(|d| d.device == "e1")
+            .unwrap()
+            .collection
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            collection.acl_validation.len(),
+            usize::from(!field.is_empty()),
+            "{collection:?}"
+        );
+        if !field.is_empty() {
+            let item = &collection.acl_validation[0];
+            assert_eq!(item.list, "FROM-USERS");
+            assert_eq!(item.rule, Some(10));
+            assert_eq!(item.fields, [field]);
+            assert_eq!(item.interface.as_deref(), Some("GigabitEthernet1"));
+            assert_eq!(item.direction.as_deref(), Some("in"));
+        }
+        for port in [443, 22] {
+            let args = json!({"topology":"lab","source.ip":"198.51.100.4","source.port":40000,"destination.ip":"198.51.100.2","destination.port":port,"network.transport":"tcp","ingress":"e1/GigabitEthernet1"});
+            let mut query = args.as_object().unwrap().clone();
+            let input = rsim_cli::args::query(&query, &[]).unwrap();
+            let answer = rsim_cli::service::path(&input, &model).unwrap();
+            let compared = !field.is_empty() && port == 443;
+            assert_eq!(
+                answer.answer.branches[0].verdict.kind,
+                if port == 443 { "deliver" } else { "drop" }
+            );
+            assert_eq!(answer.answer.acl_validation.len(), usize::from(compared));
+            assert_eq!(
+                answer
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("Configured permit. Observed deny.")),
+                compared
+            );
+            let summary = rsim_cli::service::path_brief(&input, &model, Form::Summary).unwrap();
+            assert_eq!(summary.notes, answer.notes);
+            if compared {
+                let check = &answer.answer.acl_validation[0];
+                assert_eq!(check.configured.as_deref(), Some("permit"));
+                assert_eq!(check.observed.as_deref(), Some("deny"));
+                for source in ["acls", "config", "acl_bindings"] {
+                    assert!(
+                        check
+                            .provenance
+                            .iter()
+                            .any(|s| s.file.starts_with(&format!("e1/{source}@")))
+                    );
+                }
+            }
+            query.remove("topology");
+            let claim = rsim_cli::claims::run(
+                "lab",
+                &model,
+                &ClaimArgs {
+                    topology: "lab".into(),
+                    claim: if port == 443 { "reachable" } else { "isolated" }.into(),
+                    devices: None,
+                    query: Some(query),
+                    min: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                claim.result,
+                if compared {
+                    ClaimResult::Refuted
+                } else {
+                    ClaimResult::Confirmed
+                },
+                "{claim:?}"
+            );
+            assert_eq!(
+                claim.evidence.iter().any(|e| e.reason == "acl_conflict"),
+                compared
+            );
+        }
+    }
+    let old = rsim_cli::model::load_store_at(data.to_str().unwrap(), original, &[]).unwrap();
+    assert!(old.validation.is_empty());
+}
