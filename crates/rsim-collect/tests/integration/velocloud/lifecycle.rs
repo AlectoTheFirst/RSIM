@@ -48,7 +48,7 @@ async fn malformed_bgp_continuation_retains_both_peers_until_a_complete_empty_pa
         let entry = e.entry(&id, name);
         if index == 0 {
             assert_eq!(commands, [first.clone(), second.clone()]);
-            assert_eq!(cycle.failed, [id.clone()]);
+            assert_eq!(cycle.failed, std::slice::from_ref(&id));
             assert!(matches!(entry.status, SectionStatus::Old { .. }));
             assert_eq!(
                 (entry.blob, entry.collected_at),
@@ -56,7 +56,7 @@ async fn malformed_bgp_continuation_retains_both_peers_until_a_complete_empty_pa
             );
             assert_eq!(e.rows(&VELOCLOUD_BGP_SESSION, &id), expected);
         } else {
-            assert_eq!(commands, [first.clone()]);
+            assert_eq!(commands, std::slice::from_ref(&first));
             assert!(cycle.failed.is_empty());
             assert_eq!(entry.status, SectionStatus::Fresh);
             assert!(entry.collected_at > current.collected_at);
