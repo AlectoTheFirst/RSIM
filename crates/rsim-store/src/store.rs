@@ -83,7 +83,7 @@ pub struct DeviceUpdate {
     pub sections: Vec<SectionEntry>,
     /// New rows by table name. Each item is the blob of a section and the
     /// rows of that section. A table that is not in the map keeps the rows
-    /// of the previous manifest of the device if the vendor is unchanged.
+    /// of the previous manifest for the same vendor and API scope.
     pub tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>>,
     /// The host name or the address to which the collector connected.
     pub management_address: Option<String>,
@@ -95,6 +95,13 @@ pub struct DeviceUpdate {
     pub ha: HaSetting,
 }
 
+#[derive(Debug)]
+struct CaptureUpdate {
+    update: DeviceUpdate,
+    capture_bgp: Option<CaptureBgp>,
+    console_site: Option<String>,
+}
+
 /// A cycle that collects device updates and writes them as one snapshot.
 #[derive(Debug)]
 pub struct Cycle<'a> {
@@ -104,7 +111,7 @@ pub struct Cycle<'a> {
     base: Option<Snapshot>,
     cycle: u64,
     time: u64,
-    updates: BTreeMap<String, (DeviceUpdate, Option<CaptureBgp>)>,
+    updates: BTreeMap<String, CaptureUpdate>,
     removed: BTreeSet<String>,
     inventory_version: Option<u64>,
     sites: BTreeMap<String, String>,
@@ -838,8 +845,21 @@ impl<'a> Cycle<'a> {
     /// for zero rows. A failed batch leaves the previous update in place.
     pub fn add_with_bgp_batches(
         &mut self,
+        update: DeviceUpdate,
+        capture_bgp: Option<CaptureBgp>,
+        next: impl FnMut() -> Result<Option<Vec<Row>>, StoreError>,
+    ) -> Result<(), StoreError> {
+        self.add_capture_batches(update, capture_bgp, None, next)
+    }
+
+    /// Like [Self::add_with_bgp_batches], with the API site or enterprise
+    /// that selected this device's data. The previous scope cannot supply
+    /// omitted tables when the selector or its server changes.
+    pub fn add_capture_batches(
+        &mut self,
         mut update: DeviceUpdate,
         capture_bgp: Option<CaptureBgp>,
+        console_site: Option<String>,
         next: impl FnMut() -> Result<Option<Vec<Row>>, StoreError>,
     ) -> Result<(), StoreError> {
         self.rows.add(
@@ -849,8 +869,14 @@ impl<'a> Cycle<'a> {
             next,
         )?;
         self.removed.remove(&update.device);
-        self.updates
-            .insert(update.device.clone(), (update, capture_bgp));
+        self.updates.insert(
+            update.device.clone(),
+            CaptureUpdate {
+                update,
+                capture_bgp,
+                console_site,
+            },
+        );
         Ok(())
     }
 
@@ -901,9 +927,21 @@ impl<'a> Cycle<'a> {
         let store = self.store;
         let prev = |d: &str| self.base.as_ref().and_then(|s| s.devices.get(d));
         let mut manifests: BTreeMap<String, DeviceManifest> = BTreeMap::new();
-        for (d, (u, capture_bgp)) in self.updates {
+        for (
+            d,
+            CaptureUpdate {
+                update: u,
+                capture_bgp,
+                console_site,
+            },
+        ) in self.updates
+        {
             let tables = prev(&d)
-                .filter(|m| m.vendor == u.vendor)
+                .filter(|m| {
+                    m.vendor == u.vendor
+                        && m.console_site == console_site
+                        && (console_site.is_none() || m.management_address == u.management_address)
+                })
                 .map(|m| m.tables.clone())
                 .unwrap_or_default();
             manifests.insert(
@@ -915,6 +953,7 @@ impl<'a> Cycle<'a> {
                     sections: u.sections,
                     tables,
                     management_address: u.management_address,
+                    console_site,
                     ssh_host_key: u.ssh_host_key,
                     other_names: u.other_names,
                     ha: u.ha,

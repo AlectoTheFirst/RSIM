@@ -139,7 +139,7 @@ fn classify_sections<'a, E>(
     put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
     mut load: impl FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
 ) -> Result<Classified, E> {
-    let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
+    let prev = prev.filter(|m| capture.device.owns(m));
     let mut out = Classified {
         device: capture.device.clone(),
         collected_at: capture.collected_at,
@@ -153,6 +153,12 @@ fn classify_sections<'a, E>(
     // The rows of the new bytes of each section and table.
     let mut new_rows: BTreeMap<(usize, &str), Vec<Row>> = BTreeMap::new();
     let mut refresh = Vec::new();
+    // The store cannot inherit unscoped tables when we first persist a
+    // selector. Rebuild only this device's contributors from their scoped
+    // blobs, including unchanged sections proven by the legacy commands.
+    if capture.device.console_site().is_some() && prev.is_some_and(|m| m.console_site.is_none()) {
+        refresh.extend(0..capture.sections.len());
+    }
     for (i, raw) in capture.sections.iter().enumerate() {
         let spec = &raw.spec;
         let old = prev.and_then(|m| m.section(spec.name));
@@ -478,6 +484,7 @@ mod tests {
             sections: c.sections.clone(),
             tables: BTreeMap::new(),
             management_address: None,
+            console_site: None,
             ssh_host_key: None,
             other_names: Vec::new(),
             ha: rsim_store::HaSetting::None,

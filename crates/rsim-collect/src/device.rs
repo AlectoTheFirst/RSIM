@@ -87,6 +87,73 @@ pub struct Device {
     pub interval: Duration,
 }
 
+impl Device {
+    /// An API selector identifies the captured data. A geographic site
+    /// only affects later topology joins.
+    pub(crate) fn console_site(&self) -> Option<&str> {
+        match self.vendor {
+            Vendor::Unifi => Some(self.site.as_deref().unwrap_or("default")),
+            Vendor::Velocloud => Some(self.site.as_deref().unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    /// Reuse a previous capture only within its original API scope. Before
+    /// the selector was persisted, the site-qualified request paths were
+    /// the only section metadata that proved it, even on a failed read.
+    pub(crate) fn owns(&self, m: &rsim_store::DeviceManifest) -> bool {
+        if m.vendor != self.vendor.name() {
+            return false;
+        }
+        let Some(site) = self.console_site() else {
+            return m.console_site.is_none();
+        };
+        if self.id != m.device
+            || m.management_address
+                .as_ref()
+                .is_some_and(|a| a != &self.address)
+        {
+            return false;
+        }
+        // A failed initial read can have no management address. Preserve
+        // that failure, but never reuse unbound successful observations.
+        if m.management_address.is_none() && m.sections.iter().any(|s| s.blob.is_some()) {
+            return false;
+        }
+        if let Some(recorded) = &m.console_site {
+            return recorded == site;
+        }
+        let mut matched = false;
+        for s in &m.sections {
+            let agrees = match (self.vendor, s.name.as_str()) {
+                (Vendor::Velocloud, "edges_v2" | "bgp_sessions") => {
+                    let path = if s.name == "edges_v2" {
+                        "edges"
+                    } else {
+                        "bgpSessions"
+                    };
+                    s.command.starts_with("GET ")
+                        && s.command
+                            .rsplit_once("/enterprises/")
+                            .is_some_and(|(_, tail)| tail == format!("{site}/{path}"))
+                }
+                (Vendor::Unifi, "networks") => {
+                    s.command == format!("/proxy/network/api/s/{site}/rest/networkconf")
+                }
+                (Vendor::Unifi, "devices") => {
+                    s.command == format!("/proxy/network/api/s/{site}/stat/device")
+                }
+                _ => continue,
+            };
+            if !agrees {
+                return false;
+            }
+            matched = true;
+        }
+        matched
+    }
+}
+
 /// The time between 2 collections of a device with no setting.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 

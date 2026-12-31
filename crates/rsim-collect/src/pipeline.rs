@@ -462,12 +462,7 @@ impl Collector {
         }
         // A manual replacement has no manifest until its first request.
         for d in &devices {
-            if self
-                .state
-                .get(&d.id)
-                .is_some_and(|m| m.vendor != d.vendor.name())
-                && !due.contains_key(&d.id)
-            {
+            if self.state.get(&d.id).is_some_and(|m| !d.owns(m)) && !due.contains_key(&d.id) {
                 ids.remove(&d.id);
             }
         }
@@ -916,7 +911,7 @@ fn store_stage(
             cycle
                 .base()
                 .and_then(|s| s.devices.get(&c.device.id))
-                .filter(|m| m.vendor == c.device.vendor.name())
+                .filter(|m| c.device.owns(m))
                 .and_then(|m| m.management_address.clone())
         } else {
             Some(c.device.address.clone())
@@ -926,7 +921,7 @@ fn store_stage(
             Vendor::Vyos | Vendor::Nxos | Vendor::Iosxe | Vendor::Iosxr
         )
         .then_some(c.device.capture_bgp);
-        cycle.add_with_bgp_batches(
+        cycle.add_capture_batches(
             DeviceUpdate {
                 device: c.device.id.clone(),
                 vendor: c.device.vendor.name().to_string(),
@@ -939,6 +934,7 @@ fn store_stage(
                 ha: ha_of(&c.device.id),
             },
             capture_bgp,
+            c.device.console_site().map(str::to_string),
             || {
                 let Some(file) = &mut staged else {
                     return Ok(None);
@@ -984,7 +980,7 @@ fn store_stage(
         })
         .unwrap_or_default();
     for (d, m) in restated {
-        cycle.add_with_bgp(
+        cycle.add_capture_batches(
             DeviceUpdate {
                 other_names: names_of(&d),
                 ha: ha_of(&d),
@@ -997,6 +993,8 @@ fn store_stage(
                 ssh_host_key: m.ssh_host_key,
             },
             m.capture_bgp,
+            m.console_site,
+            || Ok(None),
         )?;
     }
     let snapshot = match cycle.prepare()? {

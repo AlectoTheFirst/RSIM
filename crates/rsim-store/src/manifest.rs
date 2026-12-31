@@ -169,6 +169,10 @@ pub struct DeviceManifest {
     /// `None` when the manifest does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_address: Option<String>,
+    /// The logical selector of an API collection. Absent for geographic
+    /// sites and for captures written before selectors were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_site: Option<String>,
     /// The pinned SSH host key of the device. `None` for a device with no
     /// pin and when the manifest does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +203,7 @@ impl DeviceManifest {
             || self.sections != other.sections
             || self.tables != other.tables
             || self.management_address != other.management_address
+            || self.console_site != other.console_site
             || self.ssh_host_key != other.ssh_host_key
             || self.other_names != other.other_names
             || self.ha != other.ha

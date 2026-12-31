@@ -133,6 +133,8 @@ The `devices` table appends `acl_validation`. Each cell contains a JSON array en
 
 When configuration collection fails on an NX-OS, IOS-XE, IOS-XR or VyOS device, the twin keeps its identity. Retained interface names can identify an ingress or the far side of a link reported by a current neighbour. Traffic reaching that ingress stops with `Unknown` and reason `not_collected`. Retained addresses prevent an internal gateway from being mistaken for an external exit. The failed device contributes no routes, adjacencies or links from its old configuration. Other paths continue to use their current evidence.
 
+Changing a UniFi site, VeloCloud enterprise or the address of the corresponding API server withdraws that device’s former observations. A manual device then needs a new collection request. Earlier snapshots retain their original scope.
+
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
 For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing. An ordinary cycle publishes both loss and recovery of module authority. The affected edge reports partial coverage even when the enterprise read succeeded. A stale module is retried on the next cycle, including after a restart.

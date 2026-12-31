@@ -78,6 +78,7 @@ fn classify_bench(c: &mut Criterion) {
         sections: first.sections.clone(),
         tables: Default::default(),
         management_address: None,
+        console_site: None,
         ssh_host_key: None,
         other_names: Vec::new(),
         ha: rsim_store::HaSetting::None,

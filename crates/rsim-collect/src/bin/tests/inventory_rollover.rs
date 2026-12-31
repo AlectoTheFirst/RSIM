@@ -366,3 +366,118 @@ async fn scheduled_collection_reloads_only_the_changed_inventory_scope() {
     assert_eq!(c.store().snapshot(first).unwrap(), old);
     assert!(db.migrate().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_manual_tenant_cannot_inherit_another_tenants_capture_after_restart() {
+    let Some(db) = rsim_inventory::test_database("collect_inventory_scope").await else {
+        return;
+    };
+    let env = parse_env(
+        "VELOCLOUD_LAB_URL=https://192.0.2.3\n\
+        VELOCLOUD_LAB_ENTERPRISES=ent-a,ent-b\nVELOCLOUD_LAB_TOKEN=unused-test-value\n\
+        VELOCLOUD_LAB_RELEASE=6.4.0\n",
+    );
+    db.apply("tester", &import_changes(import(&env).unwrap()))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(CycleClock(AtomicU64::new(START)));
+    let local = LocalSettings {
+        env: &env,
+        key: None,
+        edge_arp: &[],
+    };
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let other = "vco-lab-ent-b";
+    let mut previous = None;
+    // Open a new writer and lose every in-memory scheduler entry each time.
+    // The operator keeps both devices manual across the selector edits.
+    for (i, site) in ["ent-a", "ent-a", "ent-c", "ent-c", "ent-a"]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            let mut rows = db.load().await.unwrap().devices;
+            for d in &mut rows {
+                d.settings.collection = Some(CollectionMode::Manual);
+                if d.name == TENANT {
+                    d.console_site = Some(site.into());
+                }
+            }
+            if i != 3 {
+                db.apply(
+                    "tester",
+                    &rows.into_iter().map(Change::PutDevice).collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let store = Store::open(dir.path(), Keys::new([1; 32], [2; 32])).unwrap();
+        let mut c = Collector::new(
+            store,
+            Box::new(Vec::<Device>::new()),
+            Schedule::default(),
+            Limits::default(),
+            clock.clone(),
+        )
+        .unwrap();
+        let (inv, devices) = configure_from_inventory(
+            &db,
+            &local,
+            &Arc::new(TrustStore::memory(PinPolicy::Strict)),
+            &Arc::new(VelocloudMemory::new()),
+            &mut c,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        c = mock(c, &devices, &t, 75);
+        let at = i as u64 * 10;
+        if i == 0 {
+            cycle(&mut c, &clock, at, &t, &[TENANT.into(), other.into()]).await;
+            let (pin, first) = c.store().pinned_snapshot(None).unwrap().unwrap();
+            assert_eq!(first.devices[TENANT].console_site.as_deref(), Some(site));
+            previous = Some((pin, first));
+            continue;
+        }
+        let (pin, first) = previous.as_ref().unwrap();
+        let idle = cycle(&mut c, &clock, at, &t, &[]).await;
+        let before = c.store().latest().unwrap().unwrap();
+        assert_eq!(before.manifest.inventory_version, Some(inv.version));
+        assert_eq!(before.devices[other], first.devices[other]);
+        if i == 2 || i == 4 {
+            assert_eq!(idle.removed, [TENANT]);
+            assert!(!before.devices.contains_key(TENANT));
+            db.request_collection("tester", &[TENANT.into()])
+                .await
+                .unwrap();
+            c.request(db.take_collection_requests().await.unwrap());
+            cycle(&mut c, &clock, at + 1, &t, &[TENANT.into()]).await;
+        } else {
+            assert!(idle.removed.is_empty());
+            assert_eq!(before.devices[TENANT].console_site.as_deref(), Some(site));
+            if i == 1 {
+                assert_eq!(before.devices[TENANT], first.devices[TENANT]);
+            }
+            if i == 3 {
+                assert!(idle.snapshot.is_none());
+            }
+        }
+        let latest = c.store().latest().unwrap().unwrap();
+        let current = &latest.devices[TENANT];
+        assert_eq!(current.console_site.as_deref(), Some(site));
+        let section = current.section("edges_v2").unwrap();
+        assert_eq!(
+            section.command,
+            format!("GET /api/sdwan/v2/enterprises/{site}/edges")
+        );
+        let body = c.store().read_blob(&section.blob.unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!([{"name":site}])
+        );
+        assert_eq!(latest.devices[other], first.devices[other]);
+        assert_eq!(&pin.snapshot(first.manifest.cycle).unwrap(), first);
+    }
+}
