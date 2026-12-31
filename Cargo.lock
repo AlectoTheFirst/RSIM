@@ -3595,8 +3595,11 @@ dependencies = [
  "getrandom 0.4.4",
  "rsim-core",
  "rsim-engine",
+ "rsim-functions",
  "rsim-ingest",
+ "rsim-routing",
  "rsim-store",
+ "rsim-topologies",
  "tempfile",
 ]
 
