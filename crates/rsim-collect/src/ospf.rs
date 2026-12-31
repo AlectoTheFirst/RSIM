@@ -292,7 +292,12 @@ impl Ages {
     fn text(&mut self, bytes: &[u8]) {
         let mut scope = AgeKey::default();
         for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
-            if let Some((_, rest)) = line.split_once("(Process ID ") {
+            if let Some(vrf) = line.strip_prefix("OSPF VRF: ") {
+                scope = AgeKey {
+                    vrf: vrf.to_owned(),
+                    ..AgeKey::default()
+                };
+            } else if let Some((_, rest)) = line.split_once("(Process ID ") {
                 // A named IOS process header includes the VRF here.
                 scope.process = rest.split(')').next().unwrap_or_default().to_owned();
                 scope.area = None;
@@ -466,20 +471,22 @@ pub fn iosxe() -> Vec<SectionSpec> {
     )
 }
 
-/// The OSPF sections of an IOS XR router: the processes of the default
-/// VRF.
+/// The default IOS XR commands. Cisco NCS 5500 OSPF and OSPFv3
+/// command references, show ospf database and show ospfv3 database.
+/// The typed database commands already give the detail. Named scopes
+/// insert the VRF immediately after the protocol.
 pub fn iosxr() -> Vec<SectionSpec> {
     cisco_specs(
         [
             "show ospf",
             "show ospf interface",
             "show ospf neighbor",
-            "show ospf database router detail",
-            "show ospf database network detail",
-            "show ospf database summary detail",
-            "show ospf database asbr-summary detail",
-            "show ospf database external detail",
-            "show ospf database nssa-external detail",
+            "show ospf database router",
+            "show ospf database network",
+            "show ospf database summary",
+            "show ospf database asbr-summary",
+            "show ospf database external",
+            "show ospf database nssa-external",
         ],
         [
             "show ospfv3",
@@ -487,8 +494,8 @@ pub fn iosxr() -> Vec<SectionSpec> {
             "show ospfv3 neighbor",
             "show ospfv3 database router",
             "show ospfv3 database network",
-            "show ospfv3 database inter-area-prefix",
-            "show ospfv3 database inter-area-router",
+            "show ospfv3 database inter-area prefix",
+            "show ospfv3 database inter-area router",
             "show ospfv3 database external",
             "show ospfv3 database nssa-external",
             "show ospfv3 database link",

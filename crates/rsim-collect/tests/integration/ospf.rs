@@ -1,4 +1,4 @@
-//! The OSPF sections of NX-OS, IOS XE and VyOS on the fake transport, and
+//! The OSPF sections of NX-OS, IOS XE, IOS XR and VyOS on the fake transport, and
 //! the change hash of the IOS XE, IOS XR and VyOS sections, with the
 //! synthetic answers of `rsim-ingest/tests/fixtures/ospf/`.
 
@@ -46,6 +46,8 @@ fn specs(vendor: Vendor) -> Vec<SectionSpec> {
     match vendor {
         Vendor::Nxos => rsim_collect::nxos::sections_with(false, CaptureBgp::Off),
         Vendor::Iosxe => rsim_collect::iosxe::sections_with(CaptureBgp::Off),
+        #[cfg(feature = "iosxr")]
+        Vendor::Iosxr => rsim_collect::iosxr::sections_with(CaptureBgp::Off),
         _ => rsim_collect::vyos::sections_with(CaptureBgp::Off),
     }
 }
@@ -117,6 +119,8 @@ fn env(vendor: Vendor, name: &str) -> Env {
     let source: Arc<dyn Source> = match vendor {
         Vendor::Nxos => Arc::new(rsim_collect::nxos::NxosSource::new(t.clone())),
         Vendor::Iosxe => Arc::new(rsim_collect::iosxe::IosxeSource::new(t.clone())),
+        #[cfg(feature = "iosxr")]
+        Vendor::Iosxr => Arc::new(rsim_collect::iosxr::IosxrSource::new(t.clone())),
         _ => Arc::new(rsim_collect::vyos::VyosSource::new(t.clone())),
     };
     let c = Collector::new(
@@ -802,6 +806,138 @@ async fn frr_reads_a_named_ipv6_process_independently_of_the_default_and_ipv4() 
             );
             if let Some(r) = route {
                 assert_eq!(r.next_hops[0].gateway.to_string(), "fe80::2");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "iosxr")]
+#[tokio::test(start_paused = true)]
+async fn xr_separates_reused_process_ids_in_named_and_default_command_replies() {
+    use rsim_routing::{
+        Platform,
+        ospf::{OspfProfile, compute},
+    };
+    let mut e = env(Vendor::Iosxr, "iosxr");
+    let config = "router ospf 1\n area 0\n !\n vrf BLUE\n  area 0\n !\n!\nrouter ospfv3 1\n area 0\n !\n vrf RED\n  area 0\n !\n!\nrouter bgp 65001\n vrf OTHER\n!\n";
+    set(&e.t, Vendor::Iosxr, "config", config);
+    let mut plan = vec![];
+    for (sections, proto, scope) in [
+        (rsim_collect::ospf::V2.as_slice(), "show ospf", "BLUE"),
+        (rsim_collect::ospf::V3.as_slice(), "show ospfv3", "RED"),
+    ] {
+        for &name in sections {
+            let cmd =
+                command(Vendor::Iosxr, name).replacen(proto, &format!("{proto} vrf {scope}"), 1);
+            let text =
+                fixture("iosxr", name).replace("GigabitEthernet0/0/0/", "GigabitEthernet0/1/0/");
+            e.t.reply("r1", &cmd, Ok(text.into_bytes()));
+            plan.push(("r1".to_owned(), cmd));
+        }
+    }
+    for cmd in [
+        "show ospf vrf BLUE database router",
+        "show ospf vrf BLUE database external",
+        "show ospfv3 vrf RED database inter-area prefix",
+        "show ospfv3 vrf RED database inter-area router",
+        "show ospfv3 vrf RED database external",
+    ] {
+        assert!(plan.contains(&("r1".into(), cmd.into())), "{cmd}");
+    }
+    for (age, denied, publish) in [
+        (100, false, true),
+        (200, false, false),
+        (3600, false, true),
+        (100, false, true),
+        (100, true, true),
+        (100, false, true),
+    ] {
+        e.t.clear_log();
+        let reply = if denied {
+            "% Permission denied".to_string()
+        } else {
+            swap(
+                "iosxr",
+                "ospfv3_lsdb_external",
+                &[
+                    ("LS age: 100", &format!("LS age: {age}")),
+                    (
+                        "Metric Type: 1 (Comparable directly to link state metric)",
+                        "Metric Type: 2",
+                    ),
+                ],
+            )
+        };
+        e.t.reply(
+            "r1",
+            "show ospfv3 vrf RED database external",
+            Ok(reply.into_bytes()),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(
+            e.c.run_cycle().await.unwrap().snapshot.is_some(),
+            publish,
+            "age {age} denied {denied}"
+        );
+        let mut cmds =
+            e.t.log()
+                .into_iter()
+                .filter(|(_, cmd)| cmd.starts_with("show ospf") && cmd.contains(" vrf "))
+                .collect::<Vec<_>>();
+        cmds.sort();
+        plan.sort();
+        assert_eq!(cmds, plan);
+        let observed = read(&e, "iosxr");
+        let ipv6 = &observed.outcomes[&Version::V3];
+        assert_eq!(
+            ipv6.outcome,
+            if denied {
+                Outcome::Partial
+            } else {
+                Outcome::Complete
+            }
+        );
+        if denied {
+            assert!(
+                ipv6.detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("ospfv3_lsdb_external VRF RED failed")
+            );
+        }
+        assert_eq!(observed.outcomes[&Version::V2].outcome, Outcome::Complete);
+        assert_eq!(observed.of(Version::V2, "BLUE").count(), 1);
+        assert_eq!(observed.of(Version::V2, "RED").count(), 0);
+        assert_eq!(observed.of(Version::V3, "BLUE").count(), 0);
+        for scope in ["RED", "default"] {
+            let red = scope == "RED";
+            let db = observed.of(Version::V3, scope).next().unwrap();
+            assert_eq!(db.neighbors.len(), 2);
+            let gig = &db.interfaces[0];
+            assert_eq!(
+                gig.name,
+                if red {
+                    "GigabitEthernet0/1/0/0"
+                } else {
+                    "GigabitEthernet0/0/0/0"
+                }
+            );
+            let expected = 3 + if red {
+                1 + fixture("iosxr", "ospfv3_interfaces").lines().count() as u32
+            } else {
+                0
+            };
+            assert_eq!(gig.span.first_line, expected);
+            let calc = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxr));
+            let ext = calc.route("2001:db8:98::/64".parse().unwrap());
+            let metric = if red {
+                (!denied && age < 3600).then_some(20)
+            } else {
+                Some(40)
+            };
+            assert_eq!(ext.map(|r| r.known_metric()), metric.map(Some));
+            if let Some(route) = ext {
+                assert_eq!(route.next_hops[0].gateway.to_string(), "fe80::2");
             }
         }
     }

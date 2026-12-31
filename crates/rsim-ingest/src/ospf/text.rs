@@ -153,7 +153,7 @@ struct Iface {
 
 /// The interfaces of the interface section: each header line `<name> is
 /// up` with an area below it.
-fn interfaces(text: &str, file: &str) -> Vec<Iface> {
+fn interfaces(text: &str, file: &str, offset: u32) -> Vec<Iface> {
     let mut out = Vec::new();
     let mut cur: Option<(Iface, u32)> = None;
     let mut last = 0;
@@ -166,7 +166,7 @@ fn interfaces(text: &str, file: &str) -> Vec<Iface> {
         }
     };
     for (n, line) in text.lines().enumerate() {
-        let n = n as u32 + 1;
+        let n = offset + n as u32 + 1;
         let t = line.trim();
         if !line.starts_with(' ')
             && let Some((name, rest)) = t.split_once(" is ")
@@ -241,7 +241,7 @@ fn interfaces(text: &str, file: &str) -> Vec<Iface> {
 /// The neighbours of a neighbour table: each line whose first word is a
 /// router ID and whose third word is the state. The address is the first
 /// address after the state, and the interface is the last word.
-fn neighbors(text: &str, file: &str) -> Vec<Neighbor> {
+fn neighbors(text: &str, file: &str, offset: u32) -> Vec<Neighbor> {
     text.lines()
         .enumerate()
         .filter_map(|(n, line)| {
@@ -256,7 +256,7 @@ fn neighbors(text: &str, file: &str) -> Vec<Neighbor> {
                 address: w[3..].iter().find_map(|x| x.parse::<IpAddr>().ok()),
                 interface: w.last().map(|s| s.to_string()),
                 state: Some(state.split('/').next().unwrap_or_default().to_string()),
-                span: SourceSpan::line(file, n as u32 + 1),
+                span: SourceSpan::line(file, offset + n as u32 + 1),
             })
         })
         .collect()
@@ -267,6 +267,7 @@ fn neighbors(text: &str, file: &str) -> Vec<Neighbor> {
 fn lsas(
     text: &str,
     file: &str,
+    offset: u32,
     routers: &mut BTreeMap<(String, Option<String>), RouterId>,
 ) -> Vec<(RawLsa, Option<String>)> {
     let mut out: Vec<(RawLsa, Option<String>)> = Vec::new();
@@ -284,7 +285,7 @@ fn lsas(
         }
     };
     for (n, line) in text.lines().enumerate() {
-        let n = n as u32 + 1;
+        let n = offset + n as u32 + 1;
         let t = line.trim();
         if t.contains("Router with ID (") {
             finish(&mut cur, last, &mut out);
@@ -456,13 +457,108 @@ pub(crate) fn cisco<'a>(
     a: &impl Fn(&str) -> Answer<'a>,
     config: Option<Answer<'a>>,
 ) -> Build {
+    const MARKER: &[u8] = b"OSPF VRF: ";
+    if config.is_some()
+        || !v
+            .names()
+            .into_iter()
+            .any(|n| matches!(a(n), Answer::Fresh(bytes, _) if bytes.starts_with(MARKER)))
+    {
+        return cisco_scope(v, &|name| (a(name), 0), config, "default");
+    }
+
+    // XR scopes each command independently. A process ID may recur in
+    // different VRFs. Keep each command's raw byte slice and the original
+    // line offset for its interface, adjacency and LSA spans.
+    type Sections<'a> = BTreeMap<&'static str, (Answer<'a>, u32)>;
+    let mut groups = BTreeMap::<&str, Sections<'_>>::new();
+    let mut out = Build::default();
+    for name in v.names() {
+        let Answer::Fresh(bytes, file) = a(name) else {
+            continue;
+        };
+        if !bytes.starts_with(MARKER) {
+            groups
+                .entry("default")
+                .or_default()
+                .insert(name, (Answer::Fresh(bytes, file), 0));
+            continue;
+        }
+        let mut start = 0;
+        let mut previous = None;
+        for (index, line) in bytes.split_inclusive(|c| *c == b'\n').enumerate() {
+            if let Some(header) = line.strip_prefix(MARKER)
+                && let Ok(vrf) = std::str::from_utf8(header)
+            {
+                if let Some((scope, begin, offset)) = previous.take() {
+                    groups
+                        .entry(scope)
+                        .or_default()
+                        .insert(name, (Answer::Fresh(&bytes[begin..start], file), offset));
+                }
+                let vrf = vrf.trim_end();
+                if let Some(failed) = vrf.strip_suffix(" failed") {
+                    out.unread
+                        .push(format!("{name} VRF {failed} failed at line {}", index + 1));
+                } else {
+                    previous = Some((vrf, start + line.len(), index as u32 + 1));
+                }
+            }
+            start += line.len();
+        }
+        if let Some((scope, begin, offset)) = previous {
+            groups
+                .entry(scope)
+                .or_default()
+                .insert(name, (Answer::Fresh(&bytes[begin..], file), offset));
+        }
+    }
+    for (scope, sections) in groups {
+        let mut group = cisco_scope(
+            v,
+            &|name| {
+                sections
+                    .get(name)
+                    .copied()
+                    .unwrap_or((Answer::NotCollected, 0))
+            },
+            None,
+            scope,
+        );
+        let before = group.dbs.len();
+        group.dbs.retain(|(vrf, _), _| vrf == scope);
+        if before != group.dbs.len() {
+            out.unread.push(format!(
+                "{} VRF {scope} reported a different VRF",
+                v.process
+            ));
+        }
+        out.neighbor_tables.extend(
+            group
+                .neighbor_tables
+                .into_iter()
+                .filter(|(vrf, _, _)| vrf == scope),
+        );
+        out.dbs.extend(group.dbs);
+        out.unread.extend(group.unread);
+        out.lsas += group.lsas;
+    }
+    out
+}
+
+fn cisco_scope<'a>(
+    v: &VersionSections,
+    a: &impl Fn(&str) -> (Answer<'a>, u32),
+    config: Option<Answer<'a>>,
+    scope: &str,
+) -> Build {
     let version = v.version;
     let mut b = Build::default();
     let text = |x: Answer<'a>| match x {
         Answer::Fresh(bytes, file) => Some((String::from_utf8_lossy(bytes).into_owned(), file)),
         _ => None,
     };
-    let procs = text(a(v.process))
+    let procs = text(a(v.process).0)
         .map(|(t, _)| processes(&t))
         .unwrap_or_default();
     let (cfg, cfg_missing) = match (version, config.map(text)) {
@@ -475,7 +571,7 @@ pub(crate) fn cisco<'a>(
             .get(process)
             .and_then(|p| p.vrf.clone())
             .or_else(|| cfg.get(process).cloned())
-            .unwrap_or_else(|| "default".to_string())
+            .unwrap_or_else(|| scope.to_string())
     };
     for (name, p) in &procs {
         let db = b.db(version, &vrf_of(name), name);
@@ -483,8 +579,9 @@ pub(crate) fn cisco<'a>(
         db.area_types = p.areas.clone();
     }
     let first_process = procs.keys().next().cloned();
-    let ifaces = text(a(v.interfaces))
-        .map(|(t, f)| interfaces(&t, f))
+    let (answer, offset) = a(v.interfaces);
+    let ifaces = text(answer)
+        .map(|(t, f)| interfaces(&t, f, offset))
         .unwrap_or_default();
     let mut process_of_iface = BTreeMap::new();
     for i in ifaces {
@@ -494,8 +591,9 @@ pub(crate) fn cisco<'a>(
         process_of_iface.insert(i.interface.name.clone(), p.clone());
         b.db(version, &vrf_of(&p), &p).interfaces.push(i.interface);
     }
-    if let Some((t, f)) = text(a(v.neighbors)) {
-        let rows = neighbors(&t, f);
+    let (answer, offset) = a(v.neighbors);
+    if let Some((t, f)) = text(answer) {
+        let rows = neighbors(&t, f, offset);
         let entries = t
             .lines()
             .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
@@ -521,10 +619,11 @@ pub(crate) fn cisco<'a>(
     }
     let mut routers = BTreeMap::new();
     for (name, lsa_type) in v.lsdb {
-        let Some((t, f)) = text(a(name)) else {
+        let (answer, offset) = a(name);
+        let Some((t, f)) = text(answer) else {
             continue;
         };
-        for (mut raw, vrf) in lsas(&t, f, &mut routers) {
+        for (mut raw, vrf) in lsas(&t, f, offset, &mut routers) {
             raw.vrf = vrf.unwrap_or_else(|| vrf_of(&raw.process));
             b.add(version, *lsa_type, &raw);
         }
