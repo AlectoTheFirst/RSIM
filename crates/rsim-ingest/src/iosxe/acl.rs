@@ -36,7 +36,11 @@ fn list(name: &str, line: u32) -> Acl {
 
 /// Preserve entry order and row errors. A template error on one line must
 /// not discard the other lists. Route both grammars through add_entry.
-pub(super) fn lists(bytes: &[u8], file: &str) -> Result<BTreeMap<String, AclList>, String> {
+pub(super) fn lists(
+    bytes: &[u8],
+    file: &str,
+    no_filters: bool,
+) -> Result<BTreeMap<String, AclList>, String> {
     #[cfg(test)]
     crate::iosxr::state::decode_counts::record(super::profile::PLATFORM, file);
     let mut out = BTreeMap::<String, AclList>::new();
@@ -111,7 +115,9 @@ pub(super) fn lists(bytes: &[u8], file: &str) -> Result<BTreeMap<String, AclList
         }
         observed.ordered.push(row);
     }
-    if out.is_empty() {
+    // An empty command reply alone does not establish that no interface
+    // uses a list. A damaged header or a clock line alone is not empty.
+    if out.is_empty() && !(bytes.is_empty() && no_filters) {
         return Err("no IPv4 access list header".into());
     }
     Ok(out)
@@ -119,21 +125,39 @@ pub(super) fn lists(bytes: &[u8], file: &str) -> Result<BTreeMap<String, AclList
 
 /// A line of show ip interface describes one binding. An omitted line does
 /// not remove a binding established by the running configuration.
-pub(super) fn bindings(bytes: &[u8], file: &str, names: &Names) -> Result<AclBindings, String> {
+pub(super) fn bindings(
+    bytes: &[u8],
+    file: &str,
+    names: &Names,
+    interfaces: Option<&BTreeMap<String, crate::iosxr::state::IfState>>,
+) -> Result<(AclBindings, bool), String> {
     let mut out = AclBindings::new();
+    let mut headers = BTreeSet::new();
+    let mut disabled = BTreeSet::new();
+    let mut clean = true;
     let mut current = None;
     for (index, line) in rsim_textfsm::split_lines(&String::from_utf8_lossy(bytes)).enumerate() {
+        if line.trim_start().starts_with('%') || line.contains("--More--") {
+            clean = false;
+        }
         if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
             current = line
                 .split_once(" is ")
                 .filter(|(_, body)| body.contains("line protocol is "))
                 .map(|(i, _)| names.resolve(i));
+            if let Some(interface) = &current {
+                clean &= headers.insert(interface.clone());
+            }
             continue;
         }
         let Some(interface) = current.as_ref() else {
             continue;
         };
         let words: Vec<_> = line.split_whitespace().collect();
+        if words == ["Internet", "protocol", "processing", "disabled"] {
+            disabled.insert(interface.clone());
+            continue;
+        }
         let [
             dir @ ("Inbound" | "Outgoing"),
             "access",
@@ -162,10 +186,29 @@ pub(super) fn bindings(bytes: &[u8], file: &str, names: &Names) -> Result<AclBin
             })
             .or_insert(entry);
     }
-    if out.is_empty() {
+    // Reconcile the complete inventory from show interfaces. Every
+    // interface must explicitly disable IPv4 or report both directions.
+    // Unused configured lists are still compared by name during lowering.
+    let no_filters = clean
+        && interfaces.is_some_and(|inventory| {
+            !inventory.is_empty()
+                && names.configured().all(|i| inventory.contains_key(i))
+                && inventory.keys().eq(headers.iter())
+                && inventory.keys().all(|name| {
+                    ["in", "out"].into_iter().all(|dir| {
+                        let row = out.get(&(name.clone(), dir));
+                        if disabled.contains(name) {
+                            row.is_none()
+                        } else {
+                            row.is_some_and(|b| b.name.is_none() && !b.conflict)
+                        }
+                    })
+                })
+        });
+    if out.is_empty() && !no_filters {
         return Err("no IPv4 ACL binding rows".into());
     }
-    Ok(out)
+    Ok((out, no_filters))
 }
 
 fn icmp(value: &(String, Option<String>)) -> Option<(u8, Option<u8>)> {

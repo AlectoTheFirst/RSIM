@@ -188,10 +188,20 @@ pub(crate) fn read_with_routes(
     let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
     let (bundles, bundle_coverage) =
         crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
+    let interfaces = section(sections, "interfaces", |p, _| Ok(interfaces(p, names)));
+    let bindings = sections.get("acl_bindings").map(|(bytes, file)| {
+        super::acl::bindings(
+            bytes,
+            file,
+            names,
+            interfaces.as_ref().and_then(|i| i.as_ref().ok()),
+        )
+    });
+    let no_filters = matches!(bindings, Some(Ok((_, true))));
     State {
         ipv6_routes,
         l3: crate::iosxr::state::State {
-            interfaces: section(sections, "interfaces", |p, _| Ok(interfaces(p, names))),
+            interfaces,
             rib,
             ipv6_vrfs,
             nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
@@ -223,10 +233,8 @@ pub(crate) fn read_with_routes(
         },
         acls: sections
             .get("acls")
-            .map(|(bytes, file)| super::acl::lists(bytes, file)),
-        acl_bindings: sections
-            .get("acl_bindings")
-            .map(|(bytes, file)| super::acl::bindings(bytes, file, names)),
+            .map(|(bytes, file)| super::acl::lists(bytes, file, no_filters)),
+        acl_bindings: bindings.map(|b| b.map(|(rows, _)| rows)),
         vrrp: section(sections, "vrrp", |p, _| hsrp(p, names)),
         hsrp_detail: section(sections, "hsrp_detail", |p, _| {
             groups(p, names, "VIRTUAL_IP", "ACTIVE_VIRTUAL_MAC")

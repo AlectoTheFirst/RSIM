@@ -963,6 +963,157 @@ L   FF00::/8 [0/0]
 }
 
 #[tokio::test(start_paused = true)]
+async fn empty_acl_replies_require_a_complete_unbound_interface_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let store = Store::open(
+        data.join("store"),
+        rsim_test_support::fixture_store::keys(&data),
+    )
+    .unwrap();
+    let t = Arc::new(FakeTransport::default());
+    load(&t);
+    let mut collector = Collector::new(
+        store,
+        Box::new(vec![router()]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(IosxeSource::new(t.clone())));
+    let one = fixture("interfaces.txt");
+    let two = one
+        .replace("GigabitEthernet1", "GigabitEthernet2")
+        .replace("0000.5e00.5302", "0000.5e00.5303")
+        .replace("198.51.100.2", "203.0.113.2");
+    let both = format!("{one}{two}");
+    let first = "Gi1 is up, line protocol is up\n  Inbound access list is not set\n  Outgoing access list is not set\n";
+    let complete = format!("{first}{}", first.replace("Gi1", "Gi2"));
+    let short = complete
+        .strip_suffix("  Outgoing access list is not set\n")
+        .unwrap();
+    let applied = complete.replacen("not set", "EDGE-IN", 1);
+    let conflict = format!("{complete}  Inbound access list is EDGE-IN\n");
+    let disabled =
+        format!("{first}Gi2 is up, line protocol is up\n  Internet protocol processing disabled\n");
+    let lists = fixture("acls.txt");
+    let check = |cycle, expected: Option<&str>| {
+        let model =
+            rsim_cli::model::load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+        let devices = rsim_cli::commands::devices("lab", &model);
+        let health = devices
+            .devices
+            .iter()
+            .find(|d| d.device == "e1")
+            .unwrap()
+            .collection
+            .as_ref()
+            .unwrap();
+        let failure = health.failed_sections.iter().find(|s| s.section == "acls");
+        assert_eq!(
+            failure.map(|s| s.state.as_str()),
+            expected,
+            "{cycle} {health:?}"
+        );
+        health.acl_validation.clone()
+    };
+    let mut damaged = None;
+    for (inventory, bindings, reply, expected) in [
+        (&both, complete.as_str(), Some(""), None),
+        (&both, short, Some(""), Some("unread")),
+        (&both, first, Some(""), Some("unread")),
+        // Matching cuts in both reports still omit a configured interface.
+        (&one, first, Some(""), Some("unread")),
+        (&both, &applied, Some(""), Some("unread")),
+        // An active list absent from this configuration contradicts
+        // the binding even with a readable operational list.
+        (&both, &applied, Some(lists.as_str()), Some("conflict")),
+        (&both, &conflict, Some(""), Some("unread")),
+        (&both, &disabled, Some(""), None),
+        (
+            &both,
+            &complete,
+            Some("Extended IP access li\n"),
+            Some("unread"),
+        ),
+        (
+            &both,
+            &complete,
+            Some("Load for five secs: 1%\n"),
+            Some("unread"),
+        ),
+        (&both, &complete, Some(""), None),
+        (&both, &complete, None, Some("stale")),
+        (&both, &complete, Some(""), None),
+    ] {
+        t.clear_log();
+        set(&t, "interfaces", inventory);
+        set(&t, "acl_bindings", bindings);
+        t.reply(
+            "e1",
+            "show ip access-lists",
+            reply
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or(TransportError::Timeout),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        for cmd in [
+            "show ip interface",
+            "show interfaces",
+            "show running-config",
+            "show ip access-lists",
+        ] {
+            assert!(
+                t.log().contains(&("e1".to_string(), cmd.to_string())),
+                "{cmd}"
+            );
+        }
+        let validation = check(cycle, expected);
+        if expected == Some("conflict") {
+            assert!(validation.iter().any(|v| {
+                v.list == "EDGE-IN"
+                    && v.fields == ["binding"]
+                    && !v.unread
+                    && v.direction.as_deref() == Some("in")
+                    && v.provenance
+                        .iter()
+                        .any(|s| s.file.starts_with("e1/config@"))
+                    && v.provenance
+                        .iter()
+                        .any(|s| s.file.starts_with("e1/acl_bindings@"))
+            }));
+        }
+        if expected == Some("unread") {
+            damaged.get_or_insert(cycle);
+        }
+    }
+    // A configured but unused list can still lack an observed counterpart.
+    let original = fixture("config.txt").replace("HOST", "e1");
+    let added = original.replace(
+        "\nend\n",
+        "\nip access-list extended UNUSED\n 10 permit ip any any\n!\nend\n",
+    );
+    for (cfg, missing) in [(&added, true), (&original, false)] {
+        set(&t, "config", cfg);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        let validation = check(cycle, missing.then_some("unread"));
+        assert_eq!(validation.len(), usize::from(missing), "{validation:?}");
+        if missing {
+            assert_eq!(validation[0].list, "UNUSED");
+            assert_eq!(validation[0].fields, ["list unavailable"]);
+            assert!(validation[0].unread);
+        }
+    }
+    check(damaged.unwrap(), Some("unread"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_active_named_ipv6_table_has_an_independent_read_and_line_numbers() {
     let mut e = env();
     let mut vrfs = fixture("vrfs.txt");

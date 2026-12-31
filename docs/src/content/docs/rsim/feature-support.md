@@ -106,6 +106,8 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 
 The IOS-XR ACL reader accepts [signed TCP flags](/RSIM/rsim/assumptions/#documented-vendor-rules) with or without spaces after the signs.
 
+On IOS-XE, rsim checks an empty IPv4 access list report against the complete interface inventory. Each interface must report IPv4 processing disabled or no filters in either direction. A configured list missing from the report still appears in ACL validation.
+
 ## Overlays and tunnels
 
 | Operation | NX-OS | VyOS | VeloCloud |
