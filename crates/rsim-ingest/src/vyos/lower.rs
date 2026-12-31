@@ -426,6 +426,7 @@ pub type Layer2Links = BTreeMap<String, (FunctionId, Vec<SourceSpan>, Option<Lin
 pub fn interface_facts(col: &Collected, iface: &str) -> Option<LinkEnd> {
     let r = col.read_speeds().iter().find(|r| *r.interface == *iface)?;
     Some(LinkEnd {
+        endpoint: None,
         speed_mbps: r.mbps,
         full_duplex: r.duplex.as_deref().map(|d| d == "full"),
         media: None,

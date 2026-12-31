@@ -2197,7 +2197,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     }
 
     let mut l2_far: L2Far = BTreeMap::new();
-    let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
+    let facts = |e: &End| -> Option<LinkEnd> {
+        let mut end = switches
+            .get(&e.0)?
+            .facts
+            .get(&e.1)
+            .cloned()
+            .unwrap_or_default();
+        end.endpoint = Some((e.0.clone(), e.1.clone()));
+        Some(end)
+    };
     for (a, b, spans) in links {
         if doubled.contains(&a) || doubled.contains(&b) {
             continue;

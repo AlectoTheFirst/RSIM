@@ -443,6 +443,7 @@ impl<'a> L<'a> {
     fn port_facts(&self, d: &Device, idx: u32) -> LinkEnd {
         let p = ports(self.site, d).into_iter().find(|p| p.idx == idx);
         LinkEnd {
+            endpoint: None,
             speed_mbps: p.as_ref().and_then(|p| p.speed),
             full_duplex: p.as_ref().and_then(|p| p.full_duplex),
             media: p.and_then(|p| p.media),
@@ -2468,6 +2469,7 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
             s.facts.insert(
                 name,
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: p.speed,
                     full_duplex: p.full_duplex,
                     media: p.media.clone(),

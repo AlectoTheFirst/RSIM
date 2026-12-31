@@ -390,6 +390,7 @@ pub fn lower_state(
             sum.facts.insert(
                 name.clone(),
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: s.speed_mbps,
                     full_duplex: s.full_duplex,
                     media: None,

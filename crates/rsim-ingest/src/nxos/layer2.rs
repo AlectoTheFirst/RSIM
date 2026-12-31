@@ -1012,6 +1012,7 @@ impl L<'_> {
             sum.facts.insert(
                 port,
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: r.mbps,
                     full_duplex: r.duplex.as_deref().map(|d| d == "full"),
                     media: None,

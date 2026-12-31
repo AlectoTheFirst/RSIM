@@ -746,3 +746,53 @@ fn text_rib_paths_come_from_the_pinned_fresh_section() {
     drop((failed, original));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mtu_uses_the_cable_end_selected_before_ingress_handoffs() {
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("triangle");
+    fixture_store::write_triangle(&dir);
+    let topology = format!("store:{}", dir.display());
+    let twin = commands::load(&topology).unwrap();
+    let links = rsim_cli::tables::twin_links(&twin);
+    let all = rsim_cli::tables::collected_mtu(&twin).unwrap();
+    assert_eq!(links.len(), 6);
+    for ((a, p), (b, q)) in [
+        (("r1", 1), ("r2", 1)),
+        (("r1", 2), ("r3", 1)),
+        (("r2", 2), ("r3", 2)),
+    ] {
+        for ((local, i), (far, j)) in [((a, p), (b, q)), ((b, q), (a, p))] {
+            let from = format!("Ethernet1/{i}");
+            let to = format!("Ethernet1/{j}");
+            let link = links
+                .iter()
+                .find(|l| l.device.as_deref() == Some(local) && l.interface == from)
+                .unwrap();
+            let endpoint = (far.to_owned(), to.clone());
+            assert_eq!(link.peer_device.as_deref(), Some(far));
+            assert_eq!(link.peer_interface.as_ref(), Some(&to));
+            let joined = link.facts.as_ref().unwrap().remote.as_ref().unwrap();
+            assert_eq!(joined.endpoint.as_ref(), Some(&endpoint));
+            let claim = path_mtu(link, &all, Some(1500));
+            assert_eq!(claim.result, ClaimResult::Confirmed);
+            for name in [local, far] {
+                assert!(
+                    claim
+                        .provenance
+                        .iter()
+                        .any(|span| span.starts_with(&format!("{name}/links@")))
+                );
+            }
+            let mut varied = all.clone();
+            varied.get_mut(&endpoint).unwrap().0 = Some(1492);
+            assert_eq!(path_mtu(link, &varied, None).result, ClaimResult::Refuted);
+            varied.remove(&endpoint);
+            assert_eq!(path_mtu(link, &varied, None).result, ClaimResult::Unknown);
+            assert_eq!(
+                path_mtu(link, &varied, Some(1501)).result,
+                ClaimResult::Refuted
+            );
+        }
+    }
+}

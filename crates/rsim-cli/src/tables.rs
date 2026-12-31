@@ -499,8 +499,7 @@ pub struct TwinLink {
     /// The ingress function at the far end.
     pub peer: FunctionId,
     pub peer_device: Option<String>,
-    /// The interface or the port of the ingress function at the far end;
-    /// none for another kind of function.
+    /// The joined far interface, or the direct ingress of a hand-built link.
     pub peer_interface: Option<String>,
     pub facts: Option<LinkFacts>,
     pub spans: Vec<SourceSpan>,
@@ -529,7 +528,13 @@ pub(crate) fn links_of<'a>(
     t: &Loaded,
     functions: impl Iterator<Item = &'a dyn NetFunction>,
 ) -> Vec<TwinLink> {
-    let far = |id: &FunctionId| -> (Option<String>, Option<String>) {
+    let far = |id: &FunctionId, facts: Option<&LinkFacts>| -> (Option<String>, Option<String>) {
+        if let Some((device, port)) = facts
+            .and_then(|f| f.remote.as_ref())
+            .and_then(|r| r.endpoint.as_ref())
+        {
+            return (Some(device.clone()), Some(port.clone()));
+        }
         let Some(f) = t.function(id) else {
             return (None, None);
         };
@@ -549,7 +554,7 @@ pub(crate) fn links_of<'a>(
         if let Some(e) = any.downcast_ref::<Egress>() {
             for l in &e.links {
                 let Some(peer) = &l.peer else { continue };
-                let (peer_device, peer_interface) = far(peer);
+                let (peer_device, peer_interface) = far(peer, l.facts.as_ref());
                 out.push(TwinLink {
                     function: f.id().clone(),
                     device: device.clone(),
@@ -563,7 +568,7 @@ pub(crate) fn links_of<'a>(
             }
         } else if let Some(p) = any.downcast_ref::<PortEgress>() {
             for peer in &p.peers {
-                let (peer_device, peer_interface) = far(&peer.target);
+                let (peer_device, peer_interface) = far(&peer.target, peer.link.as_ref());
                 let mut spans = f.provenance().to_vec();
                 for span in peer.spans() {
                     if !spans.contains(&span) {

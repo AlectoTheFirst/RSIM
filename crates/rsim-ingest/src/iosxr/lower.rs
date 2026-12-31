@@ -1171,6 +1171,7 @@ pub(crate) fn routed_summary(
             sum.facts.insert(
                 i.name.to_string(),
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: s.speed_mbps,
                     full_duplex: s.full_duplex,
                     media: None,
@@ -2046,6 +2047,7 @@ fn egress_link(
 fn link_end(st: &state::State, port: &str) -> Option<LinkEnd> {
     let s = st.interfaces.as_ref()?.as_ref().ok()?.get(port)?;
     Some(LinkEnd {
+        endpoint: None,
         speed_mbps: s.speed_mbps,
         full_duplex: s.full_duplex,
         media: None,
