@@ -1756,7 +1756,7 @@ impl<'a> L<'a> {
 
     /// Compare the peer's stable and unstable paths with the original
     /// pairs. A scenario outage affects eligibility only. The table keeps
-    /// the live path count of the observation, 0 with no peer row.
+    /// the observed live path count. An omitted peer has no count.
     fn states(&self, far: &str, links: &[TunnelLinks]) -> States {
         let Peers::Read(rows) = &self.e.peers else {
             let st = links
@@ -1766,19 +1766,9 @@ impl<'a> L<'a> {
                     _ => (TunnelState::NotCollected, Some(StateReason::NotCollected)),
                 })
                 .collect();
-            return (st, None, Vec::new());
+            return (st, None, self.e.peer_span.iter().cloned().collect());
         };
-        let mut observations = rows
-            .iter()
-            .filter(|r| r.logical_id.as_deref() == Some(far))
-            .peekable();
-        if observations.peek().is_none() {
-            return (
-                vec![(TunnelState::Down, Some(StateReason::PathsNotCollected)); links.len()],
-                Some(0),
-                Vec::new(),
-            );
-        };
+        let observations = rows.iter().filter(|r| r.logical_id.as_deref() == Some(far));
         let up = links.iter().filter(|p| p.observed == Some(true)).count();
         let known = links.iter().all(|p| p.observed.is_some());
         let mut spans = Vec::new();
@@ -1790,6 +1780,9 @@ impl<'a> L<'a> {
                 row.paths.live()
             })
             .collect();
+        if counts.is_empty() {
+            spans.extend(self.e.peer_span.iter().cloned());
+        }
         let live = if counts.len() == 1 {
             counts.first().copied().flatten()
         } else {

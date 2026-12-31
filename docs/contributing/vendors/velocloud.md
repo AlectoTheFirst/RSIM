@@ -38,7 +38,7 @@ Pair public links with public links and private links within the same known netw
 
 For a cluster, consider all hubs with live paths. If a readable peer table shows none, check every hub for evidence of an outage. Apply the enterprise [HA setting](../../src/content/docs/rsim/assumptions.md#velocloud-hub-selection) only when the peer read is missing or failed.
 
-In [tunnel selection](../../../crates/rsim-functions/src/sdwan.rs), `fixed` restricts traffic to the specified link. A missing link or no live pinned tunnel gives `Unknown`. Automatic steering keeps all candidates. Preserve other link policies in the trace and record a note. A retained tunnel with unknown state makes the selection unknown. An unpinned selection drops only when a nonempty inventory proves every candidate down. A missing peer row records zero paths without proving an outage.
+In [tunnel selection](../../../crates/rsim-functions/src/sdwan.rs), `fixed` restricts traffic to the specified link. A missing link or no live pinned tunnel gives `Unknown`. Automatic steering keeps all candidates. Preserve other link policies in the trace and record a note. A retained tunnel with unknown state makes the selection unknown. An unpinned selection drops only when a nonempty inventory proves every candidate down. A missing peer row leaves the path count unavailable. Keep the span of the edge's inventory. Reserve a zero path count for a reported zero.
 
 ## Direct traffic and WAN ingress
 

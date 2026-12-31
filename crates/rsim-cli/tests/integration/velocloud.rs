@@ -488,13 +488,25 @@ fn a_link_state_that_is_not_known_makes_each_state_not_known() {
 }
 
 #[test]
-fn a_hub_with_no_peer_row_has_each_tunnel_down_with_no_path() {
+fn an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths() {
     let mut m = base();
-    m.get_mut("sdwan_peers").unwrap()["e-br"]
+    let active = m.get_mut("sdwan_peers").unwrap()["e-br"]
         .as_array_mut()
         .unwrap()
         .remove(0);
+    let want = json!([null, "paths_not_collected", null]);
+    assert_eq!(states(&m), [want.clone(), want]);
+    let mut outage = active.clone();
+    outage["pathStatusCount"] =
+        json!({"stable":0,"unstable":0,"standby":0,"dead":2,"unknown":0,"total":2});
+    m.get_mut("sdwan_peers").unwrap()["e-br"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, outage);
     let want = json!(["down", null, 0]);
+    assert_eq!(states(&m), [want.clone(), want]);
+    m.get_mut("sdwan_peers").unwrap()["e-br"][0] = active;
+    let want = json!(["up", null, 2]);
     assert_eq!(states(&m), [want.clone(), want]);
 }
 

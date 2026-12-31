@@ -595,6 +595,8 @@ pub struct Edge {
     pub links: Vec<WanLink>,
     pub gateways: Vec<Gateway>,
     pub peers: Peers,
+    /// The edge's peer inventory, including an explicit empty array.
+    pub peer_span: Option<SourceSpan>,
     pub arp: Arp,
     pub modules: Modules,
     pub module_span: Option<SourceSpan>,
@@ -825,13 +827,10 @@ pub fn read(
     let mut edges: Vec<Edge> = pres
         .iter()
         .map(|e| {
-            let peers = match peer_rows.as_ref() {
-                None => Peers::NotCollected,
-                Some(m) => match m.get(e.id.as_str()) {
-                    None => Peers::NotCollected,
-                    Some(j) => peers(*j),
-                },
-            };
+            let reply = peer_rows
+                .as_ref()
+                .and_then(|m| m.get(e.id.as_str()))
+                .copied();
             let mut observed = edge(
                 e,
                 &Ctx {
@@ -842,7 +841,7 @@ pub fn read(
                     groups: &groups,
                     carriers: &carriers,
                 },
-                peers,
+                reply,
             );
             if let Some(dump) = p.root("edge_arp").and_then(|d| d.get(&e.id)) {
                 observed.arp = arp(dump, &observed.interfaces);
@@ -1070,7 +1069,7 @@ struct Ctx<'c> {
     carriers: &'c BTreeSet<String>,
 }
 
-fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
+fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, reply: Option<J<'_>>) -> Edge {
     let row = e.row;
     let mut notes = Vec::new();
     if matches!(e.modules, Modules::Read { stale: true }) {
@@ -1195,7 +1194,8 @@ fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
         interfaces,
         links,
         gateways: gateways(e.control, &all),
-        peers,
+        peers: reply.map_or(Peers::NotCollected, peers),
+        peer_span: reply.map(J::span),
         arp: Arp::default(),
         modules: e.modules.clone(),
         module_span: e.module_span.clone(),

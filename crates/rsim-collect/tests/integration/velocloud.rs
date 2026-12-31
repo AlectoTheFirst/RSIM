@@ -1947,6 +1947,7 @@ enum Observation {
     Stale,
     Cold,
     Outage,
+    ReverseOutage,
     MissingReverse,
     Disabled,
 }
@@ -1995,6 +1996,16 @@ fn check_round_trip(
     observation: Observation,
     reverse: bool,
 ) {
+    check_segment(t, device, observation, reverse, 1)
+}
+
+fn check_segment(
+    t: &rsim_cli::model::Loaded,
+    device: &str,
+    observation: Observation,
+    reverse: bool,
+    segment: u32,
+) {
     use Observation::*;
     use rsim_core::{Destination, FieldValue::Known, Header, PROTO_TCP, ReasonCode, Verdict};
     use rsim_engine::{Executor, Query, ReturnTarget};
@@ -2028,7 +2039,7 @@ fn check_round_trip(
         .unwrap();
     let incomplete =
         matches!(observation, Stale | Cold) || (reverse && observation == MissingReverse);
-    let dropped = !reverse && observation == Outage;
+    let dropped = (!reverse && observation == Outage) || (reverse && observation == ReverseOutage);
     let branches = if incomplete || dropped { 1 } else { 2 };
     let rendered = rsim_cli::json::try_answer_json(&a).unwrap();
     assert!(rendered.branches_cut.is_none());
@@ -2038,8 +2049,8 @@ fn check_round_trip(
         branches,
         "{observation:?}, reverse {reverse}"
     );
-    let select = format!("{ingress}/sdwan/select/1/{far}");
-    let ret_select = format!("{peer}/sdwan/select/1/{near}");
+    let select = format!("{ingress}/sdwan/select/{segment}/{far}");
+    let ret_select = format!("{peer}/sdwan/select/{segment}/{near}");
     let out = rsim_cli::tables::show("lab", t, "sdwan-paths", &Default::default()).unwrap();
     let col = |key| out.columns.iter().position(|k| k == key).unwrap();
     let states = out.rows.iter().filter(|r| r[col("function")] == select);
@@ -2083,6 +2094,16 @@ fn check_round_trip(
                     );
                 }
             }
+            if observation == MissingReverse {
+                assert!(
+                    b.steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|p| p.file.contains("/sdwan_peers@"))
+                );
+            }
             assert!(a.reply_for(&b).is_none());
             continue;
         }
@@ -2100,7 +2121,7 @@ fn check_round_trip(
             .find(|r| r.forward_branch == b.index)
             .unwrap();
         assert!(rendered_reply.ran);
-        let nr = if matches!(observation, MissingReverse | Outage) {
+        let nr = if matches!(observation, MissingReverse | Outage | ReverseOutage) {
             1
         } else {
             2
@@ -2115,11 +2136,19 @@ fn check_round_trip(
             );
             if observation == MissingReverse {
                 assert!(
+                    r.steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|p| p.file.contains("/sdwan_peers@"))
+                );
+                assert!(
                     matches!(r.verdict,Verdict::Unknown(reason) if reason.detail.contains("tunnel state"))
                 );
                 continue;
             }
-            if observation == Outage {
+            if matches!(observation, Outage | ReverseOutage) {
                 assert!(
                     matches!(r.verdict,Verdict::Drop(reason) if reason.code==ReasonCode::NoNeighbour)
                 );
@@ -2404,6 +2433,177 @@ async fn scheduled_cold_and_restarted_hub_refresh_keeps_the_reverse_path_pinned(
     }
     for (cycle, phase) in pins {
         paired_capture(folder, &d, cycle, phase);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cluster_and_segment_move_with_a_missing_return_peer_keeps_the_forward_paths() {
+    use Observation::{Alive, MissingReverse, ReverseOutage};
+    use rsim_core::{Header, PROTO_TCP, Verdict};
+    use rsim_engine::{Executor, Query};
+
+    // Reassign the users LAN and its routes, leaving the global and WAN
+    // segments and the controller's numeric edge IDs alone.
+    fn move_users(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (field, child) in map {
+                    match field.as_str() {
+                        "segmentId" if *child == 1 => *child = json!(7),
+                        "name" if *child == "corp" => *child = json!("retail"),
+                        "subnet" => {
+                            if let Some(prefix) = child.as_str().and_then(|v| v.strip_suffix(":1"))
+                            {
+                                *child = json!(format!("{prefix}:7"));
+                            }
+                        }
+                        _ => move_users(child),
+                    }
+                }
+            }
+            Value::Array(rows) => rows.iter_mut().for_each(move_users),
+            _ => {}
+        }
+    }
+
+    let mut v = paired_enterprise();
+    let d = v.dev(0);
+    let original = v.ents[0].clone();
+    let mut moved = original.clone();
+    move_users(&mut moved.edges);
+    move_users(&mut moved.profiles);
+    move_users(&mut moved.route_table);
+    moved.modules.values_mut().for_each(move_users);
+    moved.edges[1]["ha"]["data"]["clusterName"] = json!("RETAIL-DC");
+    moved.edges[1]["ha"]["data"]["clusterId"] = json!(32);
+    moved.peers.get_mut(&1).unwrap()[0]["clusterId"] = json!(32);
+    let dc = &mut moved.modules.get_mut(&1).unwrap()["controlPlane"]["data"]["segments"][0]["vpn"]
+        ["dataCenterEdges"][0];
+    dc["clusterLogicalId"] = json!("cl-retail");
+    dc["clusterName"] = json!("RETAIL-DC");
+    let member = &mut moved.modules.get_mut(&2).unwrap()["controlPlane"]["data"]["memberCluster"];
+    member["clusterLogicalId"] = json!("cl-retail");
+    member["clusterName"] = json!("RETAIL-DC");
+
+    let (dir, mut c, _) = paired_collector(&v, velocloud::DEFAULT_REFRESH);
+    let folder = dir.path().to_str().unwrap();
+    let mut pins = Vec::new();
+    for (n, (segment, condition)) in [
+        (1, Alive),
+        (7, MissingReverse),
+        (7, MissingReverse),
+        (7, ReverseOutage),
+        (7, Alive),
+        (1, Alive),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if n != 0 {
+            tokio::time::advance(MINUTE).await;
+        }
+        v.ents[0] = if segment == 1 {
+            original.clone()
+        } else {
+            moved.clone()
+        };
+        if condition == MissingReverse {
+            v.ents[0].peers.insert(2, json!([]));
+        } else if condition == ReverseOutage {
+            v.ents[0].peers.get_mut(&2).unwrap()[0]["pathStatusCount"] =
+                json!({"stable":0,"unstable":0,"standby":0,"dead":2,"unknown":0,"total":2});
+        }
+        v.load();
+        arp_responses(&v, Observation::Alive, 1);
+        v.t.clear_log();
+        let report = c.run_cycle().await.unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.snapshot.is_some(), n != 2, "{report:?}");
+        let commands = v.commands();
+        assert_eq!(v.count(DUMP), 2);
+        assert!(commands.contains(&post(EDGES, edges_body(1))));
+        assert!(commands.contains(&post(ROUTE_TABLE, json!({"enterpriseId":1}))));
+        for id in [1, 2] {
+            assert!(commands.contains(&post(SDWAN_PEERS, json!({"enterpriseId":1,"edgeId":id}))));
+            assert_eq!(
+                commands.contains(&post(MODULES, modules_body(1, id))),
+                matches!(n, 0 | 1 | 5)
+            );
+        }
+        let snap = c.store().latest().unwrap().unwrap();
+        let raw = |section| -> Value {
+            let entry = snap.devices[&d].section(section).unwrap();
+            serde_json::from_slice(&c.store().read_blob(&entry.blob.unwrap()).unwrap()).unwrap()
+        };
+        let peers = raw("sdwan_peers");
+        assert_eq!(
+            peers["e-hub"].as_array().unwrap().is_empty(),
+            condition == MissingReverse
+        );
+        assert_eq!(
+            peers["e-br"][0]["clusterId"],
+            if segment == 1 { 31 } else { 32 }
+        );
+        let modules = raw("edge_modules");
+        assert_eq!(
+            modules["e-hub"]["controlPlane"]["data"]["memberCluster"]["clusterLogicalId"],
+            if segment == 1 { "cl-dc" } else { "cl-retail" }
+        );
+        assert_eq!(
+            modules["e-br"]["controlPlane"]["data"]["segments"][0]["segment"]["segmentId"],
+            segment
+        );
+        pins.push((snap.manifest.cycle, segment, condition));
+    }
+    for (cycle, segment, condition) in pins {
+        let model = rsim_cli::model::load_store_at(folder, Some(cycle), &[]).unwrap();
+        let held = rsim_cli::model::load_for_changes(folder, Some(cycle)).unwrap();
+        assert_eq!(model.identity, held.identity);
+        for t in [&model, &held] {
+            for reverse in [false, true] {
+                check_segment(t, &d, condition, reverse, segment);
+            }
+        }
+        let table =
+            rsim_cli::tables::show("lab", &model, "sdwan-paths", &Default::default()).unwrap();
+        let col = |key| table.columns.iter().position(|k| k == key).unwrap();
+        let reverse = format!("{d}/edge/e-hub/sdwan/select/{segment}/e-br");
+        let paths = table
+            .rows
+            .iter()
+            .filter(|r| r[col("function")] == reverse)
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        for row in paths {
+            if condition == MissingReverse {
+                assert!(row[col("far_paths")].is_null());
+                assert!(row[col("state")].is_null());
+                assert_eq!(row[col("state_reason")], "paths_not_collected");
+            } else if condition == ReverseOutage {
+                assert_eq!(row[col("far_paths")], 0);
+                assert_eq!(row[col("state")], "down");
+            } else {
+                assert_eq!(row[col("far_paths")], 2);
+                assert_eq!(row[col("state")], "up");
+            }
+            assert!(row[col("provenance")].to_string().contains("/sdwan_peers@"));
+        }
+        // The hub's own LAN never needs a VCMP peer.
+        let h = Header::request(
+            "10.20.20.20".parse().unwrap(),
+            "10.20.20.1".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+        let q = Query::path(&model.twin, &h).with_ingress(format!("{d}/edge/e-hub"), "users");
+        let answer = Executor::new(&model.twin).run(&q).unwrap();
+        assert_eq!(answer.branch_count(), 1);
+        assert!(matches!(answer.verdict(), Some(Verdict::Deliver(_))));
+        let reply = answer.reply_of(0).unwrap();
+        assert_eq!(reply.branch_count(), 1);
+        assert!(matches!(reply.verdict(), Some(Verdict::Deliver(_))));
     }
 }
 
