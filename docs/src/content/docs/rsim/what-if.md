@@ -268,7 +268,7 @@ For a saved scenario or private draft, blast radius and sweep return `scenario_v
 
 ## Routing after a change
 
-An OSPF cost increase on an unused point-to-point exit can leave a route certain even if the base calculation disagrees with the collected next hops. For a cost-only edit on one router in a single area, rsim checks that the collected intra-area route uses none of the changed exits and that the new calculation selects exactly those collected next hops. The trace keeps the original disagreement and the sources for both paths. Restoring the original costs restores the collected route.
+An OSPF route can keep its next hops when a layer increases the cost of an unused point-to-point exit or takes down its cable. For a cost-only edit on one router or a single paired cable failure, rsim checks that the collected intra-area route uses none of the changed exits and that the new calculation selects exactly those collected next hops. The trace keeps any original difference in next hops or metric and the sources for both paths. Restoring the original costs restores the collected route.
 
 A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
 

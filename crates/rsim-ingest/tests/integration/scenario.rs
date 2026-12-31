@@ -293,19 +293,25 @@ fn a_link_down_moves_the_path_to_the_other_link_and_the_trace_names_the_layer() 
 }
 
 #[test]
-fn a_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
+fn the_collected_ospf_path_survives_loss_of_the_unused_direct_cable() {
     let base = twin(assemble(inputs(true)));
     let a = run(&base, "203.0.113.74");
     assert_eq!(path(&a).0, ["r1", "r3", "r2"]);
     assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
     let t = twin(scenario(true, &["r1:Ethernet1/1"]));
     let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
-    assert!(last_reason(&a).contains(GUARD_MISMATCH), "{:#?}", text(&a));
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+    assert!(a.branches().flat_map(|b| b.steps).any(|s| {
+        s.function.as_str() == "r1/route"
+            && s.rib_guard == rsim_core::RibGuardFlag::DiffersFromCollected
+            && s.reason.detail.contains("198.51.100.6 on Ethernet1/2")
+    }));
+    assert!(names_layer(&a, "layer 1: link-down r1:Ethernet1/1"));
 }
 
 #[test]
-fn a_kept_route_whose_collected_metric_differs_from_the_base_is_unknown_after_a_link_down() {
+fn a_disputed_metric_does_not_hide_an_unchanged_ospf_exit_after_an_unrelated_cut() {
     let target: IpAddr = ip("203.0.113.138");
     let with_metric = || {
         let mut inputs = inputs(false);
@@ -343,8 +349,14 @@ fn a_kept_route_whose_collected_metric_differs_from_the_base_is_unknown_after_a_
         .expect("the scenario builds"),
     );
     let a = run(&t, "203.0.113.138");
-    assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
-    assert!(last_reason(&a).contains(GUARD_MISMATCH), "{:#?}", text(&a));
+    assert_eq!(path(&a).0, ["r1", "r3"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+    assert!(a.branches().flat_map(|b| b.steps).any(|s| {
+        s.function.as_str() == "r1/route"
+            && s.rib_guard == rsim_core::RibGuardFlag::DiffersFromCollected
+            && s.reason.detail.contains("198.51.100.6 on Ethernet1/2")
+    }));
+    assert!(names_layer(&a, "layer 1: link-down r1:Ethernet1/1"));
 }
 
 #[test]

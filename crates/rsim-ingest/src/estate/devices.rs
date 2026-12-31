@@ -23,6 +23,41 @@ pub(super) struct Local {
     pub pristine: BTreeSet<String>,
 }
 
+impl ScenarioPlan {
+    /// Compare the final edit with the original input, before applying
+    /// either endpoint's shutdown state or any cost layer.
+    fn ospf_exits(&mut self, parsed: &BTreeMap<String, Arc<Parsed>>) {
+        use crate::scenario::OspfExits;
+        if !self.ospf.is_empty() || !self.ospf_gaps.is_empty() {
+            return;
+        }
+        if let Some([a, b]) = &self.only_cable {
+            if let (Some(left), Some(right)) = (parsed.get(&a.0), parsed.get(&b.0))
+                && let Some(changes) = OspfExits::cable((&left.ospf, &a.1), (&right.ospf, &b.1))
+            {
+                for (end, change) in [a, b].into_iter().zip(changes) {
+                    if let Some(local) = self.devices.get_mut(&end.0) {
+                        local.ospf_exits = Some(Arc::new(change));
+                    }
+                }
+            }
+        } else if self.only_costs
+            && let Some(first) = self.costs.first()
+            && self.costs.iter().all(|edit| edit.end.0 == first.end.0)
+            && let Some(local) = self.devices.get_mut(&first.end.0)
+            && let Some(input) = parsed.get(&first.end.0)
+        {
+            // A later layer replaces the earlier cost on the same interface.
+            let costs = self
+                .costs
+                .iter()
+                .map(|edit| (edit.end.1.as_str(), edit.cost))
+                .collect();
+            local.ospf_exits = OspfExits::of(&input.ospf, costs).map(Arc::new);
+        }
+    }
+}
+
 /// Controller sections are consumed by the first lowering, before the
 /// topology join. They are never retained in a local device's parse cache.
 #[derive(Default)]
@@ -302,6 +337,9 @@ impl DevicePass<'_> {
                 },
             }
         }
+        if let Plan::Scenario(sc) = self.plan {
+            sc.ospf_exits(&parsed_of);
+        }
         (e.parsed, e.reused.parsed) = self.parser.finish();
         e.covered = self.covered.kept.unwrap_or_default();
 
@@ -350,7 +388,7 @@ impl DevicePass<'_> {
     }
 
     fn ospf(
-        &mut self,
+        &self,
         targets: &mut Targets,
         name: &str,
         cfg: &mut rsim_routing::ospf::config::RouterConfig,

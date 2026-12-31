@@ -232,3 +232,70 @@ fn an_increase_at_the_opposite_root_can_preserve_a_different_gateway() {
     assert_eq!(forward, ["r2", "r3", "r1"]);
     assert!(step(&answer, "r2/route").contains("198.51.100.10 on Ethernet1/2"));
 }
+
+#[test]
+fn the_unused_cable_can_be_cut_at_either_end_with_a_disputed_base_route() {
+    // Cutting the link also removes the directed edge back to r1.
+    // The request retains its gateway. The reply now needs r3.
+    for endpoint in ["r1:Ethernet1/1", "r2:Ethernet1/1"] {
+        let t = twin(
+            assemble_scenario(
+                connected(true),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[endpoint]),
+            )
+            .unwrap(),
+        );
+        let a = query(&t, DEST);
+        delivered(&a, &["r1", "r3", "r2"], &["r2", "r3", "r1", "sender"]);
+        let branch = a.branches().next().unwrap();
+        let route = branch
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/route")
+            .unwrap();
+        assert_eq!(route.rib_guard, RibGuardFlag::DiffersFromCollected);
+        assert!(
+            route
+                .provenance
+                .contains(&row_span("r1", "routes", "b1", 6))
+        );
+        assert!(
+            route
+                .provenance
+                .iter()
+                .any(|span| &*span.file == "r2/config" && span.first_line == 3)
+        );
+        assert!(names_layer(&a, &format!("layer 1: link-down {endpoint}")));
+        let other = query(&t, "203.0.113.129");
+        delivered(&other, &["r1", "r3"], &["r3", "r1", "sender"]);
+    }
+    let cut = |mismatch| {
+        twin(
+            assemble_scenario(
+                connected(mismatch),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&["r1:Ethernet1/2"]),
+            )
+            .unwrap(),
+        )
+    };
+    // If the original r1-r2 adjacency is absent in reality, losing
+    // r1-r3 strands r1. The modelled adjacency permits direct delivery.
+    let a = query(&cut(true), DEST);
+    assert_eq!(path(&a).1, VerdictKind::Unknown);
+    assert!(last_reason(&a).contains(GUARD_MISMATCH));
+    assert!(a.reply_of(0).is_none());
+    delivered(
+        &query(&cut(false), DEST),
+        &["r1", "r2"],
+        &["r2", "r1", "sender"],
+    );
+    delivered(
+        &query(&twin(assemble(connected(true))), DEST),
+        &["r1", "r3", "r2"],
+        &["r2", "r1", "sender"],
+    );
+}
