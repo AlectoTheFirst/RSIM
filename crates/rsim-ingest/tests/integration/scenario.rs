@@ -22,6 +22,7 @@ use rsim_test_support::spans;
 mod ospf_agreement;
 mod source;
 mod sweep;
+mod tagged_redistribution;
 
 fn inputs(mismatch: bool) -> Vec<Input> {
     inputs_of(triangle::devices(mismatch))
