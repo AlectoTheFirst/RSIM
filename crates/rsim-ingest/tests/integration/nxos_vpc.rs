@@ -1084,6 +1084,111 @@ fn paired_inputs() -> Vec<Input> {
     inputs
 }
 
+// The interface and LLDP rows identify the two cables. The port-channel
+// summaries identify which of those cables actually joined LACP.
+fn bundled_pair(mut inputs: Vec<Input>, routed: bool) -> Vec<Input> {
+    for input in &mut inputs {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        let summary = match (name.as_str(), routed) {
+            ("acc1", true) => "30 Po30(RU) Eth LACP Eth1/1(P) Eth1/2(P)\n",
+            ("acc1", false) => "30 Po30(SU) Eth LACP Eth1/1(P) Eth1/2(P)\n",
+            _ => "1 Po1(SU) Eth LACP Eth1/53(P)\n20 Po20(SU) Eth LACP Eth1/20(P)\n",
+        };
+        sections.insert(
+            "bundle_members".into(),
+            (
+                summary.as_bytes().to_vec(),
+                format!("{name}/bundle_members"),
+            ),
+        );
+    }
+    inputs
+}
+
+// Independently observed after the cable to vpca goes down. The surviving
+// peer learns the sender locally and vpca learns it across the peer link.
+fn observed_without_a(mut inputs: Vec<Input>, routed: bool) -> Vec<Input> {
+    for input in &mut inputs {
+        let Input::Nxos {
+            name,
+            sections,
+            collected,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        match name.as_str() {
+            "vpca" => {
+                let mut state = sections_down(
+                    name,
+                    &[("Eth1/53", "vpcb", "Ethernet1/53")],
+                    &["Vlan10", "port-channel1", "Ethernet1/53", "Ethernet1/5"],
+                    &["port-channel20", "Ethernet1/20"],
+                    &[
+                        ("vpc", vpc_section()),
+                        (
+                            "bundle_members",
+                            "1 Po1(SU) Eth LACP Eth1/53(P)\n20 Po20(SD) Eth LACP Eth1/20(D)\n",
+                        ),
+                    ],
+                );
+                if let Some(hsrp) = sections.remove("hsrp") {
+                    state.insert("hsrp".into(), hsrp);
+                }
+                if let Some(stp) = sections.remove("spanning_tree") {
+                    state.insert("spanning_tree".into(), stp);
+                }
+                *sections = state;
+                let row = collected.macs.iter_mut().find(|r| r.mac == HOST).unwrap();
+                row.port = Some("Po1".into());
+            }
+            "acc1" => {
+                let summary = if routed {
+                    "30 Po30(RU) Eth LACP Eth1/1(D) Eth1/2(P)\n"
+                } else {
+                    "30 Po30(SU) Eth LACP Eth1/1(D) Eth1/2(P)\n"
+                };
+                *sections = sections_down(
+                    name,
+                    &[("Eth1/2", "vpcb", "Ethernet1/20")],
+                    &["port-channel30", "Ethernet1/2", "Ethernet1/3"],
+                    &["Ethernet1/1"],
+                    &[("bundle_members", summary)],
+                );
+            }
+            "vpcb" => {}
+            _ => unreachable!(),
+        }
+    }
+    inputs
+}
+
+fn check_access_members(inputs: &[Input], first_active: bool) {
+    let Input::Nxos { name, sections, .. } = inputs.last().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(name, "acc1");
+    let names = rsim_ingest::nxos::names::new(["port-channel30", "Ethernet1/1", "Ethernet1/2"]);
+    let state = rsim_ingest::nxos::state::read(sections, &names);
+    let members = state.bundles.unwrap().unwrap();
+    assert!(!state.bundle_coverage.incomplete);
+    let group = &state.bundle_coverage.groups["port-channel30"];
+    assert_eq!(group.up, Some(true));
+    assert!(
+        group
+            .spans
+            .contains(&rsim_core::SourceSpan::line("acc1/bundle_members", 1))
+    );
+    assert_eq!(members.len(), 2);
+    for (port, active) in [("Ethernet1/1", first_active), ("Ethernet1/2", true)] {
+        assert_eq!(members[port].aggregate, "port-channel30");
+        assert_eq!(members[port].bundled, Some(active));
+    }
+}
+
 fn cut_vpc(inputs: Vec<Input>, edits: &[&str]) -> Estate {
     let layers: Vec<_> = edits
         .iter()
@@ -1099,7 +1204,7 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
     let a = "link-down vpca:port-channel20";
     let b = "link-down vpcb:port-channel20";
     let legs = |edits: &[&str]| {
-        let e = cut_vpc(paired_inputs(), edits);
+        let e = cut_vpc(bundled_pair(paired_inputs(), false), edits);
         e.links.get(&port).cloned().unwrap_or_default()
     };
     assert_eq!(legs(&[]).len(), 2);
@@ -1121,7 +1226,7 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
         ["device-down vpca", "device-down vpcb"],
         ["device-down vpcb", "device-down vpca"],
     ] {
-        let e = cut_vpc(paired_inputs(), &both);
+        let e = cut_vpc(bundled_pair(paired_inputs(), false), &both);
         assert!(!e.links.contains_key(&port), "{both:?}");
         assert!(!e.bridge_ports.contains_key(&port), "{both:?}");
     }
@@ -1130,7 +1235,8 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
 
 #[test]
 fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
-    let t = cut_vpc(paired_inputs(), &["link-down vpcb:port-channel20"])
+    let inputs = bundled_pair(paired_inputs(), false);
+    let t = cut_vpc(inputs.clone(), &["link-down vpcb:port-channel20"])
         .builder
         .build()
         .unwrap();
@@ -1141,17 +1247,71 @@ fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
     assert!(!has(&all, "vpc/loop"), "{all:#?}");
     assert!(has(&all, "vpca/port/port-channel20/out"), "{all:#?}");
 
-    let t = cut_vpc(paired_inputs(), &["link-down vpca:port-channel20"])
-        .builder
-        .build()
-        .unwrap();
-    let branches = show(&run(&t, "192.0.2.41"));
+    let observed = observed_without_a(inputs.clone(), false);
+    check_access_members(&inputs, true);
+    check_access_members(&observed, false);
+    for e in [
+        cut_vpc(inputs, &["link-down vpca:port-channel20"]),
+        assemble(observed),
+    ] {
+        let t = e.builder.build().unwrap();
+        check_orphan_path(&run_reply(&t, "192.0.2.41"));
+    }
+}
+
+fn check_orphan_path(answer: &Answer) {
+    let branches = show(answer);
     assert_eq!(branches.len(), 1, "{branches:#?}");
     assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
     assert!(
         has(&branches[0].1, "vpcb/port/port-channel1/out"),
         "{branches:#?}"
     );
+    // The orphan is on vpca. Only vpcb can now reach the sender, so
+    // the reply must cross the peer link and leave on vpcb's member.
+    let reply = answer.reply_of(0).expect("reply from the orphan");
+    let paths = show(reply);
+    assert_eq!(paths.len(), 1, "{paths:#?}");
+    assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
+    for step in [
+        "vpca/port/port-channel1/out",
+        "vpcb/port/port-channel20/out",
+        "acc1/port/Ethernet1/3/out",
+    ] {
+        assert!(has(&paths[0].1, step), "{paths:#?}");
+    }
+    let path = reply.branches().next().unwrap();
+    assert_eq!(
+        reply.runs[path.run].return_target(path.end),
+        rsim_engine::ReturnTarget::Sender
+    );
+}
+
+#[test]
+fn an_unread_access_member_cannot_prove_the_orphan_path_after_a_cut() {
+    let t = cut_vpc(paired_inputs(), &["link-down vpca:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let answer = run_reply(&t, "192.0.2.41");
+    let paths = show(&answer);
+    assert_eq!(
+        answer.single_summary().unwrap().kind(),
+        Some(VerdictKind::Unknown),
+        "{paths:#?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|(_, steps)| has(steps, "Ethernet1/2") && has(steps, "bundle_members")),
+        "{paths:#?}"
+    );
+    for b in answer.branches() {
+        assert_eq!(
+            answer.reply_for(&b).is_some(),
+            b.verdict.kind() == VerdictKind::Deliver
+        );
+    }
 }
 
 fn double_sided_vpc() -> Vec<Input> {
@@ -1378,8 +1538,7 @@ fn the_two_ends_of_a_double_sided_vpc_cable_remove_the_same_leg() {
     }
 }
 
-#[test]
-fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
+fn gateway_inputs() -> Vec<Input> {
     let o = Opts {
         acc_routed: true,
         ..Opts::default()
@@ -1432,18 +1591,62 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
                 ..Collected::default()
             };
         } else {
-            let (svi, role) = if name == "vpca" {
-                ("192.0.2.2", "Active")
+            let (svi, role, root, po1, bid) = if name == "vpca" {
+                (
+                    "192.0.2.2",
+                    "Active",
+                    "This bridge is the root",
+                    "Desg FWD",
+                    "0000.5e00.531a",
+                )
             } else {
-                ("192.0.2.3", "Standby")
+                (
+                    "192.0.2.3",
+                    "Standby",
+                    "Cost        2\n             Port        4096 (port-channel1)",
+                    "Root FWD",
+                    "0000.5e00.531b",
+                )
             };
-            *config = leaf(name, svi, &o).into_bytes();
+            *config =
+                format!("spanning-tree mode rapid-pvst\n{}", leaf(name, svi, &o)).into_bytes();
+            let tree = format!(
+                "VLAN0010\n  Spanning tree enabled protocol rstp\n  Root ID    Priority    32778\n             Address     0000.5e00.531a\n             {root}\n  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)\n             Address     {bid}\nInterface           Role Sts Cost      Prio.Nbr Type\n------------------- ---- --- --------- -------- --------------------------------\nPo1                 {po1} 2         128.4096   P2p\nPo20                Desg FWD 2         128.4115   P2p\nEth1/5              Desg FWD 2         128.5      P2p\n"
+            );
+            sections.insert(
+                "spanning_tree".into(),
+                (tree.into_bytes(), format!("{name}/spanning_tree")),
+            );
+            let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+            let mut rows: serde_json::Value = serde_json::from_slice(interfaces).unwrap();
+            for row in rows["TABLE_interface"]["ROW_interface"]
+                .as_array_mut()
+                .unwrap()
+            {
+                row["eth_bw"] = 10_000_000.into();
+            }
+            *interfaces = serde_json::to_vec(&rows).unwrap();
             sections.insert(
                 "hsrp".into(),
                 (hsrp(role, true).into_bytes(), format!("{name}/hsrp")),
             );
         }
     }
+    inputs
+}
+
+fn gateway_probe(t: &Twin, dst: &str) -> Answer {
+    let h = Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress("acc1", "Ethernet1/3"))
+        .unwrap()
+}
+
+#[test]
+fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
+    let inputs = bundled_pair(gateway_inputs(), true);
     let a = "device-down vpca";
     let b = "device-down vpcb";
     let loss_a = "link-down vpca:port-channel20";
@@ -1452,6 +1655,8 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
         vec![],
         vec![a],
         vec![b],
+        vec![loss_a],
+        vec![loss_b],
         vec![a, b],
         vec![b, a],
         vec![loss_a, loss_b],
@@ -1463,24 +1668,13 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
         let peers = estate.links.get(&port).map_or(0, Vec::len);
         assert_eq!(peers, 2 - edits.len(), "{edits:?} {:?}", estate.notes);
         let t = estate.builder.build().unwrap();
-        let probe = |dst| {
-            let h = Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP)
-                .with_src_port(40000)
-                .with_dst_port(443);
-            Executor::new(&t)
-                .run(
-                    &Query::path(&t, &h)
-                        .with_ingress("acc1", "Ethernet1/3")
-                        .without_reply(),
-                )
-                .unwrap()
-        };
-        let local = probe("198.51.100.1");
+        let local = gateway_probe(&t, "198.51.100.1");
         assert_eq!(
             local.branches().next().unwrap().verdict.kind(),
             VerdictKind::Deliver
         );
-        let remote = probe("10.9.9.9");
+        let remote = gateway_probe(&t, "10.9.9.9");
+        assert!(remote.replies.is_empty(), "{edits:?}");
         let branches = show(&remote);
         assert_eq!(branches.len(), peers.max(1), "{edits:?} {branches:?}");
         for (verdict, steps) in branches {
@@ -1497,6 +1691,122 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn missing_peer_link_stp_cannot_certify_hsrp_across_a_routed_vpc_access_link() {
+    let mut inputs = bundled_pair(gateway_inputs(), true);
+    for input in &mut inputs {
+        if let Input::Nxos { name, sections, .. } = input
+            && name != "acc1"
+        {
+            sections.remove("spanning_tree");
+        }
+    }
+    // Without spanning-tree evidence on the peer-link Po1, the routed
+    // access port-channel30 cannot bridge HSRP between vpca and vpcb.
+    // Losing vpca therefore leaves vpcb's HSRP election Unknown rather
+    // than silently assuming vpca was in its broadcast domain.
+    let t = cut_vpc(inputs, &["device-down vpca"])
+        .builder
+        .build()
+        .unwrap();
+    let vip = gateway_probe(&t, "192.0.2.1");
+    assert_eq!(
+        vip.single_summary().unwrap().kind(),
+        Some(VerdictKind::Unknown),
+        "{:#?}",
+        show(&vip)
+    );
+    assert!(
+        show(&vip)
+            .iter()
+            .any(|(_, steps)| has(steps, "HSRP group 10")),
+        "{:#?}",
+        show(&vip)
+    );
+}
+
+#[test]
+fn a_vpc_mac_does_not_fail_over_to_the_peer_link_when_both_members_are_down() {
+    let inputs = bundled_pair(paired_inputs(), false);
+    let t = cut_vpc(
+        inputs,
+        &[
+            "link-down vpca:port-channel20",
+            "link-down vpcb:port-channel20",
+        ],
+    )
+    .builder
+    .build()
+    .unwrap();
+    let h = Header::request(ip("192.0.2.41"), ip("192.0.2.40"), PROTO_TCP)
+        .with_src_port(443)
+        .with_dst_port(40000);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("vpca", "Ethernet1/5")
+                .without_reply(),
+        )
+        .unwrap();
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "no egress function of port port-channel20"),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn reaching_the_active_virtual_ip_requires_a_surviving_access_member() {
+    // The second cable fails. The remote VIP is still local on vpca,
+    // which has only the connected /26 and no route back to 198.51.100.2.
+    let complete = bundled_pair(gateway_inputs(), true);
+    let down = observed_without_a(complete.clone(), true);
+    check_access_members(&complete, true);
+    check_access_members(&down, false);
+    for (inputs, reachable) in [(complete.clone(), true), (down, false), (complete, true)] {
+        let t = cut_vpc(inputs, &["link-down vpcb:port-channel20"])
+            .builder
+            .build()
+            .unwrap();
+        let vip = gateway_probe(&t, "192.0.2.1");
+        let branches = show(&vip);
+        assert_eq!(branches.len(), 1, "{branches:#?}");
+        let (kind, steps) = &branches[0];
+        assert_eq!(
+            has(steps, "acc1/out/port-channel30"),
+            reachable,
+            "{steps:#?}"
+        );
+        if reachable {
+            assert_eq!(*kind, VerdictKind::Deliver, "{steps:#?}");
+            assert!(has(steps, "vpca/route"), "{steps:#?}");
+            let reply = vip.reply_of(0).expect("reply from the active gateway");
+            let paths = show(reply);
+            assert_eq!(paths.len(), 1, "{paths:#?}");
+            assert_eq!(paths[0].0, VerdictKind::Drop, "{paths:#?}");
+            assert!(has(&paths[0].1, "vpca/route no route"), "{paths:#?}");
+        } else {
+            assert_eq!(*kind, VerdictKind::Drop, "{steps:#?}");
+            assert!(vip.replies.is_empty());
+        }
+        let remote = gateway_probe(&t, "10.9.9.9");
+        assert_eq!(
+            remote.single_summary().unwrap().kind(),
+            Some(VerdictKind::Drop),
+            "{:#?}",
+            show(&remote)
+        );
+        assert!(remote.replies.is_empty());
+        let local = gateway_probe(&t, "198.51.100.1");
+        assert_eq!(
+            local.single_summary().unwrap().kind(),
+            Some(VerdictKind::Deliver)
+        );
     }
 }
 
@@ -1610,6 +1920,7 @@ fn the_last_vpc_leg_withdraws_only_the_svi_with_autostate() {
             ],
             ..Default::default()
         };
+        let inputs = bundled_pair(inputs, false);
         let a = "device-down vpca";
         let b = "device-down vpcb";
         let left = "link-down vpca:port-channel20";

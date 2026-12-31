@@ -1796,6 +1796,29 @@ impl L<'_> {
             }
             rows.entry((v, m)).or_default().push((port, r.span.clone()));
         }
+        // A vPC id, rather than the port-channel number, names the same
+        // member on both switches. Keep only the proof for this member.
+        let mut member_sources = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if matches!(i.vpc, Some(VpcPort::Member(_))) {
+                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
+                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
+                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
+                member_sources.insert(i.name.clone(), spans);
+            }
+        }
+        let peer_link_for = |v: u16| -> Option<&String> {
+            let mut active_links = peer_links.iter().filter(|p| {
+                matches!(
+                    plans.get(*p),
+                    Some(Plan::Exact { native, tagged, .. })
+                        if *native == Some(v) || tagged.contains(&v)
+                )
+            });
+            let first = active_links.next()?;
+            active_links.next().is_none().then_some(first)
+        };
+        let vpc_peer = ext.vpc_peer.as_ref();
         // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
         // gives `Unknown`.
         for ((v, m), mut list) in rows {
@@ -1806,7 +1829,7 @@ impl L<'_> {
                 list.retain(|(port, _)| !inactive.contains(port.as_str()));
             }
             let ports: BTreeSet<&String> = list.iter().map(|(p, _)| p).collect();
-            let spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
+            let mut spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
             let port = if ports.len() > 1 {
                 let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
                 let why = format!(
@@ -1821,8 +1844,32 @@ impl L<'_> {
                 PortId::new(&f)
             } else {
                 let (port, span) = &list[0];
-                sum.macs.insert((v, m), (port.clone(), span.clone()));
-                PortId::new(port)
+                // When a scenario downs a local vPC member while the peer
+                // switch still carries the same vPC ID and the peer-link is
+                // up in this VLAN, NX-OS vPC CFS moves learned vPC MACs to
+                // the peer-link so orphan return traffic reaches the peer.
+                let failover = if matches!(&ext.pass, Pass::Scenario(_))
+                    && vpc_ok
+                    && crate::scenario::is_down(&self.channels.down, port)
+                    && let Some(&vpc_id) = members.get(port.as_str())
+                    && let Some(peer) = vpc_peer
+                    && peer.up.contains(&vpc_id)
+                    && let Some(pl) = peer_link_for(v)
+                {
+                    if let Some(src) = member_sources.get(port.as_str()) {
+                        spans.extend_from_slice(src);
+                    }
+                    if let Some(remote) = peer.up_sources.get(&vpc_id) {
+                        spans.extend_from_slice(remote);
+                    }
+                    spans.push(SourceSpan::line(VPC_GUIDE, 7));
+                    Some(pl.clone())
+                } else {
+                    None
+                };
+                let target = failover.as_deref().unwrap_or(port.as_str());
+                sum.macs.insert((v, m), (target.to_string(), span.clone()));
+                PortId::new(target)
             };
             tables
                 .entry(self.bd(v))
@@ -1871,17 +1918,6 @@ impl L<'_> {
         }
         for v in missing {
             self.note(format!("VLAN {v} in the MAC table, not in the config"));
-        }
-        // A vPC id, rather than the port-channel number, names the same
-        // member on both switches. Keep only the proof for this member.
-        let mut member_sources = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if matches!(i.vpc, Some(VpcPort::Member(_))) {
-                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
-                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
-                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
-                member_sources.insert(i.name.clone(), spans);
-            }
         }
         // A frame from the peer link does not leave on a vPC member port,
         // unless the member port of that vPC is down on the peer: the vPC
@@ -2057,7 +2093,8 @@ impl L<'_> {
             let up_sources: BTreeMap<_, _> = members
                 .iter()
                 .filter(|(p, _)| {
-                    !inactive.contains(p.as_str())
+                    matches!(plans.get(*p), Some(Plan::Exact { .. }))
+                        && !inactive.contains(p.as_str())
                         && st
                             .interfaces
                             .get(*p)

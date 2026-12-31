@@ -463,7 +463,7 @@ impl Components {
             let mut gap = None;
             let mut links = BTreeSet::new();
             while let Some(n) = todo.pop() {
-                if seen.insert(n.clone()) {
+                if seen.insert(n.clone()) && (n == start || n.bridge().is_some()) {
                     todo.extend(net.neighbours(&n, possible, &mut gap, &mut links));
                 }
             }
@@ -472,8 +472,14 @@ impl Components {
                 gap,
                 links: links.into_iter().collect(),
             };
-            for n in seen {
-                cache.insert(n, id.clone());
+            if start.bridge().is_some() {
+                for n in seen {
+                    if n.bridge().is_some() {
+                        cache.insert(n, id.clone());
+                    }
+                }
+            } else {
+                cache.insert(start.clone(), id.clone());
             }
             id
         };
