@@ -293,6 +293,45 @@ impl<T> Recent<T> {
         Ok(())
     }
 
+    fn refusal(
+        &self,
+        phase: ModelPhase,
+        required: usize,
+        held: usize,
+        retryable: bool,
+    ) -> QueryError {
+        let budget = self.byte_limit;
+        let action = if retryable {
+            "retry after other workers or readers release capacity"
+        } else {
+            "reduce the model or provision a larger model budget"
+        };
+        let mut error = QueryError::new(
+            crate::ErrorCode::ResourceLimit,
+            format!(
+                "scenario model {phase:?} requires {required} bytes, budget {budget} bytes, held {held} bytes, {action}"
+            ),
+        );
+        error.capacity = Some(Box::new(ModelCapacity {
+            phase,
+            required_bytes: required,
+            budget_bytes: budget,
+            held_bytes: held,
+            retryable,
+        }));
+        error
+    }
+
+    /// An impossible fit cannot improve while waiting for a worker.
+    fn check_size(&self, phase: ModelPhase, required: usize) -> Result<(), QueryError> {
+        if required != usize::MAX && required <= self.byte_limit {
+            return Ok(());
+        }
+        let mut state = self.account();
+        let held = state.live_bytes() + state.reserved;
+        Err(self.refusal(phase, required, held, false))
+    }
+
     /// The fixed charge is already held and cannot be evicted during this
     /// operation. Include it in the minimum fit, never charge it twice.
     fn reserve(
@@ -303,34 +342,10 @@ impl<T> Recent<T> {
     ) -> Result<Reservation<'_, T>, QueryError> {
         let required = bytes.saturating_add(fixed);
         let budget = self.byte_limit;
-        let fits = required != usize::MAX && required <= budget;
-        let refused = |held| {
-            let action = if fits {
-                "retry after other workers or readers release capacity"
-            } else {
-                "reduce the model or provision a larger model budget"
-            };
-            let mut error = QueryError::new(
-                crate::ErrorCode::ResourceLimit,
-                format!(
-                    "scenario model {phase:?} requires {required} bytes, budget {budget} bytes, held {held} bytes, {action}"
-                ),
-            );
-            error.capacity = Some(Box::new(ModelCapacity {
-                phase,
-                required_bytes: required,
-                budget_bytes: budget,
-                held_bytes: held,
-                retryable: fits,
-            }));
-            error
-        };
+        self.check_size(phase, required)?;
         loop {
             let mut state = self.account();
             let held = state.live_bytes() + state.reserved;
-            if !fits {
-                return Err(refused(held));
-            }
             if held <= budget - bytes {
                 state.reserved += bytes;
                 return Ok(Reservation { cache: self, bytes });
@@ -355,7 +370,7 @@ impl<T> Recent<T> {
                     .parents
                     .iter()
                     .find_map(Parent::take_idle)
-                    .ok_or_else(|| refused(held))?;
+                    .ok_or_else(|| self.refusal(phase, required, held, true))?;
                 drop(state);
                 drop(parent);
             }
@@ -521,6 +536,53 @@ impl Default for Models {
     }
 }
 
+/// Preparation and a member build run in sequence. The 40-device model
+/// weighed 13.6 MB, with peaks of 45 MB for preparation and 32.3 MB for a
+/// change on the held parent. Round up in whole model weights.
+struct Estimate {
+    phase: ModelPhase,
+    parent: usize,
+    scratch: usize,
+    comparison: usize,
+}
+
+impl Estimate {
+    fn preparation(base: &Loaded) -> Self {
+        let model = base.cache_bytes();
+        Self {
+            phase: ModelPhase::Preparation,
+            parent: Loaded::preparation_weight(model),
+            scratch: model,
+            comparison: 0,
+        }
+    }
+
+    fn change(base: &Loaded, comparison: usize) -> Self {
+        let model = base.cache_bytes();
+        Self {
+            phase: ModelPhase::Change,
+            parent: Loaded::preparation_weight(model),
+            scratch: model.saturating_mul(3),
+            comparison,
+        }
+    }
+
+    /// A prepared parent needs no temporary preparation space.
+    fn scratch(&self, prepared: bool) -> usize {
+        if prepared && self.phase == ModelPhase::Preparation {
+            0
+        } else {
+            self.scratch
+        }
+    }
+
+    fn minimum(&self, prepared: bool) -> usize {
+        self.parent
+            .saturating_add(self.scratch(prepared))
+            .saturating_add(self.comparison)
+    }
+}
+
 /// A strong pin prevents eviction between initialization and the last use
 /// by a worker. The worker's separate reservation covers its high water mark.
 struct Work<'a> {
@@ -563,36 +625,24 @@ impl Recent<Loaded> {
             .any(|entry| entry.pin.ptr_eq(&pin))
     }
 
-    fn work(&self, base: &Loaded, change: bool, pinned: usize) -> Result<Work<'_>, QueryError> {
-        let model = base.cache_bytes();
-        let parent_bytes = Loaded::preparation_weight(model);
-        let phase = if change {
-            ModelPhase::Change
-        } else {
-            ModelPhase::Preparation
-        };
+    fn work(&self, base: &Loaded, estimate: Estimate) -> Result<Work<'_>, QueryError> {
+        let parent_bytes = estimate.parent;
         let (parent, reserved) = crate::model::prepare_reserved(
             base,
             |existing| {
                 let charged = existing.is_some_and(|parent| self.charged(parent));
-                // Measurements on the 40-device estate with a 13.6 MB model
-                // charge found 45 MB peak during preparation and 32.3 MB
-                // on a held WAN change. Round up in whole model weights.
-                // These two temporary phases do not overlap in one worker.
-                let scratch = if change {
-                    model.saturating_mul(3)
-                } else if existing.is_none() {
-                    model
-                } else {
-                    0
-                };
+                let scratch = estimate.scratch(existing.is_some());
                 let (extra, fixed) = if charged {
                     (scratch, parent_bytes)
                 } else {
                     (parent_bytes.saturating_add(scratch), 0)
                 };
                 Ok((
-                    self.reserve(extra, fixed.saturating_add(pinned), phase)?,
+                    self.reserve(
+                        extra,
+                        fixed.saturating_add(estimate.comparison),
+                        estimate.phase,
+                    )?,
                     charged,
                 ))
             },
@@ -617,7 +667,16 @@ impl Recent<Loaded> {
     }
 
     fn prepare(&self, base: &Loaded) -> Result<(), QueryError> {
-        self.work(base, false, 0).map(drop)
+        self.work(base, Estimate::preparation(base)).map(drop)
+    }
+
+    fn change_request(&self, base: &Loaded) -> Result<Lease<'_, Loaded>, QueryError> {
+        let request = self.request();
+        if request.is_err() {
+            // A full request queue can also mask permanent oversize.
+            self.check_size(ModelPhase::Change, Estimate::change(base, 0).minimum(false))?;
+        }
+        request
     }
 
     fn change(
@@ -625,7 +684,7 @@ impl Recent<Loaded> {
         base: &Loaded,
         load: impl FnOnce() -> Result<Loaded, QueryError>,
     ) -> Result<Loaded, QueryError> {
-        let _request = self.request()?;
+        let _request = self.change_request(base)?;
         self.build_change(base, load)
     }
 
@@ -634,8 +693,10 @@ impl Recent<Loaded> {
         base: &Loaded,
         load: impl FnOnce() -> Result<Loaded, QueryError>,
     ) -> Result<Loaded, QueryError> {
+        let estimate = Estimate::change(base, 0);
+        self.check_size(estimate.phase, estimate.minimum(false))?;
         let _builder = self.build_lease()?;
-        let work = self.work(base, true, 0)?;
+        let work = self.work(base, estimate)?;
         let child = load()?;
         work.retain(&child)?;
         Ok(child)
@@ -647,7 +708,7 @@ impl Recent<Loaded> {
         base: &Loaded,
         load: impl FnOnce() -> Result<Loaded, QueryError>,
     ) -> Result<Arc<Loaded>, QueryError> {
-        let _request = self.request()?;
+        let _request = self.change_request(base)?;
         self.load_arc(key, || self.build_change(base, load).map(Arc::new))
     }
 }
@@ -701,20 +762,28 @@ impl Models {
         if preview {
             return build();
         }
-        self.scenarios.construct(|| {
-            let pinned = comparison
-                .source
-                .as_ref()
-                .and_then(|source| {
-                    let pin = Arc::downgrade(&source.model_pin);
-                    self.scenarios
-                        .account()
-                        .children
-                        .iter()
-                        .find_map(|(held, bytes)| held.ptr_eq(&pin).then_some(*bytes))
+        let pinned = {
+            let state = self.scenarios.account();
+            let retained = comparison.source.as_ref().and_then(|source| {
+                let pin = Arc::downgrade(&source.model_pin);
+                state
+                    .children
+                    .iter()
+                    .find_map(|(held, bytes)| held.ptr_eq(&pin).then_some(*bytes))
+            });
+            retained
+                .or_else(|| {
+                    state.pins.iter().find_map(|(held, bytes)| {
+                        std::ptr::eq(held.as_ptr(), comparison).then_some(*bytes)
+                    })
                 })
-                .unwrap_or(0);
-            let _work = self.scenarios.work(base, true, pinned)?;
+                .unwrap_or(0)
+        };
+        let estimate = Estimate::change(base, pinned);
+        self.scenarios
+            .check_size(estimate.phase, estimate.minimum(false))?;
+        self.scenarios.construct(|| {
+            let _work = self.scenarios.work(base, estimate)?;
             build()
         })
     }
@@ -1208,14 +1277,23 @@ impl Models {
 
     pub fn for_changes(&self, topology: &str) -> Result<Arc<Loaded>, QueryError> {
         let twin = self.resolve(topology, true)?;
-        let charged = || {
+        if topology == STORE {
             let reader = twin.scenario_base.demand.join();
-            let slot = reader.lock(&twin.scenario_base, || {});
-            slot.as_ref()
-                .is_some_and(|parent| self.scenarios.charged(parent))
-        };
-        if topology == STORE && !charged() {
-            self.scenarios.construct(|| self.scenarios.prepare(&twin))?;
+            let parent = reader.lock(&twin.scenario_base, || {}).clone();
+            if parent
+                .as_ref()
+                .is_none_or(|held| !self.scenarios.charged(held))
+            {
+                let estimate = Estimate::preparation(&twin);
+                self.scenarios
+                    .check_size(estimate.phase, estimate.minimum(parent.is_some()))?;
+                let prepare = || self.scenarios.work(&twin, estimate).map(drop);
+                if parent.is_some() {
+                    prepare()?;
+                } else {
+                    self.scenarios.construct(prepare)?;
+                }
+            }
         }
         Ok(twin)
     }
@@ -2206,6 +2284,140 @@ mod capacity_tests {
                 assert!(Arc::ptr_eq(&base, &models.twin(STORE).unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn permanent_oversize_precedes_worker_and_request_limits() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let model = commands::load_store(&folder).unwrap().cache_bytes();
+        let budget = 4 * model - 1;
+        let models = Models::with_store_budget(folder, budget).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let check = || {
+            let before = models.stats();
+            let refused = |error: QueryError, phase, required_bytes| {
+                assert_eq!(error.code, crate::ErrorCode::ResourceLimit);
+                assert_eq!(
+                    error.capacity.as_deref(),
+                    Some(&ModelCapacity {
+                        phase,
+                        required_bytes,
+                        budget_bytes: budget,
+                        held_bytes: 0,
+                        retryable: false,
+                    })
+                );
+                assert_eq!(models.stats(), before);
+            };
+            refused(
+                models.for_changes(STORE).map(drop).unwrap_err(),
+                ModelPhase::Preparation,
+                4 * model,
+            );
+            refused(
+                models
+                    .scenario(base.clone(), &["r1:Ethernet1/1".into()])
+                    .map(drop)
+                    .unwrap_err(),
+                ModelPhase::Change,
+                6 * model,
+            );
+            refused(
+                models
+                    .scenarios
+                    .change(&base, || panic!("oversized edit started"))
+                    .map(drop)
+                    .unwrap_err(),
+                ModelPhase::Change,
+                6 * model,
+            );
+            refused(
+                models
+                    .sweep::<()>(&base, false, || panic!("oversized sweep started"))
+                    .unwrap_err(),
+                ModelPhase::Change,
+                6 * model,
+            );
+            assert_eq!(models.sweep(&base, true, || Ok(1)).unwrap(), 1);
+            assert!(base.scenario_base.lock().unwrap().is_none());
+            assert!(Arc::ptr_eq(&base, &models.twin(STORE).unwrap()));
+            assert_eq!(models.stats(), before);
+        };
+        check();
+        let workers: Vec<_> = (0..BUILD_LIMIT)
+            .map(|_| models.scenarios.build_lease().unwrap())
+            .collect();
+        assert_eq!(models.stats().active, BUILD_LIMIT);
+        check();
+        let requests: Vec<_> = (0..REQUEST_LIMIT)
+            .map(|_| models.scenarios.request().unwrap())
+            .collect();
+        check();
+        drop((workers, requests));
+        check();
+    }
+
+    #[test]
+    fn a_full_request_queue_recovers_when_the_change_fits() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let model = commands::load_store(&folder).unwrap().cache_bytes();
+        let models = Models::with_store_budget(folder, 6 * model).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let down = ["r1:Ethernet1/1".into()];
+        let mut requests: Vec<_> = (0..REQUEST_LIMIT)
+            .map(|_| models.scenarios.request().unwrap())
+            .collect();
+        let before = models.stats();
+        assert_eq!(
+            models.scenario(base.clone(), &down).map(drop).unwrap_err(),
+            busy()
+        );
+        assert_eq!(models.stats(), before);
+        assert!(Arc::ptr_eq(&base, &models.twin(STORE).unwrap()));
+        drop(requests.pop().unwrap());
+        let twin = models.scenario(base.clone(), &down).unwrap();
+        assert_eq!(models.stats().builds, before.builds + 1);
+        assert_eq!(twin.identity.layers, ["link-down r1:Ethernet1/1"]);
+        assert_eq!(models.stats().live_bytes, 3 * model + twin.cache_bytes());
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_charge_of_an_externally_built_comparison() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&dir);
+        let folder = dir.display().to_string();
+        let model = commands::load_store(&folder).unwrap().cache_bytes();
+        let models = Models::with_store_budget(folder.clone(), 6 * model).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let down = ["r1:Ethernet1/1".into()];
+        let layers = commands::layers(&down).unwrap();
+        let child = commands::load_on(&base, &folder, &layers, None).unwrap();
+        let before = models.stats().builds;
+        models.keep_twin(Some(child));
+        let pinned = models.scenario(base.clone(), &down).unwrap();
+        let ready = models.for_changes(STORE).unwrap();
+        assert!(Arc::ptr_eq(&base, &ready));
+        let held = models.stats();
+        assert_eq!(held.builds, before);
+        assert_eq!(held.live_bytes, 3 * model + pinned.cache_bytes());
+        let refused = models
+            .sweep_on::<()>(&base, &pinned, false, || panic!("comparison cannot fit"))
+            .unwrap_err();
+        let limit = refused.capacity.unwrap();
+        assert!(!limit.retryable);
+        assert_eq!(limit.required_bytes, 6 * model + pinned.cache_bytes());
+        assert_eq!(limit.held_bytes, held.live_bytes);
+        assert_eq!(models.stats(), held);
+        drop(pinned);
+        models.sweep(&base, false, || Ok(())).unwrap();
+        assert_eq!(models.stats().live_bytes, 3 * model);
     }
 
     #[test]
