@@ -410,10 +410,14 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 fn estate(o: &Opts) -> Estate {
+    pair(o, o)
+}
+
+fn pair(left: &Opts, right: &Opts) -> Estate {
     assemble(
-        [1u8, 2]
-            .iter()
-            .map(|&n| Input::Nxos {
+        [(1, left), (2, right)]
+            .into_iter()
+            .map(|(n, o)| Input::Nxos {
                 name: format!("leaf{n}"),
                 config: config(n, o).into_bytes(),
                 file: format!("leaf{n}/config"),
@@ -834,6 +838,91 @@ fn an_anycast_gateway_with_no_mac_is_unknown() {
         "{:?}",
         e.notes["leaf1"]
     );
+}
+
+/// An off-link sender needs the anycast MAC of its own gateway. The far
+/// VTEP routes the decapsulated packet to a local host using the host ARP
+/// and MAC rows. Only the return sender needs that VTEP's gateway MAC.
+#[test]
+fn anycast_mac_loss_follows_the_sending_leaf_on_the_request_and_the_reply() {
+    fn check(a: &Answer, from: u8, to: u8, missing: bool) {
+        let paths = show(a);
+        assert_eq!(paths.len(), 1, "{paths:#?}");
+        let (verdict, steps) = &paths[0];
+        let host = format!("leaf{from}/host/Ethernet1/5");
+        if missing {
+            assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+            assert!(has(steps, &format!("{host} no gateway")), "{steps:?}");
+            assert!(!has(steps, "vxlan/encap-l3"), "{steps:?}");
+        } else {
+            assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+            assert!(has(steps, &host) && has(steps, "to the gateway 00:00:5e:00:53:00"));
+            assert!(has(
+                steps,
+                &format!("leaf{to}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            let step = a
+                .branches()
+                .next()
+                .unwrap()
+                .steps
+                .into_iter()
+                .find(|s| s.function.as_str() == host)
+                .unwrap();
+            assert!(
+                step.provenance
+                    .contains(&SourceSpan::new(format!("leaf{from}/config"), 4, 4))
+            );
+        }
+    }
+
+    let ok = Opts::default();
+    let absent = Opts {
+        anycast_line: "",
+        ..Opts::default()
+    };
+    let hosts = [
+        (1, "198.51.100.11", "Vlan10"),
+        (2, "203.0.113.12", "Vlan20"),
+    ];
+    for (left, right) in [
+        (&ok, &ok),
+        (&absent, &ok),
+        (&ok, &absent),
+        (&absent, &absent),
+        (&ok, &ok),
+    ] {
+        let t = pair(left, right).builder.build().unwrap();
+        for (source, dest, first, last) in [
+            (hosts[0], hosts[1], left, right),
+            (hosts[1], hosts[0], right, left),
+        ] {
+            let h = Header::request(ip(source.1), ip(dest.1), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let exec = Executor::new(&t);
+            let a = exec.run(&Query::path(&t, &h)).unwrap();
+            check(&a, source.0, dest.0, first.anycast_line.is_empty());
+            if first.anycast_line.is_empty() {
+                assert!(a.reply_of(0).is_none());
+            } else {
+                check(
+                    a.reply_of(0).unwrap(),
+                    dest.0,
+                    source.0,
+                    last.anycast_line.is_empty(),
+                );
+            }
+            // An explicit L3 ingress starts after the host's MAC lookup.
+            let q = Query::path(&t, &h)
+                .with_ingress(format!("leaf{}", source.0), source.2)
+                .without_reply();
+            let paths = show(&exec.run(&q).unwrap());
+            assert_eq!(paths.len(), 1, "{paths:#?}");
+            assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
+            assert!(has(&paths[0].1, &format!("leaf{}/vxlan-decap-l3", dest.0)));
+        }
+    }
 }
 
 #[test]
