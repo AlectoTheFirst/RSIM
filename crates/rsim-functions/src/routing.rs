@@ -965,6 +965,20 @@ impl NextHopResolution {
                     ),
                 );
             }
+            [one] if one.target == NeighbourTarget::Dead => push_nonempty(
+                out,
+                self.meta
+                    .drop(
+                        set,
+                        ReasonCode::NoNeighbour,
+                        format!(
+                            "dead neighbour {addr} on {iface}, packet dropped during resolution"
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(one.spans.clone()),
+            ),
             [one] => {
                 let Some(next) = self.egress.get(iface) else {
                     push_nonempty(
@@ -1352,6 +1366,68 @@ mod tests {
         t.insert(ip("192.0.2.9"), vec![n("eth1", "f")]);
         assert_eq!(owners(&t, "192.0.2.9"), ["f"]);
         assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn a_dead_neighbour_drops_only_its_packet_on_the_observed_interface() {
+        let span = SourceSpan::new("e/edge_arp", 7, 11);
+        let mut dead = n("eth1", "a");
+        dead.target = NeighbourTarget::Dead;
+        dead.spans.push(span.clone());
+        let addr = ip("192.0.2.1");
+        let live = n("eth1", "a");
+        let mut f = NextHopResolution {
+            meta: Meta {
+                id: FunctionId::new("r1/nexthop"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            neighbours: [
+                (ip("192.0.2.2"), n("eth1", "b")),
+                (addr, n("eth2", "c")),
+                (addr, dead.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            complete: false,
+            egress: BTreeMap::from([(InterfaceId::new("eth1"), FunctionId::new("r1/out/eth1"))]),
+            point_to_point: BTreeMap::new(),
+        };
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_ip: Some(vec!["192.0.2.0/30".parse().unwrap()]),
+                ..SetSpec::default()
+            },
+        );
+        let mut ctx = Context {
+            egress_interface: Attr::Known(InterfaceId::new("eth1")),
+            next_hop: Attr::Known(NextHop::Connected),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        assert_eq!(out[0].spans, [span]);
+        assert_eq!(
+            out[0].packets.witness().unwrap().current.dst_ip,
+            FieldValue::Known(addr)
+        );
+        assert!(matches!(out[1].outcome, Outcome::Forward(_)));
+        assert_eq!(out[2].outcome, Outcome::Unknown);
+        ctx.next_hop = Attr::Known(NextHop::Gateway(addr));
+        for rows in [vec![dead.clone(), live.clone()], vec![live.clone(), dead]] {
+            f.neighbours.insert(addr, rows);
+            let out = f.apply(&input, &ctx, &FlowState::default());
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].outcome, Outcome::Unknown);
+        }
+        f.neighbours.insert(addr, vec![live]);
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)));
     }
 
     #[test]

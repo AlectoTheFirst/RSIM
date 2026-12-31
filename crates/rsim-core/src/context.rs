@@ -116,6 +116,9 @@ pub enum NeighbourTarget {
     Endpoint(EndpointId),
     /// The adjacency was observed but the link address is unreadable.
     Unresolved,
+    /// The device reports an unusable entry and drops the packet that
+    /// triggers resolution. A later observation may establish a live row.
+    Dead,
     /// The neighbour is behind the link of the egress interface.
     Link,
 }
