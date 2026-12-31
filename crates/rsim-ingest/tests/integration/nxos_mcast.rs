@@ -356,6 +356,10 @@ fn sections(
 }
 
 fn estate(o: &Opts) -> Estate {
+    assemble(inputs(o))
+}
+
+fn inputs(o: &Opts) -> Vec<Input> {
     let mut inputs = Vec::new();
     for n in [1u8, 2] {
         let name = format!("leaf{n}");
@@ -480,7 +484,7 @@ fn estate(o: &Opts) -> Estate {
         collected,
         sections: spine_sections,
     });
-    assemble(inputs)
+    inputs
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -1103,5 +1107,127 @@ fn a_multicast_prefix_uses_the_packet_group_for_the_mac() {
             direct(&t, "198.51.100.1").verdict().unwrap().kind(),
             VerdictKind::Drop
         );
+    }
+}
+
+#[test]
+fn an_rpf_change_and_a_unicast_discard_have_independent_copy_and_reply_scopes() {
+    // The (S,G) entry supplies its own RPF interface. A static discard
+    // of the other VTEP's address never matches the multicast group.
+    let mut baseline = None;
+    for (rpf_lost, discard) in [
+        (false, false),
+        (true, false),
+        (true, true),
+        (false, true),
+        (false, false),
+    ] {
+        let mut devices = inputs(&Opts {
+            spine_iif: rpf_lost.then_some("Ethernet1/2"),
+            ..Opts::default()
+        });
+        let Input::Nxos {
+            name,
+            config,
+            collected,
+            ..
+        } = devices.last_mut().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(name, "spine");
+        collected.routes.push(route(
+            "spine",
+            4,
+            "192.0.2.254/32",
+            "local",
+            None,
+            "loopback254",
+        ));
+        if discard {
+            config.extend_from_slice(b"ip route 192.0.2.2/32 Null0\n");
+            assert_eq!(collected.routes[1].prefix, "192.0.2.2/32");
+            collected.routes[1] = route("spine", 1, "192.0.2.2/32", "static", None, "Null0");
+        }
+        let t = assemble(devices).builder.build().unwrap();
+        let flood = run(&t);
+        let mut arrivals = 0;
+        for branch in flood.branches() {
+            if let Some(step) = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "spine/mroute")
+            {
+                arrivals += 1;
+                assert!(
+                    step.provenance
+                        .contains(&SourceSpan::row("spine/mroutes", 1))
+                );
+                if rpf_lost {
+                    assert_eq!(
+                        branch.verdict.kind(),
+                        VerdictKind::Drop,
+                        "{:?}",
+                        show(&flood)
+                    );
+                    assert!(step.reason.detail.contains("reverse path check fails"));
+                    assert!(step.flood_copy.is_none());
+                } else {
+                    assert_eq!(
+                        branch.verdict.kind(),
+                        VerdictKind::Deliver,
+                        "{:?}",
+                        show(&flood)
+                    );
+                    let copy = step.flood_copy.as_ref().unwrap();
+                    assert_eq!(
+                        (copy.index, copy.count, copy.port.as_str()),
+                        (0, 1, "Ethernet1/2")
+                    );
+                    assert!(
+                        branch
+                            .steps
+                            .iter()
+                            .any(|s| s.reason.detail.contains("leaf2/vlan10/00:00:5e:00:53:12"))
+                    );
+                }
+            }
+        }
+        assert_eq!(arrivals, 1);
+        let check = |dst, blocked| {
+            let h = Header::request(ip("192.0.2.1"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let a = Executor::new(&t)
+                .run(&Query::path(&t, &h).with_ingress("spine", "Ethernet1/1"))
+                .unwrap();
+            let paths = show(&a);
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            if blocked {
+                assert_eq!(paths[0].0, VerdictKind::Drop, "{paths:?}");
+                assert!(a.replies.is_empty());
+            } else {
+                assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+                assert_eq!(a.replies.len(), 1);
+                let back = show(a.reply_of(0).expect("reply of the sole delivered branch"));
+                assert_eq!(back.len(), 1, "{back:?}");
+                assert_eq!(back[0].0, VerdictKind::Deliver, "{back:?}");
+                assert!(has(&back[0].1, "leaf1/route"), "{back:?}");
+            }
+            a
+        };
+        let request = check("192.0.2.2", discard);
+        let control = check("192.0.2.254", false);
+        if let Some((original, unicast, untouched)) = &baseline {
+            rsim_test_support::delta::same_path(untouched, &control);
+            if !discard {
+                rsim_test_support::delta::same_path(unicast, &request);
+            }
+            if !rpf_lost {
+                rsim_test_support::delta::same_path(original, &flood);
+            }
+        } else {
+            baseline = Some((flood, request, control));
+        }
     }
 }
