@@ -60,7 +60,7 @@ pub(in crate::tables) fn write(
     if sel.limit.is_some() || sel.cursor.is_some() {
         return Err(invalid("an export takes no limit and no cursor".into()));
     }
-    let scan = Scan::new(t, def, sel).map_err(invalid)?;
+    let scan = Scan::new(t, def, sel, false).map_err(invalid)?;
     let (columns, index) = frame::projection(def, sel).map_err(invalid)?;
     let write = || -> Result<_, String> {
         if format == "csv" {

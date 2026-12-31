@@ -70,6 +70,7 @@ fn route_counts_on_either_side_of_page_boundaries() {
     use rsim_functions::{Meta, RouteKind};
     let mut t = crate::commands::load("leaf-spine").unwrap();
     let def = tables::def("fib").unwrap();
+    let mut previous: Option<Arc<Inventory>> = None;
     for n in [0usize, 99, 100, 101, 9999, 10000, 10001, 63700] {
         let mut builder = rsim_engine::TwinBuilder::new();
         let mut fib = Fib::new();
@@ -100,7 +101,37 @@ fn route_counts_on_either_side_of_page_boundaries() {
             local: None,
         });
         t.twin = builder.build().unwrap();
+        if let Some(retired) = previous.take() {
+            assert!(
+                retired.owner.upgrade().is_none(),
+                "inventory retained an obsolete revision"
+            );
+        }
+        let inventory = t.tables.fib.get(&t);
+        assert_eq!(inventory.count, n);
         let (reference, _) = tables::build(&t, def).unwrap();
+        let mut sel = Selection {
+            columns: Some(vec!["prefix".into()]),
+            limit: Some(10_000),
+            ..Default::default()
+        };
+        let mut listed = 0;
+        loop {
+            let actual = page(&t, def, &sel).unwrap();
+            let expected = frame::show(def, &reference, &sel).unwrap();
+            assert!(Arc::ptr_eq(&inventory, &t.tables.fib.get(&t)));
+            assert_eq!(actual.total, n);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.next, expected.next);
+            listed += actual.rows.len();
+            sel.cursor = actual.next;
+            if sel.cursor.is_none() {
+                break;
+            }
+            assert_eq!(sel.cursor, Some(format!("o{listed}")));
+        }
+        assert_eq!(listed, n);
+        previous = Some(inventory);
         for offset in [0, n / 2, n.saturating_sub(100)] {
             let sel = Selection {
                 columns: Some(vec!["prefix".into()]),

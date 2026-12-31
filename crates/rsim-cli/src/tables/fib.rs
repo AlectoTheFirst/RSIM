@@ -5,9 +5,11 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
 
 use rsim_contract::table::{Selection, TableDef};
-use rsim_core::Prefix;
+use rsim_core::{FunctionId, Prefix, VrfId};
+use rsim_engine::Functions;
 use rsim_functions::{Fib, Route, RouteLookup};
 use serde_json::{Value, json};
 
@@ -29,6 +31,77 @@ pub(super) fn hops(route: &Route) -> Vec<String> {
 fn key(value: Option<&str>) -> (Cow<'_, str>, Option<&str>) {
     let raw = value.unwrap_or("null");
     (key_text(raw).map_or(Cow::Borrowed(raw), Cow::Owned), value)
+}
+
+/// A natural page only needs the device/VRF groups intersecting its
+/// range. Do not retain route tables or model pins in the inventory.
+struct Group {
+    first: usize,
+    past: usize,
+    lookups: Vec<(FunctionId, VrfId)>,
+}
+
+struct Inventory {
+    owner: Weak<Functions>,
+    groups: Vec<Group>,
+    count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct InventoryCache(Mutex<Option<Arc<Inventory>>>);
+
+impl InventoryCache {
+    fn get(&self, t: &Loaded) -> Arc<Inventory> {
+        let functions = t.shared_functions();
+        let owner = Arc::downgrade(&functions);
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = &*slot
+            && index.owner.ptr_eq(&owner)
+        {
+            return index.clone();
+        }
+        let mut tables = BTreeMap::new();
+        for f in functions.values() {
+            let any: &dyn Any = f.as_ref();
+            let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
+                continue;
+            };
+            let device = f.device().map(|d| d.as_str());
+            for (vrf, fib) in &lookup.tables {
+                if !fib.is_empty() {
+                    tables
+                        .entry((key(device), key(Some(vrf.as_str()))))
+                        .or_insert_with(Vec::new)
+                        .push((f.id().as_str(), f.id(), vrf, fib.len()));
+                }
+            }
+        }
+        let mut count = 0;
+        let mut groups = Vec::with_capacity(tables.len());
+        for mut sources in tables.into_values() {
+            sources.sort_by_cached_key(|&(function, _, _, _)| key(Some(function)));
+            let first = count;
+            let lookups = sources
+                .into_iter()
+                .map(|(_, function, vrf, n)| {
+                    count += n;
+                    (function.clone(), vrf.clone())
+                })
+                .collect();
+            groups.push(Group {
+                first,
+                past: count,
+                lookups,
+            });
+        }
+        let index = Arc::new(Inventory {
+            owner,
+            groups,
+            count,
+        });
+        *slot = Some(index.clone());
+        index
+    }
 }
 
 struct Source<'a> {
@@ -81,6 +154,7 @@ enum Rank {
 
 struct Scan<'a> {
     sources: Vec<Source<'a>>,
+    first: usize,
     groups: Vec<std::ops::Range<usize>>,
     count: usize,
     filters: Vec<(&'a str, Vec<frame::Cond<'a>>)>,
@@ -88,7 +162,12 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn new(t: &'a Loaded, def: &'a TableDef, sel: &'a Selection) -> Result<Self, String> {
+    fn new(
+        t: &'a Loaded,
+        def: &'a TableDef,
+        sel: &'a Selection,
+        page: bool,
+    ) -> Result<Self, String> {
         let criteria = frame::criteria(def, sel)?;
         let mut filters = Vec::new();
         let mut scope = Vec::new();
@@ -100,56 +179,65 @@ impl<'a> Scan<'a> {
                 filters.push((k, c))
             }
         }
-        let order = criteria
+        let order: Vec<_> = criteria
             .sort
             .into_iter()
             .map(|(i, d)| (def.columns[i].name, d))
             .collect();
-        let mut tables = BTreeMap::new();
+        let index = t.tables.fib.get(t);
+        let direct = page && filters.is_empty() && order.is_empty() && scope.is_empty();
+        let selected = if direct {
+            let (start, end) = frame::bounds(sel, index.count)?;
+            let first = index.groups.partition_point(|g| g.past <= start);
+            let past = index.groups.partition_point(|g| g.first < end);
+            &index.groups[first..past]
+        } else {
+            &index.groups[..]
+        };
+        let first = selected.first().map_or(0, |g| g.first);
         let mut count = 0;
-        for f in t.functions() {
-            let any: &dyn Any = f.as_ref();
-            let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
-                continue;
-            };
-            let device = f.device().map(|d| d.as_str());
-            let function = f.id().as_str();
-            for (vrf, fib) in &lookup.tables {
+        let mut groups = Vec::with_capacity(selected.len());
+        let mut sources = Vec::new();
+        for group in selected {
+            let start = sources.len();
+            for (id, vrf) in &group.lookups {
+                let f = t.function(id).expect("function in this twin");
+                let any: &dyn Any = f.as_ref();
+                let lookup = any
+                    .downcast_ref::<RouteLookup>()
+                    .expect("indexed route lookup");
+                let (vrf, fib) = lookup.tables.get_key_value(vrf).expect("indexed VRF");
                 let vrf = vrf.as_str();
-                if fib.is_empty()
-                    || !scope.iter().all(|(name, cs)| {
-                        let val = match *name {
-                            "device" => device,
-                            "function" => Some(function),
-                            _ => Some(vrf),
-                        };
-                        val.is_some_and(|s| cs.iter().all(|c| c.holds(s, None)))
-                    })
-                {
+                let device = f.device().map(|d| d.as_str());
+                let function = f.id().as_str();
+                if !scope.iter().all(|(name, cs)| {
+                    let val = match *name {
+                        "device" => device,
+                        "function" => Some(function),
+                        _ => Some(vrf),
+                    };
+                    val.is_some_and(|s| cs.iter().all(|c| c.holds(s, None)))
+                }) {
                     continue;
                 }
                 count += fib.len();
-                tables
-                    .entry((key(device), key(Some(vrf))))
-                    .or_insert_with(Vec::new)
-                    .push(Source {
-                        device,
-                        vrf,
-                        function,
-                        fib,
-                    });
+                sources.push(Source {
+                    device,
+                    vrf,
+                    function,
+                    fib,
+                });
+            }
+            if start != sources.len() {
+                groups.push(start..sources.len());
             }
         }
-        let mut groups = Vec::new();
-        let mut sources = Vec::new();
-        for mut group in tables.into_values() {
-            group.sort_by_cached_key(|s| key(Some(s.function)));
-            let start = sources.len();
-            sources.extend(group);
-            groups.push(start..sources.len());
+        if direct {
+            count = index.count;
         }
         Ok(Self {
             sources,
+            first,
             groups,
             count,
             filters,
@@ -164,6 +252,7 @@ impl<'a> Scan<'a> {
         mut f: impl FnMut(Handle) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut ordinal = skip;
+        skip -= self.first;
         for range in &self.groups {
             if take == 0 {
                 break;
@@ -327,7 +416,7 @@ impl<'a> Scan<'a> {
 }
 
 pub(super) fn page(t: &Loaded, def: &TableDef, sel: &Selection) -> Result<frame::Page, String> {
-    let scan = Scan::new(t, def, sel)?;
+    let scan = Scan::new(t, def, sel, true)?;
     let (columns, _) = frame::projection(def, sel)?;
     let (start, end) = frame::bounds(sel, scan.count)?;
     let mut rows = Vec::with_capacity(end - start);
@@ -408,6 +497,23 @@ fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
     t.twin = builder.build().unwrap();
     let def = super::def("fib").unwrap();
     let (reference, _) = super::build(&t, def).unwrap();
+    let inventory = t.tables.fib.get(&t);
+    assert_eq!(inventory.groups.len(), 4);
+    assert_eq!(inventory.count, 30);
+    for (offset, expected) in [(0, 2), (9, 4), (19, 3), (20, 1), (29, 1), (30, 0)] {
+        let selection = Selection {
+            cursor: Some(format!("o{offset}")),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let scan = Scan::new(&t, def, &selection, true).unwrap();
+        assert_eq!(scan.sources.len(), expected, "offset {offset}");
+        assert_eq!(
+            page(&t, def, &selection).unwrap().rows,
+            frame::show(def, &reference, &selection).unwrap().rows
+        );
+        assert!(Arc::ptr_eq(&inventory, &t.tables.fib.get(&t)));
+    }
     for filter in [
         None,
         Some(("device", "r1")),

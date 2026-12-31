@@ -123,6 +123,7 @@ type Built = Result<(Frame, Vec<Arc<Frame>>), String>;
 /// Columns and indexes built on first use and owned by one immutable twin.
 pub struct TableCache {
     frames: Vec<OnceLock<Built>>,
+    fib: fib::InventoryCache,
     scopes: collected::Scopes,
     joins: collected::Joins,
     pager: frame::Pager,
@@ -133,6 +134,7 @@ impl Default for TableCache {
     fn default() -> Self {
         TableCache {
             frames: table::TABLES.iter().map(|_| OnceLock::new()).collect(),
+            fib: Default::default(),
             scopes: Default::default(),
             joins: Default::default(),
             pager: Default::default(),
