@@ -67,6 +67,8 @@ An ACL matches the current [six-bit DSCP value](https://www.rfc-editor.org/rfc/r
 
 When a policy leaves the marking unknown, a packet has one possible value throughout an ordered filter until the next write. A miss rules out values for subsequent entries. Permits covering 0 through 63 prove acceptance. With a default deny, permits covering 0 through 62 leave a decision dependent on whether the value is 63. A known EF marking passes either list. If an unevaluated policer can drop the packet, rsim returns `Unknown` at the policer.
 
+On Nexus 9000 switches, the strict control-plane policy applies to traffic arriving on an in-band interface for the switch. With enough tokens in its class at packet arrival, a packet reaches the CPU. A burst can exhaust those tokens and cause a drop. The configured profile and `show copp status` identify the policy. Neither determines the balance at arrival. Transit traffic and packets arriving on `mgmt0` bypass this policer. Interface ACLs still apply.
+
 A filter can match GRE by IP protocol 47 on the outer packet. rsim does not trace encapsulation and decapsulation through a configured GRE tunnel.
 
 ## VeloCloud hub selection

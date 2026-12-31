@@ -42,7 +42,13 @@ const ENTRIES: &[Entry] = &[
     e("ldap-server ..", Irrelevant, Subtree),
     e("aaa ..", Irrelevant, Subtree),
     e("key chain ..", Irrelevant, Subtree),
+    e("copp profile strict", Handled, Node),
     e("control-plane", Irrelevant, Node),
+    e(
+        "control-plane/service-policy input copp-system-p-policy-strict",
+        Handled,
+        Node,
+    ),
     e("snmp-server ..", Irrelevant, Subtree),
     e("rmon ..", Irrelevant, Subtree),
     e("ntp ..", Irrelevant, Subtree),

@@ -144,16 +144,8 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
             "{device}: {sections:?}"
         );
     }
-    // The only unhandled stanza is the control plane policy of NX-OS, which
-    // makes each packet to its device unknown.
-    let local_input = ["copp profile strict"];
     for (device, cov) in &e.coverage {
-        let unhandled: Vec<&String> = cov
-            .unhandled
-            .keys()
-            .filter(|k| !local_input.contains(&k.as_str()))
-            .collect();
-        assert!(unhandled.is_empty(), "{device}: {unhandled:?}");
+        assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
         assert!(unread.is_empty(), "{device}: {unread:?}");
     }
@@ -216,6 +208,26 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     assert!(base_parts.iter().any(|p| p.method == collected));
 
     let t = e.builder.build().expect("the twin builds");
+
+    // All 18 Nexus switches select strict CoPP. Both the configuration
+    // and the operational attachment must reach each local policer.
+    let mut policers = 0;
+    for f in t
+        .functions()
+        .filter(|f| f.id().as_str().ends_with("/local/policer"))
+    {
+        let spans = f.provenance();
+        if spans.iter().any(|s| s.file.contains("/copp_status")) {
+            assert!(spans.iter().any(|s| s.file.contains("/config")));
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.file.contains("/copp_status") && s.first_line == 4)
+            );
+            policers += 1;
+        }
+    }
+    assert_eq!(policers, 18);
 
     // This IOS XE router has IPv6 forwarding disabled. The IOS XR
     // router reports an empty IPv6 table. Neither can forward this flow.
@@ -637,15 +649,8 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     assert_eq!(snap.devices.len(), 43);
     let e = estate::build(&store, &snap).unwrap();
 
-    // The only unhandled stanza is the control plane policy of NX-OS.
-    let local_input = ["copp profile strict"];
     for (device, cov) in &e.coverage {
-        let unhandled: Vec<&String> = cov
-            .unhandled
-            .keys()
-            .filter(|k| !local_input.contains(&k.as_str()))
-            .collect();
-        assert!(unhandled.is_empty(), "{device}: {unhandled:?}");
+        assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
         assert!(unread.is_empty(), "{device}: {unread:?}");
     }
@@ -822,14 +827,14 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     for (kind, text, steps) in &a {
         assert_eq!(*kind, VerdictKind::Unknown, "{text}");
         assert!(
-            text.contains("iad-leaf3:local/gate rule copp profile strict"),
+            text.contains("iad-leaf3:control-plane:copp-system-p-policy-strict"),
             "{text}"
         );
         let dci = steps
             .iter()
             .any(|s| s == "ams-bl1/out/Ethernet1/2" || s == "ams-bl2/out/Ethernet1/2");
         assert!(
-            dci && steps.last().is_some_and(|s| s == "iad-leaf3/local/gate"),
+            dci && steps.last().is_some_and(|s| s == "iad-leaf3/local/policer"),
             "{steps:?}"
         );
     }
@@ -841,7 +846,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     );
     assert_eq!(
         a[0].2.last().map(String::as_str),
-        Some("ams-leaf2/local/gate")
+        Some("ams-leaf2/local/policer")
     );
     let a = underlay(&t, leaf1, "2001:db8:ffff::1", "ams-spine2");
     assert_eq!(a.len(), 1, "{a:#?}");

@@ -1083,6 +1083,15 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     {
         out.insert("bundle_members", super::model::channel_summary(dev, short));
     }
+    out.insert(
+        "copp_status",
+        "Last Config Operation: None
+Last Config Operation Timestamp: None
+Last Config Operation Status: None
+Policy-map attached to the control-plane: copp-system-p-policy-strict
+"
+        .to_string(),
+    );
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));

@@ -1,0 +1,4 @@
+Last Config Operation: None
+Last Config Operation Timestamp: None
+Last Config Operation Status: None
+Policy-map attached to the control-plane: copp-system-p-policy-strict

@@ -282,6 +282,8 @@ const SPECS: &[Spec] = {
             "Time since last bundle",
             "Time since last unbundle",
         ]),
+        row("copp_status", "show copp status", Observation, Text, true)
+            .volatile(&["Last Config Operation Timestamp:"]),
         row("vrfs", "show vrf | json", Configuration, Json, false),
         row(
             "rib",

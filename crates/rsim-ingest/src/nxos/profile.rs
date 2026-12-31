@@ -11,6 +11,13 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 use rsim_routing::{DefaultRules, ThroughDefault};
 
+/// Cisco Nexus 9000 NX-OS Security Configuration Guide 10.3(x),
+/// Configure Control Plane Policing, strict policy maps and CoPP and
+/// the Management Interface. All strict classes transmit conforming
+/// traffic and drop violations. The management port bypasses CoPP.
+pub(super) const STRICT_COPP: &str = "copp-system-p-policy-strict";
+pub(super) const COPP_BYPASS: &str = "mgmt0";
+
 /// Cisco NX-OS on a Nexus switch.
 ///
 /// - `acl_default`: a packet that matches no entry of an IP ACL is denied.
@@ -434,6 +441,8 @@ pub const IMPACT: &ImpactTable = &[
     ("ip as-path access-list ..", &[Bgp]),
     ("ip access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("copp profile ..", &[Filter, Igp, Bgp]),
+    ("control-plane/service-policy input ..", &[Filter, Igp, Bgp]),
     ("interface */ip access-group ..", &[Filter]),
     ("interface */ipv6 traffic-filter ..", &[Filter]),
     ("vlan ..", &[L2Topology]),

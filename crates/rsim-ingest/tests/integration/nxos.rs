@@ -265,11 +265,14 @@ fn the_coverage_lists_the_unhandled_lines() {
     );
     let mut paths: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
     paths.sort_unstable();
-    assert_eq!(
-        paths,
-        ["copp profile strict", "ip ospf authentication-key <secret>"]
-    );
+    assert_eq!(paths, ["ip ospf authentication-key <secret>"]);
     assert!(cov.lines[&State::Handled] > 0);
+    let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+    assert_eq!(table.state(&["copp profile strict"]), State::Handled);
+    assert_eq!(
+        table.state(&["copp profile strict invalid"]),
+        State::Unhandled
+    );
 }
 
 #[test]
@@ -1304,7 +1307,7 @@ fn the_same_address_in_two_vrfs_gives_two_endpoints() {
     ));
     // `copp profile strict` makes the packet to leaf1 unknown.
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/policer"), "{steps:#?}");
     assert!(has(&steps, "00:00:5e:00:53:60"), "{steps:#?}");
     assert!(has(&steps, "in/Vlan60"));
 }
@@ -1389,7 +1392,7 @@ fn a_vrrp_master_owns_its_virtual_address_and_mac() {
         22,
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/policer"), "{steps:#?}");
     assert!(has(&steps, "00:00:5e:00:01:32"), "{steps:#?}");
 }
 
@@ -3417,7 +3420,18 @@ fn copp_makes_only_the_packets_to_the_switch_unknown() {
         443,
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "copp profile strict not lowered"), "{steps:#?}");
+    assert!(
+        has(&steps, "leaf1:control-plane:copp-system-p-policy-strict"),
+        "{steps:#?}"
+    );
+    assert!(
+        has(&steps, "enough tokens transmit to the CPU"),
+        "{steps:#?}"
+    );
+    assert!(
+        has(&steps, "an exhausted bucket drops the packet"),
+        "{steps:#?}"
+    );
     let (verdict, steps) = only(&run(
         &t,
         "Vlan30",
@@ -3427,6 +3441,123 @@ fn copp_makes_only_the_packets_to_the_switch_unknown() {
         443,
     ));
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+}
+
+#[test]
+fn the_strict_control_plane_profile_bypasses_only_out_of_band_management() {
+    let mut col = collected();
+    col.routes
+        .push(route("management", "192.0.2.0/24", "direct", "mgmt0", None));
+    let t = estate_of(CONFIG, col).builder.build().unwrap();
+    let (kind, steps) = only(&run(
+        &t,
+        "mgmt0",
+        "192.0.2.101",
+        "192.0.2.100",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        has(&steps, "management ingress mgmt0 bypasses policer"),
+        "{steps:#?}"
+    );
+    let (kind, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.129",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "class tokens at arrival unknown"), "{steps:#?}");
+}
+
+#[test]
+fn the_control_plane_attachment_keeps_both_sources_and_scopes_a_conflict() {
+    let strict = "copp-system-p-policy-strict";
+    for (configured, observed, detail) in [
+        (true, strict, "class tokens at arrival unknown"),
+        (
+            true,
+            "FAKEUNLISTEDKEY",
+            "configured and observed attachments differ",
+        ),
+        (true, "", "class tokens at arrival unknown"),
+        (false, strict, "class tokens at arrival unknown"),
+        (true, strict, "class tokens at arrival unknown"),
+    ] {
+        let mut sections = sections();
+        let body = format!(
+            "Last Config Operation: None\nPolicy-map attached to the control-plane: {observed}\n"
+        );
+        sections.insert(
+            "copp_status".into(),
+            (body.into_bytes(), "leaf1/copp_status".into()),
+        );
+        let mut config = String::from_utf8(CONFIG.to_vec()).unwrap();
+        if !configured {
+            config = config.replace("copp profile strict\n", "");
+        }
+        let e = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.into_bytes(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections,
+        }]);
+        let notes = &e.notes["leaf1"];
+        no_secret(&format!("{notes:?}"));
+        assert_eq!(
+            notes
+                .iter()
+                .any(|n| n.contains("control-plane policy differs")),
+            observed == "FAKEUNLISTEDKEY"
+        );
+        assert_eq!(
+            notes.iter().any(|n| n.contains("attachment unread")),
+            observed.is_empty()
+        );
+        let t = e.builder.build().unwrap();
+        let spans = t
+            .function(&FunctionId::new("leaf1/local/policer"))
+            .unwrap()
+            .provenance();
+        assert_eq!(spans.len(), if configured { 2 } else { 1 });
+        assert!(
+            spans
+                .iter()
+                .any(|s| &*s.file == "leaf1/copp_status" && s.first_line == 2)
+        );
+        if configured {
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| &*s.file == "leaf1/config" && s.first_line == 28)
+            );
+        }
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.129",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Unknown, "{steps:#?}");
+        assert!(has(&steps, detail), "{steps:#?}");
+        no_secret(&format!("{steps:?}"));
+        let (kind, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+    }
 }
 
 #[test]
@@ -3598,7 +3729,7 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
         .expect("the query runs");
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/policer"), "{steps:#?}");
     assert!(
         has(
             &steps,

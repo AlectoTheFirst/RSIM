@@ -6,7 +6,7 @@ Follow the [ingestion rules](../components/ingestion.md). Check the command and 
 
 Pair each handled path in the [classification table](../../../crates/rsim-ingest/src/nxos/table.rs) with a [reader](../../../crates/rsim-ingest/src/nxos/config.rs). Check the [profile](../../../crates/rsim-ingest/src/nxos/profile.rs) for defaults, merge rules, scenario impact and the scope of unhandled commands. Check both the text and JSON [secret masks](../../../crates/rsim-ingest/src/nxos/mask.rs) when adding authentication fields. Coverage reports and unread paths must also mask secrets.
 
-- Keep `copp` and unhandled commands under `control-plane` local to traffic addressed to the switch. An empty `control-plane` stanza has no effect.
+- Keep `copp` and unhandled commands under `control-plane` local to traffic addressed to the switch. An empty `control-plane` stanza has no effect. Read the strict profile or its service-policy binding and compare it with the current `show copp status` attachment. Check in-band token availability separately from the out-of-band management port. See [Configure Control Plane Policing](https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/security/cisco-nexus-9000-nx-os-security-configuration-guide-103x/m-configuring-copp.html) in the Nexus 9000 NX-OS 10.3(x) Security Configuration Guide.
 - Scope `vlan configuration` to the listed VLANs. Check both directions on the affected switch virtual interfaces (SVIs) for an unread VLAN command or a `vlan filter`.
 - Interface `service-policy` supports input and output policies with or without `type qos`. Classify `type queuing` as irrelevant. Unsupported forms such as `type pbr` and `type epbr` make traffic through that interface uncertain in both directions.
 

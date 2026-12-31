@@ -168,16 +168,27 @@ impl<'a> L<'a> {
     pub(crate) fn note(&mut self, s: String) {
         self.out.notes.push(s);
     }
-    /// The local input `local` and the delivery `deliver`. With a gate of
-    /// the scope `LocalInput` in `gates`, the function `local/gate` after
-    /// `local` gives `Unknown` for each packet, with the reasons and the
-    /// spans of those gates. With the control plane policy `policer`, the
-    /// function `local/policer` before `deliver` gives `Unknown` for each
-    /// packet, with the span of the policy line.
+    /// The generic input policy used by IOS. NX-OS can additionally
+    /// distinguish management ingress and the observed CoPP attachment.
     pub(crate) fn local_input(
         &mut self,
         gates: &[crate::gate::Gate],
         policer: Option<&(String, Lines)>,
+    ) {
+        let policer = policer.map(|(policy, lines)| PolicerNotEvaluated {
+            meta: self.meta(LOCAL_POLICER, vec![self.span(*lines)]),
+            policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
+            next: self.id("deliver"),
+        });
+        self.local_input_with(gates, policer);
+    }
+
+    /// Build the local gate, any hardware policer, then delivery. Transit
+    /// packets never visit these functions.
+    fn local_input_with(
+        &mut self,
+        gates: &[crate::gate::Gate],
+        policer: Option<impl NetFunction + 'static>,
     ) {
         let local: Vec<&crate::gate::Gate> = gates
             .iter()
@@ -218,17 +229,59 @@ impl<'a> L<'a> {
                 skips_local: false,
             });
         }
-        if let Some((policy, lines)) = policer {
-            let meta = self.meta(LOCAL_POLICER, vec![self.span(*lines)]);
-            self.add(PolicerNotEvaluated {
-                meta,
-                policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
-                next: self.id("deliver"),
-            });
+        if let Some(policer) = policer {
+            self.add(policer);
         }
         let meta = self.meta("deliver", vec![self.first_line()]);
         self.add(DeviceDelivery { meta });
     }
+}
+
+/// A profile line and an explicit binding can select the same policy.
+/// An observed binding can also establish it on its own. An edit that
+/// selects a new policy has no corresponding observation in the base.
+fn control_plane(
+    l: &mut L,
+    state: &super::state::State,
+    names: &Names,
+) -> Option<rsim_functions::qos::InBandPolicer> {
+    use super::state::CoppPolicy;
+    use rsim_functions::qos::{InBandPolicer, PolicingAction};
+    let mut spans: Vec<_> = l.cfg.copp_strict.iter().map(|line| l.span(*line)).collect();
+    let configured = !spans.is_empty();
+    let edited = spans.iter().any(|s| s.file != l.first_line().file);
+    let status = state.copp.as_ref().filter(|_| !edited);
+    if let Some((_, span)) = status {
+        spans.push(span.clone());
+    }
+    let strict = super::profile::STRICT_COPP;
+    let (policy, action) = match (configured, status.map(|(policy, _)| *policy)) {
+        (false, None) => return None,
+        (true, Some(CoppPolicy::Other)) => {
+            l.note("control-plane policy differs between the strict configuration and show copp status".into());
+            (strict, PolicingAction::ConflictingAttachment)
+        }
+        (false, Some(CoppPolicy::Other)) => {
+            l.note("unsupported control-plane policy in show copp status".into());
+            ("other", PolicingAction::UnsupportedPolicy)
+        }
+        (_, Some(CoppPolicy::Unread)) => {
+            l.note("control-plane attachment unread in show copp status".into());
+            if configured {
+                (strict, PolicingAction::TransmitOrDrop)
+            } else {
+                ("unread", PolicingAction::UnreadAttachment)
+            }
+        }
+        (_, Some(CoppPolicy::Strict)) | (true, None) => (strict, PolicingAction::TransmitOrDrop),
+    };
+    Some(InBandPolicer {
+        meta: l.meta(LOCAL_POLICER, spans),
+        policy: ObjectId::new(format!("{}:control-plane:{policy}", l.dev)),
+        management: InterfaceId::new(names.resolve(super::profile::COPP_BYPASS)),
+        action,
+        next: l.id("deliver"),
+    })
 }
 
 /// The spans of the tunnel end of an exact plan.
@@ -1203,7 +1256,8 @@ pub fn lower_state(
             unknown,
         });
     }
-    l.local_input(&cfg.gates, None);
+    let policer = control_plane(&mut l, &st, &names);
+    l.local_input_with(&cfg.gates, policer);
 
     // The NAT, the next hops and the routed egress exist when a route
     // sends packets to the NAT.

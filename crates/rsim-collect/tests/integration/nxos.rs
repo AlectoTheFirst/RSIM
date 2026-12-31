@@ -1470,3 +1470,37 @@ async fn channel_database_recovers_members_only_after_a_successful_update() {
         assert_eq!(members["Ethernet1/2"].bundled, Some(true));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
+    use rsim_ingest::nxos::state::{CoppPolicy, read};
+    let mut e = env();
+    assert_eq!(command("copp_status"), "show copp status");
+    for (name, policy) in [
+        ("copp-system-p-policy-strict", CoppPolicy::Strict),
+        ("custom", CoppPolicy::Other),
+        ("", CoppPolicy::Unread),
+        ("copp-system-p-policy-strict", CoppPolicy::Strict),
+    ] {
+        let text = format!(
+            "Last Config Operation: None\nLast Config Operation Timestamp: None\nLast Config Operation Status: None\nPolicy-map attached to the control-plane: {name}\n"
+        );
+        set(&e.t, "copp_status", &text);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "copp_status"), SectionStatus::Fresh);
+        let sections = [(
+            "copp_status".into(),
+            (
+                blob(&e, "copp_status").into_bytes(),
+                "n1/copp_status".into(),
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let (observed, span) = read(&sections, &Default::default()).copp.unwrap();
+        assert_eq!(observed, policy);
+        assert_eq!((span.first_line, span.last_line), (4, 4));
+        assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+    }
+}

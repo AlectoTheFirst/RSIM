@@ -305,6 +305,94 @@ impl NetFunction for MarkingPolicy {
     }
 }
 
+/// A hardware control-plane policer. The management interface reaches
+/// the CPU without passing through this hardware.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InBandPolicer {
+    pub meta: Meta,
+    pub policy: ObjectId,
+    pub management: rsim_core::InterfaceId,
+    pub action: PolicingAction,
+    pub next: FunctionId,
+}
+
+/// Outcomes common to all classes of a control-plane policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicingAction {
+    /// Conforming packets pass and violating packets drop. A point-in-time
+    /// capture does not establish the class bucket at packet arrival.
+    TransmitOrDrop,
+    ConflictingAttachment,
+    UnreadAttachment,
+    UnsupportedPolicy,
+}
+
+impl NetFunction for InBandPolicer {
+    crate::forwarding::meta_methods!(FunctionKind::Policing);
+
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::IngressInterface]
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        vec![Dependency::Object(self.policy.clone())]
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.next.clone()]
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if ctx.ingress_interface.known() == Some(&self.management) {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                format!(
+                    "management ingress {} bypasses policer {}",
+                    self.management, self.policy
+                ),
+                ctx.clone(),
+                state,
+            )];
+        }
+        let (reason, detail) = match self.action {
+            PolicingAction::TransmitOrDrop => (
+                ReasonCode::MatchUnknown,
+                "class tokens at arrival unknown, enough tokens transmit to the CPU, an exhausted bucket drops the packet",
+            ),
+            PolicingAction::ConflictingAttachment => (
+                ReasonCode::MatchUnknown,
+                "configured and observed attachments differ, the strict policy can transmit or drop according to class tokens at arrival",
+            ),
+            PolicingAction::UnreadAttachment => (
+                ReasonCode::NotCollected,
+                "attachment unread, a conforming packet can reach the CPU and a violation can drop",
+            ),
+            PolicingAction::UnsupportedPolicy => (
+                ReasonCode::UnhandledStanza,
+                "observed control-plane policy is unsupported",
+            ),
+        };
+        vec![self.meta.unknown(
+            input.clone(),
+            reason,
+            format!("policer {} {detail}", self.policy),
+            ctx,
+            state,
+        )]
+    }
+}
+
 /// Gives `Unknown` for each packet. It stands for a policer whose classes
 /// and rates the engine does not evaluate. `next` is the function after the
 /// policer.

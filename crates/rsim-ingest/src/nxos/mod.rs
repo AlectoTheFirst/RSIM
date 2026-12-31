@@ -27,11 +27,12 @@ pub use profile::profile;
 pub use state::{interface_bandwidths, rib_vrfs};
 pub use table::{dynamic_vrfs, table};
 
-/// The channel summary, channel database and spanning tree sections
+/// The channel summary, channel database, CoPP status and spanning tree sections
 /// are text. The other switch sections are JSON.
 pub const SECTIONS: &[&str] = &[
     "bundle_members",
     "bundle_detail",
+    "copp_status",
     "spanning_tree",
     "vlans",
     "trunks",

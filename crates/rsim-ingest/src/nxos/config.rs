@@ -538,6 +538,8 @@ pub struct NatPool {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// Lines selecting the strict system control-plane policy.
+    pub copp_strict: Vec<Lines>,
     /// Marking policies and class maps defined in the same running config.
     pub marking: crate::nxos::marking::Policies,
     /// The IPv6 access lists by name.
@@ -661,6 +663,20 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
+            ["copp", "profile", "strict"] => {
+                r.mark(s);
+                cfg.copp_strict.push(Lines::of(s));
+            }
+            ["control-plane"] => {
+                for binding in s.children() {
+                    if words(&binding.key)
+                        == ["service-policy", "input", super::profile::STRICT_COPP]
+                    {
+                        r.mark(binding);
+                        cfg.copp_strict.push(Lines::of(binding));
+                    }
+                }
+            }
             ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
             ["no", "spanning-tree", "vlan", list] => {
                 let ranges = vlan_list(list).unwrap_or_else(|| vec![(1, 4094)]);

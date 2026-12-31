@@ -129,9 +129,45 @@ pub struct MrouteRow {
     pub span: SourceSpan,
 }
 
+/// The policy map attached to the control plane. Keep unrelated names
+/// out of diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoppPolicy {
+    Strict,
+    Other,
+    Unread,
+}
+
+fn copp_status(bytes: &[u8], file: &str) -> (CoppPolicy, SourceSpan) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut attachment = None;
+    for (i, line) in text.lines().enumerate() {
+        let Some(value) = line
+            .trim()
+            .strip_prefix("Policy-map attached to the control-plane:")
+        else {
+            continue;
+        };
+        let row = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let policy = match value.trim() {
+            super::profile::STRICT_COPP => CoppPolicy::Strict,
+            "" => CoppPolicy::Unread,
+            _ => CoppPolicy::Other,
+        };
+        if let Some((_, first)) = attachment {
+            return (CoppPolicy::Unread, SourceSpan::new(file, first, row));
+        }
+        attachment = Some((policy, row));
+    }
+    let (policy, row) = attachment.unwrap_or((CoppPolicy::Unread, 1));
+    (policy, SourceSpan::line(file, row))
+}
+
 /// The collected sections of a switch.
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    /// The attachment and its source when the switch supplied the section.
+    pub copp: Option<(CoppPolicy, SourceSpan)>,
     pub interfaces: BTreeMap<String, IfState>,
     pub groups: Vec<GroupState>,
     /// True if the HSRP or VRRP section is in the snapshot.
@@ -772,6 +808,9 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
     let (bundles, bundle_coverage) =
         crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
     let mut st = State {
+        copp: sections
+            .get("copp_status")
+            .map(|(bytes, file)| copp_status(bytes, file)),
         bundles,
         bundle_coverage,
         ipv6_routes: sections.contains_key("rib_ipv6"),
