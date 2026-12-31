@@ -2336,6 +2336,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "tests/inventory_rollover.rs"]
+mod inventory_rollover;
+
+#[cfg(test)]
 #[path = "tests/inventory_sites.rs"]
 mod inventory_sites;
 
