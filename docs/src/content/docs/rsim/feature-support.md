@@ -104,6 +104,8 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [Apply service-policy DSCP writes](/RSIM/rsim/assumptions/#policy-and-qos) | DSCP and precedence classes | DSCP and precedence classes | DSCP and precedence classes | No | No |
 | [Evaluate queue scheduling](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
 
+The IOS-XR ACL reader accepts [signed TCP flags](/RSIM/rsim/assumptions/#documented-vendor-rules) with or without spaces after the signs.
+
 ## Overlays and tunnels
 
 | Operation | NX-OS | VyOS | VeloCloud |

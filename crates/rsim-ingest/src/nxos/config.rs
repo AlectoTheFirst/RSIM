@@ -298,7 +298,7 @@ pub enum OptionArgs {
     Words(usize),
     /// An operator: `range` with 2 words, or another operator with 1 word.
     Operator,
-    /// The words that start with `+` or `-`.
+    /// TCP flags with a leading sign, as in `+syn -ack` or `+ syn - ack`.
     Flags,
 }
 
@@ -324,10 +324,20 @@ fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
             "range" => 3,
             _ => 2,
         },
-        OptionArgs::Flags => w[i + 1..]
-            .iter()
-            .take_while(|x| x.starts_with('+') || x.starts_with('-'))
-            .count(),
+        OptionArgs::Flags => {
+            let mut n = 0;
+            while let Some(word) = w.get(i + n + 1)
+                && word.starts_with(['+', '-'])
+            {
+                n += 1;
+                // IOS-XR can separate the sign from the flag. A dangling
+                // sign must leave the following ACL option for its reader.
+                if word.len() == 1 && w.get(i + n + 1).is_some_and(|s| flag_bit(s).is_some()) {
+                    n += 1;
+                }
+            }
+            n
+        }
     };
     (i + n < w.len()).then_some(n + 1)
 }
@@ -372,8 +382,14 @@ fn flag_options(words: &[&str]) -> Option<Vec<rsim_core::FlagsCond>> {
     let mut mask = 0;
     let mut value = 0;
     let mut flags = Vec::new();
-    for arg in args {
-        let bit = flag_bit(arg.get(1..)?)?;
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let name = if arg.len() == 1 {
+            *args.next()?
+        } else {
+            arg.get(1..)?
+        };
+        let bit = flag_bit(name)?;
         if mask & bit != 0 {
             return None;
         }
