@@ -267,14 +267,18 @@ fn guests(resources: &Value) -> Vec<Guest> {
                 return None;
             }
             let vmid = match r.get("vmid")? {
-                Value::Number(n) => n.to_string(),
-                Value::String(s) => s.clone(),
+                Value::Number(n) if n.is_u64() => n.to_string(),
+                Value::String(s) if !s.is_empty() => s.clone(),
                 _ => return None,
             };
             Some(Guest {
                 vmid,
                 kind: kind.to_string(),
-                node: r.get("node")?.as_str()?.to_string(),
+                node: r
+                    .get("node")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())?
+                    .to_string(),
                 running: r.get("status").and_then(Value::as_str) == Some("running"),
             })
         })
@@ -333,6 +337,36 @@ impl PveSource {
             Got::Data(v) => Ok(v),
             Got::Gap(r) => Err(TransportError::Command(format!("{path}: {r}"))),
         }
+    }
+
+    /// The two discovery lists decide which dependent reads will be sent.
+    /// A failed listing cannot establish that the node or guest set is empty.
+    async fn discovery(&self, device: &Device, path: &str) -> Result<Value, TransportError> {
+        let v = self.required(device, path).await?;
+        let usable = |r: &Value| {
+            let text = |key: &str| {
+                r.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            };
+            match r.get("type").and_then(Value::as_str) {
+                None | Some("") => false,
+                Some("node") if path == "/cluster/status" => text("name"),
+                Some("lxc" | "qemu") if path == "/cluster/resources" => {
+                    text("node") && (text("vmid") || r.get("vmid").is_some_and(Value::is_u64))
+                }
+                Some(_) => true,
+            }
+        };
+        if !v.as_array().is_some_and(|rows| match path {
+            "/cluster/resources" => rows.is_empty() || rows.iter().any(usable),
+            _ => rows.iter().all(usable),
+        }) {
+            return Err(TransportError::Command(format!(
+                "{path}: expected a list with usable discovery records"
+            )));
+        }
+        Ok(sorted(v, "id"))
     }
 
     /// The entry of a read: its data, or a gap.
@@ -649,18 +683,14 @@ impl Source for PveSource {
                 let result = match spec.name {
                     "version" => timed(timeouts, self.required(device, "/version")).await,
                     "cluster_status" => {
-                        let r = timed(timeouts, self.required(device, "/cluster/status"))
-                            .await
-                            .map(|v| sorted(v, "id"));
+                        let r = timed(timeouts, self.discovery(device, "/cluster/status")).await;
                         if let Ok(v) = &r {
                             node_list = Some(nodes(v));
                         }
                         r
                     }
                     "resources" => {
-                        let r = timed(timeouts, self.required(device, "/cluster/resources"))
-                            .await
-                            .map(|v| sorted(v, "id"));
+                        let r = timed(timeouts, self.discovery(device, "/cluster/resources")).await;
                         if let Ok(v) = &r {
                             guest_list = Some(guests(v));
                         }

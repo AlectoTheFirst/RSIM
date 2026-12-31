@@ -6,6 +6,8 @@ Follow the [ingestion rules](../components/ingestion.md) for each change. The st
 
 Keep the [collector](../../../crates/rsim-collect/src/pve.rs) and [section list](../../../crates/rsim-ingest/src/pve/mod.rs) in sync. Check each new guest field against the collector's `kept_key` and the [source mask](../../../crates/rsim-ingest/src/pve/mask.rs). The collector requests interfaces for running containers and running QEMU guests with the agent enabled.
 
+Check the array of records from `/cluster/status` before expanding node reads and from `/cluster/resources` before expanding guest reads. A valid empty list clears its dependants. A failed list or one with no usable records leaves those reads unavailable. For a partially readable guest list, preserve each usable row and include an unresolved flood copy for a guest whose identity is unreadable. Restrict it to the reported node when known. Keep the independent list and its results current.
+
 Preserve the source spans and the scope of each `gap` in the [reader](../../../crates/rsim-ingest/src/pve/read.rs). Classify new keys in [coverage.rs](../../../crates/rsim-ingest/src/pve/coverage.rs). If the cluster's `resources` section is unavailable, MAC lookup returns `Unknown`. If one guest's config is unreadable, keep its inventory row without a port. Include an unresolved flood copy if the node is online and the guest could be running. Known unicasts still follow their own ports.
 
 ## Guest ports and firewalls

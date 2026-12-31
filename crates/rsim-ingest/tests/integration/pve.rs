@@ -809,3 +809,40 @@ fn the_node_address_of_a_vlan_has_its_own_subinterface() {
         Some(Verdict::Unknown(_))
     ));
 }
+
+#[test]
+fn an_unread_guest_identity_preserves_known_unicasts_and_an_unresolved_flood_copy() {
+    for unread in [
+        serde_json::Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({"type":"qemu","node":"pve1"}),
+    ] {
+        let mut sections = sections();
+        let data = &mut sections.get_mut("resources").unwrap().0;
+        let mut rows: serde_json::Value = serde_json::from_slice(data).unwrap();
+        let guest = rows
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["vmid"] == 103)
+            .unwrap();
+        *guest = unread;
+        *data = serde_json::to_vec_pretty(&rows).unwrap();
+        let e = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }]);
+        let t = e.builder.build().unwrap();
+        let missing = bridge_frame(&t, "nic0", "198.51.100.143", "00:00:5e:00:53:e3", None);
+        assert!(
+            missing
+                .iter()
+                .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("resources")),
+            "{missing:?}"
+        );
+        assert!(matches!(
+            run(&t, "198.51.100.141", "198.51.100.142").verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+    }
+}

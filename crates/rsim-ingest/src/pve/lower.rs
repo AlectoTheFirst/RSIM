@@ -959,6 +959,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
     }
     let mut missing = Vec::new();
+    for (owner, span) in &l.cluster.unread_guests {
+        if !node_off && owner.as_ref().is_none_or(|name| name == &node.name) {
+            missing.push(("resources: unread guest identity".to_owned(), span.clone()));
+        }
+    }
     for g in l.cluster.guests.iter().filter(|g| g.node == node.name) {
         if g.nics.is_ok() {
             continue;

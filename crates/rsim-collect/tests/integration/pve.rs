@@ -373,3 +373,65 @@ pub(super) fn cluster(t: &Arc<FakeTransport>) -> (Device, Arc<dyn Source>) {
     api(t, 0.1);
     (device(), Arc::new(source(t)))
 }
+
+#[tokio::test(start_paused = true)]
+async fn malformed_cluster_lists_do_not_clear_guest_or_node_evidence() {
+    for (path, section, dependent, unaffected) in [
+        ("/cluster/resources", "resources", "guest_config", "network"),
+        (
+            "/cluster/status",
+            "cluster_status",
+            "network",
+            "guest_config",
+        ),
+    ] {
+        let t = Arc::new(FakeTransport::new(Duration::ZERO));
+        let mut run = crate::refresh::Refresh::new(device(), Arc::new(source(&t)));
+        api(&t, 0.1);
+        run.cycle().await;
+        let (_, rows) = run.current(section);
+        let (child, _) = run.current(dependent);
+        let (control, _) = run.current(unaffected);
+        assert!(!rows.as_array().unwrap().is_empty());
+        let missing = if section == "resources" {
+            json!([{"type":"qemu","node":"pve1"}])
+        } else {
+            json!([{"type":"node","id":"node/pve1"}])
+        };
+        for malformed in [
+            json!({"items":[]}),
+            Value::Null,
+            json!([null]),
+            json!([{}]),
+            missing,
+        ] {
+            let (initial, _) = run.current(section);
+            let (previous_child, _) = run.current(dependent);
+            t.clear_log();
+            ok(&t, path, malformed);
+            run.cycle().await;
+            assert!(t.log().contains(&(ID.into(), format!("{BASE}{path}"))));
+            run.retained(&initial);
+            run.retained(&previous_child);
+            assert_eq!(run.current(unaffected).0.blob, control.blob);
+            let skipped = if section == "resources" {
+                "/qemu/101/config"
+            } else {
+                "/pve1/network"
+            };
+            assert!(!t.log().iter().any(|(_, c)| c.ends_with(skipped)));
+            api(&t, 0.1);
+            run.cycle().await;
+            let (restored, values) = run.current(section);
+            assert_eq!(values, rows);
+            assert!(restored.collected_at > initial.collected_at);
+            assert_eq!(run.current(dependent).0.blob, child.blob);
+        }
+        t.clear_log();
+        ok(&t, path, json!([]));
+        run.cycle().await;
+        assert_eq!(run.current(section).1, json!([]));
+        assert_ne!(run.current(dependent).0.blob, child.blob);
+        assert_eq!(run.current(unaffected).0.blob, control.blob);
+    }
+}
