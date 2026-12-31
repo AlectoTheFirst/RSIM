@@ -22,6 +22,8 @@ use rsim_functions::{
 };
 use rsim_topologies::*;
 
+mod wireguard;
+
 fn deliver(e: &str) -> Verdict {
     Verdict::Deliver(Destination::Endpoint(EndpointId::new(e)))
 }
