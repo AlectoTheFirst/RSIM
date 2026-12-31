@@ -1550,3 +1550,79 @@ fn observed_checksums_preserve_platform_encoding_and_missingness() {
         );
     }
 }
+
+#[test]
+fn malformed_external_type_preserves_common_forwarding_and_both_costs() {
+    use rsim_ingest::ospf::routes::OspfRoutes;
+    use rsim_routing::ospf::PathType;
+    let prefix = "203.0.113.64/26".parse().unwrap();
+    let section = "ospf_lsdb_external";
+    for (vendor, needle, replacement) in [
+        ("iosxe", "Metric Type: 1", "Metric Type: 12"),
+        ("iosxr", "Metric Type: 1", "Metric Type: 12"),
+        ("vyos", "\"metricType\": \"E1\"", "\"metricType\": \"E12\""),
+        ("nxos", "\"metrictype\": \"1\"", "\"metrictype\": \"12\""),
+    ] {
+        for missing in [false, true] {
+            let inputs = if missing {
+                let mut inputs = sections(vendor);
+                let text = String::from_utf8(fixture(vendor, section)).unwrap();
+                assert!(text.contains(needle));
+                let omitted = text
+                    .lines()
+                    .filter(|l| !l.contains(needle))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                inputs.insert(
+                    section.into(),
+                    Collected::Fresh(omitted.into_bytes(), format!("r1/{section}")),
+                );
+                inputs
+            } else {
+                edited(vendor, section, needle, replacement)
+            };
+            let d = ospf::read(vendor, &inputs);
+            let result = calc(vendor, &d, Version::V2);
+            let r = result.route(prefix).unwrap();
+            assert!(r.unknown.is_none(), "{vendor} {r:?}");
+            assert_eq!(r.next_hops[0].gateway.to_string(), "192.0.2.2");
+            assert_eq!(r.known_metric(), None);
+            assert_eq!(r.known_type(), None);
+            let outcomes = r
+                .alternatives
+                .iter()
+                .flatten()
+                .map(|r| (r.path_type, r.metric))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                outcomes,
+                BTreeMap::from([(PathType::External1, 40), (PathType::External2, 20)]),
+                "{vendor}"
+            );
+            assert!(result.notes.iter().any(|n| n.detail.contains(section)));
+            let installed = OspfRoutes::of(Some(&d), "default", platform(vendor));
+            assert!(
+                installed
+                    .metrics()
+                    .into_iter()
+                    .find(|(p, _)| *p == prefix)
+                    .unwrap()
+                    .1
+                    .is_err()
+            );
+            assert!(
+                installed
+                    .route_types()
+                    .into_iter()
+                    .find(|(p, _)| *p == prefix)
+                    .unwrap()
+                    .1
+                    .is_err()
+            );
+            assert_eq!(
+                calc(vendor, &d, Version::V3),
+                calc(vendor, &ospf::read(vendor, &sections(vendor)), Version::V3)
+            );
+        }
+    }
+}

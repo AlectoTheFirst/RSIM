@@ -471,6 +471,9 @@ enum GapRef {
 /// notes of the calculation.
 #[derive(Default)]
 struct Out {
+    /// Alternate external winners grouped by destination. Each entry is
+    /// valid for a separate assignment of the observed E bits.
+    external_choices: BTreeMap<Prefix, Vec<NetEntry>>,
     gaps: BTreeMap<GapKey, GapEntry>,
     notes: Vec<Note>,
     /// The index in `Database::gaps` and the prefix of each external route
@@ -1968,6 +1971,7 @@ fn externals(
         );
     }
     let mut best_by_prefix: BTreeMap<Prefix, Vec<NetEntry>> = BTreeMap::new();
+    let mut optional_type1 = BTreeMap::<Prefix, Vec<NetEntry>>::new();
     for lsa in candidates {
         let Body::External {
             prefix,
@@ -2004,16 +2008,6 @@ fn externals(
         else {
             continue;
         };
-        if !matches!(metric_type, Some(1 | 2)) {
-            out.note(
-                "malformed-lsa",
-                lsa.lsid.to_string(),
-                format!(
-                    "{} has no metric type, and its cost is the cost of type 2",
-                    lsa.describe(cx.version())
-                ),
-            );
-        }
         let type1 = *metric_type == Some(1);
         let new = NetEntry {
             path_type: if type1 {
@@ -2040,6 +2034,22 @@ fn externals(
             spans: BTreeSet::from([lsa.span.clone()]),
             advertisers: BTreeSet::from([lsa.adv_router]),
         };
+        if !matches!(metric_type, Some(1 | 2)) {
+            out.note(
+                "malformed-lsa",
+                lsa.lsid.to_string(),
+                format!(
+                    "{} at {} has no usable metric type",
+                    lsa.describe(cx.version()),
+                    lsa.span
+                ),
+            );
+            optional_type1.entry(*prefix).or_default().push(NetEntry {
+                path_type: PathType::External1,
+                cost: distance.saturating_add(*metric),
+                ..new.clone()
+            });
+        }
         let list = best_by_prefix.entry(*prefix).or_default();
         if let Some(first) = list.first() {
             match compare_external(&new, first, cx.rfc1583()) {
@@ -2055,49 +2065,89 @@ fn externals(
         }
     }
     for (prefix, entries) in best_by_prefix {
-        let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
-        let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
-        for e in entries {
-            let is_type5 = e.lsa_type == Some(LsaType::External);
-            if let Some(fa) = e.forwarding {
-                match by_fa.get_mut(&fa) {
-                    Some((held, has_type5)) => {
-                        *has_type5 |= is_type5;
-                        if lsa_rank(&e) < lsa_rank(held) {
-                            *held = e;
-                        }
-                    }
-                    None => {
-                        by_fa.insert(fa, (e, is_type5));
-                    }
+        let order = cx.profile.external_order;
+        if let Some(mut pending) = optional_type1.remove(&prefix) {
+            // With all unknown E bits set, entries contains the normal
+            // winners. Otherwise the best enabled E1 tier wins. Lower
+            // tiers cannot participate in its ECMP set.
+            let rfc = cx.rfc1583();
+            pending.sort_by(|x, y| compare_external(x, y, rfc).cmp(&0));
+            for tier in pending.chunk_by(|x, y| compare_external(x, y, rfc) == 0) {
+                let rank = compare_external(&tier[0], &entries[0], rfc);
+                if rank > 0 {
+                    break;
                 }
-            } else {
-                no_fa.push((e, is_type5));
+                let fixed = if rank == 0 { entries.as_slice() } else { &[] };
+                let choices = out.external_choices.entry(prefix).or_default();
+                // Only tied optional advertisements can vary together.
+                // Keep each distinct set of enabled advertisers.
+                let mut enabled = vec![false; tier.len()];
+                while let Some(i) = enabled.iter().position(|v| !*v) {
+                    enabled[..i].fill(false);
+                    enabled[i] = true;
+                    let group = fixed
+                        .iter()
+                        .chain(
+                            tier.iter()
+                                .zip(&enabled)
+                                .filter_map(|(e, use_it)| use_it.then_some(e)),
+                        )
+                        .cloned()
+                        .collect();
+                    choices.push(merge_externals(group, order));
+                }
             }
         }
-        let mut ranked: Vec<(NetEntry, bool)> = no_fa;
-        ranked.extend(by_fa.into_values());
-        let mut survivors: Vec<NetEntry> = match cx.profile.external_order {
-            ExternalOrder::Type5First => {
-                if ranked.iter().any(|(_, has_type5)| *has_type5) {
-                    ranked.retain(|(_, has_type5)| *has_type5);
+        table.insert(prefix, merge_externals(entries, order));
+    }
+}
+
+fn merge_externals(entries: Vec<NetEntry>, order: ExternalOrder) -> NetEntry {
+    let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
+    let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
+    for e in entries {
+        let is_type5 = e.lsa_type == Some(LsaType::External);
+        if let Some(fa) = e.forwarding {
+            match by_fa.get_mut(&fa) {
+                Some((held, has_type5)) => {
+                    *has_type5 |= is_type5;
+                    if lsa_rank(&e) < lsa_rank(held) {
+                        *held = e;
+                    }
                 }
-                ranked.into_iter().map(|(e, _)| e).collect()
+                None => {
+                    by_fa.insert(fa, (e, is_type5));
+                }
             }
-            ExternalOrder::Rfc3101 => {
-                // Router ID breaks ties at one forwarding address. Keep
-                // equal-cost paths through distinct routers in the best tier.
-                let best = ranked.iter().map(|(e, _)| lsa_rank(e).0).min();
-                ranked
-                    .into_iter()
-                    .filter(|(e, _)| Some(lsa_rank(e).0) == best)
-                    .map(|(e, _)| e)
-                    .collect()
+        } else {
+            no_fa.push((e, is_type5));
+        }
+    }
+    let mut ranked: Vec<(NetEntry, bool)> = no_fa;
+    ranked.extend(by_fa.into_values());
+    let mut survivors: Vec<NetEntry> = match order {
+        ExternalOrder::Type5First => {
+            if ranked.iter().any(|(_, has_type5)| *has_type5) {
+                ranked.retain(|(_, has_type5)| *has_type5);
             }
-            ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
-        };
-        survivors.sort_by_key(lsa_rank);
-        let Some(mut merged) = survivors.into_iter().reduce(|mut acc, e| {
+            ranked.into_iter().map(|(e, _)| e).collect()
+        }
+        ExternalOrder::Rfc3101 => {
+            // Router ID breaks ties at one forwarding address. Keep
+            // equal-cost paths through distinct routers in the best tier.
+            let best = ranked.iter().map(|(e, _)| lsa_rank(e).0).min();
+            ranked
+                .into_iter()
+                .filter(|(e, _)| Some(lsa_rank(e).0) == best)
+                .map(|(e, _)| e)
+                .collect()
+        }
+        ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
+    };
+    survivors.sort_by_key(lsa_rank);
+    let mut merged = survivors
+        .into_iter()
+        .reduce(|mut acc, e| {
             if acc.tag != e.tag {
                 acc.tag = None;
             }
@@ -2105,14 +2155,12 @@ fn externals(
             acc.spans.extend(e.spans);
             acc.advertisers.extend(e.advertisers);
             acc
-        }) else {
-            continue;
-        };
-        if let Some(adv) = merged.advertising_router {
-            merged.advertisers.insert(adv);
-        }
-        table.insert(prefix, merged);
+        })
+        .expect("at least one eligible external");
+    if let Some(adv) = merged.advertising_router {
+        merged.advertisers.insert(adv);
     }
+    merged
 }
 
 /// The own interface addresses of `router_id` known from `db.interfaces` and
@@ -2537,17 +2585,24 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
             _ => None,
         })
         .min_by_key(|(b, _)| *b);
-    for (prefix, e) in table {
+    for (prefix, mut e) in table {
         if e.direct || db.own_stubs.contains(&prefix) {
             continue;
         }
-        let gap = all.or_else(|| match e.path_type {
-            PathType::IntraArea => {
-                bound
-                    .filter(|(b, _)| e.cost >= *b)
-                    .map(|(_, g)| g)
-                    .or_else(|| {
-                        gaps.iter().find(|g| {
+        if !e.advertisers.is_empty() {
+            calc.external_advertisers.insert(
+                prefix,
+                std::mem::take(&mut e.advertisers).into_iter().collect(),
+            );
+        }
+        let make_route = |e: NetEntry| {
+            let gap = all.or_else(|| match e.path_type {
+                PathType::IntraArea => {
+                    bound
+                        .filter(|(b, _)| e.cost >= *b)
+                        .map(|(_, g)| g)
+                        .or_else(|| {
+                            gaps.iter().find(|g| {
                             !matches!(
                                 g.lsa_type,
                                 LsaType::Summary
@@ -2556,55 +2611,74 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
                                     | LsaType::NssaExternal
                             ) && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix))
                         })
+                        })
+                }
+                path_type => vertex
+                    .or_else(|| {
+                        bound
+                            .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
+                            .map(|(_, g)| g)
                     })
+                    .or_else(|| {
+                        gaps.iter().find(|g| match &g.reach {
+                            GapReach::Prefixes(p) => p.contains(&prefix),
+                            GapReach::InterArea => true,
+                            GapReach::External => path_type != PathType::InterArea,
+                            GapReach::Import(range) => {
+                                path_type != PathType::InterArea && range.includes(prefix)
+                            }
+                            GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+                        })
+                    }),
+            });
+            let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
+            let limit = db
+                .max_paths
+                .unwrap_or_else(|| profile.max_paths(db.version));
+            let selection = (next_hops.len() > limit as usize).then(|| {
+                format!(
+                    "the router installs {limit} of the {} equal-cost paths",
+                    next_hops.len()
+                )
+            });
+            Route {
+                alternatives: Vec::new(),
+                prefix,
+                path_type: e.path_type,
+                metric: e.cost,
+                forward_metric: e.forward_cost,
+                area: e.area,
+                advertising_router: e.advertising_router,
+                lsa_type: e.lsa_type,
+                tag: e.tag,
+                next_hops,
+                spans: e.spans.into_iter().collect(),
+                unknown: gap.map(|g| format!("database gap: {}", g.detail)),
+                selection,
             }
-            path_type => vertex
-                .or_else(|| {
-                    bound
-                        .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
-                        .map(|(_, g)| g)
-                })
-                .or_else(|| {
-                    gaps.iter().find(|g| match &g.reach {
-                        GapReach::Prefixes(p) => p.contains(&prefix),
-                        GapReach::InterArea => true,
-                        GapReach::External => path_type != PathType::InterArea,
-                        GapReach::Import(range) => {
-                            path_type != PathType::InterArea && range.includes(prefix)
-                        }
-                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
-                    })
-                }),
-        });
-        if !e.advertisers.is_empty() {
-            calc.external_advertisers
-                .insert(prefix, e.advertisers.into_iter().collect());
+        };
+        let mut route = make_route(e);
+        if let Some(choices) = out.external_choices.remove(&prefix) {
+            let mut outcomes = vec![Some(route)];
+            for entry in choices {
+                if calc
+                    .external_advertisers
+                    .get(&prefix)
+                    .is_some_and(|primary| !primary.iter().eq(entry.advertisers.iter()))
+                {
+                    calc.external_advertisers.remove(&prefix);
+                }
+                let alternate = Some(make_route(entry));
+                if !outcomes.contains(&alternate) {
+                    outcomes.push(alternate);
+                }
+            }
+            route = reconcile(outcomes, "external metric types 1 and 2", &[]);
+            if route.advertising_router.is_none() {
+                calc.external_advertisers.remove(&prefix);
+            }
         }
-        let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
-        let limit = db
-            .max_paths
-            .unwrap_or_else(|| profile.max_paths(db.version));
-        let selection = (next_hops.len() > limit as usize).then(|| {
-            format!(
-                "the router installs {limit} of the {} equal-cost paths",
-                next_hops.len()
-            )
-        });
-        calc.routes.push(Route {
-            alternatives: Vec::new(),
-            prefix,
-            path_type: e.path_type,
-            metric: e.cost,
-            forward_metric: e.forward_cost,
-            area: e.area,
-            advertising_router: e.advertising_router,
-            lsa_type: e.lsa_type,
-            tag: e.tag,
-            next_hops,
-            spans: e.spans.into_iter().collect(),
-            unknown: gap.map(|g| format!("database gap: {}", g.detail)),
-            selection,
-        });
+        calc.routes.push(route);
     }
     for (rid, m) in &routers {
         if *rid == root {

@@ -23,7 +23,9 @@ Keep `only_computed` prefixes separate in the [forwarding table](../../../crates
 
 ## OSPF databases
 
-Pass databases for the same router, version and VRF to [`ospf::compare_databases`](../../../crates/rsim-guard/src/ospf.rs). Skip expired LSAs. Merge LSAs with the same comparison key and compare field values as sets. Ignore age, sequence number and checksum. Order rows by area, LSA type and key, with area-free LSAs last.
+Pass databases for the same router, version and VRF to [`ospf::compare_databases`](../../../crates/rsim-guard/src/ospf.rs). Skip expired LSAs. Merge LSAs with the same comparison key and compare field values as sets. Use age, sequence number and checksum to select the current instance before comparing its body. A conflict between equally recent instances leaves the comparison unavailable. Order rows by area, LSA type and key, with area-free LSAs last.
+
+Compare external tags and the NSSA P bit alongside the metric, type and forwarding address. Include the link-local address of a Link LSA. If the external type, tag or link-local address is unreadable and the remaining fields agree, report `not_computed` and identify the missing field.
 
 Gaps leave `match` and `only_built` rows unchanged. For a `differ` or `only_collected` row, find the first applicable gap for each collected origin in the built database's `gaps`, then `own_gaps`. Match the advertising router, area and LSA type. If every origin has a matching gap, report `not_computed` with the distinct gap details as the reason.
 

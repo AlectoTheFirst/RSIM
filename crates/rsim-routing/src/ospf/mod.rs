@@ -284,6 +284,32 @@ impl Lsa {
         self.recency(other) == Some(Ordering::Greater)
     }
 
+    /// A complete copy of the same instance settles a missing E bit.
+    /// Neither a different instance nor an unrelated body is evidence.
+    fn supplies_metric_type(&self, incomplete: &Lsa) -> bool {
+        let Body::External {
+            metric_type: Some(kind @ (1 | 2)),
+            ..
+        } = self.body
+        else {
+            return false;
+        };
+        let Body::External { metric_type, .. } = incomplete.body else {
+            return false;
+        };
+        if matches!(metric_type, Some(1 | 2))
+            || self.generated
+            || self.recency(incomplete) != Some(Ordering::Equal)
+        {
+            return false;
+        }
+        let mut completed = incomplete.body.clone();
+        if let Body::External { metric_type, .. } = &mut completed {
+            *metric_type = Some(kind);
+        }
+        completed == self.body
+    }
+
     fn same_effect(&self, other: &Lsa) -> bool {
         (self.expired() && other.expired())
             || (self.expired() == other.expired()
@@ -536,13 +562,13 @@ impl Database {
             let other = self.alternatives.get(&key).into_iter().flatten();
             if std::iter::once(held)
                 .chain(other)
-                .any(|l| *l == lsa || l.fresher(&lsa))
+                .any(|l| *l == lsa || l.fresher(&lsa) || l.supplies_metric_type(&lsa))
             {
                 return;
             }
             let mut candidates = self.alternatives.remove(&key).unwrap_or_default();
             candidates.push(self.lsas.remove(&key).unwrap());
-            candidates.retain(|l| !lsa.fresher(l));
+            candidates.retain(|l| !lsa.fresher(l) && !lsa.supplies_metric_type(l));
             candidates.push(lsa);
             // Source order is only a stable representative for the map.
             // SPF evaluates every distinct current body.
@@ -949,19 +975,20 @@ impl Route {
     /// The selected cost, when all admissible databases agree.
     pub fn known_metric(&self) -> Option<u32> {
         (self.unknown.is_none()
-            && self
-                .alternatives
-                .iter()
-                .all(|choice| choice.as_ref().is_some_and(|r| r.metric == self.metric)))
+            && self.alternatives.iter().all(|choice| {
+                choice
+                    .as_ref()
+                    .is_some_and(|r| r.known_metric() == Some(self.metric))
+            }))
         .then_some(self.metric)
     }
 
     pub fn known_type(&self) -> Option<PathType> {
         (self.unknown.is_none()
             && self.alternatives.iter().all(|choice| {
-                choice
-                    .as_ref()
-                    .is_some_and(|r| (r.path_type, r.lsa_type) == (self.path_type, self.lsa_type))
+                choice.as_ref().is_some_and(|r| {
+                    (r.known_type(), r.lsa_type) == (Some(self.path_type), self.lsa_type)
+                })
             }))
         .then_some(self.path_type)
     }

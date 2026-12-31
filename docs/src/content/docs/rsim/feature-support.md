@@ -45,7 +45,7 @@ On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour 
 | [Route leaking between VRFs by route target](/RSIM/rsim/assumptions/#routing-between-vrfs) | Yes | Yes | Yes | No | No |
 | [OSPFv2 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
 | [OSPFv3 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
-| [Compare OSPF databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table | No |
+| [Compare OSPF databases, external tags and link-local addresses](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table | No |
 | [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Default VRF | No |
 
 VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.

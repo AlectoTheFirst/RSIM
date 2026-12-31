@@ -517,9 +517,13 @@ pub(crate) fn link_kind(s: &str) -> Option<LinkKind> {
 
 /// The metric type 1 or 2 of a word such as `2`, `E2` or `type-2`.
 pub(crate) fn metric_type(s: &str) -> Option<String> {
-    s.chars()
-        .find(|c| *c == '1' || *c == '2')
-        .map(|c| c.to_string())
+    let normalized = s.trim().to_ascii_lowercase();
+    let value = normalized.strip_prefix("type ").unwrap_or(&normalized);
+    match value.split_whitespace().next()?.trim_end_matches(',') {
+        "1" | "e1" | "type-1" => Some("1".into()),
+        "2" | "e2" | "type-2" => Some("2".into()),
+        _ => None,
+    }
 }
 
 /// True for a JSON or text flag that is set.

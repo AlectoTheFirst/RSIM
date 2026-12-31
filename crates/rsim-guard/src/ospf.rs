@@ -352,28 +352,36 @@ impl<'a> Index<'a> {
                 metric,
                 metric_type,
                 forwarding,
-                ..
+                tag,
+                p_bit,
             } => {
                 let forwarding = forwarding.filter(|f| !f.is_unspecified());
-                (
-                    format!("{prefix} from {adv}"),
-                    vec![
-                        ("metric", one(metric.to_string())),
-                        (
-                            "metric_type",
-                            one(metric_type.map_or("none".to_string(), |t| t.to_string())),
-                        ),
-                        (
-                            "forwarding",
-                            one(forwarding.map_or("none".to_string(), |f| f.to_string())),
-                        ),
-                    ],
-                )
+                let mut fields = vec![
+                    ("metric", one(metric.to_string())),
+                    (
+                        "metric_type",
+                        one(metric_type
+                            .filter(|t| matches!(t, 1 | 2))
+                            .map_or_else(|| "unavailable".into(), |t| t.to_string())),
+                    ),
+                    (
+                        "forwarding",
+                        one(forwarding.map_or_else(|| "none".into(), |f| f.to_string())),
+                    ),
+                    (
+                        "tag",
+                        one(tag.map_or_else(|| "unavailable".into(), |v| v.to_string())),
+                    ),
+                ];
+                if lsa.lsa_type == LsaType::NssaExternal {
+                    fields.push(("p_bit", one(p_bit.to_string())));
+                }
+                (format!("{prefix} from {adv}"), fields)
             }
             Body::Link {
                 prefixes,
                 interface,
-                ..
+                address,
             } => {
                 let key = match interface {
                     Some(i) => format!("{adv} on {i}"),
@@ -381,7 +389,13 @@ impl<'a> Index<'a> {
                 };
                 (
                     key,
-                    vec![("prefixes", prefixes.iter().map(|p| p.to_string()).collect())],
+                    vec![
+                        ("prefixes", prefixes.iter().map(|p| p.to_string()).collect()),
+                        (
+                            "address",
+                            one(address.map_or_else(|| "unavailable".into(), |v| v.to_string())),
+                        ),
+                    ],
                 )
             }
             Body::IntraAreaPrefix {
@@ -618,9 +632,9 @@ fn lone_networks(
 /// the key of an ASBR-summary LSA is the router and the advertising router.
 /// These LSAs compare the metric. The key of an NSSA or an external LSA is
 /// the prefix and the advertising router, and the LSA compares the metric,
-/// the metric type and the forwarding address. An intra-area-prefix LSA
-/// compares its prefixes with their metrics, and a link LSA compares its
-/// prefixes.
+/// the metric type, forwarding address, external tag and NSSA P bit. An
+/// intra-area-prefix LSA compares its prefixes with their metrics, and a
+/// link LSA compares its link-local address and prefixes.
 ///
 /// A collected LSA with no built LSA of its key, or with a built LSA that
 /// differs, is not computed if a gap of `built.gaps` or `built.own_gaps`
@@ -676,14 +690,19 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
                     (Category::NotComputed, Vec::new())
                 }
                 (Some(b), Some(c)) => {
-                    let fields: Vec<&'static str> = b
-                        .fields
-                        .iter()
-                        .zip(&c.fields)
-                        .filter(|((_, x), (_, y))| x != y)
-                        .map(|((name, _), _)| *name)
-                        .collect();
-                    if fields.is_empty() {
+                    let mut fields = Vec::new();
+                    let mut missing = Vec::new();
+                    for ((name, x), (_, y)) in b.fields.iter().zip(&c.fields) {
+                        if x.contains("unavailable") || y.contains("unavailable") {
+                            missing.push(*name);
+                        } else if x != y {
+                            fields.push(*name);
+                        }
+                    }
+                    if fields.is_empty() && !missing.is_empty() {
+                        reason = Some(format!("unavailable LSA fields {}", missing.join(", ")));
+                        (Category::NotComputed, missing)
+                    } else if fields.is_empty() {
                         (Category::Match, fields)
                     } else {
                         reason = not_computed(&gaps, k, Some(b), c);

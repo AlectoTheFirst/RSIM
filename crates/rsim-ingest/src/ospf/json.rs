@@ -449,7 +449,7 @@ fn frr_lsa(
             });
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
-            r.metric_type = first(lsa, &["metricType"]);
+            r.metric_type = first(lsa, &["metricType", "externalMetricType"]);
             r.forwarding = first(
                 lsa,
                 &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
@@ -466,8 +466,18 @@ fn frr_lsa(
             r.checksum = first(lsa, &["checksum", "lsChecksum"]);
             r.age = first(lsa, &["age"]);
             r.metric = first(lsa, &["metric"]);
-            r.metric_type =
-                scalar(lsa, "bits").map(|b| (if b.contains('E') { "2" } else { "1" }).to_string());
+            let bits = scalar(lsa, "bits").and_then(|b| match b.as_bytes() {
+                [b'E', b'F' | b'-', b'T' | b'-'] => Some("2".to_string()),
+                [b'-', b'F' | b'-', b'T' | b'-'] => Some("1".to_string()),
+                _ => None,
+            });
+            let field = first(lsa, &["metricType", "externalMetricType"])
+                .as_deref()
+                .and_then(super::metric_type);
+            r.metric_type = match (bits, field) {
+                (Some(a), Some(b)) if a != b => None,
+                (a, b) => a.or(b),
+            };
             r.forwarding = first(lsa, &["forwardingAddress"]);
             r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = scalar(lsa, "prefixOptions").is_some_and(|o| o.contains('P'))

@@ -2081,3 +2081,98 @@ fn same_instance_with_conflicting_costs_preserves_the_next_hop() {
         [10, 20]
     );
 }
+
+#[test]
+fn an_unread_external_type_keeps_the_two_winners_separate() {
+    let dst = "203.0.113.0/26";
+    let evaluate = |kind| {
+        let mut lsas = single_area();
+        lsas.push(external(dst, 10, R2, 2, None));
+        let mut candidate = external(dst, 30, R3, 1, None);
+        if let Body::External { metric_type, .. } = &mut candidate.body {
+            *metric_type = kind;
+        }
+        lsas.push(candidate);
+        calc(lsas, R1)
+    };
+    let e1 = evaluate(Some(1));
+    let e2 = evaluate(Some(2));
+    assert_eq!(route(&e1, dst).advertising_router, Some(ip(R3)));
+    assert_eq!(route(&e1, dst).metric, 50);
+    assert_eq!(route(&e2, dst).advertising_router, Some(ip(R2)));
+    assert_eq!(route(&e2, dst).metric, 10);
+    for kind in [None, Some(3)] {
+        let unresolved = evaluate(kind);
+        let uncertain = route(&unresolved, dst);
+        assert!(uncertain.unknown.is_some(), "{uncertain:?}");
+        assert!(uncertain.next_hops.is_empty());
+        assert_eq!(uncertain.advertising_router, None);
+        assert_eq!(
+            route(&unresolved, "198.51.100.128/26"),
+            route(&e1, "198.51.100.128/26")
+        );
+    }
+}
+
+#[test]
+fn one_unread_external_keeps_the_gateway_and_only_a_matching_copy_settles_the_type() {
+    let dst = "203.0.113.0/26";
+    let confirmed = external(dst, 20, R2, 1, None);
+    let mut missing = confirmed.clone();
+    if let Body::External { metric_type, .. } = &mut missing.body {
+        *metric_type = None;
+    }
+    let mut d = db(single_area());
+    d.insert(missing.clone());
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, dst);
+    assert!(r.unknown.is_none());
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+    assert_eq!(r.known_type(), None);
+    assert_eq!(r.known_metric(), None);
+    let mut costs = r
+        .alternatives
+        .iter()
+        .flatten()
+        .map(|r| r.metric)
+        .collect::<Vec<_>>();
+    costs.sort();
+    assert_eq!(costs, [20, 30]);
+    for reverse in [false, true] {
+        let mut copy = db(single_area());
+        for lsa in if reverse {
+            [confirmed.clone(), missing.clone()]
+        } else {
+            [missing.clone(), confirmed.clone()]
+        } {
+            copy.insert(lsa);
+        }
+        let fixed = run(&copy, R1, Platform::Nxos);
+        assert_eq!(route(&fixed, dst).known_metric(), Some(30));
+        assert_eq!(route(&fixed, dst).known_type(), Some(PathType::External1));
+    }
+    let mut stale = confirmed;
+    stale.seq = Some(0x8000_0001);
+    missing.seq = Some(0x8000_0002);
+    d.insert(missing);
+    d.insert(stale);
+    assert_eq!(
+        route(&run(&d, R1, Platform::Nxos), dst).known_metric(),
+        None
+    );
+}
+
+#[test]
+fn a_dominating_internal_route_does_not_depend_on_the_external_type() {
+    let dst = "198.51.100.128/26";
+    let mut entries = single_area();
+    let mut offered = external(dst, 1, R2, 2, None);
+    if let Body::External { metric_type, .. } = &mut offered.body {
+        *metric_type = None;
+    }
+    entries.push(offered);
+    assert_eq!(
+        route(&calc(entries, R1), dst),
+        route(&calc(single_area(), R1), dst)
+    );
+}

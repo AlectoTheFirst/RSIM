@@ -98,7 +98,7 @@ fn external(
             metric,
             metric_type: Some(metric_type),
             forwarding: fwd.map(|f| f.parse().unwrap()),
-            tag: None,
+            tag: Some(0),
             p_bit: false,
         },
         30,
@@ -400,11 +400,11 @@ fn an_external_lsa_compares_the_metric_the_metric_type_and_the_forwarding_addres
     assert_eq!(rows[2].fields, vec!["metric_type", "forwarding"]);
     assert_eq!(
         rows[2].built.as_deref(),
-        Some("metric 20; metric_type 2; forwarding none")
+        Some("metric 20; metric_type 2; forwarding none; tag 0")
     );
     assert_eq!(
         rows[2].collected.as_deref(),
-        Some("metric 20; metric_type 1; forwarding 192.0.2.7")
+        Some("metric 20; metric_type 1; forwarding 192.0.2.7; tag 0")
     );
 }
 
@@ -1112,5 +1112,66 @@ fn equally_recent_conflicting_bodies_do_not_certify_the_first_row() {
                 .unwrap()
                 .contains("conflicting")
         );
+    }
+}
+
+#[test]
+fn the_guard_preserves_external_tags_nssa_propagation_and_link_local_addresses() {
+    let nssa = external(
+        LsaType::NssaExternal,
+        Some(A0),
+        "203.0.113.0/24",
+        R1,
+        20,
+        2,
+        None,
+    );
+    let mut tag = external(LsaType::External, None, "203.0.113.0/24", R1, 20, 2, None);
+    if let Body::External { tag, .. } = &mut tag.body {
+        *tag = Some(7);
+    }
+    let link = link_lsa(R2, "eth0", &["2001:db8:1::/64"]);
+    let mut results = Vec::new();
+    for (version, mut lsa, field) in [
+        (Version::V2, tag, "tag"),
+        (Version::V2, nssa, "p_bit"),
+        (Version::V3, link, "address"),
+    ] {
+        let original = db(version, vec![lsa.clone()]);
+        assert_eq!(
+            compare_databases(&original, &original)[0].category,
+            Category::Match
+        );
+        match &mut lsa.body {
+            Body::External { tag: Some(t), .. } if field == "tag" => *t = 42,
+            Body::External { p_bit, .. } => *p_bit = true,
+            Body::Link { address, .. } => *address = Some("fe80::2".parse().unwrap()),
+            _ => panic!(),
+        }
+        lsa.span = SourceSpan::line("observed", 57);
+        let observed = db(version, vec![lsa]);
+        let rows = compare_databases(&original, &observed);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].collected_spans, [SourceSpan::line("observed", 57)]);
+        assert_eq!(rows[0].built_spans.len(), 1);
+        results.push((field, rows[0].category, rows[0].fields.clone()));
+    }
+    let expected = ["tag", "p_bit", "address"].map(|field| (field, Category::Differ, vec![field]));
+    assert_eq!(results, expected);
+}
+
+#[test]
+fn unavailable_metric_type_is_not_a_match_even_when_both_copies_omit_it() {
+    let mut lsa = external(LsaType::External, None, "203.0.113.0/24", R1, 10, 1, None);
+    let known = db(Version::V2, vec![lsa.clone()]);
+    if let Body::External { metric_type, .. } = &mut lsa.body {
+        *metric_type = None;
+    }
+    let missing = db(Version::V2, vec![lsa]);
+    for built in [&missing, &known] {
+        let rows = compare_databases(built, &missing);
+        assert_eq!(rows[0].category, Category::NotComputed);
+        assert_eq!(rows[0].fields, ["metric_type"]);
+        assert!(rows[0].reason.as_ref().unwrap().contains("metric_type"));
     }
 }
