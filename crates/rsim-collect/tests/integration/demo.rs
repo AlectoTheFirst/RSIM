@@ -161,15 +161,28 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     // redistribution of BGP into OSPF, and each one matches.
     let wans = ["10.17.0.1", "10.17.0.2", "10.27.0.1", "10.27.0.2"];
     let mut redistributed = 0;
+    let mut defaults = BTreeMap::new();
     let mut external: BTreeMap<String, usize> = BTreeMap::new();
     for rows in e.ospf_guard.values() {
         for r in rows.iter().filter(|r| r.area.is_none()) {
             *external.entry(r.category.name().to_string()).or_default() += 1;
+            // Neither internet router tags its static default or attaches a
+            // route map to default-information originate. Check both sources.
+            if let Some(origin) = r.key.strip_prefix("0.0.0.0/0 from ") {
+                for value in [&r.built, &r.collected] {
+                    assert!(value.as_ref().unwrap().ends_with("tag 0"), "{r:?}");
+                }
+                *defaults.entry(origin).or_insert(0) += 1;
+            }
             if wans.iter().any(|w| r.key.ends_with(&format!(" from {w}"))) {
                 redistributed += 1;
             }
         }
     }
+    assert_eq!(
+        defaults,
+        BTreeMap::from([("10.16.255.1", 5), ("10.26.255.1", 5)])
+    );
     assert!(redistributed > 0, "no AS-external LSA of a WAN router");
     // Each BGP route of the guard matches.
     let mut bgp: BTreeMap<(String, String), usize> = BTreeMap::new();

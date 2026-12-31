@@ -281,7 +281,7 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
                 net: Ipv4Addr::UNSPECIFIED,
                 len: 0,
                 metric: 1,
-                tag: 1,
+                tag: 0,
             });
         }
         for (net, len) in redistributed.get(x).into_iter().flatten() {
@@ -455,6 +455,7 @@ pub fn nxos(
             m.insert("netmask".into(), json!(mask(x.len).to_string()));
             m.insert("metric".into(), json!(x.metric.to_string()));
             m.insert("metrictype".into(), json!("2"));
+            m.insert("tag".into(), json!(x.tag.to_string()));
             m.insert("fwdaddr".into(), json!("0.0.0.0"));
             Value::Object(m)
         })
@@ -705,7 +706,7 @@ fn database(o: &Ospf) -> rsim_routing::ospf::Database {
                 metric: x.metric,
                 metric_type: Some(2),
                 forwarding: None,
-                tag: None,
+                tag: Some(x.tag),
                 p_bit: false,
             },
         ));
