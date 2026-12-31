@@ -3382,7 +3382,7 @@ fn an_xe_default_exit_needs_its_gateway_and_a_resolved_neighbour() {
         .replace(" zone-member security OUTSIDE\n", "")
         .replace(" crypto map VPN\n", "")
         .replace(" ip verify unicast source reachable-via rx\n", "");
-    for arp in [true, false] {
+    for arp in [true, false, true] {
         let mut observed = sections();
         if !arp {
             let text = include_str!("../fixtures/iosxe/arp.txt")
@@ -3402,24 +3402,89 @@ fn an_xe_default_exit_needs_its_gateway_and_a_resolved_neighbour() {
         .builder
         .build()
         .unwrap();
-        let via = |dst: &str| only(&run(&t, "GigabitEthernet0/0/5", "192.0.2.200", dst, 443));
-        let (kind, steps) = via("203.0.113.100");
-        assert!(
-            has(&steps, "route 0.0.0.0/0 in VRF default via 198.51.100.1"),
-            "{steps:?}"
-        );
-        if arp {
-            assert_eq!(kind, VerdictKind::Exit, "{steps:?}");
-            let (kind, steps) = via("198.51.100.1");
-            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
-            assert!(
-                has(&steps, "no link on interface GigabitEthernet0/0/0"),
-                "{steps:?}"
-            );
-        } else {
-            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
-            assert!(has(&steps, "198.51.100.1"), "{steps:?}");
-            assert!(!has(&steps, "exit at"), "{steps:?}");
+        // The ARP key is the same in both cases. Only the default route
+        // selects it as an external gateway. WAN-OUT queues EF (46)
+        // separately without changing either class's marking.
+        for (dst, route, resolved) in [
+            (
+                "203.0.113.100",
+                "route 0.0.0.0/0 in VRF default via 198.51.100.1",
+                VerdictKind::Exit,
+            ),
+            (
+                "198.51.100.1",
+                "route 198.51.100.0/30 in VRF default connected",
+                VerdictKind::Unknown,
+            ),
+        ] {
+            let packet = header("192.0.2.200", 40000, dst, 443);
+            let answer = run(&t, "GigabitEthernet0/0/5", "192.0.2.200", dst, 443);
+            let paths = show(&answer);
+            assert_eq!(paths.len(), if arp { 2 } else { 1 }, "{paths:#?}");
+            let mut voice = 0;
+            for (branch, (kind, steps)) in answer.branches().zip(&paths) {
+                assert!(has(steps, route), "{steps:?}");
+                assert!(has(steps, "snat translated to 203.0.113.32"), "{steps:?}");
+                let arena = branch.packets.arena();
+                let all = rsim_core::PacketSet::single(arena, &packet);
+                if !arp {
+                    assert_eq!(*kind, VerdictKind::Unknown, "{steps:?}");
+                    assert!(has(steps, "198.51.100.1 not in the ARP table"), "{steps:?}");
+                    assert!(
+                        !has(steps, "qos-out/") && !has(steps, "exit at"),
+                        "{steps:?}"
+                    );
+                    assert_eq!(branch.packets.project_original(), all);
+                    continue;
+                }
+                assert_eq!(*kind, resolved, "{steps:?}");
+                assert!(
+                    has(steps, "nexthop 198.51.100.1, 00:00:5e:00:53:01"),
+                    "{steps:?}"
+                );
+                if resolved == VerdictKind::Unknown {
+                    assert!(
+                        has(steps, "no link on interface GigabitEthernet0/0/0"),
+                        "{steps:?}"
+                    );
+                }
+                assert!(
+                    branch
+                        .steps
+                        .iter()
+                        .any(|s| s.function.as_str() == "edge1/nexthop"
+                            && s.provenance.contains(&SourceSpan::new("edge1/arp", 5, 5)))
+                );
+                let ef = rsim_core::PacketSet::single(arena, &packet.clone().with_dscp(46));
+                let class = if has(steps, "WAN-OUT rule VOICE,") {
+                    voice += 1;
+                    ef
+                } else {
+                    assert!(has(steps, "WAN-OUT rule class-default,"), "{steps:?}");
+                    all.difference(&ef)
+                };
+                let binding = line_of(&config, " service-policy output WAN-OUT");
+                assert!(branch.steps.iter().any(|s| s.function.as_str()
+                    == "edge1/qos-out/GigabitEthernet0/0/0"
+                    && s.provenance.iter().any(|p| p.first_line == binding)));
+                let fields = &[rsim_core::HeaderField::Dscp];
+                assert_eq!(
+                    branch.packets.project_with_original(fields),
+                    class.project_with_original(fields)
+                );
+            }
+            assert_eq!(voice, usize::from(arp), "{paths:#?}");
+            if arp {
+                for code in [0, 45, 46, 47, 63] {
+                    let query = Query::path(&t, &packet.clone().with_dscp(code))
+                        .with_ingress("edge1", "GigabitEthernet0/0/5")
+                        .without_reply();
+                    let (kind, steps) = only(&Executor::new(&t).run(&query).unwrap());
+                    let class = if code == 46 { "VOICE" } else { "class-default" };
+                    assert_eq!(kind, resolved, "{steps:?}");
+                    assert!(has(&steps, &format!("WAN-OUT rule {class},")), "{steps:?}");
+                }
+            }
         }
     }
 }
