@@ -1,3 +1,5 @@
+#[cfg(feature = "ssh")]
+mod external;
 mod payload;
 #[cfg(all(test, feature = "vyos"))]
 mod peer_capture;
@@ -10,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsim_store::{
-    Class, DeviceManifest, DeviceUpdate, HaSetting, Hash, HostKeyPin, Pruned, Row, Snapshot, Store,
-    StoreError,
+    Class, DeviceManifest, DeviceUpdate, HaSetting, Hash, HostKeyPin, Pruned, QueuedBytes, Row,
+    Snapshot, Store, StoreError,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -882,17 +884,18 @@ fn store_stage(
     for d in &removed {
         cycle.remove(d);
     }
+    #[cfg(feature = "ssh")]
+    let ages = crate::ospf::peers::Observations::new(cycle.base(), inventory, &expected);
     let mut results = BTreeMap::new();
-    while let Some((c, attempt)) = rx.blocking_recv() {
-        let (c, mut staged, _credits) = c?.into_parts();
+    let mut add = |c: Classified, attempt: Attempt, mut staged: Option<&mut QueuedBytes>| {
         let unexpected =
             || StoreError::Invalid(format!("unexpected collection result for {}", c.device.id));
         if expected.get(&c.device.id) != Some(&attempt.forced) {
-            return Err(unexpected().into());
+            return Err(unexpected());
         }
         let std::collections::btree_map::Entry::Vacant(slot) = results.entry(c.device.id.clone())
         else {
-            return Err(unexpected().into());
+            return Err(unexpected());
         };
         let tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>> = c
             .tables
@@ -953,6 +956,14 @@ fn store_stage(
             changed: c.changed.into_iter().collect(),
             extract_errors: c.extract_errors,
         });
+        Ok(())
+    };
+    #[cfg(feature = "ssh")]
+    external::receive(&mut rx, store, ages, &mut add)?;
+    #[cfg(not(feature = "ssh"))]
+    while let Some((c, attempt)) = rx.blocking_recv() {
+        let (c, mut staged, _credits) = c?.into_parts();
+        add(c, attempt, staged.as_mut())?;
     }
     approval
         .blocking_recv()

@@ -285,6 +285,8 @@ fn classify_sections<'a, E>(
                     .extend(errors.into_iter().map(|e| (spec.name.to_string(), e)));
                 Err(error)
             });
+        #[cfg(feature = "ssh")]
+        let kept = matches!(&read, Ok((_, _, None)));
         let entry = match read {
             Err(error) => match old {
                 Some(o) if o.blob.is_some() => SectionEntry {
@@ -346,6 +348,20 @@ fn classify_sections<'a, E>(
                 }
             },
         };
+        // A peer may need this report's age to compare two copies.
+        // The owned scheduler path defers only a locally suppressed
+        // external observation, never a table contributor. The ordinary
+        // classifier still returns exactly its own blob writes.
+        #[cfg(feature = "ssh")]
+        if kept
+            && crate::ospf::peers::external(spec.name)
+            && entry.status == SectionStatus::Fresh
+            && let Ok(std::borrow::Cow::Owned(bytes)) = body
+            && entry.blob != Some(keys.hash(&bytes))
+        {
+            debug_assert!(spec.extracts.is_empty());
+            out.blobs.push((i, bytes));
+        }
         // A legacy table can already contain a withdrawn route if a
         // retained section failed extraction. Recheck it on the first
         // full collection even when no contributor supplied new bytes.

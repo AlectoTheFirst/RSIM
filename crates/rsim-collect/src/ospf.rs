@@ -9,6 +9,8 @@
 //! commands follow the command names of each vendor. No command is
 //! confirmed on a device.
 
+pub(crate) mod peers;
+
 use std::collections::BTreeMap;
 
 use rsim_store::{Class, Format, Hash, Keys};
@@ -223,6 +225,8 @@ fn identifier(value: &str) -> Option<u32> {
 #[derive(Default)]
 struct Ages {
     rows: Vec<(AgeKey, Option<u32>)>,
+    // Only the cross-device pass needs to correlate external bodies.
+    copies: Option<Vec<peers::Instance>>,
 }
 
 impl Ages {
@@ -233,6 +237,7 @@ impl Ages {
                     keys.iter().find_map(|k| match map.get(*k) {
                         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
                         Some(Value::Number(n)) => Some(n.to_string()),
+                        Some(Value::Bool(b)) => Some(b.to_string()),
                         _ => None,
                     })
                 };
@@ -259,6 +264,9 @@ impl Ages {
                         .as_deref()
                         .and_then(identifier);
                     let age = first(&["lsaAge", "age", "lsa_age"]).and_then(|v| v.parse().ok());
+                    if let Some(copies) = &mut self.copies {
+                        copies.push(peers::Instance::json(&first));
+                    }
                     self.rows.push((key, age));
                     return;
                 }
@@ -291,6 +299,7 @@ impl Ages {
 
     fn text(&mut self, bytes: &[u8]) {
         let mut scope = AgeKey::default();
+        let mut reporter = None;
         for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
             if let Some(vrf) = line.strip_prefix("OSPF VRF: ") {
                 scope = AgeKey {
@@ -298,6 +307,10 @@ impl Ages {
                     ..AgeKey::default()
                 };
             } else if let Some((_, rest)) = line.split_once("(Process ID ") {
+                reporter = line
+                    .split_once("Router with ID (")
+                    .and_then(|(_, tail)| tail.split_once(')'))
+                    .and_then(|(id, _)| identifier(id));
                 // A named IOS process header includes the VRF here.
                 scope.process = rest.split(')').next().unwrap_or_default().to_owned();
                 scope.area = None;
@@ -310,8 +323,14 @@ impl Ages {
                     .split(|c: char| !c.is_ascii_digit())
                     .find(|s| !s.is_empty())
                     .and_then(|s| s.parse().ok());
+                if let Some(copies) = &mut self.copies {
+                    copies.push(peers::Instance::text(reporter));
+                }
                 self.rows.push((scope.clone(), age));
             } else if let Some((key, _)) = self.rows.last_mut() {
+                if let Some(copy) = self.copies.as_mut().and_then(|v| v.last_mut()) {
+                    copy.field(line);
+                }
                 if let Some(value) = line.strip_prefix("Link State ID:") {
                     key.id = identifier(value);
                 }

@@ -518,3 +518,114 @@ async fn only_the_same_instance_on_a_reciprocal_full_peer_supplies_a_missing_e_b
         assert_eq!(row.collected_spans.len(), 2);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn cross_device_age_drift_publishes_only_a_changed_external_comparison() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = network(&data);
+    advertise(&transport, Some(1));
+    let local = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
+    let peer = local.replace(
+        "Router with ID (198.51.100.1)",
+        "Router with ID (198.51.100.2)",
+    );
+    let mut first = None;
+    let mut previous = None;
+    // The local cost to the ASBR is 10. Its external metric is 20.
+    // Without corroboration both E1=30 and E2=20 have the same gateway.
+    for (here, there, missing, full, changed) in [
+        (100, 100, true, true, "r1 r2"),
+        (200, 200, true, true, ""),
+        (100, 999, true, true, ""),
+        (100, 1000, true, true, ""),
+        (100, 1001, true, true, "r2"),
+        (100, 1002, true, true, ""),
+        (100, 1000, true, true, "r2"),
+        (300, 1200, true, true, ""),
+        (300, 1201, true, true, "r1 r2"),
+        (301, 1202, true, true, ""),
+        (301, 1201, true, true, "r1"),
+        // A complete local observation is independent of the copy.
+        (301, 1201, false, true, "r1"),
+        (301, 1202, false, true, ""),
+        // Losing Full removes authority regardless of the clock.
+        (301, 1202, true, false, "r1 r2"),
+        (301, 1201, true, false, ""),
+        // Full recovers while the external differs only by age.
+        (301, 1202, true, true, "r2"),
+        (301, 1201, true, true, "r2"),
+    ] {
+        let age = |text: &str, value: u32| text.replace("LS age: 100", &format!("LS age: {value}"));
+        let mut observation = age(&local, here);
+        if missing {
+            observation = observation.replace("Metric Type: 1", "Metric Type: unread");
+        }
+        reply(&transport, 1, EXTERNAL, &observation);
+        reply(&transport, 2, EXTERNAL, &age(&peer, there));
+        let state = if full { "FULL" } else { "INIT" };
+        reply(
+            &transport,
+            2,
+            "ospf_neighbors",
+            &format!(
+                "Neighbor ID     Pri   State           Dead Time   Address         Interface
+198.51.100.1      0   {state}/  -        00:00:35    192.0.2.1       GigabitEthernet1
+"
+            ),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let result = collector.run_cycle().await.unwrap();
+        let names = result
+            .changed
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(names, changed, "{here} {there} missing {missing} {state}");
+        assert_eq!(result.snapshot.is_some(), !changed.is_empty());
+        let snap = collector.store().latest().unwrap().unwrap();
+        let cycle = snap.manifest.cycle;
+        first.get_or_insert(cycle);
+        if changed.is_empty() {
+            assert_eq!(previous, Some(cycle));
+        }
+        previous = Some(cycle);
+        let matched = !missing || (full && here.abs_diff(there) <= 900);
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap()).unwrap();
+        assert_eq!(route.known_metric(), matched.then_some(30));
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert_eq!(
+            route
+                .spans
+                .iter()
+                .any(|s| s.file.starts_with("r2/ospf_lsdb_external@")),
+            missing && matched
+        );
+        if full && !changed.is_empty() {
+            let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+            let guard = model.ospf_guard["r1"]
+                .iter()
+                .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+                .unwrap();
+            assert_eq!(
+                guard.category.name(),
+                if matched { "match" } else { "not_computed" }
+            );
+            assert_eq!(guard.collected_spans, route.spans);
+            packet(&model, "203.0.113.65", true);
+            packet(&model, "192.0.2.2", true);
+        }
+    }
+    let pinned = load_store_at(data.to_str().unwrap(), first, &[]).unwrap();
+    let guard = pinned.ospf_guard["r1"]
+        .iter()
+        .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+        .unwrap();
+    assert_eq!(guard.category.name(), "match");
+    assert_eq!(guard.collected_spans.len(), 2);
+    packet(&pinned, "203.0.113.65", true);
+}
