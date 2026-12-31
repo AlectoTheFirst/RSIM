@@ -554,6 +554,14 @@ impl State {
                 continue;
             };
             for (j, af) in families.iter().enumerate() {
+                let family = if ipv4 { "ipv4" } else { "ipv6" };
+                if af
+                    .get("addrf")
+                    .is_some_and(|v| v.as_str().is_none_or(|s| !s.eq_ignore_ascii_case(family)))
+                {
+                    gap(name, span(&[i, j]));
+                    continue;
+                }
                 let Some(prefixes) = rib_rows(af, "prefix").filter(|_| af.is_object()) else {
                     gap(name, span(&[i, j, 0]));
                     continue;
@@ -567,6 +575,10 @@ impl State {
                         gap(name, span(&[i, j, k]));
                         continue;
                     };
+                    if prefix.is_ipv4() != ipv4 {
+                        gap(name, span(&[i, j, k]));
+                        continue;
+                    }
                     let hops = p
                         .get("ucast-nhops")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));

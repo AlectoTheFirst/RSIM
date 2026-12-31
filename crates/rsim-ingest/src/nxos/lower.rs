@@ -1183,7 +1183,7 @@ pub fn lower_state(
         tables.insert(VrfId::new(v), fib);
     }
     if !st.ipv6_routes {
-        l.note("IPv6 not lowered".into());
+        l.note("IPv6 route tables not collected".into());
     }
     let dev = l.dev;
     let bd = move |v: u16| super::layer2::bd_of(dev, v);
@@ -3606,7 +3606,20 @@ impl L<'_> {
         // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
         if unread.is_empty() && !v6 {
             let v6: Prefix = "::/0".parse().expect("a valid prefix");
-            t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+            let span = self
+                .cfg
+                .vrfs
+                .get(vrf)
+                .map_or_else(|| self.first_line(), |lines| self.span(*lines));
+            t.insert(
+                v6,
+                Route::unknown_with(
+                    RouteKind::Static,
+                    rsim_core::ReasonCode::NotCollected,
+                    TABLE_NOT_COLLECTED,
+                    vec![span],
+                ),
+            );
         }
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting

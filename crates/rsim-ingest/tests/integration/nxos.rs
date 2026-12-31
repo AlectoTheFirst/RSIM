@@ -602,7 +602,10 @@ fn what_is_not_lowered_gives_unknown() {
     ));
     assert_eq!(verdict, VerdictKind::Unknown);
     assert!(has(&steps, "IPv6 not filtered"));
-    assert!(has(&steps, "route ::/0 in VRF default, no next hop"));
+    assert!(has(
+        &steps,
+        "route ::/0 in VRF default, vrf route table not collected"
+    ));
     let e = estate();
     let notes: Vec<&str> = e.notes["leaf1"]
         .iter()
@@ -614,7 +617,7 @@ fn what_is_not_lowered_gives_unknown() {
         [
             "leaf1/vlan10/00:00:5e:00:53:e1: a next hop of a route, not an endpoint",
             "Ethernet1/9: vPC domain not known",
-            "IPv6 not lowered",
+            "IPv6 route tables not collected",
         ]
     );
 }
@@ -665,7 +668,11 @@ fn estate_ipv6_and(lines: &str) -> Estate {
 #[test]
 fn with_the_ipv6_route_tables_an_ipv6_packet_follows_the_collected_routes() {
     let e = estate_ipv6();
-    assert!(!e.notes["leaf1"].iter().any(|n| n == "IPv6 not lowered"));
+    assert!(
+        !e.notes["leaf1"]
+            .iter()
+            .any(|n| n == "IPv6 route tables not collected")
+    );
     let rows: Vec<String> = e.guard["leaf1"]
         .iter()
         .filter(|r| r.prefix.to_string().contains(':'))

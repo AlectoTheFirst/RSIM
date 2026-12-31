@@ -10,6 +10,7 @@ vrfs.json	show vrf | json
 rib.json	show ip route vrf all | json
 mac_table.json	show mac address-table | json
 arp.json	show ip arp vrf all | json
+rib_ipv6.json	show ipv6 route vrf all | json
 vrf_interfaces.json	show vrf interface | json
 acl.json	show ip access-lists | json
 trunks.json	show interface trunk | json

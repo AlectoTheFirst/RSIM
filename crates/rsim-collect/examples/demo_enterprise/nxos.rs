@@ -1096,8 +1096,8 @@ Policy-map attached to the control-plane: copp-system-p-policy-strict
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));
     out.insert("arp", arp(dev, t, d));
+    out.insert("rib_ipv6", super::v6::rib(&v6, dev, &t.ribs[d]));
     if dev.ipv6 {
-        out.insert("rib_ipv6", super::v6::rib(&v6, dev, &t.ribs[d]));
         out.insert("ipv6_neighbors", super::v6::neighbors(&v6, t, d));
     }
     out.insert("vrf_interfaces", vrf_interfaces(dev));

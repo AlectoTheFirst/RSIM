@@ -230,10 +230,11 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     assert_eq!(policers, 18);
 
     // This IOS XE router has IPv6 forwarding disabled. The IOS XR
-    // router reports an empty IPv6 table. Neither can forward this flow.
+    // router and Nexus switch report empty IPv6 tables. None can forward this flow.
     for (device, interface) in [
         ("fra-inet1", "TenGigabitEthernet0/1/0"),
         ("fra-wan1", "TenGigE0/0/0/0"),
+        ("fra-dc-spine1", "Ethernet1/1"),
     ] {
         let header = Header::request(ip("2001:db8:aa::1"), ip("2001:db8:bb::2"), PROTO_TCP)
             .with_src_port(40000)

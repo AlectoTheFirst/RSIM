@@ -504,13 +504,14 @@ fn route_lookup(
     let snap = store.latest().unwrap().unwrap();
     let estate = rsim_ingest::estate::build(&store, &snap).unwrap();
     let twin = estate.builder.build().unwrap();
-    let h = Header::request(
-        "192.0.2.50".parse().unwrap(),
-        dst.parse().unwrap(),
-        PROTO_TCP,
-    )
-    .with_src_port(40000)
-    .with_dst_port(443);
+    let src = if dst.contains(':') {
+        "2001:db8:aa::1"
+    } else {
+        "192.0.2.50"
+    };
+    let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
     let a = Executor::new(&twin)
         .run(
             &Query::path(&twin, &h)
@@ -1502,5 +1503,46 @@ async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
         assert_eq!(observed, policy);
         assert_eq!((span.first_line, span.last_line), (4, 4));
         assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_ipv6_response_has_to_match_the_requested_family() {
+    use rsim_core::ReasonCode;
+    let mut e = env();
+    assert_eq!(command("rib_ipv6"), "show ipv6 route vrf all | json");
+    let empty = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv6","TABLE_prefix":{"ROW_prefix":[]}}]}}]}}"#;
+    let ask = |e: &Env| route_lookup(e, "Vlan10", "2001:db8:bb::2");
+    e.c.run_cycle().await.unwrap();
+    let (reason, detail, _) = ask(&e);
+    assert_eq!(reason, ReasonCode::NotCollected, "{detail}");
+    let baseline = rows(&e, &ROUTES);
+    assert!(!baseline.is_empty());
+    for (response, expected) in [
+        (empty.to_string(), ReasonCode::NoRoute),
+        (empty.replace("ipv6", "ipv4"), ReasonCode::IncompleteTable),
+        (
+            fixture("route.json").replace("ipv4", "ipv6"),
+            ReasonCode::IncompleteTable,
+        ),
+        (empty.to_string(), ReasonCode::NoRoute),
+    ] {
+        set(&e.t, "rib_ipv6", &response);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert!(report.snapshot.is_some(), "{report:?}");
+        assert_eq!(
+            report
+                .extract_errors
+                .iter()
+                .any(|(_, name, _)| name == "rib_ipv6"),
+            expected == ReasonCode::IncompleteTable
+        );
+        let (reason, detail, spans) = ask(&e);
+        assert_eq!(reason, expected, "{detail}");
+        if expected == ReasonCode::IncompleteTable {
+            assert!(spans.iter().any(|s| s.file.contains("/rib_ipv6@")));
+        }
+        assert_eq!(rows(&e, &ROUTES), baseline);
     }
 }
