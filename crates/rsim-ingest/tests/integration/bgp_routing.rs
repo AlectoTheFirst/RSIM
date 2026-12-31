@@ -687,7 +687,7 @@ fn a_redistributed_ebgp_route_of_an_ospf_loopback_enters_the_igp_view_in_round_2
         .builder
         .build()
         .expect("the twin builds");
-    let base = estate::assemble_base(loopback_inputs(), &none, &twin);
+    let base = estate::assemble_base(loopback_inputs(), &none, &twin).unwrap();
     let first = &base.bgp_reads().first().expect("a first calculation").igp[&x1];
     let (found, route) = first.lookup(loopback).expect("a route of the loopback");
     assert_eq!(
@@ -2337,7 +2337,7 @@ fn on_held_base(layers: &[Layer], hashes: &BTreeMap<(String, String), String>) -
         .builder
         .build()
         .expect("the twin builds");
-    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
     let full =
         estate::assemble_scenario(inputs(), &tables, hashes, layers).expect("the scenario builds");
     let on = estate::assemble_scenario_on(&base, &twin, inputs(), &tables, hashes, layers)
@@ -2488,7 +2488,7 @@ fn a_link_down_on_the_one_member_of_the_port_channel_of_an_ebgp_session_takes_th
 fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lowered_again() {
     let none = BTreeMap::new();
     let twin = assemble(inputs()).builder.build().expect("the twin builds");
-    let base = estate::assemble_base(inputs(), &none, &twin);
+    let base = estate::assemble_base(inputs(), &none, &twin).unwrap();
     let mut changed = inputs();
     for i in &mut changed {
         if let Input::Iosxr { name, sections, .. } = i
@@ -2592,7 +2592,7 @@ fn removing_a_prepend_cannot_reinterpret_an_old_peer_table() {
             .as_path_known
     );
     let twin = original.builder.build().unwrap();
-    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
     let layers = [Layer::Source(SourcePatch::ReplaceSection {
         device: "n1".into(),
         section: "config".into(),
@@ -2991,7 +2991,7 @@ fn permitting_an_unseen_prefix_after_an_empty_accepted_table_is_scoped() {
                 .all(|s| s.neighbor.to_string() != "203.0.113.3")
         );
         let twin = original.builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         let full = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
         let held =
             estate::assemble_scenario_on(&base, &twin, inputs(), &sections, &hashes, &layers)
@@ -3047,7 +3047,7 @@ fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
         });
         let orig = assemble_with(inputs(), &sections);
         let twin = orig.builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         let full =
             estate::assemble_scenario(inputs(), &sections, &BTreeMap::new(), &layers).unwrap();
         let held = estate::assemble_scenario_on(
@@ -3358,7 +3358,7 @@ fn broad_import_changes_cover_unseen_destinations_without_enumerating_hosts() {
         let run = || estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
         let full = run();
         let twin = assemble_with(inputs(), &sections).builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         let held =
             estate::assemble_scenario_on(&base, &twin, inputs(), &sections, &hashes, &layers)
                 .unwrap();
@@ -4117,7 +4117,7 @@ fn same_position_observation_survives_when_an_unrelated_session_changes() {
     let snapshot = assemble_with(devices.clone(), &tables);
     check(&snapshot, true);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let withdrawn = scenario_of(
         devices.clone(),
         &tables,
@@ -4241,7 +4241,7 @@ fn an_unconfirmed_backup_cannot_replace_the_withdrawn_path() {
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let layers = [
         Layer::parse("external-route withdraw n1 default 203.0.113.2 198.51.100.128/25").unwrap(),
     ];
@@ -4499,7 +4499,7 @@ Total entries displayed: 1
             snapshot.bgp_routing.as_ref().unwrap().notes
         );
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let full =
             estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
         let held = estate::assemble_scenario_on(
@@ -4860,7 +4860,7 @@ fn cross_family_withdrawal_cannot_use_an_empty_sibling_as_negative_evidence() {
             }
             assert_eq!(row(&snapshot, "n1", prefix).0, Category::Seeded);
             let twin = snapshot.builder.build().unwrap();
-            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
             let full =
                 estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)
                     .unwrap();
@@ -5170,7 +5170,7 @@ router bgp 64501
         gaps(&snapshot)
     );
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     for (source_client, target_client, deny) in [
         (true, true, false),
         (true, false, false),
@@ -5472,7 +5472,7 @@ router bgp 64501
             gaps(&snapshot)
         );
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let fallback = match availability {
             "sessions" => Expect::Missing,
             "empty" => Expect::Default,
@@ -5597,7 +5597,7 @@ fn transport_hop_change_expires_only_the_observed_multihop_proof() {
     let snapshot = assemble_with(inputs(), &tables);
     assert!(installed(&snapshot, "n1").contains(&prefix.to_string()));
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
     let hashes = BTreeMap::from([(
         ("n1".to_string(), "config".to_string()),
         "original".to_string(),
@@ -5816,7 +5816,7 @@ fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
                 gaps(&snapshot)
             );
             let twin = snapshot.builder.build().unwrap();
-            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
             let full =
                 estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)
                     .unwrap();
@@ -5897,7 +5897,7 @@ fn prefix_limit_unknown_action_survives_threshold_crossings_and_is_reversible() 
     let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
     let snapshot = assemble_with(inputs(), &tables);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
     // One, two and three permitted prefixes from this peer. The collected
     // table does not say which counter the device applies or how long a
     // previous shutdown would last. A restart is not a request to wait.
@@ -6055,7 +6055,7 @@ fn a_current_received_sibling_survives_a_history_row_in_either_order() {
             gaps(&snapshot)
         );
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let full =
             estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
         let held = estate::assemble_scenario_on(
@@ -6394,7 +6394,7 @@ Processed 1 prefix, 1 path
             gaps(&snapshot)
         );
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let hashes = BTreeMap::from([(("edge".into(), "config".into()), "original".into())]);
         let mut cases = vec![
             ("default", default_permit),
@@ -6571,7 +6571,7 @@ router bgp {asn}
         gaps(&snapshot)
     );
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     for (profile, explicit) in [
         ("traditional", false),
         ("traditional", true),
@@ -6737,7 +6737,7 @@ fn vyos_on_match_next_filters_external_routes_on_a_held_and_fresh_twin() {
     }));
     assert!(installed(&snapshot, "v").is_empty());
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let inject = |prefix| {
         Layer::parse(&format!(
             "external-route inject v default 203.0.113.2 {prefix} as-path 64499"
@@ -6940,7 +6940,7 @@ router bgp {asn}
             gaps(&snapshot)
         );
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let hashes = BTreeMap::from([(("v".into(), "config".into()), "original".into())]);
         let key = RouteKey::unicast(prefix.parse().unwrap());
         let mut keep = config.clone();
@@ -7103,7 +7103,7 @@ fn xr_remote_forwarding_follows_the_installed_redistribution_source() {
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     use rsim_routing::bgp::OspfRouteType;
     let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
     let local = ("x1".to_string(), "default".to_string());
@@ -7453,7 +7453,7 @@ fn bounded_imports_cannot_beat_an_equal_length_static_discard() {
             text: n1.replace("BACKUP deny", "BACKUP permit"),
         });
         let twin = assemble_with(inputs(), &sections).builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         for layers in [vec![], vec![edit.clone()], vec![], vec![edit]] {
             let full = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
             let held =

@@ -373,7 +373,7 @@ fn wan_loss_preserves_peer_evidence() {
             sections: s.clone(),
         }];
         let snapshot = from_estate(assemble(inputs.clone()), &s);
-        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
         let before = table(&snapshot, "sdwan-paths");
         let original = path(&snapshot, hub);
         for (device, failed) in [(BR, "GE1"), (BR, "GE2"), (HUB, "GE2"), (BR, "")] {

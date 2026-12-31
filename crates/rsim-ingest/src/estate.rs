@@ -975,7 +975,7 @@ pub use unavailable::Unavailable;
 
 mod bfd;
 /// The sections of one device.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Input {
     /// A VyOS router: its config section, the file name of the config for
     /// the provenance, and its collected state.
@@ -1473,7 +1473,8 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
 /// Only the metadata read by both the service and the next pass is copied.
 pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base), StoreError> {
     share_span_files(|| {
-        let (decoded, facts) = read(store, snap)?;
+        let pin = store.bind_snapshot(snap)?;
+        let (decoded, facts) = read(&pin, snap)?;
         let reuse = Reuse {
             keep: true,
             ..Default::default()
@@ -1518,8 +1519,10 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
                 .push(detail.clone());
         }
         let (parts, _) = BaseParts::of(source);
+        let generation = std::sync::Arc::new(Generation::Pinned(pin));
+        snapshot.builder.bind_origin(generation.clone());
         let base = Base {
-            cycle: Some(snap.manifest.cycle),
+            generation,
             parts,
             facts: snapshot.facts.clone(),
             read: Some(decoded),
@@ -1531,8 +1534,18 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
-        let (decoded, facts) = read(store, snap)?;
-        let mut e = assemble_with(decoded.inputs, &decoded.sessions);
+        let pin = store.bind_snapshot(snap)?;
+        let (decoded, facts) = read(&pin, snap)?;
+        let mut e = assemble_pass(
+            decoded.inputs,
+            &decoded.sessions,
+            Plan::Snapshot,
+            &Patches::new(),
+            Reuse::default(),
+        )
+        .0;
+        e.builder
+            .bind_origin(std::sync::Arc::new(Generation::Pinned(pin)));
         e.facts = facts;
         for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
@@ -1565,6 +1578,9 @@ pub fn build_scenario_as(
     layers: &[Layer],
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
+    if layers.is_empty() && labels.is_empty() {
+        return Ok(build(store, snap)?);
+    }
     share_span_files(|| {
         let (decoded, facts) = read(store, snap)?;
         let hashes = section_hashes(snap);
@@ -1596,14 +1612,20 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// edge is lowered with its links.
 pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSections>) -> Estate {
     share_span_files(|| {
-        assemble_pass(
-            inputs,
+        let mut e = assemble_pass(
+            PassInputs::Shared(&inputs),
             sessions,
             Plan::Snapshot,
             &Patches::new(),
             Reuse::default(),
         )
-        .0
+        .0;
+        e.builder
+            .bind_origin(std::sync::Arc::new(Generation::Memory {
+                inputs,
+                sessions: sessions.clone(),
+            }));
+        e
     })
 }
 
@@ -1686,13 +1708,41 @@ fn assemble_on<'a>(
 /// The base of the scenarios of a snapshot: the base pass with no
 /// function.
 pub struct Base {
-    /// The cycle of the snapshot of a base of a store.
-    cycle: Option<u64>,
+    generation: std::sync::Arc<Generation>,
     parts: BaseParts,
     facts: BTreeMap<String, DeviceFacts>,
     /// The inputs, the skipped devices and the session sections of the
     /// snapshot of a base of a store.
     read: Option<Read>,
+}
+
+// Only this module creates these owners. The twin and all derived caches
+// share the exact same immutable input generation.
+enum Generation {
+    Pinned(Store),
+    Memory {
+        inputs: Vec<Input>,
+        sessions: BTreeMap<String, SessionSections>,
+    },
+}
+
+const WRONG_BASE: &str = "the base or twin is of another snapshot";
+
+fn pinned(
+    twin: &Twin,
+    store: &Store,
+    snapshot: &Snapshot,
+) -> Result<std::sync::Arc<Generation>, StoreError> {
+    let wrong = || StoreError::Invalid(WRONG_BASE.into());
+    let owner = twin.origin::<Generation>().ok_or_else(wrong)?;
+    let Generation::Pinned(original) = owner.as_ref() else {
+        return Err(wrong());
+    };
+    if original.bound_snapshot() != Some(snapshot) {
+        return Err(wrong());
+    }
+    store.bind_snapshot(snapshot)?;
+    Ok(owner)
 }
 
 impl Base {
@@ -1823,9 +1873,14 @@ impl BaseParts {
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
+        let generation = pinned(twin, store, snap)?;
         let (decoded, facts) = read(store, snap)?;
-        let mut base = base_from(PassInputs::Shared(&decoded.inputs), &decoded.sessions, twin);
-        base.cycle = Some(snap.manifest.cycle);
+        let mut base = base_from(
+            PassInputs::Shared(&decoded.inputs),
+            &decoded.sessions,
+            twin,
+            generation,
+        );
         base.facts = facts;
         base.read = Some(decoded);
         Ok(base)
@@ -1838,14 +1893,20 @@ pub fn assemble_base(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
     twin: &Twin,
-) -> Base {
-    base_from(inputs.into(), sessions, twin)
+) -> Result<Base, String> {
+    let owner = twin.origin::<Generation>().ok_or(WRONG_BASE)?;
+    if !matches!(owner.as_ref(),Generation::Memory{inputs:old,sessions:prior} if old==&inputs && prior==sessions)
+    {
+        return Err(WRONG_BASE.into());
+    }
+    Ok(base_from(inputs.into(), sessions, twin, owner))
 }
 
 fn base_from(
     inputs: PassInputs<'_>,
     sessions: &BTreeMap<String, SessionSections>,
     twin: &Twin,
+    generation: std::sync::Arc<Generation>,
 ) -> Base {
     let reuse = Reuse {
         builder: twin.held_builder(),
@@ -1877,7 +1938,7 @@ fn base_from(
             .is_ok_and(|t| t.not_shared_with(twin).is_empty())
     );
     Base {
-        cycle: None,
+        generation,
         parts,
         facts: BTreeMap::new(),
         read: None,
@@ -1910,7 +1971,8 @@ fn build_on(
 ) -> Result<Estate, ScenarioError> {
     let positions = positions(layers);
     let labels = labels.unwrap_or(&positions);
-    if base.cycle != Some(snap.manifest.cycle) {
+    let owner = pinned(twin, store, snap)?;
+    if !std::sync::Arc::ptr_eq(&base.generation, &owner) {
         return Err(ScenarioError::Layer(Refused {
             layer: None,
             text: "the base is of another snapshot".into(),
@@ -1952,6 +2014,12 @@ pub fn assemble_scenario_on(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
+    let owner = twin.origin::<Generation>().ok_or(WRONG_BASE)?;
+    if !std::sync::Arc::ptr_eq(&base.generation, &owner)
+        || !matches!(owner.as_ref(),Generation::Memory{inputs:old,sessions:prior} if old==&inputs && prior==sessions)
+    {
+        return Err(WRONG_BASE.into());
+    }
     let labels = positions(layers);
     assemble_on(
         inputs,

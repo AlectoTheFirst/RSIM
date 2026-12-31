@@ -2842,7 +2842,7 @@ fn local_ipv6_output_follows_the_global_switch_and_transit_takes_the_acl() {
         if !enabled {
             use rsim_ingest::estate;
             let sessions = BTreeMap::new();
-            let base = estate::assemble_base(inputs.clone(), &sessions, &t);
+            let base = estate::assemble_base(inputs.clone(), &sessions, &t).unwrap();
             let hashes = BTreeMap::from([(
                 ("edge1".to_string(), "config".to_string()),
                 "base".to_string(),

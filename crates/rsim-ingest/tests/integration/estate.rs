@@ -2870,7 +2870,7 @@ fn the_held_join_and_vyos_path_survive_a_remote_policy_edit_but_not_a_trunk_fail
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &sessions, &twin);
+    let base = estate::assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let edit = Layer::Source(SourcePatch::MergeSnippet {
         device: "r2".into(),
         section: "config".into(),

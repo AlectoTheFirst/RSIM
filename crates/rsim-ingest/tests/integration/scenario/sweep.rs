@@ -146,3 +146,90 @@ fn different_labels_enabled_layers_order_and_snapshots_cannot_reuse_a_prefix() {
     let fresh = estate::build_scenario_as(&store, &snap, &active, &labels).unwrap();
     delta::same(&fresh, &cached, twin).unwrap();
 }
+
+#[test]
+fn same_cycle_and_time_cannot_cross_the_prepared_input_boundary() {
+    let (root, _) = fixture_store::temporary();
+    let make = |name: &str, action: &str| {
+        let dir = root.path().join(name);
+        fixture_store::write_triangle_with_config(
+            &dir,
+            Some((
+                "r1",
+                &format!("ip access-list EDGE\n  10 {action} tcp any any eq 443\n"),
+            )),
+        );
+        let store = Store::open(dir.join("store"), fixture_store::keys(&dir)).unwrap();
+        let snap = store.latest().unwrap().unwrap();
+        let (estate, base) = estate::build_for_changes(&store, &snap).unwrap();
+        (dir, store, snap, base, estate.builder.build().unwrap())
+    };
+    let (dir, a, sa, ba, ta) = make("a", "permit");
+    let (_, b, sb, bb, tb) = make("b", "deny");
+    assert_eq!(sa.manifest.cycle, 0);
+    assert_eq!(sa.manifest.cycle, sb.manifest.cycle);
+    assert_eq!(sa.manifest.time, sb.manifest.time);
+    let prefix = [cost(20)];
+    let active = [cost(20), Layer::link_down("r1:Ethernet1/2").unwrap()];
+    for (base, twin, store, snap) in [
+        (&ba, &ta, &b, &sb),
+        (&ba, &tb, &a, &sa),
+        (&bb, &ta, &a, &sa),
+        (&ba, &ta, &b, &sa),
+        (&ba, &ta, &a, &sb),
+    ] {
+        assert!(estate::build_scenario_on(base, twin, store, snap, &active, None).is_err());
+        let sweep = ScenarioSweep::new(base, twin, store, snap, &prefix, None);
+        assert!(sweep.build(&active, None).is_err());
+    }
+    assert!(estate::base(&a, &sa, &tb).is_err());
+    assert!(estate::build_for_changes(&a, &sb).is_err());
+    let reopened = Store::open_read(dir.join("store"), fixture_store::keys(&dir)).unwrap();
+    let held = estate::build_scenario_on(&ba, &ta, &reopened, &sa, &active, None).unwrap();
+    let full = estate::build_scenario(&a, &sa, &active).unwrap();
+    delta::same(&full, &held, &ta).unwrap();
+    fixture_store::write_triangle_config(&dir, "r2", "ip route 192.0.2.55/32 Null0\n");
+    let later = a.latest().unwrap().unwrap();
+    let mut altered = later.clone();
+    altered
+        .devices
+        .insert("r1".into(), sb.devices["r1"].clone());
+    assert_eq!(later.manifest, altered.manifest);
+    assert!(estate::build_for_changes(&a, &altered).is_err());
+    assert!(estate::build_scenario_on(&ba, &ta, &a, &later, &active, None).is_err());
+    let original = estate::build_scenario_on(&ba, &ta, &a, &sa, &active, None).unwrap();
+    delta::same(&full, &original, &ta).unwrap();
+}
+
+#[test]
+fn in_memory_sources_and_twin_must_match_before_reuse() {
+    let input = |name: &str| {
+        vec![estate::Input::Skipped {
+            name: name.into(),
+            addresses: vec![ip("192.0.2.1")],
+        }]
+    };
+    let twin = |name| estate::assemble(input(name)).builder.build().unwrap();
+    let left = twin("one");
+    let right = twin("two");
+    let sessions = BTreeMap::new();
+    assert!(estate::assemble_base(input("two"), &sessions, &left).is_err());
+    let base = estate::assemble_base(input("one"), &sessions, &left).unwrap();
+    for (twin, name) in [(&right, "one"), (&left, "two")] {
+        assert!(
+            estate::assemble_scenario_on(
+                &base,
+                twin,
+                input(name),
+                &sessions,
+                &BTreeMap::new(),
+                &[]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        estate::assemble_scenario_on(&base, &left, input("one"), &sessions, &BTreeMap::new(), &[])
+            .is_ok()
+    );
+}

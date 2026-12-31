@@ -28,7 +28,7 @@ fn a_static_transport_route_cannot_keep_a_lost_paired_source_alive() {
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     for lost in [false, true, false] {
         let layers = if lost {
             vec![Layer::parse("link-down x2:Loopback0").unwrap()]
@@ -108,7 +108,7 @@ fn restarting_a_session_does_not_assert_an_inactive_family_was_negotiated() {
         }
         let snapshot = assemble_with(inputs(), &sections);
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         for restart in [false, true] {
             let mut layers = vec![down.clone()];
             if restart {
@@ -182,7 +182,7 @@ fn a_new_source_address_cannot_inherit_an_outside_peers_acceptance() {
     let devices = || inputs_with(&n1, &fixture("x1-config.txt"));
     let tables = x1_tables();
     let twin = assemble_with(devices(), &tables).builder.build().unwrap();
-    let base = estate::assemble_base(devices(), &tables, &twin);
+    let base = estate::assemble_base(devices(), &tables, &twin).unwrap();
     let hashes = BTreeMap::from([(("n1".into(), "config".into()), "base".into())]);
     for addr in ["192.0.2.50", "192.0.2.51", "192.0.2.50"] {
         let changed = addr != "192.0.2.50";
@@ -617,7 +617,7 @@ fn changing_an_inherited_nxos_ttl_needs_both_senders_to_reach_the_other_loopback
     let devices = nxos_ebgp_path(["    disable-connected-check\n"; 2], true);
     let tables = BTreeMap::new();
     let twin = assemble(devices.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let mut hashes = BTreeMap::new();
     let mut edits = Vec::new();
     for input in &devices[..2] {

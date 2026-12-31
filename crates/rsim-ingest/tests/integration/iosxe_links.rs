@@ -3723,7 +3723,7 @@ fn scenario_frame(
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = twin_of(assemble(inputs.clone()));
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let full = rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
         .unwrap();
     let held = assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers).unwrap();
@@ -4289,7 +4289,7 @@ fn gateway_elections_survive_edits_reversal_and_reordering() {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let twin = twin_of(assemble(inputs.clone()));
-        let base = assemble_base(inputs.clone(), &sessions, &twin);
+        let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
         let held = |layers: &[Layer]| {
             assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, layers).unwrap()
         };

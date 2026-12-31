@@ -338,7 +338,7 @@ fn build_on(inputs: Vec<Input>, solved: bool) -> impl Fn(&[Layer], bool) -> Pair
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let t = estate::assemble(inputs.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &sessions, &t);
+    let base = estate::assemble_base(inputs.clone(), &sessions, &t).unwrap();
     move |layers, filter| {
         let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
         let held =

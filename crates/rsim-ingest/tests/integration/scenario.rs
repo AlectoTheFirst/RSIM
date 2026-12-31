@@ -2494,7 +2494,7 @@ mod fib {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let snapshot = twin(assemble(inputs.clone()));
-        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
         let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
         let held =
             estate::assemble_scenario_on(&base, &snapshot, inputs, &sessions, &hashes, layers)
@@ -2846,7 +2846,7 @@ fn an_isolated_ospf_difference_preserves_triangle_failover() {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let layers = [Layer::parse("link-down r1:Ethernet1/1").unwrap()];
-        let held = rsim_ingest::estate::assemble_base(inputs.clone(), &sessions, &base);
+        let held = rsim_ingest::estate::assemble_base(inputs.clone(), &sessions, &base).unwrap();
         let fresh =
             rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
                 .unwrap();

@@ -253,7 +253,7 @@ fn nxos_recursive_peers_share_one_gateway_across_relaxation_and_loss() {
                 ["203.0.113.10@Ethernet1/3"]
             );
             let twin = snapshot.builder.build().unwrap();
-            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
             let strict = Layer::Source(SourcePatch::ReplaceSection {
                 device: "edge".into(),
                 section: "config".into(),
@@ -333,7 +333,7 @@ fn nxos_recursive_guard_compares_distance_only_when_both_sides_know_it() {
                 row.collected.as_ref().unwrap().next_hops
             );
             let twin = snapshot.builder.build().unwrap();
-            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
             let layers = [Layer::parse("session-down bgp edge default 203.0.113.2").unwrap()];
             let full =
                 estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)

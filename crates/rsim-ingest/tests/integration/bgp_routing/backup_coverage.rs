@@ -16,7 +16,7 @@ fn check_withdrawal(
         Category::Seeded
     );
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let layers = [Layer::parse(&format!(
         "external-route withdraw {device} default 203.0.113.2 198.51.100.128/25"
     ))

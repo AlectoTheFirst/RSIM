@@ -251,7 +251,7 @@ fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
     assert!(snapshot.guard["edge"].iter().any(|row| {
         row.prefix.to_string() == PREFIX && row.category == rsim_guard::Category::Match
     }));
-    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
     let query = |dst: &str| {
         object(json!({
             "topology":"edge", "ingress":"edge/eth0", "source.ip":"192.0.2.2",
@@ -413,7 +413,7 @@ fn check_route_edits(
     assert!(snapshot.guard["edge"].iter().any(|row| {
         row.prefix.to_string() == PREFIX && row.category == rsim_guard::Category::Match
     }));
-    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
     let query = |dst: &str| {
         object(json!({
             "topology":"edge", "ingress":"edge/eth0", "source.ip":"192.0.2.2",

@@ -1272,7 +1272,7 @@ mod twin {
             .builder
             .build()
             .unwrap();
-        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
         let trace = |t: &Twin| {
             let a = run(t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
             first(&a)

@@ -1926,7 +1926,7 @@ fn attachment_scenarios(inputs: Vec<Input>, down: Option<&str>) -> [Estate; 2] {
     let sections = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sections, &twin);
+    let base = assemble_base(inputs.clone(), &sections, &twin).unwrap();
     let full = assemble_scenario(inputs.clone(), &sections, &hashes, &layers).unwrap();
     let held = assemble_scenario_on(&base, &twin, inputs, &sections, &hashes, &layers).unwrap();
     rsim_test_support::delta::same(&full, &held, &twin);
@@ -2198,7 +2198,7 @@ fn sole_attachment_restoration_recovers_forward_and_reply_on_a_held_base() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let loss = [Layer::parse("link-down leaf2:Ethernet1/5").unwrap()];
     // Removing the failure layer restores the same observed attachment.
     for layers in [&loss[..], &[][..], &loss[..], &[][..]] {
@@ -2262,7 +2262,7 @@ fn config_alone_cannot_confirm_a_host_entry_missing_from_the_base() {
     let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
     let sessions = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let full = assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
     let held = assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers).unwrap();
     rsim_test_support::delta::same(&full, &held, &twin);
@@ -2288,7 +2288,7 @@ fn type_five_family_edits_recompute_the_remote_packet_and_reply() {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "base".into())]);
         let twin = assemble(inputs.clone()).builder.build().unwrap();
-        let base = assemble_base(inputs.clone(), &sessions, &twin);
+        let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
         for (v4, v6) in [(true, false), (false, false), (false, true), (true, true)] {
             let alternative = dual_stack_leaves(v6, "65000:60001");
             let Input::Nxos { config, .. } = &alternative[1] else {
@@ -2591,7 +2591,7 @@ fn moving_the_access_port_to_another_vlan_invalidates_the_old_host_binding() {
     let sections = BTreeMap::new();
     let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sections, &twin);
+    let base = assemble_base(inputs.clone(), &sections, &twin).unwrap();
     for layers in [&change[..], &[][..]] {
         let restored = layers.is_empty();
         let fresh = assemble_scenario(inputs.clone(), &sections, &hashes, layers).unwrap();
@@ -2766,7 +2766,7 @@ fn type_five_dual_stack_routes_need_the_underlay_and_recover_with_it() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let loss = [Layer::parse("link-down leaf2:Ethernet1/49").unwrap()];
     for layers in [&[][..], &loss[..], &[][..]] {
         let up = layers.is_empty();
@@ -3005,7 +3005,7 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let add = [Layer::parse("link-add leaf2:Ethernet1/6 edge:Ethernet1/6").unwrap()];
     let original = run(&twin);
     let steps = show(&original);

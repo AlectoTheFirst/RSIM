@@ -677,7 +677,7 @@ mod estate_paths {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let twin = assemble(inputs.clone()).builder.build().unwrap();
-        let base = estate::assemble_base(inputs.clone(), &sessions, &twin);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &twin).unwrap();
         let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
         let held = estate::assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers)
             .unwrap();

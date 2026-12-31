@@ -50,7 +50,20 @@ pub struct Store {
     // this handle while pruning upgrades the writer lock.
     pub(crate) pruning: std::sync::Mutex<()>,
     /// The shared lock of a snapshot and all its read handles.
-    pin: Option<Arc<fs::File>>,
+    pin: Option<Arc<SnapshotPin>>,
+}
+
+// A pin owns the resolved input, including inherited manifests. The
+// caller's editable copy of Snapshot is never the authority.
+struct SnapshotPin {
+    _lock: fs::File,
+    snapshot: Snapshot,
+}
+
+impl std::fmt::Debug for SnapshotPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnapshotPin")
+    }
 }
 
 /// The state of all devices at one snapshot.
@@ -357,10 +370,36 @@ impl Store {
         let pin = reader.snapshot_lock(cycle)?;
         pin.lock_shared()
             .map_err(|e| StoreError::io(&self.snapshot_path(cycle), e))?;
-        reader.pin = Some(Arc::new(pin));
+
         drop(gate);
         let snapshot = reader.snapshot(cycle)?;
+        reader.pin = Some(Arc::new(SnapshotPin {
+            _lock: pin,
+            snapshot: snapshot.clone(),
+        }));
         Ok(Some((reader, snapshot)))
+    }
+
+    /// Reuse a matching pin or resolve the ancestry and compare the
+    /// complete device set under a new lock.
+    pub fn bind_snapshot(&self, snapshot: &Snapshot) -> Result<Store, StoreError> {
+        if self.bound_snapshot() == Some(snapshot) {
+            return Ok(self.read_handle());
+        }
+        let Some((reader, resolved)) = self.pinned_snapshot(Some(snapshot.manifest.cycle))? else {
+            return Err(StoreError::Invalid("store has no snapshot".into()));
+        };
+        if resolved != *snapshot {
+            return Err(StoreError::Invalid(
+                "snapshot does not belong to this store".into(),
+            ));
+        }
+        Ok(reader)
+    }
+
+    /// The immutable manifest and resolved devices protected by this handle.
+    pub fn bound_snapshot(&self) -> Option<&Snapshot> {
+        self.pin.as_ref().map(|pin| &pin.snapshot)
     }
 
     /// The lock file of a store opened to write.

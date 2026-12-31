@@ -14,7 +14,7 @@ use super::{CONFIG, RouteTables, Summary, iosxe, iosxr, nxos, read_json, short, 
 
 /// A failed read retains the device and its known interface names. Historical
 /// addresses can disqualify an external gateway. They confer no ownership.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Unavailable {
     pub(super) name: String,
     pub(super) vendor: String,

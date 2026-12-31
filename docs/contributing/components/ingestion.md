@@ -135,7 +135,9 @@ Use [`forward_with_attributes`](../../../crates/rsim-ingest/src/scenario.rs) to 
 
 ## Reuse and verification
 
-Build a held base with `estate::base`. Use `build_scenario_on` without rereading the store. Check `Estate::reused` at each boundary.
+Use `estate::build_for_changes` to prepare a snapshot and its base together. For lazy preparation pass the original twin to `estate::base`. Keep that twin and base together for `build_scenario_on` and sweeps. The generation owns a store pin and the resolved snapshot, including inherited devices. A reopened store must resolve the same snapshot. A cycle number or display time alone cannot identify it. Check `Estate::reused` at each boundary.
+
+For an in-memory model, pass the same device inputs and session sections to `assemble_with` and `assemble_base`. The latter now returns `Result<Base, String>`. Handle the error before reusing a base. Editing the builder invalidates its link to the original inputs.
 
 - A [sweep](../../../crates/rsim-ingest/src/estate/sweep.rs) pins one base, one snapshot and the exact ordered prefix of enabled layers and labels. Share the source images, vendor parses and filter checks only across link failures on that prefix. Recalculate fault interactions for each member. A parsed edit never qualifies as an unchanged snapshot input.
 - Match the full input key, including device, vendor, section bytes, file names and collected state. Reuse classification only for unchanged configuration and unread results only for the same consumed lines. Rebuild summaries affected by failed interfaces or added links.

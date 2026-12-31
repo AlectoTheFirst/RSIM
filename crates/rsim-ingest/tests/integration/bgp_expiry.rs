@@ -217,7 +217,7 @@ fn expired_route_section_cannot_supply_a_backup_or_stale_an_independent_device()
             .collect();
         let snapshot = estate::assemble_with(devices.clone(), &tables);
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let full =
             estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
         let held = estate::assemble_scenario_on(

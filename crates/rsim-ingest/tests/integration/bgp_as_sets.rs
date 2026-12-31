@@ -93,7 +93,7 @@ fn vyos_historical_sets_do_not_authorise_a_wire_result_after_a_rejection_edit() 
             .unwrap();
         assert_eq!(row.category, Category::Seeded, "{path} {row:?}");
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         for layers in [std::slice::from_ref(&layer), &[]] {
             let full =
                 estate::assemble_scenario(devices.clone(), &tables, &hashes, layers).unwrap();

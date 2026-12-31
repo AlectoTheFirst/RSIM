@@ -142,7 +142,7 @@ fn check(down: &[&str], expected: &[&str]) {
         .find(|r| r.prefix.to_string() == PREFIX)
         .unwrap();
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     let layers: Vec<_> = down
         .iter()
         .map(|change| Layer::parse(change).unwrap())
@@ -244,7 +244,7 @@ fn ipv6_scenario(changes: &[&str], gateway: &str) -> rsim_functions::Fib {
     }
     let snapshot = estate::assemble_with(inputs.clone(), &tables);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     let layers: Vec<_> = changes.iter().map(|s| Layer::parse(s).unwrap()).collect();
     let full =
         estate::assemble_scenario(inputs.clone(), &tables, &BTreeMap::new(), &layers).unwrap();

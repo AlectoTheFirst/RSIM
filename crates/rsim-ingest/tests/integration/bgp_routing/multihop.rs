@@ -22,7 +22,7 @@ fn multihop_shutdown_withdraws_without_a_new_ttl_proof() {
     let prefix = "198.51.100.128/25".to_string();
     assert!(installed(&snapshot, "n1").contains(&prefix));
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
     let hashes = BTreeMap::new();
     let shutdown = "session-down bgp n1 default 203.0.113.2";
     for down in [true, false] {
@@ -96,7 +96,7 @@ fn multihop_activation_checks_the_current_path_and_peer_coverage() {
         let ttl = format!("neighbor {peer}: ebgp-multihop 5: transport hop count not known");
         assert!(!gaps(&snapshot).iter().any(|g| g.contains(&ttl)));
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &tables, &twin);
+        let base = estate::assemble_base(inputs(), &tables, &twin).unwrap();
         let layers = [Layer::parse(&format!("session-up bgp n1 default {peer}")).unwrap()];
         let full = estate::assemble_scenario(inputs(), &tables, &hashes, &layers).unwrap();
         let held = estate::assemble_scenario_on(&base, &twin, inputs(), &tables, &hashes, &layers)

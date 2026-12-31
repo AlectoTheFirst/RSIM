@@ -48,7 +48,7 @@ fn builds(
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let fresh = estate::assemble_scenario(devices.clone(), &tables, &hashes, layers).unwrap();
     let held =
         estate::assemble_scenario_on(&base, &twin, devices, &tables, &hashes, layers).unwrap();

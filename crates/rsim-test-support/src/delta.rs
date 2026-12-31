@@ -87,7 +87,7 @@ fn builds(
     let full = estate::assemble_scenario(inputs.clone(), sessions, hashes, layers);
     let snapshot = estate::assemble_with(inputs.clone(), sessions);
     let twin = require_snapshot(snapshot);
-    let base = estate::assemble_base(inputs.clone(), sessions, &twin);
+    let base = estate::assemble_base(inputs.clone(), sessions, &twin).unwrap();
     let on = estate::assemble_scenario_on(&base, &twin, inputs.clone(), sessions, hashes, layers);
     match (full, on) {
         (Err(a), Err(b)) => {
