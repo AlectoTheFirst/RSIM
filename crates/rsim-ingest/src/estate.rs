@@ -7965,16 +7965,31 @@ impl OspfCalls {
 /// of the input (`input_key`).
 pub(crate) type HeldParsed = BTreeMap<String, ([u8; 32], std::sync::Arc<Parsed>)>;
 
-/// One pass shares the immutable NX-OS rules across devices with equal
-/// route table inputs. Each device still classifies its own document.
-#[derive(Default)]
-struct NxosTables(BTreeMap<RouteTables, std::sync::Arc<Table>>);
+/// The inputs of a vendor's classification rules. Only the immutable
+/// rules are shared in a pass. Each document keeps its own classification.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CoverageProfile {
+    Vyos,
+    Nxos,
+    Iosxr,
+    Iosxe,
+}
 
-impl NxosTables {
-    fn get(&mut self, tables: RouteTables) -> std::sync::Arc<Table> {
+#[derive(Default)]
+struct CoverageTables(BTreeMap<(CoverageProfile, RouteTables), std::sync::Arc<Table>>);
+
+impl CoverageTables {
+    fn get(&mut self, profile: CoverageProfile, tables: RouteTables) -> std::sync::Arc<Table> {
         self.0
-            .entry(tables)
-            .or_insert_with_key(|t| std::sync::Arc::new(nxos::table(t)))
+            .entry((profile, tables))
+            .or_insert_with_key(|(profile, t)| {
+                std::sync::Arc::new(match profile {
+                    CoverageProfile::Vyos => vyos::table(t),
+                    CoverageProfile::Nxos => nxos::table(t),
+                    CoverageProfile::Iosxr => iosxr::table(t),
+                    CoverageProfile::Iosxe => iosxe::table(t),
+                })
+            })
             .clone()
     }
 }
@@ -8065,7 +8080,7 @@ impl Parsed {
     fn of(
         input: &Input,
         patches: &Patches,
-        nxos_tables: &mut NxosTables,
+        rules: &mut CoverageTables,
     ) -> Option<Result<Parsed, String>> {
         #[cfg(feature = "routing-metrics")]
         if input.device().is_some_and(|d| patches.contains_key(d)) {
@@ -8090,7 +8105,7 @@ impl Parsed {
                         .chain(col.route_vrfs_ipv6.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
-                let table = std::sync::Arc::new(vyos::table(&tables));
+                let table = rules.get(CoverageProfile::Vyos, tables);
                 let cfg = vyos::read(&doc);
                 let src = source(patches, name, file);
                 let ospf = vyos::ospf_config::read(&doc, src);
@@ -8130,7 +8145,7 @@ impl Parsed {
                         .chain(nxos::rib_vrfs(sections)),
                     nxos::dynamic_vrfs(&doc),
                 );
-                let table = nxos_tables.get(tables);
+                let table = rules.get(CoverageProfile::Nxos, tables);
                 let mut cfg = nxos::read(&doc, &table);
                 let st = nxos::lower::state_of(&cfg, col, sections);
                 // Running config omits defaults. Feed OSPF the same
@@ -8181,7 +8196,7 @@ impl Parsed {
                     _ => Default::default(),
                 };
                 let tables = RouteTables::new(vrfs, iosxr::dynamic_vrfs(&doc));
-                let table = std::sync::Arc::new(iosxr::table(&tables));
+                let table = rules.get(CoverageProfile::Iosxr, tables);
                 let cfg = iosxr::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxr::ospf_router_config(&cfg, src);
@@ -8224,7 +8239,7 @@ impl Parsed {
                     _ => Default::default(),
                 };
                 let tables = RouteTables::new(vrfs, iosxe::dynamic_vrfs(&doc));
-                let table = std::sync::Arc::new(iosxe::table(&tables));
+                let table = rules.get(CoverageProfile::Iosxe, tables);
                 let cfg = iosxe::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxe::router_config(src, &doc, &cfg, &table);
@@ -9043,18 +9058,34 @@ mod coverage_tests {
 
     #[test]
     fn nxos_tables_share_only_matching_inputs_in_one_pass() {
-        let mut pass = NxosTables::default();
+        use std::sync::Arc;
+        let mut pass = CoverageTables::default();
         let rows = RouteTables::new(["BLUE".into()], BTreeMap::new());
-        let table = pass.get(rows.clone());
-        assert!(std::sync::Arc::ptr_eq(&table, &pass.get(rows.clone())));
-        assert!(!std::sync::Arc::ptr_eq(
-            &table,
-            &pass.get(RouteTables::default())
-        ));
-        assert!(!std::sync::Arc::ptr_eq(
-            &table,
-            &NxosTables::default().get(rows)
-        ));
+        let dynamic = RouteTables::new(
+            ["BLUE".into()],
+            BTreeMap::from([("RED".into(), vec![(2, 4)])]),
+        );
+        let mut seen = Vec::new();
+        for profile in [
+            CoverageProfile::Nxos,
+            CoverageProfile::Vyos,
+            CoverageProfile::Iosxe,
+            CoverageProfile::Iosxr,
+        ] {
+            let table = pass.get(profile, rows.clone());
+            assert!(Arc::ptr_eq(&table, &pass.get(profile, rows.clone())));
+            assert!(!Arc::ptr_eq(
+                &table,
+                &pass.get(profile, RouteTables::default())
+            ));
+            assert!(!Arc::ptr_eq(&table, &pass.get(profile, dynamic.clone())));
+            assert!(!Arc::ptr_eq(
+                &table,
+                &CoverageTables::default().get(profile, rows.clone())
+            ));
+            assert!(seen.iter().all(|other| !Arc::ptr_eq(other, &table)));
+            seen.push(table);
+        }
     }
 
     #[test]

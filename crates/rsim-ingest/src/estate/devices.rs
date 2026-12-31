@@ -473,7 +473,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, vyos::dynamic_vrfs(doc));
-                peers_hidden(doc, &vyos::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Vyos, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -608,7 +608,13 @@ impl DevicePass<'_> {
             None => {
                 // Without collected rows, every named VRF and every
                 // shared routing line has the same unhandled state.
-                peers_hidden(doc, &self.parser.nxos_tables.get(RouteTables::default()))
+                peers_hidden(
+                    doc,
+                    &self
+                        .parser
+                        .rules
+                        .get(CoverageProfile::Nxos, RouteTables::default()),
+                )
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -709,7 +715,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, iosxr::dynamic_vrfs(doc));
-                peers_hidden(doc, &iosxr::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Iosxr, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -788,7 +794,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, iosxe::dynamic_vrfs(doc));
-                peers_hidden(doc, &iosxe::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Iosxe, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);

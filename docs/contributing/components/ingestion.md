@@ -16,6 +16,8 @@ Keep the [structural reader](../../../crates/rsim-ingest/src/stanza.rs) independ
 
 Classify every stanza in the [coverage table](../../../crates/rsim-ingest/src/coverage.rs). A `Handled` entry needs a reader that records the lines it consumes. Use `Irrelevant` only when the stanza cannot affect the result. Unmatched paths are `Unhandled`. Prefer `Node` when children need separate checks. The longest path wins, then the most literal words, then the first entry. Preserve this order when combining indexed entries and wildcards. Register handled VRF nodes before the routing subtrees of equal rank. Shared routing lines depend on coverage in every VRF with a dynamic protocol.
 
+Within a parsing pass, share the immutable classification rules for devices with the same vendor profile and route table inputs. Include the observed VRFs and dynamic protocol scopes in the key. Classify each document separately so its lines, unread stanzas and masked sources stay with the device.
+
 For indented Cisco configurations, [`gate::find`](../../../crates/rsim-ingest/src/gate.rs) uses the longest matching `GATE` path in the profile. Gate an unhandled top-level stanza at device scope by default. Within a VRF, gate the first unhandled stanza of each subtree at VRF scope by default. An unhandled child of another handled or irrelevant top-level stanza needs an explicit two-segment entry. Keep the masked path, the reason `<path> not lowered` and the stanza span.
 
 | Scope | Where the gate applies |

@@ -56,7 +56,7 @@ pub(super) struct Parser<'a> {
     keep: bool,
     held: Option<&'a HeldParsed>,
     candidates: Option<&'a sweep::Candidates>,
-    pub(super) nxos_tables: NxosTables,
+    pub(super) rules: CoverageTables,
     retained: HeldParsed,
     reused: BTreeSet<String>,
 }
@@ -71,7 +71,7 @@ impl<'a> Parser<'a> {
             keep,
             held,
             candidates,
-            nxos_tables: Default::default(),
+            rules: Default::default(),
             retained: Default::default(),
             reused: Default::default(),
         }
@@ -91,7 +91,7 @@ impl<'a> Parser<'a> {
         }
         let keep = self.keep;
         let held_inputs = self.held;
-        let nxos_tables = &mut self.nxos_tables;
+        let rules = &mut self.rules;
         let retained = &mut self.retained;
         let reused = &mut self.reused;
         let key = own
@@ -107,7 +107,7 @@ impl<'a> Parser<'a> {
                 reused.extend(own.map(str::to_string));
                 Some(Ok(p.clone()))
             }
-            None => Parsed::of(input, patches, nxos_tables).map(|r| r.map(std::sync::Arc::new)),
+            None => Parsed::of(input, patches, rules).map(|r| r.map(std::sync::Arc::new)),
         };
         if let (true, Some(d), Some(k), Some(Ok(p))) = (keep, own, key, &parsed) {
             retained.insert(d.to_string(), (k, p.clone()));

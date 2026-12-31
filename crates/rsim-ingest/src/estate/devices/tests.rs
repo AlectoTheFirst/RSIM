@@ -190,6 +190,58 @@ fn one_route_decode_per_profile_and_section_feeds_all_projections() {
 }
 
 #[test]
+fn coverage_rules_are_shared_per_profile_without_sharing_device_observations() {
+    let vyos = |name: &str, with_routes: bool| Input::Vyos {
+        name: name.into(),
+        file: format!("{name}/config"),
+        config: br#"{"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}}}"#.to_vec(),
+        collected: Collected {
+            route_vrfs: with_routes
+                .then(|| "default".to_string())
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    };
+    let mut inputs = vec![vyos("a", false), vyos("b", false), vyos("c", true)];
+    for mut input in [xe(true), xr()] {
+        inputs.push(input.clone());
+        match &mut input {
+            Input::Iosxe { name, file, .. } | Input::Iosxr { name, file, .. } => {
+                name.push('2');
+                *file = format!("{name}/config");
+            }
+            _ => unreachable!(),
+        }
+        inputs.push(input);
+    }
+    let path = [
+        "protocols",
+        "bgp",
+        "address-family",
+        "ipv4-unicast",
+        "redistribute",
+    ];
+    for _ in 0..2 {
+        let (estate, _) = build(inputs.clone(), None);
+        let parsed = |d: &str| &estate.parsed[d].1;
+        assert_eq!(parsed("a").table.state(&path), crate::State::Unhandled);
+        assert_eq!(parsed("c").table.state(&path), crate::State::Irrelevant);
+        for (one, other) in [("a", "b"), ("xe", "xe2"), ("xr", "xr2")] {
+            assert_ne!(parsed(one).name, parsed(other).name);
+            assert!(
+                Arc::ptr_eq(&parsed(one).table, &parsed(other).table),
+                "{one}"
+            );
+        }
+        for (a, b) in [("a", "c"), ("a", "xe"), ("xe", "xr")] {
+            assert!(!Arc::ptr_eq(&parsed(a).table, &parsed(b).table));
+        }
+        inputs.reverse();
+    }
+}
+
+#[test]
 fn changed_config_cannot_reuse_coverage_by_name() {
     let (base, _) = build(vec![xe(true)], None);
     let mut changed = xe(true);
