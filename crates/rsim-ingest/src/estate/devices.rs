@@ -27,7 +27,7 @@ impl ScenarioPlan {
     /// Compare the final edit with the original input, before applying
     /// either endpoint's shutdown state or any cost layer.
     fn ospf_exits(&mut self, parsed: &BTreeMap<String, Arc<Parsed>>) {
-        use crate::scenario::OspfExits;
+        use crate::scenario::{ExitEvidence, OspfExits};
         if !self.ospf.is_empty() || !self.ospf_gaps.is_empty() {
             return;
         }
@@ -37,7 +37,7 @@ impl ScenarioPlan {
             {
                 for (end, change) in [a, b].into_iter().zip(changes) {
                     if let Some(local) = self.devices.get_mut(&end.0) {
-                        local.ospf_exits = Some(Arc::new(change));
+                        local.exits = Some(ExitEvidence::ospf(change));
                     }
                 }
             }
@@ -53,7 +53,7 @@ impl ScenarioPlan {
                 .iter()
                 .map(|edit| (edit.end.1.as_str(), edit.cost))
                 .collect();
-            local.ospf_exits = OspfExits::of(&input.ospf, costs).map(Arc::new);
+            local.exits = OspfExits::of(&input.ospf, costs).map(ExitEvidence::ospf);
         }
     }
 }

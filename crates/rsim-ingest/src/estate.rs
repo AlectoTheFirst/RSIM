@@ -471,6 +471,8 @@ struct ScenarioPlan {
     only_costs: bool,
     /// The only change is the loss of one routed point-to-point cable.
     only_cable: Option<[SwitchPort; 2]>,
+    /// A single administrative BGP withdrawal, without a transport change.
+    only_session_down: bool,
     ospf_gaps: Vec<OspfGap>,
     /// Surviving channels and peers whose observed bandwidth predates a member loss.
     partial: BTreeMap<SwitchPort, usize>,
@@ -2382,6 +2384,10 @@ fn assemble_layers(
     };
     let mut plan = ScenarioPlan {
         only_cable,
+        only_session_down: matches!(
+            layers,
+            [Layer::State(StateOp::SessionDown(Adjacency::Bgp { .. }))]
+        ),
         only_costs: layers
             .iter()
             .all(|layer| matches!(layer, Layer::Semantic(SemanticPatch::OspfCost { .. }))),
@@ -2713,7 +2719,7 @@ fn assemble_layers(
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
                     ospf_cost_conflicts: Default::default(),
-                    ospf_exits: None,
+                    exits: None,
                 },
             )
         })
@@ -5512,6 +5518,13 @@ fn assemble_pass<'a>(
     }
     e.control.adjacencies.sort();
     e.control.adjacencies.dedup();
+    if let Plan::Scenario(sc) = &mut plan
+        && sc.only_session_down
+        && let [edit] = sc.sessions.as_slice()
+        && let (Some(before), Some(after)) = (sc.base_bgp.as_deref(), bgp_build.as_ref())
+    {
+        crate::scenario::withdrawal::check(before, after, &mut sc.devices, edit);
+    }
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
         missing.extend(b.refused.iter().map(|(n, text)| (Some(*n), text.clone())));

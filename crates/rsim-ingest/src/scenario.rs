@@ -18,6 +18,7 @@ pub mod fhrp;
 mod layer;
 pub mod patch;
 pub mod preview;
+pub(crate) mod withdrawal;
 
 pub use layer::{
     Adjacency, CONFIG, ExternalRoute, Layer, LinkAttribute, Macro, OSPF_COST_MAX, RouteAttributes,
@@ -327,14 +328,31 @@ pub struct DeviceScenario {
     pub ospf_differs: Arc<OspfDiffers>,
     /// A lower cost changed the winner only under observed link metrics.
     pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
-    /// Evidence that only other point-to-point exits cost more or went down.
-    pub ospf_exits: Option<Arc<OspfExits>>,
+    /// Evidence that an observed route survives an isolated edit.
+    pub exits: Option<Arc<ExitEvidence>>,
+}
+
+/// Typed dependencies for one router and edit. A base disagreement
+/// remains visible on a route with this evidence.
+#[derive(Clone, Debug)]
+pub struct ExitEvidence(Proof);
+
+#[derive(Clone, Debug)]
+enum Proof {
+    Ospf(OspfExits),
+    Bgp(withdrawal::Exit),
+}
+
+impl ExitEvidence {
+    pub(crate) fn ospf(change: OspfExits) -> Arc<Self> {
+        Arc::new(Self(Proof::Ospf(change)))
+    }
 }
 
 /// A monotone change to one OSPF process. Keep the original interface evidence
 /// separate from the layer spans and the observed route.
 #[derive(Clone, Debug)]
-pub struct OspfExits {
+pub(crate) struct OspfExits {
     vrf: String,
     version: rsim_routing::ospf::Version,
     process: String,
@@ -993,7 +1011,7 @@ pub(crate) fn finish<'a>(
                         s.routing,
                         &doubt,
                         s.ospf_cost_conflicts.get(vrf),
-                        s.ospf_exits.as_deref().map(|edit| (edit, ospf)),
+                        s.exits.as_deref().map(|edit| (&edit.0, ospf)),
                         sides,
                     )
                 }
@@ -1322,7 +1340,7 @@ fn forward_with_attributes(
     routing: bool,
     doubt: &BTreeSet<Prefix>,
     cost_conflicts: Option<&BTreeSet<Prefix>>,
-    ospf_exits: Option<(&OspfExits, &crate::ospf::routes::OspfRoutes)>,
+    proof: Option<(&Proof, &crate::ospf::routes::OspfRoutes)>,
     sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
@@ -1491,16 +1509,28 @@ fn forward_with_attributes(
             }
             _ => {
                 let collected_base = base.collected.get(&p);
+                let retained = || {
+                    let row = rows.get(&p)?;
+                    if !matches!(class, Some(Class::Compared)) {
+                        return None;
+                    }
+                    match proof? {
+                        (Proof::Ospf(exits), ospf)
+                            if exits.applies(down, unchanged)
+                                && !competing
+                                && !doubt.contains(&p) =>
+                        {
+                            exits.retain(base, ospf, row, col?, s?)
+                        }
+                        (Proof::Bgp(exit), _) if down.is_empty() => {
+                            exit.retain(base, sides, row, col?, s?)
+                        }
+                        _ => None,
+                    }
+                };
                 if matches(p) {
                     replace(p, s)
-                } else if let Some((exits, ospf)) = ospf_exits
-                    && exits.applies(down, unchanged)
-                    && !competing
-                    && !doubt.contains(&p)
-                    && matches!(class, Some(Class::Compared))
-                    && let (Some(row), Some(observed), Some(predicted)) = (rows.get(&p), col, s)
-                    && let Some(route) = exits.retain(base, ospf, row, observed, predicted)
-                {
+                } else if let Some(route) = retained() {
                     Some((
                         with_layers(&route, spans),
                         RibGuardFlag::DiffersFromCollected,

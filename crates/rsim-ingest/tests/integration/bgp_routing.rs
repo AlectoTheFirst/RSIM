@@ -1212,24 +1212,143 @@ fn a_layer_that_names_no_session_or_no_route_is_refused() {
 }
 
 #[test]
-fn a_changed_bgp_route_whose_computed_route_of_the_base_differs_from_the_collected_route_is_unknown()
- {
-    // With no local preference at x1, the computed route of x1 of
-    // 203.0.113.128/26 goes to x2 and the collected route to n1.
+fn removing_the_only_other_origin_proves_the_observed_ebgp_exit() {
+    // At x1 the shorter AS path from x2 wins in the computed base.
+    // The RIB uses n1. After removing x2 the sole source is n1's
+    // locally originated static discard. Its ISP only supplies a /25
+    // outside this prefix and x3 has no independent way to originate it.
     let x1 = fixture("x1-config.txt").replace("    set local-preference 200\n", "");
     let inputs = || inputs_with(&fixture("n1-config.txt"), &x1);
-    assert_eq!(
-        row(&assemble(inputs()), "x1", "203.0.113.128/26").0,
-        Category::Differ
-    );
-    let s = scenario_of(
-        inputs(),
-        &BTreeMap::new(),
-        &["session-down bgp x1 default 192.0.2.2"],
-    )
-    .expect("the scenario builds");
-    let (detail, _) = lookup(s, "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let prefix = "203.0.113.128/26";
+    let base = assemble(inputs());
+    let original = row(&base, "x1", prefix);
+    assert_eq!(original.0, Category::Differ);
+    assert_eq!(original.2, ["198.51.100.6@TenGigE0/0/0/1"]);
+    assert_eq!(row(&base, "n1", prefix).0, Category::Match);
+    let query = |e| lookup(e, "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let before = query(base);
+    assert!(before.0.contains("198.51.100.1"), "{before:?}");
+
+    let change = |text| scenario_of(inputs(), &BTreeMap::new(), &[text]).unwrap();
+    for edit in [
+        "session-down bgp x1 default 192.0.2.2",
+        "session-down bgp x2 default 192.0.2.1",
+    ] {
+        let s = change(edit);
+        assert_eq!(row(&s, "x1", prefix), original);
+        assert!(!installed(&s, "x1").contains(&"192.0.2.64/27".to_owned()));
+        let (detail, files) = query(s);
+        assert_eq!(detail, before.0);
+        assert!(files.iter().any(|f| f == "x1/rib"), "{files:?}");
+        assert!(files.iter().any(|f| f == "n1/config"), "{files:?}");
+        assert!(
+            files.iter().any(|f| f.starts_with("n1/routes@b1")),
+            "{files:?}"
+        );
+        assert!(files.contains(&format!("layer 1: {edit}")), "{files:?}");
+    }
+    // Shutting the non-originating client leaves both explanations.
+    let (detail, _) = query(change("session-down bgp x1 default 192.0.2.3"));
     assert!(detail.contains(GUARD_MISMATCH), "{detail}");
+    assert_eq!(query(assemble(inputs())), before);
+}
+
+#[test]
+fn the_surviving_direct_origin_discards_the_packet_without_a_reply() {
+    // Give x1 and n1 reciprocal physical neighbours and MAC bindings.
+    let x1 = fixture("x1-config.txt").replace("    set local-preference 200\n", "");
+    let mut devices = inputs_with(&fixture("n1-config.txt"), &x1);
+    let Input::Nxos {
+        collected,
+        sections,
+        ..
+    } = &mut devices[0]
+    else {
+        panic!()
+    };
+    collected.links.push(rsim_ingest::collected::LinkRow {
+        interface: "Ethernet1/1".into(),
+        mac: Some("00:00:5e:00:53:11".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("n1", "links", "b3", 0),
+    });
+    collected
+        .neighbours
+        .push(rsim_ingest::collected::NeighbourRow {
+            interface: "Ethernet1/1".into(),
+            ip: "198.51.100.2".into(),
+            mac: Some("00:00:5e:00:53:22".into()),
+            state: None,
+            span: row_span("n1", "neighbours", "b2", 0),
+        });
+    sections.insert("lldp".into(),(br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/1","sys_name":"x1","chassis_id":"0000.5e00.5322","port_id":"TenGigE0/0/0/0"}]}}"#.to_vec(),"n1/lldp".into()));
+    let Input::Iosxr { sections, .. } = &mut devices[1] else {
+        panic!()
+    };
+    let mut interfaces = String::new();
+    for (port, addr) in [(0, 2), (1, 5), (2, 9)] {
+        interfaces.push_str(&format!("TenGigE0/0/0/{port} is up, line protocol is up\n  Hardware is TenGigE, address is 0000.5e00.532{mac}\n  Internet address is 198.51.100.{addr}/30\n  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n\n",mac=port+2));
+    }
+    interfaces.push_str("Loopback0 is up, line protocol is up\n  Hardware is Loopback interface(s)\n  Internet address is 192.0.2.1/32\n  MTU 1500 bytes, BW 0 Kbit\n\n");
+    for (name, data) in [
+        ("interfaces", interfaces.as_str()),
+        (
+            "arp",
+            "Address         Age        Hardware Addr   State      Type  Interface\n198.51.100.1    00:00:41   0000.5e00.5311  Dynamic    ARPA  TenGigE0/0/0/0\n",
+        ),
+        (
+            "lldp",
+            "------------------------------------------------\nLocal Interface: TenGigE0/0/0/0\nChassis id: 0000.5e00.5311\nPort id: Ethernet1/1\nSystem Name: n1\n\nTotal entries displayed: 1\n",
+        ),
+    ] {
+        sections.insert(
+            name.into(),
+            (data.as_bytes().to_vec(), format!("x1/{name}")),
+        );
+    }
+    let edit = "session-down bgp x1 default 192.0.2.2";
+    let after = scenario_of(devices.clone(), &BTreeMap::new(), &[edit]).unwrap();
+    for e in [assemble(devices), after] {
+        let t = e.builder.build().unwrap();
+        let h = Header::request(ip("198.51.100.10"), ip("203.0.113.130"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("x1", "TenGigE0/0/0/2"))
+            .unwrap();
+        let branches = a.branches().collect::<Vec<_>>();
+        let [branch] = branches.as_slice() else {
+            panic!("expected one path")
+        };
+        assert_eq!(
+            branch.verdict.kind(),
+            rsim_core::VerdictKind::Drop,
+            "{:?}",
+            branch
+                .steps
+                .iter()
+                .map(|s| &s.reason.detail)
+                .collect::<Vec<_>>()
+        );
+        let first = branch
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "x1/route")
+            .unwrap();
+        assert_eq!(
+            first.rib_guard,
+            rsim_core::RibGuardFlag::DiffersFromCollected
+        );
+        assert!(first.reason.detail.contains("198.51.100.1"));
+        let last = branch.steps.last().unwrap();
+        assert_eq!(last.function.as_str(), "n1/route");
+        assert!(last.reason.detail.contains("203.0.113.128/26"));
+        assert!(a.reply_for(branch).is_none());
+    }
 }
 
 #[test]
