@@ -61,6 +61,8 @@ pub struct FlowState {
     inactive: Arc<Suspended>,
     active: Option<Arc<HeaderScope>>,
     sessions: BTreeMap<DeviceId, Vec<Session>>,
+    /// The first slots on each device were created by the original walk.
+    inherited: Arc<BTreeMap<DeviceId, usize>>,
     /// The NAT functions that allocated addresses on this header.
     pools: Pools,
     writers: Writers,
@@ -274,6 +276,12 @@ impl FlowState {
 
     /// The packet headers of a reply have the source and destination swapped.
     pub fn start_reply(&mut self) {
+        self.inherited = Arc::new(
+            self.sessions
+                .iter()
+                .map(|(d, v)| (d.clone(), v.len()))
+                .collect(),
+        );
         for binding in Arc::make_mut(&mut self.bindings).values_mut() {
             binding.reversed = true;
         }
@@ -338,6 +346,7 @@ impl FlowState {
         let FlowState {
             inactive,
             active: _,
+            inherited: _,
             pools: _,
             sessions,
             writers: _,
@@ -631,35 +640,54 @@ impl FlowState {
         };
         if mixed {
             // Preserve first-fault order without acquiring a third lock.
-            return self.map_sets(&mut |s| s.copy_to(arena));
+            return self.map_sets(&mut |s, _| s.copy_to(arena));
         }
         if Arc::ptr_eq(&source, arena) {
             return self.clone();
         }
-        PacketSet::with_copier(&source, arena, |copy| self.map_sets(&mut |s| copy(s)))
+        PacketSet::with_copier(&source, arena, |copy| self.map_sets(&mut |s, _| copy(s)))
     }
 
     /// The binding state for a subset of the original forward requests.
     /// Keep session slots and writer identities stable across projections.
     pub fn for_requests(&self, requests: &PacketSet) -> FlowState {
         let keys = requests.flow_keys();
-        self.map_sets(&mut |set| set.intersect(&keys))
+        self.map_sets(&mut |set, _| set.intersect(&keys))
     }
 
-    fn map_sets<'a>(&'a self, map: &mut impl FnMut(&'a PacketSet) -> PacketSet) -> FlowState {
+    /// Restrict every header scope before a split branch can inspect a
+    /// session. Reply-created slots already use the reply orientation.
+    pub fn for_branch(&self, packets: &PacketSet) -> FlowState {
+        let mut keys = None;
+        let mut reverse = None;
+        self.map_sets(&mut |set, inherited| {
+            let domain = if inherited {
+                reverse.get_or_insert_with(|| packets.reverse_flow_keys())
+            } else {
+                keys.get_or_insert_with(|| packets.flow_keys())
+            };
+            set.intersect(domain)
+        })
+    }
+
+    fn map_sets<'a>(&'a self, map: &mut impl FnMut(&'a PacketSet, bool) -> PacketSet) -> FlowState {
         let sessions = self
             .sessions
             .iter()
             .map(|(dev, list)| {
                 let copied = list
                     .iter()
-                    .map(|s| Session {
-                        entry_flow: map(&s.entry_flow),
-                        commit_flow: map(&s.commit_flow),
-                        translated: s.translated,
-                        vrf: s.vrf.clone(),
-                        ingress_interface: s.ingress_interface.clone(),
-                        created_by: s.created_by.clone(),
+                    .enumerate()
+                    .map(|(index, s)| {
+                        let inherited = self.inherited.get(dev).is_some_and(|n| index < *n);
+                        Session {
+                            entry_flow: map(&s.entry_flow, inherited),
+                            commit_flow: map(&s.commit_flow, inherited),
+                            translated: s.translated,
+                            vrf: s.vrf.clone(),
+                            ingress_interface: s.ingress_interface.clone(),
+                            created_by: s.created_by.clone(),
+                        }
                     })
                     .collect();
                 (dev.clone(), copied)
@@ -667,6 +695,7 @@ impl FlowState {
             .collect();
         FlowState {
             active: self.active.clone(),
+            inherited: Arc::clone(&self.inherited),
             pools: self.pools.clone(),
             inactive: Arc::new(
                 self.inactive
@@ -680,7 +709,17 @@ impl FlowState {
             rebound: Arc::new(
                 self.rebound
                     .iter()
-                    .map(|(slot, keys)| (slot.clone(), map(keys)))
+                    .map(|(slot, keys)| {
+                        (
+                            slot.clone(),
+                            map(
+                                keys,
+                                self.inherited
+                                    .get(&slot.0)
+                                    .is_some_and(|n| (slot.1 as usize) < *n),
+                            ),
+                        )
+                    })
                     .collect(),
             ),
             writes: self.writes.clone(),

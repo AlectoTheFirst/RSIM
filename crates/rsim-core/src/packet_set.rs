@@ -2172,6 +2172,16 @@ impl PacketSet {
         })
     }
 
+    /// The request keys of a reply in the orientation of inherited sessions.
+    pub(crate) fn reverse_flow_keys(&self) -> PacketSet {
+        self.op(&[], |ops| {
+            let keys = ops.dd.exists(self.edge, ops.base.cur_inner_cube)?;
+            let keys = ops.dd.exists(keys, ops.base.orig_reply_varied_cube)?;
+            let swap = ops.map(MapKind::ReplySwapBoth)?;
+            ops.dd.rename(keys, swap)
+        })
+    }
+
     /// The original requests of these packets without reply-varied fields.
     pub(crate) fn flow_keys(&self) -> PacketSet {
         self.op(&[], |ops| {

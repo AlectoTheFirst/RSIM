@@ -1403,6 +1403,10 @@ impl<'t> Executor<'t> {
             fault_of(&top.packets)?;
             // A branch that keeps the context or the flow state of its input
             // shares the `Arc` of the input.
+            if top.emitted > 1 || !top.pending.as_slice().is_empty() {
+                narrow(&mut b.ctx, &mut b.state, &b.packets);
+                fault_of(&b.packets)?;
+            }
             let ctx = share(&top.key.ctx, std::mem::take(&mut b.ctx));
             let state = share(&top.key.state, std::mem::take(&mut b.state));
             match &b.outcome {
@@ -1443,21 +1447,30 @@ impl<'t> Executor<'t> {
                         (looped, fresh, b.packets.empty())
                     };
                     fault_of(&b.packets)?;
+                    let scoped = |packets: &PacketSet| {
+                        let (mut ctx, mut state) = (Arc::clone(&ctx), Arc::clone(&state));
+                        if packets != &b.packets {
+                            narrow(Arc::make_mut(&mut ctx), Arc::make_mut(&mut state), packets);
+                        }
+                        (ctx, state)
+                    };
                     let mut split_emitted = 0usize;
                     if !looped.is_empty() {
+                        let (ctx, state) = scoped(&looped);
                         top.clean = false;
                         let mut loop_step = step.clone();
                         restrict_output(&mut loop_step, looped);
                         let edge = terminal(
                             loop_step,
                             Verdict::Drop(Reason::new(ReasonCode::Loop, format!("loop at {next}"))),
-                            Arc::clone(&ctx),
-                            Arc::clone(&state),
+                            ctx,
+                            state,
                         );
                         nodes[parent].edges.push(edge);
                         split_emitted += 1;
                     }
                     if !mixed.is_empty() {
+                        let (ctx, state) = scoped(&mixed);
                         top.clean = false;
                         let mut mixed_step = step.clone();
                         restrict_output(&mut mixed_step, mixed);
@@ -1467,8 +1480,8 @@ impl<'t> Executor<'t> {
                                 ReasonCode::Loop,
                                 format!("partial loop at {next}"),
                             )),
-                            Arc::clone(&ctx),
-                            Arc::clone(&state),
+                            ctx,
+                            state,
                         );
                         nodes[parent].edges.push(edge);
                         if split_emitted > 0 {
@@ -1482,6 +1495,7 @@ impl<'t> Executor<'t> {
                     if split_emitted > 0 {
                         *branches = branches.saturating_add(1);
                     }
+                    let (ctx, state) = scoped(&fresh);
                     let mut fresh_step = step;
                     restrict_output(&mut fresh_step, fresh.clone());
                     let edge = if depth >= self.opts.max_steps {
@@ -1917,6 +1931,15 @@ fn check_parts(parts: &[Part], input: &PacketSet) -> Result<(), String> {
         return Err("the summary parts do not cover the input".into());
     }
     Ok(())
+}
+
+fn narrow(ctx: &mut Context, state: &mut FlowState, packets: &PacketSet) {
+    if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
+        &mut ctx.session
+    {
+        *entry = entry.filter_original(packets);
+    }
+    *state = state.for_branch(packets);
 }
 
 fn terminal(
