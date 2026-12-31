@@ -53,9 +53,10 @@ fn path(text: &str, names: &Names) -> Option<(Option<IpAddr>, Option<String>)> {
     }
 }
 
-/// Both "IPv6 Routing Table - 4 entries" and "IPv6 Routing Table - default
-/// - 4 entries" identify the global table. Older named tables omit the
-/// first dash. A partial count cannot establish an empty table.
+/// Both `IPv6 Routing Table - 4 entries` and
+/// `IPv6 Routing Table - default - 4 entries` identify the global table.
+/// Older named tables omit the first dash. A partial count cannot
+/// establish an empty table.
 fn header(line: &str) -> Option<(&str, Option<usize>)> {
     let rest = line.strip_prefix(TABLE_HEADER)?.trim_start();
     let body = rest.strip_prefix("- ").unwrap_or(rest);

@@ -90,7 +90,7 @@ mod tests {
         let result = token.run(|| {
             tick();
             flag.store(true, Ordering::Release);
-            loop {
+            for _ in 0..128 {
                 tick();
                 count += 1;
             }

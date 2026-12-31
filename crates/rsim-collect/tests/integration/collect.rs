@@ -2324,7 +2324,7 @@ async fn unifi_replacement_does_not_inherit_the_old_sites_clients_even_on_read_f
             Default::default(),
         );
         let lost = e.c.run_cycle().await.unwrap();
-        assert_eq!(lost.failed, [a.id.clone()]);
+        assert_eq!(lost.failed, std::slice::from_ref(&a.id));
         let failed = latest(&e);
         let m = &failed.devices[&a.id];
         assert_eq!(m.console_site, d.site);
@@ -2338,7 +2338,10 @@ async fn unifi_replacement_does_not_inherit_the_old_sites_clients_even_on_read_f
             vec![Arc::new(UnifiSource::new(e.t.clone()))],
             Default::default(),
         );
-        assert_eq!(e.c.run_cycle().await.unwrap().collected, [a.id.clone()]);
+        assert_eq!(
+            e.c.run_cycle().await.unwrap().collected,
+            std::slice::from_ref(&a.id)
+        );
         assert_eq!(rows(&e, table("clients").unwrap(), &a.id), clients);
         assert_eq!(
             e.c.store().snapshot(original.manifest.cycle).unwrap(),
