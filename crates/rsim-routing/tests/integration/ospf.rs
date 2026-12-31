@@ -2227,3 +2227,41 @@ fn corroborating_the_metric_type_preserves_the_younger_header_in_every_order() {
         }
     }
 }
+
+#[test]
+fn corroborating_an_external_tag_preserves_the_younger_header_and_detects_conflicts() {
+    let dst = "203.0.113.0/26";
+    let partial = external(dst, 20, R2, 2, None);
+    let mut complete = Lsa {
+        age: Some(1000),
+        span: SourceSpan::line("lsdb", 2),
+        ..external(dst, 20, R2, 2, None)
+    };
+    if let Body::External { tag, .. } = &mut complete.body {
+        *tag = Some(42);
+    }
+    for order in [[0, 1], [1, 0]] {
+        let mut d = db(single_area());
+        for i in order {
+            d.insert([&partial, &complete][i].clone());
+        }
+        assert!(d.conflicts().next().is_none(), "{order:?}");
+        let c = run(&d, R1, Platform::Nxos);
+        let r = route(&c, dst);
+        assert_eq!(r.tag, Some(42), "{order:?}");
+        assert!(r.spans.contains(&partial.span), "{order:?}");
+        assert!(r.spans.contains(&complete.span), "{order:?}");
+    }
+    let mut disputed = complete.clone();
+    disputed.span = SourceSpan::line("lsdb", 3);
+    if let Body::External { tag, .. } = &mut disputed.body {
+        *tag = Some(7);
+    }
+    let mut d = db(single_area());
+    d.insert(partial);
+    d.insert(complete);
+    d.insert(disputed);
+    let conflicts: Vec<_> = d.conflicts().collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].1.len(), 2);
+}

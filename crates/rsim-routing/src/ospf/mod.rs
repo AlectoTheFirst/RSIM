@@ -311,6 +311,112 @@ impl Lsa {
         completed == self.body
     }
 
+    /// True when `self` is a compatible same-instance observation that supplies
+    /// at least one external field (`metric_type` or `tag`) missing from
+    /// `incomplete`, without losing any valid field `incomplete` already has.
+    pub fn supplies_external(&self, incomplete: &Lsa) -> bool {
+        let (
+            Body::External {
+                prefix: p_a,
+                metric: m_a,
+                metric_type: mt_a,
+                forwarding: f_a,
+                tag: t_a,
+                p_bit: pr_a,
+            },
+            Body::External {
+                prefix: p_b,
+                metric: m_b,
+                metric_type: mt_b,
+                forwarding: f_b,
+                tag: t_b,
+                p_bit: pr_b,
+            },
+        ) = (&self.body, &incomplete.body)
+        else {
+            return false;
+        };
+        if self.generated
+            || incomplete.generated
+            || self.expired()
+            || incomplete.expired()
+            || self.recency(incomplete) != Some(Ordering::Equal)
+            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
+        {
+            return false;
+        }
+        let has_mt_a = matches!(mt_a, Some(1 | 2));
+        let has_mt_b = matches!(mt_b, Some(1 | 2));
+        if has_mt_b && (!has_mt_a || mt_a != mt_b) {
+            return false;
+        }
+        if t_b.is_some() && t_a != t_b {
+            return false;
+        }
+        (has_mt_a && !has_mt_b) || (t_a.is_some() && t_b.is_none())
+    }
+
+    /// Merge missing external fields (`metric_type` and/or `tag`) from `self`
+    /// into a compatible same-instance `incomplete` observation.
+    pub fn complete_external(&self, incomplete: &Lsa) -> Option<Lsa> {
+        let (
+            Body::External {
+                prefix: p_a,
+                metric: m_a,
+                metric_type: mt_a,
+                forwarding: f_a,
+                tag: t_a,
+                p_bit: pr_a,
+            },
+            Body::External {
+                prefix: p_b,
+                metric: m_b,
+                metric_type: mt_b,
+                forwarding: f_b,
+                tag: t_b,
+                p_bit: pr_b,
+            },
+        ) = (&self.body, &incomplete.body)
+        else {
+            return None;
+        };
+        if self.generated
+            || incomplete.generated
+            || self.expired()
+            || incomplete.expired()
+            || self.recency(incomplete) != Some(Ordering::Equal)
+            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
+        {
+            return None;
+        }
+        let has_mt_a = matches!(mt_a, Some(1 | 2));
+        let has_mt_b = matches!(mt_b, Some(1 | 2));
+        if has_mt_a && has_mt_b && mt_a != mt_b {
+            return None;
+        }
+        if t_a.is_some() && t_b.is_some() && t_a != t_b {
+            return None;
+        }
+        let adds_mt = !has_mt_b && has_mt_a;
+        let adds_tag = t_b.is_none() && t_a.is_some();
+        if !adds_mt && !adds_tag {
+            return None;
+        }
+        let mut completed = self.clone();
+        if let Body::External {
+            metric_type, tag, ..
+        } = &mut completed.body
+        {
+            if !has_mt_a && has_mt_b {
+                *metric_type = *mt_b;
+            }
+            if t_a.is_none() && t_b.is_some() {
+                *tag = *t_b;
+            }
+        }
+        Some(completed)
+    }
+
     fn same_effect(&self, other: &Lsa) -> bool {
         (self.expired() && other.expired())
             || (self.expired() == other.expired()
@@ -575,12 +681,18 @@ impl Database {
             // header. A later instance may be older than that header by
             // more than MaxAgeDiff even when it ties the complete copy.
             candidates.sort_by(|a, b| {
-                let incomplete = |l: &Lsa| {
-                    matches!(l.body, Body::External { metric_type, .. }
-                        if !matches!(metric_type, Some(1 | 2)))
+                let missing = |l: &Lsa| -> u8 {
+                    match l.body {
+                        Body::External {
+                            metric_type, tag, ..
+                        } => {
+                            u8::from(!matches!(metric_type, Some(1 | 2))) + u8::from(tag.is_none())
+                        }
+                        _ => 0,
+                    }
                 };
-                incomplete(a)
-                    .cmp(&incomplete(b))
+                missing(a)
+                    .cmp(&missing(b))
                     .then_with(|| a.span.cmp(&b.span))
             });
             lsa = candidates.remove(0);
@@ -611,14 +723,14 @@ impl Database {
         self.lsas.insert(key, lsa);
     }
 
-    /// The incomplete reports whose external metric type this instance
-    /// settles. Include their evidence in the route and guard comparison.
+    /// The incomplete reports whose external fields this instance settles.
+    /// Include their evidence in the route and guard comparison.
     pub fn companion_spans<'a>(&'a self, lsa: &'a Lsa) -> impl Iterator<Item = SourceSpan> + 'a {
         self.alternatives
             .get(&lsa.key())
             .into_iter()
             .flatten()
-            .filter(move |other| lsa.supplies_metric_type(other))
+            .filter(move |other| lsa.supplies_external(other))
             .map(|other| other.span.clone())
     }
 
@@ -631,7 +743,7 @@ impl Database {
                 if !choices.iter().any(|c| c.same_effect(l))
                     && !std::iter::once(first)
                         .chain(others)
-                        .any(|c| c.supplies_metric_type(l))
+                        .any(|c| c.supplies_external(l))
                 {
                     choices.push(l);
                 }

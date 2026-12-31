@@ -54,7 +54,6 @@ struct Shape {
     network: Option<Ipv6Addr>,
     length: Option<u8>,
     forwarding: Option<IpAddr>,
-    tag: Option<u32>,
     propagate: bool,
 }
 
@@ -82,6 +81,7 @@ pub(super) struct Instance {
     checksum: Option<u32>,
     metric: Option<u32>,
     types: u8,
+    tag: Option<u32>,
     shape: Shape,
 }
 
@@ -148,7 +148,7 @@ impl Instance {
         ])
         .as_deref()
         .and_then(address);
-        row.shape.tag = first(&[
+        row.tag = first(&[
             "externalRouteTag",
             "routeTag",
             "tag",
@@ -216,7 +216,7 @@ impl Instance {
             .strip_prefix("External Route Tag:")
             .or_else(|| line.strip_prefix("Route Tag:"))
         {
-            self.shape.tag = number(v, false);
+            self.tag = number(v, false);
         } else if let Some(v) = line.strip_prefix("Metric Type:") {
             self.metric_type(v);
         } else if let Some((_, v)) = line.split_once("Metric:") {
@@ -432,12 +432,25 @@ struct CopyAge<'a> {
     reporter: Option<u32>,
     held: u32,
     observed: u32,
+    types: u8,
+    tag: Option<u32>,
+}
+
+impl CopyAge<'_> {
+    fn supplies(&self, receiver: &Self) -> bool {
+        let mt_ok = receiver.types == 0 || self.types == 0 || self.types == receiver.types;
+        let tag_ok = receiver.tag.is_none() || self.tag.is_none() || self.tag == receiver.tag;
+        if !mt_ok || !tag_ok {
+            return false;
+        }
+        (receiver.types == 0 && matches!(self.types, 1 | 2))
+            || (receiver.tag.is_none() && self.tag.is_some())
+    }
 }
 
 #[derive(Default)]
 struct Copies<'a> {
-    complete: Vec<CopyAge<'a>>,
-    incomplete: Vec<CopyAge<'a>>,
+    rows: Vec<CopyAge<'a>>,
 }
 
 impl Observations {
@@ -498,7 +511,7 @@ impl Observations {
             .copies
             .iter()
             .flatten()
-            .any(|instance| instance.types == 0)
+            .any(|instance| instance.types == 0 || instance.tag.is_none())
         {
             self.incomplete.insert(section.name.clone());
         }
@@ -656,11 +669,11 @@ impl Observations {
                     reporter: instance.reporter,
                     held,
                     observed,
+                    types: instance.types,
+                    tag: instance.tag,
                 };
-                match instance.types {
-                    0 => group.incomplete.push(row),
-                    1 | 2 => group.complete.push(row),
-                    _ => {}
+                if matches!(instance.types, 0 | 1 | 2) {
+                    group.rows.push(row);
                 }
             }
         }
@@ -672,8 +685,11 @@ impl Observations {
         loop {
             let before = changed.len();
             for group in groups.values() {
-                for a in &group.incomplete {
-                    for b in &group.complete {
+                for a in &group.rows {
+                    for b in &group.rows {
+                        if a.source.0 == b.source.0 || !b.supplies(a) {
+                            continue;
+                        }
                         let selected = |row: &CopyAge<'_>| {
                             if changed.contains(row.source) {
                                 row.observed
@@ -681,9 +697,8 @@ impl Observations {
                                 row.held
                             }
                         };
-                        if a.source.0 == b.source.0
-                            || (a.observed.abs_diff(b.observed) <= 900)
-                                == (selected(a).abs_diff(selected(b)) <= 900)
+                        if (a.observed.abs_diff(b.observed) <= 900)
+                            == (selected(a).abs_diff(selected(b)) <= 900)
                         {
                             continue;
                         }
@@ -816,6 +831,178 @@ Metric: 20
                     .into_iter()
                     .collect::<BTreeSet<_>>(),
                 "{vrf} {sum} {age} {state} {far} /{mask}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_external_tag_promotes_only_across_the_max_age_diff_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Keys::new([3; 32], [4; 32])).unwrap();
+        let answer = |body: Value| json!({ "default": { "answer": body } }).to_string();
+        let blob = |text: String| store.put_blob(text.as_bytes()).unwrap();
+        let key = |dev: &str, name: &str| (dev.to_owned(), name.to_owned());
+        let name = "ospf_lsdb_external";
+
+        let ios_body = |mt: &str, tag_line: &str, age: u32| {
+            format!(
+                "OSPF Router with ID (198.51.100.1) (Process ID 10)
+Type-5 AS External Link States
+LS age: {age}
+Link State ID: 203.0.113.64
+Advertising Router: 198.51.100.2
+LS Seq Number: 80000001
+Checksum: 0x1A2B
+Network Mask: /26
+Metric Type: {mt}
+Metric: 20
+{tag_line}"
+            )
+        };
+        let frr_body = |mt: &str, tag: Option<u32>, age: u32| {
+            let mut row = json!({
+                "advertisedRouter": "198.51.100.2",
+                "lsId": "203.0.113.64",
+                "networkMask": 26,
+                "metric": 20,
+                "metricType": mt,
+                "lsaAge": age,
+                "lsaSeqNumber": "80000001",
+                "checksum": "1a2b",
+            });
+            if let Some(t) = tag {
+                row["externalRouteTag"] = json!(t);
+            }
+            answer(json!({"asExternalLinkStates": [row]}))
+        };
+
+        for (ios_mt, ios_tag, ios_held, ios_obs, frr_mt, frr_tag, frr_held, frr_obs, expected) in [
+            // Known E2 + missing tag on IOS, E2 + tag 42 on FRR:
+            // 899 and 900 stay suppressed; 901 promotes FRR; restoring 1001->1000 promotes FRR.
+            ("2", "", 100, 100, "E2", Some(42), 100, 999, vec![]),
+            ("2", "", 100, 100, "E2", Some(42), 100, 1000, vec![]),
+            ("2", "", 100, 100, "E2", Some(42), 100, 1001, vec!["frr"]),
+            ("2", "", 100, 100, "E2", Some(42), 1001, 1000, vec!["frr"]),
+            // Reverse direction: IOS ages from 100 to 1001 while FRR stays at 100.
+            ("2", "", 100, 1001, "E2", Some(42), 100, 100, vec!["ios"]),
+            // Missing both E-bit and tag on IOS, complete on FRR.
+            (
+                "unread",
+                "",
+                100,
+                100,
+                "E1",
+                Some(42),
+                100,
+                1001,
+                vec!["frr"],
+            ),
+            // Conflicting metric type (E1 vs E2) never couples.
+            ("1", "", 100, 100, "E2", Some(42), 100, 1001, vec![]),
+            // Conflicting tags (7 vs 42) never couple.
+            (
+                "2",
+                "External Route Tag: 7\n",
+                100,
+                100,
+                "E2",
+                Some(42),
+                100,
+                1001,
+                vec![],
+            ),
+            // Both complete with matching E2 and tag 42: age-only churn stays suppressed.
+            (
+                "2",
+                "External Route Tag: 42\n",
+                100,
+                100,
+                "E2",
+                Some(42),
+                100,
+                1001,
+                vec![],
+            ),
+        ] {
+            let mut view = Observations::default();
+            view.fresh.insert(
+                key("ios", "ospf_interfaces"),
+                (
+                    Format::Text,
+                    blob("GigabitEthernet1 is up, line protocol is up\n  Internet Address 192.0.2.1/30, Area 0\n".into()),
+                ),
+            );
+            view.fresh.insert(
+                key("ios", "ospf_neighbors"),
+                (
+                    Format::Text,
+                    blob("198.51.100.2 0 FULL/- 00:00:30 192.0.2.2 GigabitEthernet1\n".into()),
+                ),
+            );
+            let ios_prev = blob(ios_body(ios_mt, ios_tag, ios_held));
+            view.fresh
+                .insert(key("ios", name), (Format::Text, ios_prev));
+            let frr_prev = blob(frr_body(frr_mt, frr_tag, frr_held));
+            view.fresh
+                .insert(key("frr", name), (Format::Json, frr_prev));
+            view.fresh.insert(
+                key("frr", "ospf"),
+                (
+                    Format::Json,
+                    blob(answer(json!({"routerId": "198.51.100.2"}))),
+                ),
+            );
+            view.fresh.insert(
+                key("frr", "ospf_neighbors"),
+                (
+                    Format::Json,
+                    blob(answer(json!({"neighbors":{"198.51.100.1":[{
+                        "nbrState":"Full", "address":"192.0.2.1", "ifaceName":"eth0"
+                    }]}}))),
+                ),
+            );
+            view.fresh.insert(
+                key("frr", "ospf_interfaces"),
+                (
+                    Format::Json,
+                    blob(answer(
+                        json!({"interfaces": {"eth0":{"area":"0.0.0.0", "ipAddress":"192.0.2.2"}}}),
+                    )),
+                ),
+            );
+            if ios_held != ios_obs {
+                let sec = SectionEntry {
+                    name: name.into(),
+                    command: "show ip ospf database external".into(),
+                    format: Format::Text,
+                    class: Class::Observation,
+                    status: SectionStatus::Fresh,
+                    change_hash: None,
+                    blob: Some(ios_prev),
+                    collected_at: Some(1),
+                };
+                view.defer("ios", &sec, ios_body(ios_mt, ios_tag, ios_obs).as_bytes())
+                    .unwrap();
+            }
+            if frr_held != frr_obs {
+                let sec = SectionEntry {
+                    name: name.into(),
+                    command: super::super::frr_v2_command(name, "default").unwrap(),
+                    format: Format::Json,
+                    class: Class::Observation,
+                    status: SectionStatus::Fresh,
+                    change_hash: None,
+                    blob: Some(frr_prev),
+                    collected_at: Some(1),
+                };
+                view.defer("frr", &sec, frr_body(frr_mt, frr_tag, frr_obs).as_bytes())
+                    .unwrap();
+            }
+            let actual = view.changed(&store).unwrap();
+            let want: BTreeSet<_> = expected.into_iter().map(|d| key(d, name)).collect();
+            assert_eq!(
+                actual, want,
+                "ios={ios_mt}/{ios_tag:?}({ios_held}->{ios_obs}) frr={frr_mt}/{frr_tag:?}({frr_held}->{frr_obs})"
             );
         }
     }
