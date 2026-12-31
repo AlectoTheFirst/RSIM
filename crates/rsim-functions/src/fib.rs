@@ -69,6 +69,8 @@ pub struct Fib {
     entries: Vec<Entry>,
     groups: Vec<NextHopGroup>,
     group_ids: BTreeMap<NextHopGroup, u32>,
+    /// A replacement may have retired an interned group or file.
+    replaced: bool,
     files: Vec<Arc<str>>,
     file_ids: BTreeMap<Arc<str>, u32>,
     extra_spans: BTreeMap<u32, Vec<SourceSpan>>,
@@ -116,6 +118,7 @@ impl PartialEq for Fib {
             entries,
             groups,
             group_ids,
+            replaced: _,
             files,
             file_ids,
             extra_spans,
@@ -143,6 +146,7 @@ impl Clone for Fib {
             entries: self.entries.clone(),
             groups: self.groups.clone(),
             group_ids: self.group_ids.clone(),
+            replaced: self.replaced,
             files: self.files.clone(),
             file_ids: self.file_ids.clone(),
             extra_spans: self.extra_spans.clone(),
@@ -186,6 +190,51 @@ pub struct GroupRoutes<'a> {
     /// The provenance of the routes of the sample.
     pub spans: Vec<SourceSpan>,
     pub packets: PacketSet,
+}
+
+/// Remove unused interned values and rewrite their references. Retain
+/// the first-use order of the surviving values and the original entries
+/// and trie order. An absent span never references a file.
+fn retain_used<T: Ord>(
+    entries: &mut [Entry],
+    field: fn(&mut Entry) -> &mut u32,
+    values: &mut Vec<T>,
+    ids: &mut BTreeMap<T, u32>,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let mut remap = vec![NONE; values.len()];
+    for entry in &mut *entries {
+        let id = *field(entry);
+        if id != NONE {
+            remap[id as usize] = 0;
+        }
+    }
+    let mut next = 0;
+    let mut used = remap.iter_mut();
+    values.retain(|_| {
+        let id = used.next().expect("one slot per interned value");
+        if *id == NONE {
+            return false;
+        }
+        *id = next;
+        next += 1;
+        true
+    });
+    if values.len() == remap.len() {
+        return;
+    }
+    ids.retain(|_, id| {
+        *id = remap[*id as usize];
+        *id != NONE
+    });
+    for entry in entries {
+        let id = field(entry);
+        if *id != NONE {
+            *id = remap[*id as usize];
+        }
+    }
 }
 
 impl Fib {
@@ -249,7 +298,15 @@ impl Fib {
         };
         let id = match self.trie.index_of(&prefix) {
             Some(i) => {
-                self.entries[i] = entry;
+                let old = std::mem::replace(&mut self.entries[i], entry);
+                self.replaced |= old.group != group || old.span.file != span.file;
+                // At least half the slots are unused at this threshold.
+                // A scan is amortised over at least one table's worth of
+                // distinct replacements. Append-only builds never scan.
+                let threshold = self.entries.len().saturating_mul(2);
+                if self.groups.len() >= threshold || self.files.len() >= threshold {
+                    self.compact_interns();
+                }
                 i as u32
             }
             None => {
@@ -376,6 +433,9 @@ impl Fib {
 
     /// The next-hop groups referenced by at least one current route entry.
     pub fn active_groups(&self) -> Vec<&NextHopGroup> {
+        if !self.replaced {
+            return self.groups.iter().collect();
+        }
         let mut used = vec![false; self.groups.len()];
         for e in &self.entries {
             used[e.group as usize] = true;
@@ -537,8 +597,30 @@ impl Fib {
                 .sum::<usize>()
     }
 
-    /// Frees the room of the vectors of the table beyond their length.
+    fn compact_interns(&mut self) {
+        if !std::mem::take(&mut self.replaced) {
+            return;
+        }
+        // The summary records interned group numbers.
+        self.summary = OnceLock::new();
+        retain_used(
+            &mut self.entries,
+            |e| &mut e.group,
+            &mut self.groups,
+            &mut self.group_ids,
+        );
+        retain_used(
+            &mut self.entries,
+            |e| &mut e.span.file,
+            &mut self.files,
+            &mut self.file_ids,
+        );
+    }
+
+    /// Retire obsolete groups and files at the builder boundary, then
+    /// free vector capacity beyond the length of the live data.
     pub fn shrink_to_fit(&mut self) {
+        self.compact_interns();
         self.trie.shrink_to_fit();
         self.entries.shrink_to_fit();
         self.groups.shrink_to_fit();
@@ -885,6 +967,74 @@ mod tests {
             }],
             vec![SourceSpan::line("r1/routes", 1)],
         )
+    }
+
+    #[test]
+    fn repeated_replacement_bounds_groups_and_keeps_only_live_files() {
+        let prefix: Prefix = "203.0.113.0/24".parse().unwrap();
+        let mut table = Fib::new();
+        let version = |i: u32| {
+            let mut r = route(&format!("port-{i}"));
+            r.spans = vec![SourceSpan::line(format!("routes-{i}"), i + 1)];
+            r
+        };
+        for i in 0..128 {
+            table.insert(prefix, version(i));
+            assert_eq!(table.get(&prefix), Some(version(i)));
+            assert_eq!(table.groups().len(), 1);
+            assert_eq!(table.files.len(), 1);
+        }
+        let mut reference: Fib = [(prefix, version(127))].into_iter().collect();
+        reference.shrink_to_fit();
+        table.shrink_to_fit();
+        assert_eq!(table, reference);
+        assert_eq!(table.heap_bytes(), reference.heap_bytes());
+        assert_eq!(table.spare_capacity(), 0);
+    }
+
+    #[test]
+    fn compacting_preserves_shared_groups_guard_flags_and_span_order() {
+        let a: Prefix = "10.0.0.0/25".parse().unwrap();
+        let b: Prefix = "10.0.0.128/25".parse().unwrap();
+        let c: Prefix = "2001:db8::/32".parse().unwrap();
+        let mut fib = Fib::new();
+        let mut old = route("gone");
+        old.spans[0] = SourceSpan::line("stale", 99);
+        fib.insert(a, old);
+        fib.insert(b, route("shared"));
+        let mut learned = route("shared");
+        learned.kind = RouteKind::Learned(RouteProtocol::Ospf);
+        learned.spans.push(SourceSpan::new("evidence", 2, 4));
+        fib.insert(c, learned.clone());
+        fib.set_guard(&a, RibGuardFlag::DiffersFromCollected);
+        fib.set_guard(&b, RibGuardFlag::MatchesCollected);
+        fib.set_guard(&c, RibGuardFlag::DiffersFromCollected);
+        fib.insert(a, route("new"));
+        let before = fib.clone();
+        let _ = fib.summary();
+        assert!(fib.summary.get().is_some());
+        fib.shrink_to_fit();
+        assert!(fib.same_routes(&before));
+        assert_eq!(fib.groups().len(), 2);
+        assert_eq!(fib.group_ids.len(), 2);
+        assert_eq!(fib.file_ids.len(), 1);
+        assert_eq!(fib.get(&c), Some(learned));
+        assert_eq!(fib.guard(&a), Some(RibGuardFlag::NotChecked));
+        assert_eq!(fib.guard(&b), Some(RibGuardFlag::MatchesCollected));
+        assert_eq!(fib.guard(&c), Some(RibGuardFlag::DiffersFromCollected));
+        let interfaces: Vec<_> = fib
+            .groups()
+            .iter()
+            .map(|g| g.next_hops[0].interface.as_str())
+            .collect();
+        assert_eq!(interfaces, ["shared", "new"]);
+        assert_eq!(fib.split(&set("10.0.0.0/24"), 5).0.len(), 2);
+        fib.insert(a, route("shared"));
+        fib.shrink_to_fit();
+        assert_eq!(fib.groups().len(), 1);
+        assert_eq!(fib.get(&a), Some(route("shared")));
+        fib.insert(a, route("new"));
+        assert!(fib.same_routes(&before));
     }
 
     #[test]

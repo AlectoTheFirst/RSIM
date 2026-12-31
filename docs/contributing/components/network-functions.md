@@ -35,6 +35,8 @@ The [executor](../../../crates/rsim-engine/src/exec.rs) checks branch structure,
 
 Group longest matches in the [FIB](../../../crates/rsim-functions/src/fib.rs) by forwarding result. Keep the trie entry index aligned with the route index. Static and learned routes can share a group. Keep the protocol and spans per prefix. Include discard alternatives, unknown causes and selection assumptions in the group identity. A group with multiple alternatives uses `Candidate` when the route has a selection assumption and `Choice` otherwise.
 
+On route replacement, the FIB bounds interned group and file slots at twice the entry count. `Fib::shrink_to_fit` removes remaining obsolete slots at the end of assembly. Keep first-use order among the surviving groups and rebuild summaries that contain old group numbers. Check protocol, guard and source spans on each route that shares a group.
+
 The trace samples up to five routes per group. Calculate the [comparison flag](route-comparison.md#forwarding-flags) over every selected longest match. Ignore shadowed routes and untouched siblings. Any difference gives `DiffersFromCollected`. All selected routes must match for `MatchesCollected`. Otherwise use `NotChecked`.
 
 A prefix present only in the computed table sets `DiffersFromCollected` where it would win, even on a collected miss. Keep the collected forwarding result. A more specific collected route retains its flag. Include computed-only prefixes and multicast coverage in both FIB equality and `Fib::same_routes`. The latter compares routes and guards independently of insertion order.
