@@ -341,6 +341,7 @@ pub struct ExitEvidence(Proof);
 enum Proof {
     Ospf(OspfExits),
     Bgp(withdrawal::Exit),
+    Outside(withdrawal::Outside),
 }
 
 impl ExitEvidence {
@@ -1440,6 +1441,34 @@ fn forward_with_attributes(
                     .is_some_and(|(code, _)| code.is_routing_failure()) =>
             {
                 Some((with_layers(route, spans), RibGuardFlag::NotChecked))
+            }
+            (Some(Class::NotComputed(_)), Some(c))
+                if c.kind == BGP
+                    && down.is_empty()
+                    && known(col)
+                    && view(base.collected.get(&p).as_ref()) == view(col)
+                    && !c.next_hops().is_empty()
+                    && gateways_connected(c, &now)
+                    && let Some((Proof::Outside(exit), _)) = proof
+                    && rows.get(&p).is_some_and(|row| exit.independent(row))
+                    && unchanged =>
+            {
+                Some(kept(c, flag, down, spans))
+            }
+            (Some(Class::NotComputed(_)), Some(c))
+                if down.is_empty()
+                    && !base.backups.contains_key(&p)
+                    && !b
+                        .and_then(Route::unknown_code)
+                        .is_some_and(|(code, _)| code.is_routing_failure())
+                    && let Some((Proof::Outside(exit), _)) = proof
+                    && let Some(predicted) = s
+                    && gateways_connected(predicted, &now)
+                    && let Some(route) = rows
+                        .get(&p)
+                        .and_then(|row| exit.replacement(row, c, predicted)) =>
+            {
+                Some((with_layers(&route, spans), RibGuardFlag::NotChecked))
             }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),

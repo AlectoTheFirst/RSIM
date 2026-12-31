@@ -257,3 +257,121 @@ impl Exit {
         Some(kept)
     }
 }
+
+/// Only outside peers supply routes to this process. No session, aggregate,
+/// leak or recursive peer path can carry the change to another prefix.
+#[derive(Clone, Debug)]
+pub(super) struct Outside {
+    vrf: String,
+    prefix: Prefix,
+    removed: IpAddr,
+    replacement: Option<Arc<BgpPath>>,
+}
+
+pub(crate) fn external(
+    before: &BgpBuild,
+    after: &BgpBuild,
+    devices: &mut BTreeMap<String, DeviceScenario>,
+    edit: &super::ExternalRoute,
+) {
+    if !matches!(edit.change, super::RouteChange::Withdraw) || !after.refused.is_empty() {
+        return;
+    }
+    let cut = SessionEnd {
+        device: edit.device.clone(),
+        vrf: edit.vrf.clone(),
+        neighbor: edit.neighbor,
+    };
+    let (Some(old), Some(new)) = (process(before, &cut), process(after, &cut)) else {
+        return;
+    };
+    let key = RouteKey::unicast(edit.prefix);
+    if old != new
+        || !no_origins(new)
+        || new.neighbors.values().any(|n| {
+            new.session_kind(n) != SessionKind::Ebgp
+                || n.ebgp_multihop.is_some()
+                || !matches!(n.subnet, PeerSubnet::Connected(_))
+                || n.connected_check_unknown
+                || edit.prefix.contains(n.address)
+        })
+    {
+        return;
+    }
+    for build in [before, after] {
+        let local = |end: &SessionEnd| end.device == cut.device && end.vrf == cut.vrf;
+        if build
+            .input
+            .sessions
+            .iter()
+            .any(|s| local(&s.a) || local(&s.b))
+            || !matches!(build.result.as_deref(), Some(Ok(_)))
+            || build.input.seeds.iter().any(|s| {
+                s.device == cut.device && s.vrf == cut.vrf && s.path.next_hop != Some(s.neighbor)
+            })
+        {
+            return;
+        }
+    }
+    // Require both an independently marked best peer and the complete
+    // installed hop set. Neither alone identifies the withdrawn winner.
+    let winner = before.input.observed.iter().any(|o| {
+        o.device == cut.device
+            && o.vrf == cut.vrf
+            && o.key == key
+            && o.peers.len() == 1
+            && o.peers.contains(&edit.neighbor)
+            && o.next_hops.len() == 1
+            && o.next_hops.contains(&edit.neighbor)
+    });
+    if let Some(device) = devices.get_mut(&edit.device) {
+        let replacement = selected(after, new, key).filter(|path| {
+            winner
+                && path.peer.kind == SessionKind::Ebgp
+                && path.peer.address.is_some()
+                && path.peer.address != Some(edit.neighbor)
+                && path.next_hop == path.peer.address
+        });
+        device.exits = Some(Arc::new(ExitEvidence(Proof::Outside(Outside {
+            vrf: edit.vrf.clone(),
+            prefix: edit.prefix,
+            removed: edit.neighbor,
+            replacement,
+        }))));
+    }
+}
+
+impl Outside {
+    /// An unread ranking attribute can prevent reproducing the old
+    /// competition even when the new winner no longer depends on it.
+    pub(super) fn replacement(&self, row: &Row, old: &Route, new: &Route) -> Option<Route> {
+        let path = self.replacement.as_ref()?;
+        let ([prior], [next]) = (old.next_hops(), new.next_hops()) else {
+            return None;
+        };
+        if row.vrf != self.vrf
+            || row.prefix != self.prefix
+            || prior.gateway != Some(self.removed)
+            || next.gateway != path.next_hop
+            || [old, new].iter().any(|r| {
+                r.kind != RouteKind::Learned(RouteProtocol::Bgp)
+                    || r.selection().is_some()
+                    || r.has_discard()
+                    || r.unknown_reason().is_some()
+            })
+        {
+            return None;
+        }
+        let mut route = new.clone();
+        for span in row.spans.iter().chain(&old.spans).chain(&path.spans) {
+            if !route.spans.contains(span) {
+                route.spans.push(span.clone());
+            }
+        }
+        Some(route)
+    }
+
+    pub(super) fn independent(&self, row: &Row) -> bool {
+        row.vrf == self.vrf && row.prefix != self.prefix
+    }
+}

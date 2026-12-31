@@ -5548,6 +5548,13 @@ fn assemble_pass<'a>(
     {
         crate::scenario::withdrawal::check(before, after, &mut sc.devices, edit);
     }
+    if let Plan::Scenario(sc) = &mut plan
+        && sc.spans.len() == 1
+        && let [edit] = sc.routes.as_slice()
+        && let (Some(before), Some(after)) = (sc.base_bgp.as_deref(), bgp_build.as_ref())
+    {
+        crate::scenario::withdrawal::external(before, after, &mut sc.devices, &edit.route);
+    }
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
         missing.extend(b.refused.iter().map(|(n, text)| (Some(*n), text.clone())));
