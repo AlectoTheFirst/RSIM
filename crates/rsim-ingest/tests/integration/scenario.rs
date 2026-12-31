@@ -1444,6 +1444,8 @@ fn an_ospf_adjacency_on_a_port_with_no_link_in_the_link_join_is_no_gap() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lsdb {
     Same,
+    /// The observed tag on the AS-external default originated by r3.
+    DefaultTag(Option<u32>),
     /// The router LSA of r3 has the metric 20 on its link to r1.
     Differ,
     /// The databases have a router LSA of a router with no device.
@@ -1475,6 +1477,15 @@ fn collected_ospf(n: usize, lsdb: Lsdb) -> DeviceOspf {
     let mut lsas = triangle::lsdb();
     match lsdb {
         Lsdb::Same => {}
+        Lsdb::DefaultTag(observed) => {
+            for lsa in &mut lsas {
+                if let triangle::Lsa::External { prefix, tag, .. } = lsa
+                    && prefix == "0.0.0.0/0"
+                {
+                    *tag = observed;
+                }
+            }
+        }
         Lsdb::Differ => {
             for l in &mut lsas {
                 if let triangle::Lsa::Router { adv, links } = l
@@ -1537,6 +1548,7 @@ fn collected_ospf(n: usize, lsdb: Lsdb) -> DeviceOspf {
                 adv,
                 metric,
                 metric_type,
+                tag,
             } => {
                 let prefix: Prefix = prefix.parse().unwrap();
                 (
@@ -1549,7 +1561,7 @@ fn collected_ospf(n: usize, lsdb: Lsdb) -> DeviceOspf {
                         metric,
                         metric_type: Some(metric_type),
                         forwarding: None,
-                        tag: None,
+                        tag,
                         p_bit: false,
                     },
                 )
@@ -1635,6 +1647,90 @@ fn a_collected_ospf_database_that_matches_keeps_the_computed_paths_of_a_link_dow
         assert_eq!(after, verdict);
         assert_eq!(last_reason(&a), LAN_EGRESS, "{layer}: {:#?}", text(&a));
         assert!(names_layer(&a, &format!("layer 1: {layer}")));
+    }
+}
+
+#[test]
+fn an_unread_or_different_external_tag_preserves_the_path_to_the_default_originator() {
+    use rsim_guard::ospf::Category;
+
+    let down = [Layer::parse("link-down r1:Ethernet1/2").unwrap()];
+    let packet = Header::request(ip("203.0.113.10"), ip("198.18.0.1"), PROTO_TCP)
+        .with_tcp_flags(2)
+        .with_src_port(40000)
+        .with_dst_port(22);
+    for (lsdb, category, tag) in [
+        (Lsdb::Same, Category::Match, "0"),
+        (Lsdb::DefaultTag(None), Category::NotComputed, "unavailable"),
+        (Lsdb::DefaultTag(Some(7)), Category::Differ, "7"),
+        (Lsdb::DefaultTag(Some(0)), Category::Match, "0"),
+    ] {
+        let inputs = ospf_inputs(true, lsdb, &[1, 2, 3]);
+        let base = assemble(inputs.clone());
+        for device in ["r1", "r2", "r3"] {
+            let rows = &base.ospf_guard[device];
+            assert_eq!(rows.len(), 5);
+            let row = rows
+                .iter()
+                .find(|r| r.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(row.key, "0.0.0.0/0 from 192.0.2.3");
+            assert_eq!(row.category, category);
+            assert!(!row.affects_spf());
+            assert_eq!(
+                row.built.as_deref(),
+                Some("metric 1; metric_type 2; forwarding none; tag 0")
+            );
+            assert_eq!(
+                row.collected,
+                Some(format!(
+                    "metric 1; metric_type 2; forwarding none; tag {tag}"
+                ))
+            );
+            assert!(!row.built_spans.is_empty());
+            assert_eq!(
+                row.collected_spans,
+                [SourceSpan::line(format!("{device}/ospf"), 104)]
+            );
+            if category == Category::Match {
+                assert!(row.fields.is_empty());
+            } else {
+                assert_eq!(row.fields, ["tag"]);
+            }
+            assert_eq!(
+                row.reason.as_deref(),
+                (category == Category::NotComputed).then_some("unavailable LSA fields tag")
+            );
+            assert!(
+                rows.iter()
+                    .filter(|r| r.lsa_type != LsaType::External)
+                    .all(|r| r.category == Category::Match)
+            );
+        }
+
+        // The ASBR originates the default unconditionally. It has no exit of its own.
+        for (t, expected) in [
+            (twin(base), vec!["r1", "r3"]),
+            (ospf_scenario(inputs, &down), vec!["r1", "r2", "r3"]),
+        ] {
+            let query = Query::path(&t, &packet).with_ingress("r1", "Ethernet1/3");
+            let a = Executor::new(&t).run(&query).unwrap();
+            let (devices, verdict) = path(&a);
+            assert_eq!(devices, expected, "{lsdb:?} {:#?}", text(&a));
+            assert_eq!(verdict, VerdictKind::Drop);
+            assert_eq!(
+                a.branches()
+                    .next()
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .reason
+                    .code,
+                rsim_core::ReasonCode::NoRoute
+            );
+            assert!(a.replies.is_empty());
+        }
     }
 }
 
@@ -1878,6 +1974,27 @@ fn lag_inputs(members: &[usize]) -> Vec<Input> {
     inputs_of(devices)
 }
 
+// A configured bundle with two cables does not say which member was
+// forwarding. Hold the physical pairing fixed when varying eligibility.
+fn observed_pair(survivor: char) -> Vec<Input> {
+    let mut inputs = lag_inputs(&[1, 4]);
+    for input in inputs.iter_mut().take(2) {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        let report = format!(
+            "Group Port-       Type     Protocol  Member Ports\n      Channel\n\
+             --------------------------------------------------------------------------------\n\
+             1     Po1(RU)     Eth      NONE      Eth1/1({survivor})    Eth1/4(P)\n"
+        );
+        sections.insert(
+            "bundle_members".into(),
+            (report.into_bytes(), format!("{name}/bundle_members")),
+        );
+    }
+    inputs
+}
+
 fn lag_scenario(members: &[usize], down: &str) -> Twin {
     twin(
         assemble_scenario(
@@ -1908,19 +2025,52 @@ fn a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_it
 
 #[test]
 fn a_link_down_on_one_of_2_members_of_a_port_channel_keeps_the_channel_up_with_default_min_links() {
-    let base = twin(assemble(lag_inputs(&[1, 4])));
-    let a = run(&base, "203.0.113.74");
-    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
-
-    let t = lag_scenario(&[1, 4], "r1:Ethernet1/4");
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
-    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+    for (flag, expected) in [
+        ('P', vec!["r1", "r2"]),
+        ('D', vec!["r1", "r3", "r2"]),
+        ('P', vec!["r1", "r2"]),
+    ] {
+        let inputs = observed_pair(flag);
+        // Ethernet1/4 is still active, so the base is identical in each run.
+        let base = twin(assemble(inputs.clone()));
+        let a = run(&base, "203.0.113.74");
+        assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+        for cut in ["r1:Ethernet1/4", "r2:Ethernet1/4"] {
+            let (after, reused) = delta::held_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers(&[cut]),
+            )
+            .unwrap();
+            assert!(reused.is_some());
+            let t = twin(after);
+            let host = run(&t, "203.0.113.74");
+            assert_eq!(path(&host).0, expected, "{:#?}", text(&host));
+            assert_eq!(last_reason(&host), LAN_EGRESS);
+            let local = run(&t, "203.0.113.65");
+            assert_eq!(path(&local).0, expected);
+            assert_eq!(path(&local).1, VerdictKind::Deliver);
+            let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.1");
+            assert_eq!(
+                path(&back).0,
+                expected.iter().rev().copied().collect::<Vec<_>>()
+            );
+            assert_eq!(path(&back).1, VerdictKind::Deliver);
+            assert_eq!(path(&run(&t, "203.0.113.129")).0, ["r1", "r3"]);
+        }
+    }
+    // Same cables and aggregate, but the operational read is missing.
+    // The .74 LAN has no final attachment and neither path proves delivery.
+    let omitted = lag_scenario(&[1, 4], "r1:Ethernet1/4");
+    let host = run(&omitted, "203.0.113.74");
+    assert_eq!(path(&host).1, VerdictKind::Unknown, "{:#?}", text(&host));
+    assert_eq!(path(&run(&omitted, "203.0.113.129")).0, ["r1", "r3"]);
 }
 
 #[test]
 fn one_member_loss_invalidates_a_bandwidth_based_ospf_cost() {
-    let mut inputs = lag_inputs(&[1, 4]);
+    let mut inputs = observed_pair('P');
     for input in inputs.iter_mut().take(2) {
         let Input::Nxos {
             name,
@@ -2000,7 +2150,7 @@ fn a_reduced_channel_cannot_beat_a_shorter_ospf_path_for_any_positive_cost() {
         assert_eq!(path(&back).1, VerdictKind::Deliver, "{:?}", text(&back));
     };
     for explicit in [false, true] {
-        let mut inputs = lag_inputs(&[1, 4]);
+        let mut inputs = observed_pair('P');
         for input in inputs.iter_mut().take(2) {
             let Input::Nxos {
                 name,
