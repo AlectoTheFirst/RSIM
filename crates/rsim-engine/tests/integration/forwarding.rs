@@ -1179,7 +1179,28 @@ mod dag {
                     let reply = a.reply_of(i).unwrap();
                     let back = reply.branches().next().unwrap();
                     assert_eq!(back.packets.copy_to(&arena), leaf.packets.reply());
-                    assert_eq!(back.state.copy_to(&arena), leaf.state);
+                    // The return inherits all request slots with their original
+                    // keys. A later split on a reply must select the matching
+                    // request port, even when both came through the same edge.
+                    let saved = back.state.copy_to(&arena);
+                    let mut expected = leaf.state.clone();
+                    expected.start_reply();
+                    assert_eq!(saved, expected);
+                    let device = DeviceId::new("r1");
+                    assert_eq!(saved.sessions(&device), leaf.state.sessions(&device));
+                    if bind && i == 2 {
+                        assert_eq!(saved.session_count(), 1);
+                        for port in [40000, 40001] {
+                            let request = one(port);
+                            let subset = saved.for_branch(&request.reply());
+                            let session = subset.session(&device, 0).unwrap();
+                            let (entry, commit) = request.session_binding(&request);
+                            assert_eq!(session.entry_flow, entry);
+                            assert_eq!(session.commit_flow, commit);
+                        }
+                    } else {
+                        assert_eq!(saved.session_count(), 0);
+                    }
                     let assumption = back.steps[0].assumption.as_ref().unwrap();
                     assert!(assumption.contains("server sends the reply to r1 on out"));
                     assert!(assumption.contains("the return link is up"));
