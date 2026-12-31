@@ -141,7 +141,7 @@ const SPECS: &[Spec] = {
 /// The section of the session summary of each VRF of the BGP process. Each
 /// answer follows a line `VRF: <name>`, and a VRF whose command fails has
 /// the line `VRF: <name> failed`.
-pub const BGP_VRF_SESSIONS: &str = "bgp_vrf_sessions";
+pub const BGP_VRF_SESSIONS: &str = bgp::VRF_SESSIONS;
 
 /// The section of the neighbour detail of the VRFs.
 pub const BGP_VRF_NEIGHBORS: &str = "bgp_vrf_neighbors";
@@ -181,8 +181,8 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 }
 
 /// The numbers and the ages of a session summary: the table versions, the
-/// message counters, the queues, the prefix counts and the up and down
-/// times. The change hash covers addresses, AS numbers and state words.
+/// message counters, queues and up and down times. The classifier
+/// retains St/PfxRcd separately.
 const BGP_COUNTERS: &[&str] = volatile![
     "^VRF: *",
     "^BGP router identifier * local AS number *",

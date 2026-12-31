@@ -270,7 +270,7 @@ fn text(
 /// The section of the session summary of each VRF of the BGP process. Each
 /// answer follows a line `VRF: <name>`, and a VRF whose command fails has
 /// the line `VRF: <name> failed`.
-pub const BGP_VRF_SESSIONS: &str = "bgp_vrf_sessions";
+pub const BGP_VRF_SESSIONS: &str = bgp::VRF_SESSIONS;
 
 /// The command of the session summary of the global table.
 pub const BGP_SESSIONS_COMMAND: &str = "show ip bgp summary";
@@ -301,9 +301,8 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 }
 
 /// The numbers and the ages of a session summary: the memory, the table
-/// versions, the message counters, the queues, the prefix counts, the up
-/// and down times and the time of the most networks. The change hash covers
-/// the addresses, AS numbers and state words.
+/// versions, message counters, queues, up and down times and the time of
+/// the most networks. The classifier retains State/PfxRcd separately.
 const BGP_COUNTERS: &[&str] = &[
     "^VRF: *",
     "^BGP router identifier * local AS number *",

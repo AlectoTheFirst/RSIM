@@ -189,15 +189,17 @@ fn hash(vendor: Vendor, capture: CaptureBgp, section: &str, answer: &str) -> rsi
         }
     };
     let spec = specs.into_iter().find(|s| s.name == section).unwrap();
-    let keys = keys::keys();
-    rsim_store::change_hash_kept(
-        &keys,
-        spec.format,
-        answer.as_bytes(),
-        spec.volatile,
-        spec.keep,
-    )
-    .unwrap()
+    let input = Capture {
+        device: device(vendor, capture),
+        collected_at: T0,
+        sections: vec![RawSection {
+            spec,
+            result: Ok(answer.as_bytes().to_vec()),
+        }],
+    };
+    classify(&keys::keys(), &input, None, false, &|_| None).sections[0]
+        .change_hash
+        .unwrap()
 }
 
 /// Checks that each counter edit keeps the change hash and that each state
@@ -256,7 +258,7 @@ async fn vyos_stores_the_sessions_and_a_router_with_no_bgp_has_none() {
 }
 
 #[test]
-fn a_state_change_alters_the_hash_of_the_sessions_and_a_counter_change_does_not() {
+fn a_state_or_prefix_change_alters_the_sessions_but_messages_and_ages_do_not() {
     check_hash(
         Vendor::Vyos,
         bgp::SESSIONS,
@@ -271,10 +273,11 @@ fn a_state_change_alters_the_hash_of_the_sessions_and_a_counter_change_does_not(
                 "\"peerUptimeMsec\": 72062000",
                 "\"peerUptimeMsec\": 75662000",
             ),
-            ("\"pfxRcd\": 3", "\"pfxRcd\": 4"),
             ("\"tableVersion\": 12", "\"tableVersion\": 13"),
         ],
         &[
+            ("\"pfxRcd\": 3", "\"pfxRcd\": 0"),
+            ("\"pfxSnt\": 2", "\"pfxSnt\": 1"),
             ("\"state\": \"Established\"", "\"state\": \"Idle\""),
             ("\"remoteAs\": 64502", "\"remoteAs\": 64503"),
             ("\"198.51.100.2\"", "\"198.51.100.3\""),
@@ -312,7 +315,7 @@ fn a_state_change_alters_the_hash_of_the_sessions_and_a_counter_change_does_not(
             "Speaker              13         13",
         ),
         ("1201    1199       12", "1261    1259       13"),
-        ("1d02h             3", "1d03h             4"),
+        ("1d02h             3", "1d03h             3"),
         ("00:10:02", "00:11:02"),
     ];
     check_hash(
@@ -321,6 +324,7 @@ fn a_state_change_alters_the_hash_of_the_sessions_and_a_counter_change_does_not(
         &fixture("iosxr/bgp_sessions.txt"),
         xr_counters,
         &[
+            ("1d02h             3", "1d02h             0"),
             ("1d02h             3", "1d02h             Idle"),
             ("never    Idle", "never    Active"),
             ("Idle (Admin)", "Idle"),
@@ -346,15 +350,109 @@ fn a_state_change_alters_the_hash_of_the_sessions_and_a_counter_change_does_not(
                 "10:01:02 Nov 17 2026 (1d03h ago)",
             ),
             ("1201    1199       12", "1261    1259       15"),
-            ("1d02h           3", "1d03h           4"),
-            ("00:20:00        1", "00:21:00        2"),
+            ("1d02h           3", "1d03h           3"),
+            ("00:20:00        1", "00:21:00        1"),
         ],
         &[
+            ("1d02h           3", "1d02h           4"),
+            ("00:20:00        1", "00:20:00        0"),
             ("1d02h           3", "1d02h           Idle"),
             ("never    Idle", "never    Active"),
             ("*203.0.113.7", "*203.0.113.8"),
         ],
     );
+}
+
+#[test]
+fn each_named_and_global_summary_keeps_its_prefix_counts() {
+    for (vendor, file, count) in [
+        (
+            Vendor::Iosxe,
+            "iosxe/bgp_sessions_ipv6.txt",
+            "1d02h           1",
+        ),
+        (
+            Vendor::Iosxr,
+            "iosxr/bgp_sessions_ipv6.txt",
+            "1d02h          1",
+        ),
+    ] {
+        let body = fixture(file);
+        for (section, summary) in [
+            (bgp::SESSIONS_IPV6, body.clone()),
+            (
+                bgp::VRF_SESSIONS_IPV6,
+                format!("VRF: BLUE\n{body}VRF: RED\n{body}"),
+            ),
+        ] {
+            let h = |text: &str| hash(vendor, CaptureBgp::Sessions, section, text);
+            assert!(summary.contains(count));
+            let first = summary.replacen(count, "1d02h 0", 1);
+            assert_ne!(h(&summary), h(&first));
+            assert_eq!(h(&summary), h(&summary.replace("1d02h", "1d03h")));
+            if section == bgp::VRF_SESSIONS_IPV6 {
+                let zero = body.replace(count, "1d02h 0");
+                let second = format!("VRF: BLUE\n{body}VRF: RED\n{zero}");
+                assert_ne!(h(&first), h(&second));
+            }
+        }
+        let v4 = fixture(&format!("{}/bgp_sessions.txt", vendor.name()));
+        let summary = format!("VRF: RED\n{v4}");
+        let changed = summary.replace("3\n198.51.100.2", "0\n198.51.100.2");
+        assert_ne!(
+            hash(vendor, CaptureBgp::Sessions, bgp::VRF_SESSIONS, &summary),
+            hash(vendor, CaptureBgp::Sessions, bgp::VRF_SESSIONS, &changed)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn summaries_alone_publish_each_peer_count_transition_without_reading_routes() {
+    for (vendor, file, command, field, zero) in [
+        (
+            Vendor::Vyos,
+            "vyos/bgp_sessions.json",
+            rsim_collect::vyos::BGP_SESSIONS_COMMAND,
+            "\"pfxRcd\": 3",
+            "\"pfxRcd\": 0",
+        ),
+        (
+            Vendor::Iosxe,
+            "iosxe/bgp_sessions.txt",
+            "show ip bgp summary",
+            "1d02h           3",
+            "1d02h           0",
+        ),
+        (
+            Vendor::Iosxr,
+            "iosxr/bgp_sessions.txt",
+            "show bgp summary",
+            "1d02h             3",
+            "1d02h             0",
+        ),
+    ] {
+        let mut e = env(vendor, CaptureBgp::Sessions);
+        let original = fixture(file);
+        let empty = original.replace(field, zero);
+        assert_ne!(original, empty);
+        for text in [&original, &empty, &original] {
+            e.t.log.lock().unwrap().clear();
+            e.t.reply(command, text);
+            let report = e.c.run_cycle().await.unwrap();
+            assert!(report.snapshot.is_some(), "{vendor} {report:?}");
+            assert!(e.t.sent(command));
+            assert!(
+                !e.t.log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|cmd| cmd.contains("bgp") && cmd.contains(" neighbors"))
+            );
+            assert!(entry(&e, bgp::ROUTES).is_none());
+            assert_eq!(bytes(&e, bgp::SESSIONS), *text);
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

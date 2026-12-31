@@ -406,10 +406,9 @@ pub fn bgp_route_command(vrf: &str, peer: Ipv4Addr, direction: usize) -> String 
 }
 
 /// The members of the BGP sessions that the change hash covers: the local
-/// AS and the router ID of each VRF and address family, and the AS and the
-/// state of each neighbour, under a VRF or, in the form with no VRF level,
-/// at the top. The VRF, the address family and the address are the keys on
-/// these paths. The counters and the up times are not in the list.
+/// AS and router ID of each VRF and address family, and each neighbour's
+/// AS, state and prefix counts. The VRF, address family and peer address
+/// are keys. Ignore message counters and up times.
 const BGP_SESSION_KEEP: &[&str] = &[
     "/*/*/as",
     "/*/*/routerId",
@@ -418,12 +417,16 @@ const BGP_SESSION_KEEP: &[&str] = &[
     "/*/*/peers/*/localAs",
     "/*/*/peers/*/state",
     "/*/*/peers/*/peerState",
+    "/*/*/peers/*/pfxRcd",
+    "/*/*/peers/*/pfxSnt",
     "/*/as",
     "/*/routerId",
     "/*/peers/*/remoteAs",
     "/*/peers/*/localAs",
     "/*/peers/*/state",
     "/*/peers/*/peerState",
+    "/*/peers/*/pfxRcd",
+    "/*/peers/*/pfxSnt",
     "/warning",
 ];
 
