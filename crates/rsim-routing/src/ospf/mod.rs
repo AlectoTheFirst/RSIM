@@ -562,17 +562,26 @@ impl Database {
             let other = self.alternatives.get(&key).into_iter().flatten();
             if std::iter::once(held)
                 .chain(other)
-                .any(|l| *l == lsa || l.fresher(&lsa) || l.supplies_metric_type(&lsa))
+                .any(|l| *l == lsa || l.fresher(&lsa))
             {
                 return;
             }
             let mut candidates = self.alternatives.remove(&key).unwrap_or_default();
             candidates.push(self.lsas.remove(&key).unwrap());
-            candidates.retain(|l| !lsa.fresher(l) && !lsa.supplies_metric_type(l));
+            candidates.retain(|l| !lsa.fresher(l));
             candidates.push(lsa);
-            // Source order is only a stable representative for the map.
-            // SPF evaluates every distinct current body.
-            candidates.sort_by(|a, b| a.span.cmp(&b.span));
+            // Prefer a complete representative, but keep the incomplete
+            // header. A later instance may be older than that header by
+            // more than MaxAgeDiff even when it ties the complete copy.
+            candidates.sort_by(|a, b| {
+                let incomplete = |l: &Lsa| {
+                    matches!(l.body, Body::External { metric_type, .. }
+                        if !matches!(metric_type, Some(1 | 2)))
+                };
+                incomplete(a)
+                    .cmp(&incomplete(b))
+                    .then_with(|| a.span.cmp(&b.span))
+            });
             lsa = candidates.remove(0);
             if !candidates.is_empty() {
                 self.alternatives.insert(key, candidates);
@@ -601,13 +610,28 @@ impl Database {
         self.lsas.insert(key, lsa);
     }
 
+    /// The incomplete reports whose external metric type this instance
+    /// settles. Include their evidence in the route and guard comparison.
+    pub fn companion_spans<'a>(&'a self, lsa: &'a Lsa) -> impl Iterator<Item = SourceSpan> + 'a {
+        self.alternatives
+            .get(&lsa.key())
+            .into_iter()
+            .flatten()
+            .filter(move |other| lsa.supplies_metric_type(other))
+            .map(|other| other.span.clone())
+    }
+
     /// The instances whose order could affect the calculation.
     pub fn conflicts(&self) -> impl Iterator<Item = (LsaKey, Vec<&Lsa>)> {
         self.alternatives.iter().filter_map(|(key, others)| {
             let first = self.lsas.get(key)?;
             let mut choices = vec![first];
             for l in others {
-                if !choices.iter().any(|c| c.same_effect(l)) {
+                if !choices.iter().any(|c| c.same_effect(l))
+                    && !std::iter::once(first)
+                        .chain(others)
+                        .any(|c| c.supplies_metric_type(l))
+                {
                     choices.push(l);
                 }
             }

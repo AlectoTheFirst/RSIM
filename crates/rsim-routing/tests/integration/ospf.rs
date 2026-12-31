@@ -2176,3 +2176,54 @@ fn a_dominating_internal_route_does_not_depend_on_the_external_type() {
         route(&calc(single_area(), R1), dst)
     );
 }
+
+#[test]
+fn corroborating_the_metric_type_preserves_the_younger_header_in_every_order() {
+    let dst = "203.0.113.0/26";
+    let mut partial = external(dst, 20, R2, 1, None);
+    if let Body::External { metric_type, .. } = &mut partial.body {
+        *metric_type = None;
+    }
+    let complete = Lsa {
+        age: Some(1000),
+        span: SourceSpan::line("lsdb", 2),
+        ..external(dst, 20, R2, 1, None)
+    };
+    for age in [1001, 1000, 1001] {
+        let other = Lsa {
+            age: Some(age),
+            span: SourceSpan::line("lsdb", 3),
+            ..external(dst, 30, R2, 1, None)
+        };
+        let observed = [&partial, &complete, &other];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut d = db(single_area());
+            for i in order {
+                d.insert(observed[i].clone());
+            }
+            let c = run(&d, R1, Platform::Nxos);
+            let r = route(&c, dst);
+            // The age-100 report ties the complete copy at age 1000.
+            // It defeats only the age-1001 report, even though the
+            // latter differs from the complete copy by a single second.
+            assert_eq!(r.known_metric(), (age == 1001).then_some(30), "{order:?}");
+            assert_eq!(r.known_type(), Some(PathType::External1));
+            assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+            assert!(r.spans.contains(&partial.span));
+            assert!(r.spans.contains(&complete.span));
+            assert_eq!(r.spans.contains(&other.span), age == 1000);
+            let control = run(&db(single_area()), R1, Platform::Nxos);
+            assert_eq!(
+                route(&c, "198.51.100.128/26"),
+                route(&control, "198.51.100.128/26")
+            );
+        }
+    }
+}

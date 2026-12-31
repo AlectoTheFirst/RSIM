@@ -278,7 +278,31 @@ impl Build {
             Ok(lsa) => {
                 self.lsas += 1;
                 let db = self.db(version, &raw.vrf, &raw.process);
-                db.insert(lsa);
+                if raw.metric_type == ExternalType::Conflict
+                    && matches!(lsa.body, Body::External { .. })
+                {
+                    db.notes.push(rsim_routing::ospf::Note::new(
+                        "conflicting-metric-type",
+                        lsa.lsid.to_string(),
+                        format!(
+                            "{} at {} reports both E1 and E2",
+                            lsa.describe(version),
+                            raw.span
+                        ),
+                    ));
+                    // This is a contradiction, not an omitted field. Keep
+                    // both reported values so a third copy repeating one
+                    // of them cannot erase the other.
+                    for kind in [1, 2] {
+                        let mut report = lsa.clone();
+                        if let Body::External { metric_type, .. } = &mut report.body {
+                            *metric_type = Some(kind);
+                            db.insert(report);
+                        }
+                    }
+                } else {
+                    db.insert(lsa);
+                }
             }
             Err(e) => self
                 .unread
@@ -399,7 +423,7 @@ pub(crate) struct RawLsa {
     pub prefix: Option<String>,
     pub prefix_len: Option<String>,
     pub metric: Option<String>,
-    pub metric_type: Option<String>,
+    metric_type: ExternalType,
     pub forwarding: Option<String>,
     pub tag: Option<String>,
     pub p_bit: bool,
@@ -431,7 +455,7 @@ impl RawLsa {
             prefix: None,
             prefix_len: None,
             metric: None,
-            metric_type: None,
+            metric_type: ExternalType::Absent,
             forwarding: None,
             tag: None,
             p_bit: false,
@@ -515,13 +539,36 @@ pub(crate) fn link_kind(s: &str) -> Option<LinkKind> {
     }
 }
 
+/// One row can report the E bit through several fields. An unread
+/// field supplies no evidence. Two contradictory readings remain a
+/// conflict even when another occurrence repeats one of the values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExternalType {
+    Absent,
+    Known(u8),
+    Conflict,
+}
+
+impl ExternalType {
+    fn observe(&mut self, value: &str) {
+        let Some(kind) = metric_type(value) else {
+            return;
+        };
+        match *self {
+            Self::Absent => *self = Self::Known(kind),
+            Self::Known(old) if old != kind => *self = Self::Conflict,
+            Self::Known(_) | Self::Conflict => {}
+        }
+    }
+}
+
 /// The metric type 1 or 2 of a word such as `2`, `E2` or `type-2`.
-pub(crate) fn metric_type(s: &str) -> Option<String> {
+fn metric_type(s: &str) -> Option<u8> {
     let normalized = s.trim().to_ascii_lowercase();
     let value = normalized.strip_prefix("type ").unwrap_or(&normalized);
     match value.split_whitespace().next()?.trim_end_matches(',') {
-        "1" | "e1" | "type-1" => Some("1".into()),
-        "2" | "e2" | "type-2" => Some("2".into()),
+        "1" | "e1" | "type-1" => Some(1),
+        "2" | "e2" | "type-2" => Some(2),
         _ => None,
     }
 }
@@ -692,11 +739,10 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
                 Version::V3 => v3_prefix(raw)?,
             },
             metric: number(&raw.metric, "metric")?,
-            metric_type: raw
-                .metric_type
-                .as_deref()
-                .and_then(metric_type)
-                .and_then(|t| t.parse().ok()),
+            metric_type: match raw.metric_type {
+                ExternalType::Known(kind) => Some(kind),
+                ExternalType::Absent | ExternalType::Conflict => None,
+            },
             forwarding: match &raw.forwarding {
                 Some(f) => Some(
                     f.split_whitespace()

@@ -462,6 +462,11 @@ impl<'a> Index<'a> {
             );
             let e = out.entry(k).or_default();
             e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
+            if let Body::External { .. } = &lsa.body {
+                e.spans.extend(self.db.companion_spans(lsa));
+                e.spans.sort();
+                e.spans.dedup();
+            }
             if let Body::Router { links } = &lsa.body {
                 for l in links {
                     if let Some(scope) = self.link_scope(lsa.area, l) {

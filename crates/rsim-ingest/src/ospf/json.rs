@@ -155,7 +155,11 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
         r.mask = r.prefix_len.clone();
     }
     r.metric = first(lsa, &["metric", "cost", "tos0_metric"]);
-    r.metric_type = first(lsa, &["metrictype", "metric_type", "ext_type"]);
+    for key in ["metrictype", "metric_type", "ext_type"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.metric_type.observe(&value);
+        }
+    }
     r.forwarding = first(lsa, &["fwdaddr", "fwd_addr", "forwarding_address"]);
     r.tag = first(lsa, &["tag", "route_tag", "ext_tag", "external_tag"]);
     r.p_bit = first(lsa, &["p_bit", "propagate"]).is_some_and(|x| truthy(&x))
@@ -427,13 +431,18 @@ fn frr_lsa(
     r.interface = iface;
     r.links = frr_links(lsa, version);
     r.attached = frr_attached(lsa);
+    for key in ["metricType", "externalMetricType"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.metric_type.observe(&value);
+        }
+    }
     match version {
         Version::V2 => {
             r.lsid = first(lsa, &["lsId", "linkStateId"]);
             r.adv = first(lsa, &["advertisedRouter", "advertisingRouter"]);
             r.virtual_link_endpoint = scalar(lsa, "vlEndpoint").is_some_and(|x| truthy(&x));
             r.seq = first(lsa, &["lsaSeqNumber", "sequenceNumber"]).map(|s| {
-                if s.starts_with("0x") {
+                if s.starts_with("0x") || s.starts_with("0X") {
                     s
                 } else {
                     format!("0x{s}")
@@ -449,7 +458,6 @@ fn frr_lsa(
             });
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
-            r.metric_type = first(lsa, &["metricType", "externalMetricType"]);
             r.forwarding = first(
                 lsa,
                 &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
@@ -466,18 +474,13 @@ fn frr_lsa(
             r.checksum = first(lsa, &["checksum", "lsChecksum"]);
             r.age = first(lsa, &["age"]);
             r.metric = first(lsa, &["metric"]);
-            let bits = scalar(lsa, "bits").and_then(|b| match b.as_bytes() {
-                [b'E', b'F' | b'-', b'T' | b'-'] => Some("2".to_string()),
-                [b'-', b'F' | b'-', b'T' | b'-'] => Some("1".to_string()),
-                _ => None,
-            });
-            let field = first(lsa, &["metricType", "externalMetricType"])
-                .as_deref()
-                .and_then(super::metric_type);
-            r.metric_type = match (bits, field) {
-                (Some(a), Some(b)) if a != b => None,
-                (a, b) => a.or(b),
-            };
+            if let Some(bits) = scalar(lsa, "bits") {
+                match bits.as_bytes() {
+                    [b'E', b'F' | b'-', b'T' | b'-'] => r.metric_type.observe("2"),
+                    [b'-', b'F' | b'-', b'T' | b'-'] => r.metric_type.observe("1"),
+                    _ => {}
+                }
+            }
             r.forwarding = first(lsa, &["forwardingAddress"]);
             r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = scalar(lsa, "prefixOptions").is_some_and(|o| o.contains('P'))

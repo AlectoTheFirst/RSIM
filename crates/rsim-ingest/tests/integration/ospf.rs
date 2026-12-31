@@ -1626,3 +1626,112 @@ fn malformed_external_type_preserves_common_forwarding_and_both_costs() {
         }
     }
 }
+
+#[test]
+fn every_readable_metric_type_field_constrains_the_external_cost() {
+    for (vendor, needle, field, second) in [
+        (
+            "iosxe",
+            "Metric Type: 1",
+            "Metric Type: ",
+            "\n        Metric Type: ",
+        ),
+        (
+            "iosxr",
+            "Metric Type: 1",
+            "Metric Type: ",
+            "\n        Metric Type: ",
+        ),
+        (
+            "nxos",
+            r#""metrictype": "1""#,
+            r#""metrictype": "#,
+            r#", "ext_type": "#,
+        ),
+        (
+            "vyos",
+            r#""metricType": "E1""#,
+            r#""metricType": "#,
+            r#", "externalMetricType": "#,
+        ),
+    ] {
+        for (a, b, cost) in [
+            ("E1", "12", Some(40)),
+            ("12", "type-2", Some(20)),
+            ("1", "E1", Some(40)),
+            ("1", "2", None),
+            ("E2", "E1", None),
+        ] {
+            let quote = if vendor.starts_with("ios") { "" } else { "\"" };
+            let replacement = format!("{field}{quote}{a}{quote}{second}{quote}{b}{quote}");
+            let inputs = edited(vendor, "ospf_lsdb_external", needle, &replacement);
+            let d = ospf::read(vendor, &inputs);
+            let result = calc(vendor, &d, Version::V2);
+            let route = result.route("203.0.113.64/26".parse().unwrap()).unwrap();
+            assert_eq!(route.known_metric(), cost, "{vendor} {a} {b}");
+            assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+            assert_eq!(
+                result
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == "conflicting-metric-type"
+                        && n.detail.contains("r1/ospf_lsdb_external")),
+                cost.is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn frr_v3_e_bit_and_v2_sequence_prefix_survive_companion_fields() {
+    for (bits, field, cost) in [
+        ("---", "E1", Some(40)),
+        ("E--", "E2", Some(20)),
+        ("---", "E2", None),
+    ] {
+        let replacement = format!(
+            r#""bits": "{bits}", "metricType": "invalid", "externalMetricType": "{field}""#
+        );
+        let inputs = edited(
+            "vyos",
+            "ospfv3_lsdb_external",
+            r#""bits": "---""#,
+            &replacement,
+        );
+        let d = ospf::read("vyos", &inputs);
+        let c = calc("vyos", &d, Version::V3);
+        let route = c.route("2001:db8:98::/64".parse().unwrap()).unwrap();
+        assert_eq!(route.known_metric(), cost);
+        assert_eq!(route.next_hops[0].gateway.to_string(), "fe80::2");
+    }
+    let inputs = edited("vyos", "ospf_lsdb_external", "80000001", "0X80000001");
+    let d = ospf::read("vyos", &inputs);
+    let db = d.of(Version::V2, "default").next().unwrap();
+    let external = db
+        .lsas
+        .values()
+        .find(|l| l.lsa_type == LsaType::External)
+        .unwrap();
+    assert_eq!(external.seq, Some(0x8000_0001));
+}
+
+#[test]
+fn an_equally_recent_copy_cannot_settle_contradictory_e_bits_by_repetition() {
+    let name = "ospf_lsdb_external";
+    let good = String::from_utf8(fixture("iosxe", name)).unwrap();
+    let conflict = good.replace("Metric Type: 1", "Metric Type: 2\n        Metric Type: 1");
+    for answer in [format!("{conflict}\n{good}"), format!("{good}\n{conflict}")] {
+        let mut inputs = sections("iosxe");
+        inputs.insert(
+            name.into(),
+            Collected::Fresh(answer.into_bytes(), format!("r1/{name}")),
+        );
+        let d = ospf::read("iosxe", &inputs);
+        let c = calc("iosxe", &d, Version::V2);
+        let r = c.route("203.0.113.64/26".parse().unwrap()).unwrap();
+        assert_eq!(r.known_type(), None);
+        assert_eq!(r.known_metric(), None);
+        assert_eq!(r.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert!(c.notes.iter().any(|n| n.kind == "conflicting-metric-type"));
+    }
+}

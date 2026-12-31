@@ -2032,7 +2032,9 @@ fn externals(
             by_area: BTreeMap::new(),
             forwarding: fa,
             asbr_class,
-            spans: BTreeSet::from([lsa.span.clone()]),
+            spans: std::iter::once(lsa.span.clone())
+                .chain(cx.db.companion_spans(lsa))
+                .collect(),
             advertisers: BTreeSet::from([lsa.adv_router]),
         };
         if !matches!(metric_type, Some(1 | 2)) {
@@ -2386,7 +2388,11 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         return compute_selected(db, router_id, profile);
     }
     let mut resolved = db.clone();
-    resolved.alternatives.clear();
+    // Resolve router flags per choice. Keep the external headers for
+    // evidence even when a different key has conflicting reports.
+    resolved
+        .alternatives
+        .retain(|key, _| key.lsa_type != LsaType::Router);
     let mut positions = vec![0; conflicts.len()];
     let mut first = None;
     let mut routes = BTreeMap::<Prefix, Vec<Option<Route>>>::new();
@@ -2501,7 +2507,12 @@ fn reconcile(mut outcomes: Vec<Option<Route>>, reason: &str, evidence: &[SourceS
 fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
     rsim_core::work::tick();
     let cx = context(db, router_id, profile);
-    let mut out = Out::default();
+    // Keep diagnostics from the source database, including a contradictory
+    // external type that the reader represented as alternate instances.
+    let mut out = Out {
+        notes: db.notes.clone(),
+        ..Out::default()
+    };
     let root = router_id;
     let attached: Vec<AreaId> = cx
         .index

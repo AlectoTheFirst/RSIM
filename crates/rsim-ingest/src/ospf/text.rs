@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use rsim_core::SourceSpan;
 use rsim_routing::ospf::{AreaType, Interface, Neighbor, RouterId, Version};
 
-use super::{Build, RawLink, RawLsa, RawPrefix, VersionSections, dotted, metric_type, num};
+use super::{Build, RawLink, RawLsa, RawPrefix, VersionSections, dotted, num};
 use crate::bgp::Answer;
 
 /// True when an OSPFv3 prefix options text lists the propagate bit `P`.
@@ -401,7 +401,7 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
     } else if let Some(v) = field(t, "Network Mask:") {
         r.mask = first(v);
     } else if let Some(v) = field(t, "Metric Type:") {
-        r.metric_type = metric_type(v);
+        r.metric_type.observe(v);
     } else if let Some(v) = field(t, "Forward Address:").or_else(|| field(t, "Forwarding Address:"))
     {
         r.forwarding = first(v);

@@ -1175,3 +1175,27 @@ fn unavailable_metric_type_is_not_a_match_even_when_both_copies_omit_it() {
         assert!(rows[0].reason.as_ref().unwrap().contains("metric_type"));
     }
 }
+
+#[test]
+fn the_guard_preserves_both_reports_when_the_peer_copy_supplies_the_type() {
+    let lsa = external(LsaType::External, None, "203.0.113.0/24", R1, 10, 1, None);
+    let known = db(Version::V2, vec![lsa.clone()]);
+    let mut partial = lsa.clone();
+    if let Body::External { metric_type, .. } = &mut partial.body {
+        *metric_type = None;
+    }
+    partial.span = SourceSpan::line("observed", 57);
+    for order in [
+        [lsa.clone(), partial.clone()],
+        [partial.clone(), lsa.clone()],
+    ] {
+        let observed = db(Version::V2, order.into());
+        let rows = compare_databases(&known, &observed);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, Category::Match);
+        assert_eq!(
+            rows[0].collected_spans,
+            [partial.span.clone(), lsa.span.clone()]
+        );
+    }
+}
