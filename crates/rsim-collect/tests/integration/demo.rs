@@ -279,12 +279,16 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     }
     assert_eq!(policers, 18);
 
-    // This IOS XE router has IPv6 forwarding disabled. The IOS XR
+    // This IOS XE interface has IPv6 processing disabled. The IOS XR
     // router and Nexus switch report empty IPv6 tables. None can forward this flow.
-    for (device, interface) in [
-        ("fra-inet1", "TenGigabitEthernet0/1/0"),
-        ("fra-wan1", "TenGigE0/0/0/0"),
-        ("fra-dc-spine1", "Ethernet1/1"),
+    for (device, interface, expected_reason) in [
+        (
+            "fra-inet1",
+            "TenGigabitEthernet0/1/0",
+            "IPv6 processing disabled on TenGigabitEthernet0/1/0",
+        ),
+        ("fra-wan1", "TenGigE0/0/0/0", "no route in VRF default"),
+        ("fra-dc-spine1", "Ethernet1/1", "no route in VRF default"),
     ] {
         let header = Header::request(ip("2001:db8:aa::1"), ip("2001:db8:bb::2"), PROTO_TCP)
             .with_src_port(40000)
@@ -294,10 +298,7 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
         let v = verdicts(&answer);
         assert_eq!(v.len(), 1, "{device}: {v:?}");
         assert_eq!(v[0].0, VerdictKind::Drop, "{device}: {v:?}");
-        assert!(
-            v[0].1.contains("no route in VRF default"),
-            "{device}: {v:?}"
-        );
+        assert!(v[0].1.contains(expected_reason), "{device}: {v:?}");
         assert!(answer.reply_of(0).is_none());
     }
 
