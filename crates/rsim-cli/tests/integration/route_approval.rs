@@ -208,3 +208,48 @@ fn identical_diagnostic_text_does_not_conflate_internal_failure_with_network_evi
 }
 
 mod vrf;
+
+#[test]
+fn no_unknown_can_check_a_shared_terminal_while_unfinished_path_proofs_cannot_pass() {
+    let mut t = model::load("ecmp").unwrap();
+    t.twin = rsim_topologies::fan_stages(13, 2).build().unwrap();
+    let query = json!({"ingress":"r1/eth0","source.ip":"192.0.2.1","destination.ip":"198.51.100.1",
+        "source.port":40000,"destination.port":80,"network.transport":"tcp","reply":true});
+    let s: SuiteFile = serde_json::from_value(json!({
+        "rsim_suite":1, "name":"branching", "assertions":[
+            {"name":"terminals", "claim":"no-unknown", "query":query},
+            {"name":"paths", "claim":"stateful-symmetry", "query":query, "expect":"unknown"}
+        ]
+    }))
+    .unwrap();
+    let out = suites::run("lab", &t, &s).unwrap();
+    assert_eq!(out.assertions[0].claim_result, ClaimResult::Confirmed);
+    assert_eq!(out.assertions[0].result, SuiteResult::Pass);
+    assert_eq!(out.assertions[1].claim_result, ClaimResult::Unknown);
+    assert_eq!(out.assertions[1].result, SuiteResult::Unknown);
+    let row = out.assertions[1]
+        .evidence
+        .iter()
+        .find(|r| r.reason == "evidence_budget")
+        .unwrap();
+    assert_eq!(row.observed.as_ref().unwrap()["forward_paths"], 8192);
+    assert_eq!(out.result, SuiteResult::Unknown);
+}
+
+#[test]
+fn omitting_replies_does_not_prove_a_symmetry_assertion() {
+    let t = client(projected(false));
+    let mut s = suite();
+    let mut symmetry = s.assertions[2].clone();
+    symmetry.name = "needs-return".into();
+    symmetry.claim = "stateful-symmetry".into();
+    symmetry.expect = Some(ClaimResult::Unknown);
+    s.assertions.push(symmetry);
+    let out = suites::run("lab", &t, &s).unwrap();
+    assert_eq!(out.assertions[2].result, SuiteResult::Pass);
+    assert_eq!(out.assertions[3].result, SuiteResult::Unknown);
+    assert_eq!(out.assertions[3].evidence[0].reason, "reply_not_run");
+    let impact = impact::report("lab", &t, &t, &[s], None).unwrap();
+    assert_eq!(impact.candidate, Some(SuiteResult::Unknown));
+    assert_eq!(impact.regression, Some(SuiteResult::Unknown));
+}

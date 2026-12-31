@@ -309,18 +309,23 @@ pub(crate) fn validation_gate(e: &Evidence) -> Option<SuiteResult> {
     match e.reason.as_str() {
         "acl_conflict" => Some(SuiteResult::Fail),
         "acl_unverified" | "routing_budget" | "routing_internal" | "set_budget" | "step_budget"
-        | "reply_not_run" => Some(SuiteResult::Unknown),
+        | "reply_not_run" | "evidence_budget" => Some(SuiteResult::Unknown),
         _ => None,
     }
 }
 
 pub(crate) fn checks(c: &ClaimOut) -> impl Iterator<Item = &Evidence> {
-    c.rows().filter(|e| validation_gate(e).is_some())
+    c.rows().filter(|e| {
+        // One counterexample can refute the claim without listing every path.
+        (e.reason != "evidence_budget" || c.result == ClaimResult::Unknown)
+            && validation_gate(e).is_some()
+    })
 }
 
 pub(crate) fn judge(expect: ClaimResult, c: &ClaimOut) -> SuiteResult {
     suite::combine(
-        std::iter::once(suite::judge(expect, c.result)).chain(c.rows().filter_map(validation_gate)),
+        std::iter::once(suite::judge(expect, c.result))
+            .chain(checks(c).filter_map(validation_gate)),
     )
 }
 

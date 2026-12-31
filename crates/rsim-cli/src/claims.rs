@@ -287,7 +287,7 @@ fn evidence_limit(a: &Answer) -> Option<Evidence> {
         result: ClaimResult::Unknown,
         expected: None,
         observed: Some(json!({"forward_paths":forward, "largest_reply":replies})),
-        reason: "unknown".into(),
+        reason: "evidence_budget".into(),
         detail: format!("path evidence abbreviated because expansion may exceed {LIMIT} branches"),
         provenance: Vec::new(),
     })
@@ -413,15 +413,60 @@ fn first_unknown(a: &Answer, prefix: &str) -> Option<Evidence> {
     })
 }
 
+/// One reply record covers every path reaching that delivered terminal.
+/// A query without reply records only claims its forward outcomes.
+fn replies_complete(a: &Answer) -> bool {
+    if a.replies.is_empty() {
+        return true;
+    }
+    let mut owners = BTreeSet::new();
+    for r in &a.replies {
+        if !owners.insert((r.run, r.end))
+            || matches!(&r.result, ReplyResult::NotRun(why) if why != ReplyResult::TCP_RESET)
+        {
+            return false;
+        }
+    }
+    for (run, r) in a.runs.iter().enumerate() {
+        let rsim_engine::RunBody::Walked(nodes) = &r.body else {
+            continue;
+        };
+        for (n, node) in nodes.iter().enumerate() {
+            for (e, edge) in node.edges.iter().enumerate() {
+                if edge
+                    .end
+                    .as_ref()
+                    .is_some_and(|end| end.verdict.kind() == VerdictKind::Deliver)
+                    && !owners.remove(&(run, (n, e)))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    owners.is_empty()
+}
+
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
-    if let Some(row) = evidence_limit(a) {
-        // A single counterexample settles this universal claim even
-        // when the complete path listing exceeds the evidence budget.
+    if let Some(mut row) = evidence_limit(a) {
+        // Each summary and reachable terminal has one verdict, no
+        // matter how many paths lead to that edge of the DAG.
         let witness = first_unknown(a, prefix).or_else(|| {
             unique_replies(a)
                 .find_map(|(i, reply)| first_unknown(reply, &format!("{prefix}reply {i} ")))
         });
-        out.extend(witness);
+        if let Some(w) = witness {
+            out.push(w);
+            row.reason = "abbreviated".into();
+        } else if replies_complete(a) {
+            row.result = ClaimResult::Confirmed;
+            row.reason = "match".into();
+            row.detail
+                .push_str(". All summaries and terminal decisions were checked.");
+        } else {
+            row.reason = "reply_not_run".into();
+            row.detail.push_str(". Reply coverage is incomplete.");
+        }
         out.push(row);
         return;
     }
@@ -820,15 +865,20 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
-    symmetry_report(a).0
+    symmetry_rows(a, &mut false)
+}
+
+fn symmetry_rows(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
+    let mut rows = configured_symmetry(a, incomplete);
+    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
+    rows
 }
 
 /// A reply that runs to a genuinely unresolved hop is still a completed
 /// calculation. Keep the missing-work flag independent of the claim result.
 pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
     let mut incomplete = false;
-    let mut rows = configured_symmetry(a, &mut incomplete);
-    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
+    let rows = symmetry_rows(a, &mut incomplete);
     (rows, incomplete || !unfinished(a).is_empty())
 }
 
@@ -906,7 +956,18 @@ fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
             None => {
                 *incomplete = true;
                 let d = "the query has no reply".to_string();
-                out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
+                out.push(row(
+                    ClaimResult::Unknown,
+                    "reply_not_run",
+                    Some(json!({
+                        "complete":false,"run":b.run,"terminal":b.end,
+                    })),
+                    d,
+                    b.steps
+                        .last()
+                        .map(|s| spans(&s.provenance))
+                        .unwrap_or_default(),
+                ));
                 continue;
             }
         };
@@ -2234,7 +2295,12 @@ mod tests {
             }
             let mut rows = Vec::new();
             no_unknown(&answer, "", &mut rows);
-            assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
+            // Return ownership can be wrong or unknown even though
+            // every packet verdict is a known delivery. A reset
+            // requires no reply. All three are complete calculations.
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Confirmed);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].detail.contains("abbreviated"));
         }
     }
 

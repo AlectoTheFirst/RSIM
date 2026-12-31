@@ -187,7 +187,9 @@ A guardrail suite checks a set of requirements. Each assertion names a claim, it
 
 An assertion first compares the claim with its expected result. A match passes, an unexpected `unknown` makes the assertion unknown and any other mismatch fails.
 
-An expected `unknown` can pass when the available evidence leaves a network decision open. A resource limit, an internal routing error or a required reply that did not run blocks approval even if the same calculation stopped on the baseline. The claim keeps completed outcomes and lists the affected request or reply, terminal, reason and available source spans in `validation`.
+An expected `unknown` can pass when the available evidence leaves a network decision open. A resource limit, an unfinished path comparison, an internal routing error or a required reply that did not run blocks approval even if the same calculation stopped on the baseline. The claim keeps completed outcomes and lists the affected request or reply, terminal, reason and available source spans in `validation`.
+
+A long list of paths can share a terminal edge. The `no-unknown` assertion checks each terminal and summary even when listing all paths would exceed the evidence budget. A single counterexample still refutes a universal claim. A symmetry check also needs the devices on each path and the reply to its sender. Disabling replies leaves that comparison incomplete.
 
 For a query, the suite also checks the configured IPv4 interface filters against the collected actions on the packets in each direction. An `acl_conflict` fails the assertion even when the expected claim result matches. An `acl_unverified` blocks a pass until a capture resolves the filter. A difference that leaves the actions unchanged does not block the assertion.
 
