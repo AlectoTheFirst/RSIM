@@ -4588,3 +4588,128 @@ fn the_external_tag_changes_reimport_without_changing_the_ospf_next_hop() {
         }
     }
 }
+
+#[test]
+fn a_timer_mismatch_changes_the_bgp_exit_independently_of_the_search_budget() {
+    use crate::bgp_common::{Lab, best, ip as addr, key};
+    use rsim_routing::bgp::{
+        BaseBgp, ComputeOptions, Convergence, Method, RouteState, compute_with,
+    };
+
+    const P: &str = "203.0.113.0/24";
+    // r1 reaches its external peer's loopback over OSPF. The other
+    // external exit, r2, has two tied peers. Either sends the same AS
+    // path to r1, one AS longer than the path r1 receives directly.
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    lab.neighbor_mut("r1", "192.0.2.1").ebgp_multihop = Some(2);
+    for peer in ["192.0.2.5", "192.0.2.9"] {
+        lab.seed("r2", peer, 64501, P, &[64501], None);
+    }
+    let mut previous = lab.igp.clone();
+    let mut result = lab.run();
+    for (local, remote) in [
+        ((10, 40), (10, 40)),
+        ((10, 40), (5, 40)),
+        ((5, 40), (5, 40)),
+        ((5, 20), (5, 40)),
+        ((10, 40), (10, 40)),
+    ] {
+        let mut r1 = v2(
+            "10.255.0.1",
+            vec![p2p("uplink", BACKBONE, "198.51.100.1/30")],
+        );
+        let mut peer = v2(
+            "192.0.2.1",
+            vec![
+                p2p("edge", BACKBONE, "198.51.100.2/30"),
+                lo(BACKBONE, "192.0.2.1/32"),
+            ],
+        );
+        r1.timers.insert((Version::V2, "uplink".into()), local);
+        peer.timers.insert((Version::V2, "edge".into()), remote);
+        let built = twin(vec![("r1", r1), ("external", peer)]);
+        let routes = calc(&built, "r1", "10.255.0.1");
+        // RFC 2328 section 10.5 requires both fields of the received
+        // Hello to agree, even over a point-to-point interface.
+        let up = local == remote;
+        for device in ["r1", "external"] {
+            assert_eq!(
+                db(&built, device, Version::V2).neighbors.len(),
+                usize::from(up)
+            );
+            assert_eq!(
+                kinds(&built, device)
+                    .iter()
+                    .any(|k| k == "ospf-adjacency-mismatch"),
+                !up
+            );
+        }
+        let mut current = lab.igp.clone();
+        let hop = ("r1".to_string(), addr("192.0.2.1"));
+        if let Some(r) = routes.route(pfx("192.0.2.1/32")) {
+            assert!(up);
+            assert_eq!(r.known_metric(), Some(11));
+            assert_eq!(r.next_hops.len(), 1);
+            assert_eq!(r.next_hops[0].gateway, addr("198.51.100.2"));
+            current.costs.insert(hop, r.metric);
+        } else {
+            assert!(!up);
+            current.unresolved.insert(hop);
+        }
+        for options in [
+            ComputeOptions::default(),
+            ComputeOptions {
+                limit: 0,
+                round_events: true,
+            },
+            ComputeOptions::default(),
+        ] {
+            let full = compute_with(&lab.input, &current, &options, None).unwrap();
+            let held = compute_with(
+                &lab.input,
+                &current,
+                &options,
+                Some(&BaseBgp {
+                    input: &lab.input,
+                    igp: &previous,
+                    result: &result,
+                }),
+            )
+            .unwrap();
+            assert_eq!(held, full, "{local:?} {remote:?} {options:?}");
+            let group = &full.groups[0];
+            if options.limit == 0 {
+                assert!(group.parts.iter().any(|p| p.method == Method::StepLimit));
+                assert!(matches!(group.convergence, Convergence::Unknown { .. }));
+            } else {
+                let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+                    panic!("{:?}", group.convergence)
+                };
+                assert_eq!(group.outcome_count(), Some(2));
+                let at = full.routes.at("r2", "default", &key(P)).unwrap();
+                let exits: BTreeSet<_> = outcomes
+                    .iter()
+                    .map(|o| match &o.routes[&at] {
+                        RouteState::Selected(s) => s.best.next_hop.unwrap(),
+                        RouteState::Unknown(u) => panic!("{u}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    exits,
+                    BTreeSet::from([addr("192.0.2.5"), addr("192.0.2.9")])
+                );
+                let gateway = if up { "192.0.2.1" } else { "10.0.0.2" };
+                assert_eq!(
+                    best(&full, "r1", P).unwrap().best.next_hop,
+                    Some(addr(gateway))
+                );
+            }
+            previous = current.clone();
+            result = full;
+        }
+    }
+}
