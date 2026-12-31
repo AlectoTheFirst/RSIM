@@ -669,8 +669,11 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
 /// The enabled WLAN of an SSID on an access point: the WLAN that the access
 /// point names, or else the one WLAN of the SSID. `Err` if the access point
 /// names no WLAN and the WLANs of the SSID have more than one network, and
-/// for a WLAN with a guest policy.
+/// for a WLAN with a guest policy or no current WLAN section.
 fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
+    if site.missing_sections.contains(&"wlans") {
+        return Err(format!("SSID {}: WLAN section unavailable", v.ssid));
+    }
     let wlan = match &v.wlan {
         Some(id) => {
             let mut matching = site.wlans.iter().filter(|w| w.id == *id && w.enabled);
@@ -2365,12 +2368,31 @@ pub fn lower(
         let interface = format!("unplaced/{id}");
         let device = d.map_or(prefix, |d| d.name.as_str());
         let meta = if let Some(d) = d {
-            l.meta(d, &interface, vec![l.client_span(c), l.dev_span(d)])
+            let mut rows = vec![l.client_span(c), l.dev_span(d)];
+            if let Some((_, ssid)) = &c.ap {
+                for wlan in &site.wlans {
+                    if d.vaps.iter().any(|vap| {
+                        vap.up
+                            && &vap.ssid == ssid
+                            && match &vap.wlan {
+                                Some(id) => id == &wlan.id,
+                                None => ssid == &wlan.ssid,
+                            }
+                    }) {
+                        rows.push(SourceSpan::row(
+                            &files.wlans,
+                            u32::try_from(wlan.index + 1).unwrap_or(u32::MAX),
+                        ));
+                    }
+                }
+            }
+            l.meta(d, &interface, rows)
         } else {
             let mut m = Meta::new(format!("{device}/{interface}").as_str(), device, profile);
             m.provenance = vec![l.client_span(c)];
             m
         };
+        let provenance = meta.provenance.clone();
         l.out.functions.push(Arc::new(Unplaced {
             meta,
             interface: InterfaceId::new(&interface),
@@ -2383,7 +2405,7 @@ pub fn lower(
             interface: InterfaceId::new(&interface),
             kind: AttachmentKind::Client,
             host: id,
-            provenance: vec![l.client_span(c)],
+            provenance,
         });
     }
     l.out

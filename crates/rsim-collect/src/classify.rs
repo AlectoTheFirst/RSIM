@@ -71,8 +71,10 @@ pub fn classify(
     out
 }
 
-fn validate_inventory(bytes: &[u8]) -> Result<(), String> {
-    let invalid = || "the UniFi device inventory is invalid".to_owned();
+/// A failed controller read can carry an empty data array with HTTP 200.
+/// Check every endpoint before either hashing the body or deriving rows.
+fn validate_unifi_section(section: &str, bytes: &[u8]) -> Result<(), String> {
+    let invalid = || format!("invalid UniFi response for {section}");
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if value.get("error").is_some()
         || value
@@ -81,12 +83,12 @@ fn validate_inventory(bytes: &[u8]) -> Result<(), String> {
     {
         return Err(invalid());
     }
-    let devices = value
+    let rows = value
         .get("data")
         .unwrap_or(&value)
         .as_array()
         .ok_or_else(invalid)?;
-    if devices.iter().all(serde_json::Value::is_object) {
+    if rows.iter().all(serde_json::Value::is_object) {
         Ok(())
     } else {
         Err(invalid())
@@ -215,8 +217,8 @@ fn classify_sections<'a, E>(
             .as_ref()
             .map_err(|e| e.to_string())
             .and_then(|b| {
-                if capture.device.vendor == crate::Vendor::Unifi && spec.name == "devices" {
-                    validate_inventory(b)?;
+                if capture.device.vendor == crate::Vendor::Unifi {
+                    validate_unifi_section(spec.name, b)?;
                 }
                 #[cfg(feature = "vyos")]
                 if capture.device.vendor == crate::Vendor::Vyos && spec.name == "neighbours" {
