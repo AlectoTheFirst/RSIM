@@ -3,6 +3,7 @@
 //! types.
 
 use rsim_contract::table::ColumnType;
+use rsim_contract::twin::{ScenarioRef, TwinJson, snapshot_second};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -106,6 +107,16 @@ impl TwinList {
         self.twins.iter().find(|t| t.id == id)
     }
 
+    /// The list advertises the store, not every retained snapshot or
+    /// named revision. The API checks access and retention on use.
+    pub(crate) fn selectable(&self, id: &str) -> bool {
+        if id.starts_with("builtin.") {
+            return self.entry(id).is_some() && TwinJson::parse(id).is_ok();
+        }
+        self.entry("store").is_some()
+            && (id == "store" || snapshot_second(id).is_some() || ScenarioRef::parse(id).is_some())
+    }
+
     /// The twin that a view pins for the name `id`: the snapshot name of
     /// `held` for `store`, else `id`. `None` if the store has no held
     /// snapshot.
@@ -113,7 +124,9 @@ impl TwinList {
         if id != "store" {
             return Some(id.to_string());
         }
-        self.entry("store").and_then(|s| s.held.clone())
+        self.entry("store")
+            .and_then(|s| s.held.clone())
+            .filter(|id| snapshot_second(id).is_some())
     }
 
     /// The held snapshot of the store if it is newer than the snapshot
@@ -122,9 +135,7 @@ impl TwinList {
         if !pinned.starts_with("snapshot-") {
             return None;
         }
-        self.entry("store")
-            .and_then(|s| s.held.clone())
-            .filter(|h| h.as_str() > pinned)
+        self.pin("store").filter(|h| h.as_str() > pinned)
     }
 
     /// The twin of the start: `store` if the list has it, else the first

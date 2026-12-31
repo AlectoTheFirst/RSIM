@@ -1,6 +1,8 @@
 //! The frames of the query view on the stored answers of
 //! `crates/rsim-cli/tests/golden/`.
 
+mod reference;
+
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;

@@ -188,14 +188,7 @@ impl App {
             return Vec::new();
         };
         match stage {
-            ClaimStage::Post => {
-                let Some(qid) = value.get("qid").and_then(Value::as_str) else {
-                    self.error = Some("the answer of the query has no qid".into());
-                    return Vec::new();
-                };
-                c.qid = Some(qid.to_string());
-                self.claim_request()
-            }
+            ClaimStage::Post => self.claim_request(),
             ClaimStage::Run => {
                 match serde_json::from_value::<ClaimOut>(value) {
                     Ok(o) => {

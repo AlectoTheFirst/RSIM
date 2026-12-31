@@ -2,6 +2,8 @@
 //! part table, the hop list of the selected path with its reply, the step
 //! panel and the packet replay on the hop list and on the map.
 
+mod reference;
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -152,7 +154,15 @@ impl QueryView {
     }
 
     pub(crate) fn current(&self, id: u64, stage: Stage, twin: Option<&str>) -> bool {
-        if twin != Some(self.requested_twin.as_str()) {
+        // A concurrent claim can resolve the same cold alias first. Its
+        // new pin still has to match the returned query reference.
+        if twin != Some(self.requested_twin.as_str())
+            && !(stage == Stage::Post
+                && self.requested_twin == "store"
+                && twin
+                    .and_then(rsim_contract::twin::snapshot_second)
+                    .is_some())
+        {
             return false;
         }
         match stage {
@@ -557,15 +567,7 @@ impl App {
         };
         if matches!(stage, Stage::Steps | Stage::WithDrawing | Stage::Full) {
             let served = value["twin"]["id"].as_str();
-            let requested = if down.is_empty() {
-                served
-            } else {
-                value["twin"]["base"].as_str()
-            };
-            if served.is_none()
-                || requested != Some(twin.as_str())
-                || (q.served_twin.is_some() && q.served_twin.as_deref() != served)
-            {
+            if q.served_twin.is_some() && q.served_twin.as_deref() != served {
                 self.error = Some("The query answer belongs to another twin.".into());
                 return Vec::new();
             }
@@ -574,11 +576,9 @@ impl App {
         let unreadable = |e: serde_json::Error| format!("the answer is not readable: {e}");
         match stage {
             Stage::Post => {
-                let Some(qid) = value.get("qid").and_then(Value::as_str) else {
-                    self.error = Some("the answer of the query has no qid".into());
+                let Some(qid) = q.qid.as_deref() else {
                     return Vec::new();
                 };
-                q.qid = Some(qid.to_string());
                 let map = q.map;
                 let path = format!("/v1/twins/{twin}/queries/{qid}");
                 let mut jobs = vec![self.json(
@@ -652,8 +652,13 @@ impl App {
                 if stage == Stage::WithDrawing {
                     q.inline_pending = false;
                     if let Some(value) = drawing {
-                        match serde_json::from_value(value) {
-                            Ok(out) => q.drawing = Some(out),
+                        match serde_json::from_value::<TopologyOut>(value) {
+                            Ok(out) if q.served_twin.as_ref() == Some(&out.twin.id) => {
+                                q.drawing = Some(out)
+                            }
+                            Ok(_) => {
+                                self.error = Some("The drawing belongs to another twin.".into())
+                            }
                             Err(e) => self.error = Some(unreadable(e)),
                         }
                     }

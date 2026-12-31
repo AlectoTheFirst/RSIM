@@ -758,11 +758,25 @@ impl App {
             Ok(v) => v,
             Err(e) => return self.request_failed(want, e),
         };
+        if self.bind_query_reference(&want, &value).is_none() {
+            self.error = Some("The query reference does not match this request.".into());
+            return Vec::new();
+        }
+        if self.query_resource(&want) && !self.query_answer_matches(&want, &value) {
+            self.error = Some("The query answer belongs to another twin or resource.".into());
+            return Vec::new();
+        }
         if matches!(
             want,
             Want::Page { .. }
-                | Want::Query { .. }
-                | Want::Claim { .. }
+                | Want::Query {
+                    stage: Stage::Steps | Stage::Full | Stage::WithDrawing | Stage::Step { .. },
+                    ..
+                }
+                | Want::Claim {
+                    stage: ClaimStage::Run,
+                    ..
+                }
                 | Want::Diff { .. }
                 | Want::Topology { .. }
                 | Want::Search { .. }
@@ -799,6 +813,9 @@ impl App {
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
+                    Ok(s) if self.pinned.as_deref() != Some(s.twin.id.as_str()) => {
+                        Lines::Refused("The source belongs to another twin.".into())
+                    }
                     Ok(s) => Lines::Lines(
                         s.source
                             .lines
@@ -828,12 +845,30 @@ impl App {
     }
 
     fn request_failed(&mut self, want: Want, e: ApiError) -> Vec<Job> {
+        if self.query_resource(&want)
+            && (matches!(e, ApiError::Problem { status: 410, .. })
+                || e.code() == "snapshot_replaced")
+        {
+            let message = format!(
+                "The query reference on {} expired. Select a current twin to run a new query.",
+                self.pinned.as_deref().unwrap_or("the selected twin")
+            );
+            if matches!(
+                want,
+                Want::Query {
+                    stage: Stage::Step { .. },
+                    ..
+                }
+            ) && let Some(step) = self.query.as_mut().and_then(|q| q.step.as_mut())
+            {
+                step.error = Some(message.clone());
+            }
+            self.error = Some(message);
+            return Vec::new();
+        }
         if let Want::Query { generation, stage } = want {
             if let Some(jobs) = self.query_failed(generation, stage, &e) {
                 return jobs;
-            }
-            if e.code() == "snapshot_replaced" {
-                return self.replaced();
             }
             return self.failed(e);
         }
@@ -859,7 +894,12 @@ impl App {
                     return self.failed(e);
                 }
                 if let Some(p) = &mut self.panel {
-                    p.lines.insert(span, Lines::Refused(e.to_string()));
+                    let message = if matches!(e, ApiError::Problem { status: 410, .. }) {
+                        "The source reference expired.".into()
+                    } else {
+                        e.to_string()
+                    };
+                    p.lines.insert(span, Lines::Refused(message));
                 }
                 Vec::new()
             }
@@ -898,7 +938,7 @@ impl App {
         if first {
             let chosen = self.start_twin.clone().or_else(|| list.first());
             match chosen {
-                Some(c) if list.entry(&c).is_some() => {
+                Some(c) if list.selectable(&c) => {
                     self.pinned = Some(list.pin(&c).unwrap_or_else(|| c.clone()));
                     self.chosen = Some(c);
                 }
@@ -906,7 +946,8 @@ impl App {
                 None => self.error = Some("the instance has no twin".into()),
             }
         }
-        let repinned = repin && self.chosen.as_deref() == Some("store");
+        let repinned =
+            repin && !self.query_view(self.screen) && self.chosen.as_deref() == Some("store");
         if repinned {
             self.keep_rows();
             if let Some(h) = list.pin("store") {
@@ -917,7 +958,11 @@ impl App {
                 self.pinned = Some(h);
             }
         }
-        self.newer = self.pinned.as_deref().and_then(|p| list.newer_than(p));
+        self.newer = self
+            .pinned
+            .as_deref()
+            .filter(|_| self.chosen.as_deref() == Some("store"))
+            .and_then(|p| list.newer_than(p));
         // `reload` reads the new list through `App::against`.
         self.twins = Some(list);
         if repinned || (first && self.screen == Screen::Table) {
@@ -1239,6 +1284,8 @@ impl App {
                 _ => None,
             })
             .collect();
+        self.pending
+            .retain(|_, want| !matches!(want, Want::Source { .. }));
         self.panel = Some(panel);
         self.focus = Focus::Panel;
         self.slide = self
@@ -1757,8 +1804,8 @@ impl App {
 
     fn choose_twin(&mut self, id: &str) -> Vec<Job> {
         let pin = self.twins.as_ref().and_then(|l| {
-            l.entry(id)?;
-            Some(l.pin(id).unwrap_or_else(|| id.to_string()))
+            l.selectable(id)
+                .then(|| l.pin(id).unwrap_or_else(|| id.to_string()))
         });
         let Some(pin) = pin else {
             self.error = Some(format!("the instance has no twin {id}"));

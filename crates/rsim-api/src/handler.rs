@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::problem::{Problem, problem};
-use crate::qid;
+use crate::qid::{self, percent_encode};
 use rsim_inventory::Principal;
 
 /// The version of the contract in an ETag: the crate version and the JSON
@@ -820,20 +820,6 @@ fn method(req: &Request, allowed: &str) -> Result<(), Problem> {
             format!("{} not allowed, allowed {allowed}", req.method),
         ))
     }
-}
-
-/// A query parameter in percent encoding: each byte other than a letter, a
-/// digit, `-`, `.`, `_`, `~` and `,` is encoded.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b',') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn route(
