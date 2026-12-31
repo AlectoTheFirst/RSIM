@@ -57,6 +57,9 @@ struct Binding {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
+    /// Interfaces whose availability was selected on this path. This is a
+    /// property of the network, shared by every header and its reply.
+    selected_links: Option<Arc<BTreeSet<(DeviceId, InterfaceId)>>>,
     /// Inactive headers retain their own sessions, writers and pending NAT hooks.
     inactive: Arc<Suspended>,
     active: Option<Arc<HeaderScope>>,
@@ -92,6 +95,17 @@ pub struct TransportId {
 }
 
 impl FlowState {
+    pub fn selected_link(&self, device: &DeviceId, interface: &InterfaceId) -> bool {
+        self.selected_links
+            .as_ref()
+            .is_some_and(|links| links.iter().any(|(d, i)| d == device && i == interface))
+    }
+
+    pub fn select_link(&mut self, device: &DeviceId, interface: &InterfaceId) {
+        Arc::make_mut(self.selected_links.get_or_insert_with(Arc::default))
+            .insert((device.clone(), interface.clone()));
+    }
+
     fn switch_header(&self, target: Option<Arc<HeaderScope>>) -> Self {
         if self.active == target {
             return self.clone();
@@ -103,6 +117,7 @@ impl FlowState {
             .remove(&target)
             .map(Arc::unwrap_or_clone)
             .unwrap_or_default();
+        next.selected_links = current.selected_links.take();
         headers.insert(current.active.take(), Arc::new(current));
         next.active = target;
         next.inactive = saved;
@@ -344,6 +359,7 @@ impl FlowState {
     /// Calls `f` with each packet set of the flow state.
     pub(crate) fn each_held_set(&self, f: &mut dyn FnMut(&PacketSet)) {
         let FlowState {
+            selected_links: _,
             inactive,
             active: _,
             inherited: _,
@@ -694,6 +710,7 @@ impl FlowState {
             })
             .collect();
         FlowState {
+            selected_links: self.selected_links.clone(),
             active: self.active.clone(),
             inherited: Arc::clone(&self.inherited),
             pools: self.pools.clone(),

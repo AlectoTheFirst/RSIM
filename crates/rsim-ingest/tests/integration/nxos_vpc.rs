@@ -1811,6 +1811,149 @@ fn reaching_the_active_virtual_ip_requires_a_surviving_access_member() {
 }
 
 #[test]
+fn an_unread_vpc_member_can_change_vip_delivery_without_changing_the_remote_drop() {
+    // Keep the original capture without either LACP read. The remaining
+    // interface has carrier. It may have joined Po30 or been suspended.
+    for (lost, peer, member, row) in [
+        ("device-down vpca", "vpcb", "Ethernet1/2", 3),
+        ("device-down vpcb", "vpca", "Ethernet1/1", 2),
+        ("link-down vpca:port-channel20", "vpcb", "Ethernet1/2", 3),
+        ("link-down vpcb:port-channel20", "vpca", "Ethernet1/1", 2),
+    ] {
+        let t = cut_vpc(gateway_inputs(), &[lost]).builder.build().unwrap();
+        let local = gateway_probe(&t, "198.51.100.1");
+        assert_eq!(
+            local.single_summary().unwrap().kind(),
+            Some(VerdictKind::Deliver)
+        );
+        assert_eq!(local.branch_count(), 1);
+        for dst in ["10.9.9.9", "192.0.2.1"] {
+            // Only vpca is the observed owner of the virtual address.
+            if dst == "192.0.2.1" && lost != "link-down vpcb:port-channel20" {
+                continue;
+            }
+            let a = gateway_probe(&t, dst);
+            let paths = show(&a);
+            let vip = dst == "192.0.2.1";
+            let summary = a.single_summary().unwrap();
+            if vip {
+                assert!(
+                    matches!(summary.verdict(), Some(Verdict::Unknown(r))
+                    if r.code == ReasonCode::SelectionNotCollected),
+                    "{lost}: {paths:#?}"
+                );
+            } else {
+                assert_eq!(
+                    summary.kind(),
+                    Some(VerdictKind::Drop),
+                    "{lost}: {paths:#?}"
+                );
+            }
+            assert_eq!(paths.len(), 2, "{lost}: {paths:#?}");
+            assert_eq!(a.replies.len(), usize::from(vip));
+            let mut cases = BTreeSet::new();
+            for b in a.branches() {
+                let steps = &paths[b.index].1;
+                let via_peer = has(steps, "acc1/out/port-channel30");
+                assert!(cases.insert(via_peer), "{lost}: {paths:#?}");
+                let choice = b
+                    .steps
+                    .iter()
+                    .find(|step| {
+                        step.alternative
+                            .as_ref()
+                            .is_some_and(|alt| alt.kind == AlternativeKind::Candidate)
+                    })
+                    .expect("membership is an uncertain selection, not ECMP");
+                let alt = choice.alternative.as_ref().unwrap();
+                assert_eq!(alt.count, 2);
+                assert!(
+                    choice
+                        .provenance
+                        .contains(&rsim_core::SourceSpan::row("acc1/interfaces", row)),
+                    "{lost}: {choice:?}"
+                );
+                assert!(
+                    choice.reason.detail.contains(member) || alt.label.contains(member),
+                    "{lost}: {choice:?}"
+                );
+                assert_eq!(
+                    has(steps, &format!("{peer}/route")),
+                    via_peer,
+                    "{lost}: {steps:#?}"
+                );
+                if vip && via_peer {
+                    assert_eq!(b.verdict.kind(), VerdictKind::Deliver);
+                    let reply = a.reply_of(b.index).expect("only the VIP owner replies");
+                    assert_eq!(
+                        reply.single_summary().unwrap().kind(),
+                        Some(VerdictKind::Drop)
+                    );
+                } else {
+                    assert_eq!(b.verdict.kind(), VerdictKind::Drop);
+                    assert!(a.reply_for(&b).is_none());
+                    if via_peer {
+                        assert_eq!(b.steps.last().unwrap().reason.code, ReasonCode::NoRoute);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backup_default_prevents_treating_an_uncertain_channel_as_a_pure_miss() {
+    let mut inputs = gateway_inputs();
+    let Input::Nxos {
+        name,
+        config,
+        sections,
+        collected,
+        ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(name, "acc1");
+    config.extend_from_slice(
+        b"interface Ethernet1/9\n  no switchport\n  ip address 198.51.100.5/30\n  no shutdown\nip route 0.0.0.0/0 198.51.100.6 200\n",
+    );
+    let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+    let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    state["TABLE_interface"]["ROW_interface"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"interface":"Ethernet1/9","admin_state":"up","state":"up"}));
+    *bytes = serde_json::to_vec(&state).unwrap();
+    collected
+        .links
+        .push(link(name, "Ethernet1/9", "00:00:5e:00:53:39"));
+    collected.routes.push(RouteRow {
+        prefix: "198.51.100.4/30".into(),
+        interface: Some("Ethernet1/9".into()),
+        ..route(name)
+    });
+    // With a floating static backup via Ethernet1/9, losing Po30 would
+    // fail over rather than miss; the route must not claim a pure miss.
+    let t = cut_vpc(inputs, &["link-down vpca:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let remote = gateway_probe(&t, "10.9.9.9");
+    assert_eq!(
+        remote.single_summary().unwrap().kind(),
+        Some(VerdictKind::Unknown),
+        "{:#?}",
+        show(&remote)
+    );
+    let local = gateway_probe(&t, "198.51.100.1");
+    assert_eq!(
+        local.single_summary().unwrap().kind(),
+        Some(VerdictKind::Deliver)
+    );
+}
+
+#[test]
 fn a_vpc_loop_drop_cites_its_member_command_and_the_matching_peer_row() {
     use rsim_core::SourceSpan;
 

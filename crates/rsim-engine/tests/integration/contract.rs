@@ -3673,3 +3673,84 @@ fn ip_ingress_splits_families_and_keeps_conflicting_reports_as_candidates() {
         check_contract(&f, &both, &ctx, &branches).unwrap();
     }
 }
+
+#[test]
+fn conditional_route_withdrawal_and_pending_link_satisfy_the_contract() {
+    use rsim_core::{ObjectId, PROTO_TCP, VrfId};
+    use rsim_functions::policy::PendingLink;
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteNextHop};
+
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let span = SourceSpan::line("acc1/interfaces", 2);
+    let mut fib = Fib::new();
+    fib.insert(
+        "0.0.0.0/0".parse().unwrap(),
+        Route::new(
+            RouteKind::Static,
+            vec![RouteNextHop {
+                interface: InterfaceId::new("port-channel30"),
+                gateway: Some(ip("192.0.2.1")),
+                next: fid("acc1/nexthop"),
+            }],
+            vec![span.clone()],
+        )
+        .with_withdrawal("no member state of Ethernet1/2"),
+    );
+    let lookup = RouteLookup {
+        meta: Meta::new("acc1/route", "acc1", &profile).with_span(span.clone()),
+        tables: BTreeMap::from([(VrfId::new("default"), fib)]),
+        fallback: None,
+        local: None,
+    };
+    let packets = PacketSet::single(
+        &arena,
+        &Header::request(ip("198.51.100.2"), ip("10.9.9.9"), PROTO_TCP),
+    );
+    let ctx = Context {
+        device: Attr::Known("acc1".into()),
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let state = FlowState::new();
+    let branches = lookup.apply(&packets, &ctx, &state);
+    assert_eq!(branches.len(), 2);
+    check_contract(&lookup, &packets, &ctx, &branches).unwrap();
+    let active = branches
+        .iter()
+        .find(|b| matches!(b.outcome, Outcome::Forward(_)))
+        .unwrap();
+    assert!(
+        active
+            .state
+            .selected_link(&"acc1".into(), &InterfaceId::new("port-channel30"))
+    );
+
+    let acl = rsim_functions::InterfaceAcl {
+        pending_link: Some(Box::new(PendingLink {
+            interface: InterfaceId::new("port-channel30"),
+            reason: "no member state of Ethernet1/2".into(),
+            spans: vec![span.clone()],
+        })),
+        observed: None,
+        dependencies: Vec::new(),
+        filter_local: None,
+        filter: AclMatch {
+            meta: Meta::new("acc1/acl-out/port-channel30", "acc1", &profile).with_span(span),
+            acl: ObjectId::new("acc1:acl-out/port-channel30"),
+            rules: Vec::new(),
+            default: RuleAction::Permit,
+            next: fid("acc1/out/port-channel30"),
+            skips_local: false,
+        },
+    };
+    let unselected = acl.apply(&packets, &ctx, &state);
+    check_contract(&acl, &packets, &ctx, &unselected).unwrap();
+    assert_eq!(unselected[0].outcome, Outcome::Unknown);
+    let selected = acl.apply(&packets, &ctx, &active.state);
+    check_contract(&acl, &packets, &ctx, &selected).unwrap();
+    assert_eq!(
+        selected[0].outcome,
+        Outcome::Forward(fid("acc1/out/port-channel30"))
+    );
+}

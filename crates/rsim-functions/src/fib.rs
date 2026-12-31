@@ -23,6 +23,8 @@ pub struct NextHopGroup {
     pub next_hops: Vec<RouteNextHop>,
     /// True if the forwarding group also has a discard alternative.
     pub discard: bool,
+    /// If this egress is unavailable there is no matching route.
+    pub may_withdraw: bool,
     pub unknown: Option<(ReasonCode, String)>,
     /// The assumption of a selection of the next hops that is not collected.
     pub selection: Option<String>,
@@ -275,6 +277,7 @@ impl Fib {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
             discard: route.has_discard(),
+            may_withdraw: route.may_withdraw(),
             unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
             selection: route.selection().map(str::to_string),
         });
@@ -527,6 +530,7 @@ impl Fib {
                 let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id))
                     .with_discard(g.discard);
                 match &g.selection {
+                    Some(why) if g.may_withdraw => r.with_withdrawal(why.clone()),
                     Some(why) => r.with_selection(why.clone()),
                     None => r,
                 }
@@ -992,6 +996,26 @@ mod tests {
             }],
             vec![SourceSpan::line("r1/routes", 1)],
         )
+    }
+
+    #[test]
+    fn a_conditional_miss_is_distinct_from_a_discard_and_an_installed_route() {
+        let p: Prefix = "198.51.100.0/24".parse().unwrap();
+        let stable = route("Po3");
+        let conditional = stable.clone().with_withdrawal("missing carrier");
+        let discard = stable
+            .clone()
+            .with_discard(true)
+            .with_selection("missing carrier");
+        let mut table = Fib::new();
+        for r in [&conditional, &discard, &stable, &conditional] {
+            table.insert(p, r.clone());
+            table.shrink_to_fit();
+            assert_eq!(table.get(&p).as_ref(), Some(r));
+            let (_, g) = table.lookup(p.addr()).unwrap();
+            assert_eq!(g.may_withdraw, *r == conditional);
+            assert_eq!(g.discard, *r == discard);
+        }
     }
 
     #[test]

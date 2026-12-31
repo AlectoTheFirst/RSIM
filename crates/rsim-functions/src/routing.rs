@@ -105,6 +105,9 @@ pub struct Route {
     next_hops: Vec<RouteNextHop>,
     /// An installed discard alternative alongside the forwarding hops.
     discard: bool,
+    /// With the sole egress unavailable the lookup misses, including
+    /// every less specific prefix. This is distinct from a null route.
+    may_withdraw: bool,
     pub spans: Vec<SourceSpan>,
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
@@ -122,6 +125,7 @@ impl Route {
             kind,
             next_hops,
             discard: false,
+            may_withdraw: false,
             spans,
             unknown: None,
             selection: None,
@@ -161,6 +165,7 @@ impl Route {
             kind,
             next_hops: Vec::new(),
             discard: false,
+            may_withdraw: false,
             spans,
             unknown: Some((code, why.into())),
             selection: None,
@@ -177,6 +182,18 @@ impl Route {
     /// True for a group with both forwarding and discard alternatives.
     pub fn has_discard(&self) -> bool {
         self.discard
+    }
+
+    /// Record the two outcomes of a conditional single-egress lookup.
+    /// The caller has checked the inactive table for replacement routes.
+    pub fn with_withdrawal(mut self, why: impl Into<String>) -> Self {
+        assert!(self.next_hops.len() == 1 && !self.discard);
+        self.may_withdraw = true;
+        self.with_selection(why)
+    }
+
+    pub fn may_withdraw(&self) -> bool {
+        self.may_withdraw
     }
 
     pub fn next_hops(&self) -> &[RouteNextHop] {
@@ -366,7 +383,7 @@ impl RouteLookup {
                 if out.len() > room {
                     return out;
                 }
-                let count = g.group.next_hops.len() + usize::from(g.group.discard);
+                let count = self.action_count(g.group, state);
                 if g.group.unknown.is_none()
                     && matches!(
                         g.group.kind,
@@ -383,23 +400,7 @@ impl RouteLookup {
                 }
                 self.route_branches(&mut out, vrf, g, ctx, state);
             }
-            let no_route = match &self.fallback {
-                Some(next) => self.meta.forward(
-                    unmatched.clone(),
-                    next,
-                    ReasonCode::NoRoute,
-                    format!("no route in VRF {vrf}, next table"),
-                    ctx.clone(),
-                    state,
-                ),
-                None => self.meta.drop(
-                    unmatched,
-                    ReasonCode::NoRoute,
-                    format!("no route in VRF {vrf}"),
-                    ctx,
-                    state,
-                ),
-            };
+            let no_route = self.miss(unmatched, vrf, ctx, state);
             push_nonempty(&mut out, no_route);
             if differs {
                 for branch in &mut out[first..] {
@@ -449,6 +450,32 @@ impl RouteLookup {
         for b in &mut out[start..] {
             b.rib_guard = Some(flag);
         }
+    }
+
+    fn miss(&self, packets: PacketSet, vrf: &VrfId, ctx: &Context, state: &FlowState) -> Branch {
+        match &self.fallback {
+            Some(next) => self.meta.forward(
+                packets,
+                next,
+                ReasonCode::NoRoute,
+                format!("no route in VRF {vrf}, next table"),
+                ctx.clone(),
+                state,
+            ),
+            None => self.meta.drop(
+                packets,
+                ReasonCode::NoRoute,
+                format!("no route in VRF {vrf}"),
+                ctx,
+                state,
+            ),
+        }
+    }
+
+    fn action_count(&self, group: &crate::NextHopGroup, state: &FlowState) -> usize {
+        let missing = group.may_withdraw
+            && !state.selected_link(&self.meta.device, &group.next_hops[0].interface);
+        group.next_hops.len() + usize::from(group.discard) + usize::from(missing)
     }
 
     fn group_branches(
@@ -559,8 +586,7 @@ impl RouteLookup {
             RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_) => {}
         }
         let hops = &g.group.next_hops;
-        let count =
-            u32::try_from(hops.len() + usize::from(g.group.discard)).expect("too many next hops");
+        let count = u32::try_from(self.action_count(g.group, state)).expect("too many next hops");
         if count == 0 {
             let (code, detail) = match &g.group.unknown {
                 Some((code, why)) => (*code, format!("route {what} in VRF {vrf}, {why}")),
@@ -596,6 +622,9 @@ impl RouteLookup {
                 }
                 if g.group.discard {
                     key.push_str(" discard");
+                }
+                if g.group.may_withdraw {
+                    key.push_str(" no route");
                 }
                 key
             };
@@ -643,9 +672,27 @@ impl RouteLookup {
                     state,
                 )
                 .with_spans(spans.clone());
-            out.push(emit(b, u32::try_from(i).expect("too many next hops"), via));
+            let mut b = b;
+            let label = if g.group.may_withdraw && count > 1 {
+                b.state.select_link(&self.meta.device, &nh.interface);
+                format!(
+                    "{via}, {} (active)",
+                    g.group.selection.as_deref().expect("conditional route")
+                )
+            } else {
+                via
+            };
+            out.push(emit(
+                b,
+                u32::try_from(i).expect("too many next hops"),
+                label,
+            ));
         }
-        if g.group.discard {
+        if g.group.may_withdraw && count > 1 {
+            let b = self.miss(set, vrf, ctx, state).with_spans(spans);
+            let why = g.group.selection.as_deref().expect("conditional route");
+            out.push(emit(b, count - 1, format!("no route, {why} (inactive)")));
+        } else if g.group.discard {
             let b = self
                 .meta
                 .drop(

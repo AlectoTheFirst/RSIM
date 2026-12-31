@@ -525,9 +525,6 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
-        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
-            p.unhandled.push(why.clone());
-        }
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
         }
@@ -970,6 +967,7 @@ pub(crate) fn inputs(
     for p in active {
         let i = &p.i;
         let filtered = i.acl_in.is_some()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
             || i.acl6_in.is_some()
             || !i.unhandled.is_empty()
             || !i.gates.is_empty();
@@ -1939,8 +1937,11 @@ pub(crate) fn next_hops(
             );
         }
     }
-    let filtered_out = |i: &nxos::config::Interface| {
-        i.acl_out.is_some() || i.acl6_out.is_some() || !i.unhandled.is_empty()
+    let filtered_out = |i: &nxos::config::Interface, l: &L| {
+        i.acl_out.is_some()
+            || i.acl6_out.is_some()
+            || !i.unhandled.is_empty()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
     };
     let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
@@ -1951,7 +1952,7 @@ pub(crate) fn next_hops(
             .iter()
             .map(|p| {
                 let i = &p.i;
-                let f = if filtered_out(i) {
+                let f = if filtered_out(i, l) {
                     format!("acl-out/{}", i.name)
                 } else if i.qos_out.is_some() {
                     format!("qos-out/{}", i.name)
@@ -1973,7 +1974,7 @@ pub(crate) fn next_hops(
             Some(_) => format!("qos-out/{}", i.name),
             None => out.clone(),
         };
-        if filtered_out(i) {
+        if filtered_out(i, l) {
             let f = l.interface_acl(i, i.acl_out.as_ref(), "out", &after_acl);
             l.add(f);
         }
@@ -2441,18 +2442,19 @@ pub(crate) fn fib(
         };
         t.insert(all, gap);
     }
-    if (ipv4_read || ipv6_read)
+    let withdrawals = if (ipv4_read || ipv6_read)
         && let Some(rib) = rib
     {
         guard(
             l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read,
-        );
+        )
     } else {
         for (p, r) in locals {
             t.insert(p, r);
         }
-    }
-    l.channels.apply(&mut t, hops.pass, &owners);
+        Default::default()
+    };
+    l.channels.apply(&mut t, hops.pass, &owners, &withdrawals);
     t
 }
 
@@ -2475,7 +2477,7 @@ fn guard(
     hops: &Hops,
     v4: bool,
     v6: bool,
-) {
+) -> crate::bundles::Withdrawals {
     let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
         interface: InterfaceId::new(iface),
         gateway: gw,
@@ -2632,6 +2634,9 @@ fn guard(
     l.out.igp.push((vrf.to_string(), input));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
+    let withdrawals =
+        l.channels
+            .withdrawals(hops.pass, vrf, &cands, (hops.rules)(vrf), hops.platform);
     let (computed, sides) = crate::guard::install_for_guard(
         cands,
         (hops.rules)(vrf),
@@ -2661,6 +2666,7 @@ fn guard(
         &mut l.out.steady,
     );
     crate::scenario::finish_imports(hops.pass, bgp.as_ref(), t, &sides, hops.platform);
+    withdrawals
 }
 
 /// The rules of the device for a next hop whose longest match is a default

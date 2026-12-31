@@ -360,10 +360,22 @@ impl ObservedAcl {
     }
 }
 
+/// Bundle evidence that must be resolved before crossing an interface.
+/// A conditional route may already have selected its live branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLink {
+    pub interface: InterfaceId,
+    pub reason: String,
+    pub spans: Vec<SourceSpan>,
+}
+
 /// The ACLs on an interface. The local filter selects which packets from
 /// the device take the same rules as transit packets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterfaceAcl {
+    /// Bundle evidence that must be resolved before crossing the port.
+    /// A conditional route may already have selected its live branch.
+    pub pending_link: Option<Box<PendingLink>>,
     pub observed: Option<std::sync::Arc<ObservedAcl>>,
     pub filter: AclMatch,
     pub dependencies: Vec<ObjectId>,
@@ -388,6 +400,9 @@ impl NetFunction for InterfaceAcl {
     }
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         self.filter.each_span(f);
+        if let Some(link) = &self.pending_link {
+            link.spans.iter().for_each(&mut *f);
+        }
         if let Some(obs) = &self.observed {
             each_rule_span(&obs.spans, &obs.rules, f);
         }
@@ -435,6 +450,22 @@ impl NetFunction for InterfaceAcl {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if let Some(link) = &self.pending_link {
+            if !state.selected_link(&self.filter.meta.device, &link.interface) {
+                return vec![
+                    self.filter
+                        .meta
+                        .unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            link.reason.clone(),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(link.spans.clone()),
+                ];
+            }
+        }
         let configured = self.configured(input, ctx, state);
         let Some(observed) = &self.observed else {
             return configured;

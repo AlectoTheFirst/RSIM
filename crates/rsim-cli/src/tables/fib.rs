@@ -24,6 +24,7 @@ pub(super) fn hops(route: &Route) -> Vec<String> {
             None => h.interface.to_string(),
         })
         .chain(route.has_discard().then(|| "discard".to_string()))
+        .chain(route.may_withdraw().then(|| "no route".to_string()))
         .collect()
 }
 
@@ -133,7 +134,14 @@ impl Source<'_> {
             }),
             "next_hops" => json!(hops(route())),
             "provenance" => json!(spans(&route().spans)),
-            "reason" => json!(route().unknown_reason()),
+            "reason" => {
+                let route = route();
+                json!(if route.may_withdraw() {
+                    route.selection()
+                } else {
+                    route.unknown_reason()
+                })
+            }
             _ => unreachable!("validated FIB projection"),
         }
     }

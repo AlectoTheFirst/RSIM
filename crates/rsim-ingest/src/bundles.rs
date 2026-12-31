@@ -471,6 +471,9 @@ pub(crate) struct Port {
 #[derive(Default)]
 pub(crate) struct Selection {
     pub uncertain: BTreeMap<String, String>,
+    /// Survivor bounds admit both an operational group and a withdrawal.
+    /// Conflicts and unsupported administrative states are separate.
+    conditional: BTreeSet<String>,
     pub down: BTreeSet<String>,
     spans: BTreeMap<String, Vec<SourceSpan>>,
 }
@@ -581,6 +584,13 @@ pub(crate) fn select(
             ))
         };
         if let Some(why) = reason {
+            if changed
+                && !conflict
+                && remaining.definite < required
+                && remaining.possible >= required
+            {
+                result.conditional.insert(name.to_string());
+            }
             result.uncertain.insert(name.to_string(), why);
         }
         result.spans.insert(name.to_string(), spans);
@@ -589,6 +599,86 @@ pub(crate) fn select(
 }
 
 impl Selection {
+    /// Recompute recursive resolution without the uncertain interface.
+    /// An inactive candidate may miss only when every covering route
+    /// disappears, including less specific routes and backup candidates.
+    /// Keep a dynamic routing change separate from this local proof.
+    pub fn withdrawals(
+        &self,
+        pass: &crate::scenario::Pass,
+        vrf: &str,
+        candidates: &[rsim_routing::Candidate],
+        rules: rsim_routing::DefaultRules,
+        platform: rsim_routing::Platform,
+    ) -> Withdrawals {
+        use rsim_functions::RouteKind;
+        let mut out = Withdrawals::default();
+        let crate::scenario::Pass::Scenario(edit) = pass else {
+            return out;
+        };
+        let Some(base) = edit.base.get(vrf) else {
+            return out;
+        };
+        if self.conditional.is_empty() {
+            return out;
+        }
+        let complex: BTreeSet<rsim_core::Prefix> = candidates
+            .iter()
+            .filter(|c| {
+                matches!(c.route.kind, RouteKind::Learned(_))
+                    || c.route.unknown_reason().is_some()
+                    || c.route.next_hops().len() > 1
+            })
+            .map(|c| c.prefix)
+            .collect();
+        let has_covering = |p: rsim_core::Prefix, check: &dyn Fn(rsim_core::Prefix) -> bool| {
+            let addr = p.addr();
+            (0..=p.len())
+                .rev()
+                .any(|len| check(rsim_core::Prefix::new(addr, len)))
+        };
+        for port in &self.conditional {
+            let on_link = |iface: &str| {
+                iface == port || iface.strip_prefix(port).is_some_and(|s| s.starts_with('.'))
+            };
+            if !candidates.iter().any(|c| {
+                c.route
+                    .next_hops()
+                    .iter()
+                    .any(|h| on_link(h.interface.as_str()))
+            }) {
+                continue;
+            }
+            let surviving = candidates
+                .iter()
+                .filter(|c| {
+                    !c.route
+                        .next_hops()
+                        .iter()
+                        .any(|h| on_link(h.interface.as_str()))
+                })
+                .cloned()
+                .collect();
+            let other = rsim_routing::install::install_with_profile(surviving, rules, platform);
+            for entry in base.collected.ordered() {
+                let p = entry.prefix;
+                let [hop] = entry.group.next_hops.as_slice() else {
+                    continue;
+                };
+                if !on_link(hop.interface.as_str())
+                    || !matches!(entry.kind, RouteKind::Connected | RouteKind::Static)
+                    || has_covering(p, &|q| complex.contains(&q))
+                    || has_covering(p, &|q| base.backups.contains_key(&q))
+                    || has_covering(p, &|q| other.get_ref(&q).is_some())
+                {
+                    continue;
+                }
+                out.0.insert(p, hop.interface.clone());
+            }
+        }
+        out
+    }
+
     pub fn spans(&self, name: &str) -> &[SourceSpan] {
         let base = name.split_once('.').map_or(name, |p| p.0);
         self.spans.get(base).map_or(&[], Vec::as_slice)
@@ -601,6 +691,7 @@ impl Selection {
         table: &mut rsim_functions::Fib,
         pass: &crate::scenario::Pass,
         locals: &[(rsim_core::Prefix, &str, SourceSpan)],
+        withdrawals: &Withdrawals,
     ) {
         use rsim_functions::{Route, RouteKind};
         let sc = match pass {
@@ -640,6 +731,25 @@ impl Selection {
             if let [hop] = route.next_hops()
                 && let Some(why) = doubt(hop.interface.as_str())
             {
+                if withdrawals.0.get(&prefix) == Some(&hop.interface)
+                    && !route.has_discard()
+                    && route.selection().is_none()
+                    && matches!(route.kind, RouteKind::Connected | RouteKind::Static)
+                {
+                    let mut conditional = route.clone().with_withdrawal(why);
+                    conditional
+                        .spans
+                        .extend_from_slice(self.spans(hop.interface.as_str()));
+                    if let Some(s) = sc {
+                        conditional.spans.extend_from_slice(&s.spans);
+                    }
+                    let flag = table.guard(&prefix);
+                    table.insert(prefix, conditional);
+                    if let Some(flag) = flag {
+                        table.set_guard(&prefix, flag);
+                    }
+                    continue;
+                }
                 table.insert(
                     prefix,
                     unknown(hop.interface.as_str(), why, route.kind, route.spans.clone()),
@@ -648,6 +758,9 @@ impl Selection {
         }
     }
 }
+
+#[derive(Default)]
+pub(crate) struct Withdrawals(BTreeMap<rsim_core::Prefix, rsim_core::InterfaceId>);
 
 /// The reason of each port channel or bundle of `channel`, the port channel
 /// of each member port of the config, whose state `members` does not give:

@@ -570,9 +570,6 @@ fn active_interfaces(
             i.unhandled
                 .push("ip access-group out on an interface with a NAT role".into());
         }
-        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
-            i.unhandled.push(why.clone());
-        }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
             let has = |ranges: &[(u16, u16)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&v));
             let mut filtered = false;
@@ -1002,6 +999,7 @@ pub fn lower_state(
     for i in &active {
         let gate = vxlan_gate(i);
         let filtered = i.acl_in.is_some()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
             || i.acl6_in.is_some()
             || !i.epbr.is_empty()
             || !i.unhandled.is_empty()
@@ -1343,28 +1341,49 @@ pub fn lower_state(
         .filter(|i| l.iface_gated(&i.name))
         .map(|i| i.name.clone())
         .collect();
+    let pending_bundles: BTreeSet<String> = active
+        .iter()
+        .filter(|i| crate::bundles::reason(&l.channels.uncertain, &i.name).is_some())
+        .map(|i| i.name.clone())
+        .collect();
     let filtered_out = |i: &Interface| {
         i.acl_out.is_some()
             || i.acl6_out.is_some()
             || !i.unhandled.is_empty()
             || gated.contains(&i.name)
+            || pending_bundles.contains(&i.name)
     };
     // The next hops of the outer header of a VXLAN packet. An egress with an
     // output ACL, a NAT role or a line not lowered gives Unknown
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
     for i in &active {
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
-            let why = if gated.contains(&i.name) {
-                format!("{}: collected links row not read", i.name)
+            let (why, span) = if gated.contains(&i.name) {
+                (
+                    format!("{}: collected links row not read", i.name),
+                    l.span(i.lines),
+                )
+            } else if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
+                (
+                    format!("{}: {why}", i.name),
+                    l.channels
+                        .spans(&i.name)
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| l.span(i.lines)),
+                )
             } else if let Some(why) = unnumbered_problem(&cfg.interfaces, i) {
-                format!("{}: {why}", i.name)
+                (format!("{}: {why}", i.name), l.span(i.lines))
             } else {
-                format!(
-                    "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
-                    i.name
+                (
+                    format!(
+                        "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
+                        i.name
+                    ),
+                    l.span(i.lines),
                 )
             };
-            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, l.span(i.lines));
+            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, span);
             l.add(s);
         }
     }
@@ -1661,6 +1680,7 @@ fn vxlan_mcast_out(
                     && (i.acl_out.is_some()
                         || i.acl6_out.is_some()
                         || !i.unhandled.is_empty()
+                        || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
                         || i.nat.is_some()
                         || l.iface_gated(&i.name))
             });
@@ -2818,7 +2838,20 @@ impl L<'_> {
                 .get(&(i.name.clone(), dir.to_owned()))
                 .cloned()
         };
+        let pending_link = crate::bundles::reason(&self.channels.uncertain, &i.name).map(|why| {
+            Box::new(rsim_functions::policy::PendingLink {
+                interface: InterfaceId::new(&i.name),
+                reason: why.clone(),
+                spans: self.channels.spans(&i.name).to_vec(),
+            })
+        });
+        if dir == "in"
+            && let Some(link) = &pending_link
+        {
+            self.note(format!("{}: {}", i.name, link.reason));
+        }
         rsim_functions::InterfaceAcl {
+            pending_link,
             observed,
             dependencies,
             filter_local,
@@ -3645,7 +3678,7 @@ impl L<'_> {
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if (collected || v6) && unread.is_empty() {
+        let withdrawals = if (collected || v6) && unread.is_empty() {
             self.guard(
                 &mut t,
                 locals,
@@ -3658,12 +3691,13 @@ impl L<'_> {
                 vx,
                 guard,
                 collected,
-            );
+            )
         } else {
             for (p, r) in locals {
                 t.insert(p, r);
             }
-        }
+            Default::default()
+        };
         if let Some(paths) = vx.st.unread_paths.get(vrf) {
             for (&prefix, spans) in paths {
                 let detail = vx
@@ -3698,7 +3732,7 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
-        self.channels.apply(&mut t, vx.pass, &owners);
+        self.channels.apply(&mut t, vx.pass, &owners, &withdrawals);
         t
     }
 
@@ -3855,7 +3889,7 @@ impl L<'_> {
         vx: &Vx<'_>,
         record: bool,
         v4: bool,
-    ) {
+    ) -> crate::bundles::Withdrawals {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
         let v6 = ipv6_table(vx.st, col, vrf);
@@ -4088,6 +4122,8 @@ impl L<'_> {
             }
         }
         crate::scenario::finish_imports(pass, bgp.as_ref(), t, &sides, PLATFORM);
+        self.channels
+            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM)
     }
 }
 

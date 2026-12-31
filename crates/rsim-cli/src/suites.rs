@@ -434,6 +434,7 @@ mod tests {
                     None => Rule::unhandled_within("10", replies, span.clone()),
                 };
                 Some(Arc::new(InterfaceAcl {
+                    pending_link: None,
                     filter: AclMatch {
                         meta: Meta::new(id, "r1", &rsim_topologies::generic_router()),
                         acl: ObjectId::new(id),

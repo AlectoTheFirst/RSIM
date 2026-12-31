@@ -1080,9 +1080,6 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
             continue;
         }
         let mut lowered = port(i, admin, cfg, st);
-        if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
-            lowered.unhandled.push(why.clone());
-        }
         let processing = processing(l, i, st);
         if matches!(processing.0, IpProcessing::Unsupported(_)) {
             // An unsupported IPv4 assignment cannot block IPv6.

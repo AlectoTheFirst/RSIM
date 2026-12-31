@@ -119,7 +119,16 @@ impl View {
     /// The view of a route. A route with no next hop that is not a local or
     /// a discard route is unknown, with its reason.
     pub fn of(r: &Route) -> View {
-        Self::from_parts(r.kind, r.next_hops(), r.has_discard(), r.unknown_reason())
+        Self::from_parts(
+            r.kind,
+            r.next_hops(),
+            r.has_discard(),
+            if r.may_withdraw() {
+                r.selection()
+            } else {
+                r.unknown_reason()
+            },
+        )
     }
 
     fn borrowed(r: RouteRef<'_>) -> View {
@@ -127,7 +136,11 @@ impl View {
             r.kind,
             &r.group.next_hops,
             r.group.discard,
-            r.group.unknown.as_ref().map(|(_, reason)| reason.as_str()),
+            if r.group.may_withdraw {
+                r.group.selection.as_deref()
+            } else {
+                r.group.unknown.as_ref().map(|(_, reason)| reason.as_str())
+            },
         )
     }
 
