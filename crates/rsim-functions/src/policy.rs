@@ -450,21 +450,21 @@ impl NetFunction for InterfaceAcl {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        if let Some(link) = &self.pending_link {
-            if !state.selected_link(&self.filter.meta.device, &link.interface) {
-                return vec![
-                    self.filter
-                        .meta
-                        .unknown(
-                            input.clone(),
-                            ReasonCode::NotCollected,
-                            link.reason.clone(),
-                            ctx,
-                            state,
-                        )
-                        .with_spans(link.spans.clone()),
-                ];
-            }
+        if let Some(link) = &self.pending_link
+            && !state.selected_link(&self.filter.meta.device, &link.interface)
+        {
+            return vec![
+                self.filter
+                    .meta
+                    .unknown(
+                        input.clone(),
+                        ReasonCode::NotCollected,
+                        link.reason.clone(),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(link.spans.clone()),
+            ];
         }
         let configured = self.configured(input, ctx, state);
         let Some(observed) = &self.observed else {

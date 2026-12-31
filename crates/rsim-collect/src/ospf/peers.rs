@@ -672,7 +672,7 @@ impl Observations {
                     types: instance.types,
                     tag: instance.tag,
                 };
-                if matches!(instance.types, 0 | 1 | 2) {
+                if matches!(instance.types, 0..=2) {
                     group.rows.push(row);
                 }
             }

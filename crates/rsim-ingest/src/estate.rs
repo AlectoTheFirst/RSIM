@@ -481,14 +481,13 @@ impl SviPorts {
                 carrier
                     .reasons
                     .push(format!("{port} membership in VLAN {vlan} not known"));
-            } else if let Some(span) = config.svi_alternate(port, vlan) {
+            } else {
+                let span = config.svi_alternate(port, vlan)?;
                 carrier
                     .reasons
                     .push(format!("{port} forwarding in VLAN {vlan} after the change"));
                 carrier.spans.push(span.clone());
                 carrier.alternates.push(port.clone());
-            } else {
-                return None;
             }
             carrier.spans.extend_from_slice(channels.spans(port));
         }
