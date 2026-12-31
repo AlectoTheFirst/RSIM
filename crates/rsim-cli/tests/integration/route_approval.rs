@@ -206,3 +206,5 @@ fn identical_diagnostic_text_does_not_conflate_internal_failure_with_network_evi
         );
     }
 }
+
+mod vrf;
