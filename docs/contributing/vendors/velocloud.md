@@ -10,6 +10,10 @@ The [module merge](../../../crates/rsim-ingest/src/velocloud/effective.rs) check
 
 If the profile is unavailable, keep the edge overrides and mark the remaining rules unknown. An empty module body gives `Policy::NotRead`. In [rule matches](../../../crates/rsim-ingest/src/velocloud/rules.rs), open values such as `any` and `-1` leave the field unrestricted. Ignore disabled pre-NAT flags. Preserve known match fields when an active condition is unsupported, a value is unreadable or an object group is missing or contains a domain. Limit uncertainty to packets within those bounds.
 
+An optional Edge CLI target uses the existing SSH transport. Bind it to the enterprise device, edge logical ID and serial with `VelocloudSource::with_edge_arp`. See the [Edge CLI example](https://www.arista.com/assets/data/pdf/qsg/VC-SD-WAN-6.4-Operator-Guide.pdf#page=189). The collector issues `diag ARP_DUMP --count N` on each scheduled capture. Store row numbers and parsed columns in `edge_arp`. Exclude only the age column from change detection. A failed read, serial change or withdrawn target invalidates the old rows. Never derive SSH credentials or management addresses from Portal data.
+
+Resolve each LAN interface by name or by a unique mapped VLAN. Keep ARP evidence within the interface subnet and segment. Follow a joined link. On an open LAN, label the assumption that the observed neighbour owns its address. Use the [VeloCloud 6.4 ARP timeout rules](https://www.arista.com/en/admin-guide-vc-6-4/sd-wan-6-4-configure-device-settings-for-profiles) for ALIVE, REFRESH and DEAD. A missing row in a bounded read cannot prove a drop.
+
 ## Segment forwarding
 
 The [lowerer](../../../crates/rsim-ingest/src/velocloud/lower.rs) selects the LAN segment before session lookup. Established sessions bypass the stateful outbound firewall. A new SYN follows the ordinary rules. An unsolicited ACK drops in stateful mode and gives `Unknown` when the edge and segment state flags disagree. The [profile](../../../crates/rsim-ingest/src/velocloud/profile.rs) uses [`FirstPacket::TcpSyn`](../../../crates/rsim-functions/src/session.rs) for stateful traffic. ICMP and ICMPv6 errors without a session give `Unknown`. Commit stateful sessions before LAN forwarding or tunnel selection.
@@ -25,6 +29,8 @@ Use the edge-to-edge action for overlay steering and the edge-to-cloud action fo
 ## WAN links and tunnels
 
 Group listing rows by link logical ID. Prefer the row whose `internalId` matches the WAN module. Without a match, multiple rows are ambiguous. If the WAN module lists links, exclude groups that match neither an internal ID nor a logical ID. Use the module's `mode` for the link kind. A supplied carrier name can identify a private link only when there are no WAN module rows.
+
+On an edge or cluster identity change, refresh that edge and any control plane that references the changed member or cluster. Keep unrelated edges on their normal schedule.
 
 If either `_freshness.stale` or `_freshness.modules.stale` is true, discard that edge's retained WAN and control plane settings from the calculation. Keep current listing data and unrelated LAN forwarding. Record a controller disconnect as an edge note. Use WAN states and peer paths to determine availability.
 

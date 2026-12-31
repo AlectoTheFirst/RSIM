@@ -1176,14 +1176,19 @@ async fn the_modules_of_an_edge_that_leaves_the_listing_are_dropped() {
     tokio::time::advance(MINUTE).await;
     v.t.clear_log();
     fetch(&src, &d).await;
-    assert_eq!(
-        v.commands()
-            .iter()
-            .filter(|c| c.contains(MODULES))
-            .cloned()
-            .collect::<Vec<_>>(),
-        [post(MODULES, modules_body(12, 102))]
-    );
+    // The branch control plane explicitly names the returning hub in
+    // vpn.dataCenterEdges. Both module owners need a current observation.
+    let mut reads: Vec<_> = v
+        .commands()
+        .into_iter()
+        .filter(|c| c.contains(MODULES))
+        .collect();
+    reads.sort();
+    assert_eq!(reads, [command, post(MODULES, modules_body(12, 102))]);
+    tokio::time::advance(MINUTE).await;
+    v.t.clear_log();
+    fetch(&src, &d).await;
+    assert!(!v.commands().iter().any(|c| c.contains(MODULES)));
     assert_eq!(memory.edges(&id), ["edge-branch", "edge-hub"]);
 }
 
@@ -1836,5 +1841,661 @@ async fn restart_retries_a_failed_module_even_inside_the_new_refresh_interval() 
         assert_eq!(after["edge-branch"]["_freshness"]["stale"], stale);
         assert_eq!(after["edge-branch"]["WAN"], before["edge-branch"]["WAN"]);
         assert_eq!(after["edge-hub"]["_freshness"]["stale"], false);
+    }
+}
+
+/// The two edges have independent users LANs and the peer observations
+/// cover the two WAN pairs in each direction. Supply the hub's outbound
+/// policy too, so both LANs can originate requests.
+fn paired_enterprise() -> Vco {
+    let mut v = forwarding_enterprise();
+    let ent = &mut v.ents[0];
+    ent.peers.insert(
+        2,
+        json!([{
+            "edgeLogicalId":"e-br","peerType":"BRANCH","peerName":"branch-1",
+            "pathStatusCount":{"stable":2,"unstable":0,"standby":0,"dead":0,"unknown":0,"total":2}
+        }]),
+    );
+    let fw = ent.edges[0]["configuration"]["enterprise"]["modules"][3].clone();
+    ent.edges[1]["configuration"]["enterprise"]["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(fw);
+    let profile = ent.profiles[0]["modules"][3].clone();
+    ent.profiles[1]["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(profile);
+    v
+}
+
+const DUMP: &str = "diag ARP_DUMP --count 10";
+
+fn arp_source(
+    v: &Vco,
+    clock: &Arc<TokioClock>,
+    memory: Arc<VelocloudMemory>,
+    orch: Orchestrator,
+) -> Arc<dyn Source> {
+    let d = v.dev(0);
+    let mut source =
+        VelocloudSource::new(v.t.clone(), memory, clock.clone()).with_orchestrator(&d, orch);
+    for (edge, address) in [("e-br", "192.0.2.21"), ("e-hub", "192.0.2.22")] {
+        let target = Device {
+            id: edge.into(),
+            address: address.into(),
+            credential: "edge-read".into(),
+            site: None,
+            ..device("ent-1")
+        };
+        source = source.with_edge_arp(
+            &d,
+            edge,
+            velocloud::EdgeArp {
+                serial: format!("S-{edge}"),
+                target,
+                ssh: v.t.clone(),
+                count: 10_u32.try_into().unwrap(),
+            },
+        );
+    }
+    Arc::new(source)
+}
+
+fn paired_collector(v: &Vco, refresh: Duration) -> (tempfile::TempDir, Collector, Arc<TokioClock>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("store"),
+        rsim_store::Keys::provision_for(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let clock = Arc::new(TokioClock::new(T0));
+    let src = arp_source(
+        v,
+        &clock,
+        Arc::new(VelocloudMemory::new()),
+        Orchestrator {
+            refresh,
+            ..orchestrator()
+        },
+    );
+    let c = Collector::new(
+        store,
+        Box::new(v.devices()),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        clock.clone(),
+    )
+    .unwrap()
+    .with_source(src);
+    (dir, c, clock)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observation {
+    Alive,
+    Refresh,
+    Dead,
+    Conflict,
+    Missing,
+    Moved,
+    WrongVlan,
+    Stale,
+    Cold,
+    Outage,
+    MissingReverse,
+    Disabled,
+}
+
+fn arp_responses(v: &Vco, condition: Observation, age: u32) {
+    for (id, vlan) in [("e-br", 10), ("e-hub", 20)] {
+        let test = if id == "e-br" {
+            condition
+        } else {
+            Observation::Alive
+        };
+        let state = match test {
+            Observation::Dead => "DEAD",
+            Observation::Refresh => "REFRESH",
+            _ => "ALIVE",
+        };
+        let age = match test {
+            Observation::Dead => 1600,
+            Observation::Refresh => 180,
+            _ => age,
+        };
+        let ip = format!("10.{vlan}.{vlan}.20");
+        let port = if test == Observation::WrongVlan {
+            20
+        } else {
+            vlan
+        };
+        let mut dump = format!(
+            "Stale Timeout: 2min | Dead Timeout: 25min | Cleanup Timeout: 240min\nGE1\n192.0.2.1 00:00:5e:00:53:11 ALIVE 1s\n\nLAN-VLAN{port}\n{ip} 00:00:5e:00:53:{vlan} {state} {age}s\n"
+        );
+        if test == Observation::Conflict {
+            dump.push_str("10.10.10.20 00:00:5e:00:53:10 DEAD 1600s\n");
+        }
+        let reply = if test == Observation::Missing {
+            Err(TransportError::Timeout)
+        } else {
+            Ok(dump.into_bytes())
+        };
+        v.t.reply(id, DUMP, reply);
+    }
+}
+
+fn check_round_trip(
+    t: &rsim_cli::model::Loaded,
+    device: &str,
+    observation: Observation,
+    reverse: bool,
+) {
+    use Observation::*;
+    use rsim_core::{Destination, FieldValue::Known, Header, PROTO_TCP, ReasonCode, Verdict};
+    use rsim_engine::{Executor, Query, ReturnTarget};
+    let (near, far, src, dst, mac) = if reverse {
+        (
+            "e-hub",
+            "e-br",
+            "10.20.20.20",
+            "10.10.10.1",
+            "00:00:5e:00:53:20",
+        )
+    } else {
+        (
+            "e-br",
+            "e-hub",
+            "10.10.10.20",
+            "10.20.20.1",
+            "00:00:5e:00:53:10",
+        )
+    };
+    let src = src.parse().unwrap();
+    let dst = dst.parse().unwrap();
+    let ingress = format!("{device}/edge/{near}");
+    let peer = format!("{device}/edge/{far}");
+    let header = Header::request(src, dst, PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let a = Executor::new(&t.twin)
+        .run(&Query::path(&t.twin, &header).with_ingress(ingress.as_str(), "users"))
+        .unwrap();
+    let incomplete =
+        matches!(observation, Stale | Cold) || (reverse && observation == MissingReverse);
+    let dropped = !reverse && observation == Outage;
+    let branches = if incomplete || dropped { 1 } else { 2 };
+    let rendered = rsim_cli::json::try_answer_json(&a).unwrap();
+    assert!(rendered.branches_cut.is_none());
+    assert_eq!(rendered.branches.len(), branches);
+    assert_eq!(
+        a.branches().count(),
+        branches,
+        "{observation:?}, reverse {reverse}"
+    );
+    let select = format!("{ingress}/sdwan/select/1/{far}");
+    let ret_select = format!("{peer}/sdwan/select/1/{near}");
+    let out = rsim_cli::tables::show("lab", t, "sdwan-paths", &Default::default()).unwrap();
+    let col = |key| out.columns.iter().position(|k| k == key).unwrap();
+    let states = out.rows.iter().filter(|r| r[col("function")] == select);
+    let live = states.clone().filter(|r| r[col("state")] == "up").count();
+    assert_eq!(
+        live,
+        if incomplete || dropped { 0 } else { 2 },
+        "{observation:?} {select}"
+    );
+    for b in a.branches() {
+        assert!(
+            b.steps.iter().any(|s| s.function.as_str() == select),
+            "{observation:?}: {:?}",
+            b.verdict
+        );
+        if incomplete || dropped {
+            if dropped {
+                assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::NoNeighbour));
+                assert!(
+                    b.steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|p| p.file.contains("/sdwan_peers@"))
+                );
+            } else {
+                assert!(
+                    matches!(b.verdict, Verdict::Unknown(_)),
+                    "{observation:?}: {:?}",
+                    b.verdict
+                );
+                if matches!(observation, Cold | Stale) {
+                    assert!(
+                        b.steps
+                            .last()
+                            .unwrap()
+                            .provenance
+                            .iter()
+                            .any(|p| p.file.contains("/edge_modules@"))
+                    );
+                }
+            }
+            assert!(a.reply_for(&b).is_none());
+            continue;
+        }
+        assert!(
+            matches!(b.verdict,Verdict::Deliver(Destination::Device(id)) if id.as_str()==peer),
+            "{observation:?}: {:?}",
+            b.verdict
+        );
+        let reply = a
+            .reply_of(b.index)
+            .expect("a reply for this request branch");
+        let rendered_reply = rendered
+            .replies
+            .iter()
+            .find(|r| r.forward_branch == b.index)
+            .unwrap();
+        assert!(rendered_reply.ran);
+        let nr = if matches!(observation, MissingReverse | Outage) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(rendered_reply.answer.as_ref().unwrap().branches.len(), nr);
+        assert_eq!(reply.branches().count(), nr);
+        for r in reply.branches() {
+            assert!(
+                r.steps.iter().any(|s| s.function.as_str() == ret_select),
+                "{observation:?}: {:?}",
+                r.verdict
+            );
+            if observation == MissingReverse {
+                assert!(
+                    matches!(r.verdict,Verdict::Unknown(reason) if reason.detail.contains("tunnel state"))
+                );
+                continue;
+            }
+            if observation == Outage {
+                assert!(
+                    matches!(r.verdict,Verdict::Drop(reason) if reason.code==ReasonCode::NoNeighbour)
+                );
+                continue;
+            }
+            let step = r
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == format!("{ingress}/nexthop"))
+                .unwrap();
+            if observation == Disabled {
+                assert!(
+                    matches!(r.verdict,Verdict::Unknown(reason) if reason.detail.contains(&src.to_string()))
+                );
+                continue;
+            }
+            if !reverse {
+                match observation {
+                    Missing | Conflict | Moved | WrongVlan => {
+                        assert!(
+                            matches!(r.verdict, Verdict::Unknown(_)),
+                            "{observation:?}: {:?}",
+                            r.verdict
+                        );
+                        if observation != WrongVlan {
+                            assert!(
+                                step.provenance
+                                    .iter()
+                                    .any(|p| p.file.contains("/edge_arp@"))
+                            );
+                        }
+                        continue;
+                    }
+                    Dead => {
+                        assert!(
+                            matches!(r.verdict,Verdict::Drop(reason) if reason.code==ReasonCode::NoNeighbour)
+                        );
+                        assert!(
+                            step.provenance
+                                .iter()
+                                .any(|p| p.file.contains("/edge_arp@"))
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                matches!(r.verdict,Verdict::Deliver(Destination::Endpoint(id)) if id.as_str().starts_with(&format!("{ingress}/neighbour/users/{src}/"))),
+                "{observation:?}: {:?}",
+                r.verdict
+            );
+            assert_eq!(reply.runs[r.run].return_target(r.end), ReturnTarget::Sender);
+            let current = r.packets.witness().unwrap().current;
+            assert_eq!(
+                (
+                    current.src_ip,
+                    current.src_port,
+                    current.dst_ip,
+                    current.dst_port,
+                    current.tcp_flags
+                ),
+                (Known(dst), Known(443), Known(src), Known(40000), Known(18))
+            );
+            assert_eq!(
+                step.output.witness().unwrap().current.dst_mac,
+                Known(mac.parse().unwrap())
+            );
+            assert!(
+                step.provenance
+                    .iter()
+                    .any(|p| p.file.contains("/edge_arp@") && p.first_line > 1)
+            );
+            assert!(step.provenance.iter().any(|p| p.file.contains("/edges@")));
+        }
+    }
+}
+
+fn paired_capture(folder: &str, device: &str, cycle: u64, observation: Observation) {
+    let t = rsim_cli::model::load_store_at(folder, Some(cycle), &[]).unwrap();
+    let held = rsim_cli::model::load_for_changes(folder, Some(cycle)).unwrap();
+    assert_eq!(t.validation, held.validation);
+    assert_eq!(t.identity, held.identity);
+    for model in [&t, &held] {
+        assert_eq!(model.source.as_ref().unwrap().failed_devices(), 0);
+        let health = rsim_cli::commands::devices("lab", model);
+        for reverse in [false, true] {
+            let id = if reverse { "e-hub" } else { "e-br" };
+            let edge = format!("{device}/edge/{id}");
+            let collection = health
+                .devices
+                .iter()
+                .find(|d| d.device == edge)
+                .unwrap()
+                .collection
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                collection
+                    .failed_sections
+                    .iter()
+                    .any(|s| s.section == "edge_arp"),
+                !reverse
+                    && matches!(
+                        observation,
+                        Observation::Moved | Observation::Missing | Observation::Conflict
+                    )
+            );
+            check_round_trip(model, device, observation, reverse);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_edge_arp_and_reverse_peer_rows_decide_only_their_own_replies() {
+    use Observation::*;
+    let mut v = paired_enterprise();
+    let d = v.dev(0);
+    let (dir, mut c, _) = paired_collector(&v, Duration::ZERO);
+    let folder = dir.path().to_str().unwrap();
+    let mut pins = Vec::new();
+    for (n, phase) in [
+        Alive,
+        Alive,
+        Refresh,
+        Dead,
+        Conflict,
+        WrongVlan,
+        Missing,
+        Missing,
+        Alive,
+        Moved,
+        Alive,
+        MissingReverse,
+        Alive,
+        Outage,
+        Alive,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if n > 0 {
+            tokio::time::advance(MINUTE).await;
+        }
+        v.ents[0].edges[0]["serialNumber"] = json!(if phase == Moved {
+            "S-replacement"
+        } else {
+            "S-e-br"
+        });
+        v.ents[0].peers.get_mut(&1).unwrap()[0]["pathStatusCount"] = if phase == Outage {
+            json!({"stable":0,"unstable":0,"standby":0,"dead":2,"unknown":0,"total":2})
+        } else {
+            json!({"stable":2,"unstable":0,"standby":0,"dead":0,"unknown":0,"total":2})
+        };
+        v.load();
+        if phase == MissingReverse {
+            v.t.reply_status(
+                &d,
+                &post(SDWAN_PEERS, json!({"enterpriseId":1,"edgeId":2})),
+                403,
+                "forbidden",
+            );
+        }
+        arp_responses(&v, phase, n as u32 + 1);
+        v.t.clear_log();
+        let r = c.run_cycle().await.unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            r.snapshot.is_some(),
+            !matches!(n, 1 | 7),
+            "{n} {phase:?}: {r:?}"
+        );
+        assert_eq!(v.count(DUMP), if phase == Moved { 1 } else { 2 });
+        assert_eq!(v.count(SDWAN_PEERS), 2);
+        let snap = c.store().latest().unwrap().unwrap();
+        let entry = snap.devices[&d].section("edge_arp").unwrap();
+        let bytes = c.store().read_blob(&entry.blob.unwrap()).unwrap();
+        let dump: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(dump["e-hub"]["rows"][1]["ip"], "10.20.20.20");
+        if phase == Moved || phase == Missing {
+            assert!(dump["e-br"]["_capability"].is_object());
+            assert!(dump["e-br"].get("rows").is_none());
+        } else {
+            assert_eq!(dump["e-br"]["rows"][1]["ip"], "10.10.10.20");
+        }
+        let cycle = snap.manifest.cycle;
+        paired_capture(folder, &d, cycle, phase);
+        if n == 0 || phase == Dead || phase == MissingReverse {
+            pins.push((cycle, phase));
+        }
+    }
+    for (cycle, phase) in pins {
+        paired_capture(folder, &d, cycle, phase);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_the_last_edge_diagnostic_target_withdraws_only_the_new_attachment() {
+    use Observation::*;
+    let v = paired_enterprise();
+    let d = v.dev(0);
+    let (dir, mut c, clock) = paired_collector(&v, Duration::ZERO);
+    let folder = dir.path().to_str().unwrap();
+    v.load();
+    arp_responses(&v, Alive, 1);
+    assert!(c.run_cycle().await.unwrap().snapshot.is_some());
+    let original = c.store().latest().unwrap().unwrap().manifest.cycle;
+    paired_capture(folder, &d, original, Alive);
+    tokio::time::advance(MINUTE).await;
+    let src: Arc<dyn Source> = source(
+        &v,
+        &Arc::new(VelocloudMemory::new()),
+        &clock,
+        &orchestrator(),
+    );
+    c.reconfigure(Box::new(v.devices()), vec![src], BTreeMap::new());
+    v.t.clear_log();
+    assert!(c.run_cycle().await.unwrap().snapshot.is_some());
+    assert_eq!(v.count(DUMP), 0);
+    let snap = c.store().latest().unwrap().unwrap();
+    assert!(snap.devices[&d].section("edge_arp").unwrap().blob.is_none());
+    paired_capture(folder, &d, snap.manifest.cycle, Disabled);
+    tokio::time::advance(MINUTE).await;
+    c.reconfigure(
+        Box::new(v.devices()),
+        vec![arp_source(
+            &v,
+            &clock,
+            Arc::new(VelocloudMemory::new()),
+            orchestrator(),
+        )],
+        BTreeMap::new(),
+    );
+    assert!(c.run_cycle().await.unwrap().snapshot.is_some());
+    let restored = c.store().latest().unwrap().unwrap().manifest.cycle;
+    paired_capture(folder, &d, restored, Alive);
+    paired_capture(folder, &d, original, Alive);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_cold_and_restarted_hub_refresh_keeps_the_reverse_path_pinned() {
+    use Observation::*;
+    let v = paired_enterprise();
+    let d = v.dev(0);
+    let command = post(MODULES, modules_body(1, 2));
+    let (dir, mut c, clock) = paired_collector(&v, Duration::ZERO);
+    let folder = dir.path().to_str().unwrap();
+    let mut pins = Vec::new();
+    for (n, phase) in [Cold, Alive, Stale, Stale, Alive].into_iter().enumerate() {
+        if n > 0 {
+            tokio::time::advance(MINUTE).await;
+        }
+        if n == 3 {
+            let memory = Arc::new(VelocloudMemory::new());
+            assert_eq!(memory.warm_from(c.store()), Ok(1));
+            let src = arp_source(&v, &clock, memory, orchestrator());
+            c.reconfigure(Box::new(v.devices()), vec![src], BTreeMap::new());
+        }
+        v.load();
+        if phase != Alive {
+            v.t.reply_status(&d, &command, 503, "unavailable");
+        }
+        arp_responses(&v, phase, 1);
+        v.t.clear_log();
+        let r = c.run_cycle().await.unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(r.snapshot.is_some(), n != 3);
+        assert!(v.commands().contains(&command));
+        assert_eq!(v.count(MODULES), if n < 3 { 2 } else { 1 });
+        let snap = c.store().latest().unwrap().unwrap();
+        let entry = snap.devices[&d].section("edge_modules").unwrap();
+        let raw: Value =
+            serde_json::from_slice(&c.store().read_blob(&entry.blob.unwrap()).unwrap()).unwrap();
+        let hub = &raw["e-hub"];
+        assert_eq!(hub.get("_capability").is_some(), phase == Cold);
+        assert_eq!(hub["_freshness"]["stale"], phase != Alive);
+        let cycle = snap.manifest.cycle;
+        paired_capture(folder, &d, cycle, phase);
+        if r.snapshot.is_some() {
+            pins.push((cycle, phase));
+        }
+    }
+    for (cycle, phase) in pins {
+        paired_capture(folder, &d, cycle, phase);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cluster_move_refreshes_both_ends_of_the_reference_before_the_ceiling() {
+    use rsim_core::{Header, PROTO_TCP, Verdict};
+    use rsim_engine::{Executor, Query};
+    let mut v = paired_enterprise();
+    let d = v.dev(0);
+    let ent = &mut v.ents[0];
+    ent.edges[0]["configuration"]["enterprise"]["modules"][1]["edgeSpecificData"]["segments"][0]
+        ["rules"] = json!([{
+        "name":"backhaul","ruleLogicalId":"rule-bh","match":{"dip":"198.51.100.200"},
+        "action":{"edge2CloudRouteAction":{"routePolicy":"backhaul","linkPolicy":"auto",
+           "routeCfg":{"backhaulEdges":[{"name":"DC-CLUSTER","type":"edgeHubCluster"}]}}}
+    }]);
+    // An unrelated edge's module is not a dependency of the cluster.
+    ent.rows_mut().push(edge_row(3, "control"));
+    let (dir, mut c, _) = paired_collector(&v, velocloud::DEFAULT_REFRESH);
+    let folder = dir.path().to_str().unwrap();
+    let mut pins = Vec::new();
+    for (n, moved) in [false, true, true, false].into_iter().enumerate() {
+        if n > 0 {
+            tokio::time::advance(MINUTE).await;
+        }
+        let (id, name, number) = if moved {
+            ("cl-new", "DC-NEW", 32)
+        } else {
+            ("cl-dc", "DC-CLUSTER", 31)
+        };
+        let ent = &mut v.ents[0];
+        let cluster = &mut ent.edges[1]["ha"]["data"];
+        cluster["clusterName"] = json!(name);
+        cluster["clusterId"] = json!(number);
+        let member = &mut ent.modules.get_mut(&2).unwrap()["controlPlane"]["data"]["memberCluster"];
+        member["clusterName"] = json!(name);
+        member["clusterLogicalId"] = json!(id);
+        let dc = &mut ent.modules.get_mut(&1).unwrap()["controlPlane"]["data"]["segments"][0]["vpn"]
+            ["dataCenterEdges"][0];
+        dc["clusterName"] = json!(name);
+        dc["clusterLogicalId"] = json!(id);
+        ent.peers.get_mut(&1).unwrap()[0]["clusterId"] = json!(number);
+        v.load();
+        arp_responses(&v, Observation::Alive, 1);
+        v.t.clear_log();
+        let r = c.run_cycle().await.unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(r.snapshot.is_some(), n != 2);
+        let commands = v.commands();
+        for edge in 1..=3 {
+            assert_eq!(
+                commands.contains(&post(MODULES, modules_body(1, edge))),
+                n == 0 || (n != 2 && edge != 3)
+            );
+        }
+        let snap = c.store().latest().unwrap().unwrap();
+        pins.push((snap.manifest.cycle, moved));
+    }
+    for (cycle, moved) in pins {
+        let t = rsim_cli::model::load_store_at(folder, Some(cycle), &[]).unwrap();
+        let br = format!("{d}/edge/e-br");
+        let hub = format!("{d}/edge/e-hub");
+        let h = Header::request(
+            "10.10.10.20".parse().unwrap(),
+            "198.51.100.200".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+        let a = Executor::new(&t.twin)
+            .run(&Query::path(&t.twin, &h).with_ingress(br.as_str(), "users"))
+            .unwrap();
+        assert_eq!(a.branches().count(), if moved { 1 } else { 2 });
+        for b in a.branches() {
+            assert_eq!(
+                b.steps
+                    .iter()
+                    .any(|s| s.function.as_str() == format!("{hub}/vcmp/decap")),
+                !moved
+            );
+            if moved {
+                assert!(
+                    matches!(b.verdict,Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::NotCollected
+                        && r.detail.contains("DC-CLUSTER") && r.detail.contains("backhaul")),
+                    "{:?}",
+                    b.verdict
+                );
+                assert!(a.reply_for(&b).is_none());
+            }
+        }
+        // The observed overlay prefix still exits via the same edge.
+        check_round_trip(&t, &d, Observation::Alive, false);
     }
 }

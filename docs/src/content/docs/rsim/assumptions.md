@@ -81,6 +81,12 @@ When a business policy directs traffic to a hub cluster, rsim checks the branchâ
 | `all` | rsim considers every hub in the cluster. |
 | `one` | rsim assumes the first hub in order of logical ID and records the assumption in the trace. |
 
+## VeloCloud LAN neighbours
+
+The orchestrator alone does not provide the Edge ARP table. A Rust integration can supply a read-only Edge CLI target to the collector for a bounded ARP dump. This requires a separate SSH identity for the edge. A capture without that target supplies no ARP entries.
+
+The [VeloCloud 6.4 ARP states](https://www.arista.com/en/admin-guide-vc-6-4/sd-wan-6-4-configure-device-settings-for-profiles) determine whether the edge forwards the current packet. Both ALIVE and REFRESH allow forwarding. DEAD drops the packet that triggers resolution. On a LAN with no further modelled link the trace identifies the observed neighbour as the endpoint and records the ownership assumption. A missing or contradictory entry leaves only traffic that needs that entry unresolved.
+
 ## Documented vendor rules
 
 The [VeloCloud 7.0.1 firewall guide](https://www.arista.com/en/admin-guide-vc-7-0-1/sd-wan-7-0-1-firewall-overview) distinguishes transit from traffic addressed to an edge. A plain datagram addressed to the edge reaches its network stack even when an unrelated port forward exists. Delivery to that stack makes no claim that an application replied. Edge Access still controls SSH, the web UI, ICMP echo and SNMP. A matching inbound translation uses the destination in the rule. An unmatched packet to an alternate translation address cannot use a local service.

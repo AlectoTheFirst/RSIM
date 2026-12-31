@@ -16,7 +16,7 @@ use super::json::{
 };
 use super::routes::{OverlayTable, RouteClass, overlay};
 use super::rules::{Business, Firewall, ObjectGroups, Policy, business, firewall};
-use rsim_core::{Prefix, SourceSpan};
+use rsim_core::{Mac, Prefix, SourceSpan};
 
 /// The name of the Global Segment when no block names it.
 pub const GLOBAL_SEGMENT: &str = "Global Segment";
@@ -392,6 +392,119 @@ pub enum Peers {
     Read(Vec<Peer>),
 }
 
+/// The disposition of the first IPv4 packet using an Edge ARP entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpState {
+    /// ALIVE and REFRESH both forward through the recorded link address.
+    Forward(Mac),
+    /// The Edge drops the packet and starts a new resolution.
+    Dead,
+    Unread,
+}
+
+/// One scoped address in the optional Edge CLI observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArpRow {
+    pub interface: String,
+    pub address: IpAddr,
+    pub state: ArpState,
+    pub spans: Vec<SourceSpan>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Arp {
+    pub rows: Vec<ArpRow>,
+    pub damaged: Vec<SourceSpan>,
+}
+
+fn arp(dump: J<'_>, interfaces: &[Interface]) -> Arp {
+    let mut damaged = Vec::new();
+    if let Some(gap) = dump.get("_capability") {
+        return Arp {
+            rows: Vec::new(),
+            damaged: vec![gap.span()],
+        };
+    }
+    if let Some(unread) = dump.get("unread")
+        && !unread.elems().is_empty()
+    {
+        damaged.push(unread.span());
+    }
+    let mut rows = BTreeMap::<(&str, IpAddr), ArpRow>::new();
+    for row in dump.list("rows") {
+        let (Some(port), Some(ip)) = (
+            row.str("interface"),
+            row.str("ip")
+                .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()),
+        ) else {
+            damaged.push(row.span());
+            continue;
+        };
+        let address = IpAddr::V4(ip);
+        let vlan = port
+            .strip_prefix("LAN-VLAN")
+            .and_then(|id| id.parse::<u16>().ok());
+        let mut candidates = interfaces.iter().filter(|i| {
+            !i.wan
+                && i.kind != InterfaceKind::Loopback
+                && match vlan {
+                    Some(id) => i.kind == InterfaceKind::Vlan && i.vlan == Some(id),
+                    None => i.name == port,
+                }
+        });
+        let Some(iface) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_some() {
+            damaged.push(row.span());
+            continue;
+        }
+        let Some((own, len)) = iface.address else {
+            continue;
+        };
+        let subnet = Prefix::new(own, len);
+        if !subnet.contains(address)
+            || address == own
+            || ip.is_multicast()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || (len < 31
+                && (address == subnet.addr()
+                    || u32::from(ip).trailing_ones() >= 32 - u32::from(len)))
+        {
+            continue;
+        }
+        let mac = row
+            .str("mac")
+            .and_then(|m| m.parse::<Mac>().ok())
+            .filter(|m| m.0 != [0; 6] && m.0[0] & 1 == 0);
+        let state = match (row.str("state"), mac) {
+            (Some("ALIVE" | "REFRESH"), Some(mac)) => ArpState::Forward(mac),
+            (Some("DEAD"), _) => ArpState::Dead,
+            _ => ArpState::Unread,
+        };
+        let entry = rows
+            .entry((&iface.name, address))
+            .or_insert_with(|| ArpRow {
+                interface: iface.name.clone(),
+                address,
+                state,
+                spans: vec![iface.span.clone()],
+            });
+        entry.spans.push(row.span());
+        if entry.state != state {
+            entry.state = ArpState::Unread;
+        }
+        if entry.state == ArpState::Unread {
+            damaged.push(row.span());
+        }
+    }
+    Arp {
+        rows: rows.into_values().collect(),
+        damaged,
+    }
+}
+
 /// The state of the module read of an edge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modules {
@@ -482,6 +595,7 @@ pub struct Edge {
     pub links: Vec<WanLink>,
     pub gateways: Vec<Gateway>,
     pub peers: Peers,
+    pub arp: Arp,
     pub modules: Modules,
     pub module_span: Option<SourceSpan>,
     pub firewall: Policy<Firewall>,
@@ -718,7 +832,7 @@ pub fn read(
                     Some(j) => peers(*j),
                 },
             };
-            edge(
+            let mut observed = edge(
                 e,
                 &Ctx {
                     store_device,
@@ -729,7 +843,16 @@ pub fn read(
                     carriers: &carriers,
                 },
                 peers,
-            )
+            );
+            if let Some(dump) = p.root("edge_arp").and_then(|d| d.get(&e.id)) {
+                observed.arp = arp(dump, &observed.interfaces);
+                if !observed.arp.damaged.is_empty() {
+                    observed
+                        .notes
+                        .push("edge_arp: unavailable or incomplete LAN neighbour data".into());
+                }
+            }
+            observed
         })
         .collect();
     edges.sort_by(|a, b| a.logical_id.cmp(&b.logical_id));
@@ -1073,6 +1196,7 @@ fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, peers: Peers) -> Edge {
         links,
         gateways: gateways(e.control, &all),
         peers,
+        arp: Arp::default(),
         modules: e.modules.clone(),
         module_span: e.module_span.clone(),
         firewall: firewall(&e.firewall, ctx.groups),

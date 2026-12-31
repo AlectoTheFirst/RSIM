@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,8 +25,8 @@ use tokio::time::Instant;
 
 pub use crate::redact::{REDACTED, redact};
 use crate::{
-    BoxFuture, Clock, Device, Extract, HttpReply, Https, RawSection, SectionSpec, Source, Timeouts,
-    TransportError, Vendor,
+    BoxFuture, Clock, Device, Extract, HttpReply, Https, RawSection, SectionSpec, Source, Ssh,
+    Timeouts, TransportError, Vendor,
 };
 
 /// The Portal read of the numeric id of each enterprise.
@@ -172,9 +173,8 @@ fn operation(path: &str) -> &str {
 }
 
 /// The signature of an edge row: the BLAKE3 hash in hex of the compact
-/// JSON with sorted keys of its serial number, the identity fields of its
-/// links in sorted order and its `configuration` block. A missing field is
-/// `null`.
+/// JSON with sorted keys for the edge and cluster identities, link
+/// identities in sorted order and the configuration block.
 pub fn signature(edge: &Value) -> String {
     const LINK_IDENTITY: [&str; 6] = [
         "logicalId",
@@ -200,6 +200,12 @@ pub fn signature(edge: &Value) -> String {
         .map(|l| serde_json::from_str(l).expect("the text is JSON"))
         .collect();
     let v = json!({
+        "id": numeric_id(&edge["id"]),
+        "hub": edge.get("isHub"),
+        "ha": edge["ha"].get("type"),
+        "cluster": edge["ha"]["data"].get("clusterId"),
+        "cluster_name": edge["ha"]["data"].get("clusterName"),
+        "cluster_logical": edge["ha"]["data"].get("clusterLogicalId"),
         "serial": edge.get("serialNumber").cloned().unwrap_or(Value::Null),
         "links": links,
         "configuration": edge.get("configuration").cloned().unwrap_or(Value::Null),
@@ -375,12 +381,81 @@ impl VelocloudMemory {
     }
 }
 
+/// A read-only Edge CLI target for a VeloCloud 6.4 ARP dump. The
+/// operator supplies the SSH profile and explicitly binds the target
+/// to the serial in the orchestrator listing. No address or credential
+/// is derived from a WAN link or the orchestrator session.
+pub struct EdgeArp {
+    pub serial: String,
+    pub target: Device,
+    pub ssh: Arc<dyn Ssh>,
+    pub count: NonZeroU32,
+}
+
+const ARP_DUMP: &str = "diag ARP_DUMP";
+
+/// Preserve the interface, row number, address, link address, state and age
+/// of each diagnostic row. Never retain a login banner or an error message
+/// in a section. A bounded read cannot prove that a missing host is absent.
+fn arp_dump(output: &[u8], count: NonZeroU32) -> Option<Value> {
+    let mut lines = std::str::from_utf8(output).ok()?.lines().enumerate();
+    lines.find(|(_, line)| {
+        let line = line.trim();
+        line.starts_with("Stale Timeout:")
+            && line.contains("Dead Timeout:")
+            && line.contains("Cleanup Timeout:")
+    })?;
+    let mut rows = Vec::new();
+    let mut interface = None;
+    let mut unread = Vec::new();
+    for (n, line) in lines {
+        let line_number = n + 1;
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            [] => interface = None,
+            [name]
+                if name.parse::<std::net::Ipv4Addr>().is_err()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+            {
+                interface = Some(*name)
+            }
+            [ip, rest @ ..] if interface.is_some() && ip.parse::<std::net::Ipv4Addr>().is_ok() => {
+                let mut row = json!({"line": line_number, "interface": interface, "ip": ip});
+                if let [mac, state, age] = rest
+                    && mac
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b":-".contains(&b))
+                    && state.bytes().all(|b| b.is_ascii_uppercase())
+                    && age
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":.".contains(&b))
+                {
+                    row["mac"] = json!(mac);
+                    row["state"] = json!(state);
+                    row["age"] = json!(age);
+                } else {
+                    unread.push(line_number);
+                }
+                rows.push(row);
+            }
+            _ => {
+                unread.push(line_number);
+                interface = None;
+            }
+        }
+    }
+    Some(json!({"count": count.get(), "rows":rows, "unread":unread}))
+}
+
 /// Reads the enterprises of VeloCloud orchestrators.
 pub struct VelocloudSource {
     https: Arc<dyn Https>,
     memory: Arc<VelocloudMemory>,
     clock: Arc<dyn Clock>,
     orchestrators: HashMap<String, Orchestrator>,
+    arp: HashMap<String, BTreeMap<String, EdgeArp>>,
 }
 
 impl VelocloudSource {
@@ -394,6 +469,7 @@ impl VelocloudSource {
             memory,
             clock,
             orchestrators: HashMap::new(),
+            arp: HashMap::new(),
         }
     }
 
@@ -401,6 +477,16 @@ impl VelocloudSource {
     /// settings has the defaults.
     pub fn with_orchestrator(mut self, device: &str, o: Orchestrator) -> VelocloudSource {
         self.orchestrators.insert(device.to_string(), o);
+        self
+    }
+
+    /// Read a companion LAN ARP observation on every scheduled capture
+    /// of this enterprise device. The edge key is its logicalId.
+    pub fn with_edge_arp(mut self, device: &str, edge: &str, target: EdgeArp) -> Self {
+        self.arp
+            .entry(device.into())
+            .or_default()
+            .insert(edge.into(), target);
         self
     }
 
@@ -513,6 +599,14 @@ pub fn sections(base: &str, enterprise: &str) -> Vec<SectionSpec> {
             &[],
             &[],
         ),
+        spec(
+            "edge_arp",
+            ARP_DUMP.to_string(),
+            Observation,
+            &["/*/rows/*/age"],
+            &[],
+            &[],
+        ),
     ]
 }
 
@@ -528,7 +622,8 @@ const S_SDWAN_PEERS: usize = 7;
 const S_BGP_SESSIONS: usize = 8;
 const S_BGP_PEER_STATUS: usize = 9;
 const S_OBJECT_GROUPS: usize = 10;
-const SECTION_COUNT: usize = 11;
+const S_EDGE_ARP: usize = 11;
+const SECTION_COUNT: usize = 12;
 
 const AGGREGATES_KEEP: &[&str] = &[
     "enterprises/*/id",
@@ -838,6 +933,92 @@ struct Edge {
     signature: String,
 }
 
+/// A held control plane may name another edge as a member of its
+/// cluster or as a data centre hub. A change to that membership needs
+/// a fresh read of those references as well as of the changed edge.
+#[derive(Default)]
+struct Membership {
+    edges: BTreeMap<String, Value>,
+    clusters: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Membership {
+    fn new(rows: &[Value]) -> Self {
+        let mut current = Self::default();
+        for row in rows {
+            let Some(id) = text_of(row.get("logicalId")) else {
+                continue;
+            };
+            let ha = &row["ha"];
+            let data = &ha["data"];
+            current.edges.insert(
+                id.clone(),
+                json!([
+                    numeric_id(&row["id"]),
+                    row.get("isHub"),
+                    ha.get("type"),
+                    data.get("clusterId"),
+                    data.get("clusterName"),
+                    data.get("clusterLogicalId"),
+                ]),
+            );
+            for name in ["clusterName", "clusterLogicalId"]
+                .into_iter()
+                .filter_map(|k| data[k].as_str())
+            {
+                current
+                    .clusters
+                    .entry(name.trim().into())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        current
+    }
+
+    fn signature(&self, edge: &Edge, module: &Map<String, Value>) -> String {
+        let Some(control) = module.get("controlPlane") else {
+            return edge.signature.clone();
+        };
+        let data = control.get("data").unwrap_or(control);
+        let mut ids = BTreeSet::new();
+        for group in std::iter::once(&data["memberCluster"]).chain(
+            items(&data["segments"]).iter().flat_map(|s| {
+                items(&s["vpn"]["dataCenterEdges"])
+                    .iter()
+                    .chain(items(&s["dataCenterEdgeList"]))
+            }),
+        ) {
+            for id in items(&group["members"])
+                .iter()
+                .filter_map(|m| text_of(m.get("edgeLogicalId")))
+            {
+                ids.insert(id);
+            }
+            if let Some(id) = text_of(group.get("logicalId")) {
+                ids.insert(id);
+            }
+            for name in ["clusterName", "clusterLogicalId"]
+                .into_iter()
+                .filter_map(|k| group[k].as_str())
+            {
+                if let Some(members) = self.clusters.get(name.trim()) {
+                    ids.extend(members.iter().cloned());
+                }
+            }
+        }
+        ids.remove(&edge.logical);
+        if ids.is_empty() {
+            return edge.signature.clone();
+        }
+        let dependencies: Vec<_> = ids.iter().map(|id| (id, self.edges.get(id))).collect();
+        let data = json!([edge.signature, dependencies]);
+        blake3::hash(data.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+}
+
 /// The read of a module of one edge.
 enum ModuleRead {
     Module(Map<String, Value>),
@@ -860,6 +1041,7 @@ struct Run<'a> {
     enterprise: String,
     workers: Arc<Semaphore>,
     workers_count: usize,
+    section_timeout: Duration,
     /// The end of the time of the device. The module reads extend it.
     deadline: Mutex<Instant>,
     now: u64,
@@ -929,6 +1111,7 @@ impl Run<'_> {
         &self,
         e: &Edge,
         enterprise_id: Option<u64>,
+        membership: &Membership,
     ) -> Result<Map<String, Value>, String> {
         let now = self.now;
         let (Some(eid), Some(id)) = (enterprise_id, e.id) else {
@@ -941,11 +1124,12 @@ impl Run<'_> {
             ));
         };
         let key = self.key();
-        let held = self.held(&e.logical, &key);
+        let held = self
+            .held(&e.logical, &key)
+            .filter(|m| m.signature == membership.signature(e, &m.value));
         let refresh = u64::try_from(self.orch.refresh.as_millis()).unwrap_or(u64::MAX);
         if let Some(m) = &held
             && !m.stale
-            && m.signature == e.signature
             && now >= m.observed_at_ms
             && now - m.observed_at_ms < refresh
         {
@@ -962,25 +1146,21 @@ impl Run<'_> {
         let body = json!({"enterpriseId": eid, "edgeId": id, "modules": EDGE_MODULES});
         Ok(match self.read_module(body).await? {
             ModuleRead::Module(value) => {
+                let signature = membership.signature(e, &value);
                 self.hold(
                     &e.logical,
                     Module {
                         value: value.clone(),
                         observed_at_ms: now,
                         stale: false,
-                        signature: e.signature.clone(),
+                        signature: signature.clone(),
                         key: key.clone(),
                     },
                 );
-                with_freshness(
-                    value,
-                    now,
-                    false,
-                    Some((e.signature.as_str(), key.as_str())),
-                )
+                with_freshness(value, now, false, Some((signature.as_str(), key.as_str())))
             }
             ModuleRead::Gap(g) => with_freshness(edge_gap(&g), now, false, None),
-            ModuleRead::Transient => match held.filter(|m| m.signature == e.signature) {
+            ModuleRead::Transient => match held {
                 Some(mut m) => {
                     m.stale = true;
                     self.hold(&e.logical, m.clone());
@@ -1106,6 +1286,30 @@ impl Run<'_> {
                 Portal::Gap(g) => Value::Object(edge_gap(&g)),
             },
         )
+    }
+
+    /// The caller runs only the targets explicitly configured for this
+    /// enterprise. A failed companion read revokes that edge's previous rows.
+    async fn edge_arp(&self, target: &EdgeArp, listed: &[&Value]) -> Value {
+        let gap = |why| Value::Object(edge_gap(why));
+        if target.serial.is_empty()
+            || !matches!(listed, [row] if row["serialNumber"].as_str()==Some(target.serial.as_str()))
+        {
+            return gap("ARP_DUMP: edge serial not confirmed");
+        }
+        let command = format!("{ARP_DUMP} --count {}", target.count);
+        let _worker = acquire(&self.workers).await;
+        let now = Instant::now();
+        let deadline = self.deadline().min(now + self.section_timeout);
+        if deadline <= now {
+            return gap("ARP_DUMP: timeout");
+        }
+        match within(Some(deadline), target.ssh.run(&target.target, &command)).await {
+            Ok(raw) => arp_dump(&raw, target.count)
+                .unwrap_or_else(|| gap("ARP_DUMP: response not recognised")),
+            Err(TransportError::Timeout) => gap("ARP_DUMP: timeout"),
+            Err(_) => gap("ARP_DUMP: read failed"),
+        }
     }
 
     /// The sections of the enterprise, or the error that fails the device.
@@ -1240,7 +1444,13 @@ impl Run<'_> {
         let reads = 2 * edges.iter().filter(|e| e.id.is_some()).count();
         self.extend(pace_time(reads, self.workers_count));
         // The modules and the SD-WAN peers of each edge, on the workers.
-        let modules = join_all(edges.iter().map(|e| self.module(e, enterprise_id))).await;
+        let membership = Membership::new(&edge_rows);
+        let modules = join_all(
+            edges
+                .iter()
+                .map(|e| self.module(e, enterprise_id, &membership)),
+        )
+        .await;
         let mut section = Map::new();
         for (e, m) in edges.iter().zip(modules) {
             section.insert(e.logical.clone(), Value::Object(m?));
@@ -1283,6 +1493,23 @@ impl Run<'_> {
                     Portal::Gap(g) => absent(g),
                 };
             }
+        }
+        if let Some(targets) = self.source.arp.get(&self.device.id) {
+            let mut listed = BTreeMap::<String, Vec<&Value>>::new();
+            for row in &edge_rows {
+                if let Some(id) = text_of(row.get("logicalId")) {
+                    listed.entry(id).or_default().push(row);
+                }
+            }
+            let reads = targets.iter().filter_map(|(id, t)| {
+                let rows = listed.get(id)?;
+                Some(async move { (id.clone(), self.edge_arp(t, rows).await) })
+            });
+            let diagnostics = join_all(reads).await.into_iter().collect();
+            out[S_EDGE_ARP] = bytes(&Value::Object(diagnostics));
+        } else {
+            // Removing the last target must also withdraw the old section.
+            out[S_EDGE_ARP] = absent("Edge ARP targets not configured");
         }
         let seen: BTreeSet<&str> = edges.iter().map(|e| e.logical.as_str()).collect();
         self.evict(&seen);
@@ -1336,6 +1563,7 @@ impl Source for VelocloudSource {
                 device,
                 workers: self.memory.workers(&device.address, concurrency),
                 workers_count: concurrency,
+                section_timeout: timeouts.section,
                 enterprise: device.site.clone().unwrap_or_default(),
                 orch,
                 deadline: Mutex::new(deadline),
@@ -1618,6 +1846,21 @@ mod tests {
                 "communities": ["65000:1"],
             })
         );
+    }
+
+    #[test]
+    fn bounded_arp_dump_keeps_state_and_unread_rows_without_banner_text() {
+        let count = NonZeroU32::new(10).unwrap();
+        assert_eq!(arp_dump(b"CLI command not available", count), None);
+        let dump = arp_dump(b"private welcome\nStale Timeout: 2min | Dead Timeout: 25min | Cleanup Timeout: 240min\nGE3\n10.10.10.5 00:00:5e:00:53:22 ALIVE 1s\n\nLAN-VLAN2\n10.0.0.3 00:00:5e:00:53:44 DEAD 1600s\n10.0.0.4", count).unwrap();
+        assert_eq!(dump["count"], 10);
+        assert_eq!(dump["unread"], json!([8]));
+        assert_eq!(dump["rows"][0]["interface"], "GE3");
+        assert_eq!(dump["rows"][1]["state"], "DEAD");
+        assert_eq!(dump["rows"][1]["line"], 7);
+        assert_eq!(dump["rows"][2]["ip"], "10.0.0.4");
+        assert!(dump["rows"][2].get("mac").is_none());
+        assert!(!dump.to_string().contains("private"));
     }
 
     #[test]

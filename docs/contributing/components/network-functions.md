@@ -41,7 +41,7 @@ The trace samples up to five routes per group. Calculate the [comparison flag](r
 
 A prefix present only in the computed table sets `DiffersFromCollected` where it would win, even on a collected miss. Keep the collected forwarding result. A more specific collected route retains its flag. Include computed-only prefixes and multicast coverage in both FIB equality and `Fib::same_routes`. The latter compares routes and guards independently of insertion order.
 
-`NextHopResolution` looks up a gateway on the selected interface. For a connected route, partition by destination address. A point-to-point interface can resolve directly to its peer. If a neighbour is missing, drop the packet only when the table is complete. A miss in an incomplete table, an unreadable MAC or conflicting ownership gives `Unknown`.
+`NextHopResolution` looks up a gateway on the selected interface. For a connected route, partition by destination address. A point-to-point interface can resolve directly to its peer. If a neighbour is missing, drop the packet only when the table is complete. An explicit dead entry can prove a drop for the current packet even in a partial table. A miss in an incomplete table, an unreadable MAC or conflicting ownership gives `Unknown`.
 
 A routed `Egress` delivers to a resolved endpoint or follows the link. Multiple links with peers form one choice with one alternative per link in peer order. With no peer, require an access link, an owner mark or default route evidence for `Exit`. For `GatewayEvidence`, match the VRF, immediate gateway and address family on that interface. An unresolved handoff gives `Unknown`. An exit has no reply.
 

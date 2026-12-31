@@ -520,6 +520,15 @@ impl ExternalNetworks<'_> {
             rsim_core::work::tick();
             for edge in &ent.edges {
                 rsim_core::work::tick();
+                if !edge.arp.damaged.is_empty() {
+                    e.validation.insert(Validation {
+                        device: edge.device.clone(),
+                        section: "edge_arp",
+                        object: edge.logical_id.clone(),
+                        problem: EvidenceProblem::Unavailable,
+                        spans: edge.arp.damaged.clone(),
+                    });
+                }
                 let problem = match edge.modules {
                     velocloud::reader::Modules::Read { stale: false } => continue,
                     velocloud::reader::Modules::Read { stale: true } => EvidenceProblem::Stale,
@@ -554,6 +563,12 @@ impl ExternalNetworks<'_> {
             e.unguarded.extend(low.unguarded);
             for f in low.functions {
                 e.builder.add_arc(f);
+            }
+            for x in low.endpoints {
+                e.builder.endpoint(x);
+            }
+            for a in low.attachments {
+                e.builder.attachment(a);
             }
             for x in low.edges {
                 e.builder.edge_interface(x);

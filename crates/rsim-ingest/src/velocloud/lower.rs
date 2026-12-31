@@ -18,17 +18,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NetFunction, NextHop,
-    ObjectId, PortCond, Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
+    AddrCond, EndpointId, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NeighbourTarget,
+    NetFunction, NextHop, ObjectId, PortCond, Prefix, ReasonCode, Rewrite, RulePredicate,
+    SourceSpan, ValueCond, VrfId,
 };
 use rsim_core::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use rsim_engine::EdgeInterface;
+use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint};
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib, Ingress, Link,
-    Meta, NatAction, NextHopResolution, OverlaySelect, OverlayTunnel, PolicyRoute, PortTranslation,
-    QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule as FRule,
-    RuleAction, SessionBypass, SessionCommit, SessionLookup, SourceNat, StateReason,
-    TransportLookup, TunnelState, VCMP_PORT, VcmpDecap, VcmpEncap, VendorProfile, VrfSelection,
+    Meta, NatAction, Neighbour, NeighbourTable, NextHopResolution, OverlaySelect, OverlayTunnel,
+    PolicyRoute, PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop,
+    RouteProtocol, Rule as FRule, RuleAction, SessionBypass, SessionCommit, SessionLookup,
+    SourceNat, StateReason, TransportLookup, TunnelState, VCMP_PORT, VcmpDecap, VcmpEncap,
+    VendorProfile, VrfSelection,
 };
 use rsim_store::HaSetting;
 
@@ -36,8 +38,8 @@ use crate::links::External;
 use crate::route_tables::TABLE_NOT_COLLECTED;
 
 use super::reader::{
-    Edge, EdgeSegment, Enterprise, HubRef, Interface, InterfaceKind, LinkKind, PathCount, Peers,
-    StaticRoute, WanLink,
+    ArpState, Edge, EdgeSegment, Enterprise, HubRef, Interface, InterfaceKind, LinkKind, PathCount,
+    Peers, StaticRoute, WanLink,
 };
 use super::routes::{RouteClass, order};
 use super::rules::{
@@ -88,6 +90,8 @@ impl From<HaSetting> for HubChoice {
 pub struct Lowered {
     pub functions: Vec<Arc<dyn NetFunction>>,
     pub edges: Vec<EdgeInterface>,
+    pub endpoints: Vec<Endpoint>,
+    pub attachments: Vec<AttachmentRecord>,
     /// The notes of each twin device.
     pub notes: BTreeMap<String, Vec<String>>,
     /// The reason of each VRF of a route lookup of each edge, by edge and
@@ -674,6 +678,8 @@ struct L<'a> {
     twin_read: bool,
     functions: Vec<Arc<dyn NetFunction>>,
     edges: Vec<EdgeInterface>,
+    endpoints: Vec<Endpoint>,
+    attachments: Vec<AttachmentRecord>,
     notes: Vec<String>,
     /// The WAN links with a known interface, one for each interface.
     wan: Vec<&'a WanLink>,
@@ -731,6 +737,70 @@ impl<'a> L<'a> {
     fn segment(&self, id: u32) -> Option<&'a EdgeSegment> {
         let e = self.e;
         e.segments.iter().find(|s| s.id == id)
+    }
+
+    /// A reported LAN neighbour is behind the physical link when the
+    /// join found one. On an open edge an unambiguous directly connected
+    /// neighbour is the endpoint at the model boundary. Never substitute
+    /// a host for an unjoined infrastructure address.
+    fn lan_neighbours(&mut self, lan: &[(&Interface, &EdgeSegment)]) -> NeighbourTable {
+        let vrfs: BTreeMap<_, _> = lan
+            .iter()
+            .map(|(i, segment)| (InterfaceId::new(&i.name), vrf_of(segment)))
+            .collect();
+        let mut rows = Vec::new();
+        for row in &self.e.arp.rows {
+            let interface = InterfaceId::new(&row.interface);
+            if !vrfs.contains_key(&interface) {
+                continue;
+            }
+            let address = row.address;
+            let mut neighbour = Neighbour {
+                interface: interface.clone(),
+                target: NeighbourTarget::Unresolved,
+                owner: address.to_string(),
+                mac: None,
+                spans: row.spans.clone(),
+                assumption: None,
+            };
+            match row.state {
+                ArpState::Dead => neighbour.target = NeighbourTarget::Dead,
+                ArpState::Unread => {}
+                ArpState::Forward(mac) => {
+                    neighbour.mac = Some(mac);
+                    neighbour.owner = format!("{mac:?}");
+                    if self.link(&row.interface).is_some() {
+                        neighbour.target = NeighbourTarget::Link;
+                    } else if self.twin_read && !self.twin.contains(&address) {
+                        let host =
+                            format!("{}/neighbour/{interface}/{address}/{mac:?}", self.e.device);
+                        let id = EndpointId::new(&host);
+                        neighbour.target = NeighbourTarget::Endpoint(id.clone());
+                        neighbour.assumption = Some(format!(
+                            "ARP neighbour {address} owns the address on {interface}"
+                        ));
+                        self.endpoints.push(Endpoint {
+                            id,
+                            addresses: vec![address],
+                        });
+                        self.attachments.push(AttachmentRecord {
+                            address,
+                            host,
+                            device: self.e.device.as_str().into(),
+                            interface,
+                            kind: AttachmentKind::Neighbour,
+                            provenance: row.spans.clone(),
+                        });
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            rows.push((address, neighbour));
+        }
+        let mut table: NeighbourTable = rows.into_iter().collect();
+        table.scope_by_interface(vrfs);
+        table
     }
 
     /// The segment of an interface that is not a WAN interface.
@@ -923,7 +993,9 @@ impl<'a> L<'a> {
 
         // The next hops and the egress of the LAN interfaces.
         if !lan.is_empty() {
-            let meta = self.meta("nexthop", self.span());
+            let mut spans = self.span();
+            spans.extend(e.arp.damaged.iter().cloned());
+            let meta = self.meta("nexthop", spans);
             let egress: BTreeMap<InterfaceId, FunctionId> = lan
                 .iter()
                 .map(|(i, _)| {
@@ -933,9 +1005,10 @@ impl<'a> L<'a> {
                     )
                 })
                 .collect();
+            let neighbours = self.lan_neighbours(&lan);
             self.add(NextHopResolution {
                 meta,
-                neighbours: Default::default(),
+                neighbours,
                 complete: false,
                 egress,
                 point_to_point: BTreeMap::new(),
@@ -1342,16 +1415,26 @@ impl<'a> L<'a> {
 
     /// A function that makes each packet of a segment unknown.
     fn unknown_target(&mut self, s: &EdgeSegment, code: ReasonCode, why: String) -> FunctionId {
+        self.unresolved_target(s, code, why, self.span())
+    }
+
+    fn unresolved_target(
+        &mut self,
+        s: &EdgeSegment,
+        code: ReasonCode,
+        why: String,
+        spans: Vec<SourceSpan>,
+    ) -> FunctionId {
         self.serial += 1;
         let name = format!("unknown/{}/{}", s.id, self.serial);
         let mut fib = Fib::new();
         for p in defaults() {
             fib.insert(
                 p,
-                Route::unknown_with(RouteKind::Static, code, why.clone(), self.span()),
+                Route::unknown_with(RouteKind::Static, code, why.clone(), spans.clone()),
             );
         }
-        let meta = self.meta(&name, self.span());
+        let meta = self.meta(&name, spans);
         self.add(RouteLookup {
             meta,
             tables: BTreeMap::from([(vrf_of(s), fib)]),
@@ -1532,7 +1615,24 @@ impl<'a> L<'a> {
             ));
         }
         let far = match r.edges.as_slice() {
-            [] => return Err(format!("hub {label} names no edge")),
+            [] => {
+                // A policy reference can outlive a cluster move. The rule
+                // still matches. Its installed destination is unresolved.
+                let why = if let Some(n) = r.shared_name {
+                    format!("backhaul hub {label} matches {n} names, selected edge not collected")
+                } else {
+                    format!(
+                        "backhaul hub {label} names no current edge, installed binding not collected"
+                    )
+                };
+                self.note(why.clone());
+                return Ok(self.unresolved_target(
+                    s,
+                    ReasonCode::NotCollected,
+                    why,
+                    vec![r.span.clone(), e.span.clone()],
+                ));
+            }
             [one] if *one == e.logical_id => return Err("backhaul to the edge itself".into()),
             [one] => Far::Edge(one.clone()),
             many => {
@@ -1967,7 +2067,13 @@ impl<'a> L<'a> {
         }
         let steering = self.steering(s, traffic);
         let id = select_id(s.id, far, traffic);
-        let meta = self.meta(&id, self.span());
+        let mut spans = self.span();
+        spans.extend(
+            std::iter::once(self.e)
+                .chain(targets.iter().filter_map(|id| self.ent.edge(id)))
+                .filter_map(|edge| edge.module_span.clone()),
+        );
+        let meta = self.meta(&id, spans);
         self.add(OverlaySelect {
             meta,
             stale_modules,
@@ -2819,6 +2925,8 @@ pub fn lower(
             twin_read,
             functions: Vec::new(),
             edges: Vec::new(),
+            endpoints: Vec::new(),
+            attachments: Vec::new(),
             notes: e.notes.clone(),
             wan: Vec::new(),
             selects: BTreeSet::new(),
@@ -2845,6 +2953,8 @@ pub fn lower(
         }
         out.functions.extend(l.functions);
         out.edges.extend(l.edges);
+        out.endpoints.extend(l.endpoints);
+        out.attachments.extend(l.attachments);
         for (t, m) in l.members {
             transports.entry(t).or_default().members.push(m);
         }
