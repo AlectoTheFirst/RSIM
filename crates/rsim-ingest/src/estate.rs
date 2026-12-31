@@ -6506,37 +6506,7 @@ fn selected_bgp_rows(
         .collect()
 }
 
-/// The metric and the metric type of the AS-external LSA of the default
-/// route that the router of the collected database `d` originates, or
-/// `None` when the LSA has a forwarding address.
-fn collected_default(
-    d: &rsim_routing::ospf::Database,
-) -> Option<(u32, rsim_routing::ospf::build::ExternalType)> {
-    let rid = d.router_id?;
-    d.iter_lsas()
-        .find_map(|l| match &l.body {
-            rsim_routing::ospf::Body::External {
-                prefix,
-                metric,
-                metric_type,
-                forwarding,
-                ..
-            } if l.lsa_type == rsim_routing::ospf::LsaType::External
-                && l.adv_router == rid
-                && prefix.len() == 0
-                && !l.expired() =>
-            {
-                Some((*metric, *metric_type, *forwarding))
-            }
-            _ => None,
-        })
-        .and_then(|(metric, kind, forwarding)| {
-            if forwarding.is_some_and(|a| !a.is_unspecified()) {
-                return None;
-            }
-            Some((metric, rsim_routing::ospf::build::ExternalType::of(kind?)?))
-        })
-}
+use ospf_inputs::collected_default;
 
 /// Adds to `changed` each prefix of each device and VRF whose installed
 /// route, unknown flag or next hops differ between `prev` and `next`.
