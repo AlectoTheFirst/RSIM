@@ -1,0 +1,422 @@
+//! Two point-to-point neighbours. The ASBR redistributes its second
+//! interface while a separate static route carries the return traffic.
+
+use super::*;
+use rsim_cli::model::{Loaded, load_store_at};
+use rsim_contract::table::Selection;
+use rsim_routing::{
+    Platform,
+    ospf::{OspfProfile, compute},
+};
+use serde_json::json;
+
+const EXTERNAL: &str = "ospf_lsdb_external";
+const PREFIX: &str = "203.0.113.64/26";
+
+fn reply(t: &FakeTransport, router: u8, name: &str, text: &str) {
+    t.reply(
+        &format!("r{router}"),
+        &command(Vendor::Iosxe, name),
+        Ok(text.as_bytes().to_vec()),
+    );
+}
+
+fn routers(t: &FakeTransport) {
+    t.reply_else(TransportError::Command(
+        "% Invalid input detected at '^' marker.".into(),
+    ));
+    let mut links = String::new();
+    for (n, peer) in [(1, 2), (2, 1)] {
+        links.push_str(&format!(
+            "  LS age: 100
+  LS Type: Router Links
+  Link State ID: 198.51.100.{n}
+  Advertising Router: 198.51.100.{n}
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Number of Links: 2
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 198.51.100.{peer}
+     (Link Data) Router Interface address: 192.0.2.{n}
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 192.0.2.0
+     (Link Data) Network Mask: 255.255.255.252
+       TOS 0 Metrics: 10
+
+"
+        ));
+    }
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let header = format!("OSPF Router with ID (198.51.100.{n}) (Process ID 1)\n\n");
+        let answer = |name, text: &str| reply(t, n, name, text);
+        answer(
+            "version",
+            &include_str!("../../fixtures/iosxe/version.txt").replace("HOST", &format!("r{n}")),
+        );
+        let mut interfaces = String::new();
+        for port in [1, 2] {
+            interfaces.push_str(&format!(
+                "GigabitEthernet{port} is up, line protocol is up (connected)
+  Hardware is Gigabit Ethernet, address is 0000.5e00.53{port}{n} (bia 0000.5e00.53{port}{n})
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+"
+            ));
+        }
+        answer("interfaces", &interfaces);
+        answer(
+            "lldp",
+            &format!(
+                "------------------------------------------------
+Local Intf: Gi1
+Chassis id: 0000.5e00.531{peer}
+Port id: Gi1
+System Name: r{peer}
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 100 seconds
+System Capabilities: R
+Enabled Capabilities: R
+
+Total entries displayed: 1
+"
+            ),
+        );
+        answer(
+            "arp",
+            &format!(
+                "Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  192.0.2.{peer}              0   0000.5e00.531{peer}  ARPA   GigabitEthernet1
+"
+            ),
+        );
+        answer("rib", "Gateway of last resort is not set\n");
+        answer(
+            "ospf",
+            &format!(" Routing Process \"ospf 1\" with ID 198.51.100.{n}\n Area BACKBONE(0)\n"),
+        );
+        answer(
+            "ospf_interfaces",
+            &format!(
+                "GigabitEthernet1 is up, line protocol is up
+  Internet Address 192.0.2.{n}/30, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 198.51.100.{n}, Network Type POINT_TO_POINT, Cost: 10
+  Transmit Delay is 1 sec, State POINT_TO_POINT
+"
+            ),
+        );
+        answer(
+            "ospf_neighbors",
+            &format!(
+                "Neighbor ID     Pri   State           Dead Time   Address         Interface
+198.51.100.{peer}      0   FULL/  -        00:00:35    192.0.2.{peer}       GigabitEthernet1
+"
+            ),
+        );
+        answer(
+            "ospf_lsdb_router",
+            &format!("{header}Router Link States (Area 0)\n\n{links}"),
+        );
+        for name in [
+            "ospf_lsdb_network",
+            "ospf_lsdb_asbr_summary",
+            "ospf_lsdb_summary",
+            "ospf_lsdb_nssa_external",
+        ] {
+            answer(name, &header);
+        }
+    }
+}
+
+fn advertise(t: &FakeTransport, kind: Option<u8>) {
+    for n in [1, 2] {
+        let (addr, mask, connected, settings) = if n == 1 {
+            (
+                "198.18.0.1",
+                "255.255.255.0",
+                "198.18.0.0/24",
+                String::new(),
+            )
+        } else {
+            let rule = kind
+                .map(|v| format!(" redistribute connected metric 20 metric-type {v} subnets\n"))
+                .unwrap_or_default();
+            (
+                "203.0.113.65",
+                "255.255.255.192",
+                PREFIX,
+                format!("{rule}!\nip route 198.18.0.0 255.255.255.0 192.0.2.1\n"),
+            )
+        };
+        reply(
+            t,
+            n,
+            "config",
+            &format!(
+                "hostname r{n}
+ip routing
+interface GigabitEthernet1
+ ip address 192.0.2.{n} 255.255.255.252
+ ip ospf network point-to-point
+ ip ospf 1 area 0
+ ip ospf cost 10
+ no shutdown
+!
+interface GigabitEthernet2
+ ip address {addr} {mask}
+ no shutdown
+!
+router ospf 1
+ router-id 198.51.100.{n}
+{settings}!
+end
+"
+            ),
+        );
+        let mut rib = format!(
+            "Gateway of last resort is not set
+
+C        192.0.2.0/30 is directly connected, GigabitEthernet1
+L        192.0.2.{n}/32 is directly connected, GigabitEthernet1
+C        {connected} is directly connected, GigabitEthernet2
+L        {addr}/32 is directly connected, GigabitEthernet2
+"
+        );
+        if n == 2 {
+            rib.push_str("S        198.18.0.0/24 [1/0] via 192.0.2.1\n");
+        } else if let Some(v) = kind {
+            let total = if v == 1 { 30 } else { 20 };
+            rib.push_str(&format!(
+                "O E{v}     {PREFIX} [110/{total}] via 192.0.2.2, 00:00:15, GigabitEthernet1\n"
+            ));
+        }
+        reply(t, n, "rib_global", &rib);
+    }
+}
+
+fn packet(model: &Loaded, dst: &str, live: bool) {
+    let args = json!({"topology":"lab", "ingress":"r1/GigabitEthernet2",
+        "source.ip":"198.18.0.1", "source.port":40000, "destination.ip":dst,
+        "destination.port":443, "network.transport":"tcp", "reply":true});
+    let input = rsim_cli::args::query(args.as_object().unwrap(), &[]).unwrap();
+    let answer = rsim_cli::service::path(&input, model).unwrap().answer;
+    let [branch] = answer.branches.as_slice() else {
+        panic!("{answer:?}")
+    };
+    if !live {
+        assert_eq!(branch.verdict.kind, "drop", "{branch:?}");
+        assert_eq!(branch.verdict.reason.as_ref().unwrap().code, "no_route");
+        assert!(answer.replies.is_empty());
+        return;
+    }
+    assert_eq!(branch.verdict.kind, "deliver", "{branch:?}");
+    assert_eq!(
+        branch
+            .verdict
+            .destination
+            .as_ref()
+            .unwrap()
+            .device
+            .as_deref(),
+        Some("r2")
+    );
+    if dst != "192.0.2.2" {
+        let step = branch
+            .steps
+            .iter()
+            .find(|s| s.function == "r1/route")
+            .unwrap();
+        assert!(step.reason.detail.contains("192.0.2.2"), "{step:?}");
+        assert!(step.reason.detail.contains("ospf"), "{step:?}");
+    }
+    let [reply] = answer.replies.as_slice() else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(reply.forward_branch, branch.index);
+    assert!(reply.ran);
+    let [back] = reply.answer.as_ref().unwrap().branches.as_slice() else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(back.verdict.kind, "deliver", "{back:?}");
+    assert_eq!(
+        back.verdict.destination.as_ref().unwrap().device.as_deref(),
+        Some("r1")
+    );
+    let step = back
+        .steps
+        .iter()
+        .find(|s| s.function == "r2/route")
+        .unwrap();
+    assert!(step.reason.detail.contains("192.0.2.1"), "{step:?}");
+}
+
+fn check_guard(model: &Loaded, kind: Option<u8>, conflict: bool, reports: usize) {
+    let sel = Selection {
+        filters: [("device".into(), vec!["r1".into()])].into(),
+        columns: Some(
+            ["key", "category", "collected", "provenance"]
+                .map(str::to_owned)
+                .into(),
+        ),
+        ..Selection::default()
+    };
+    let page = rsim_cli::tables::show("lab", model, "ospf-guard", &sel).unwrap();
+    let rows = page
+        .rows
+        .iter()
+        .filter(|row| row[0] == "203.0.113.64/26 from 198.51.100.2")
+        .collect::<Vec<_>>();
+    let Some(kind) = kind else {
+        assert!(rows.is_empty(), "{rows:?}");
+        return;
+    };
+    let [row] = rows.as_slice() else {
+        panic!("{:?}", page.rows)
+    };
+    assert_eq!(
+        row[1],
+        if conflict { "not_computed" } else { "match" },
+        "{row:?}"
+    );
+    assert!(
+        row[2]
+            .as_str()
+            .unwrap()
+            .contains(&format!("metric_type {kind}")),
+        "{row:?}"
+    );
+    let sources = row[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .filter(|s| s.starts_with("r1/ospf_lsdb_external@"))
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), reports, "{row:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_published_external_and_its_guard_preserve_the_request_and_return_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let store = Store::open(
+        data.join("store"),
+        rsim_test_support::fixture_store::keys(&data),
+    )
+    .unwrap();
+    let transport = Arc::new(FakeTransport::default());
+    routers(&transport);
+    let second = Device {
+        id: "r2".into(),
+        address: "192.0.2.11".into(),
+        ..device(Vendor::Iosxe)
+    };
+    let mut collector = Collector::new(
+        store,
+        Box::new(vec![device(Vendor::Iosxe), second]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(rsim_collect::iosxe::IosxeSource::new(
+        transport.clone(),
+    )));
+    let original = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
+    let partial = original.replace("Metric Type: 1", "Metric Type: unread");
+    let complete = original.replace("LS age: 100", "LS age: 1000");
+    let mut initial = None;
+    let mut router_blob = None;
+    for (kind, age, expected) in [
+        (Some(1), 1001, Some(30)),
+        (Some(1), 1000, None),
+        (Some(1), 1001, Some(30)),
+        (Some(2), 100, Some(20)),
+        (None, 3600, None),
+        (Some(1), 1001, Some(30)),
+    ] {
+        transport.clear_log();
+        advertise(&transport, kind);
+        let peer = match kind {
+            Some(1) => original.clone(),
+            Some(2) => original
+                .replace("Metric Type: 1", "Metric Type: 2")
+                .replace("0x1A2B", "0xFAB2"),
+            None => original
+                .replace("LS age: 100", "LS age: 3600")
+                .replace("80000001", "80000002"),
+            _ => unreachable!(),
+        };
+        let observed = if kind == Some(1) {
+            let other = original
+                .replace("LS age: 100", &format!("LS age: {age}"))
+                .replace("Metric: 20", "Metric: 30");
+            format!("{partial}\n{complete}\n{other}")
+        } else if kind == Some(2) {
+            format!("{original}\n{peer}")
+        } else {
+            format!("{peer}\n{original}")
+        };
+        reply(&transport, 1, EXTERNAL, &observed);
+        reply(
+            &transport,
+            2,
+            EXTERNAL,
+            &peer.replace(
+                "Router with ID (198.51.100.1)",
+                "Router with ID (198.51.100.2)",
+            ),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        initial.get_or_insert(cycle);
+        for id in ["r1", "r2"] {
+            for command in [
+                "show ip ospf database external",
+                "show ip ospf database router",
+                "show ip ospf neighbor",
+                "show ip route",
+            ] {
+                assert!(
+                    transport
+                        .log()
+                        .contains(&(id.to_owned(), command.to_owned())),
+                    "{id} {command}"
+                );
+            }
+        }
+        let snap = collector.store().latest().unwrap().unwrap();
+        assert_eq!(snap.manifest.cycle, cycle);
+        let section = snap.devices["r1"].section("ospf_lsdb_router").unwrap();
+        assert_eq!(*router_blob.get_or_insert(section.blob), section.blob);
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap());
+        assert_eq!(route.is_some(), kind.is_some());
+        if let Some(route) = route {
+            assert_eq!(route.known_metric(), expected, "{route:?}");
+            assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        }
+        let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+        let reports = match age {
+            1000 => 3,
+            1001 => 2,
+            _ => 1,
+        };
+        check_guard(&model, kind, age == 1000, reports);
+        packet(&model, "203.0.113.65", kind.is_some());
+        packet(&model, "192.0.2.2", true);
+        let first = load_store_at(data.to_str().unwrap(), initial, &[]).unwrap();
+        check_guard(&first, Some(1), false, 2);
+        packet(&first, "203.0.113.65", true);
+    }
+}

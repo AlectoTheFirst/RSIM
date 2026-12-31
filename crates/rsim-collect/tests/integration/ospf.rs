@@ -569,3 +569,5 @@ async fn checksum_change_replaces_the_winner_without_rewriting_the_other_section
         assert!(target.spans.iter().any(|s| s.file.contains(section)));
     }
 }
+
+mod service;
