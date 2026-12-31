@@ -523,6 +523,11 @@ pub fn lower_in(
         .iter()
         .filter(|i| !i.disabled && i.name != "lo")
         .collect();
+    // Only an ingress supplies the device and interface to the VRF,
+    // zone and session lookups. A disconnected router has no such path.
+    if active.is_empty() {
+        return l.out;
+    }
     let addrs = addresses(cfg, col);
     let main_addrs = main_addresses(cfg, &addrs);
     let local_zone = cfg.zones.iter().find(|z| z.local).map(|z| z.name.clone());

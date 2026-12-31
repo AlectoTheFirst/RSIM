@@ -18,6 +18,8 @@ Keep defaults, scenario impact and the scope of unsupported features in the [VyO
 
 An administratively down link or a reported operational state outside `UP` and `UNKNOWN` disables the interface and the interfaces above it. Keep each port's own `links` row as its source. A `vif` without a collected MAC has no known MAC. The link join uses untagged interfaces and ordinary `vif` subinterfaces.
 
+When the last non-loopback interface goes down, retain the device observations and omit its forwarding functions. The VRF, zone and session lookups require an ingress. Other devices keep their own ingress paths, including those with overlapping addresses.
+
 Test tag handling in both directions with the [stacked VLAN cases](../../../crates/rsim-ingest/tests/integration/iosxe_links.rs). Accept VLAN IDs 1 through 4094. A `vif-s` uses TPID `0x88a8` by default and `0x8100` for `802.1q`. Its `vif-c` adds an inner tag with TPID `0x8100`. Match the configured tag stack at handoff and restore it on egress. An unsupported `vif-s` protocol affects that subinterface and its children.
 
 The [LLDP reader](../../../crates/rsim-ingest/src/vyos/lldp.rs) expects the `json0` format when `service lldp` is configured. The format is unconfirmed on a device. Preserve the discovery protocol and the row number starting at 1. The answer `{"lldp":[{}]}` establishes an empty neighbour section. A malformed answer or a missing interface name, chassis ID or port ID leaves the section unavailable. Check the [link join](../../../crates/rsim-ingest/tests/integration/estate.rs) with the router's `system host-name`.

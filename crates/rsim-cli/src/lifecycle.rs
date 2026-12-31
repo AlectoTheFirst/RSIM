@@ -2139,6 +2139,48 @@ mod tests {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    #[test]
+    fn losing_the_last_vyos_ingress_withdraws_only_that_device() {
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("single-port");
+        rsim_test_support::fixture_store::write_mac_estate(&dir, 2, 1);
+        let folder = dir.display().to_string();
+        let models = Models::with_store(folder.clone()).reload_store();
+        let base = models.twin(STORE).unwrap();
+        let local = |t: &Loaded, device: &str| {
+            let input = serde_json::json!({
+                "topology": STORE, "ingress": format!("{device}/eth0"),
+                "network.transport": "tcp", "tcp_flags": ["rst"],
+                "source.ip": "192.0.2.10", "destination.ip": "192.0.2.1",
+                "source.port": 40000, "destination.port": 443
+            });
+            let q = crate::args::query(input.as_object().unwrap(), &[]).unwrap();
+            let result = serde_json::to_value(commands::path(&q, t).unwrap()).unwrap();
+            let branches = result["answer"]["branches"].as_array().unwrap();
+            assert_eq!(branches.len(), 1);
+            assert_eq!(branches[0]["verdict"]["kind"], "deliver");
+            assert_eq!(branches[0]["verdict"]["destination"]["device"], device);
+        };
+        for (lost, kept) in [("switch1", "switch2"), ("switch2", "switch1")] {
+            local(&base, lost);
+            let down = [format!("{lost}:eth0")];
+            let held = models.scenario(base.clone(), &down).unwrap();
+            let fresh = commands::load_with(&format!("store:{folder}"), &down).unwrap();
+            for changed in [&*held, &fresh] {
+                assert!(changed.facts.contains_key(lost));
+                assert!(
+                    !changed
+                        .functions()
+                        .any(|f| f.device().is_some_and(|d| d.as_str() == lost))
+                );
+                local(changed, kept);
+                local(changed, "router");
+            }
+            local(&models.twin(STORE).unwrap(), lost);
+        }
+    }
+
     #[test]
     fn change_intent_charges_the_shared_parent_once_and_reads_stay_lazy() {
         let (root, _) = rsim_test_support::fixture_store::temporary();
