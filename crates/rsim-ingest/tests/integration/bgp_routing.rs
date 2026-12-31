@@ -2604,7 +2604,7 @@ fn a_link_down_on_the_one_member_of_the_port_channel_of_an_ebgp_session_takes_th
 }
 
 #[test]
-fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lowered_again() {
+fn a_changed_rib_needs_its_own_prepared_generation_even_when_forwarding_is_identical() {
     let none = BTreeMap::new();
     let twin = assemble(inputs()).builder.build().expect("the twin builds");
     let base = estate::assemble_base(inputs(), &none, &twin).unwrap();
@@ -2618,10 +2618,29 @@ fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lo
     }
     let layers = [Layer::parse("link-down n1:Ethernet1/3").unwrap()];
     let hashes = BTreeMap::new();
-    let on = estate::assemble_scenario_on(&base, &twin, changed, &none, &hashes, &layers)
-        .expect("the scenario builds");
-    assert_eq!(on.reused.parsed, names(&["n1", "x1", "x3"]));
-    assert_eq!(on.reused.summaries, names(&["x1", "x3"]));
+    // A trailing newline leaves the routes intact, but the observation
+    // bytes no longer belong to the immutable generation.
+    let rejected =
+        estate::assemble_scenario_on(&base, &twin, changed.clone(), &none, &hashes, &layers)
+            .err()
+            .expect("a different input cannot use the held base");
+    assert_eq!(
+        rejected.to_string(),
+        "the base or twin is of another snapshot"
+    );
+
+    // Rebuilding the changed observation must not disturb the old pin.
+    let next = assemble(changed.clone()).builder.build().unwrap();
+    let next_base = estate::assemble_base(changed.clone(), &none, &next).unwrap();
+    for (generation, held, data) in [(&next_base, &next, changed), (&base, &twin, inputs())] {
+        let on =
+            estate::assemble_scenario_on(generation, held, data.clone(), &none, &hashes, &layers)
+                .unwrap();
+        let full = estate::assemble_scenario(data, &none, &hashes, &layers).unwrap();
+        delta::same(&full, &on, held);
+        assert_eq!(on.reused.parsed, names(&["n1", "x1", "x2", "x3"]));
+        assert_eq!(on.reused.summaries, names(&["x1", "x2", "x3"]));
+    }
 }
 
 #[test]

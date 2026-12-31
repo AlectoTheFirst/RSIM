@@ -3,6 +3,8 @@ use super::*;
 use rsim_ingest::bgp::{SESSIONS, SESSIONS_IPV6};
 use rsim_routing::bgp::Family;
 
+mod policy_transport;
+
 fn query(e: Estate) -> Answer {
     let twin = e.builder.build().unwrap();
     let packet = Header::request(ip("198.51.100.200"), ip("192.0.2.70"), PROTO_TCP)

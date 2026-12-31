@@ -115,11 +115,21 @@ fn multihop_activation_checks_the_current_path_and_peer_coverage() {
                 assert!(sessions(&e).contains(&pair("n1", "x1")));
             }
             if asn == 64499 {
-                assert!(
+                // The peer was explicitly shut down. A complete capture of
+                // that state cannot settle what it will advertise on activation.
+                assert_eq!(
                     reasons
                         .iter()
-                        .any(|g| g.contains("routes of the peer are not collected")),
-                    "{reasons:?}"
+                        .filter(|g| g.contains("future advertisements"))
+                        .collect::<Vec<_>>(),
+                    [&format!(
+                        "n1: bgp gap: neighbor {peer}: the peer was inactive, future advertisements are unknown on n1"
+                    )],
+                );
+                assert!(
+                    !reasons
+                        .iter()
+                        .any(|g| g.contains("routes of the peer are not collected"))
                 );
             }
         }

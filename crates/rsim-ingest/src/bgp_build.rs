@@ -2332,7 +2332,7 @@ pub(crate) fn build_round(
             }
             // An unpaired peer that cannot send routes must not join two
             // calculation components or invalidate a working session.
-            if let BgpFar::Device { side, .. } = far
+            if let BgpFar::Device { device, side, .. } = far
                 && !matches!(side, FarSide::Paired(_))
                 && !f.sessions.iter().any(|r| r.established)
             {
@@ -2340,6 +2340,14 @@ pub(crate) fn build_round(
                     Some("neighbor administratively shut down")
                 } else if matches!(side, FarSide::Absent { read: true }) {
                     Some("no configured or dynamic neighbor at the far end")
+                } else if let FarSide::SourceMismatch(i) | FarSide::OtherAddress(i) = side
+                    && let Some(remote) = facts.get(device).and_then(|peers| peers.get(*i))
+                    && !remote.sessions.iter().any(|r| r.established)
+                {
+                    // The join proved two different addresses. Unresolved
+                    // sources and conflicting live observations still need
+                    // a gap, but this pair cannot exchange any routes.
+                    Some("configured peer and transport source addresses differ")
                 } else {
                     None
                 };
@@ -3539,6 +3547,21 @@ pub(crate) fn build_round(
                     &ends,
                     crate::control::SessionState::Down,
                     "AS mismatch",
+                );
+                return false;
+            }
+            // No established session was observed. A fresh capture after a
+            // cut must reject the same unreachable peer as a link edit.
+            // A missing table or a gap covering the peer cannot prove loss.
+            if ends.iter().any(|end| {
+                igp.get(&(end.device.clone(), end.vrf.clone()))
+                    .is_some_and(|table| table.no_route(end.neighbor))
+            }) {
+                mark(
+                    &mut changed,
+                    &ends,
+                    crate::control::SessionState::Down,
+                    "no forwarding path to the peer",
                 );
                 return false;
             }
