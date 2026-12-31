@@ -941,3 +941,77 @@ fn an_import_edit_can_remove_the_only_backup_when_the_preferred_transport_fails(
         delta::same_path(&control, &kept);
     }
 }
+
+/// A positive negotiated hold time changes the detection delay. Once the
+/// timers have expired, loss of BGP transport withdraws the same routes.
+/// With BFD enabled, losing BFD control packets also removes this peer.
+#[test]
+fn settled_bgp_withdrawal_and_recovery_with_two_hold_times_and_bfd() {
+    for (keepalive, hold) in [(3, 9), (30, 90)] {
+        for bfd in [false, true] {
+            let nx = fixture("n1-config.txt").replace(
+                "    description x1\n",
+                &format!(
+                    "    description x1\n    timers {keepalive} {hold}\n{}",
+                    if bfd { "    bfd\n" } else { "" }
+                ),
+            );
+            let xr = fixture("x1-config.txt").replace(
+                "  description n1\n",
+                &format!(
+                    "  description n1\n  timers {keepalive} {hold}\n{}",
+                    if bfd { "  bfd fast-detect\n" } else { "" }
+                ),
+            );
+            assert!(
+                [&nx, &xr]
+                    .iter()
+                    .all(|c| c.contains(&format!("timers {keepalive} {hold}")))
+            );
+            let devices = inputs_with(&nx, &xr);
+            for (filter, live) in [
+                ("", true),
+                ("10 deny udp any any eq 3784", !bfd),
+                (
+                    "10 deny tcp any eq 179 any\n 15 deny tcp any any eq 179",
+                    false,
+                ),
+                ("10 deny udp any any eq 3783", true),
+                ("", true),
+            ] {
+                let layers:Vec<_> = (!filter.is_empty()).then(|| snippet("x1", &format!(
+                    "ipv4 access-list CONTROL\n {filter}\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group CONTROL ingress\n"
+                ))).into_iter().collect();
+                let s =
+                    assemble_scenario(devices.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                        .unwrap();
+                let links = sessions(&s);
+                assert_eq!(
+                    links.contains(&pair("n1", "x1")),
+                    live,
+                    "{hold} {bfd} {filter} {:?}",
+                    s.notes
+                );
+                for other in ["x2", "x3"] {
+                    assert!(links.contains(&pair("x1", other)));
+                }
+                // n1 is the only origin for this /26. No default covers it
+                // on x1. The iBGP client x2 supplies the control /27.
+                for device in ["x1", "x2", "x3"] {
+                    let installed = installed(&s, device);
+                    assert_eq!(
+                        installed.iter().any(|r| r == "203.0.113.64/26"),
+                        live,
+                        "{device} {installed:?}"
+                    );
+                }
+                assert!(installed(&s, "x1").iter().any(|r| r == "192.0.2.64/27"));
+                let (route, _) = lookup(s, "x1", "TenGigE0/0/0/1", "203.0.113.70");
+                assert!(
+                    route.contains(if live { "via 198.51.100.1" } else { "no route" }),
+                    "{route}"
+                );
+            }
+        }
+    }
+}
