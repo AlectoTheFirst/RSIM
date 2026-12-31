@@ -1172,6 +1172,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
         .expect("an attached area has the router LSA of the root");
     front.offer(&tree, pool, start, 0, HopPool::EMPTY, false);
     while let Some(Reverse((cost, v))) = front.heap.pop() {
+        rsim_core::work::tick();
         if tree.placed[v].is_some() || front.candidates[v].is_none_or(|c| c.cost != cost) {
             continue;
         }
@@ -2379,6 +2380,7 @@ fn context<'a>(db: &'a Database, router_id: RouterId, profile: &OspfProfile) -> 
 /// the router gives no route and a gap. The gaps of the calculation include
 /// the gaps of the database.
 pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    rsim_core::work::tick();
     let conflicts: Vec<_> = db.conflicts().collect();
     if conflicts.is_empty() {
         return compute_selected(db, router_id, profile);
@@ -2497,6 +2499,7 @@ fn reconcile(mut outcomes: Vec<Option<Route>>, reason: &str, evidence: &[SourceS
 }
 
 fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    rsim_core::work::tick();
     let cx = context(db, router_id, profile);
     let mut out = Out::default();
     let root = router_id;
@@ -2710,19 +2713,22 @@ pub fn compute_all(
             .collect();
     }
     let next = AtomicUsize::new(0);
+    let stop = rsim_core::work::Stop::current();
     let parts: Vec<Vec<(usize, Calculation)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, AtomicOrdering::Relaxed);
-                        let Some((db, rid, profile)) = jobs.get(i) else {
-                            break;
-                        };
-                        done.push((i, compute(db, *rid, profile)));
-                    }
-                    done
+                    stop.scope(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            let Some((db, rid, profile)) = jobs.get(i) else {
+                                break;
+                            };
+                            done.push((i, compute(db, *rid, profile)));
+                        }
+                        done
+                    })
                 })
             })
             .collect();

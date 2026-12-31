@@ -1814,6 +1814,7 @@ pub fn sweep_with_cap(
         None
     };
     for selection in combinations(groups.len(), depth) {
+        rsim_core::work::tick();
         let group = &groups[selection[0]];
         let (device, interface) = group[0].clone();
         let failures: Vec<Layer> = selection

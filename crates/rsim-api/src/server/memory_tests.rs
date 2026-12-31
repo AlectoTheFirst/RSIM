@@ -545,3 +545,40 @@ fn one_frozen_result_has_identical_bytes_with_a_counting_pass() {
         assert!(TRIAL.take().is_none());
     }
 }
+
+#[tokio::test]
+async fn abandoned_work_stops_in_the_worker_before_returning_its_permit() {
+    use rsim_cli::work;
+    let limits = limits();
+    let permit = limits.admit(Pool::Queries).await.unwrap().unwrap();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = count.clone();
+    let cancelled = Arc::new(Cancellation::default());
+    let signal = cancelled.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _owned = permit;
+        work::Stop::when(move || signal.stopped.load(Ordering::Acquire)).run(|| {
+            work::tick();
+            started.send(()).unwrap();
+            gate.recv().unwrap();
+            for _ in 0..1024 {
+                work::tick();
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    });
+    let owner = Running {
+        abort: worker.abort_handle(),
+        cancelled,
+    };
+    ready.await.unwrap();
+    drop(owner);
+    assert_eq!(limits.queries.available_permits(), MAX_PARALLEL - 1);
+    release.send(()).unwrap();
+    assert!(worker.await.unwrap().is_err());
+    assert_eq!(count.load(Ordering::Relaxed), 127);
+    assert_eq!(limits.queries.available_permits(), MAX_PARALLEL);
+    assert!(limits.admit(Pool::Queries).await.unwrap().is_some());
+}

@@ -2248,6 +2248,7 @@ impl<'n, 'a> Group<'n, 'a> {
     /// sender variable `w`, with the IGP cost at the receiver, with no
     /// summary-only check.
     pub fn transfer(&self, l: usize, w: usize, best: &BestPath) -> Offer {
+        rsim_core::work::tick();
         #[cfg(feature = "bgp-metrics")]
         super::converge::search_metrics::record(|m| m.transfers += 1);
         let offer = self.received(l, w, best);
@@ -2732,6 +2733,7 @@ impl<'n, 'a> Group<'n, 'a> {
 
     /// The selection of `v` for the best paths of `state`.
     pub fn choice(&self, v: usize, state: &[BestPath]) -> Choice {
+        rsim_core::work::tick();
         let get = |w: usize| Some(state[w].clone());
         let cands = self
             .candidates(v, &get)

@@ -22,6 +22,7 @@ pub mod set;
 pub mod spec;
 pub mod sweep;
 pub mod trace;
+pub mod work;
 
 pub use addr::{Mac, Prefix};
 pub use branch::{Alternative, AlternativeKind, Branch, FloodCopy, RateCondition};

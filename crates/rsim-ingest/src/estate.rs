@@ -1084,6 +1084,7 @@ fn inputs_with_facts(
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
     for (device, manifest) in &snap.devices {
+        rsim_core::work::tick();
         if let Some(identity) = Unavailable::read(store, manifest)? {
             unavailable.insert(device.clone(), identity);
         }
@@ -1098,6 +1099,7 @@ fn inputs_with_facts(
         BTreeMap::new()
     };
     for (device, m) in &snap.devices {
+        rsim_core::work::tick();
         if let Some(site) = snap.manifest.sites.get(device) {
             out.push(Input::Site {
                 name: device.clone(),
@@ -1361,6 +1363,7 @@ pub fn session_inputs(
 ) -> Result<BTreeMap<String, SessionSections>, StoreError> {
     let mut out = BTreeMap::new();
     for (device, m) in &snap.devices {
+        rsim_core::work::tick();
         let mut sections = SessionSections::new();
         if m.vendor == "vyos"
             && let Some(entry) = m.section(rsim_store::transport::WIREGUARD)
@@ -1382,6 +1385,7 @@ pub fn session_inputs(
             sections.insert(key.into(), evidence);
         }
         for name in bgp::sections(&m.vendor) {
+            rsim_core::work::tick();
             let entry = m.section(name);
             if entry.is_none() && *name != crate::bgp_routes::ROUTES {
                 continue;
@@ -4638,6 +4642,7 @@ fn assemble_pass<'a>(
         let membership =
             |end: &SwitchPort| e.bridge_ports.get(end).or_else(|| e.access_ports.get(end));
         for (d, ext) in &joined.devices {
+            rsim_core::work::tick();
             for (p, peers) in &ext.peers {
                 let Some(left) = membership(&(d.clone(), p.clone())) else {
                     continue;
@@ -4918,6 +4923,7 @@ fn assemble_pass<'a>(
     }
     if matches!(plan, Plan::Base(_)) {
         for (d, ext) in &joined.devices {
+            rsim_core::work::tick();
             if !ext.endpoints.is_empty() {
                 e.endpoints.insert(d.clone(), ext.endpoints.clone());
             }
@@ -4996,6 +5002,7 @@ fn assemble_pass<'a>(
         }
     }
     for (d, ext) in &joined.devices {
+        rsim_core::work::tick();
         for (port, peers) in &ext.peers {
             e.links.insert(
                 (d.clone(), port.clone()),

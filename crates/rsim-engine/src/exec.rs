@@ -377,6 +377,7 @@ impl<'t> Executor<'t> {
                 self.arena(arenas, None)
             };
         for (set, ingress) in self.resolve(q)? {
+            rsim_core::work::tick();
             if set.is_empty() {
                 continue;
             }
@@ -838,6 +839,7 @@ impl<'t> Executor<'t> {
                    count: &mut Count,
                    arenas: &mut Arenas| {
             count.branches = saved;
+            rsim_core::work::check();
             let mut reply_state = end.state.copy_to(arena);
             reply_state.start_reply();
             fault_of(rs).and_then(|()| {
@@ -1048,6 +1050,7 @@ impl<'t> Executor<'t> {
         let mut seen = BTreeSet::from([start.clone()]);
         let mut queue = VecDeque::from([start.clone()]);
         while let Some(id) = queue.pop_front() {
+            rsim_core::work::tick();
             let Some(f) = self.twin.function(&id) else {
                 continue;
             };
@@ -1283,6 +1286,7 @@ impl<'t> Executor<'t> {
         stack[0].branch_start = *branches;
         let mut pending = stack[0].pending.len();
         while !stack.is_empty() {
+            rsim_core::work::tick();
             let due = match sweep {
                 Sweep::Off => false,
                 Sweep::Grown(threshold) => arena.sweep_due(threshold),

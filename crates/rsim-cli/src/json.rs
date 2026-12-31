@@ -495,6 +495,7 @@ fn branch_steps(steps: &[&TraceStep], shared: &mut Shared) -> Render<Vec<TraceSt
     }
     let mut rendered = Vec::<TraceStepJson>::with_capacity(steps.len());
     for (i, &step) in steps.iter().enumerate() {
+        rsim_core::work::tick();
         let row = match shared.steps.entry((std::ptr::from_ref(step), i)) {
             Entry::Occupied(o) => o.get().clone(),
             Entry::Vacant(v) => v.insert(render_step(i, step, &mut shared.packets)?).clone(),

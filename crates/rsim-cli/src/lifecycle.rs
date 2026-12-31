@@ -31,7 +31,19 @@ pub struct Cache<T> {
     slots: Mutex<BTreeMap<String, Slot<T>>>,
 }
 
-type Slot<T> = Arc<Mutex<Option<Arc<T>>>>;
+type Slot<T> = Arc<Shared<T>>;
+struct Shared<T> {
+    demand: crate::demand::Demand,
+    value: Mutex<Option<Arc<T>>>,
+}
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Self {
+            demand: Default::default(),
+            value: Mutex::new(None),
+        }
+    }
+}
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
@@ -52,11 +64,12 @@ impl<T> Cache<T> {
             let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             Arc::clone(slots.entry(key.to_string()).or_default())
         };
-        let mut value = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let reader = slot.demand.join();
+        let mut value = reader.lock(&slot.value, || {});
         if let Some(v) = &*value {
             return Ok(Arc::clone(v));
         }
-        let v = Arc::new(load()?);
+        let v = Arc::new(reader.producer().scope(load)?);
         *value = Some(Arc::clone(&v));
         Ok(v)
     }
@@ -429,20 +442,16 @@ impl<T> Recent<T> {
             slots.push_back(entry);
             slot
         };
-        let mut value = match slot.try_lock() {
-            Ok(value) => value,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.account().coalesced += 1;
-                slot.lock().unwrap_or_else(|p| p.into_inner())
-            }
-        };
+        let reader = slot.demand.join();
+        let mut value = reader.lock(&slot.value, || self.account().coalesced += 1);
         if let Some(v) = &*value {
             return Ok(Arc::clone(v));
         }
         // An unwinding loader must release an unfinished slot just like an
         // ordinary error. Resume the panic after releasing both locks.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reader.producer().scope(load)
+        })) {
             Ok(Ok(v)) => {
                 *value = Some(Arc::clone(&v));
                 // Track completion under the directory lock. A cache hit
@@ -741,6 +750,7 @@ type OnRetire<T> = Arc<dyn Fn(&T) + Send + Sync>;
 /// released, so at most 2 values are held. A version that does not build
 /// is not built again, and the current value stays.
 struct Reload<T> {
+    cold: crate::demand::Demand,
     held: Mutex<Held<T>>,
     /// Signals the end of a build.
     idle: Condvar,
@@ -772,6 +782,7 @@ struct Held<T> {
 impl<T: Send + Sync + 'static> Reload<T> {
     fn new(load: Load<T>, version: fn(&T) -> Option<u64>) -> Self {
         Reload {
+            cold: Default::default(),
             held: Mutex::new(Held {
                 current: None,
                 previous: None,
@@ -804,7 +815,17 @@ impl<T: Send + Sync + 'static> Reload<T> {
     fn lock_built(&self) -> MutexGuard<'_, Held<T>> {
         let mut h = self.lock();
         while h.current.is_none() && h.building.is_some() {
-            h = self.idle.wait(h).unwrap_or_else(|p| p.into_inner());
+            let (next, status) = self
+                .idle
+                .wait_timeout(h, crate::demand::POLL)
+                .unwrap_or_else(|p| p.into_inner());
+            if status.timed_out() {
+                drop(next);
+                rsim_core::work::check();
+                h = self.lock();
+            } else {
+                h = next;
+            }
         }
         h
     }
@@ -854,7 +875,10 @@ impl<T: Send + Sync + 'static> Reload<T> {
                 None => (self.load)(version)
                     .map_err(|detail| QueryError::new(crate::ErrorCode::Store, detail)),
             }))
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|payload| {
+                if payload.is::<rsim_core::work::Cancelled>() {
+                    std::panic::resume_unwind(payload);
+                }
                 Err(QueryError::new(
                     crate::ErrorCode::Store,
                     "the build stopped with a panic",
@@ -891,12 +915,19 @@ impl<T: Send + Sync + 'static> Reload<T> {
         head: impl FnOnce(Option<&T>) -> Result<Option<u64>, String>,
         first: Option<Initial<T>>,
     ) -> Result<Arc<T>, QueryError> {
+        let reader = self.cold.join();
         let store = |text| QueryError::new(crate::ErrorCode::Store, text);
         let (ticket, current) = {
             let mut h = self.lock_built();
             h.issued += 1;
             (h.issued, h.current.clone())
         };
+        if reader.cancelled() {
+            return Err(QueryError::new(
+                crate::ErrorCode::ResourceLimit,
+                "model request cancelled",
+            ));
+        }
         let head = head(current.as_deref());
         let mut h = self.lock_built();
         let current = h.current.clone();
@@ -960,7 +991,15 @@ impl<T: Send + Sync + 'static> Reload<T> {
         }
         h.building = Some(head);
         drop(h);
-        let out = self.build(head, first);
+        let out = reader
+            .producer()
+            .run(|| self.build(head, first))
+            .unwrap_or_else(|_| {
+                Err(QueryError::new(
+                    crate::ErrorCode::ResourceLimit,
+                    "model build cancelled",
+                ))
+            });
         let mut h = self.lock();
         h.building = None;
         let out = match out {
@@ -1170,7 +1209,8 @@ impl Models {
     pub fn for_changes(&self, topology: &str) -> Result<Arc<Loaded>, QueryError> {
         let twin = self.resolve(topology, true)?;
         let charged = || {
-            let slot = twin.scenario_base.lock().unwrap_or_else(|p| p.into_inner());
+            let reader = twin.scenario_base.demand.join();
+            let slot = reader.lock(&twin.scenario_base, || {});
             slot.as_ref()
                 .is_some_and(|parent| self.scenarios.charged(parent))
         };
@@ -2356,5 +2396,90 @@ mod capacity_tests {
         assert_eq!(cache.stats().waiting, 0);
         assert_eq!(cache.stats().completed, 4);
         assert_eq!(cache.stats().builds, REQUEST_LIMIT as u64);
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+    use rsim_core::work::{self, Stop};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn an_abandoned_waiter_leaves_while_the_producer_is_still_running() {
+        let recent = Recent::<u32>::new(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let demand = Stop::when(move || flag.load(Ordering::Acquire));
+        let ready = Barrier::new(2);
+        let release = Barrier::new(2);
+        let (done, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let producer = s.spawn(|| {
+                recent.get_or_load("model", || {
+                    ready.wait();
+                    release.wait();
+                    Ok::<_, ()>(41)
+                })
+            });
+            ready.wait();
+            let waiter = s.spawn(|| {
+                let cancelled = demand
+                    .run(|| recent.get_or_load("model", || Ok::<_, ()>(42)))
+                    .is_err();
+                done.send(cancelled).unwrap();
+            });
+            while recent.stats().coalesced == 0 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+            let detached = receive.recv_timeout(std::time::Duration::from_secs(3));
+            release.wait();
+            waiter.join().unwrap();
+            assert_eq!(detached, Ok(true));
+            assert_eq!(*producer.join().unwrap().unwrap(), 41);
+        });
+    }
+
+    #[test]
+    fn only_a_surviving_reader_can_publish_an_in_flight_build() {
+        for keep in [true, false] {
+            let recent = Recent::<u32>::new(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let producer = Stop::when(move || flag.load(Ordering::Acquire));
+            let ready = Barrier::new(2);
+            let release = Barrier::new(2);
+            std::thread::scope(|s| {
+                let first = s.spawn(|| {
+                    producer.run(|| {
+                        recent.get_or_load("model", || {
+                            ready.wait();
+                            release.wait();
+                            work::check();
+                            Ok::<_, ()>(41)
+                        })
+                    })
+                });
+                ready.wait();
+                let second =
+                    keep.then(|| s.spawn(|| recent.get_or_load("model", || Ok::<_, ()>(42))));
+                if keep {
+                    while recent.stats().coalesced == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                stop.store(true, Ordering::Release);
+                release.wait();
+                assert!(first.join().unwrap().is_err());
+                if let Some(waiter) = second {
+                    assert_eq!(*waiter.join().unwrap().unwrap(), 41);
+                }
+            });
+            assert_eq!(recent.stats().completed, usize::from(keep));
+            let next = recent.get_or_load("model", || Ok::<_, ()>(43)).unwrap();
+            assert_eq!(*next, if keep { 41 } else { 43 });
+        }
     }
 }

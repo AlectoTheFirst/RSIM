@@ -1346,6 +1346,7 @@ fn forward_attempt(
         vec![usize::MAX; n]
     };
     for (pi, part) in parts.iter().enumerate() {
+        rsim_core::work::tick();
         let m = part.len();
         if !single {
             for (idx, &v) in part.iter().enumerate() {
@@ -2135,6 +2136,7 @@ fn independent_import(
     }
     let mut supplied = false;
     for &(link, w) in &g.inlinks[v] {
+        rsim_core::work::tick();
         if !external_only(w) {
             return false;
         }
@@ -2273,6 +2275,7 @@ fn solve_group_recording(
     let mut wheels = Vec::new();
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
     for (pi, part) in parts.iter().enumerate() {
+        rsim_core::work::tick();
         // A variable reads only its own component, whose fixed slots
         // are still empty. Reuse the array instead of clearing n slots
         // for every disjoint component.
@@ -2377,6 +2380,7 @@ fn solve_group_recording(
     // combinations of the outcomes of the components.
     let mut part_of = vec![0; n];
     for (pi, part) in parts.iter().enumerate() {
+        rsim_core::work::tick();
         for &v in part {
             part_of[v] = pi;
         }
@@ -2389,6 +2393,7 @@ fn solve_group_recording(
         .map(|f| f.clone().unwrap_or(BestPath::None))
         .collect();
     for sub in &subs {
+        rsim_core::work::tick();
         let e = &mut searched[part_of[sub[0]]];
         if e.limited {
             found.push(Vec::new());
@@ -2478,6 +2483,7 @@ fn solve_group_recording(
                     searched[pi].outcomes
                 };
                 for mut index in 1..combinations {
+                    rsim_core::work::tick();
                     for &i in factors.iter().rev() {
                         let option = &found[i][index % found[i].len()];
                         index /= found[i].len();
@@ -2524,6 +2530,7 @@ fn solve_group_recording(
                 }
                 for i in factors {
                     for &v in &subs[i] {
+                        rsim_core::work::tick();
                         assignment[v] = picks[v].clone();
                     }
                 }
@@ -2597,6 +2604,7 @@ fn solve_group_recording(
     let mut not_determined: BTreeSet<String> = BTreeSet::new();
     let mut exhausted = BTreeSet::new();
     for (pi, part) in parts.iter().enumerate() {
+        rsim_core::work::tick();
         let Searching {
             method,
             resource,
@@ -2946,6 +2954,7 @@ fn record_received_macs(g: &Group<'_, '_>, routes: &BTreeMap<RouteAt, RouteState
                     continue;
                 }
                 for &(l, w) in &g.inlinks[v] {
+                    rsim_core::work::tick();
                     let Some(RouteState::Selected(sel)) = routes.get(&route_at(g, w)) else {
                         continue;
                     };
@@ -3928,6 +3937,7 @@ fn compute_round(
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
+        rsim_core::work::tick();
         if !admitted[gi]
             || prefilled
                 .as_ref()
@@ -3979,6 +3989,7 @@ fn compute_round(
 
     let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     for (gi, allowed) in admitted.into_iter().enumerate() {
+        rsim_core::work::tick();
         #[cfg(feature = "bgp-metrics")]
         search_metrics::group(
             &groups_keys[gi],
@@ -4083,28 +4094,41 @@ fn compute_round(
     let num_threads = worker_count(work_units.len(), workers);
     if num_threads == 1 {
         for unit in &work_units {
+            rsim_core::work::tick();
             solve_unit(unit);
         }
     } else {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let next = AtomicUsize::new(0);
+        let stop = rsim_core::work::Stop::current();
         let work = || {
-            while let Some(unit) = work_units.get(next.fetch_add(1, Ordering::Relaxed)) {
-                solve_unit(unit);
-            }
+            stop.run(|| {
+                while let Some(unit) = work_units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    rsim_core::work::check();
+                    solve_unit(unit);
+                }
+            })
         };
-        std::thread::scope(|scope| {
+        let stopped = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
             for _ in 1..num_threads {
-                if std::thread::Builder::new()
-                    .spawn_scoped(scope, work)
-                    .is_err()
-                {
-                    // The remaining workers and the caller drain the queue.
-                    break;
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => workers.push(handle),
+                    Err(_) => break,
                 }
             }
-            work();
+            let mut stopped = work().is_err();
+            for worker in workers {
+                stopped |= worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+                    .is_err();
+            }
+            stopped
         });
+        if stopped {
+            rsim_core::work::check();
+        }
     }
     drop(work_units);
     #[cfg(feature = "bgp-metrics")]

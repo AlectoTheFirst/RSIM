@@ -99,6 +99,7 @@ impl Derive<'_, '_, '_, '_> {
         let (mut current, mut local, mut inputs) = (v, li, self.inputs(v, li));
         self.memo.borrow_mut()[li] = Memo::Busy;
         'derive: loop {
+            rsim_core::work::tick();
             for w in inputs.by_ref() {
                 let Some(&next) = self.local_of.get(&w) else {
                     continue;
@@ -409,6 +410,7 @@ pub(super) fn grounded(
     let mut checkpoint = trial.clone();
     let (mut power, mut distance) = (1usize, 0usize);
     loop {
+        rsim_core::work::tick();
         let value = |w: usize| {
             Some(if let Some(&li) = local_of.get(&w) {
                 if assign[li] == Some(Assign::Unknown) && !done[li] {
@@ -595,6 +597,7 @@ pub(super) fn search_order(g: &Group<'_, '_>, sub: &[usize]) -> Vec<usize> {
     }
     let mut out = Vec::with_capacity(k);
     while let Some(li) = queue.pop_front() {
+        rsim_core::work::tick();
         out.push(sub[li]);
         for &r in &readers[li] {
             if !seen[r] {
@@ -693,6 +696,7 @@ pub(super) fn unknowable(
         }
     };
     loop {
+        rsim_core::work::tick();
         let mut changed = false;
         for (li, &v) in free.iter().enumerate() {
             if !can[li] && reads(v).iter().any(|&w| dep_unknown(w, &can)) {
@@ -949,6 +953,7 @@ fn solve<const REUSE: bool>(
         }
 
         fn walk(&mut self, assigned_count: usize, assign: &mut Vec<Option<Assign>>, depth: usize) {
+            rsim_core::work::tick();
             if depth > 128 {
                 self.resource = Some("search branch depth");
                 return;
@@ -966,6 +971,7 @@ fn solve<const REUSE: bool>(
             let mut count = assigned_count;
             let mut memo = vec![Memo::Todo; k];
             loop {
+                rsim_core::work::tick();
                 let Some(left) = self.budget.visits.checked_sub(k) else {
                     self.resource = Some("unit propagation variables");
                     return;

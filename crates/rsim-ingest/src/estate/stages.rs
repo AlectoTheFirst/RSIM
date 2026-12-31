@@ -20,6 +20,7 @@ pub(super) fn read(
     let (mut inputs, skipped) = inputs_with_facts(store, snap, &facts)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
     for i in &mut inputs {
+        rsim_core::work::tick();
         match i {
             Input::Vyos {
                 name, collected, ..
@@ -143,6 +144,7 @@ pub(super) fn protocol_inputs(
     let mut observations = BTreeMap::new();
     let mut bgp_devices: BTreeMap<String, crate::bgp_build::DeviceInput> = BTreeMap::new();
     for (device, (platform, bgp, collected)) in bgp_in {
+        rsim_core::work::tick();
         let vendor = vendors.get(&device).map_or("", String::as_str);
         let none = SessionSections::new();
         let device_sections = sessions.get(&device).unwrap_or(&none);
@@ -293,6 +295,7 @@ impl ProtocolState {
                 let state = &round.installed;
                 let mut ospf_changed = false;
                 for (d, input) in ospf_in.iter_mut() {
+                    rsim_core::work::tick();
                     let bgp = bgp_routes(state, d, bgp_vrfs.get(d), round.imports.get(d));
                     if input.bgp != bgp {
                         input.bgp = bgp;
@@ -348,6 +351,7 @@ impl ProtocolState {
                     let settled = settled_with_unknown(installed[0], &oscillating);
                     let imports = combined_imports(states.iter().map(|state| &state.imports));
                     for (d, input) in ospf_in.iter_mut() {
+                        rsim_core::work::tick();
                         input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
@@ -401,6 +405,7 @@ impl ProtocolState {
                     let settled = settled_with_unknown(&prev.installed, &oscillating);
                     let imports = earlier_imports.at_limit(&last_state);
                     for (d, input) in ospf_in.iter_mut() {
+                        rsim_core::work::tick();
                         input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
@@ -482,6 +487,7 @@ impl ExternalNetworks<'_> {
         // with the peer of each bound Fabric port.
         let eq_profile = equinix::profile();
         for (device, account) in fabric_accounts {
+            rsim_core::work::tick();
             let ext = joined.devices.remove(device).unwrap_or_default();
             let peers: BTreeMap<String, rsim_core::FunctionId> = ext
                 .peers
@@ -511,7 +517,9 @@ impl ExternalNetworks<'_> {
         // The VeloCloud edges, with their links, and the transport networks.
         let vc_profile = velocloud::profile();
         for ent in ents {
+            rsim_core::work::tick();
             for edge in &ent.edges {
+                rsim_core::work::tick();
                 let problem = match edge.modules {
                     velocloud::reader::Modules::Read { stale: false } => continue,
                     velocloud::reader::Modules::Read { stale: true } => EvidenceProblem::Stale,

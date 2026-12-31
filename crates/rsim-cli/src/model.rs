@@ -9,7 +9,18 @@ pub const STORE_PREFIX: &str = "store:";
 
 /// A shared slot allows the cache to release an idle prepared parent
 /// without releasing the snapshot or its source evidence.
-pub type PreparationSlot = std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>;
+#[derive(Default)]
+pub struct PreparationSlot {
+    parent: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
+    pub(crate) demand: crate::demand::Demand,
+}
+
+impl std::ops::Deref for PreparationSlot {
+    type Target = std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.parent
+    }
+}
 
 /// A twin with its identity.
 pub struct Loaded {
@@ -196,8 +207,10 @@ pub fn load_for_changes(folder: &str, cycle: Option<u64>) -> Result<Loaded, Quer
         .ok_or_else(|| QueryError::new(ErrorCode::Store, format!("{folder} has no snapshot")))?;
     let (estate, base) = rsim_ingest::estate::build_for_changes(&store, &snap).map_err(err)?;
     let mut twin = loaded(Ok(estate), store, snap, &[], None)?;
-    twin.scenario_base =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(base))));
+    twin.scenario_base = std::sync::Arc::new(PreparationSlot {
+        parent: std::sync::Mutex::new(Some(std::sync::Arc::new(base))),
+        demand: Default::default(),
+    });
     Ok(twin)
 }
 
@@ -533,15 +546,17 @@ pub(crate) fn prepare_reserved<R, W>(
     let held = {
         // A second caller waits here for the build of the base. A failed
         // build leaves the slot empty.
-        let mut slot = base
-            .scenario_base
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reader = base.scenario_base.demand.join();
+        let mut slot = reader.lock(&base.scenario_base, || {});
         let reservation = reserve(slot.as_ref())?;
         let parent = match slot.as_ref() {
             Some(held) => held.clone(),
             None => {
-                let built = rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
+                let built = reader
+                    .producer()
+                    .scope(|| {
+                        rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
+                    })
                     .map_err(|e| err(e.to_string()))?;
                 std::sync::Arc::new(built)
             }

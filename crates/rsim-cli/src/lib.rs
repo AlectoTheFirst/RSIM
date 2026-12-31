@@ -11,6 +11,8 @@ pub mod args;
 pub mod blast;
 pub mod claims;
 pub mod commands;
+mod demand;
+pub use rsim_core::work;
 pub mod config;
 pub mod diff;
 pub mod error;

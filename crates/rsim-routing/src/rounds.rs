@@ -57,6 +57,7 @@ pub fn run<S: Clone + Eq + Hash>(
     let mut previous = None;
     let mut current = None;
     for n in 1..=max_rounds {
+        rsim_core::work::tick();
         let cur = current.as_ref().unwrap_or(&start);
         let next = step(cur);
         if &next == cur {
@@ -110,6 +111,7 @@ pub fn run_recorded<S: Eq + Hash>(start: S, mut step: impl FnMut(&S) -> S) -> Ro
     let mut hashes = vec![hash_of(&start)];
     let mut states = vec![start];
     for rounds in 1..=MAX_ROUNDS {
+        rsim_core::work::tick();
         let current = &states[rounds - 1];
         let next = step(current);
         if next == *current {
