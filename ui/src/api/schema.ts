@@ -2182,6 +2182,7 @@ export interface components {
         BlastRadiusOut: {
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
+            against_view?: components["schemas"]["ScenarioView"] | null;
             /** @description Grouped causes of changed forwarding */
             causes: components["schemas"]["BlastCause"][];
             /**
@@ -2206,6 +2207,7 @@ export interface components {
             query: components["schemas"]["SetEcho"];
             /** Format: uint32 */
             rsim_json: number;
+            scenario_view?: components["schemas"]["ScenarioView"] | null;
             symmetry: components["schemas"]["SymmetryDiff"];
             topology: string;
             twin: components["schemas"]["TwinJson"];
@@ -4005,6 +4007,22 @@ export interface components {
             suites?: string[];
         };
         /**
+         * @description Saved revision selected for this comparison. Disabled layers still
+         *     occupy their original positions even though they do not enter the twin.
+         */
+        ScenarioView: {
+            /** @description Disabled user layers, numbered from one */
+            disabled_layers: number[];
+            /**
+             * Format: uint
+             * @description Number of user layers, including disabled ones
+             */
+            layers_total: number;
+            origin: components["schemas"]["ScenarioOrigin"];
+            revision: string;
+            scenario: string;
+        };
+        /**
          * ScenariosOut
          * @description Scenarios
          */
@@ -4746,6 +4764,26 @@ export interface components {
             /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
+        /**
+         * @description Completed and incomplete comparisons partition the requested members.
+         *     A completed comparison can still expose genuine network uncertainty.
+         */
+        SweepCompletion: {
+            /** Format: uint */
+            completed: number;
+            /**
+             * Format: uint
+             * @description Members with a refusal or a missing part of the comparison
+             */
+            incomplete: number;
+            /**
+             * Format: uint
+             * @description Incomplete members whose build or query was refused
+             */
+            refused: number;
+            /** Format: uint */
+            requested: number;
+        };
         /** @description Link failure of a sweep */
         SweepMember: {
             /** @description Packets with a changed result */
@@ -4785,6 +4823,8 @@ export interface components {
              * @description Number of scenarios selected in a preview
              */
             combinations?: number | null;
+            /** @description Execution counts. Absent for a cardinality preview or older output. */
+            completion?: components["schemas"]["SweepCompletion"] | null;
             kind: string;
             /**
              * Format: uint
@@ -4795,6 +4835,7 @@ export interface components {
             query: components["schemas"]["SetEcho"];
             /** Format: uint32 */
             rsim_json: number;
+            scenario_view?: components["schemas"]["ScenarioView"] | null;
             topology: string;
             /** @description Twin that each member is compared with */
             twin: components["schemas"]["TwinJson"];

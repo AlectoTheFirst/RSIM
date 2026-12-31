@@ -1061,6 +1061,16 @@ impl Models {
         })
     }
 
+    /// Blast radius and sweep carry the selected revision separately.
+    /// With no active edits they can use the pinned snapshot directly.
+    pub fn comparison_model(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {
+        if r.plan.layers.is_empty() {
+            self.held(&r.base)
+        } else {
+            self.named(r)
+        }
+    }
+
     /// The twin of a revision of a named scenario. The tools hold it with
     /// the last [`SCENARIOS`] scenario twins by twin ID.
     pub fn named(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {

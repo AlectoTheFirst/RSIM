@@ -1123,6 +1123,21 @@ export function isSymmetryIrrelevant(sym: SymmetryDiff): boolean {
   return !sym.incomplete?.length && sym.before === "not delivered" && sym.regressions_total === 0;
 }
 
+type ScenarioView = NonNullable<SweepOut["scenario_view"]>;
+
+/** Enabled edits can be identical across saved revisions. */
+export function matchesScenarioView(sc: ScenarioOut, view: ScenarioView | null | undefined): boolean {
+  if (!view || view.scenario !== sc.scenario || view.revision !== sc.revision || view.origin !== (sc.origin ?? "workspace")) return false;
+  const disabled = sc.layers.filter((layer) => !layer.enabled);
+  return view.layers_total === sc.layers.length && disabled.length === view.disabled_layers.length
+    && disabled.every((layer, i) => layer.layer === view.disabled_layers[i]);
+}
+
+export function scenarioViewLabel(view: ScenarioView): string {
+  const disabled = view.disabled_layers.length ? `, disabled layers ${view.disabled_layers.join(", ")}` : "";
+  return `${originLabel(view)} ${view.scenario} ${view.revision}${disabled}`;
+}
+
 export interface SweepCounts {
   changed: number;
   same: number;

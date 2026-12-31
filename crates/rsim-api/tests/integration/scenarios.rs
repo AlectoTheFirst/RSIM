@@ -651,6 +651,103 @@ fn mcp_call(s: &State, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn disabled_revisions_share_a_model_but_keep_their_own_comparison_view() {
+    let (data, folder) = folders("comparison-views");
+    let s = state(&data, &folder);
+    let create = expect(post(&s, "/v1/scenarios", &json!({"name":"hold"})), 201);
+    let id = create["twin"]["id"].as_str().unwrap();
+    let path = format!("/v1/twins/{id}");
+    let query = json!({"ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10",
+        "destination.ip":"203.0.113.74","network.transport":"tcp","destination.port":"22"});
+    let mut preview = query.clone();
+    preview["depth"] = json!(2);
+    preview["preview"] = json!(true);
+    let first = expect(post(&s, &format!("{path}/sweep"), &preview), 200);
+    assert_eq!(first["combinations"], 3);
+    assert!(first["members"].as_array().unwrap().is_empty());
+    assert!(first.get("completion").is_none());
+    assert_eq!(first["scenario_view"]["revision"], "r1");
+    assert_eq!(first["scenario_view"]["disabled_layers"], json!([]));
+
+    let mut layer = state_layer("link-down r1:Ethernet1/1");
+    layer["enabled"] = json!(false);
+    let second = expect(post(&s, "/v1/scenarios/hold/layers", &layer), 201);
+    assert_eq!(second["twin"], create["twin"]);
+    let mixed = post(&s, &format!("{path}/sweep?down=r1:Ethernet1/1"), &preview);
+    assert_eq!(mixed.status, 422);
+    let expected = json!({"scenario":"hold","revision":"r2","origin":"workspace",
+        "layers_total":1,"disabled_layers":[1]});
+    for (endpoint, tool, body) in [
+        ("sweep", "sweep", &preview),
+        ("blast-radius", "blast_radius", &query),
+    ] {
+        let rest = expect(post(&s, &format!("{path}/{endpoint}"), body), 200);
+        assert_eq!(rest["scenario_view"], expected);
+        assert_eq!(rest["twin"], second["twin"]);
+        let mut args = body.clone();
+        args["scenario"] = json!("hold");
+        args["topology"] = json!("store");
+        let call = mcp_call(&s, tool, args);
+        assert_eq!(call["isError"], false, "{call}");
+        let rpc = &call["structuredContent"];
+        assert_eq!(rpc["scenario_view"], expected);
+        assert_eq!(rpc["twin"], second["twin"]);
+        if tool == "sweep" {
+            assert_eq!(rpc["combinations"], 3);
+            assert!(rpc.get("completion").is_none());
+        } else {
+            assert_eq!(rpc["changed_total"], 0);
+            assert_eq!(rest["changed_total"], 0);
+        }
+    }
+
+    // A changed head gets a different twin. Resolving the earlier twin
+    // must use the newest matching historical revision, including its slots.
+    let third = expect(
+        post(
+            &s,
+            "/v1/scenarios/hold/layers",
+            &state_layer("link-down r1:Ethernet1/1"),
+        ),
+        201,
+    );
+    let changed = third["twin"]["id"].as_str().unwrap();
+    assert_ne!(changed, id);
+    let radius = expect(
+        post(
+            &s,
+            &format!("/v1/twins/{changed}/blast-radius?against={id}"),
+            &query,
+        ),
+        200,
+    );
+    assert_eq!(radius["scenario_view"]["revision"], "r3");
+    assert_eq!(radius["against_view"], expected);
+    assert_eq!(radius["against"], second["twin"]);
+    let mut execute = preview;
+    execute["preview"] = json!(false);
+    let old = expect(post(&s, &format!("{path}/sweep"), &execute), 200);
+    assert_eq!(old["scenario_view"], expected);
+    assert_eq!(
+        old["completion"],
+        json!({"requested":3,"completed":3,"incomplete":0,"refused":0})
+    );
+    assert_eq!(old["members"].as_array().unwrap().len(), 3);
+    let plain = expect(
+        post(
+            &s,
+            &format!("/v1/twins/{}/sweep", create["base"].as_str().unwrap()),
+            &execute,
+        ),
+        200,
+    );
+    assert!(plain.get("scenario_view").is_none());
+    assert_ne!(plain["twin"]["id"], id);
+    assert_eq!(plain["completion"], old["completion"]);
+    assert_eq!(plain["members"], old["members"]);
+}
+
+#[test]
 fn the_scenario_tools_write_only_scenario_files_and_share_the_twins() {
     let (data, folder) = folders("mcp");
     let s = state(&data, &folder);

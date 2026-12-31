@@ -225,6 +225,180 @@ fn a_packet_of_a_change_has_the_2_results_of_the_change_as_a_path_query() {
 }
 
 #[test]
+fn named_source_prefix_keeps_disabled_offsets_across_cached_pairs_and_refusals() {
+    use rsim_cli::scenarios::{Scenarios, StoreBases};
+    use rsim_contract::scenario::{EditIn, LayerIn, ScenarioIn};
+    use rsim_ingest::estate::{self, ScenarioError, ScenarioSweep};
+    use rsim_test_support::delta;
+
+    let data = store("rsim-cli-sweep-prefix");
+    let bases = StoreBases(&data);
+    let plans = Scenarios::memory();
+    plans
+        .create(
+            &bases,
+            "tester",
+            None,
+            &ScenarioIn {
+                name: "test".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let saved = plans.head("test").unwrap();
+    let inactive = LayerIn {
+        enabled: Some(false),
+        title: Some("sweep.4".into()),
+        edits: vec![EditIn::State {
+            text: "device-down r3".into(),
+        }],
+    };
+    plans
+        .add_layer(&bases, "tester", None, "test", &inactive)
+        .unwrap();
+    let empty = plans.head("test").unwrap();
+    assert_eq!(saved.identity, empty.identity);
+    assert_eq!(saved.plan.scenario_view().unwrap().revision, "r1");
+    assert_eq!(empty.plan.scenario_view().unwrap().revision, "r2");
+    let patch = LayerIn {
+        edits: vec![EditIn::MergeSnippet {
+            device: "r1".into(),
+            section: "config".into(),
+            text: "interface Ethernet1/1\n  ip ospf cost 100\n".into(),
+        }],
+        ..Default::default()
+    };
+    let enabled = plans
+        .add_layer(&bases, "tester", None, "test", &patch)
+        .unwrap();
+    plans
+        .add_layer(&bases, "tester", None, "test", &inactive)
+        .unwrap();
+    let selected = plans.head("test").unwrap();
+    assert_eq!(selected.identity, enabled.out.twin);
+    let plan = &selected.plan;
+    let view = plan.scenario_view().unwrap();
+    assert_eq!(view.revision, "r4");
+    assert_eq!(view.disabled_layers, [1, 3]);
+    assert_eq!(plan.labels, ["2"]);
+    let pairs = plan.sweep(2).unwrap();
+    let store = commands::open_store(&data).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let (observed, base) = estate::build_for_changes(&store, &snap).unwrap();
+    let twin = observed.builder.build().unwrap();
+    let held = ScenarioSweep::new(
+        &base,
+        &twin,
+        &store,
+        &snap,
+        &plan.layers,
+        Some(&plan.labels),
+    );
+    let local = json!({"topology":TOPOLOGY, "ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10",
+        "destination.ip":"203.0.113.1","network.transport":"tcp","source.port":40000,
+        "destination.port":22,"tcp_flags":"syn","reply":true});
+    let local = args::set_query(local.as_object().unwrap(), &[]).unwrap();
+    let links = [
+        "r1:Ethernet1/1",
+        "r1:Ethernet1/2",
+        "r2:Ethernet1/2",
+        "r1:Ethernet1/99",
+    ];
+    for (a, b) in [(0, 1), (0, 2), (1, 2), (1, 3), (0, 1)] {
+        let failures = [a, b].map(|i| Layer::link_down(links[i]).unwrap());
+        let member = pairs.member(failures.to_vec()).unwrap();
+        assert_eq!(member.labels, ["2", "sweep.4", "sweep.5"]);
+        assert_eq!(member.origin, [(2, 1), (4, 1), (5, 1)]);
+        let mut explicit = plan.layers.clone();
+        explicit.extend(failures);
+        assert_eq!(member.layers, explicit);
+        let labels = ["2".into(), "sweep.4".into(), "sweep.5".into()];
+        let fresh = estate::build_scenario_as(&store, &snap, &explicit, &labels);
+        let cached = held.build(&member.layers, Some(&member.labels));
+        if b == 3 {
+            let (Err(ScenarioError::Layer(left)), Err(ScenarioError::Layer(right))) =
+                (fresh, cached)
+            else {
+                panic!("an unknown port must be refused")
+            };
+            assert_eq!(left, right);
+            assert_eq!(left.layer, Some(2));
+            continue;
+        }
+        let fresh = fresh.unwrap();
+        let cached = cached.unwrap();
+        assert!(cached.source_changes.contains("r1"));
+        let after = delta::same(&fresh, &cached, &twin).unwrap();
+        let before = fresh.builder.build().unwrap();
+        for q in [&local, &input()] {
+            let reference = commands::run_set(q, &before).unwrap();
+            let result = commands::run_set(q, &after).unwrap();
+            delta::same_answer(&reference, &result);
+        }
+        let independent = commands::run_set(&local, &after).unwrap();
+        assert!(independent.reply_of(0).is_some());
+        delta::assert_reply_coverage(&independent);
+    }
+}
+
+#[test]
+fn omitted_replies_leave_the_sweep_visible_and_prevent_a_success_exit() {
+    let folder = store("sweep-omitted-replies");
+    let topology = format!("store:{folder}");
+    let mut args = vec![
+        "sweep",
+        &topology,
+        "--ingress",
+        "r1/Ethernet1/3",
+        "--source.ip",
+        "203.0.113.10",
+        "--destination.ip",
+        "203.0.113.1",
+        "--network.transport",
+        "tcp",
+        "--source.port",
+        "40000",
+        "--destination.port",
+        "22",
+        "--tcp_flags",
+        "syn",
+        "--format",
+        "json",
+        "--link",
+        "r1:Ethernet1/1",
+    ];
+    let normal = rsim(&args);
+    assert!(normal.status.success(), "{normal:?}");
+    let complete = json_of(&normal);
+    assert_eq!(complete["completion"]["completed"], 1);
+    // The .10 ARP row resolves, but its final cable is absent from
+    // this observation. With and without that cable delivery can differ.
+    // The reply did run. Suppressing it below is a separate operation.
+    assert_eq!(complete["members"][0]["symmetry"]["before"], "unknown");
+    assert_eq!(complete["members"][0]["symmetry"]["after"], "unknown");
+    assert_eq!(complete["completion"]["incomplete"], 0);
+    assert_eq!(complete["members"][0]["result"], "unknown");
+    args.push("--no-reply");
+    let partial = rsim(&args);
+    assert_eq!(partial.status.code(), Some(3), "{partial:?}");
+    let report = json_of(&partial);
+    assert_eq!(
+        report["completion"],
+        json!({"requested":1,"completed":0,"incomplete":1,"refused":0})
+    );
+    assert_eq!(
+        report["members"][0]["layer"],
+        complete["members"][0]["layer"]
+    );
+    assert_eq!(
+        report["members"][0]["incomplete"],
+        json!(["before symmetry", "after symmetry"])
+    );
+    args.pop();
+    assert_eq!(rsim(&args).stdout, normal.stdout);
+}
+
+#[test]
 fn a_depth_two_sweep_previews_and_runs_the_three_pairs() {
     let (folder, base, _) = twins("sweep-pairs", "r1:Ethernet1/1");
     let run = |preview, max| {
@@ -248,10 +422,16 @@ fn a_depth_two_sweep_previews_and_runs_the_three_pairs() {
     };
     let preview = run(true, 2).unwrap();
     assert_eq!(preview.combinations, Some(3));
+    assert!(preview.completion.is_none());
+    assert!(preview.scenario_view.is_none());
     assert!(preview.members.is_empty());
     assert!(run(false, 2).is_err());
     let report = run(false, 3).unwrap();
     assert_eq!(report.members.len(), 3);
+    let counts = report.completion.unwrap();
+    assert_eq!(counts.requested, 3);
+    assert_eq!(counts.completed + counts.incomplete, 3);
+    assert_eq!(counts.refused, 0);
     for row in report.members {
         assert_eq!(row.layers.len(), 2);
         assert_ne!(row.layers[0], row.layers[1]);
@@ -460,6 +640,10 @@ fn the_commands_take_the_layers_of_a_twin_and_give_json_and_text() {
     let twin = json_of(&o)["twin"]["id"].clone();
     let with = ["--scenario", "drain", "--scenarios", scenarios.as_str()];
     let v = json_of(&run("blast-radius", &[&with[..], &json].concat()));
+    let expected_view = json!({"scenario":"drain","revision":"r2","origin":"workspace",
+        "layers_total":1,"disabled_layers":[]});
+    assert_eq!(v["scenario_view"], expected_view);
+    assert!(v.get("against_view").is_none());
     assert_eq!(v["twin"]["id"], twin);
     assert_eq!(v["changed_total"], 1);
     let o = run(
@@ -468,6 +652,8 @@ fn the_commands_take_the_layers_of_a_twin_and_give_json_and_text() {
     );
     let v = json_of(&o);
     assert_eq!(v["twin"]["id"], twin);
+    assert_eq!(v["scenario_view"], expected_view);
+    assert_eq!(v["completion"]["requested"], 1);
     assert_eq!(v["links_total"], 2);
     assert_eq!(v["members"][0]["layer"], "link-down r2:Ethernet1/2");
     assert_eq!(v["members"][0]["result"], "changed");
@@ -529,6 +715,13 @@ fn pinned_revision() {
         )
         .unwrap();
         assert_eq!(report.twin, expected);
+        let view = report.scenario_view.unwrap();
+        assert_eq!(
+            (view.scenario.as_str(), view.revision.as_str()),
+            ("plan", "r1")
+        );
+        assert_eq!(view.layers_total, 0);
+        assert!(view.disabled_layers.is_empty());
         assert_eq!(report.members.len(), count);
         for row in report.members {
             assert_ne!(row.result, "refused", "{:?}", row.detail);

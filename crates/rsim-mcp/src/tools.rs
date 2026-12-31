@@ -172,7 +172,7 @@ impl Tools {
                 }
                 let r = self.scenarios()?.head(name)?;
                 (
-                    self.named(&r)?,
+                    self.application.models.comparison_model(&r)?,
                     rsim_cli::blast::Layers {
                         layers: r.plan.layers.clone(),
                         named: Some((r.name, r.plan)),
@@ -683,9 +683,22 @@ impl Tools {
             }),
             "blast_radius" => args::set_query(arguments, &["limit"]).and_then(|q| {
                 let limit = args::count(arguments, "limit")?;
-                let twin = with_layers(&q.topology)?;
-                let base = self.base_of(&twin)?;
-                rsim_cli::blast::radius(&q, &twin, &base, limit)
+                let (twin, layers) = if q.topology == STORE && down.scenario.is_some() {
+                    let selected = self.sweep_layers(down, false)?;
+                    observe(&selected.0);
+                    selected
+                } else {
+                    (
+                        with_layers(&q.topology)?,
+                        rsim_cli::blast::Layers::default(),
+                    )
+                };
+                let base = if layers.named.is_some() && layers.layers.is_empty() {
+                    Arc::clone(&twin)
+                } else {
+                    self.base_of(&twin)?
+                };
+                rsim_cli::blast::radius_on(&q, &twin, &base, limit, layers.named_plan(), None)
                     .and_then(|o| answer(&o, freshness.get(), response_limit))
             }),
             "sweep" => args::set_query(arguments, &args::SWEEP_FIELDS).and_then(|q| {

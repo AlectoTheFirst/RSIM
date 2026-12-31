@@ -201,9 +201,31 @@ fn symmetry_diff(s: &mut String, d: &rsim_contract::blast::SymmetryDiff) {
     }
 }
 
+fn scenario_view(s: &mut String, view: Option<&rsim_contract::blast::ScenarioView>) {
+    if let Some(view) = view {
+        let _ = write!(
+            s,
+            "{} {} {}, {} layers",
+            view.origin.as_str(),
+            view.scenario,
+            view.revision,
+            view.layers_total,
+        );
+        if !view.disabled_layers.is_empty() {
+            let _ = write!(s, ", disabled {:?}", view.disabled_layers);
+        }
+        let _ = writeln!(s);
+    }
+}
+
 pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "blast radius of {} against {}", o.twin.id, o.against.id);
+    scenario_view(&mut s, o.scenario_view.as_ref());
+    if let Some(other) = o.against_view.as_ref() {
+        s.push_str("against ");
+        scenario_view(&mut s, Some(other));
+    }
     let _ = writeln!(s, "compared {}", packets(&o.compared));
     for item in &o.incomplete {
         let _ = writeln!(s, "Incomplete comparison of {item}");
@@ -223,10 +245,12 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
 }
 
 pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
-    if let Some(count) = o.combinations {
-        return format!("{count} scenarios selected for {}\n", o.twin.id);
-    }
     let mut s = String::new();
+    if let Some(count) = o.combinations {
+        let _ = writeln!(s, "{count} scenarios selected for {}", o.twin.id);
+        scenario_view(&mut s, o.scenario_view.as_ref());
+        return s;
+    }
     if o.members.first().is_some_and(|m| !m.layers.is_empty()) {
         let _ = writeln!(s, "{} scenarios for {}", o.members.len(), o.twin.id);
     } else {
@@ -236,6 +260,14 @@ pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
             o.members.len(),
             o.links_total,
             o.twin.id
+        );
+    }
+    scenario_view(&mut s, o.scenario_view.as_ref());
+    if let Some(c) = &o.completion {
+        let _ = writeln!(
+            s,
+            "{} of {} completed, {} incomplete including {} refused",
+            c.completed, c.requested, c.incomplete, c.refused
         );
     }
     for m in &o.members {

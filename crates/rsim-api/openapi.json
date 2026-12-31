@@ -1368,6 +1368,16 @@
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
           },
+          "against_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "causes": {
             "description": "Grouped causes of changed forwarding",
             "items": {
@@ -1419,6 +1429,16 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scenario_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "symmetry": {
             "$ref": "#/components/schemas/SymmetryDiff"
@@ -7163,6 +7183,43 @@
         "title": "ScenarioSpec",
         "type": "object"
       },
+      "ScenarioView": {
+        "description": "Saved revision selected for this comparison. Disabled layers still\noccupy their original positions even though they do not enter the twin.",
+        "properties": {
+          "disabled_layers": {
+            "description": "Disabled user layers, numbered from one",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "layers_total": {
+            "description": "Number of user layers, including disabled ones",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ScenarioOrigin"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scenario",
+          "revision",
+          "origin",
+          "layers_total",
+          "disabled_layers"
+        ],
+        "type": "object"
+      },
       "ScenariosOut": {
         "description": "Scenarios",
         "properties": {
@@ -9701,6 +9758,40 @@
         "title": "SweepArgs",
         "type": "object"
       },
+      "SweepCompletion": {
+        "description": "Completed and incomplete comparisons partition the requested members.\nA completed comparison can still expose genuine network uncertainty.",
+        "properties": {
+          "completed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incomplete": {
+            "description": "Members with a refusal or a missing part of the comparison",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused": {
+            "description": "Incomplete members whose build or query was refused",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requested": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requested",
+          "completed",
+          "incomplete",
+          "refused"
+        ],
+        "type": "object"
+      },
       "SweepMember": {
         "description": "Link failure of a sweep",
         "properties": {
@@ -9805,6 +9896,17 @@
               "null"
             ]
           },
+          "completion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SweepCompletion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Execution counts. Absent for a cardinality preview or older output."
+          },
           "kind": {
             "type": "string"
           },
@@ -9827,6 +9929,16 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scenario_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "topology": {
             "type": "string"

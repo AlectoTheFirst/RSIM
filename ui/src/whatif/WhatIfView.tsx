@@ -67,6 +67,7 @@ import {
   impactKey,
   isGithub,
   layerKindLabel,
+  matchesScenarioView,
   originLabel,
   packetSetFields,
   packetSetSummary,
@@ -313,8 +314,8 @@ export function WhatIfView(props: WhatIfProps) {
       return;
     }
     setBlastFormErr(null);
-    if (!session || enabledLayerCount(session) === 0) {
-      setBlastErr("enable or add a change to run blast radius");
+    if (!session) {
+      setBlastErr("select a scenario to run blast radius");
       return;
     }
     const request = ++blastRequest.current;
@@ -325,6 +326,9 @@ export function WhatIfView(props: WhatIfProps) {
     try {
       const out = await runBlastRadius(expectedTwin, built.body, { against: session.scenario.base });
       if (request !== blastRequest.current || out.twin.id !== expectedTwin) return;
+      if (!matchesScenarioView(session.scenario, out.scenario_view)) {
+        throw new Error("The blast radius belongs to a different or unidentified revision. Reload the scenario.");
+      }
       setBlast(out);
     } catch (e: unknown) {
       if (request !== blastRequest.current) return;
@@ -355,6 +359,9 @@ export function WhatIfView(props: WhatIfProps) {
     try {
       const out = await runSweep(targetTwin, built.body);
       if (request !== sweepRequest.current || out.twin.id !== targetTwin) return;
+      if (sc && !matchesScenarioView(sc, out.scenario_view)) {
+        throw new Error("The sweep belongs to a different or unidentified revision. Reload the scenario.");
+      }
       setSweep(out);
     } catch (e: unknown) {
       if (request !== sweepRequest.current) return;
@@ -380,7 +387,7 @@ export function WhatIfView(props: WhatIfProps) {
     setSweepErr(null);
     void runImpact();
     return () => impactRequest.current?.abort();
-  }, [evalKey, baseTwin, stale]);
+  }, [evalKey, baseTwin, sc?.revision, stale]);
 
   /** Runs a write that gives the new state of a scenario, sets it as the session and shows `note`. */
   const write = async (call: () => Promise<ScenarioOut>, note: (s: ScenarioOut) => string): Promise<boolean> => {
@@ -1225,7 +1232,7 @@ export function WhatIfView(props: WhatIfProps) {
                   setBlastFormErr(null);
                 }}
                 busy={blastBusy}
-                canRun={activeLayers > 0}
+                canRun={!!session}
                 formErr={blastFormErr}
                 onRun={() => void handleRunBlast()}
                 onExport={canExport && blast ? () => downloadJson(`${sc ? sc.scenario : "session"}-blast-radius.json`, blast) : undefined}
@@ -1234,7 +1241,7 @@ export function WhatIfView(props: WhatIfProps) {
                 blast={blast}
                 busy={blastBusy}
                 error={blastErr}
-                hasLayers={activeLayers > 0}
+                hasScenario={!!session}
                 selectedCause={detail?.kind === "blast-cause" ? detail.item : null}
                 selectedResult={detail?.kind === "blast-result" ? detail.item : null}
                 selectedPath={detail?.kind === "blast-path" ? detail.item : null}

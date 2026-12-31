@@ -133,6 +133,42 @@ fn path_devices(s: &State, twin: &str, token: Option<&str>) -> Vec<String> {
 }
 
 #[test]
+fn a_disabled_draft_retains_its_revision_in_blast_preview_and_execution() {
+    let folder = data("disabled-sweep");
+    let s = memory_state(&folder);
+    let post = |path: &str, body: &Value| call(&s, "POST", path, Some(body), None);
+    let mut inactive = layer("state", "device-down r3");
+    inactive["enabled"] = json!(false);
+    let draft = expect(post("/v1/drafts", &json!({"layer":inactive})), 201);
+    let id = draft["twin"]["id"].as_str().unwrap();
+    let expected = json!({"scenario":draft["scenario"],"origin":"draft","revision":"r2",
+        "layers_total":1,"disabled_layers":[1]});
+    let mut body = json!({"ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10",
+        "destination.ip":"203.0.113.74","network.transport":"tcp","destination.port":"22"});
+    let radius = expect(post(&format!("/v1/twins/{id}/blast-radius"), &body), 200);
+    assert_eq!(radius["scenario_view"], expected);
+    assert_eq!(radius["twin"], draft["twin"]);
+    assert_eq!(radius["changed_total"], 0);
+    body["depth"] = json!(3);
+    for preview in [true, false] {
+        body["preview"] = json!(preview);
+        let sweep = expect(post(&format!("/v1/twins/{id}/sweep"), &body), 200);
+        assert_eq!(sweep["scenario_view"], expected);
+        assert_eq!(sweep["twin"], draft["twin"]);
+        if preview {
+            assert_eq!(sweep["combinations"], 1);
+            assert!(sweep.get("completion").is_none());
+        } else {
+            assert_eq!(sweep["members"][0]["layers"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                sweep["completion"],
+                json!({"requested":1,"completed":1,"incomplete":0,"refused":0})
+            );
+        }
+    }
+}
+
+#[test]
 fn a_draft_takes_each_edit_kind_answers_queries_and_is_removed() {
     let data = data("memory");
     let s = memory_state(&data);

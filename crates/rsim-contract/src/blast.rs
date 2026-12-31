@@ -190,6 +190,19 @@ pub struct BlastCause {
     pub entry_points_total: usize,
 }
 
+/// Saved revision selected for this comparison. Disabled layers still
+/// occupy their original positions even though they do not enter the twin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScenarioView {
+    pub scenario: String,
+    pub revision: String,
+    pub origin: crate::scenario::ScenarioOrigin,
+    /// Number of user layers, including disabled ones
+    pub layers_total: usize,
+    /// Disabled user layers, numbered from one
+    pub disabled_layers: Vec<usize>,
+}
+
 /// Blast radius
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BlastRadiusOut {
@@ -197,8 +210,12 @@ pub struct BlastRadiusOut {
     pub kind: String,
     pub topology: String,
     pub twin: TwinJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_view: Option<ScenarioView>,
     /// Compared twin
     pub against: TwinJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against_view: Option<ScenarioView>,
     pub query: SetEcho,
     /// Compared packets
     pub compared: PacketSetJson,
@@ -253,6 +270,18 @@ pub struct SweepMember {
     pub incomplete: Vec<String>,
 }
 
+/// Completed and incomplete comparisons partition the requested members.
+/// A completed comparison can still expose genuine network uncertainty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepCompletion {
+    pub requested: usize,
+    pub completed: usize,
+    /// Members with a refusal or a missing part of the comparison
+    pub incomplete: usize,
+    /// Incomplete members whose build or query was refused
+    pub refused: usize,
+}
+
 /// Sweep of the link failures
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SweepOut {
@@ -261,12 +290,17 @@ pub struct SweepOut {
     pub topology: String,
     /// Twin that each member is compared with
     pub twin: TwinJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_view: Option<ScenarioView>,
     pub query: SetEcho,
     /// Link count of the twin
     pub links_total: usize,
     /// Number of scenarios selected in a preview
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combinations: Option<usize>,
+    /// Execution counts. Absent for a cardinality preview or older output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<SweepCompletion>,
     pub members: Vec<SweepMember>,
 }
 
@@ -279,9 +313,11 @@ impl SweepOut {
             kind: Self::KIND.into(),
             topology: topology.to_string(),
             twin,
+            scenario_view: None,
             query,
             links_total: 0,
             combinations: None,
+            completion: None,
             members: Vec::new(),
         }
     }

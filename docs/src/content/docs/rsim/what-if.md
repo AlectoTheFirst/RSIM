@@ -262,6 +262,10 @@ A query difference, blast radius or sweep member lists missing evidence in `inco
 
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A refused layer reports `refused` with its cause. A store failure, internal error or contract violation stops the sweep.
 
+A preview returns `combinations` and runs no comparisons. After execution, `completion.requested` equals `completed` plus `incomplete`. The latter includes `refused` members and any comparison with missing work, even if it already proves a change. A completed comparison can still give an uncertain network result. The CLI prints all member results and exits with status 3 if any member is incomplete.
+
+For a saved scenario or private draft, blast radius and sweep return `scenario_view` with the name, revision, origin, total layer count and disabled layer numbers starting at one. Blast radius includes `against_view` when the comparison target is also a saved scenario or draft. Disabling every layer lets the comparison use the original snapshot. Edits to disabled layers can leave the twin ID unchanged. A request by twin ID uses the latest matching revision at the time the server resolves it.
+
 ## Routing after a change
 
 A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.

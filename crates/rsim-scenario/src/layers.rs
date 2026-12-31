@@ -1,6 +1,7 @@
 //! The layers of a revision for the build of a twin, and the outputs of a
 //! scenario.
 
+use rsim_contract::blast::ScenarioView;
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::json::VERSION;
 use rsim_contract::scenario::{
@@ -25,6 +26,9 @@ pub struct Plan {
     pub origin: Vec<(usize, usize)>,
     // Trailing disabled slots still occupy positions in the revision.
     slots: usize,
+    // Revision metadata belongs to the selected plan, outside the cache key
+    // of the network model shared by revisions with identical enabled edits.
+    selected: Option<ScenarioView>,
 }
 
 /// The layer of the text of an edit of the kind `kind`.
@@ -148,6 +152,35 @@ impl SweepPlan<'_> {
 }
 
 impl Plan {
+    /// Bind the plan and public revision number from the same store read.
+    /// The selected file may contain only one revision even at a later head.
+    pub fn selected(view: &crate::history::View) -> Result<Self, QueryError> {
+        let revision = view.file.revisions.first().ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::ScenarioStore,
+                "missing selected scenario revision",
+            )
+        })?;
+        let mut plan = Self::of(&view.file, revision)?;
+        plan.selected = Some(ScenarioView {
+            scenario: view.file.name.clone(),
+            revision: format!("r{}", view.number),
+            origin: view.meta.origin,
+            layers_total: revision.layers.len(),
+            disabled_layers: revision
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| (!slot.enabled).then_some(i + 1))
+                .collect(),
+        });
+        Ok(plan)
+    }
+
+    pub fn scenario_view(&self) -> Option<&ScenarioView> {
+        self.selected.as_ref()
+    }
+
     /// Allocate the generated origins once, even for a count-only preview.
     pub fn sweep(&self, depth: usize) -> Result<SweepPlan<'_>, QueryError> {
         let mut used: std::collections::BTreeSet<_> = self.labels.iter().cloned().collect();
@@ -180,6 +213,7 @@ impl Plan {
             labels: Vec::new(),
             origin: Vec::new(),
             slots: revision.layers.len(),
+            selected: None,
         };
         for (n, slot) in revision.layers.iter().enumerate() {
             if !slot.enabled {

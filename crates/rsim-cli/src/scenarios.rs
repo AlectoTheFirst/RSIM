@@ -287,7 +287,7 @@ impl Scenarios {
     /// The newest revision of the scenario `name`.
     pub fn head(&self, name: &str) -> Result<Resolved, QueryError> {
         let view = self.store.select(name, Select::default())?;
-        resolved(&view.file, 0, &self.key(name).segment())
+        resolved(&view, &self.key(name).segment())
     }
 
     /// Removes the scenario `name` as `author`.
@@ -436,7 +436,7 @@ impl Scenarios {
         };
         let target = format!("{}~{}~{}", id.base, id.scenario, id.hash);
         if view.file.revisions[0].base == id.base {
-            let latest = resolved(&view.file, 0, &id.scenario)?;
+            let latest = resolved(&view, &id.scenario)?;
             if latest.identity.id == target {
                 return Ok(Some(latest));
             }
@@ -453,7 +453,7 @@ impl Scenarios {
                 ..Select::default()
             },
         )?;
-        let found = resolved(&prior.file, 0, &id.scenario)?;
+        let found = resolved(&prior, &id.scenario)?;
         Ok((found.identity.id == target).then_some(found))
     }
 
@@ -764,9 +764,9 @@ impl Scenarios {
     }
 }
 
-fn resolved(file: &File, index: usize, name: &str) -> Result<Resolved, QueryError> {
-    let revision = &file.revisions[index];
-    let plan = Plan::of(file, revision)?;
+fn resolved(view: &View, name: &str) -> Result<Resolved, QueryError> {
+    let plan = Plan::selected(view)?;
+    let revision = &view.file.revisions[0];
     Ok(Resolved {
         identity: plan.identity(name, &revision.base),
         name: name.into(),

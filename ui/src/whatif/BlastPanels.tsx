@@ -22,6 +22,7 @@ import {
   isSymmetryIrrelevant,
   packetSetDiffSummary,
   packetSetSummary,
+  scenarioViewLabel,
   summaryResultKind,
   summaryResultText,
   sweepCounts,
@@ -275,7 +276,7 @@ export function BlastReportView(props: {
   blast: BlastRadiusOut | null;
   busy: boolean;
   error: string | null;
-  hasLayers: boolean;
+  hasScenario: boolean;
   selectedCause: BlastCause | null;
   selectedResult: ResultChange | null;
   selectedPath: PathChange | null;
@@ -354,6 +355,8 @@ export function BlastReportView(props: {
       {blast ? (
         <Card label="Blast radius summary">
           <div class="whatif-summary">
+            {blast.scenario_view ? <span class="t-label">{scenarioViewLabel(blast.scenario_view)}</span> : null}
+            {blast.against_view ? <span class="t-label">against {scenarioViewLabel(blast.against_view)}</span> : null}
             {blast.incomplete?.length ? <span class="t-label">Incomplete comparison of {blast.incomplete.join(", ")}</span> : null}
             <div class="whatif-counts">
               <button type="button" class="whatif-count-btn" aria-pressed={subTab === "summary"} onClick={() => setSubTab("summary")}>
@@ -443,7 +446,7 @@ export function BlastReportView(props: {
         ) : props.busy && !blast ? (
           <Empty>evaluating blast radius</Empty>
         ) : !blast ? (
-          <Empty>{props.hasLayers ? "enter a set query and run blast radius" : "enable or add a change to run blast radius"}</Empty>
+          <Empty>{props.hasScenario ? "enter a set query and run blast radius" : "select a scenario to run blast radius"}</Empty>
         ) : subTab === "summary" ? (
           <div class="whatif-table-wrap">
             <div class="whatif-summary-sections">
@@ -752,6 +755,12 @@ export function SweepReportView(props: {
       {sweep && sweep.combinations == null ? (
         <Card label="Sweep summary">
           <div class="whatif-summary">
+            {sweep.scenario_view ? <span class="t-label">{scenarioViewLabel(sweep.scenario_view)}</span> : null}
+            {sweep.completion ? (
+              <span class={sweep.completion.incomplete ? "t-label c-drop" : "t-label"}>
+                {sweep.completion.completed} of {sweep.completion.requested} completed, {sweep.completion.incomplete} incomplete
+              </span>
+            ) : null}
             <div class="whatif-counts">
               <button type="button" class="whatif-count-btn" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
                 <span class="t-title">{sweep.members.length}</span>
@@ -827,7 +836,10 @@ export function SweepReportView(props: {
         ) : !sweep ? (
           <Empty>enter a set query and run sweep</Empty>
         ) : sweep.combinations != null ? (
-          <Empty>{sweep.combinations} scenarios selected</Empty>
+          <Empty>
+            {sweep.combinations} scenarios selected for preview
+            {sweep.scenario_view ? ` on ${scenarioViewLabel(sweep.scenario_view)}` : ""}
+          </Empty>
         ) : rows.length === 0 ? (
           <Empty>no matching links</Empty>
         ) : (

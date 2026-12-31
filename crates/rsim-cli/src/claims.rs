@@ -727,15 +727,23 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
-    let mut rows = configured_symmetry(a);
-    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
-    rows
+    symmetry_report(a).0
 }
 
-fn configured_symmetry(a: &Answer) -> Vec<Evidence> {
+/// A reply that runs to a genuinely unresolved hop is still a completed
+/// calculation. Keep the missing-work flag independent of the claim result.
+pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
+    let mut incomplete = false;
+    let mut rows = configured_symmetry(a, &mut incomplete);
+    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
+    (rows, incomplete)
+}
+
+fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
     use rsim_engine::ReturnTarget;
     const WRONG_RETURN: &str = "The reply did not return to the sender on the original connection.";
     if let Some(row) = evidence_limit(a) {
+        *incomplete = true;
         // A wrong recipient or a dropped reply refutes symmetry independent
         // of the stateful devices along the request.
         for (i, reply) in unique_replies(a) {
@@ -796,11 +804,13 @@ fn configured_symmetry(a: &Answer) -> Vec<Evidence> {
                 continue;
             }
             Some(ReplyResult::NotRun(why)) => {
+                *incomplete = true;
                 let d = format!("the reply did not run: {why}");
                 out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
                 continue;
             }
             None => {
+                *incomplete = true;
                 let d = "the query has no reply".to_string();
                 out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
                 continue;

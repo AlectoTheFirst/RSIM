@@ -37,6 +37,7 @@ import {
   isPairDown,
   isSymmetryIrrelevant,
   layerKindLabel,
+  matchesScenarioView,
   originLabel,
   packetSetDiffSummary,
   packetSetSummary,
@@ -44,6 +45,7 @@ import {
   routeSideText,
   rsimCommand,
   scenarioNameError,
+  scenarioViewLabel,
   sessionEditable,
   sessionOf,
   summaryResultKind,
@@ -114,6 +116,18 @@ describe("scenario names and session twin resolution", () => {
     expect(enabledLayerCount(session)).toBe(1);
     expect(activeTwinId("snapshot-2026-12-04-070000", session, "scenario")).toBe(sc.twin.id);
     expect(activeTwinId("snapshot-2026-12-04-070000", session, "base")).toBe("snapshot-2026-12-04-070000");
+  });
+
+  it("checks saved revision, disabled positions and draft origin even when the model stays the same", () => {
+    const sc = sampleScenario([{ layer: 1, title: null, enabled: false, author: "admin", etag: "e1", edits: ["device-down r1"] }]);
+    const view = { scenario: sc.scenario, revision: sc.revision, origin: "workspace" as const, layers_total: 1, disabled_layers: [1] };
+    expect(matchesScenarioView(sc, view)).toBe(true);
+    expect(scenarioViewLabel(view)).toBe("workspace isp-failover r2, disabled layers 1");
+    expect(matchesScenarioView(sc, undefined)).toBe(false);
+    expect(matchesScenarioView({ ...sc, revision: "r3" }, view)).toBe(false);
+    expect(matchesScenarioView(sc, { ...view, disabled_layers: [2] })).toBe(false);
+    expect(matchesScenarioView(sc, { ...view, origin: "draft" })).toBe(false);
+    expect(matchesScenarioView({ ...sc, origin: "draft" }, { ...view, origin: "draft" })).toBe(true);
   });
 
   it("makes a draft session from a scenario of the origin draft", () => {

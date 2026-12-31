@@ -11,8 +11,8 @@ use std::sync::Arc;
 use rsim_contract::args::Form;
 use rsim_contract::blast::{
     BlastCause, BlastFlood, BlastRadiusOut, ImpactKind, MEMBER_LIMIT, MEMBER_LIMIT_MAX, PathChange,
-    PathDiff, PathSide, ROW_LIMIT, ROW_LIMIT_MAX, ResultChange, SweepMember, SweepOut,
-    SymmetryDiff,
+    PathDiff, PathSide, ROW_LIMIT, ROW_LIMIT_MAX, ResultChange, SweepCompletion, SweepMember,
+    SweepOut, SymmetryDiff,
 };
 use rsim_contract::claim::{ClaimResult, Evidence};
 use rsim_contract::json::{
@@ -233,10 +233,8 @@ fn changes_json(
 /// with no regard to the branch number. The list holds `limit` rows at
 /// most.
 fn symmetry(before: &Answer, after: &Answer, limit: usize) -> SymmetryDiff {
-    let (rb, ra) = (
-        crate::claims::symmetry(before),
-        crate::claims::symmetry(after),
-    );
+    let (rb, before_incomplete) = crate::claims::symmetry_report(before);
+    let (ra, after_incomplete) = crate::claims::symmetry_report(after);
     let key = |e: &Evidence| {
         let mut v = crate::diff::plain(e);
         if let Value::Object(m) = &mut v {
@@ -246,8 +244,8 @@ fn symmetry(before: &Answer, after: &Answer, limit: usize) -> SymmetryDiff {
     };
     let mut incomplete = Vec::new();
     let missing_before = rb.iter().any(|row| row.subject == "path evidence");
-    for (side, rows) in [("before", &rb), ("after", &ra)] {
-        if rows.iter().any(|row| row.result == ClaimResult::Unknown) {
+    for (side, missing) in [("before", before_incomplete), ("after", after_incomplete)] {
+        if missing {
             incomplete.push(format!("{side} symmetry"));
         }
     }
@@ -1347,6 +1345,20 @@ pub fn radius(
     against: &Loaded,
     limit: Option<usize>,
 ) -> Result<BlastRadiusOut, QueryError> {
+    radius_on(input, twin, against, limit, None, None)
+}
+
+/// Compare the selected revisions without looking up a moving head again.
+pub fn radius_on(
+    input: &SetInput,
+    twin: &Loaded,
+    against: &Loaded,
+    limit: Option<usize>,
+    named: Option<(&str, &rsim_scenario::Plan)>,
+    against_plan: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<BlastRadiusOut, QueryError> {
+    let identity = selected_identity(twin, named)?;
+    let against_identity = selected_identity(against, against_plan)?;
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
     let before = commands::run_set(input, against)?;
     let after = commands::run_set(input, twin)?;
@@ -1373,8 +1385,10 @@ pub fn radius(
         rsim_json: VERSION,
         kind: BlastRadiusOut::KIND.into(),
         topology: input.topology.clone(),
-        twin: twin.identity.clone(),
-        against: against.identity.clone(),
+        twin: identity,
+        scenario_view: named.and_then(|(_, plan)| plan.scenario_view().cloned()),
+        against: against_identity,
+        against_view: against_plan.and_then(|(_, plan)| plan.scenario_view().cloned()),
         query: input.echo(),
         compared: crate::json::packet_json(&compared)?,
         changed,
@@ -1439,6 +1453,32 @@ pub fn link_groups(links: &BTreeMap<Port, Vec<Port>>) -> Vec<Vec<Port>> {
 pub struct Layers {
     pub layers: Vec<Layer>,
     pub named: Option<(String, rsim_scenario::Plan)>,
+}
+
+impl Layers {
+    pub fn named_plan(&self) -> Option<(&str, &rsim_scenario::Plan)> {
+        self.named
+            .as_ref()
+            .map(|(name, plan)| (name.as_str(), plan))
+    }
+}
+
+fn selected_identity(
+    twin: &Loaded,
+    named: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<rsim_contract::twin::TwinJson, QueryError> {
+    let Some((name, plan)) = named else {
+        return Ok(twin.identity.clone());
+    };
+    let id = plan.identity(name, &twin.identity.base);
+    // The pinned snapshot serves a named plan with no active layers.
+    if id != twin.identity && !(plan.layers.is_empty() && twin.identity.id == id.base) {
+        return Err(QueryError::new(
+            ErrorCode::Internal,
+            "the selected scenario differs from the model",
+        ));
+    }
+    Ok(id)
 }
 
 /// The links of a sweep: each link of the twin with no value, or the
@@ -1723,13 +1763,11 @@ pub fn sweep_with_cap(
         &twin.member_links,
         options.unit,
     );
-    // An empty named plan shares the snapshot model and still identifies
-    // the revision selected by the caller.
-    let identity = match &layers.named {
-        Some((name, plan)) if plan.layers.is_empty() => plan.identity(name, &base.identity.base),
-        _ => twin.identity.clone(),
-    };
+    let identity = selected_identity(twin, layers.named_plan())?;
     let mut out = SweepOut::new(&input.topology, identity, input.echo());
+    out.scenario_view = layers
+        .named_plan()
+        .and_then(|(_, plan)| plan.scenario_view().cloned());
     out.links_total = groups.len();
     let groups = select.select_targets(groups, &twin.channels, options.unit)?;
     let depth = options.depth.unwrap_or(1);
@@ -1876,18 +1914,110 @@ pub fn sweep_with_cap(
         }
         out.members.push(row);
     }
-    if out.members.len() != count {
+    out.completion = Some(completion(count, &out.members)?);
+    Ok(out)
+}
+
+fn completion(count: usize, members: &[SweepMember]) -> Result<SweepCompletion, QueryError> {
+    let mut keys = BTreeSet::new();
+    let mut incomplete = 0;
+    let mut refused = 0;
+    for row in members {
+        let key = if row.layers.is_empty() {
+            std::slice::from_ref(&row.layer)
+        } else {
+            row.layers.as_slice()
+        };
+        if !keys.insert(key) {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                "duplicate member in the sweep",
+            ));
+        }
+        let failed = row.result == "refused";
+        if failed != row.detail.is_some() || failed == row.symmetry.is_some() {
+            return Err(QueryError::new(
+                ErrorCode::Internal,
+                "missing comparison or refusal in sweep member",
+            ));
+        }
+        refused += usize::from(failed);
+        incomplete += usize::from(failed || !row.incomplete.is_empty());
+    }
+    if members.len() != count {
         return Err(QueryError::new(
             ErrorCode::Internal,
             "sweep member count differs from the plan",
         ));
     }
-    Ok(out)
+    Ok(SweepCompletion {
+        requested: count,
+        completed: count - incomplete,
+        incomplete,
+        refused,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_completion_accounts_for_refusals_partial_changes_and_unknowns_once() {
+        let row = |port: &str, result: &str| {
+            let failed = result == "refused";
+            let state = if result == "unknown" {
+                "unknown"
+            } else {
+                "symmetric"
+            };
+            SweepMember {
+                layer: format!("link-down r1:{port}"),
+                layers: Vec::new(),
+                device: "r1".into(),
+                interface: port.into(),
+                far: Vec::new(),
+                result: result.into(),
+                detail: failed.then(|| "no such port".into()),
+                forwarding: Vec::new(),
+                changed: Vec::new(),
+                changed_total: usize::from(result == "changed"),
+                paths: Default::default(),
+                symmetry: (!failed).then(|| SymmetryDiff {
+                    before: state.into(),
+                    after: state.into(),
+                    regressions: Vec::new(),
+                    regressions_total: 0,
+                    incomplete: Vec::new(),
+                }),
+                incomplete: Vec::new(),
+            }
+        };
+        let mut rows = [
+            row("e1", "same"),
+            row("e2", "changed"),
+            row("e3", "unknown"),
+            row("e4", "refused"),
+        ];
+        rows[1].incomplete.push("reply paths".into());
+        assert_eq!(
+            completion(4, &rows).unwrap(),
+            SweepCompletion {
+                requested: 4,
+                completed: 2,
+                incomplete: 2,
+                refused: 1
+            }
+        );
+        assert_eq!(
+            completion(4, &rows[..3]).unwrap_err().code,
+            ErrorCode::Internal
+        );
+        rows[3].detail = None;
+        assert_eq!(completion(4, &rows).unwrap_err().code, ErrorCode::Internal);
+        rows[3] = rows[0].clone();
+        assert_eq!(completion(4, &rows).unwrap_err().code, ErrorCode::Internal);
+    }
 
     #[test]
     fn aligned_and_crossed_results_match_every_packet_even_when_rows_are_hidden() {
@@ -2122,6 +2252,25 @@ mod tests {
             let same = path_diff(&lines, &lines);
             assert_eq!(state(0, &same), if n > 1024 { "unknown" } else { "same" });
         }
+    }
+
+    #[test]
+    fn a_completed_dns_reply_is_symmetric_and_omitting_it_is_incomplete() {
+        let twin = rsim_topologies::mini_enterprise(Default::default())
+            .build()
+            .unwrap();
+        let h = rsim_topologies::udp("172.31.10.20", 65432, "10.20.0.53", 53);
+        let run = |q| rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let complete = run(rsim_engine::Query::path(&twin, &h));
+        let omitted = run(rsim_engine::Query::path(&twin, &h).without_reply());
+        let both = symmetry(&complete, &complete, 1);
+        assert!(both.incomplete.is_empty());
+        assert_eq!(both.before, "symmetric");
+        assert_eq!(both.after, "symmetric");
+        let one = symmetry(&complete, &omitted, 1);
+        assert_eq!(one.incomplete, ["after symmetry"]);
+        assert_eq!(one.before, "symmetric");
+        assert_eq!(one.after, "unknown");
     }
 
     #[test]

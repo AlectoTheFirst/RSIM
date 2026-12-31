@@ -1270,6 +1270,14 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
             }),
             true,
         ),
+        call(
+            9,
+            "blast_radius",
+            json!({"topology":"store","scenario":"a","ingress":"r1/Ethernet1/3",
+                "source.ip":"203.0.113.10","destination.ip":"203.0.113.74",
+                "network.transport":"tcp","destination.port":22}),
+            true,
+        ),
     ];
     let args = ["--store", folder.as_str(), "--scenarios", named.as_str()];
     let r = session_with(&dir, &args, &messages);
@@ -1315,6 +1323,16 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
     // scenario and its own layer.
     let sweep = &by_id(&r, 8)["result"]["structuredContent"];
     assert_eq!(sweep["twin"]["id"], twin);
+    let radius = &by_id(&r, 9)["result"]["structuredContent"];
+    assert_eq!(radius["twin"], sweep["twin"]);
+    assert_eq!(radius["scenario_view"], sweep["scenario_view"]);
+    assert_eq!(
+        sweep["scenario_view"],
+        json!({"scenario":"a","origin":"workspace","revision":"r2",
+        "layers_total":1,"disabled_layers":[]})
+    );
+    assert_eq!(sweep["completion"]["requested"], 1);
+    assert_eq!(sweep["completion"]["refused"], 0);
     assert_eq!(sweep["links_total"], 2);
     assert_eq!(sweep["members"].as_array().unwrap().len(), 1);
     let member = &sweep["members"][0];

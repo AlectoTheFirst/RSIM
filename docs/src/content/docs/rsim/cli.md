@@ -136,7 +136,7 @@ To trace a frame on service VLAN 300 and customer VLAN 5, add `--network.vlan.id
 
 ## Exit codes and JSON format
 
-The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.
+The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown. `sweep` prints the results and returns 3 when one or more members were refused or have incomplete comparisons.
 
 The JSON output has the field `rsim_json` with the version number 2. A packet set is a list of members, and each member is a product of field values.
 
