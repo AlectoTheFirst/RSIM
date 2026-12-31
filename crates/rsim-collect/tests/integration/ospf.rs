@@ -686,3 +686,123 @@ async fn the_named_frr_database_keeps_its_root_and_withdraws_only_its_own_extern
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn frr_reads_a_named_ipv6_process_independently_of_the_default_and_ipv4() {
+    use rsim_routing::{
+        Platform,
+        ospf::{OspfProfile, compute},
+    };
+    let mut e = env(Vendor::Vyos, "vyos");
+    let command_for =
+        |name| command(Vendor::Vyos, name).replace("show ipv6 ospf6 ", "show ipv6 ospf6 vrf RED ");
+    assert_eq!(
+        command_for("ospfv3_lsdb_external"),
+        r#"PATH=/usr/sbin:/sbin:/usr/bin:/bin vtysh -c "show ipv6 ospf6 vrf RED database as-external detail json""#
+    );
+    for name in rsim_collect::ospf::V3 {
+        let text = fixture("vyos", name)
+            .replace("eth0", "eth20")
+            .replace("eth1", "eth21");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        e.t.reply(
+            "r1",
+            &command_for(name),
+            Ok(serde_json::json!({"RED":body}).to_string().into_bytes()),
+        );
+    }
+    for (with_default, age, published) in [
+        (false, 100, true),
+        (false, 200, false),
+        (true, 100, true),
+        (true, 300, false),
+        (true, 3600, true),
+        (true, 100, true),
+        (false, 100, true),
+    ] {
+        e.t.clear_log();
+        let mut config =
+            serde_json::json!({"vrf":{"name":{"RED":{"protocols":{"ospfv3":{"area":{"0":{}}}}}}}});
+        if with_default {
+            config["protocols"] = serde_json::json!({"ospfv3":{"area":{"0":{}}}});
+        }
+        set(&e.t, Vendor::Vyos, "config", &config.to_string());
+        let name = "ospfv3_lsdb_external";
+        let mut ext: serde_json::Value = serde_json::from_str(&fixture("vyos", name)).unwrap();
+        ext["asScopedLinkStateDb"][0]["lsa"][0]["age"] = age.into();
+        ext["asScopedLinkStateDb"][0]["lsa"][0]["bits"] = "E--".into();
+        // FRR 9.1 emits the direct answer for the requested VRF.
+        // Also exercise a wrapper inside the per-command envelope.
+        let answer = if with_default {
+            serde_json::json!({"RED":ext})
+        } else {
+            ext
+        };
+        e.t.reply(
+            "r1",
+            &command_for(name),
+            Ok(answer.to_string().into_bytes()),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(
+            e.c.run_cycle().await.unwrap().snapshot.is_some(),
+            published,
+            "default {with_default} age {age}"
+        );
+        let commands = e.t.log();
+        for section in rsim_collect::ospf::V3 {
+            assert!(
+                commands.contains(&("r1".into(), command_for(section))),
+                "{section}"
+            );
+            assert_eq!(
+                commands.contains(&("r1".into(), command(Vendor::Vyos, section))),
+                with_default,
+                "{section}"
+            );
+        }
+        assert!(
+            !commands
+                .iter()
+                .any(|(_, cmd)| cmd.contains("show ip ospf "))
+        );
+        let observed = read(&e, "vyos");
+        assert_eq!(observed.outcomes[&Version::V3].outcome, Outcome::Complete);
+        assert_eq!(observed.of(Version::V2, "RED").count(), 0);
+        assert_eq!(
+            observed.of(Version::V3, "default").count(),
+            usize::from(with_default)
+        );
+        for scope in ["RED", "default"] {
+            if scope == "default" && !with_default {
+                continue;
+            }
+            let db = observed.of(Version::V3, scope).next().unwrap();
+            assert_eq!(db.neighbors.len(), 2);
+            assert!(
+                db.interfaces
+                    .iter()
+                    .any(|i| i.name == if scope == "RED" { "eth20" } else { "eth0" })
+            );
+            let calc = compute(
+                db,
+                db.router_id.unwrap(),
+                &OspfProfile::of(Platform::FrrTraditional),
+            );
+            let route = calc.route("2001:db8:98::/64".parse().unwrap());
+            let expected = if scope == "default" {
+                Some(40)
+            } else {
+                (age != 3600).then_some(20)
+            };
+            assert_eq!(
+                route.map(|r| r.known_metric()),
+                expected.map(Some),
+                "{scope} {age}"
+            );
+            if let Some(r) = route {
+                assert_eq!(r.next_hops[0].gateway.to_string(), "fe80::2");
+            }
+        }
+    }
+}

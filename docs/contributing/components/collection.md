@@ -77,7 +77,7 @@ Build [peer commands](../../../crates/rsim-collect/src/bgp.rs) from this cycle's
 
 Use the NX-OS default summary only when the switch refuses the all-VRF form. On IOS-XE and IOS-XR, derive VRF summaries from the running BGP configuration. Retain AS numbers, peer addresses and state words in summary hashes while excluding timers and counters. Check both address families and change just the remote AS in the [BGP tests](../../../crates/rsim-collect/tests/integration/bgp.rs).
 
-Keep [OSPFv2 and OSPFv3](../../../crates/rsim-collect/src/ospf.rs) sections optional. NX-OS covers all VRFs, IOS-XE covers each process and IOS-XR covers the default VRF. On VyOS, read OSPFv2 per configured VRF and OSPFv3 when configured in the main table. Test a denied command separately from a missing feature. The [OSPF tests](../../../crates/rsim-collect/tests/integration/ospf.rs) check publication on a change of metric, sequence, checksum, relative instance age or expiry. A shared clock tick below expiry keeps the previous snapshot.
+Keep [OSPFv2 and OSPFv3](../../../crates/rsim-collect/src/ospf.rs) sections optional. NX-OS covers all VRFs, IOS-XE covers each process and IOS-XR covers the default VRF. On VyOS, read each version independently in its [configured VRFs](https://docs.vyos.io/en/1.5/configuration/vrf/) using the [FRR OSPFv3 command scope](https://docs.frrouting.org/en/stable-9.1/ospf6d.html). Preserve the direct OSPFv3 answer when only the default VRF runs it. Test a denied command separately from a missing feature. The [OSPF tests](../../../crates/rsim-collect/tests/integration/ospf.rs) check publication on a change of metric, sequence, checksum, relative instance age or expiry. A shared clock tick below expiry keeps the previous snapshot.
 
 ## API sources
 

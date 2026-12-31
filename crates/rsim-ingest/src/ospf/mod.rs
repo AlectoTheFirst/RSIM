@@ -6,9 +6,8 @@
 //! interface section the interfaces with their address, interface ID and
 //! cost, and each database section the LSAs of one type with the span of
 //! each LSA. NX-OS answers with JSON for all VRFs, IOS-XE and IOS-XR with
-//! text, VyOS with the FRR JSON of each VRF for OSPFv2 and of the default
-//! VRF for OSPFv3. The OSPF commands and their fields are not confirmed on
-//! a device.
+//! text, VyOS with the FRR JSON of each configured VRF. The OSPF commands
+//! and their fields are not confirmed on a device.
 
 mod companions;
 pub mod inputs;

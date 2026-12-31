@@ -321,7 +321,7 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
 
 // FRR.
 
-/// The VRFs of a combined OSPFv2 section and their answers. A VRF whose
+/// The VRFs of a combined OSPF section and their answers. A VRF whose
 /// command failed goes in the parts that are not read.
 fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d Stanza)> {
     let mut out = Vec::new();
@@ -341,6 +341,8 @@ fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d 
                             entry.key.as_str(),
                             "routerId" | "areas" | "interfaces" | "neighbors"
                         ) || entry.key.ends_with("LinkStates")
+                            || entry.key.ends_with("ScopedLinkStateDb")
+                            || (entry.get("areaId").is_some() && entry.get("interfaceId").is_some())
                     })
                 };
                 let body = if let Some(named) = answer.get(&v.key).filter(|s| payload(s)) {
@@ -362,8 +364,8 @@ fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d 
     out
 }
 
-/// The answers of a version: the VRFs of the combined OSPFv2 section, or
-/// the answer of the default VRF for OSPFv3.
+/// A default-only OSPFv3 process keeps the historical direct answer.
+/// Each combined section identifies its VRFs explicitly.
 fn frr_answers<'d>(
     b: &mut Build,
     version: Version,
@@ -371,8 +373,16 @@ fn frr_answers<'d>(
     d: &'d Document,
 ) -> Vec<(String, &'d Stanza)> {
     match version {
-        Version::V2 => frr_vrfs(b, name, d),
-        Version::V3 => vec![("default".to_string(), &d.root)],
+        Version::V3
+            if !d
+                .root
+                .children()
+                .iter()
+                .any(|v| v.get("answer").is_some() || v.get("failed").is_some()) =>
+        {
+            vec![("default".to_string(), &d.root)]
+        }
+        Version::V2 | Version::V3 => frr_vrfs(b, name, d),
     }
 }
 

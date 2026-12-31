@@ -152,10 +152,17 @@ const FRR_V2_STATE: &[&str] = frr_v2![
     "neighbors/*/*/*Count*",
     "neighbors/*/*/upTime*",
 ];
-const FRR_V3_LSDB: &[&str] = &["/*/*/lsa/*/age", "/*/*/lsa/*/duration"];
+// A default-only answer keeps its original form. Combined answers
+// contain one entry per command. Some versions add a VRF object inside it.
+macro_rules! frr_v3 {
+    ($($p:literal),* $(,)?) => {
+        &[$($p),*, $(concat!("/*/answer", $p)),*, $(concat!("/*/answer/*", $p)),*]
+    };
+}
+const FRR_V3_LSDB: &[&str] = frr_v3!["/*/*/lsa/*/age", "/*/*/lsa/*/duration"];
 /// The timers and the counters of the FRR OSPFv3 process, interfaces and
 /// neighbours.
-const FRR_V3_STATE: &[&str] = &[
+const FRR_V3_STATE: &[&str] = frr_v3![
     "/running",
     "/*Msecs",
     "/spf*",
@@ -534,9 +541,22 @@ pub fn frr_v2_command(name: &str, vrf: &str) -> Option<String> {
     ))
 }
 
-/// The OSPF sections of a VyOS router: the OSPFv2 sections combine the
-/// answers of each VRF of the config with OSPF, and the OSPFv3 sections are
-/// the answers of the default VRF.
+/// FRR 9.1, ospf6d, Showing OSPF6 Information. The VRF precedes
+/// the process, interface, neighbour or database selector.
+fn frr_v3_command(name: &str, vrf: &str) -> Option<String> {
+    let words = FRR_V3_WORDS[V3.iter().position(|n| *n == name)?];
+    let scope = if vrf == crate::bgp::DEFAULT_VRF {
+        String::new()
+    } else {
+        format!("vrf {vrf} ")
+    };
+    let sep = if words.is_empty() { "" } else { " " };
+    Some(format!(
+        r#"{PATH} vtysh -c "show ipv6 ospf6 {scope}{words}{sep}json""#
+    ))
+}
+
+/// The OSPF sections of a VyOS router, expanded per configured VRF.
 pub fn vyos() -> Vec<SectionSpec> {
     let v2 = V2.iter().zip(FRR_V2_WORDS).map(|(n, w)| {
         let sep = if w.is_empty() { "" } else { " " };
@@ -569,35 +589,54 @@ pub fn vyos() -> Vec<SectionSpec> {
     v2.chain(v3).collect()
 }
 
-/// The VRFs with `protocols ospf` of a VyOS config in JSON, `default` for
-/// the main table, in name order, and whether the main table has `protocols
-/// ospfv3`.
+/// Compatibility view for callers that ask only whether OSPFv3 is
+/// active in the main table.
 pub fn vyos_plan(config: &[u8]) -> Result<(Vec<String>, bool), String> {
-    let v: Value =
-        serde_json::from_slice(config).map_err(|e| format!("the config is not JSON: {e}"))?;
-    let mut vrfs = Vec::new();
-    if v.pointer("/protocols/ospf").is_some() {
-        vrfs.push(crate::bgp::DEFAULT_VRF.to_string());
-    }
-    if let Some(Value::Object(names)) = v.pointer("/vrf/name") {
-        let mut named: Vec<String> = names
-            .iter()
-            .filter(|(_, node)| node.pointer("/protocols/ospf").is_some())
-            .map(|(n, _)| n.clone())
-            .collect();
-        named.sort();
-        vrfs.extend(named);
-    }
-    Ok((vrfs, v.pointer("/protocols/ospfv3").is_some()))
+    let (v2, v3) = vyos_vrfs(config)?;
+    Ok((v2, v3.iter().any(|vrf| vrf == crate::bgp::DEFAULT_VRF)))
 }
 
-/// The parts of an OSPFv2 section: one command for each VRF.
+/// Keep both versions independent. A named IPv6-only instance must
+/// neither require a default one nor trigger reads of an IPv4 process.
+pub(crate) fn vyos_vrfs(config: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
+    let v: Value =
+        serde_json::from_slice(config).map_err(|e| format!("the config is not JSON: {e}"))?;
+    let scopes = |protocol: &str| {
+        let path = format!("/protocols/{protocol}");
+        let mut vrfs = Vec::new();
+        if v.pointer(&path).is_some() {
+            vrfs.push(crate::bgp::DEFAULT_VRF.to_string());
+        }
+        if let Some(Value::Object(names)) = v.pointer("/vrf/name") {
+            let mut named = Vec::new();
+            for (name, node) in names {
+                if node.pointer(&path).is_none() {
+                    continue;
+                }
+                if name.is_empty()
+                    || !name.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':')
+                    })
+                {
+                    return Err(format!("invalid {protocol} VRF name"));
+                }
+                named.push(name.clone());
+            }
+            named.sort();
+            vrfs.extend(named);
+        }
+        Ok(vrfs)
+    };
+    Ok((scopes("ospf")?, scopes("ospfv3")?))
+}
+
+/// A command for each configured VRF of the section's OSPF version.
 pub(crate) fn vyos_parts(name: &str, vrfs: &[String]) -> Vec<Part> {
     vrfs.iter()
         .filter_map(|v| {
             Some(Part {
                 head: v.clone(),
-                command: frr_v2_command(name, v)?,
+                command: frr_v2_command(name, v).or_else(|| frr_v3_command(name, v))?,
             })
         })
         .collect()
