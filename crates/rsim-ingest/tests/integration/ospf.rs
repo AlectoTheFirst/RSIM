@@ -1716,6 +1716,35 @@ fn frr_v3_e_bit_and_v2_sequence_prefix_survive_companion_fields() {
 }
 
 #[test]
+fn a_mismatched_frr_envelope_cannot_supply_another_vrfs_external() {
+    let mut inputs = sections("vyos");
+    let section = "ospf_lsdb_external";
+    let raw: serde_json::Value = serde_json::from_slice(&fixture("vyos", section)).unwrap();
+    for vrf in ["RED", "BLUE", "RED"] {
+        let mut v = raw.clone();
+        let mut answer = serde_json::Value::Object(Default::default());
+        answer[vrf] = raw["default"]["answer"].clone();
+        v["RED"] = serde_json::json!({"answer":answer});
+        inputs.insert(
+            section.into(),
+            Collected::Fresh(v.to_string().into_bytes(), format!("r1/{section}")),
+        );
+        let d = ospf::read("vyos", &inputs);
+        let outcome = &d.outcomes[&Version::V2];
+        if vrf == "BLUE" {
+            assert_eq!(outcome.outcome, Outcome::Partial);
+            assert!(outcome.detail.as_ref().unwrap().contains("VRF RED"));
+            assert_eq!(d.of(Version::V2, "RED").count(), 0);
+        } else {
+            assert_eq!(outcome.outcome, Outcome::Complete);
+            assert_eq!(d.of(Version::V2, "RED").next().unwrap().lsas.len(), 1);
+        }
+        assert_eq!(d.of(Version::V2, "BLUE").count(), 0);
+        assert_eq!(d.of(Version::V2, "default").next().unwrap().lsas.len(), 11);
+    }
+}
+
+#[test]
 fn an_equally_recent_copy_cannot_settle_contradictory_e_bits_by_repetition() {
     let name = "ospf_lsdb_external";
     let good = String::from_utf8(fixture("iosxe", name)).unwrap();

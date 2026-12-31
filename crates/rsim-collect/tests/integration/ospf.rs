@@ -571,3 +571,118 @@ async fn checksum_change_replaces_the_winner_without_rewriting_the_other_section
 }
 
 mod service;
+
+/// Include the classifier's header decision as well as the raw section hash.
+fn published_identity(vendor: Vendor, section: &str, body: &str) -> Hash {
+    let capture = Capture {
+        device: device(vendor),
+        collected_at: T0,
+        sections: vec![RawSection {
+            spec: specs(vendor)
+                .into_iter()
+                .find(|s| s.name == section)
+                .unwrap(),
+            result: Ok(body.as_bytes().to_vec()),
+        }],
+    };
+    classify(&keys::keys(), &capture, None, false, &|_| None).sections[0]
+        .change_hash
+        .unwrap()
+}
+
+#[test]
+fn the_age_comparison_is_local_to_a_process_vrf_and_area() {
+    let section = "ospf_lsdb_external";
+    let cisco = |process: &str, age: u32| {
+        let first = fixture("iosxe", section);
+        let other = first
+            .replace("Process ID 1", &format!("Process ID {process}"))
+            .replace("LS age: 100", &format!("LS age: {age}"));
+        published_identity(Vendor::Iosxe, section, &format!("{first}\n{other}"))
+    };
+    for scope in ["2", "1, VRF RED"] {
+        assert_eq!(cisco(scope, 100), cisco(scope, 1001));
+        assert_ne!(cisco(scope, 100), cisco(scope, 3600));
+    }
+    assert_eq!(cisco("1", 999), cisco("1", 1000));
+    assert_ne!(cisco("1", 1000), cisco("1", 1001));
+    assert_eq!(cisco("1", 1001), cisco("1", 1150));
+
+    let nx = |area: &str, age: u32| {
+        let row = |area: &str, age: u32| {
+            serde_json::json!({"aid":area, "TABLE_lsdb":{"ROW_lsdb":[{
+                "advrouter":"198.51.100.2", "age":age, "lsid":"198.51.100.2",
+                "seqno":"0x80000001", "checksum":"0x1a2b"
+            }]}})
+        };
+        let body = serde_json::json!({"TABLE_ctx":{"ROW_ctx":[{
+            "cname":"default", "ptag":"1", "TABLE_area":{"ROW_area":[row("0",100),row(area,age)]}
+        }]}});
+        published_identity(Vendor::Nxos, "ospf_lsdb_router", &body.to_string())
+    };
+    assert_eq!(nx("0.0.0.1", 100), nx("0.0.0.1", 1001));
+    assert_ne!(nx("0.0.0.0", 1000), nx("0.0.0.0", 1001));
+    assert_ne!(nx("0.0.0.1", 100), nx("0.0.0.1", 3600));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_named_frr_database_keeps_its_root_and_withdraws_only_its_own_external() {
+    use rsim_routing::{
+        Platform,
+        ospf::{OspfProfile, compute},
+    };
+    let mut e = env(Vendor::Vyos, "vyos");
+    let mut config: serde_json::Value = serde_json::from_str(VYOS_CONFIG).unwrap();
+    config["vrf"] = serde_json::json!({"name":{"RED":{"protocols":{"ospf":{"area":{"0":{}}}}}}});
+    set(&e.t, Vendor::Vyos, "config", &config.to_string());
+    let command = |name| rsim_collect::ospf::frr_v2_command(name, "RED").unwrap();
+    for section in rsim_collect::ospf::V2 {
+        let value: serde_json::Value = serde_json::from_str(&fixture("vyos", section)).unwrap();
+        let body = serde_json::json!({"RED":value["default"]["answer"]});
+        e.t.reply("r1", &command(section), Ok(body.to_string().into_bytes()));
+    }
+    let section = "ospf_lsdb_external";
+    let external: serde_json::Value = serde_json::from_str(&fixture("vyos", section)).unwrap();
+    for (age, publish) in [(100, true), (1200, false), (3600, true), (100, true)] {
+        let mut answer = external["default"]["answer"].clone();
+        answer["asExternalLinkStates"][0]["lsaAge"] = age.into();
+        answer["asExternalLinkStates"][0]["metricType"] = "E2".into();
+        e.t.clear_log();
+        let body = serde_json::json!({"RED":answer});
+        e.t.reply("r1", &command(section), Ok(body.to_string().into_bytes()));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(
+            e.c.run_cycle().await.unwrap().snapshot.is_some(),
+            publish,
+            "age {age}"
+        );
+        for name in rsim_collect::ospf::V2 {
+            assert!(
+                e.t.log().contains(&("r1".to_string(), command(name))),
+                "{name}"
+            );
+        }
+        let d = read(&e, "vyos");
+        assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
+        for (vrf, expected_cost) in [("default", Some(40)), ("RED", (age != 3600).then_some(20))] {
+            let db = d.of(Version::V2, vrf).next().unwrap();
+            assert_eq!(db.router_id.unwrap().to_string(), "198.51.100.1");
+            assert_eq!(db.interfaces.len(), 2);
+            assert_eq!(db.neighbors.len(), 2);
+            let result = compute(
+                db,
+                db.router_id.unwrap(),
+                &OspfProfile::of(Platform::FrrTraditional),
+            );
+            let ext = result.route("203.0.113.64/26".parse().unwrap());
+            assert_eq!(
+                ext.map(|r| r.known_metric()),
+                expected_cost.map(Some),
+                "{vrf} {age}"
+            );
+            if let Some(route) = ext {
+                assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+            }
+        }
+    }
+}

@@ -332,7 +332,27 @@ fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d 
         }
         match v.get("answer") {
             Some(answer) if matches!(answer.body, Body::Object(_)) => {
-                out.push((vrf_name(Some(&v.key)), answer));
+                // FRR may wrap a named VRF in a second object inside
+                // the collector's per-command envelope. Resolve it once
+                // for the process, interfaces, neighbours and database.
+                let payload = |s: &Stanza| {
+                    s.children().iter().any(|entry| {
+                        matches!(
+                            entry.key.as_str(),
+                            "routerId" | "areas" | "interfaces" | "neighbors"
+                        ) || entry.key.ends_with("LinkStates")
+                    })
+                };
+                let body = if let Some(named) = answer.get(&v.key).filter(|s| payload(s)) {
+                    named
+                } else if !payload(answer) && answer.children().iter().any(payload) {
+                    b.unread
+                        .push(format!("{name} VRF {} returned a different VRF", v.key));
+                    continue;
+                } else {
+                    answer
+                };
+                out.push((vrf_name(Some(&v.key)), body));
             }
             _ => b
                 .unread

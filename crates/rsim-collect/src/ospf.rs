@@ -4,7 +4,7 @@
 //! refuses the command, and the section is absent.
 //!
 //! Publish instance headers and expiry. Suppress clock movement that
-//! preserves the relative ages of instances of one key.
+//! preserves every pairwise age comparison in one scoped LSA key.
 //! The OSPFv2 commands are the commands of the HST collector. The OSPFv3
 //! commands follow the command names of each vendor. No command is
 //! confirmed on a device.
@@ -193,19 +193,52 @@ fn is_lsdb(name: &str) -> bool {
     name.contains("_lsdb_")
 }
 
-/// Retain the difference between live ages for every pair of records
-/// that could describe the same instance. A common tick cannot change a
-/// comparison. Expiry is independent of every other record.
+/// A section has one LSA type and version, but it can contain many
+/// databases. A clock in a different process, VRF or area has no bearing
+/// on which instance wins. Accept both dotted and numeric LS IDs.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct AgeKey {
+    vrf: String,
+    process: String,
+    area: Option<u32>,
+    router: Option<u32>,
+    id: Option<u32>,
+}
+
+fn identifier(value: &str) -> Option<u32> {
+    let word = value.split_whitespace().next()?;
+    word.parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(u32::from)
+        .or_else(|| word.parse().ok())
+}
+
 #[derive(Default)]
 struct Ages {
-    rows: Vec<((String, String), Option<u32>)>,
+    rows: Vec<(AgeKey, Option<u32>)>,
 }
 
 impl Ages {
-    fn json(&mut self, value: &Value) {
+    fn json(&mut self, value: &Value, scope: &AgeKey, areas: bool) {
         match value {
             Value::Object(map) => {
-                let first = |keys: &[&str]| keys.iter().find_map(|k| map.get(*k));
+                let first = |keys: &[&str]| {
+                    keys.iter().find_map(|k| match map.get(*k) {
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        Some(Value::Number(n)) => Some(n.to_string()),
+                        _ => None,
+                    })
+                };
+                let mut key = scope.clone();
+                if let Some(vrf) = first(&["cname", "vrf_name_out", "vrf"]) {
+                    key.vrf = vrf;
+                }
+                if let Some(process) = first(&["ptag", "process_tag", "instance"]) {
+                    key.process = process;
+                }
+                if let Some(area) = first(&["aid", "area", "area_id", "areaId"]) {
+                    key.area = identifier(&area);
+                }
                 if let Some(adv) = first(&[
                     "advrouter",
                     "adv_router",
@@ -214,28 +247,35 @@ impl Ages {
                     "advertisedRouter",
                     "advertisingRouter",
                 ]) {
-                    let id = first(&["lsid", "id", "link_id", "ls_id", "lsId", "linkStateId"]);
-                    let age = first(&["age", "lsa_age", "lsaAge"]).and_then(|v| {
-                        v.as_str()
-                            .map_or_else(|| v.to_string(), str::to_owned)
-                            .parse()
-                            .ok()
-                    });
-                    self.rows.push((
-                        (
-                            adv.to_string(),
-                            id.map(Value::to_string).unwrap_or_default(),
-                        ),
-                        age,
-                    ));
+                    key.router = identifier(&adv);
+                    key.id = first(&["lsid", "id", "link_id", "ls_id", "lsId", "linkStateId"])
+                        .as_deref()
+                        .and_then(identifier);
+                    let age = first(&["lsaAge", "age", "lsa_age"]).and_then(|v| v.parse().ok());
+                    self.rows.push((key, age));
+                    return;
                 }
-                for v in map.values() {
-                    self.json(v);
+                for (name, v) in map {
+                    if areas {
+                        let area = AgeKey {
+                            area: identifier(name),
+                            ..key.clone()
+                        };
+                        self.json(v, &area, false);
+                    } else if v.get("answer").is_some() {
+                        let vrf = AgeKey {
+                            vrf: name.clone(),
+                            ..key.clone()
+                        };
+                        self.json(v, &vrf, false);
+                    } else {
+                        self.json(v, &key, name == "areas");
+                    }
                 }
             }
             Value::Array(values) => {
                 for v in values {
-                    self.json(v);
+                    self.json(v, scope, false);
                 }
             }
             _ => {}
@@ -243,43 +283,65 @@ impl Ages {
     }
 
     fn text(&mut self, bytes: &[u8]) {
+        let mut scope = AgeKey::default();
         for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
-            if let Some(value) = line.strip_prefix("LS age:") {
+            if let Some((_, rest)) = line.split_once("(Process ID ") {
+                // A named IOS process header includes the VRF here.
+                scope.process = rest.split(')').next().unwrap_or_default().to_owned();
+                scope.area = None;
+            } else if line.contains("Link States") {
+                scope.area = line
+                    .split_once("(Area ")
+                    .and_then(|(_, s)| identifier(s.trim_end_matches(')')));
+            } else if let Some(value) = line.strip_prefix("LS age:") {
                 let age = value
                     .split(|c: char| !c.is_ascii_digit())
                     .find(|s| !s.is_empty())
                     .and_then(|s| s.parse().ok());
-                self.rows.push((Default::default(), age));
-            } else if let Some(((adv, id), _)) = self.rows.last_mut() {
-                let word = |s: &str| s.split_whitespace().next().unwrap_or_default().to_owned();
+                self.rows.push((scope.clone(), age));
+            } else if let Some((key, _)) = self.rows.last_mut() {
                 if let Some(value) = line.strip_prefix("Link State ID:") {
-                    *id = word(value);
+                    key.id = identifier(value);
                 }
                 if let Some(value) = line.strip_prefix("Advertising Router:") {
-                    *adv = word(value);
+                    key.router = identifier(value);
                 }
             }
         }
     }
 
     fn hash(&self, keys: &Keys, body: Hash) -> Hash {
-        let mut youngest = BTreeMap::<_, u32>::new();
+        // RFC 2328 section 13.1 and Appendix B. For each live instance
+        // count the rows it beats and the rows that beat it by age alone.
+        // Each set is a prefix or suffix in age order. The two counts per
+        // row preserve the pairwise comparisons without ordering ties.
+        const MAX_AGE: u32 = 3600;
+        const MAX_AGE_DIFF: u32 = 900;
+        let mut live = BTreeMap::<_, Vec<u32>>::new();
         for (key, age) in &self.rows {
-            if let Some(age) = age {
-                youngest
-                    .entry(key)
-                    .and_modify(|v| *v = (*v).min(*age))
-                    .or_insert(*age);
+            if let Some(a) = *age
+                && a < MAX_AGE
+            {
+                live.entry(key).or_default().push(a);
             }
         }
-        let mut identity = format!("ospf:instances-v1:{body}").into_bytes();
+        for ages in live.values_mut() {
+            ages.sort_unstable();
+        }
+        let mut identity = format!("ospf:instances-v2:{body}").into_bytes();
         for (key, age) in &self.rows {
-            let code = match age {
-                None => u32::MAX,
-                Some(3600..) => 3600,
-                Some(v) => v - youngest[key],
-            };
-            identity.extend_from_slice(&code.to_le_bytes());
+            match *age {
+                None => identity.push(0),
+                Some(MAX_AGE..) => identity.push(1),
+                Some(a) => {
+                    let ages = &live[key];
+                    let younger = ages.partition_point(|v| v + MAX_AGE_DIFF < a);
+                    let older = ages.len() - ages.partition_point(|v| *v <= a + MAX_AGE_DIFF);
+                    identity.push(2);
+                    identity.extend_from_slice(&(younger as u64).to_le_bytes());
+                    identity.extend_from_slice(&(older as u64).to_le_bytes());
+                }
+            }
         }
         keys.hash(&identity)
     }
@@ -296,7 +358,11 @@ pub(crate) fn instance_hash(
     }
     let mut ages = Ages::default();
     match spec.format {
-        Format::Json => ages.json(&serde_json::from_slice(bytes).map_err(|e| e.to_string())?),
+        Format::Json => ages.json(
+            &serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
+            &AgeKey::default(),
+            false,
+        ),
         Format::Text => ages.text(bytes),
     }
     Ok(ages.hash(keys, body))
