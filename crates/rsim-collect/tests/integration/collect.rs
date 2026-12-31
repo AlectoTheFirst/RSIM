@@ -8,6 +8,7 @@
 //! device and the HA setting of a device.
 
 mod evidence;
+mod lifecycle;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

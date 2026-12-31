@@ -6,6 +6,8 @@
 //! and `probe`. The answers are the synthetic files of
 //! `tests/fixtures/velocloud/` and the edges of a builder.
 
+mod lifecycle;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

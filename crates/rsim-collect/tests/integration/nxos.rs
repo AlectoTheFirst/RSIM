@@ -1,6 +1,8 @@
 //! Collection cycles of an NX-OS switch on the fake transport, with the
 //! synthetic answers in `tests/fixtures/nxos/`.
 
+mod lifecycle;
+
 use std::sync::Arc;
 use std::time::Duration;
 
