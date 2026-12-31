@@ -692,6 +692,7 @@ impl L<'_> {
                         || i.acl_out.is_some()
                         || i.acl6_in.is_some()
                         || i.acl6_out.is_some()
+                        || !i.epbr.is_empty()
                         || i.nat.is_some()
                         || i.vrf.is_some() =>
                 {

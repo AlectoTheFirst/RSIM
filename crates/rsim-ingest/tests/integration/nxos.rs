@@ -2794,6 +2794,173 @@ fn a_pbr_service_policy_makes_the_packets_of_its_interface_unknown() {
     );
 }
 
+/// Vlan30 has one client on Ethernet1/5. Both families have a known
+/// local destination on Ethernet1/2. Neither interface performs NAT.
+fn policy_twin(binding: &str, definitions: &str) -> Twin {
+    let config = format!(
+        "hostname leaf1
+feature interface-vlan
+feature epbr
+vlan 10,30
+interface Vlan30
+  no shutdown
+  ip address 192.0.2.129/26
+{binding}interface Vlan10
+  no shutdown
+  ip address 192.0.2.2/26
+interface Ethernet1/6
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/5
+  switchport
+  switchport access vlan 30
+  no shutdown
+interface Ethernet1/2
+  no switchport
+  no shutdown
+  ip address 198.51.100.1/30
+  ipv6 address 2001:db8:0:2::1/64
+{definitions}"
+    );
+    let mut sections = sections();
+    sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+    let mut col = collected();
+    col.routes.extend([
+        route("default", "2001:db8:0:2::/64", "direct", "Eth1/2", None),
+        route("default", "2001:db8:0:2::1/128", "local", "Eth1/2", None),
+    ]);
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config".into(),
+        collected: col,
+        sections,
+    }])
+    .builder
+    .build()
+    .unwrap()
+}
+
+fn outer_packets(v6: bool, protocol: u8) -> [Header; 3] {
+    let (src, dst) = if v6 {
+        ("2001:db8::1", "2001:db8:0:2::1")
+    } else {
+        ("192.0.2.130", "198.51.100.1")
+    };
+    let h = Header::request(ip(src), ip(dst), protocol);
+    let mut first = h.clone();
+    first.fragment = FieldValue::Known(rsim_core::Fragment::First);
+    [h.clone(), first, h.as_later_fragment()]
+}
+
+#[test]
+fn forward_and_reverse_epbr_are_scoped_to_the_input_interface_and_family() {
+    // The policy definitions alone cannot select an interface. The
+    // service chain itself is outside the simulated capabilities.
+    let policies = "epbr service FIREWALL\n\
+        epbr policy P\n  match ip address WEB redirect\n\
+        epbr policy Q\n  match ipv6 address WEB6 redirect\n";
+    for (binding, blocked) in [
+        ("", None),
+        ("  epbr ip policy P\n", Some(false)),
+        ("  epbr ip policy P reverse\n", Some(false)),
+        ("  epbr ipv6 policy Q\n", Some(true)),
+        ("  epbr ipv6 policy Q reverse\n", Some(true)),
+        ("", None),
+    ] {
+        let t = policy_twin(binding, policies);
+        for v6 in [false, true] {
+            for protocol in [46, 47, 48] {
+                for h in outer_packets(v6, protocol) {
+                    let a = Executor::new(&t)
+                        .run(
+                            &Query::path(&t, &h)
+                                .with_ingress("leaf1", "Vlan30")
+                                .without_reply(),
+                        )
+                        .unwrap();
+                    let (verdict, steps) = only(&a);
+                    if blocked == Some(v6) {
+                        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+                        let branch = a.branches().next().unwrap();
+                        let stop = branch.steps.last().unwrap();
+                        assert_eq!(stop.reason.code, rsim_core::ReasonCode::UnhandledStanza);
+                        assert!(stop.reason.detail.contains(binding.trim()), "{steps:#?}");
+                        assert!(stop.provenance.contains(&rsim_core::SourceSpan::new(
+                            "leaf1/config",
+                            8,
+                            8
+                        )));
+                    } else {
+                        assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+                    }
+                }
+            }
+        }
+        // This request leaves on the bound interface. Only the return
+        // packet enters it. No ingress binding changes the outward path.
+        let a = run_reply(&t, "192.0.2.10", "192.0.2.130", 443);
+        let (verdict, steps) = only(&a);
+        assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+        assert!(
+            has(
+                &steps,
+                "deliver to leaf1/vlan30/00:00:5e:00:53:a1 on port Ethernet1/5"
+            ),
+            "{steps:#?}"
+        );
+        let (reply, steps) = only_reply(&a);
+        if blocked == Some(false) {
+            assert_eq!(reply, VerdictKind::Unknown, "{steps:#?}");
+            assert!(has(&steps, binding.trim()), "{steps:#?}");
+        } else {
+            assert_eq!(reply, VerdictKind::Deliver, "{steps:#?}");
+            assert!(
+                has(
+                    &steps,
+                    "deliver to leaf1/vlan10/00:00:5e:00:53:a2 on port Ethernet1/6"
+                ),
+                "{steps:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gre_filters_match_only_protocol_47_on_each_outer_fragment() {
+    for selector in ["gre", "47"] {
+        let t = policy_twin(
+            "  ip access-group C in\n  ipv6 traffic-filter D in\n",
+            &format!(
+                "ip access-list C\n  10 deny {selector} any any\n  20 permit ip any any\n\
+                ipv6 access-list D\n  10 deny {selector} any any\n  20 permit ipv6 any any\n"
+            ),
+        );
+        for (v6, list) in [(false, "C"), (true, "D")] {
+            for (protocol, expected, rule) in [
+                (46, VerdictKind::Deliver, 20),
+                (47, VerdictKind::Drop, 10),
+                (48, VerdictKind::Deliver, 20),
+            ] {
+                for h in outer_packets(v6, protocol) {
+                    for q in [
+                        Query::path(&t, &h),
+                        Query::set(PacketSet::single(&t.arena(None), &h)),
+                    ] {
+                        let a = Executor::new(&t)
+                            .run(&q.with_ingress("leaf1", "Vlan30").without_reply())
+                            .unwrap();
+                        let (verdict, steps) = only(&a);
+                        assert_eq!(verdict, expected, "{steps:#?}");
+                        assert!(has(&steps, &format!("{list}/{rule}")), "{steps:#?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
     let mut sections = sections();

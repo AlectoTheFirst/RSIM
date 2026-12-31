@@ -61,7 +61,7 @@ On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To for
 
 On VyOS, IPv4 policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. IPv6 packets on an interface with `policy route6` return `Unknown`.
 
-On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. rsim does not evaluate ePBR service chains bound with `epbr ip policy <name> [reverse]`.
+On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. An ePBR binding applies to incoming packets of the selected family. The `reverse` keyword selects the reverse chain on that same ingress. rsim reports an unsupported service chain for these packets and continues to evaluate the other family and outgoing traffic.
 
 An ACL matches the current [six-bit DSCP value](https://www.rfc-editor.org/rfc/rfc2474.html#section-3). For an attached Cisco service policy, rsim applies the first matching class and uses the default class for the remainder. It reads DSCP and numeric IP precedence matches, including match-any and match-all groups. A [DSCP write](https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/qos/b-quality-of-service/m_qos-mrkg.html) accepts numeric values, class selectors, assured forwarding codes, default and [EF (46)](https://www.rfc-editor.org/rfc/rfc3246.html#section-2.7). It preserves ECN and the original packet. Queue scheduling remains unevaluated.
 

@@ -443,6 +443,7 @@ pub const IMPACT: &ImpactTable = &[
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("copp profile ..", &[Filter, Igp, Bgp]),
     ("control-plane/service-policy input ..", &[Filter, Igp, Bgp]),
+    ("interface */epbr ..", &[Filter, ForwardingOnly]),
     ("interface */ip access-group ..", &[Filter]),
     ("interface */ipv6 traffic-filter ..", &[Filter]),
     ("vlan ..", &[L2Topology]),
@@ -691,6 +692,11 @@ pub const GATE: &[Entry] = &[
     ("class-map ..", Scope::None),
     ("policy-map ..", Scope::None),
     ("system qos", Scope::None),
+    // Nexus 9000 NX-OS 10.3(x) ePBR Configuration Guide, Configuring
+    // ePBR L3, step 14. Only an interface binding applies the policy.
+    // Forward and reverse select the chain for incoming traffic.
+    ("epbr service *", Scope::None),
+    ("epbr policy *", Scope::None),
     ("copp ..", Scope::LocalInput),
     ("control-plane/..", Scope::LocalInput),
     ("ip ospf ..", Scope::None),

@@ -40,6 +40,15 @@ pub struct Address {
     pub lines: Lines,
 }
 
+/// A layer 3 ePBR attachment. Both forward and reverse policies match
+/// packets entering this interface. The service chain is unsupported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpbrBinding {
+    pub ipv6: bool,
+    pub text: String,
+    pub lines: Lines,
+}
+
 /// A layer 3 interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
@@ -60,6 +69,7 @@ pub struct Interface {
     /// The IPv6 access list of each direction.
     pub acl6_in: Option<(String, Lines)>,
     pub acl6_out: Option<(String, Lines)>,
+    pub epbr: Vec<EpbrBinding>,
     pub nat: Option<(NatRole, Lines)>,
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
@@ -994,6 +1004,15 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
     for c in s.children() {
         let lines = Lines::of(c);
         let handled = match words(&c.key).as_slice() {
+            ["epbr", family @ ("ip" | "ipv6"), "policy", _]
+            | ["epbr", family @ ("ip" | "ipv6"), "policy", _, "reverse"] => {
+                i.epbr.push(EpbrBinding {
+                    ipv6: *family == "ipv6",
+                    text: r.table.report_key(&c.key),
+                    lines,
+                });
+                true
+            }
             ["spanning-tree", ..] => r.table.state(&[&s.key, &c.key]) == State::Handled,
             // The scenario applies the effective SVI setting in Plan::svi_down.
             ["autostate"] | ["no", "autostate"] if super::layer2::svi_vlan(&i.name).is_some() => {

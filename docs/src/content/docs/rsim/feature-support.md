@@ -98,7 +98,7 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [Destination NAT](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | Yes | Yes | No | Yes | Port forwarding and 1:1 NAT |
 | [Reverse NAT on replies](/RSIM/rsim/browser-ui/#tcp-traces) | Yes | Yes | No | Yes | Yes |
 | [Policy-based routing](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | IPv4 table selection | Business policies |
-| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | No | N/A | N/A | N/A | N/A |
+| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | Ingress binding and family only | N/A | N/A | N/A | N/A |
 | [Match DSCP in a filter](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | No | Yes |
 | [Match GRE by IP protocol 47](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | Yes | Yes |
 | [Apply service-policy DSCP writes](/RSIM/rsim/assumptions/#policy-and-qos) | DSCP and precedence classes | DSCP and precedence classes | DSCP and precedence classes | No | No |

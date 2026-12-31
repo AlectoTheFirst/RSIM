@@ -1473,6 +1473,43 @@ async fn channel_database_recovers_members_only_after_a_successful_update() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ordinary_capture_keeps_epbr_direction_and_family_on_the_bound_interface() {
+    use rsim_ingest::{nxos, route_tables::RouteTables};
+    let mut e = env();
+    for (binding, v6) in [
+        ("epbr ip policy WEB", false),
+        ("epbr ip policy WEB reverse", false),
+        ("epbr ipv6 policy WEB reverse", true),
+        ("epbr ip policy WEB", false),
+    ] {
+        e.t.clear_log();
+        let config = format!("hostname n1\nfeature epbr\ninterface Vlan10\n  {binding}\n");
+        set(&e.t, "config", &config);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(
+            e.t.log()
+                .contains(&("n1".into(), "show running-config".into()))
+        );
+        assert_eq!(status(&e, "config"), SectionStatus::Fresh);
+        let bytes = blob(&e, "config");
+        assert_eq!(bytes.trim_end(), config.trim_end());
+        let doc = nxos::read_text(bytes.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        let i = &cfg.interfaces[0];
+        assert_eq!(i.name, "Vlan10");
+        assert_eq!(i.epbr.len(), 1);
+        assert!(i.unhandled.is_empty());
+        let policy = &i.epbr[0];
+        assert_eq!(policy.text, binding);
+        assert_eq!(policy.ipv6, v6);
+        assert_eq!((policy.lines.first, policy.lines.last), (4, 4));
+        assert!(nxos::unread(&doc, &table, &cfg.read).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
     use rsim_ingest::nxos::state::{CoppPolicy, read};
     let mut e = env();

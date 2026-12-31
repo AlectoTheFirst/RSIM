@@ -1003,6 +1003,7 @@ pub fn lower_state(
         let gate = vxlan_gate(i);
         let filtered = i.acl_in.is_some()
             || i.acl6_in.is_some()
+            || !i.epbr.is_empty()
             || !i.unhandled.is_empty()
             || !i.gates.is_empty()
             || !l.gates.is_empty()
@@ -2631,6 +2632,19 @@ impl L<'_> {
                 rules.push(FRule::unhandled(
                     format!("{}: {why}", self.dev),
                     span.clone(),
+                ));
+            }
+            for binding in &i.epbr {
+                let msg = format!(
+                    "{}: unsupported ePBR service chain: {}",
+                    i.name, binding.text
+                );
+                self.note(msg.clone());
+                let family = if binding.ipv6 { ipv6() } else { ipv4() };
+                rules.push(FRule::unhandled_within(
+                    msg,
+                    RulePredicate::exact(family),
+                    self.span(binding.lines),
                 ));
             }
             for g in &i.gates {
