@@ -8,6 +8,7 @@ mod delta;
 mod equinix;
 mod forwarding;
 mod impact;
+mod outer_rounds;
 mod pve;
 mod restore;
 mod route_approval;
