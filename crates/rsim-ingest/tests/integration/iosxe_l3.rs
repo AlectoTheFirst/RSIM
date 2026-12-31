@@ -2233,7 +2233,7 @@ fn a_pool_nat_rule_with_no_overload_makes_the_source_port_unknown() {
 }
 
 const RIB_IPV6_GLOBAL: &str = "\
-IPv6 Routing Table - default - 6 entries
+IPv6 Routing Table - default - 7 entries
 Codes: C - Connected, L - Local, S - Static, U - Per-user Static route
        B - BGP, R - RIP, H - NHRP, I1 - ISIS L1
 S   ::/0 [1/0]
@@ -2798,6 +2798,9 @@ fn a_truncated_ipv6_table_cannot_prove_no_route() {
     let short = complete.replace("2 entries", "3 entries");
     for (all, global, known) in [
         (partial, None, false),
+        ("IPv6 Routing Table - default - 1", None, false),
+        ("IPv6 Routing Table - default - xx entries", None, false),
+        ("IPv6 Routing Table - default - 1 path", None, false),
         (zero, None, true),
         ("Codes: C - Connected\n", None, false),
         (complete, None, true),
@@ -3304,4 +3307,80 @@ fn an_unfinished_route_overrides_only_the_affected_part_of_a_default() {
             assert!(spans_of(&a, "edge1/route").contains(&"edge1/rib:4-4".to_string()));
         }
     }
+}
+
+#[test]
+fn the_complete_default_table_keeps_its_source_when_the_other_header_is_cut() {
+    let complete = "IPv6 Routing Table - default - 1 entry\nS   2001:DB8:ABC::/48 [1/0]\n     via 2001:DB8:2::2\n";
+    let header = "IPv6 Routing Table - default - 1 entry";
+    let blue = "IPv6 Routing Table - BLUE - 1 entries\nS   2001:DB8:ABC::/48 [1/0]\n     via 2001:DB8:3::2\n";
+    let mut broken = vec![
+        format!("{header}\nS 2001:DB8:ABC::/48 [1/0]"),
+        format!("{complete}IPv6 Routing Table - default - 0 entries"),
+        format!("{complete}L FF00::/8 [0/0]\n     via Null0, receive\n"),
+        "% Command refused".into(),
+        "Codes: C - Connected".into(),
+        "IPv6 Routing Table - default - xx entries".into(),
+        "IPv6 Routing Table - default - 1 path".into(),
+    ];
+    broken.extend((0..=header.len()).map(|i| header[..i].to_string()));
+    for bad in &broken {
+        for (wild, global, selected) in [
+            (complete, bad.as_str(), "wild"),
+            (bad.as_str(), complete, "global"),
+        ] {
+            let inputs = BTreeMap::from([
+                (
+                    "rib_ipv6".into(),
+                    (format!("{wild}\n{blue}").into_bytes(), "wild".into()),
+                ),
+                (
+                    "rib_ipv6_global".into(),
+                    (global.as_bytes().to_vec(), "global".into()),
+                ),
+            ]);
+            let st = iosxe::state::read(&inputs, &Default::default());
+            let rib = st.l3.rib.unwrap().unwrap();
+            assert!(rib.unread.is_empty(), "{bad:?} {rib:?}");
+            for (vrf, gw, source, line) in [
+                (
+                    "BLUE",
+                    "2001:db8:3::2",
+                    "wild",
+                    2 + u32::try_from(wild.split('\n').count()).unwrap(),
+                ),
+                ("default", "2001:db8:2::2", selected, 2),
+            ] {
+                let paths: Vec<_> = rib.paths.iter().filter(|p| p.vrf == vrf).collect();
+                assert_eq!(paths.len(), 1, "{bad:?} {rib:?}");
+                assert_eq!(paths[0].gateway, Some(ip(gw)));
+                assert_eq!(paths[0].span, SourceSpan::new(source, line, line + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unread_ipv6_path_does_not_hide_a_proven_more_specific_route() {
+    let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
+    let table = "IPv6 Routing Table - default - 2 entries\nS 2001:DB8::/32 [1/0]\nS 2001:DB8:ABC::/48 [1/0]\n     via Null0, directly connected\n";
+    let estate = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: with_section("rib_ipv6", table),
+    }]);
+    assert!(estate.unread_sections["edge1"].contains("rib_ipv6"));
+    let t = estate.builder.build().unwrap();
+    let route = |dst| run(&t, "GigabitEthernet0/0/5", "2001:db8:1::2", dst, 443);
+    let known = route("2001:db8:abc::7");
+    assert_eq!(only(&known).0, VerdictKind::Drop);
+    assert!(spans_of(&known, "edge1/route").contains(&"edge1/rib_ipv6:3-4".to_string()));
+    let missing = route("2001:db8:de::7");
+    assert_eq!(only(&missing).0, VerdictKind::Unknown);
+    assert!(spans_of(&missing, "edge1/route").contains(&"edge1/rib_ipv6:2-2".to_string()));
+    let negative = route("2001:db9::1");
+    assert_eq!(only(&negative).0, VerdictKind::Drop);
+    assert!(has(&only(&negative).1, "no route in VRF default"));
 }

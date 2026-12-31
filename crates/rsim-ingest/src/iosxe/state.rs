@@ -110,6 +110,8 @@ pub struct State {
     pub vlans: Section<Vec<VlanRow>>,
     pub arp_vrfs: Section<VrfArp>,
     pub nd_vrfs: Section<VrfArp>,
+    /// The status of each route read before combining the address families.
+    pub ipv6_routes: super::ipv6::Evidence,
 }
 
 /// An IOS-XE answer has no line before it.
@@ -158,8 +160,11 @@ pub(crate) fn read_with_routes(
             }
         }
     }
-    let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6_routes(sections, names));
+    let mut ipv6_routes = super::ipv6::Evidence::default();
+    let ipv6 = super::ipv6::select(sections, names, &mut ipv6_routes);
+    let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
     State {
+        ipv6_routes,
         l3: crate::iosxr::state::State {
             interfaces: section(sections, "interfaces", |p, _| Ok(interfaces(p, names))),
             rib,
@@ -208,45 +213,6 @@ pub(crate) fn read_with_routes(
             neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, false)
         }),
     }
-}
-
-/// The IPv6 route tables. With the section `rib_ipv6_global`, the global
-/// table comes from it, and the section `rib_ipv6` gives only the tables of
-/// the VRFs.
-fn ipv6_routes(
-    sections: &BTreeMap<String, (Vec<u8>, String)>,
-    names: &Names,
-) -> Option<Result<crate::iosxr::ipv6::Ipv6Rib, String>> {
-    let read = |name: &str| {
-        sections
-            .get(name)
-            .map(|(bytes, file)| super::ipv6::routes(&String::from_utf8_lossy(bytes), file, names))
-    };
-    let mut all = read("rib_ipv6");
-    if let Some(mut global) = read("rib_ipv6_global")
-        && global.vrfs.contains(DEFAULT_VRF)
-    {
-        global.vrfs.retain(|v| v == DEFAULT_VRF);
-        global.rib.paths.retain(|p| p.vrf == DEFAULT_VRF);
-        global
-            .rib
-            .unread
-            .retain(|u| u.vrf.as_deref().is_none_or(|v| v == DEFAULT_VRF));
-        for u in &mut global.rib.unread {
-            u.vrf = Some(DEFAULT_VRF.to_string());
-        }
-        let a = all.get_or_insert_default();
-        if !a.vrfs.contains(DEFAULT_VRF) || global.rib.unread.is_empty() {
-            a.rib.paths.retain(|p| p.vrf != DEFAULT_VRF);
-            a.rib
-                .unread
-                .retain(|u| u.vrf.as_deref() != Some(DEFAULT_VRF));
-            a.rib.paths.extend(global.rib.paths);
-            a.rib.unread.extend(global.rib.unread);
-            a.vrfs.extend(global.vrfs);
-        }
-    }
-    all.map(Ok)
 }
 
 /// The groups of `show standby` or `show vrrp` with the address field and

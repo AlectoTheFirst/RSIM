@@ -342,6 +342,16 @@ pub fn lower_state(
             l.note(format!("section {name} not read: {e}"));
         }
     }
+    for (source, gaps) in &st.ipv6_routes.unread {
+        for gap in gaps {
+            let vrf = gap.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let selected = st.ipv6_routes.selected.get(vrf).map_or("no table", |s| *s);
+            l.note(format!(
+                "VRF {vrf} IPv6 section {source} at {} lines {} to {}, {}. Selected {selected}.",
+                gap.span.file, gap.span.first_line, gap.span.last_line, gap.text
+            ));
+        }
+    }
     for (v, status) in super::layer2::inactive_vlans(cfg, &st) {
         l.note(format!(
             "VLAN {v}: status {status} in show vlan brief, each port that carries it unknown"

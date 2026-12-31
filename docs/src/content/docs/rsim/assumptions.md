@@ -31,6 +31,8 @@ A failed read retains the previous observation for history and device identity. 
 
 Route coverage is per VRF and address family. An explicit empty table has no selected route. A missing IOS XE or IOS XR table has a reason in `fib` and contributes no row to `routes`. A successful IPv6 read remains usable when IPv4 fails. VyOS main tables and NX-OS IPv4 can use configured connected and static routes where the profile establishes them. A dynamic default needs an observation in the same family. A configured default alone cannot prove an external handoff.
 
+On IOS-XE the collector requests the global IPv6 routing table and the tables of all VRFs. It also requests the IPv6 table of each named VRF with an active IPv6 unicast family. The reader counts prefixes before excluding multicast routes. A complete table takes precedence over a truncated one. When both are complete, the command for the individual VRF takes precedence. A zero count proves the table is empty only when no routes follow it. A damaged read remains visible in collection health even if another command supplies the route.
+
 ## Routing between VRFs
 
 On NX-OS, IOS-XE and IOS-XR, rsim compares the route targets that a VRF exports with those that another VRF imports. For example, if both use `65000:10`, a selected route can enter the importing VRF. Forwarding still requires a usable next hop. The calculation does not cover every import policy. A separate set of IPv6 route targets can leave IPv6 routes unresolved.

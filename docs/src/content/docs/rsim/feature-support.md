@@ -50,7 +50,7 @@ On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour 
 
 VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.
 
-On IOS-XE, an incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
+On IOS-XE, a complete IPv6 route table can resolve a truncated read of the same VRF in the same collection. An incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
 
 ## Switching
 

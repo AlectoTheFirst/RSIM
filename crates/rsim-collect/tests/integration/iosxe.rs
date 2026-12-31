@@ -7,7 +7,7 @@ use std::time::Duration;
 use rsim_collect::fake::FakeTransport;
 use rsim_collect::iosxe::{
     ARP_VRFS, IPV6_NEIGHBORS, IPV6_NEIGHBORS_VRFS, IosxeSource, RIB_IPV6, RIB_IPV6_GLOBAL,
-    arp_vrf_command, ipv6_neighbors_vrf_command, sections,
+    RIB_IPV6_VRFS, arp_vrf_command, ipv6_neighbors_vrf_command, sections,
 };
 use rsim_collect::*;
 use rsim_store::{SectionStatus, Snapshot, Store};
@@ -113,7 +113,7 @@ fn refuse(t: &FakeTransport, command: &str) {
 
 fn load(t: &FakeTransport) {
     for s in sections() {
-        if s.name == ARP_VRFS || s.name == IPV6_NEIGHBORS_VRFS {
+        if matches!(s.name, ARP_VRFS | IPV6_NEIGHBORS_VRFS | RIB_IPV6_VRFS) {
             continue;
         }
         match file(s.name) {
@@ -600,4 +600,360 @@ async fn a_lost_connection_after_the_vrfs_keeps_the_blob_of_the_arp_of_the_vrfs(
         status(&e, ARP_VRFS)
     );
     assert_eq!(blob(&e, ARP_VRFS), before);
+}
+
+const COMPLETE: &str = "\
+IPv6 Routing Table - default - 2 entries
+C   2001:DB8:2::/64 [0/0]
+     via GigabitEthernet0/0/3, directly connected
+S   2001:DB8:ABC::/48 [1/0]
+     via 2001:DB8:2::2
+";
+const CUT: &str = "IPv6 Routing Table - default - 1";
+const ZERO: &str = "IPv6 Routing Table - default - 0 entries";
+
+fn ipv6_pair(transport: &FakeTransport) {
+    transport.reply_else(TransportError::Command(
+        "% Invalid input detected at '^' marker.".into(),
+    ));
+    for (device, port, mac, ip, other, peer, peer_mac, extra) in [
+        (
+            "e1",
+            3,
+            "0000.5e00.5303",
+            1,
+            "far",
+            4,
+            "0000.5e00.5399",
+            "interface GigabitEthernet0/0/2\n ip address 192.0.2.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n no shutdown\n!\n",
+        ),
+        (
+            "far",
+            4,
+            "0000.5e00.5399",
+            2,
+            "e1",
+            3,
+            "0000.5e00.5303",
+            "interface Loopback0\n ipv6 address 2001:db8:abc::7/128\n no shutdown\n!\n",
+        ),
+    ] {
+        let reply = |name, text: &str| {
+            transport.reply(device, &command(name), Ok(text.as_bytes().to_vec()))
+        };
+        reply(
+            "config",
+            &format!(
+                "hostname {device}\nip routing\nipv6 unicast-routing\ninterface GigabitEthernet0/0/{port}\n ipv6 address 2001:db8:2::{ip}/64\n no shutdown\n!\n{extra}"
+            ),
+        );
+        let interface = |name: &str, address: &str| {
+            format!(
+                "{name} is up, line protocol is up (connected)\n  Hardware is Gigabit Ethernet, address is {address} (bia {address})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n"
+            )
+        };
+        let mut interfaces = interface(&format!("GigabitEthernet0/0/{port}"), mac);
+        if device == "e1" {
+            interfaces.push_str(&interface("GigabitEthernet0/0/2", "0000.5e00.5302"));
+        } else {
+            interfaces.push_str("Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation LOOPBACK, loopback not set\n");
+        }
+        reply("interfaces", &interfaces);
+        reply("version", &fixture("version.txt").replace("HOST", device));
+        reply("rib", "Gateway of last resort is not set\n");
+        reply(
+            "rib_global",
+            if device == "e1" {
+                "Gateway of last resort is not set\n\nC        192.0.2.0/24 is directly connected, GigabitEthernet0/0/2\nL        192.0.2.1/32 is directly connected, GigabitEthernet0/0/2\n"
+            } else {
+                "Gateway of last resort is not set\n"
+            },
+        );
+        reply(
+            "lldp",
+            &format!(
+                "------------------------------------------------\nLocal Intf: Gi0/0/{port}\nChassis id: {peer_mac}\nPort id: Gi0/0/{peer}\nSystem Name: {other}\n\nSystem Description:\nExample IOS XE Software, Version 17.09.04\n\nTime remaining: 100 seconds\nSystem Capabilities: R\nEnabled Capabilities: R\n\nTotal entries displayed: 1\n"
+            ),
+        );
+        reply(
+            IPV6_NEIGHBORS,
+            &format!(
+                "IPv6 Address                              Age Link-layer Addr State Interface\n2001:DB8:2::{}                               0 {peer_mac}  REACH Gi0/0/{port}\n",
+                3 - ip
+            ),
+        );
+    }
+    let far = "\
+IPv6 Routing Table - default - 3 entries
+C   2001:DB8:2::/64 [0/0]
+     via GigabitEthernet0/0/4, directly connected
+L   2001:DB8:ABC::7/128 [0/0]
+     via Loopback0, receive
+S   2001:DB8:1::/64 [1/0]
+     via 2001:DB8:2::1
+";
+    transport.reply("far", "show ipv6 route", Ok(far.as_bytes().to_vec()));
+}
+
+fn ipv6_query(twin: &rsim_engine::Twin, source: &str, destination: &str) -> rsim_engine::Answer {
+    let packet = rsim_core::Header::request(
+        source.parse().unwrap(),
+        destination.parse().unwrap(),
+        rsim_core::PROTO_TCP,
+    )
+    .with_src_port(40000)
+    .with_dst_port(443)
+    .with_tcp_flags(2);
+    rsim_engine::Executor::new(twin)
+        .run(&rsim_engine::Query::path(twin, &packet).with_ingress("e1", "GigabitEthernet0/0/2"))
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_complete_ipv6_observation_supplies_the_route_and_reports_the_other_read() {
+    use rsim_core::VerdictKind::{Deliver, Drop, Unknown};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let store = Store::open(
+        data.join("store"),
+        rsim_test_support::fixture_store::keys(&data),
+    )
+    .unwrap();
+    let transport = Arc::new(FakeTransport::default());
+    ipv6_pair(&transport);
+    let far = Device {
+        id: "far".into(),
+        address: "192.0.2.11".into(),
+        ..router()
+    };
+    let mut collector = Collector::new(
+        store,
+        Box::new(vec![router(), far]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(IosxeSource::new(transport.clone())));
+    let load = |cycle| rsim_cli::model::load_store_at(data.to_str().unwrap(), cycle, &[]).unwrap();
+    let mut damaged_cycle = None;
+    // Two completions of the same cut. Only one advertises the /48.
+    let mut positive = COMPLETE.replace("2 entries", "10 entries");
+    positive.push_str(
+        "\
+C   2001:DB8:1::/64 [0/0]
+     via GigabitEthernet0/0/2, directly connected
+L   2001:DB8:1::1/128 [0/0]
+     via GigabitEthernet0/0/2, receive
+L   2001:DB8:2::1/128 [0/0]
+     via GigabitEthernet0/0/3, receive
+L   FF00::/8 [0/0]
+     via Null0, receive
+",
+    );
+    for subnet in 4..8 {
+        positive.push_str(&format!(
+            "S   2001:DB8:{subnet}::/48 [1/0]\n     via Null0, directly connected\n"
+        ));
+    }
+    let negative = positive.replace("ABC", "BAD");
+    assert!(negative.starts_with(CUT) && positive.starts_with(CUT));
+    for (all, global, expected, section) in [
+        (COMPLETE, Some(COMPLETE), Deliver, RIB_IPV6_GLOBAL),
+        (COMPLETE, Some(CUT), Deliver, RIB_IPV6),
+        (CUT, Some(CUT), Unknown, RIB_IPV6_GLOBAL),
+        (
+            positive.as_str(),
+            Some(positive.as_str()),
+            Deliver,
+            RIB_IPV6_GLOBAL,
+        ),
+        (
+            negative.as_str(),
+            Some(negative.as_str()),
+            Drop,
+            RIB_IPV6_GLOBAL,
+        ),
+        (CUT, Some(COMPLETE), Deliver, RIB_IPV6_GLOBAL),
+        (CUT, None, Unknown, RIB_IPV6),
+        (COMPLETE, Some(ZERO), Drop, RIB_IPV6_GLOBAL),
+        (COMPLETE, Some(COMPLETE), Deliver, RIB_IPV6_GLOBAL),
+    ] {
+        transport.clear_log();
+        set(&transport, RIB_IPV6, all);
+        transport.reply(
+            "e1",
+            "show ipv6 route",
+            global
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or(TransportError::Timeout),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let id = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        if expected == Unknown && global.is_some() {
+            damaged_cycle = Some(id);
+        }
+        for cmd in [
+            "show ipv6 route vrf *",
+            "show ipv6 route",
+            "show ipv6 neighbors",
+        ] {
+            assert!(transport.log().contains(&("e1".into(), cmd.into())));
+        }
+        let model = load(None);
+        let answer = ipv6_query(&model, "2001:db8:1::2", "2001:db8:abc::7");
+        let branches = answer.branches().collect::<Vec<_>>();
+        let [b] = branches.as_slice() else {
+            panic!("{branches:?}")
+        };
+        assert_eq!(
+            b.verdict.kind(),
+            expected,
+            "{} {all:?} {global:?} {b:?}",
+            model.identity.id
+        );
+        let devices = rsim_cli::commands::devices("lab", &model);
+        let health = devices
+            .devices
+            .iter()
+            .find(|d| d.device == "e1")
+            .unwrap()
+            .collection
+            .as_ref()
+            .unwrap();
+        for (name, raw) in [(RIB_IPV6, Some(all)), (RIB_IPV6_GLOBAL, global)] {
+            assert_eq!(
+                health
+                    .failed_sections
+                    .iter()
+                    .any(|s| s.section == name && s.state == "unread"),
+                raw == Some(CUT),
+                "{health:?}"
+            );
+        }
+        assert_eq!(
+            health
+                .failed_sections
+                .iter()
+                .any(|s| s.section == RIB_IPV6_GLOBAL && s.state == "stale"),
+            global.is_none(),
+            "{health:?}"
+        );
+        if expected == Deliver {
+            assert!(
+                b.steps
+                    .last()
+                    .unwrap()
+                    .function
+                    .as_str()
+                    .starts_with("far/"),
+                "{b:?}"
+            );
+            let route = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "e1/route")
+                .unwrap();
+            assert!(route.reason.detail.contains("2001:db8:2::2"), "{route:?}");
+            for line in [2, 4] {
+                assert!(
+                    route
+                        .provenance
+                        .iter()
+                        .any(|span| span.file.starts_with(&format!("e1/{section}@"))
+                            && span.first_line == line),
+                    "{route:?}"
+                );
+            }
+            let local = ipv6_query(&model, "2001:db8:1::1", "2001:db8:abc::7");
+            let reply = local.reply_of(0).expect("return to the sending router");
+            assert_eq!(
+                reply
+                    .branches()
+                    .map(|b| b.verdict.kind())
+                    .collect::<Vec<_>>(),
+                [Deliver],
+                "{reply:?}"
+            );
+        } else {
+            assert!(answer.replies.is_empty());
+            if expected == Unknown {
+                assert!(
+                    b.steps
+                        .iter()
+                        .flat_map(|s| s.provenance.iter())
+                        .any(|p| p.first_line == 1 && p.file.starts_with("e1/rib_ipv6"))
+                );
+            } else {
+                assert!(
+                    matches!(b.verdict,rsim_core::Verdict::Drop(why) if why.code == rsim_core::ReasonCode::NoRoute)
+                );
+            }
+        }
+        let control = ipv6_query(&model, "192.0.2.2", "192.0.2.1");
+        assert_eq!(
+            control
+                .branches()
+                .map(|b| b.verdict.kind())
+                .collect::<Vec<_>>(),
+            [Deliver]
+        );
+    }
+    let old = load(Some(damaged_cycle.unwrap()));
+    assert_eq!(
+        ipv6_query(&old, "2001:db8:1::2", "2001:db8:abc::7")
+            .branches()
+            .next()
+            .unwrap()
+            .verdict
+            .kind(),
+        Unknown
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_active_named_ipv6_table_has_an_independent_read_and_line_numbers() {
+    let mut e = env();
+    let mut vrfs = fixture("vrfs.txt");
+    let at = vrfs
+        .rfind("Address family ipv6 unicast not active")
+        .unwrap();
+    vrfs.replace_range(at.., "Address family ipv6 unicast (Table ID = 0x3):\n");
+    set(&e.t, "vrfs", &vrfs);
+    set(&e.t, RIB_IPV6, "IPv6 Routing Table - BLUE - 3");
+    let command = "show ipv6 route vrf BLUE";
+    let good = fixture("rib_ipv6.txt");
+    let wrong = good.replace("BLUE", "RED");
+    for (reply, selected) in [(&good, true), (&wrong, false), (&good, true)] {
+        e.t.reply("e1", command, Ok(reply.as_bytes().to_vec()));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap().snapshot.unwrap();
+        let scoped = blob(&e, RIB_IPV6_VRFS);
+        assert_eq!(scoped, format!("VRF: BLUE\n{reply}"));
+        let sections = [RIB_IPV6, RIB_IPV6_VRFS]
+            .map(|s| (s.to_string(), (blob(&e, s).into_bytes(), s.to_string())))
+            .into();
+        let st = rsim_ingest::iosxe::state::read(&sections, &Default::default());
+        let rib = st.l3.rib.unwrap().unwrap();
+        assert!(st.ipv6_routes.unread.contains_key(RIB_IPV6));
+        assert_eq!(st.ipv6_routes.unread.contains_key(RIB_IPV6_VRFS), !selected);
+        if selected {
+            assert_eq!(rib.paths.len(), 2);
+            assert!(rib.unread.is_empty());
+            assert_eq!(rib.paths[0].vrf, "BLUE");
+            assert_eq!(
+                rib.paths[0].span,
+                rsim_core::SourceSpan::new(RIB_IPV6_VRFS, 5, 6)
+            );
+        } else {
+            assert!(rib.paths.is_empty());
+            assert_eq!(rib.unread[0].vrf.as_deref(), Some("BLUE"));
+        }
+    }
+    let log = e.ssh.log.lock().unwrap();
+    assert_eq!(log.iter().filter(|s| *s == command).count(), 3);
+    assert!(!log.iter().any(|s| s == "show ipv6 route vrf RED"));
 }

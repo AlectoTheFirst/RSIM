@@ -33,6 +33,7 @@ pub const SECTIONS: &[&str] = &[
     "arp",
     "rib_ipv6",
     "rib_ipv6_global",
+    "rib_ipv6_vrfs",
     "ipv6_neighbors",
     "ipv6_neighbors_vrfs",
     "acls",

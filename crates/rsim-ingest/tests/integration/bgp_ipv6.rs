@@ -154,8 +154,9 @@ B   2001:DB8:FF::/48 [20/0]
     } else {
         ""
     };
+    let routes = if n == 1 { 9 } else { 6 };
     format!(
-        "IPv6 Routing Table - default - 6 entries
+        "IPv6 Routing Table - default - {routes} entries
 Codes: C - Connected, L - Local, S - Static, U - Per-user Static route
        B - BGP, R - RIP, H - NHRP, I1 - ISIS L1
 C   2001:DB8:34::/64 [0/0]

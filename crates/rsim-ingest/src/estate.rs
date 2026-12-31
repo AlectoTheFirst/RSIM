@@ -7251,6 +7251,9 @@ impl States {
             );
         }
         for (d, s) in &self.iosxe {
+            for section in s.ipv6_routes.unread.keys() {
+                add(d, &[(section, true)]);
+            }
             add(
                 d,
                 &[
