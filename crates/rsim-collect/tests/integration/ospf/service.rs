@@ -712,5 +712,12 @@ async fn the_observed_tag_and_configured_tag_are_independent_of_delivery() {
         );
         packet(&model, "203.0.113.65", true);
         packet(&model, "192.0.2.2", true);
+
+        // The ASBR is the sole origin. Changing the link cost changes
+        // the E1 metric from 30 to 31 without changing the next hop.
+        let cost = rsim_ingest::scenario::Layer::parse("ospf-cost r1:GigabitEthernet1 11").unwrap();
+        let changed = load_store_at(data.to_str().unwrap(), Some(cycle), &[cost]).unwrap();
+        packet(&changed, "203.0.113.65", true);
+        packet(&changed, "192.0.2.2", true);
     }
 }

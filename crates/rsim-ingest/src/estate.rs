@@ -5341,11 +5341,7 @@ fn assemble_pass<'a>(
             .or_else(|| ios_ospf.get(device));
         let mine = built.map(|b| b.databases.as_slice()).unwrap_or_default();
         let rows = compare_ospf(mine, collected, |db, row| {
-            use rsim_guard::ospf::Category;
-            if matches!(
-                row.category,
-                Category::Differ | Category::OnlyBuilt | Category::OnlyCollected
-            ) {
+            if row.affects_spf() {
                 let key = (
                     device.clone(),
                     db.vrf.clone(),

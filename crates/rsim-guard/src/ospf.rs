@@ -65,6 +65,19 @@ pub struct LsaRow {
     pub collected_spans: Vec<SourceSpan>,
 }
 
+impl LsaRow {
+    /// A disagreement that can change the shortest paths of the flooding
+    /// domain. An external tag feeds redistribution policy, but OSPF does
+    /// not use it to select a path (RFC 2328, appendix A.4.5).
+    pub fn affects_spf(&self) -> bool {
+        match self.category {
+            Category::Differ => self.fields != ["tag"],
+            Category::OnlyBuilt | Category::OnlyCollected => true,
+            Category::Match | Category::NotComputed => false,
+        }
+    }
+}
+
 /// The fields of an LSA, each with its set of values, in a fixed order.
 type Fields = Vec<(&'static str, BTreeSet<String>)>;
 
