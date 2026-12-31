@@ -55,7 +55,7 @@ After an IOS-XR import policy changes, a missing received table can leave permit
 
 A BGP calculation can reach a work limit for one group of prefixes. An affected forwarding decision returns `Unknown` with `routing_budget` and the calculation stage. An internal inconsistency reports `routing_internal`. Unaffected groups keep their decisions. If the result cannot even represent the unresolved routes, the twin build stops with `resource_limit`.
 
-On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To forward a flooded frame, rsim uses the VNI’s ingress replication list or the collected multicast routes. A known unicast destination alone cannot establish the path for a broadcast.
+On NX-OS, an imported EVPN route needs a reachable VXLAN tunnel endpoint. To forward a flooded frame, rsim uses the VNI’s ingress replication list or the collected multicast routes. A known unicast destination alone cannot establish the path for a broadcast. A missing or conflicting NVE peer state leaves that peer’s copy unresolved. Other peers with confirmed membership still receive a copy for forwarding through the underlay.
 
 ## Policy and QoS
 

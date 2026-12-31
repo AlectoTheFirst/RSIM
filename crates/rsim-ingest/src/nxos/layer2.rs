@@ -970,18 +970,18 @@ impl L<'_> {
                 continue;
             };
             let mut info = VlanInfo::default();
-            for a in &i.addresses {
-                if let Some((ip, len)) = iface_addr(&a.prefix) {
-                    info.hosts.insert(
-                        Prefix::host(ip),
-                        HostMac {
-                            mac: *m,
-                            spans: vec![span.clone()],
-                        },
-                    );
-                    if len < 32 {
-                        info.local.push(Prefix::new(ip, len));
-                    }
+            let v4 = i.addresses.iter().filter_map(|a| iface_addr(&a.prefix));
+            let v6 = super::lower::ipv6_addresses(i).map(|(ip, len, _)| (ip, len));
+            for (ip, len) in v4.chain(v6) {
+                info.hosts.insert(
+                    Prefix::host(ip),
+                    HostMac {
+                        mac: *m,
+                        spans: vec![span.clone()],
+                    },
+                );
+                if len < if ip.is_ipv4() { 32 } else { 128 } {
+                    info.local.push(Prefix::new(ip, len));
                 }
             }
             if let Some(g) = gws.get(&i.name) {

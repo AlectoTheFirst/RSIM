@@ -673,6 +673,11 @@ impl BgpPeerFact {
 pub enum Flood {
     Down,
     Peers(BTreeSet<IpAddr>),
+    /// The VNI list is known, but some destinations lack a usable peer state.
+    PartialPeers {
+        up: BTreeSet<IpAddr>,
+        unresolved: BTreeMap<IpAddr, String>,
+    },
     Multicast(IpAddr),
     Unknown(String),
 }
@@ -4585,7 +4590,10 @@ fn tunnels(switches: &BTreeMap<String, Summary>) -> (Tunnels, Tunnels) {
         // peers. Reuse the address and segment indexes without adding
         // unicast reachability to endpoint placement.
         for (v, (flood, _)) in &ta.flood {
-            let Flood::Peers(peers) = flood else { continue };
+            let peers = match flood {
+                Flood::Peers(ps) | Flood::PartialPeers { up: ps, .. } => ps,
+                _ => continue,
+            };
             let Some(id) = ta.segments.get(v) else {
                 continue;
             };

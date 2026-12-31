@@ -112,7 +112,7 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [VXLAN bridging and routing](/RSIM/rsim/architecture/#function-graph) | L2 and L3 VNIs | No | No |
 | [EVPN route import](/RSIM/rsim/assumptions/#routing-between-vrfs) | MAC/IP and IP prefix | No | No |
 | [Distributed anycast gateway](/RSIM/rsim/architecture/#function-graph) | Yes | No | No |
-| [VXLAN ingress replication](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Yes | No | No |
+| [VXLAN ingress replication](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Per-VNI list and peer state | No | No |
 | [VXLAN multicast replication](/RSIM/rsim/assumptions/#routing-between-vrfs) | Collected multicast routes | No | No |
 | [WireGuard peer selection and UDP session lookup](/RSIM/rsim/collection/#vyos-wireguard) | No | Yes | No |
 | [Trace a configured GRE tunnel](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No |

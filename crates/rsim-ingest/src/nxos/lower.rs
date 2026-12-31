@@ -304,7 +304,7 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
 
 /// The IPv6 addresses of an interface other than the link-local addresses:
 /// the address, the prefix length and the lines.
-fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + '_ {
+pub(super) fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + '_ {
     i.ipv6.iter().filter_map(|(a, lines)| {
         let (ip, len) = iface_addr(a)?;
         let link_local = matches!(ip, IpAddr::V6(x) if x.is_unicast_link_local());
@@ -533,6 +533,7 @@ fn active_interfaces(
             || down
             || crate::scenario::is_down(&l.channels.down, &i.name)
             || (i.addresses.is_empty()
+                && i.ipv6.is_empty()
                 && !i.dynamic_address
                 && !i.ip_forward
                 && i.unnumbered.is_none())
@@ -3776,7 +3777,7 @@ impl L<'_> {
                     .cfg
                     .interfaces
                     .iter()
-                    .any(|x| x.name == i && !x.addresses.is_empty())
+                    .any(|x| x.name == i && (!x.addresses.is_empty() || !x.ipv6.is_empty()))
                 {
                     continue;
                 } else {
