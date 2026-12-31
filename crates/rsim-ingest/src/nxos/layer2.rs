@@ -42,6 +42,9 @@ pub(crate) struct Gateway {
     /// True if the interface has an FHRP group or an anycast gateway. The
     /// gateway of its hosts is then only the virtual MAC.
     pub virtual_gateway: bool,
+    /// An unresolved anycast MAC affects virtual address resolution and
+    /// frames for an unrecognised MAC, not the SVI's own collected MAC.
+    pub(crate) missing_anycast: Option<SourceSpan>,
     /// Why the hand-off of the interface is not known.
     pub unknown: Option<String>,
     /// The collected state of each group with an IPv4 virtual address, by
@@ -345,7 +348,11 @@ impl L<'_> {
                         g.vmac.get_or_insert((m, spans));
                     }
                     None => {
-                        g.unknown = Some("an anycast gateway with no anycast gateway MAC".into());
+                        self.note(format!(
+                            "{}: an anycast gateway with no anycast gateway MAC",
+                            i.name
+                        ));
+                        g.missing_anycast = Some(self.span(i.lines));
                     }
                 }
             }
@@ -971,16 +978,26 @@ impl L<'_> {
                 continue;
             };
             let mut info = VlanInfo::default();
-            let v4 = i.addresses.iter().filter_map(|a| iface_addr(&a.prefix));
-            let v6 = super::lower::ipv6_addresses(i).map(|(ip, len, _)| (ip, len));
-            for (ip, len) in v4.chain(v6) {
-                info.hosts.insert(
-                    Prefix::host(ip),
-                    HostMac {
-                        mac: *m,
-                        spans: vec![span.clone()],
-                    },
-                );
+            let missing_anycast = gws
+                .get(&i.name)
+                .is_some_and(|g| g.missing_anycast.is_some());
+            let v4 = i.addresses.iter().filter_map(|a| {
+                let (ip, len) = iface_addr(&a.prefix)?;
+                Some((ip, len, a.secondary || !missing_anycast))
+            });
+            let v6 = super::lower::ipv6_addresses(i).map(|(ip, len, _)| (ip, len, true));
+            for (ip, len, known) in v4.chain(v6) {
+                // Keep the connected network even when a fresh lookup of
+                // the anycast address has no provable MAC.
+                if known {
+                    info.hosts.insert(
+                        Prefix::host(ip),
+                        HostMac {
+                            mac: *m,
+                            spans: vec![span.clone()],
+                        },
+                    );
+                }
                 if len < if ip.is_ipv4() { 32 } else { 128 } {
                     info.local.push(Prefix::new(ip, len));
                 }
@@ -1677,16 +1694,23 @@ impl L<'_> {
                         .filter(|i| i.name == *name)
                         .flat_map(|i| i.fhrp_unread.iter().map(|(w, _)| *w))
                         .collect();
-                    let unknown_mac_reason = (!unread.is_empty()).then(|| {
+                    let unknown_mac_reason = if let Some(span) = &g.missing_anycast {
+                        Some((
+                            format!("{name}: anycast gateway MAC not known"),
+                            vec![span.clone()],
+                        ))
+                    } else if !unread.is_empty() {
                         let what: Vec<&str> = what.into_iter().collect();
-                        (
+                        Some((
                             format!(
                                 "{name}: virtual MAC not known: {} group",
                                 what.join(" and ")
                             ),
                             unread.iter().map(|x| self.span(*x)).collect(),
-                        )
-                    });
+                        ))
+                    } else {
+                        None
+                    };
                     self.add(Layer3HandOff {
                         compiled: Default::default(),
                         tags: rsim_functions::TagRules::not_known(self.port_tpids(), None),

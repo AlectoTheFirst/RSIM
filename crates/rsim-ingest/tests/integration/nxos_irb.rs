@@ -939,6 +939,135 @@ fn an_anycast_gateway_with_no_mac_is_unknown() {
     );
 }
 
+/// An existing host binding addresses a frame to the ordinary router
+/// MAC of an up SVI. A fresh lookup of the virtual address does not
+/// establish such a binding. Exercise both on the same access port.
+#[test]
+fn an_observed_host_binding_to_the_svi_survives_anycast_mac_loss() {
+    use rsim_core::{Prefix, PrefixTable, TriePrefixTable};
+    use rsim_engine::ReturnTarget;
+    use rsim_functions::{HostMac, HostResolution, Meta};
+
+    let intact = Opts::default();
+    let lost = Opts {
+        anycast_line: "",
+        ..Opts::default()
+    };
+    for (n, src, dst, host, router, svi, row, gateway) in [
+        (
+            1,
+            "198.51.100.11",
+            "203.0.113.12",
+            HOST1,
+            "00:00:5e:00:53:51",
+            "Vlan10",
+            1,
+            "198.51.100.1",
+        ),
+        (
+            2,
+            "203.0.113.12",
+            "198.51.100.11",
+            HOST2,
+            "00:00:5e:00:53:62",
+            "Vlan20",
+            2,
+            "203.0.113.1",
+        ),
+    ] {
+        let leaf = format!("leaf{n}");
+        let peer = format!("leaf{}", 3 - n);
+        let binding = SourceSpan::row(format!("{src}/arp"), 1);
+        for local in [&intact, &lost, &intact] {
+            let mut builder = if n == 1 {
+                pair(local, &intact)
+            } else {
+                pair(&intact, local)
+            }
+            .builder;
+            // HostResolution models the host's own ARP row here. The
+            // switch's ARP row for that host proves only the other direction.
+            let mut hosts = TriePrefixTable::new();
+            hosts.insert(
+                Prefix::host(ip(src)),
+                HostMac {
+                    mac: host.parse().unwrap(),
+                    spans: vec![SourceSpan::line(format!("{src}/interface"), 1)],
+                },
+            );
+            builder.add(HostResolution {
+                meta: Meta::new(format!("{leaf}/bound"), leaf.as_str(), &nxos::profile()),
+                interface: "bound".into(),
+                hosts,
+                local: vec![Prefix::new(ip(src), 24)],
+                gateway: vec![HostMac {
+                    mac: router.parse().unwrap(),
+                    spans: vec![binding.clone()],
+                }],
+                next: format!("{leaf}/port/Ethernet1/5/in").into(),
+            });
+            let t = builder.build().unwrap();
+            let exec = Executor::new(&t);
+            let packet = |to| {
+                Header::request(ip(src), ip(to), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+            };
+            let q = Query::path(&t, &packet(dst));
+            let fresh = exec.run(&q).unwrap();
+            if local.anycast_line.is_empty() {
+                assert_eq!(fresh.verdict().unwrap().kind(), VerdictKind::Unknown);
+                assert!(has(&show(&fresh)[0].1, "no gateway"));
+                assert!(fresh.reply_of(0).is_none());
+                let address = exec.run(&Query::path(&t, &packet(gateway))).unwrap();
+                assert_eq!(address.verdict().unwrap().kind(), VerdictKind::Unknown);
+                assert!(has(&show(&address)[0].1, "no MAC of the local destination"));
+            } else {
+                assert_eq!(fresh.verdict().unwrap().kind(), VerdictKind::Deliver);
+                assert!(has(&show(&fresh)[0].1, "to the gateway 00:00:5e:00:53:00"));
+            }
+
+            let bound = exec.run(&q.with_ingress(leaf.as_str(), "bound")).unwrap();
+            assert_eq!(bound.branch_count(), 1, "{:#?}", show(&bound));
+            let b = bound.branches().next().unwrap();
+            assert_eq!(
+                b.verdict.kind(),
+                VerdictKind::Deliver,
+                "{:#?}",
+                show(&bound)
+            );
+            assert!(b.steps[0].provenance.contains(&binding));
+            let handoff = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == format!("{leaf}/handoff/{svi}"))
+                .unwrap();
+            assert!(
+                handoff
+                    .provenance
+                    .contains(&row_span(&leaf, "links", "b4", row))
+            );
+            assert_eq!(
+                handoff.input.witness().unwrap().current.dst_mac,
+                FieldValue::Known(router.parse().unwrap())
+            );
+            assert!(has(
+                &show(&bound)[0].1,
+                &format!("{peer}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            let reply = bound.reply_of(0).unwrap();
+            assert_eq!(reply.branch_count(), 1);
+            let r = reply.branches().next().unwrap();
+            assert_eq!(r.verdict.kind(), VerdictKind::Deliver, "{:#?}", show(reply));
+            assert!(has(
+                &show(reply)[0].1,
+                &format!("{leaf}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            assert_eq!(reply.runs[r.run].return_target(r.end), ReturnTarget::Sender);
+        }
+    }
+}
+
 /// An off-link sender needs the anycast MAC of its own gateway. The far
 /// VTEP routes the decapsulated packet to a local host using the host ARP
 /// and MAC rows. Only the return sender needs that VTEP's gateway MAC.
