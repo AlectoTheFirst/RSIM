@@ -6,6 +6,8 @@ When adding an [edit kind](../../src/content/docs/rsim/what-if.md#edit-kinds), u
 
 Preserve the order of the edits in `Plan::of`. Number layers and edits from 1 before skipping disabled layers. A single edit takes the layer number as its label. If layer 1 is disabled and layer 2 has two edits, the build uses `2.1` and `2.2`. Map each preview back to its original layer and edit. Keep the file name `layer <label>: <summary>` in source spans.
 
+For a named sweep use `Plan::sweep` for preview and execution. Append generated failures after all user slots, including trailing disabled slots. Each fault gets its own origin and an unused label such as `sweep.3`. Preserve the original prefix when building a member. An empty plan can read the pinned snapshot directly and still reports the selected scenario and revision. Treat a plan construction failure as a request error. Account for every refused member separately from completed members.
+
 [`TwinJson::named`](../../../crates/rsim-contract/src/twin.rs) forms `<snapshot>~<name>~<hash>` from the base snapshot, scenario name and the hash of the ordered lines `<label> <layer text>`. Changing the contents of a disabled layer leaves the identifier unchanged. Removing that layer can renumber later edits and change the identifier. When displaying history, reuse a hash only through the exact shared prefix of ordered slots. Cache display text by layer key, then apply each revision’s positional labels.
 
 Use `Layer::text` in `layers::out`. For a config edit it includes the content hash and omits the config text. A section replacement also includes the base hash. Apply the vendor mask to [stanza paths in previews](../../../crates/rsim-ingest/src/estate.rs). Keep nonsecret keys visible.

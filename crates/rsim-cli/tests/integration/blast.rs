@@ -34,11 +34,15 @@ fn store(name: &str) -> String {
 /// A set query from the host of the LAN of r1 to a host of the LAN of r2
 /// and to an address with a BGP route, on TCP port 22.
 fn input() -> SetInput {
+    input_for("203.0.113.74,192.0.2.130")
+}
+
+fn input_for(destinations: &str) -> SetInput {
     let v = json!({
         "topology": TOPOLOGY,
         "ingress": "r1/Ethernet1/3",
         "source.ip": "203.0.113.10",
-        "destination.ip": "203.0.113.74,192.0.2.130",
+        "destination.ip": destinations,
         "network.transport": "tcp",
         "destination.port": "22",
     });
@@ -291,19 +295,42 @@ fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
         assert_eq!(m.result, "changed", "{}", m.layer);
         assert_eq!(m.changed_total, 1, "{}", m.layer);
     }
-    // Both destinations initially share a next hop, so the step reason
-    // names both routes. Once BGP is unknown, the surviving direct path
-    // names just its OSPF route. Only loss of r1-r2 moves it via r3.
+    // The OSPF and BGP prefixes have separate route evidence even
+    // when the next hop is shared. Only loss of r1-r2 reroutes the LAN.
     let changes = |m: &rsim_contract::blast::SweepMember| {
         serde_json::to_value(m).unwrap()["forwarding"].clone()
     };
     assert_eq!(changes(&o.members[0]), json!(["rerouted", "changed"]));
     for member in &o.members[1..] {
-        assert_eq!(changes(member), json!(["reason_changed", "changed"]));
+        assert_eq!(changes(member), json!(["changed"]));
+        assert_eq!(member.paths.changed, 1);
     }
     let text = rsim_cli::text::sweep(&o);
     assert_eq!(text.matches("  rerouted\n").count(), 1);
-    assert_eq!(text.matches("  reason changed\n").count(), 2);
+    assert_eq!(text.matches("  reason changed\n").count(), 0);
+    // Compare the same LAN queried without the BGP destination.
+    let single = input_for("203.0.113.74");
+    let isolated = blast::sweep(
+        &single,
+        &base,
+        &base,
+        &folder,
+        &Layers::default(),
+        &all,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(isolated.members.len(), 3);
+    for (index, member) in isolated.members.iter().enumerate() {
+        assert_eq!(member.layer, o.members[index].layer);
+        assert_eq!(member.paths.changed, usize::from(index == 0));
+        assert_eq!(
+            member.forwarding.contains(&ImpactKind::Rerouted),
+            index == 0
+        );
+        assert!(!member.forwarding.contains(&ImpactKind::ReasonChanged));
+    }
     stored("sweep-triangle.json", &o);
 
     // The links of a device, and a limit below the count of the links.
@@ -479,6 +506,43 @@ fn pinned_revision() {
             },
         )
         .unwrap();
+    let (view, snapshot, folder, layers) = commands::load_for_sweep(&topology, &options).unwrap();
+    let expected = scenarios.head("plan").unwrap().identity;
+    assert_ne!(expected.id, snapshot.identity.id);
+    for (depth, count) in [(1, 3), (2, 3), (3, 1)] {
+        let opts = blast::SweepOptions {
+            depth: Some(depth),
+            ..Default::default()
+        };
+        let report = blast::sweep_with_cap(
+            &input(),
+            view.as_ref().unwrap_or(&snapshot),
+            &snapshot,
+            &folder,
+            &layers,
+            &Selector::default(),
+            None,
+            None,
+            3,
+            3,
+            opts,
+        )
+        .unwrap();
+        assert_eq!(report.twin, expected);
+        assert_eq!(report.members.len(), count);
+        for row in report.members {
+            assert_ne!(row.result, "refused", "{:?}", row.detail);
+            if depth > 1 {
+                assert_eq!(
+                    row.layers
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len(),
+                    depth
+                );
+            }
+        }
+    }
     let first = commands::load_base(&topology, &options).unwrap();
     let time = fixture_store::write_triangle_config(
         std::path::Path::new(&data),

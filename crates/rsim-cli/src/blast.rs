@@ -1441,35 +1441,6 @@ pub struct Layers {
     pub named: Option<(String, rsim_scenario::Plan)>,
 }
 
-impl Layers {
-    /// The twin of the layers with the layer `more` after them, built on
-    /// `base`.
-    fn with(
-        &self,
-        more: Vec<Layer>,
-        base: &Loaded,
-        sweep: Option<&ScenarioSweep<'_>>,
-    ) -> Result<Loaded, QueryError> {
-        match &self.named {
-            Some((name, plan)) => {
-                let mut plan = plan.clone();
-                for layer in more {
-                    let number = plan.origin.last().map_or(1, |o| o.0 + 1);
-                    plan.layers.push(layer);
-                    plan.labels.push("sweep".to_string());
-                    plan.origin.push((number, 1));
-                }
-                crate::model::load_member(base, &plan.layers, Some((name, &plan)), sweep)
-            }
-            None => {
-                let mut layers = self.layers.clone();
-                layers.extend(more);
-                crate::model::load_member(base, &layers, None, sweep)
-            }
-        }
-    }
-}
-
 /// The links of a sweep: each link of the twin with no value, or the
 /// links of the devices `devices` and of the ports `links`, each as
 /// `<device>:<interface>`.
@@ -1752,11 +1723,22 @@ pub fn sweep_with_cap(
         &twin.member_links,
         options.unit,
     );
-    let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());
+    // An empty named plan shares the snapshot model and still identifies
+    // the revision selected by the caller.
+    let identity = match &layers.named {
+        Some((name, plan)) if plan.layers.is_empty() => plan.identity(name, &base.identity.base),
+        _ => twin.identity.clone(),
+    };
+    let mut out = SweepOut::new(&input.topology, identity, input.echo());
     out.links_total = groups.len();
     let groups = select.select_targets(groups, &twin.channels, options.unit)?;
     let depth = options.depth.unwrap_or(1);
     let count = combination_count(groups.len(), depth)?;
+    let named = layers
+        .named
+        .as_ref()
+        .map(|(name, p)| p.sweep(depth).map(|plan| (name, plan)))
+        .transpose()?;
     if options.preview {
         out.combinations = Some(count);
         return Ok(out);
@@ -1822,26 +1804,42 @@ pub fn sweep_with_cap(
             paths: Default::default(),
             symmetry: None,
         };
-        let run = layers
-            .with(failures, base, sweep.as_ref())
-            .and_then(|member| {
-                let after = commands::run_set(input, &member)?;
-                let (_, changed, total) = visible_changes(&answer, &after, &arena(&member), limit)?;
-                let mut paths = limited_paths(&lines, &brief(&after)?, 0);
-                if let Some(changes) = forwarding(&answer, &after, &member)? {
-                    row.forwarding = changes;
-                } else {
-                    paths.incomplete.push("forwarding causes".into());
-                }
-                let count_changed = answer.checked_branch_count() != after.checked_branch_count();
-                Ok((
-                    changed,
-                    total,
-                    paths,
-                    symmetry(&answer, &after, limit),
-                    count_changed,
-                ))
-            });
+        // An invalid plan prevents execution of the request. A valid plan
+        // can still have an individual member refused by the model.
+        let member = match &named {
+            Some((name, plan)) => {
+                let member = plan.member(failures)?;
+                crate::model::load_member(
+                    base,
+                    &member.layers,
+                    Some((name, &member)),
+                    sweep.as_ref(),
+                )
+            }
+            None => {
+                let mut member = layers.layers.clone();
+                member.extend(failures);
+                crate::model::load_member(base, &member, None, sweep.as_ref())
+            }
+        };
+        let run = member.and_then(|member| {
+            let after = commands::run_set(input, &member)?;
+            let (_, changed, total) = visible_changes(&answer, &after, &arena(&member), limit)?;
+            let mut paths = limited_paths(&lines, &brief(&after)?, 0);
+            if let Some(changes) = forwarding(&answer, &after, &member)? {
+                row.forwarding = changes;
+            } else {
+                paths.incomplete.push("forwarding causes".into());
+            }
+            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+            Ok((
+                changed,
+                total,
+                paths,
+                symmetry(&answer, &after, limit),
+                count_changed,
+            ))
+        });
         match run {
             Ok((changed, total, paths, symmetry, count_changed)) => {
                 row.incomplete = paths.incomplete;
@@ -1877,6 +1875,12 @@ pub fn sweep_with_cap(
             }
         }
         out.members.push(row);
+    }
+    if out.members.len() != count {
+        return Err(QueryError::new(
+            ErrorCode::Internal,
+            "sweep member count differs from the plan",
+        ));
     }
     Ok(out)
 }
