@@ -275,8 +275,11 @@ async fn geographic_sites_publish_without_fetch_and_select_only_compatible_cable
         }
         let (inv, devices) = configure_from_inventory(
             &db,
-            &env,
-            None,
+            &LocalSettings {
+                env: &env,
+                key: None,
+                edge_arp: &[],
+            },
             &Arc::new(TrustStore::memory(PinPolicy::Strict)),
             &Arc::new(VelocloudMemory::new()),
             &mut c,

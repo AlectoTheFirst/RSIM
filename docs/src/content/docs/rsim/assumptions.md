@@ -83,7 +83,7 @@ When a business policy directs traffic to a hub cluster, rsim checks the branchâ
 
 ## VeloCloud LAN neighbours
 
-The orchestrator alone does not provide the Edge ARP table. A Rust integration can supply a read-only Edge CLI target to the collector for a bounded ARP dump. This requires a separate SSH identity for the edge. A capture without that target supplies no ARP entries.
+The orchestrator alone does not provide the Edge ARP table. The [collector](/RSIM/rsim/collection/#velocloud-lan-neighbours) can request a bounded ARP dump from each authorised Edge CLI target. This requires a separate SSH identity for the edge. A capture without that target supplies no ARP entries.
 
 The [VeloCloud 6.4 ARP states](https://www.arista.com/en/admin-guide-vc-6-4/sd-wan-6-4-configure-device-settings-for-profiles) determine whether the edge forwards the current packet. Both ALIVE and REFRESH allow forwarding. DEAD drops the packet that triggers resolution. On a LAN with no further modelled link the trace identifies the observed neighbour as the endpoint and records the ownership assumption. A missing or contradictory entry leaves only traffic that needs that entry unresolved.
 

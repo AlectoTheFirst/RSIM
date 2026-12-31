@@ -52,6 +52,34 @@ For an account named `equinix-main`, these requests bind Fabric port `port-1` to
 
 Check both mappings with `GET /v1/inventory/bindings`. If the trace still returns `Unknown` at a bound port, compare the circuit’s tag protocol identifier (TPID) with the TPIDs the local port accepts.
 
+### VeloCloud LAN neighbours
+
+The collector reads the orchestrator over HTTPS. To collect IPv4 neighbours, authorise a separate read on each selected Edge. The following file `edge-arp.json` permits one [Edge CLI 6.4 diagnostic](https://www.arista.com/assets/data/pdf/qsg/VC-SD-WAN-6.4-Operator-Guide.pdf#page=189) when the collector reads `vco-lab-ent-a`.
+
+```json
+[
+  {
+    "device": "vco-lab-ent-a",
+    "enterprise": "ent-a",
+    "edge": "edge-branch",
+    "serial": "S-edge-branch",
+    "address": "192.0.2.21",
+    "credential": "EDGE_READ",
+    "count": 7
+  }
+]
+```
+
+Use the enterprise and edge logical IDs, the edge serial number and its SSH management address. Use a read-only SSH identity. Without PostgreSQL, `credential` is an env prefix. Set `EDGE_READ_USER` and either `EDGE_READ_KEY_FILE` or `EDGE_READ_AGENT` in the env file. With PostgreSQL, use the name of an Inventory SSH key credential or an env credential for that identity. Keep secrets out of the JSON file.
+
+```sh
+rsim-collect --env lab.env --data "$data" run --edge-arp edge-arp.json
+```
+
+The collector reads this file at startup. Omit `--edge-arp` to disable Edge reads. Restart a repeating collector after changing the file. The Edge uses the enterprise schedule, route and SSH pin policy. With `--strict-pins`, provision the Edge host key before the first read.
+
+The collector checks the device, enterprise, edge and serial before issuing `diag ARP_DUMP --count 7`. Give a positive integer for `count`. A failed read or changed serial withdraws the previous rows. A missing row in a bounded read cannot establish that the neighbour is unreachable. See [VeloCloud LAN neighbours](/RSIM/rsim/assumptions/#velocloud-lan-neighbours) for the packet decisions.
+
 ## Remote collection through SSH jump hosts
 
 - [Collector and jump host requirements](/RSIM/rsim/remote-collection/)

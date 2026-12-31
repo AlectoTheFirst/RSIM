@@ -127,7 +127,7 @@ On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path 
 | [Business policy](/RSIM/rsim/assumptions/#velocloud-hub-selection) | A matching rule can send traffic directly to the internet or through a hub. |
 | [Branch-to-hub tunnels](/RSIM/rsim/browser-ui/#topology-layers) | A trace follows the available VCMP tunnels and excludes tunnels reported down. |
 | [Hub clusters](/RSIM/rsim/assumptions/#velocloud-hub-selection) | rsim selects hubs with live paths from the branch. If peer records are unavailable, the inventory HA setting applies. |
-| [LAN neighbours](/RSIM/rsim/assumptions/#velocloud-lan-neighbours) | The Rust collector can use an explicitly configured Edge CLI target to resolve IPv4 neighbours and replies. |
+| [LAN neighbours](/RSIM/rsim/assumptions/#velocloud-lan-neighbours) | The collector can resolve IPv4 neighbours and replies with [authorised Edge CLI reads](/RSIM/rsim/collection/#velocloud-lan-neighbours). |
 | [WAN handoff](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | The trace follows the WAN gateway or reports where the packet leaves the model. |
 | [Edge Access](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | The edge checks the source and service for SSH, web access, ICMP echo and SNMP. |
 
