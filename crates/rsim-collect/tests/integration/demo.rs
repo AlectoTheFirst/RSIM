@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::estate;
-use rsim_store::{Keys, Store};
+use rsim_store::{Keys, SectionStatus, Snapshot, Store};
 
 /// The committed demo folder.
 fn committed() -> PathBuf {
@@ -78,6 +78,57 @@ fn new_store(dir: &Path) -> Store {
     Store::open(dir.join("store"), keys()).unwrap()
 }
 
+/// Device health combines collection and interpretation. A section can
+/// succeed in the collector and still be unreadable by the model.
+fn check_collection(store: &Store, snap: &Snapshot, estate: &estate::Estate, named_vrfs: usize) {
+    assert!(
+        estate.unread_sections.is_empty(),
+        "{:?}",
+        estate.unread_sections
+    );
+    let mut count = 0;
+    for (device, manifest) in &snap.devices {
+        for section in &manifest.sections {
+            assert!(!section.partial(), "{device} {}", section.name);
+        }
+        if manifest.vendor != "iosxe" {
+            continue;
+        }
+        let body = |name| {
+            let section = manifest.section(name).unwrap();
+            assert_eq!(section.status, SectionStatus::Fresh, "{device} {name}");
+            String::from_utf8(store.read_blob(section.blob.as_ref().unwrap()).unwrap()).unwrap()
+        };
+        if body("acls").is_empty() {
+            let bindings = body("acl_bindings");
+            assert!(bindings.contains("access list is not set"), "{device}");
+            assert!(
+                bindings
+                    .lines()
+                    .filter(|l| l.contains("access list is "))
+                    .all(|l| l.ends_with("not set")),
+                "{device}"
+            );
+        }
+        let detail = body("vrfs");
+        if !detail.contains("Address family ipv6 unicast (") {
+            continue;
+        }
+        count += 1;
+        let name = detail.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            body("rib_ipv6_vrfs"),
+            format!("VRF: {name}\nIPv6 Routing Table - {name} - 0 entries\n"),
+            "{device}"
+        );
+        assert!(
+            body("ipv6_neighbors_vrfs").starts_with(&format!("VRF: {name}\nIPv6 Address")),
+            "{device}"
+        );
+    }
+    assert_eq!(count, named_vrfs);
+}
+
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
@@ -125,6 +176,10 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
         .await
         .unwrap();
     assert_eq!(reports.len(), demo_enterprise::CYCLES);
+    assert_eq!(
+        reports.iter().map(|r| r.changed.len()).collect::<Vec<_>>(),
+        [40, 2, 7]
+    );
     for r in &reports {
         assert!(r.snapshot.is_some(), "{r:?}");
         assert!(!r.changed.is_empty(), "{r:?}");
@@ -138,12 +193,7 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 40);
     let e = estate::build(&store, &snap).unwrap();
-    for (device, sections) in &e.unread_sections {
-        assert!(
-            !sections.contains("bundle_members"),
-            "{device}: {sections:?}"
-        );
-    }
+    check_collection(&store, &snap, &e, 6);
     for (device, cov) in &e.coverage {
         assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
@@ -649,6 +699,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 43);
     let e = estate::build(&store, &snap).unwrap();
+    check_collection(&store, &snap, &e, 16);
 
     for (device, cov) in &e.coverage {
         assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);

@@ -40,3 +40,5 @@ ospfv3_lsdb_nssa.txt	show ipv6 ospf database nssa-external
 ospfv3_lsdb_link.txt	show ipv6 ospf database link
 ospfv3_lsdb_intra_area_prefix.txt	show ipv6 ospf database prefix
 arp_vrfs.Mgmt-vrf.txt	show ip arp vrf Mgmt-vrf
+rib_ipv6_vrfs.Mgmt-vrf.txt	show ipv6 route vrf Mgmt-vrf
+ipv6_neighbors_vrfs.Mgmt-vrf.txt	show ipv6 neighbors vrf Mgmt-vrf

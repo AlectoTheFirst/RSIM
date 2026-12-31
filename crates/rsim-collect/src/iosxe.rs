@@ -109,6 +109,11 @@ pub const IPV6_NEIGHBORS: &str = "ipv6_neighbors";
 /// [`ARP_VRFS`].
 pub const IPV6_NEIGHBORS_VRFS: &str = "ipv6_neighbors_vrfs";
 
+/// The command of the IPv6 route table of a VRF.
+pub fn ipv6_route_vrf_command(vrf: &str) -> String {
+    format!("show ipv6 route vrf {vrf}")
+}
+
 /// The command of the IPv6 neighbour table of a VRF.
 pub fn ipv6_neighbors_vrf_command(vrf: &str) -> String {
     format!("show ipv6 neighbors vrf {vrf}")
@@ -480,7 +485,7 @@ impl Source for IosxeSource {
 /// The wildcard command can omit a table or stop in the middle of a VRF.
 /// Keep the per-VRF reads independent so the wildcard output remains intact.
 fn ipv6_route_plan(view: &[RawSection]) -> Plan {
-    let mut plan = vrf_plan(view, |vrf| format!("show ipv6 route vrf {vrf}"));
+    let mut plan = vrf_plan(view, ipv6_route_vrf_command);
     if let Ok(parts) = &mut plan.parts
         && let Ok(detail) = bgp::text_of(view, VRFS)
     {

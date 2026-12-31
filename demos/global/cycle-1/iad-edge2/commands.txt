@@ -41,6 +41,8 @@ ospfv3_lsdb_nssa.txt	show ipv6 ospf database nssa-external
 ospfv3_lsdb_link.txt	show ipv6 ospf database link
 ospfv3_lsdb_intra_area_prefix.txt	show ipv6 ospf database prefix
 arp_vrfs.Mgmt-intf.txt	show ip arp vrf Mgmt-intf
+rib_ipv6_vrfs.Mgmt-intf.txt	show ipv6 route vrf Mgmt-intf
+ipv6_neighbors_vrfs.Mgmt-intf.txt	show ipv6 neighbors vrf Mgmt-intf
 bgp_routes.default.10.2.102.4.received-routes.txt	show ip bgp neighbors 10.2.102.4 received-routes
 bgp_routes.default.10.2.102.4.routes.txt	show ip bgp neighbors 10.2.102.4 routes
 bgp_routes.default.10.2.102.4.advertised-routes.txt	show ip bgp neighbors 10.2.102.4 advertised-routes

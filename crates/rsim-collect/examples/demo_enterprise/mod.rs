@@ -110,13 +110,28 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
         commands.push_str(&format!("{f}\t{}\n", s.command));
         files.insert(f, text.into_bytes());
     }
-    for (vrf, text) in vrfs {
-        let f = format!("{}.{vrf}.txt", rsim_collect::iosxe::ARP_VRFS);
-        commands.push_str(&format!(
-            "{f}\t{}\n",
-            rsim_collect::iosxe::arp_vrf_command(&vrf)
-        ));
-        files.insert(f, text.into_bytes());
+    // The IOS-XE management VRF advertises both address families. It
+    // has an IPv4 address, no IPv6 routes and no IPv6 neighbours.
+    for (vrf, arp) in vrfs {
+        use rsim_collect::iosxe as xe;
+        for (section, command, text) in [
+            (xe::ARP_VRFS, xe::arp_vrf_command(&vrf), arp),
+            (
+                xe::RIB_IPV6_VRFS,
+                xe::ipv6_route_vrf_command(&vrf),
+                format!("IPv6 Routing Table - {vrf} - 0 entries\n"),
+            ),
+            (
+                xe::IPV6_NEIGHBORS_VRFS,
+                xe::ipv6_neighbors_vrf_command(&vrf),
+                "IPv6 Address                              Age Link-layer Addr State Interface\n"
+                    .into(),
+            ),
+        ] {
+            let f = format!("{section}.{vrf}.txt");
+            commands.push_str(&format!("{f}\t{command}\n"));
+            files.insert(f, text.into_bytes());
+        }
     }
     if let Some(b) = &dev.bgp {
         for n in &b.neighbors {
