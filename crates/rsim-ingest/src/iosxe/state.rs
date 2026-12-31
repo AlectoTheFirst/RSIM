@@ -112,6 +112,29 @@ pub struct VlanRow {
 /// command failed gives an error.
 pub type VrfArp = BTreeMap<String, Result<Vec<ArpRow>, String>>;
 
+/// Positive and negative evidence of IP processing, independent of
+/// whether the same reply covered both ACL directions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Processing {
+    pub ipv4: BTreeMap<(std::net::Ipv4Addr, u8), Vec<SourceSpan>>,
+    pub disabled: Option<SourceSpan>,
+    /// Connected or local route evidence by VRF and family.
+    pub connected: BTreeMap<(String, bool), SourceSpan>,
+}
+
+impl Processing {
+    /// Only a complete host address and mask can supply a dynamic
+    /// assignment. Preserve differing observations in either order.
+    pub(super) fn address(&mut self, ip: &str, len: &str, span: SourceSpan) {
+        let (Ok(ip), Ok(len)) = (ip.parse::<std::net::Ipv4Addr>(), len.parse::<u8>()) else {
+            return;
+        };
+        if len <= 32 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+            self.ipv4.entry((ip, len)).or_default().push(span);
+        }
+    }
+}
+
 /// The collected sections of a router. The interface state, the route
 /// table, ARP, the neighbours and the HSRP groups have the row types of
 /// IOS-XR, so the lowering shares the route table, the next-hop resolution,
@@ -121,6 +144,7 @@ pub struct State {
     pub l3: crate::iosxr::state::State,
     pub acls: Section<BTreeMap<String, AclList>>,
     pub acl_bindings: Section<AclBindings>,
+    pub processing: BTreeMap<String, Processing>,
     /// The VRRP groups of `show vrrp brief`.
     pub vrrp: Section<Vec<HsrpRow>>,
     /// The HSRP groups of `show standby`.
@@ -188,18 +212,38 @@ pub(crate) fn read_with_routes(
     let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
     let (bundles, bundle_coverage) =
         crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
-    let interfaces = section(sections, "interfaces", |p, _| Ok(interfaces(p, names)));
+    let mut processing = BTreeMap::<String, Processing>::new();
+    if let Some(Ok(table)) = &rib {
+        for route in &table.paths {
+            if matches!(route.protocol.as_str(), "C" | "L")
+                && !route.backup
+                && let Some(iface) = &route.interface
+            {
+                processing
+                    .entry(iface.clone())
+                    .or_default()
+                    .connected
+                    .entry((route.vrf.clone(), route.prefix.is_ipv4()))
+                    .or_insert_with(|| route.span.clone());
+            }
+        }
+    }
+    let interfaces = section(sections, "interfaces", |p, _| {
+        Ok(interfaces(p, names, &mut processing))
+    });
     let bindings = sections.get("acl_bindings").map(|(bytes, file)| {
         super::acl::bindings(
             bytes,
             file,
             names,
             interfaces.as_ref().and_then(|i| i.as_ref().ok()),
+            &mut processing,
         )
     });
     let no_filters = matches!(bindings, Some(Ok((_, true))));
     State {
         ipv6_routes,
+        processing,
         l3: crate::iosxr::state::State {
             interfaces,
             rib,
@@ -524,7 +568,11 @@ fn state_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or_default()
 }
 
-fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
+fn interfaces(
+    p: &Parsed,
+    names: &Names,
+    processing: &mut BTreeMap<String, Processing>,
+) -> BTreeMap<String, IfState> {
     let mut out = BTreeMap::new();
     for (r, span) in p.records() {
         let link = state_word(p.text(r, "LINK_STATUS"));
@@ -535,8 +583,17 @@ fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
             _ => None,
         };
         let duplex = p.text(r, "DUPLEX").trim().to_ascii_lowercase();
+        let interface = names.resolve(p.text(r, "INTERFACE"));
+        let address = p.text(r, "IP_ADDRESS");
+        if !address.is_empty() {
+            processing.entry(interface.clone()).or_default().address(
+                address,
+                p.text(r, "PREFIX_LENGTH"),
+                span.clone(),
+            );
+        }
         out.insert(
-            names.resolve(p.text(r, "INTERFACE")),
+            interface,
             IfState {
                 oper_up,
                 admin_down: link == STATE_ADMIN_DOWN,

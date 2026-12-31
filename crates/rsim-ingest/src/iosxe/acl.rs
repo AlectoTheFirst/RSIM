@@ -130,6 +130,7 @@ pub(super) fn bindings(
     file: &str,
     names: &Names,
     interfaces: Option<&BTreeMap<String, crate::iosxr::state::IfState>>,
+    processing: &mut BTreeMap<String, super::state::Processing>,
 ) -> Result<(AclBindings, bool), String> {
     let mut out = AclBindings::new();
     let mut headers = BTreeSet::new();
@@ -155,7 +156,22 @@ pub(super) fn bindings(
         };
         let words: Vec<_> = line.split_whitespace().collect();
         if words == ["Internet", "protocol", "processing", "disabled"] {
+            processing
+                .entry(interface.clone())
+                .or_default()
+                .disabled
+                .get_or_insert_with(|| SourceSpan::line(file, number(index)));
             disabled.insert(interface.clone());
+            continue;
+        }
+        if let ["Internet", "address", "is", address] = words.as_slice()
+            && let Some((ip, len)) = address.split_once('/')
+        {
+            processing.entry(interface.clone()).or_default().address(
+                ip,
+                len,
+                SourceSpan::line(file, number(index)),
+            );
             continue;
         }
         let [

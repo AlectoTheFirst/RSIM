@@ -78,14 +78,173 @@ impl NetFunction for Ingress {
             return Vec::new();
         }
         let c = ctx.enter_device(self.meta.device.clone(), self.interface.clone());
-        vec![self.meta.forward(
-            input.clone(),
+        vec![self.enter(input.clone(), c, state)]
+    }
+}
+
+impl Ingress {
+    fn enter(&self, input: PacketSet, ctx: Context, state: &FlowState) -> Branch {
+        self.meta.forward(
+            input,
             &self.next,
             ReasonCode::Passed,
             format!("enter {} on {}", self.meta.device, self.interface),
-            c,
+            ctx,
             state,
-        )]
+        )
+    }
+}
+
+/// Admission of one IP family on a routed interface. Conflicting reports
+/// admit two possible states of the same interface.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IpProcessing {
+    Enabled,
+    Observed(Vec<SourceSpan>),
+    Unsupported(Vec<SourceSpan>),
+    Disabled(Vec<SourceSpan>),
+    Conflict(Vec<SourceSpan>),
+}
+
+/// A routed ingress with per-family processing evidence. The decision
+/// uses the current header, before input QoS, ACLs and translation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IpIngress {
+    pub entry: Ingress,
+    pub ipv4: IpProcessing,
+    pub ipv6: IpProcessing,
+}
+
+impl NetFunction for IpIngress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        self.entry.id()
+    }
+    fn kind(&self) -> FunctionKind {
+        self.entry.kind()
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        self.entry.device()
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        self.entry.provenance()
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        self.entry.each_span(f);
+        for family in [&self.ipv4, &self.ipv6] {
+            if let IpProcessing::Observed(spans)
+            | IpProcessing::Unsupported(spans)
+            | IpProcessing::Disabled(spans)
+            | IpProcessing::Conflict(spans) = family
+            {
+                for span in spans {
+                    f(span);
+                }
+            }
+        }
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        self.entry.qos_reads()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        self.entry.qos_writes()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        self.entry.requires()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        self.entry.provides()
+    }
+    fn enters_device(&self) -> bool {
+        self.entry.enters_device()
+    }
+    fn ingress_interface(&self) -> Option<&InterfaceId> {
+        self.entry.ingress_interface()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        self.entry.reads()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        self.entry.successors()
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let i = &self.entry;
+        let c = ctx.enter_device(i.meta.device.clone(), i.interface.clone());
+        // A /0 tests only the family even when the address bits are unknown.
+        let v4 = input.split_prefix(
+            rsim_core::AddrField::Dst,
+            Prefix::new(IpAddr::from([0; 4]), 0),
+        );
+        let mut out = Vec::new();
+        for (family, packets, status) in [
+            ("IPv4", v4.matched, &self.ipv4),
+            ("IPv6", v4.unmatched, &self.ipv6),
+        ] {
+            if packets.is_empty() {
+                continue;
+            }
+            let spans = match status {
+                IpProcessing::Enabled => {
+                    out.push(i.enter(packets, c.clone(), state));
+                    continue;
+                }
+                IpProcessing::Observed(spans) => {
+                    out.push(i.enter(packets, c.clone(), state).with_spans(spans.clone()));
+                    continue;
+                }
+                IpProcessing::Unsupported(spans) => {
+                    out.push(
+                        i.meta
+                            .unknown(
+                                packets,
+                                ReasonCode::UnhandledStanza,
+                                format!("{family} address of {} not lowered", i.interface),
+                                &c,
+                                state,
+                            )
+                            .with_spans(spans.clone()),
+                    );
+                    continue;
+                }
+                IpProcessing::Disabled(s) | IpProcessing::Conflict(s) => s,
+            };
+            let drop = i
+                .meta
+                .drop(
+                    packets.clone(),
+                    ReasonCode::Denied,
+                    format!("{family} processing disabled on {}", i.interface),
+                    &c,
+                    state,
+                )
+                .with_spans(spans.clone());
+            if matches!(status, IpProcessing::Disabled(_)) {
+                out.push(drop);
+                continue;
+            }
+            let enter = i.enter(packets, c.clone(), state).with_spans(spans.clone());
+            for (index, label, branch) in [(0, "disabled", drop), (1, "enabled", enter)] {
+                let label = format!(
+                    "conflicting {family} reports on {}, processing {label}",
+                    i.interface
+                );
+                out.push(
+                    branch
+                        .with_assumption(label.clone())
+                        .with_alternative(Alternative {
+                            kind: AlternativeKind::Candidate,
+                            choice: i.meta.id.clone(),
+                            key: family.into(),
+                            index,
+                            count: 2,
+                            label,
+                        }),
+                );
+            }
+        }
+        out
     }
 }
 

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{InterfaceId, ObjectId, SourceSpan, VrfId};
+use rsim_functions::forwarding::IpProcessing;
 use rsim_functions::{
     DestinationNat, LinkEnd, RouteLookup, SessionCommit, SessionLookup, SourceNat, StateActions,
     VendorProfile,
@@ -180,6 +181,75 @@ fn added_interfaces(
     map
 }
 
+/// A current address is evidence of an assignment even when the running
+/// config names only the allocation method. An edit that enables that
+/// method or changes the VRF cannot borrow the previous assignment.
+fn assignment(i: &Interface, st: &State, file: SourceFile<'_>) -> Option<nxos::config::Address> {
+    let lines = i.dynamic_address?;
+    let edited = |x: Lines| file.span(x.first, x.last).file != file.first_line().file;
+    let vrf = i.vrf.as_ref().map_or(DEFAULT_VRF, |v| v.0.as_str());
+    let admin_down = st
+        .l3
+        .interfaces
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|m| m.get(&i.name))
+        .is_some_and(|s| s.admin_down);
+    if !i.addresses.is_empty()
+        || i.no_address.is_some()
+        || i.admin_up == Some(false)
+        || admin_down
+        || i.switchport == Some(true)
+        || edited(lines)
+        || i.vrf.as_ref().is_some_and(|v| edited(v.1))
+    {
+        return None;
+    }
+    let report = st.processing.get(&i.name)?;
+    if report.disabled.is_some()
+        || report.ipv4.len() != 1
+        || report.connected.keys().any(|(v, ipv4)| *ipv4 && v != vrf)
+    {
+        return None;
+    }
+    let (address, len) = report.ipv4.keys().next()?;
+    Some(nxos::config::Address {
+        prefix: format!("{address}/{len}"),
+        secondary: false,
+        lines,
+    })
+}
+
+/// Populate the device copy before deriving protocol inputs. The parsed
+/// configuration and the observation remain separate in the prepared base.
+pub(crate) fn apply_assignments(cfg: &mut Config, st: &State, file: SourceFile<'_>) -> bool {
+    let mut changed = false;
+    for i in &mut cfg.interfaces {
+        if let Some(address) = assignment(i, st, file) {
+            i.addresses.push(address);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Direct lowering can also receive the untouched parsed configuration.
+fn effective<'a>(
+    cfg: &'a Config,
+    st: &State,
+    file: SourceFile<'_>,
+) -> std::borrow::Cow<'a, Config> {
+    let mut result = std::borrow::Cow::Borrowed(cfg);
+    if cfg
+        .interfaces
+        .iter()
+        .any(|i| assignment(i, st, file).is_some())
+    {
+        apply_assignments(result.to_mut(), st, file);
+    }
+    result
+}
+
 /// The IGP candidates of each VRF of the route tables of [`lower_state`],
 /// with no other function of the lowering.
 pub fn igp_tables(
@@ -190,6 +260,8 @@ pub fn igp_tables(
     st: &State,
     ext: &External,
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let effective = effective(cfg, st, file);
+    let cfg = effective.as_ref();
     let names = super::names(cfg);
     let shared = shared_config(cfg, st);
     let mut l = L::new(device, file, profile, &shared);
@@ -321,6 +393,8 @@ pub fn lower_state(
     mut st: State,
     ext: &External,
 ) -> (Lowered, Summary) {
+    let effective = effective(cfg, &st, file);
+    let cfg = effective.as_ref();
     let names = super::names(cfg);
     let shared = shared_config(cfg, &st);
     let mut l = L::new(device, file, profile, &shared);
@@ -656,7 +730,35 @@ pub fn lower_state(
         // lookup, and the session of the reply.
         let shared_active: Vec<nxos::config::Interface> =
             active.iter().map(|p| p.i.clone()).collect();
-        let snat = l.source_nat(&shared_active, &inside, &outside, &nat_vrfs);
+        let mut snat = l.source_nat(&shared_active, &inside, &outside, &nat_vrfs);
+        // Keep the observed address with the rule that uses the interface.
+        // Another NAT list on the same device may have a different target.
+        for rule in &cfg.nat_rules {
+            use nxos::config::{NatKind, NatTarget};
+            let (NatKind::List {
+                target: NatTarget::Interface(iface),
+                ..
+            }
+            | NatKind::RouteMap {
+                target: NatTarget::Interface(iface),
+                ..
+            }) = &rule.kind
+            else {
+                continue;
+            };
+            let Some(p) = active.iter().find(|p| p.i.name == *iface) else {
+                continue;
+            };
+            let Some((IpProcessing::Observed(spans), _)) = &p.processing else {
+                continue;
+            };
+            let line = l.span(rule.lines);
+            for (_, entry) in &mut snat {
+                if entry.spans.contains(&line) {
+                    entry.spans.extend(spans.iter().cloned());
+                }
+            }
+        }
         let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
         l.add(SourceNat::with_scopes(
             meta,
@@ -828,6 +930,81 @@ fn vrf_span(l: &L, cfg: &Config, rib: Option<&crate::iosxr::state::Rib>, vrf: &s
         .map_or_else(|| l.span(Lines { first: 1, last: 1 }), |p| p.span.clone())
 }
 
+/// IP processing belongs to a routed interface, not the physical port
+/// that carries its tags. An address or enable command in a source layer
+/// describes the edit. The collected state describes the base.
+fn processing(l: &mut L, i: &Interface, st: &State) -> (IpProcessing, IpProcessing) {
+    let vrf = i.vrf.as_ref().map_or(DEFAULT_VRF, |v| v.0.as_str());
+    let report = st.processing.get(&i.name);
+    let connected = |ipv4| report.and_then(|r| r.connected.get(&(vrf.to_owned(), ipv4)));
+    let vrf_changed = i
+        .vrf
+        .as_ref()
+        .is_some_and(|v| l.span(v.1).file != l.first_line().file)
+        || report.is_some_and(|r| r.connected.keys().any(|(v, ipv4)| *ipv4 && v != vrf));
+    let observed: Vec<_> = if vrf_changed {
+        Vec::new()
+    } else {
+        report
+            .into_iter()
+            .flat_map(|r| r.ipv4.values().flatten().cloned())
+            .collect()
+    };
+    let inet = observed.first().or_else(|| connected(true));
+    let disabled = report
+        .and_then(|r| r.disabled.as_ref())
+        .filter(|_| !vrf_changed);
+    let configured = i.addresses.first().map(|a| a.lines);
+    let address = configured.or(i.no_address).unwrap_or(i.lines);
+    let source = l.span(address);
+    let edited = source.file != l.first_line().file || vrf_changed;
+    let v4 = if i.dynamic_address.is_some() && configured.is_some() && !observed.is_empty() {
+        IpProcessing::Observed(observed)
+    } else if i.dynamic_address.is_some()
+        || i.unhandled.iter().any(|u| u.starts_with("ip unnumbered "))
+    {
+        let mut spans = vec![l.span(i.dynamic_address.unwrap_or(i.lines))];
+        if !edited {
+            spans.extend(observed);
+            spans.extend(disabled.cloned());
+        }
+        IpProcessing::Unsupported(spans)
+    } else if configured.is_some() && i.no_address.is_some()
+        || !edited
+            && (disabled.is_some() && (inet.is_some() || configured.is_some())
+                || inet.is_some() && i.no_address.is_some())
+    {
+        let mut spans = vec![source];
+        if let Some(no) = i.no_address {
+            spans.push(l.span(no));
+        }
+        spans.extend(inet.cloned());
+        spans.extend(disabled.cloned());
+        spans.sort();
+        spans.dedup();
+        l.note(format!("{}: conflicting IPv4 processing evidence", i.name));
+        IpProcessing::Conflict(spans)
+    } else if configured.is_some() {
+        IpProcessing::Enabled
+    } else if let Some(observed) = inet.filter(|_| !edited) {
+        IpProcessing::Observed(vec![observed.clone()])
+    } else {
+        let mut spans = vec![source];
+        spans.extend(disabled.filter(|_| !edited).cloned());
+        IpProcessing::Disabled(spans)
+    };
+    let v6 = if i.ipv6_enable.is_some() || i.ipv6_dynamic.is_some() || !i.ipv6.is_empty() {
+        IpProcessing::Enabled
+    } else if let Some(observed) =
+        connected(false).filter(|_| l.span(i.lines).file == l.first_line().file)
+    {
+        IpProcessing::Observed(vec![observed.clone()])
+    } else {
+        IpProcessing::Disabled(vec![l.span(i.lines)])
+    };
+    (v4, v6)
+}
+
 /// The layer 3 interfaces that are lowered. A layer 3 interface has an IPv4
 /// or global IPv6 address, is not a switch port, is not shut and is not down
 /// in `show interfaces`. A line of an interface that the lowering does not
@@ -889,7 +1066,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         {
             continue;
         }
-        if i.dynamic_address.is_some() {
+        if i.dynamic_address.is_some() && i.addresses.is_empty() {
             l.note(format!(
                 "{}: address not in the config, not lowered",
                 i.name
@@ -899,15 +1076,23 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
             .ipv6
             .iter()
             .any(|a| crate::iosxr::lower::global_ipv6(&a.0).is_some());
-        if i.addresses.is_empty() && !(ipv6 && i.dynamic_address.is_none()) {
+        if i.addresses.is_empty() && !ipv6 {
             continue;
         }
         let mut lowered = port(i, admin, cfg, st);
         if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
             lowered.unhandled.push(why.clone());
         }
+        let processing = processing(l, i, st);
+        if matches!(processing.0, IpProcessing::Unsupported(_)) {
+            // An unsupported IPv4 assignment cannot block IPv6.
+            lowered
+                .unhandled
+                .retain(|u| !u.starts_with("ip unnumbered "));
+        }
         active.push(Port {
             i: lowered,
+            processing: Some(processing),
             peer: i
                 .gre_peer
                 .map(|addr| format!("configured tunnel destination {addr}")),

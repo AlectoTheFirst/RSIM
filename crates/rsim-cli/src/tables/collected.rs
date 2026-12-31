@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use arrow_array::RecordBatch;
 use rayon::prelude::*;
 use rsim_contract::table::{Selection, TableDef};
-use rsim_functions::{Egress, Ingress, PortEgress, PortIngress};
+use rsim_functions::{Egress, PortEgress, PortIngress};
 use rsim_ingest::nxos::names::{Names, vendor_types};
 
 use super::{Owned, key_text, rows_of, store_value, twin_links};
@@ -424,8 +424,8 @@ impl Ports {
         let mut interfaces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in t.functions() {
             let any: &dyn std::any::Any = f.as_ref();
-            let name = if let Some(i) = any.downcast_ref::<Ingress>() {
-                i.interface.to_string()
+            let name = if let Some(i) = f.ingress_interface() {
+                i.to_string()
             } else if let Some(e) = any.downcast_ref::<Egress>() {
                 e.interface.to_string()
             } else if let Some(p) = any.downcast_ref::<PortIngress>() {

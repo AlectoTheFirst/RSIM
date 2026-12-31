@@ -1024,6 +1024,7 @@ fn a_shut_interface_and_an_interface_with_no_address_are_not_lowered() {
         "GigabitEthernet0/0/0",
         "GigabitEthernet0/0/1.100",
         "GigabitEthernet0/0/1.200",
+        "GigabitEthernet0/0/3",
         "GigabitEthernet0/0/4",
         "GigabitEthernet0/0/5",
         "GigabitEthernet0/0/7",
@@ -1035,7 +1036,6 @@ fn a_shut_interface_and_an_interface_with_no_address_are_not_lowered() {
     for i in [
         "GigabitEthernet0/0/1",
         "GigabitEthernet0/0/2",
-        "GigabitEthernet0/0/3",
         "GigabitEthernet0/0/6",
     ] {
         assert!(!ids.contains(&format!("edge1/in/{i}")), "{i}");
@@ -1218,12 +1218,16 @@ fn config_with(from: &str, to: &str) -> String {
 }
 
 fn twin_of_config(config: &str) -> Twin {
+    twin_with_config_and_sections(config, sections())
+}
+
+fn twin_with_config_and_sections(config: &str, observed: Sections) -> Twin {
     assemble(vec![Input::Iosxe {
         name: "edge1".into(),
         config: config.as_bytes().to_vec(),
         file: "edge1/config".into(),
         collected: Collected::default(),
-        sections: sections(),
+        sections: observed,
     }])
     .builder
     .build()
@@ -1935,6 +1939,13 @@ fn two_old_form_flag_words_bound_the_match_by_each_flag() {
     ));
 }
 
+fn without_backup_address() -> Sections {
+    let source = include_str!("../fixtures/iosxe/interfaces.txt");
+    let missing = source.replace("  Internet address is 198.51.100.10/30\n", "");
+    assert_ne!(source, missing);
+    with_section("interfaces", &missing)
+}
+
 #[test]
 fn a_trailing_deny_selects_the_next_nat_list_even_if_its_target_is_unavailable() {
     let text = config_with(
@@ -1943,14 +1954,21 @@ fn a_trailing_deny_selects_the_next_nat_list_even_if_its_target_is_unavailable()
     );
     let backup = "ip nat inside source list 10 interface GigabitEthernet0/0/3 overload";
     let live = "ip nat inside source list 10 interface GigabitEthernet0/0/4 overload";
-    for (config, second) in [
+    for (config, observed, second) in [
         (
             text.replace(backup, live),
+            sections(),
             "snat translated to 198.51.100.6",
         ),
-        (text, "snat config not supported"),
+        (text.clone(), sections(), "snat translated to 198.51.100.10"),
+        (
+            text.clone(),
+            without_backup_address(),
+            "snat config not supported",
+        ),
+        (text.clone(), sections(), "snat translated to 198.51.100.10"),
     ] {
-        let t = twin_of_config(&config);
+        let t = twin_with_config_and_sections(&config, observed);
         for protocol in [PROTO_TCP, rsim_core::PROTO_UDP] {
             for (host, expected) in [
                 ("192.0.2.200", "snat translated to 203.0.113.32"),
@@ -1970,6 +1988,13 @@ fn a_trailing_deny_selects_the_next_nat_list_even_if_its_target_is_unavailable()
                 let (_, steps) = only(&a);
                 assert!(has(&steps, expected), "{protocol} {host} {steps:#?}");
                 if host == "192.0.2.211" {
+                    if second == "snat translated to 198.51.100.10" {
+                        assert!(
+                            spans_of(&a, "edge1/snat")
+                                .iter()
+                                .any(|s| s.starts_with("edge1/interfaces:61-"))
+                        );
+                    }
                     let acl = line_of(&config, "access-list 10 permit 192.0.2.211");
                     assert!(
                         spans_of(&a, "edge1/snat").contains(&format!("edge1/config:{acl}-{acl}"))
@@ -1977,6 +2002,106 @@ fn a_trailing_deny_selects_the_next_nat_list_even_if_its_target_is_unavailable()
                 }
             }
         }
+    }
+    // Verify the DHCP interface SNAT commits a session whose reverse
+    // translation restores 192.0.2.211 from 198.51.100.10.
+    let reply_cfg = text.replace(
+        "ip access-list extended WAN2-IN\n",
+        "ip access-list extended WAN2-IN\n permit tcp any host 198.51.100.10 established\n",
+    );
+    let t = linked_config(reply_cfg.as_bytes(), &sections());
+    let a = run_reply(&t, "192.0.2.211", 40000, "198.51.100.77", 443);
+    let branch = a.branches().next().unwrap();
+    assert_eq!(branch.verdict.kind(), VerdictKind::Deliver);
+    assert_eq!(
+        branch.packets.witness().unwrap().current.src_ip,
+        rsim_core::FieldValue::Known(ip("198.51.100.10"))
+    );
+    let reply = a.reply_of(0).expect("reply for DHCP interface SNAT");
+    let rbranch = reply.branches().next().unwrap();
+    let rsteps: Vec<String> = rbranch
+        .steps
+        .iter()
+        .map(|s| format!("{} {}", s.function, s.reason.detail))
+        .collect();
+    assert!(
+        has(&rsteps, "edge1/session-lookup session 0"),
+        "{rsteps:#?}"
+    );
+    assert_eq!(
+        rbranch.packets.witness().unwrap().current.dst_ip,
+        rsim_core::FieldValue::Known(ip("192.0.2.211"))
+    );
+}
+
+#[test]
+fn the_current_backup_address_is_independent_of_its_ipv6_address_and_its_assignment_method() {
+    let line = "GigabitEthernet0/0/3 is up, line protocol is up\n";
+    let lease = "  Internet address is 198.51.100.10/30\n";
+    let changed = "  Internet address is 198.51.100.14/30\n";
+    for (bindings, expected) in [
+        (String::new(), None),
+        (format!("{line}{lease}"), Some("198.51.100.10")),
+        (format!("{line}{lease}{changed}"), None),
+        (format!("{line}{changed}{lease}"), None),
+        (format!("{line}{changed}"), Some("198.51.100.14")),
+        (format!("{line}{lease}"), Some("198.51.100.10")),
+    ] {
+        let mut sections = without_backup_address();
+        sections.insert(
+            "acl_bindings".into(),
+            (bindings.into_bytes(), "edge1/acl_bindings".into()),
+        );
+        let t = twin_with(sections);
+        let port = "GigabitEthernet0/0/3";
+        let v6 = run(&t, port, "2001:db8:3::1", "2001:db8:3::2", 443);
+        assert_eq!(only(&v6).0, VerdictKind::Deliver, "{:?}", show(&v6));
+        let answer = run(
+            &t,
+            port,
+            "198.51.100.9",
+            expected.unwrap_or("198.51.100.10"),
+            443,
+        );
+        let (kind, steps) = only(&answer);
+        if expected.is_some() {
+            assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
+            assert!(spans_of(&answer, "edge1/route").contains(&"edge1/acl_bindings:2-2".into()));
+        } else {
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(
+                has(&steps, "IPv4 address of GigabitEthernet0/0/3 not lowered"),
+                "{steps:?}"
+            );
+        }
+    }
+
+    // Moving an unrelated line must preserve the observation. Changing
+    // the assignment method or moving the interface to another VRF must
+    // not reuse it.
+    for (edit, expected) in [
+        (" description DHCP backup uplink", VerdictKind::Deliver),
+        (" ip address negotiated", VerdictKind::Unknown),
+        (
+            " vrf forwarding BLUE\n ip address dhcp",
+            VerdictKind::Unknown,
+        ),
+        (" description DHCP backup uplink", VerdictKind::Deliver),
+    ] {
+        let text = if edit.contains("negotiated") || edit.contains("vrf forwarding") {
+            config_with(" ip address dhcp\n", &format!("{edit}\n"))
+        } else {
+            config_with(edit, " description backup uplink")
+        };
+        let t = replaced(&text).unwrap().builder.build().unwrap();
+        let answer = run(
+            &t,
+            "GigabitEthernet0/0/3",
+            "198.51.100.9",
+            "198.51.100.10",
+            443,
+        );
+        assert_eq!(only(&answer).0, expected, "{edit} {:?}", show(&answer));
     }
 }
 
@@ -2248,10 +2373,17 @@ fn a_certificate_and_a_key_of_the_router_change_no_forwarding() {
     assert_eq!(show(&lan(&twin_of_config(&config))), show(&lan(&twin())));
 }
 
+/// Exercise the IPv6 lookup or policy, independently of admission.
+fn enable_office_ipv6(config: &str) -> String {
+    let port = "interface GigabitEthernet0/0/5\n";
+    assert!(config.contains(port));
+    config.replacen(port, &format!("{port} ipv6 enable\n"), 1)
+}
+
 #[test]
 fn with_no_ipv6_route_table_an_ipv6_packet_is_unknown_at_the_route_lookup() {
     let reason = "route ::/0 in VRF default, vrf route table not collected";
-    let t = twin_of_config(&config_and("ipv6 unicast-routing\n"));
+    let t = twin_of_config(&enable_office_ipv6(&config_and("ipv6 unicast-routing\n")));
     let a = run(
         &t,
         "GigabitEthernet0/0/5",
@@ -2276,6 +2408,7 @@ fn a_global_ipv6_line_with_no_source_makes_each_packet_unknown_and_local_pbr_onl
         // The gate of the line `ipv6 route` of the fixture comes first.
         let config =
             config_and(&format!("{line}\n")).replace("ipv6 route ::/0 2001:db8:3::1\n", "");
+        let config = enable_office_ipv6(&config);
         let at = line_of(&config, line);
         let reason = format!("{line} not lowered");
         let t = twin_of_config(&config);
@@ -2319,6 +2452,12 @@ fn a_global_ipv6_management_line_changes_no_forwarding() {
         ))
     };
     assert_eq!(v6(&t), v6(&twin()));
+    assert_eq!(
+        v6(&twin_of_config(&enable_office_ipv6(&config))),
+        v6(&twin_of_config(&enable_office_ipv6(
+            std::str::from_utf8(CONFIG).unwrap()
+        )))
+    );
 }
 
 #[test]
@@ -2464,6 +2603,112 @@ fn ipv6_estate(routing: bool) -> Estate {
         collected: Collected::default(),
         sections: s,
     }])
+}
+
+#[test]
+fn ipv6_processing_is_local_to_the_ingress_independently_of_global_forwarding() {
+    let base = std::str::from_utf8(CONFIG).unwrap();
+    for command in ["", " ipv6 enable\n", " ipv6 address 2001:db8:5::1/64\n", ""] {
+        let config = base.replace(
+            " description office users\n",
+            &format!(" description office users\n{command}"),
+        );
+        let t = twin_of_config(&config);
+        let v4 = run_reply(&t, "192.0.2.200", 40000, "192.0.2.193", 443);
+        assert_eq!(only(&v4).0, VerdictKind::Deliver);
+        assert!(has(
+            &only_reply(&v4).1,
+            "no link on interface GigabitEthernet0/0/5"
+        ));
+        let packet = header("2001:db8:5::9", 40000, "2001:db8:3::2", 443);
+        let answer = Executor::new(&t)
+            .run(&Query::path(&t, &packet).with_ingress("edge1", "GigabitEthernet0/0/5"))
+            .unwrap();
+        let (kind, steps) = only(&answer);
+        if command.is_empty() {
+            assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+            assert!(has(&steps, "IPv6 processing disabled"), "{steps:?}");
+            assert!(answer.replies.is_empty());
+        } else {
+            assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
+            assert!(has(&steps, "2001:db8:3::2/128, address of edge1"));
+        }
+    }
+}
+
+#[test]
+fn contradictory_processing_reports_keep_both_outcomes_and_their_agreement() {
+    let report = "Gi0/0/5 is up, line protocol is up\n  Internet protocol processing disabled\n";
+    let source = "edge1/acl_bindings:2-2".to_string();
+    for observation in [None, Some(report), None] {
+        let t = observation.map_or_else(twin, |text| twin_with(with_section("acl_bindings", text)));
+        let ask = |dst| run(&t, "GigabitEthernet0/0/5", "192.0.2.200", dst, 443);
+        let answer = ask("192.0.2.193");
+        if observation.is_none() {
+            assert_eq!(only(&answer).0, VerdictKind::Deliver);
+            continue;
+        }
+        let paths = show(&answer);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(paths[0].0, VerdictKind::Drop);
+        assert_eq!(paths[1].0, VerdictKind::Deliver);
+        assert_eq!(answer.summary[0].summary.kind(), Some(VerdictKind::Unknown));
+        assert!(spans_of(&answer, "edge1/in/GigabitEthernet0/0/5").contains(&source));
+        for b in answer.branches() {
+            assert_eq!(
+                b.steps[0].alternative.as_ref().unwrap().kind,
+                rsim_core::AlternativeKind::Candidate
+            );
+        }
+        let both_drop = ask("203.0.113.190");
+        assert_eq!(both_drop.branches().count(), 2);
+        assert_eq!(both_drop.summary[0].summary.kind(), Some(VerdictKind::Drop));
+    }
+}
+
+#[test]
+fn an_ipv6_only_ingress_owns_its_connected_sources_but_accepts_no_ipv4() {
+    let t = ipv6_estate(true).builder.build().unwrap();
+    let source = "GigabitEthernet0/0/9";
+    let request = header("2001:db8:9::9", 40000, "2001:db8:9::1", 443);
+    let answer = Executor::new(&t)
+        .run(&Query::path(&t, &request).without_reply())
+        .unwrap();
+    assert_eq!(only(&answer).0, VerdictKind::Deliver, "{:?}", show(&answer));
+    assert!(has(&only(&answer).1, "edge1/in/GigabitEthernet0/0/9"));
+    let v4 = header("192.0.2.200", 40000, "192.0.2.193", 443);
+    let arena = t.arena(None);
+    let set = rsim_core::PacketSet::single(&arena, &v4)
+        .union(&rsim_core::PacketSet::single(&arena, &request));
+    let mixed = Executor::new(&t)
+        .run(
+            &Query::set(set)
+                .with_ingress("edge1", source)
+                .without_reply(),
+        )
+        .unwrap();
+    assert_eq!(mixed.branches().count(), 2, "{:?}", show(&mixed));
+    for b in mixed.branches() {
+        let ipv4 = b.packets.witness().unwrap().original.src_ip
+            == rsim_core::FieldValue::Known(ip("192.0.2.200"));
+        assert_eq!(
+            b.verdict.kind(),
+            if ipv4 {
+                VerdictKind::Drop
+            } else {
+                VerdictKind::Deliver
+            }
+        );
+        if ipv4 {
+            assert_eq!(b.steps.len(), 1);
+            assert!(
+                b.steps[0]
+                    .reason
+                    .detail
+                    .contains("IPv4 processing disabled")
+            );
+        }
+    }
 }
 
 #[test]
@@ -3025,7 +3270,10 @@ fn a_truncated_ipv6_table_cannot_prove_no_route() {
                 (text.as_bytes().to_vec(), "edge1/rib_ipv6_global".into()),
             );
         }
-        let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
+        let config = enable_office_ipv6(&config_with(
+            "ipv6 route ::/0 2001:db8:3::1\n",
+            "ipv6 unicast-routing\n",
+        ));
         let t = assemble(vec![Input::Iosxe {
             name: "edge1".into(),
             config: config.into_bytes(),
@@ -3074,7 +3322,7 @@ const BLUE_ND: &str = "VRF: BLUE\nIPv6 Address Age Link-layer Addr State Interfa
 
 fn blue_peer(arp: &str, nd: &str, linked: bool) -> Twin {
     let config = config_with_all(&[
-        (" ip policy route-map PBR-BLUE\n", ""),
+        (" ip policy route-map PBR-BLUE\n", " ipv6 enable\n"),
         ("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n"),
         (
             " description BLUE storage\n",
@@ -3497,7 +3745,10 @@ fn the_xe_ipv6_table_survives_a_missing_ipv4_section() {
     );
     assert!(s.remove("rib").is_some());
     s.remove("rib_global");
-    let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
+    let config = enable_office_ipv6(&config_with(
+        "ipv6 route ::/0 2001:db8:3::1\n",
+        "ipv6 unicast-routing\n",
+    ));
     let t = assemble(vec![Input::Iosxe {
         name: "edge1".into(),
         config: config.into_bytes(),
@@ -3632,7 +3883,10 @@ fn the_complete_default_table_keeps_its_source_when_the_other_header_is_cut() {
 
 #[test]
 fn an_unread_ipv6_path_does_not_hide_a_proven_more_specific_route() {
-    let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
+    let config = enable_office_ipv6(&config_with(
+        "ipv6 route ::/0 2001:db8:3::1\n",
+        "ipv6 unicast-routing\n",
+    ));
     let table = "IPv6 Routing Table - default - 2 entries\nS 2001:DB8::/32 [1/0]\nS 2001:DB8:ABC::/48 [1/0]\n     via Null0, directly connected\n";
     let estate = assemble(vec![Input::Iosxe {
         name: "edge1".into(),

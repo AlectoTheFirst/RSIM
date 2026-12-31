@@ -1105,6 +1105,28 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
     let e = estate_with(ipv6_sections());
     assert!(!e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
     let t = e.builder.build().expect("the twin builds");
+    let local = Header::request(ip("2001:db8:10::9"), ip("2001:db8:10::1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let inferred = Executor::new(&t)
+        .run(&Query::path(&t, &local).without_reply())
+        .unwrap();
+    let (_, steps) = only(&inferred);
+    assert!(has(&steps, "pe1/in/Bundle-Ether10"), "{steps:#?}");
+    assert!(
+        has(&steps, "pe1/route 2001:db8:10::1/128, address of pe1"),
+        "{steps:#?}"
+    );
+    let routed = Header::request(ip("2001:db8:10::9"), ip("2001:db8:ffff::1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let inferred_routed = Executor::new(&t)
+        .run(&Query::path(&t, &routed).without_reply())
+        .unwrap();
+    let (kind, steps) = only(&inferred_routed);
+    assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "pe1/in/Bundle-Ether10"), "{steps:#?}");
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
     let from = "GigabitEthernet0/0/0/3";
     let (verdict, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
     assert!(has(&steps, "route 2001:db8:100::/48"), "{steps:#?}");

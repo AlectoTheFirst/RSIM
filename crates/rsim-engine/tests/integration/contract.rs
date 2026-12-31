@@ -3622,3 +3622,54 @@ fn route_choices_and_multicast_copies_are_admitted_as_complete_groups() {
     }
     assert_eq!(arena.fault(), None);
 }
+
+#[test]
+fn ip_ingress_splits_families_and_keeps_conflicting_reports_as_candidates() {
+    use rsim_core::PROTO_TCP;
+    use rsim_functions::forwarding::{Ingress as RoutedIngress, IpIngress, IpProcessing};
+
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let span = SourceSpan::line("edge1/acl_bindings", 2);
+    let v4 = PacketSet::single(
+        &arena,
+        &Header::request(ip("192.0.2.20"), ip("192.0.2.1"), PROTO_TCP),
+    );
+    let v6 = PacketSet::single(
+        &arena,
+        &Header::request(ip("2001:db8::1"), ip("2001:db8::2"), PROTO_TCP),
+    );
+    let both = v4.union(&v6);
+    let ctx = Context::default();
+    let state = FlowState::new();
+    for (ipv4, ipv6, expected) in [
+        (
+            IpProcessing::Disabled(vec![span.clone()]),
+            IpProcessing::Enabled,
+            2,
+        ),
+        (
+            IpProcessing::Conflict(vec![span.clone()]),
+            IpProcessing::Observed(vec![span.clone()]),
+            3,
+        ),
+        (
+            IpProcessing::Unsupported(vec![span.clone()]),
+            IpProcessing::Disabled(vec![span]),
+            2,
+        ),
+    ] {
+        let f = IpIngress {
+            entry: RoutedIngress {
+                meta: Meta::new("edge1/in/Gi0/0/1", "edge1", &profile),
+                interface: InterfaceId::new("GigabitEthernet0/0/1"),
+                next: fid("edge1/vrf"),
+            },
+            ipv4,
+            ipv6,
+        };
+        let branches = f.apply(&both, &ctx, &state);
+        assert_eq!(branches.len(), expected);
+        check_contract(&f, &both, &ctx, &branches).unwrap();
+    }
+}

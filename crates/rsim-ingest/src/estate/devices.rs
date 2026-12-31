@@ -831,9 +831,12 @@ impl DevicePass<'_> {
                 }
             }
         }
-        let mut ospf_cfg = match &down {
-            Some(_) => iosxe::router_config(source(self.patches, &name, &file), doc, &cfg, table),
-            None => p.ospf.clone(),
+        let src = source(self.patches, &name, &file);
+        let assigned = iosxe::lower::apply_assignments(&mut cfg, st, src);
+        let mut ospf_cfg = if assigned || down.is_some() {
+            iosxe::router_config(src, doc, &cfg, table)
+        } else {
+            p.ospf.clone()
         };
         self.ospf(&mut out.targets, &name, &mut ospf_cfg, down.as_ref());
         let states = st

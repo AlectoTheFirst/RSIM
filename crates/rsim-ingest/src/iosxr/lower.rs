@@ -20,6 +20,8 @@ use rsim_functions::{
     RuleAction, Tag, VendorProfile, VrfSelection,
 };
 
+use rsim_functions::forwarding::{IpIngress, IpProcessing};
+
 use super::config::{Config, Interface};
 use super::profile::{
     ALL_IPV4, CONNECTED_CODE, DEFAULT_VRF, HSRP_ACTIVE, HSRP_NOT_ACTIVE, LOCAL_CODE,
@@ -43,6 +45,8 @@ const SHARED_ALL_IP: &str = "ip";
 /// functions.
 pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
+    /// Per-family IP admission when the vendor supplies this evidence.
+    pub(crate) processing: Option<(IpProcessing, IpProcessing)>,
     /// A fixed peer on a point-to-point interface needs no ARP or ND.
     pub(crate) peer: Option<String>,
     /// The span of its record in `show interfaces`.
@@ -60,6 +64,15 @@ pub(crate) struct Port {
 }
 
 impl Port {
+    /// Include the observation that supplied a dynamic address.
+    fn address_spans(&self, l: &L, lines: Lines) -> Vec<SourceSpan> {
+        let mut spans = vec![l.span(lines)];
+        if let Some((IpProcessing::Observed(rows), _)) = &self.processing {
+            spans.extend(rows.iter().cloned());
+        }
+        spans
+    }
+
     pub(crate) fn vrf(&self) -> &str {
         self.i.vrf.as_deref().unwrap_or(DEFAULT_VRF)
     }
@@ -531,6 +544,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         active.push(Port {
             i: p,
+            processing: None,
             peer: None,
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
@@ -967,14 +981,22 @@ pub(crate) fn inputs(
         let mut spans = vec![l.span(i.lines)];
         spans.extend(p.state.clone());
         let meta = l.meta(&format!("in/{}", i.name), spans);
-        l.add(Ingress {
+        let entry = Ingress {
             meta,
             interface: InterfaceId::new(&i.name),
             next: l.id(&match &i.qos_in {
                 Some(_) => format!("qos-in/{}", i.name),
                 None => after_qos.clone(),
             }),
-        });
+        };
+        match &p.processing {
+            None | Some((IpProcessing::Enabled, IpProcessing::Enabled)) => l.add(entry),
+            Some((ipv4, ipv6)) => l.add(IpIngress {
+                entry,
+                ipv4: ipv4.clone(),
+                ipv6: ipv6.clone(),
+            }),
+        }
         if let Some((policy, lines)) = &i.qos_in {
             let f = l.qos(&format!("qos-in/{}", i.name), policy, *lines, &after_qos);
             l.add(f);
@@ -2070,6 +2092,12 @@ pub(crate) fn edges(l: &mut L, device: &str, active: &[Port]) {
                 .iter()
                 .filter_map(|a| iface_addr(&a.prefix))
                 .filter(|(_, len)| *len < 32)
+                .chain(
+                    p.ipv6
+                        .iter()
+                        .filter_map(|a| global_ipv6(a))
+                        .filter(|(_, len)| *len < 128),
+                )
                 .map(|(a, len)| Prefix::new(a, len))
                 .collect();
         if !nets.is_empty() {
@@ -2077,7 +2105,7 @@ pub(crate) fn edges(l: &mut L, device: &str, active: &[Port]) {
                 device: device.into(),
                 interface: InterfaceId::new(&p.i.name),
                 networks: nets,
-                provenance: vec![l.span(p.i.lines)],
+                provenance: p.address_spans(l, p.i.lines),
             });
         }
     }
@@ -2327,7 +2355,11 @@ pub(crate) fn fib(
     for p in active.iter().filter(|p| p.vrf() == vrf) {
         let local_route = |ip, len, lines| {
             let host = Prefix::host(ip);
-            let mut spans = vec![l.span(lines)];
+            let mut spans = if ip.is_ipv4() {
+                p.address_spans(l, lines)
+            } else {
+                vec![l.span(lines)]
+            };
             spans.extend_from_slice(l.channels.spans(&p.i.name));
             // Configured XR physical addresses become local only when
             // the port is live. A selected local or connected row on the
@@ -2455,7 +2487,7 @@ fn guard(
     for p in &mine {
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
-                let span = vec![l.span(a.lines)];
+                let span = p.address_spans(l, a.lines);
                 // IOS XE can list an interface's own /32 as connected.
                 let host = Prefix::host(ip);
                 if len == 32

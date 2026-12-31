@@ -654,6 +654,7 @@ fn the_summary_of_the_router() {
             "GigabitEthernet0",
             "GigabitEthernet0/0/0",
             "GigabitEthernet0/0/1",
+            "GigabitEthernet0/0/3",
             "GigabitEthernet0/0/4",
             "GigabitEthernet0/0/5",
             "GigabitEthernet0/0/7",
@@ -1451,13 +1452,21 @@ fn pe3_untagged() -> Input {
     assert_ne!(config, PE3_CONFIG);
     let rib = PE3_RIB.replace("GigabitEthernet0/0/0/0.100", "GigabitEthernet0/0/0/0");
     let arp = PE3_ARP.replace("Gi0/0/0/0.100", "Gi0/0/0/0");
+    let mut interfaces = PE3_INTERFACES.replacen(
+        "Internet address is Unknown",
+        "Internet address is 192.0.2.4/26",
+        1,
+    );
+    let start = interfaces.find("GigabitEthernet0/0/0/0.100 is").unwrap();
+    let end = interfaces.find("GigabitEthernet0/0/0/0.200 is").unwrap();
+    interfaces.replace_range(start..end, "");
     xr(
         "pe3",
         config.as_bytes(),
         text_sections(
             "pe3",
             &[
-                ("interfaces", PE3_INTERFACES),
+                ("interfaces", &interfaces),
                 ("rib", &rib),
                 ("arp", &arp),
                 ("lldp", PE3_LLDP),
@@ -1619,11 +1628,7 @@ fn a_native_sub_interface_makes_the_untagged_frames_unknown() {
 
 #[test]
 fn a_port_with_a_layer_3_line_that_is_not_lowered_makes_the_untagged_frames_unknown() {
-    for line in [
-        " ip address dhcp\n",
-        " ip unnumbered Loopback0\n",
-        " no ip address\n ipv6 address 2001:db8::2/64\n",
-    ] {
+    for line in [" ip address dhcp\n", " ip unnumbered Loopback0\n"] {
         let t = twin_of(routers_with_config(
             " description LAN trunk\n no ip address\n",
             &format!(" description LAN trunk\n{line}"),
@@ -1642,6 +1647,78 @@ fn a_port_with_a_layer_3_line_that_is_not_lowered_makes_the_untagged_frames_unkn
             "{line}: {steps:#?}"
         );
     }
+}
+
+#[test]
+fn an_ipv6_only_parent_rejects_untagged_ipv4_and_keeps_the_tagged_child() {
+    let base = " description LAN trunk\n no ip address\n";
+    let v6 = format!("{base} ipv6 address 2001:db8::2/64\n");
+    let t = twin_of(routers_with_config(base, &v6, pe3_untagged()));
+    // .2 has the parent's physical MAC. The stale .3 ARP record uses
+    // the HSRP MAC of VLAN 100. Neither enables untagged IPv4.
+    for dst in ["192.0.2.2", "192.0.2.3"] {
+        let (kind, steps) = only(&query(
+            &t,
+            "pe3",
+            "GigabitEthernet0/0/0/0",
+            "192.0.2.20",
+            dst,
+        ));
+        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+        assert!(
+            has(&steps, "edge1/handoff/GigabitEthernet0/0/1"),
+            "{steps:#?}"
+        );
+        assert!(
+            !has(&steps, "edge1/vrf") && !has(&steps, "edge1/dnat") && !has(&steps, "edge1/route")
+        );
+        if dst == "192.0.2.2" {
+            assert!(
+                says(&steps, "IPv4 processing disabled on GigabitEthernet0/0/1"),
+                "{steps:#?}"
+            );
+        }
+    }
+    let ask = |src, dst| only(&query(&t, "edge1", "GigabitEthernet0/0/1", src, dst));
+    let local = ask("2001:db8::1", "2001:db8::2");
+    assert_eq!(local.0, VerdictKind::Deliver, "{local:#?}");
+    for dst in [
+        "192.0.2.193",
+        "192.0.2.200",
+        "203.0.113.20",
+        "203.0.113.100",
+    ] {
+        let (kind, steps) = ask("192.0.2.20", dst);
+        assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+        assert_eq!(steps.len(), 1, "{steps:#?}");
+        assert!(says(
+            &steps,
+            "IPv4 processing disabled on GigabitEthernet0/0/1"
+        ));
+    }
+    let tagged = |t: &Twin| {
+        let answer = query(
+            t,
+            "pe3",
+            "GigabitEthernet0/0/0/0.100",
+            "192.0.2.20",
+            "192.0.2.3",
+        );
+        let (kind, steps) = only(&answer);
+        assert!(has(&steps, "edge1/in/GigabitEthernet0/0/1.100"));
+        assert!(has(&steps, "edge1/acl-in/GigabitEthernet0/0/1.100"));
+        (
+            kind,
+            steps
+                .into_iter()
+                .map(|s| s.split_once(' ').unwrap().0.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        tagged(&twin_of(routers_with_config(base, &v6, pe3()))),
+        tagged(&twin_of(routers()))
+    );
 }
 
 #[test]
