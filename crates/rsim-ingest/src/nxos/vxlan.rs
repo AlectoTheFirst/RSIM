@@ -63,6 +63,8 @@ pub(super) struct Tunnel {
     pub l2: BTreeMap<u16, L2Vni>,
     /// The layer 3 VNI of each VRF.
     pub l3: BTreeMap<String, L3Vni>,
+    /// Evidence for VNIs excluded from the receiving L3 table.
+    inactive_l3: Vec<SourceSpan>,
     /// Rows grouped by tunnel address. A missing section affects all peers.
     peers: Result<BTreeMap<IpAddr, Peer>, String>,
     /// The ingress replication peers of each VNI, if the section was
@@ -388,6 +390,7 @@ pub(super) fn plan(
         );
     }
     let mut l3 = BTreeMap::new();
+    let mut inactive_l3 = Vec::new();
     for m in n.members.iter().filter(|m| m.l3) {
         let Some((vrf, (_, vrf_lines))) = cfg.vrf_vnis.iter().find(|(_, (v, _))| *v == m.vni)
         else {
@@ -405,7 +408,11 @@ pub(super) fn plan(
                 Some(r) if r.up.is_none() => {
                     return unknown(format!("state of VNI {} not known", m.vni));
                 }
-                _ => {
+                inactive => {
+                    inactive_l3.extend(vspans);
+                    if let Some(row) = inactive {
+                        inactive_l3.push(row.span.clone());
+                    }
                     l.note(format!("VNI {}: collected state not up", m.vni));
                     continue;
                 }
@@ -546,6 +553,7 @@ pub(super) fn plan(
         spans,
         l2,
         l3,
+        inactive_l3,
         peers,
         ir: st.nve_ir.clone(),
         partial_ir: st.partial_ir.clone(),
@@ -1109,6 +1117,13 @@ impl L<'_> {
         }
         let mut spans = t.spans.clone();
         spans.push(guide);
+        // Only the stage that looks up routed VNIs can reject an absent
+        // VNI or encounter an active VNI with no matching SVI.
+        let l3_spans = t.inactive_l3.iter().chain(
+            t.l3.values()
+                .filter(|v| v.svi.is_none())
+                .flat_map(|v| &v.spans),
+        );
         let plain = Some(self.id(local));
         let (first, second) = match (l2.is_empty(), l3.is_empty()) {
             (false, false) => (l2, Some(l3)),
@@ -1127,6 +1142,10 @@ impl L<'_> {
                     .map(|(v, x)| (VrfId::new(v), x.accept.clone()))
                     .collect()
             });
+        let mut l3_spans = l3_spans.cloned();
+        if second.is_none() {
+            spans.extend(&mut l3_spans);
+        }
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
@@ -1143,6 +1162,7 @@ impl L<'_> {
             },
         });
         if let Some(l3) = second {
+            spans.extend(l3_spans);
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
                 meta,

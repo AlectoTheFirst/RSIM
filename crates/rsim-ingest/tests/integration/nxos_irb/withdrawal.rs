@@ -352,6 +352,65 @@ fn outcomes(answers: &[Answer; 3], attachment: bool, advertise: bool) {
     }
 }
 
+/// VLAN 30 belongs to RED but uses a physical gateway on each leaf.
+/// Removing an anycast MAC from VLANs 10 and 20 cannot affect this path.
+#[test]
+fn losing_the_anycast_mac_leaves_a_third_svi_intact_in_both_directions() {
+    let anycast = Opts::default().anycast_line;
+    for missing in [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true],
+        [false, false],
+    ] {
+        let mut inputs = mixed_leaves(true, true);
+        for (input, remove) in inputs.iter_mut().zip(missing) {
+            let Input::Nxos { config, .. } = input else {
+                unreachable!()
+            };
+            let cfg = std::str::from_utf8(config).unwrap();
+            assert!(cfg.contains(anycast));
+            if remove {
+                *config = cfg.replace(anycast, "").into_bytes();
+            }
+        }
+        let twin = assemble(inputs).builder.build().unwrap();
+        let [v4, left, right] = requests(&twin);
+        if missing[0] {
+            assert_eq!(v4.verdict().unwrap().kind(), VerdictKind::Unknown);
+            assert!(has(&show(&v4)[0].1, "leaf1/host/Ethernet1/5 no gateway"));
+            assert!(v4.replies.is_empty());
+        } else {
+            direction(&v4, CLIENT, HOST, true, false);
+            let reply = v4.reply_of(0).unwrap();
+            if missing[1] {
+                assert_eq!(reply.verdict().unwrap().kind(), VerdictKind::Unknown);
+                assert!(has(&show(reply)[0].1, "leaf2/host/Ethernet1/5 no gateway"));
+            } else {
+                direction(reply, HOST, CLIENT, true, true);
+            }
+        }
+        for (answer, from, src, dst) in [(&left, 1, CLIENT6, HOST6), (&right, 2, HOST6, CLIENT6)] {
+            let reply = answer.reply_of(0).unwrap();
+            direction(answer, src, dst, true, false);
+            direction(reply, dst, src, true, true);
+            for (a, n) in [(answer, from), (reply, 3 - from)] {
+                let leaf = format!("leaf{n}");
+                let b = a.branches().next().unwrap();
+                let host = &b.steps[0];
+                assert_eq!(host.function.as_str(), format!("{leaf}/host/Ethernet1/6"));
+                assert!(
+                    host.reason
+                        .detail
+                        .contains(&format!("to the gateway 00:00:5e:00:53:8{n}"))
+                );
+                assert!(host.provenance.contains(&row_span(&leaf, "links", "b4", 4)));
+            }
+        }
+    }
+}
+
 #[test]
 fn type_two_and_five_withdraw_independently_in_one_tenant_and_restore() {
     use rsim_ingest::estate::{assemble_base, assemble_scenario_on};

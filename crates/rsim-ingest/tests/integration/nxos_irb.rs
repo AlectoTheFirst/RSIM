@@ -414,18 +414,20 @@ fn estate(o: &Opts) -> Estate {
 }
 
 fn pair(left: &Opts, right: &Opts) -> Estate {
-    assemble(
-        [(1, left), (2, right)]
-            .into_iter()
-            .map(|(n, o)| Input::Nxos {
-                name: format!("leaf{n}"),
-                config: config(n, o).into_bytes(),
-                file: format!("leaf{n}/config"),
-                collected: collected(n, o),
-                sections: sections(n, o),
-            })
-            .collect(),
-    )
+    assemble(leaves(left, right))
+}
+
+fn leaves(left: &Opts, right: &Opts) -> Vec<Input> {
+    [(1, left), (2, right)]
+        .into_iter()
+        .map(|(n, o)| Input::Nxos {
+            name: format!("leaf{n}"),
+            config: config(n, o).into_bytes(),
+            file: format!("leaf{n}/config"),
+            collected: collected(n, o),
+            sections: sections(n, o),
+        })
+        .collect()
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -676,6 +678,103 @@ fn a_layer_3_vni_with_no_svi_is_unknown_at_the_far_end() {
     );
 }
 
+/// Leaf1 still has the /32 and the router MAC of leaf2. At leaf2,
+/// absence of a local SVI does not establish operational VNI state.
+#[test]
+fn absent_l3_svi_distinguishes_a_down_vni_from_conflicting_or_missing_state() {
+    use VerdictKind::{Deliver, Drop, Unknown};
+    for (svi, state, expected) in [
+        (true, Some("Up"), Deliver),
+        (false, Some("Up"), Unknown),
+        (false, None, Unknown),
+        (false, Some("Down"), Drop),
+        (true, Some("Down"), Drop),
+        (true, Some("Up"), Deliver),
+    ] {
+        let mut inputs = leaves(
+            &Opts::default(),
+            &Opts {
+                l3_svi: svi,
+                ..Opts::default()
+            },
+        );
+        let Input::Nxos {
+            collected,
+            sections,
+            ..
+        } = &mut inputs[1]
+        else {
+            unreachable!()
+        };
+        if !svi {
+            collected
+                .links
+                .retain(|l| l.interface.as_ref() != "Vlan3001");
+            let raw = &mut sections.get_mut("interfaces").unwrap().0;
+            let mut table: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let rows = table["TABLE_interface"]["ROW_interface"]
+                .as_array_mut()
+                .unwrap();
+            let count = rows.len();
+            rows.retain(|row| row["interface"] != "Vlan3001");
+            assert_eq!(rows.len(), count - 1);
+            *raw = serde_json::to_vec(&table).unwrap();
+        }
+        if let Some(state) = state {
+            let raw = &mut sections.get_mut("nve_vnis").unwrap().0;
+            let mut table: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let row = &mut table["TABLE_nve_vni"]["ROW_nve_vni"][2];
+            assert_eq!(row["vni"], "50001");
+            row["vni-state"] = state.into();
+            *raw = serde_json::to_vec(&table).unwrap();
+        } else {
+            sections.remove("nve_vnis").unwrap();
+        }
+        let twin = assemble(inputs).builder.build().unwrap();
+        let a = run(&twin);
+        assert_eq!(a.branch_count(), 1, "{:?}", show(&a));
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            expected,
+            "svi={svi} state={state:?} {:?}",
+            show(&a)
+        );
+        assert!(has(&show(&a)[0].1, "leaf1/vxlan/encap-l3 VXLAN VNI 50001"));
+        if expected == Deliver {
+            let reply = a.reply_of(0).unwrap();
+            assert_eq!(reply.branch_count(), 1);
+            assert_eq!(reply.verdict().unwrap().kind(), Deliver);
+            continue;
+        }
+        assert!(a.replies.is_empty());
+        let last = b.steps.last().unwrap();
+        assert_eq!(
+            last.function.as_str(),
+            if state == Some("Up") {
+                "leaf2/vxlan-decap-l3"
+            } else {
+                "leaf2/vxlan-decap"
+            }
+        );
+        if state.is_some() {
+            assert!(
+                last.provenance
+                    .contains(&SourceSpan::row("leaf2/nve_vnis", 3))
+            );
+        }
+        match state {
+            Some("Down") => assert_eq!(last.reason.code, rsim_core::ReasonCode::NoSegment),
+            Some("Up") => assert!(
+                last.reason
+                    .detail
+                    .contains("VNI 50001: no active SVI in VRF RED")
+            ),
+            _ => assert!(last.reason.detail.contains("no NVE VNI section")),
+        }
+    }
+}
+
 #[test]
 fn a_peer_router_mac_that_is_not_the_far_router_mac_drops_at_the_far_end() {
     let o = Opts {
@@ -914,13 +1013,18 @@ fn anycast_mac_loss_follows_the_sending_leaf_on_the_request_and_the_reply() {
                 );
             }
             // An explicit L3 ingress starts after the host's MAC lookup.
-            let q = Query::path(&t, &h)
-                .with_ingress(format!("leaf{}", source.0), source.2)
-                .without_reply();
-            let paths = show(&exec.run(&q).unwrap());
+            let q = Query::path(&t, &h).with_ingress(format!("leaf{}", source.0), source.2);
+            let injected = exec.run(&q).unwrap();
+            let paths = show(&injected);
             assert_eq!(paths.len(), 1, "{paths:#?}");
             assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
             assert!(has(&paths[0].1, &format!("leaf{}/vxlan-decap-l3", dest.0)));
+            check(
+                injected.reply_of(0).unwrap(),
+                dest.0,
+                source.0,
+                last.anycast_line.is_empty(),
+            );
         }
     }
 }
