@@ -68,7 +68,7 @@ fn doc<'a>(b: &mut Build, name: &str, answer: Answer<'a>) -> Option<(Document, &
     match read_json(bytes) {
         Ok(d) => Some((d, file)),
         Err(e) => {
-            b.unread.push(format!("{name} not JSON: {e}"));
+            b.unread.push((None, format!("{name} not JSON: {e}")));
             None
         }
     }
@@ -326,8 +326,9 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
 fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d Stanza)> {
     let mut out = Vec::new();
     for v in d.root.children() {
+        let vrf = vrf_name(Some(&v.key));
         if let Some(e) = scalar(v, "failed") {
-            b.unread.push(format!("{name} VRF {} failed: {e}", v.key));
+            b.missed(&vrf, format!("{name} VRF {} failed: {e}", v.key));
             continue;
         }
         match v.get("answer") {
@@ -348,17 +349,17 @@ fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d 
                 let body = if let Some(named) = answer.get(&v.key).filter(|s| payload(s)) {
                     named
                 } else if !payload(answer) && answer.children().iter().any(payload) {
-                    b.unread
-                        .push(format!("{name} VRF {} returned a different VRF", v.key));
+                    b.missed(
+                        &vrf,
+                        format!("{name} VRF {} returned a different VRF", v.key),
+                    );
                     continue;
                 } else {
                     answer
                 };
-                out.push((vrf_name(Some(&v.key)), body));
+                out.push((vrf, body));
             }
-            _ => b
-                .unread
-                .push(format!("{name} VRF {} answer not JSON", v.key)),
+            _ => b.missed(&vrf, format!("{name} VRF {} answer not JSON", v.key)),
         }
     }
     out
@@ -591,6 +592,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     let mut b = Build::default();
     if let Some((d, _)) = doc(&mut b, v.process, a(v.process)) {
         for (vrf, ans) in frr_answers(&mut b, version, v.process, &d) {
+            b.answers.entry(vrf.clone()).or_default().insert(v.process);
             let db = b.db(version, &vrf, "");
             db.router_id = scalar(ans, "routerId").and_then(|r| r.parse().ok());
             if let Some(areas) = ans.get("areas") {
@@ -613,6 +615,10 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     }
     if let Some((d, file)) = doc(&mut b, v.interfaces, a(v.interfaces)) {
         for (vrf, ans) in frr_answers(&mut b, version, v.interfaces, &d) {
+            b.answers
+                .entry(vrf.clone())
+                .or_default()
+                .insert(v.interfaces);
             let ifaces = ans.get("interfaces").unwrap_or(ans);
             for row in ifaces.children() {
                 let Some(area) = first(row, &["area", "areaId"]) else {
@@ -683,6 +689,10 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     let mut observation = Build::default();
     if let Some((d, file)) = doc(&mut observation, v.neighbors, a(v.neighbors)) {
         for (vrf, ans) in frr_answers(&mut observation, version, v.neighbors, &d) {
+            b.answers
+                .entry(vrf.clone())
+                .or_default()
+                .insert(v.neighbors);
             let Some(list) = ans.get("neighbors") else {
                 continue;
             };
@@ -726,6 +736,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
             continue;
         };
         for (vrf, ans) in frr_answers(&mut b, version, name, &d) {
+            b.answers.entry(vrf.clone()).or_default().insert(*name);
             let mut raws = Vec::new();
             frr_walk(ans, version, &vrf, None, None, file, &mut raws);
             for r in &raws {

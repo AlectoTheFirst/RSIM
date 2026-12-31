@@ -936,6 +936,14 @@ async fn xr_separates_reused_process_ids_in_named_and_default_command_replies() 
                 Some(40)
             };
             assert_eq!(ext.map(|r| r.known_metric()), metric.map(Some));
+            let routes = reader::routes::OspfRoutes::of(Some(&observed), scope, Platform::Iosxr);
+            let costs: Vec<_> = routes
+                .metrics()
+                .into_iter()
+                .filter(|(prefix, _)| *prefix == "2001:db8:98::/64".parse().unwrap())
+                .map(|(_, m)| m.unwrap())
+                .collect();
+            assert_eq!(costs, metric.into_iter().collect::<Vec<_>>(), "{scope}");
             if let Some(route) = ext {
                 assert_eq!(route.next_hops[0].gateway.to_string(), "fe80::2");
             }

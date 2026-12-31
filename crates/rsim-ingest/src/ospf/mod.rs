@@ -126,6 +126,9 @@ pub struct DeviceInputs {
     pub databases: Vec<Database>,
     pub(crate) neighbor_tables: BTreeSet<(String, Version, String)>,
     pub outcomes: BTreeMap<Version, SectionOutcome>,
+    // A partial version can still contain complete per-VRF reads. Bind
+    // this evidence to the summary that was produced from the same read.
+    complete_vrfs: BTreeMap<Version, (SectionOutcome, BTreeSet<String>)>,
 }
 
 impl std::ops::Deref for DeviceOspf {
@@ -161,6 +164,7 @@ impl DeviceOspf {
                 .collect(),
             databases,
             outcomes: BTreeMap::from([(V2.version, complete()), (V3.version, complete())]),
+            complete_vrfs: BTreeMap::new(),
         };
         DeviceOspf::new(inputs)
     }
@@ -176,6 +180,19 @@ impl DeviceOspf {
     /// clones of a value share its cache and hold its databases.
     pub(crate) fn same(&self, other: &DeviceOspf) -> bool {
         self.routes.shared(&other.routes) || self == other
+    }
+
+    /// Whether this VRF supplied the full set of database answers.
+    pub(crate) fn complete(&self, version: Version, vrf: &str) -> bool {
+        let Some(summary) = self.outcomes.get(&version) else {
+            return false;
+        };
+        if let Some((read, vrfs)) = self.complete_vrfs.get(&version)
+            && read == summary
+        {
+            return vrfs.contains(vrf);
+        }
+        matches!(summary.outcome, Outcome::Complete | Outcome::CompleteEmpty)
     }
 
     /// The databases of a version in a VRF.
@@ -198,7 +215,11 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
             "iosxr" => text::cisco(&v, &a, None),
             _ => Build::default(),
         };
+        let complete = b.complete_vrfs(&v);
         let o = outcome(&v, &a, &mut b);
+        if !b.answers.is_empty() {
+            out.complete_vrfs.insert(v.version, (o.clone(), complete));
+        }
         out.neighbor_tables.extend(b.neighbor_tables);
         out.outcomes.insert(v.version, o);
         out.databases.extend(b.dbs.into_values());
@@ -262,12 +283,49 @@ fn short(h: &Hash) -> String {
 pub(crate) struct Build {
     neighbor_tables: BTreeSet<(String, Version, String)>,
     pub dbs: BTreeMap<(String, String), Database>,
-    pub unread: Vec<String>,
+    // Only transports that identify each answer by VRF populate this map.
+    answers: BTreeMap<String, BTreeSet<&'static str>>,
+    unread: Vec<(Option<String>, String)>,
     pub vrf_unread: Vec<String>,
     pub lsas: usize,
 }
 
 impl Build {
+    fn missed(&mut self, vrf: &str, detail: String) {
+        self.unread.push((Some(vrf.to_string()), detail));
+    }
+
+    fn complete_vrfs(&mut self, v: &VersionSections) -> BTreeSet<String> {
+        let mut complete = BTreeSet::new();
+        if !self.vrf_unread.is_empty() || self.unread.iter().any(|(vrf, _)| vrf.is_none()) {
+            return complete;
+        }
+        // A missing envelope is different from an explicit empty answer.
+        for (vrf, answers) in &self.answers {
+            if self
+                .unread
+                .iter()
+                .any(|(scope, _)| scope.as_ref() == Some(vrf))
+            {
+                continue;
+            }
+            let missing: Vec<_> = v
+                .lsdb
+                .iter()
+                .filter_map(|(name, _)| (!answers.contains(name)).then_some(*name))
+                .collect();
+            if missing.is_empty() {
+                complete.insert(vrf.clone());
+            } else {
+                self.unread.push((
+                    Some(vrf.clone()),
+                    format!("VRF {vrf} missing {}", missing.join(", ")),
+                ));
+            }
+        }
+        complete
+    }
+
     pub fn db(&mut self, version: Version, vrf: &str, process: &str) -> &mut Database {
         self.dbs
             .entry((vrf.to_string(), process.to_string()))
@@ -306,9 +364,10 @@ impl Build {
                     db.insert(lsa);
                 }
             }
-            Err(e) => self
-                .unread
-                .push(format!("{} at {}: {e}", lsa_type.name(version), raw.span)),
+            Err(e) => self.missed(
+                &raw.vrf,
+                format!("{} at {}: {e}", lsa_type.name(version), raw.span),
+            ),
         }
     }
 }
@@ -372,7 +431,14 @@ fn outcome<'a>(
         notes.push(format!("not on the device: {}", absent.join(", ")));
     }
     if !b.unread.is_empty() {
-        notes.push(format!("not read: {}", b.unread.join(", ")));
+        notes.push(format!(
+            "not read: {}",
+            b.unread
+                .iter()
+                .map(|(_, detail)| detail.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     let lost = !notes.is_empty();
     if !b.vrf_unread.is_empty() {

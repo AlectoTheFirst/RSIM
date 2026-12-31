@@ -485,6 +485,7 @@ pub(crate) fn cisco<'a>(
             continue;
         }
         let mut start = 0;
+        let mut seen = std::collections::BTreeSet::new();
         let mut previous = None;
         for (index, line) in bytes.split_inclusive(|c| *c == b'\n').enumerate() {
             if let Some(header) = line.strip_prefix(MARKER)
@@ -498,8 +499,15 @@ pub(crate) fn cisco<'a>(
                 }
                 let vrf = vrf.trim_end();
                 if let Some(failed) = vrf.strip_suffix(" failed") {
-                    out.unread
-                        .push(format!("{name} VRF {failed} failed at line {}", index + 1));
+                    out.missed(
+                        failed,
+                        format!("{name} VRF {failed} failed at line {}", index + 1),
+                    );
+                } else if !seen.insert(vrf) {
+                    out.missed(
+                        vrf,
+                        format!("{name} VRF {vrf} repeated at line {}", index + 1),
+                    );
                 } else {
                     previous = Some((vrf, start + line.len(), index as u32 + 1));
                 }
@@ -514,6 +522,8 @@ pub(crate) fn cisco<'a>(
         }
     }
     for (scope, sections) in groups {
+        out.answers
+            .insert(scope.to_string(), sections.keys().copied().collect());
         let mut group = cisco_scope(
             v,
             &|name| {
@@ -528,10 +538,10 @@ pub(crate) fn cisco<'a>(
         let before = group.dbs.len();
         group.dbs.retain(|(vrf, _), _| vrf == scope);
         if before != group.dbs.len() {
-            out.unread.push(format!(
-                "{} VRF {scope} reported a different VRF",
-                v.process
-            ));
+            out.missed(
+                scope,
+                format!("{} VRF {scope} reported a different VRF", v.process),
+            );
         }
         out.neighbor_tables.extend(
             group
@@ -540,7 +550,9 @@ pub(crate) fn cisco<'a>(
                 .filter(|(vrf, _, _)| vrf == scope),
         );
         out.dbs.extend(group.dbs);
-        out.unread.extend(group.unread);
+        for (_, detail) in group.unread {
+            out.missed(scope, detail);
+        }
         out.lsas += group.lsas;
     }
     out

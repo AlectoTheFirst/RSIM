@@ -1720,6 +1720,19 @@ fn a_mismatched_frr_envelope_cannot_supply_another_vrfs_external() {
     let mut inputs = sections("vyos");
     let section = "ospf_lsdb_external";
     let raw: serde_json::Value = serde_json::from_slice(&fixture("vyos", section)).unwrap();
+    // Make RED's other database reads explicitly empty. Omitting a
+    // requested VRF from an answer cannot prove its table was empty.
+    for &(name, _) in V2.lsdb {
+        if name != section {
+            let mut answer: serde_json::Value =
+                serde_json::from_slice(&fixture("vyos", name)).unwrap();
+            answer["RED"] = serde_json::json!({"answer": {}});
+            inputs.insert(
+                name.into(),
+                Collected::Fresh(answer.to_string().into_bytes(), format!("r1/{name}")),
+            );
+        }
+    }
     for vrf in ["RED", "BLUE", "RED"] {
         let mut v = raw.clone();
         let mut answer = serde_json::Value::Object(Default::default());

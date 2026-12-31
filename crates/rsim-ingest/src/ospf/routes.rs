@@ -15,7 +15,6 @@ use rsim_routing::ospf::{
 use rsim_routing::{Candidate, Platform};
 
 use super::DeviceOspf;
-use crate::bgp::Outcome;
 
 /// The OSPF calculations of one VRF, for each version: the calculations, or
 /// the reason that the version is not computed. The clones of a value share
@@ -99,23 +98,21 @@ fn plan<'a>(ospf: Option<&'a DeviceOspf>, vrf: &str) -> Plan<'a> {
         .map(|v| {
             let r = match ospf {
                 None => Err(format!("{} not collected", v.name())),
-                Some(o) => match o.outcomes.get(&v).map(|s| s.outcome) {
-                    Some(Outcome::Complete | Outcome::CompleteEmpty) => {
-                        let dbs: Vec<_> = o.of(v, vrf).collect();
-                        if dbs.is_empty() {
-                            Err("no OSPF database of the VRF".to_string())
-                        } else {
-                            dbs.into_iter()
-                                .map(|db| {
-                                    db.router_id
-                                        .map(|id| (db, id))
-                                        .ok_or_else(|| format!("{} router ID not known", v.name()))
-                                })
-                                .collect()
-                        }
+                Some(o) if o.complete(v, vrf) => {
+                    let dbs: Vec<_> = o.of(v, vrf).collect();
+                    if dbs.is_empty() {
+                        Err("no OSPF database of the VRF".to_string())
+                    } else {
+                        dbs.into_iter()
+                            .map(|db| {
+                                db.router_id
+                                    .map(|id| (db, id))
+                                    .ok_or_else(|| format!("{} router ID not known", v.name()))
+                            })
+                            .collect()
                     }
-                    _ => Err(format!("{} database not read in full", v.name())),
-                },
+                }
+                Some(_) => Err(format!("{} database not read in full", v.name())),
             };
             (v, r)
         })

@@ -4078,8 +4078,7 @@ fn assemble_pass<'a>(
         };
         ospf_inputs::link_locals(input, o);
         for d in &o.databases {
-            if o.outcomes.get(&d.version).map(|x| x.outcome) != Some(crate::bgp::Outcome::Complete)
-            {
+            if !o.complete(d.version, &d.vrf) {
                 continue;
             }
             let c = input
@@ -8905,25 +8904,17 @@ fn ospf_guard(
 /// database of that VRF and version and no other built database takes it,
 /// else an empty database.
 /// Then each collected database that no built database takes, against an
-/// empty database. A version whose collected sections are not read in full
-/// is not compared.
+/// empty database. Compare only VRFs read in full for this version.
 fn compare_ospf(
     built: &[rsim_routing::ospf::Database],
     collected: &crate::ospf::DeviceOspf,
     mut observe: impl FnMut(&rsim_routing::ospf::Database, &rsim_guard::ospf::LsaRow),
 ) -> Vec<rsim_guard::ospf::LsaRow> {
-    use crate::bgp::Outcome;
     use rsim_routing::ospf::Database;
-    let complete = |v: rsim_routing::ospf::Version| {
-        matches!(
-            collected.outcomes.get(&v).map(|o| o.outcome),
-            Some(Outcome::Complete | Outcome::CompleteEmpty)
-        )
-    };
     let mut rows = Vec::new();
     let mut taken: BTreeSet<usize> = BTreeSet::new();
     for b in built {
-        if !complete(b.version) {
+        if !collected.complete(b.version, &b.vrf) {
             continue;
         }
         let same: Vec<usize> = collected
@@ -8964,7 +8955,7 @@ fn compare_ospf(
         }
     }
     for (i, c) in collected.databases.iter().enumerate() {
-        if taken.contains(&i) || !complete(c.version) {
+        if taken.contains(&i) || !collected.complete(c.version, &c.vrf) {
             continue;
         }
         let empty = Database::new(c.version, &c.vrf, &c.process);
@@ -10202,6 +10193,165 @@ mod layer_tests {
             span: SourceSpan::line("r1/ospf", 1),
         });
         db
+    }
+
+    #[test]
+    fn separately_read_ospfv3_databases_keep_the_other_vrfs_guard_and_cost() {
+        use crate::bgp::{Collected, Outcome};
+        use crate::ospf::{V3, read, routes::OspfRoutes};
+        use rsim_guard::ospf::Category;
+        use rsim_routing::Platform;
+        use rsim_routing::ospf::{Body, Database, Lsa, LsaType, Version};
+
+        // An external cost of 20 plus internal cost 20 gives 40. Only RED
+        // changes its external cost to 21. Either VRF can fail independently.
+        let prefix = "2001:db8:98::/64".parse().unwrap();
+        for (vendor, ext, process, platform) in [
+            ("iosxr", "txt", "1", Platform::Iosxr),
+            ("vyos", "json", "", Platform::FrrTraditional),
+        ] {
+            let built = ["default", "RED"].map(|vrf| {
+                let mut db = Database::new(Version::V3, vrf, process);
+                db.insert(Lsa {
+                    lsa_type: LsaType::External,
+                    area: None,
+                    lsid: "0.0.0.1".parse().unwrap(),
+                    adv_router: "198.51.100.3".parse().unwrap(),
+                    seq: Some(0x8000_0001),
+                    checksum: None,
+                    generated: true,
+                    virtual_link_endpoint: false,
+                    age: Some(0),
+                    body: Body::External {
+                        prefix,
+                        metric: 20,
+                        metric_type: Some(1),
+                        forwarding: None,
+                        tag: Some(42),
+                        p_bit: false,
+                    },
+                    span: SourceSpan::line(format!("built/{vrf}"), 7),
+                });
+                db
+            });
+            for (missing, denied) in [
+                (None, false),
+                (Some("RED"), true),
+                (Some("default"), true),
+                (Some("RED"), false),
+                (Some("default"), false),
+                (None, false),
+            ] {
+                let mut sections = crate::ospf::OspfSections::new();
+                for name in V3.names() {
+                    let raw = std::fs::read_to_string(format!(
+                        "{}/tests/fixtures/ospf/{vendor}/{name}.{ext}",
+                        env!("CARGO_MANIFEST_DIR")
+                    ))
+                    .unwrap();
+                    let external = name == "ospfv3_lsdb_external";
+                    let mut text = String::new();
+                    let mut json = serde_json::json!({});
+                    for vrf in ["default", "RED"] {
+                        if external && missing == Some(vrf) {
+                            if denied {
+                                text.push_str(&format!("OSPF VRF: {vrf} failed\n"));
+                                json[vrf] = serde_json::json!({"failed":"denied"});
+                            }
+                            continue;
+                        }
+                        let metric = if vrf == "RED" { 21 } else { 20 };
+                        if vendor == "iosxr" {
+                            let answer = if external {
+                                raw.replace(
+                                    "Metric: 20",
+                                    &format!("Metric: {metric}\n  External Route Tag: 42"),
+                                )
+                            } else {
+                                raw.clone()
+                            };
+                            text.push_str(&format!("OSPF VRF: {vrf}\n{answer}\n"));
+                        } else {
+                            let mut answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                            if external {
+                                let lsa = &mut answer["asScopedLinkStateDb"][0]["lsa"][0];
+                                lsa["metric"] = metric.into();
+                                lsa["bits"] = "--T".into();
+                                lsa["externalRouteTag"] = 42.into();
+                            }
+                            json[vrf] = serde_json::json!({"answer":answer});
+                        }
+                    }
+                    let data = if vendor == "iosxr" {
+                        text
+                    } else {
+                        json.to_string()
+                    };
+                    sections.insert(
+                        name.into(),
+                        Collected::Fresh(data.into_bytes(), format!("router/{name}")),
+                    );
+                }
+                let observed = read(vendor, &sections);
+                let summary = &observed.outcomes[&Version::V3];
+                if let Some(vrf) = missing {
+                    assert_eq!(summary.outcome, Outcome::Partial);
+                    assert!(
+                        summary
+                            .detail
+                            .as_ref()
+                            .unwrap()
+                            .contains(&format!("VRF {vrf}"))
+                    );
+                } else {
+                    assert_eq!(summary.outcome, Outcome::Complete, "{vendor} {summary:?}");
+                }
+                // No command was sent in BLUE. Its absence cannot establish
+                // a difference against a hypothetical database in BLUE.
+                let mut blue = built[0].clone();
+                blue.vrf = "BLUE".into();
+                let rows = ospf_guard(&[built[0].clone(), built[1].clone(), blue], &observed);
+                assert!(rows.iter().all(|row| row.vrf != "BLUE"));
+                for (vrf, cost, category) in [
+                    ("default", 40, Category::Match),
+                    ("RED", 41, Category::Differ),
+                ] {
+                    let routes = OspfRoutes::of(Some(&observed), vrf, platform);
+                    let actual: Vec<_> = routes
+                        .metrics()
+                        .into_iter()
+                        .filter(|(p, _)| *p == prefix)
+                        .map(|(_, m)| m.unwrap())
+                        .collect();
+                    let specific: Vec<_> = rows.iter().filter(|r| r.vrf == vrf).collect();
+                    if missing == Some(vrf) {
+                        assert!(specific.is_empty());
+                        assert!(actual.is_empty());
+                        continue;
+                    }
+                    assert_eq!(actual, [cost], "{vendor} {vrf} {missing:?}");
+                    let external: Vec<_> = specific
+                        .into_iter()
+                        .filter(|r| r.lsa_type == LsaType::External)
+                        .collect();
+                    assert_eq!(external.len(), 1);
+                    let row = external[0];
+                    assert_eq!(row.category, category, "{vendor} {vrf} {row:?}");
+                    if vrf == "RED" {
+                        assert_eq!(row.fields, ["metric"]);
+                    }
+                    assert_eq!(
+                        row.built_spans,
+                        [SourceSpan::line(format!("built/{vrf}"), 7)]
+                    );
+                    assert_eq!(row.collected_spans.len(), 1);
+                    assert_eq!(
+                        row.collected_spans[0].file.as_ref(),
+                        "router/ospfv3_lsdb_external"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
