@@ -81,10 +81,14 @@ pub(super) fn owner_tables(ports: &[PortOwners<'_>]) -> Vec<SharedHosts> {
         }
         let mut domain = TriePrefixTable::new();
         for (prefix, macs) in owners {
+            let shared = macs.len() > 1;
             let mut list = Vec::with_capacity(macs.len());
             for (mac, claim) in macs {
                 let spans = claim.proof(ports, None);
                 for &(i, _) in &claim.ports {
+                    if shared {
+                        tables[i].sources.insert(prefix, mac);
+                    }
                     if ports[i].spans.len() > 1 {
                         let own = claim.proof(ports, Some(i));
                         if own != spans {

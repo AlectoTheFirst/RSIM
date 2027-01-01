@@ -498,6 +498,53 @@ async fn nxos_reads_the_global_table_when_the_switch_refuses_the_form_of_all_vrf
 }
 
 #[tokio::test(start_paused = true)]
+async fn fresh_peer_details_reach_the_snapshot_loader_on_nxos_and_vyos() {
+    use rsim_ingest::{bgp_neighbors, estate};
+    for (vendor, summary, detail, row) in [
+        (
+            Vendor::Nxos,
+            rsim_collect::nxos::BGP_SESSIONS_COMMAND,
+            "show bgp vrf all neighbors | json",
+            r#"{"TABLE_neighbor":{"ROW_neighbor":[{"vrf":"default","neighbor":"192.0.2.2","remote-id":"198.51.100.20"}]}}"#,
+        ),
+        (
+            Vendor::Vyos,
+            rsim_collect::vyos::BGP_SESSIONS_COMMAND,
+            r#"PATH=/usr/sbin:/sbin:/usr/bin:/bin vtysh -c "show ip bgp vrf all neighbors json""#,
+            r#"{"default":{"192.0.2.2":{"remoteRouterId":"198.51.100.20"}}}"#,
+        ),
+    ] {
+        let mut e = env(vendor, CaptureBgp::All);
+        let platform = if vendor == Vendor::Nxos {
+            "nxos"
+        } else {
+            "vyos"
+        };
+        e.t.reply(summary, &fixture(&format!("{platform}/bgp_sessions.json")));
+        e.t.reply(detail, row);
+        e.c.run_cycle().await.unwrap();
+        assert!(e.t.sent(detail), "{platform}");
+        let store = e.c.store();
+        let snapshot = store.latest().unwrap().unwrap();
+        assert_eq!(
+            snapshot.devices["r1"]
+                .section(bgp::NEIGHBORS)
+                .unwrap()
+                .status,
+            SectionStatus::Fresh
+        );
+        let inputs = estate::session_inputs(store, &snapshot).unwrap();
+        let ids = bgp_neighbors::router_ids(platform, &inputs["r1"]);
+        let key = ("default".to_string(), "192.0.2.2".parse().unwrap());
+        assert_eq!(
+            ids.get(&key).map(ToString::to_string).as_deref(),
+            Some("198.51.100.20"),
+            "{platform}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn nxos_with_all_reads_the_tables_of_each_neighbour_in_the_family_of_its_address() {
     let dir = tempfile::tempdir().unwrap();
     let t = transport(&base(Vendor::Nxos));

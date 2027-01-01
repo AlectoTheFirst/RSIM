@@ -36,6 +36,28 @@ type Suspended = BTreeMap<Option<Arc<HeaderScope>>, Arc<FlowState>>;
 type Writers = BTreeMap<HeaderField, Slot>;
 type Pools = BTreeMap<(HeaderField, Option<Slot>), Pool>;
 
+/// The tracking phase of one binding in the direction in which it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionPhase {
+    /// The profile only needs tuple matching.
+    #[default]
+    Tuple,
+    UdpUnreplied,
+    SynSent,
+    SynSentReply,
+    SimultaneousOpen,
+    SynReceived,
+    LooseAck,
+    Established,
+    Closing,
+}
+
+impl SessionPhase {
+    pub fn awaiting_reply(self) -> bool {
+        matches!(self, Self::UdpUnreplied | Self::SynSent | Self::LooseAck)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct LinkStates {
     selected: BTreeMap<(DeviceId, InterfaceId), bool>,
@@ -55,6 +77,7 @@ struct Pool {
 /// flow sets restrict the correspondence to the originals of this branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Binding {
+    phase: SessionPhase,
     /// The current header has the ports of this binding in reverse order.
     reversed: bool,
     entry: Writers,
@@ -70,6 +93,8 @@ pub struct FlowState {
     inactive: Arc<Suspended>,
     active: Option<Arc<HeaderScope>>,
     sessions: BTreeMap<DeviceId, Vec<Session>>,
+    /// Netfilter classifies a packet before NAT removes its original tuple.
+    pending: Option<(DeviceId, SessionPhase)>,
     /// The first slots on each device were created by the original walk.
     inherited: Arc<BTreeMap<DeviceId, usize>>,
     /// The NAT functions that allocated addresses on this header.
@@ -170,6 +195,14 @@ impl FlowState {
 
     pub fn transport(&self, id: TransportId) -> Self {
         self.switch_header(Some(Arc::new(HeaderScope::Wireguard(id))))
+    }
+
+    /// The sending interface and its selected peer on the active outer header.
+    pub fn wireguard_sender(&self) -> Option<&TransportId> {
+        match self.active.as_deref() {
+            Some(HeaderScope::Wireguard(id)) => Some(id),
+            _ => None,
+        }
     }
 
     /// Overlay transports keep their adapter's segment and peer identity.
@@ -335,6 +368,7 @@ impl FlowState {
 
     /// The packet headers of a reply have the source and destination swapped.
     pub fn start_reply(&mut self) {
+        self.pending = None;
         self.clear_peer_ingress();
         self.inherited = Arc::new(
             self.sessions
@@ -410,6 +444,7 @@ impl FlowState {
             inherited: _,
             pools: _,
             sessions,
+            pending: _,
             writers: _,
             bindings: _,
             rebound,
@@ -638,9 +673,34 @@ impl FlowState {
         self.sessions.get(device)?.get(index as usize)
     }
 
+    pub fn begin_session(&mut self, device: &DeviceId, phase: SessionPhase) {
+        self.pending = (phase != SessionPhase::Tuple).then(|| (device.clone(), phase));
+    }
+
+    pub fn phase(&self, device: &DeviceId, index: u32) -> SessionPhase {
+        self.bindings
+            .get(&(device.clone(), index))
+            .map(|b| b.phase)
+            .unwrap_or_default()
+    }
+
+    pub fn advance_phase(&mut self, device: &DeviceId, index: u32, phase: SessionPhase) {
+        if self.phase(device, index) != phase {
+            Arc::make_mut(&mut self.bindings)
+                .get_mut(&(device.clone(), index))
+                .expect("tracked binding")
+                .phase = phase;
+        }
+    }
+
     /// Returns a new flow state with `s` on `device`, and its index.
     /// If an equal session is already present on `device`, returns its index.
     pub fn with_session(&self, device: &DeviceId, mut s: Session) -> (FlowState, u32) {
+        let phase = self
+            .pending
+            .as_ref()
+            .filter(|(owner, _)| owner == device)
+            .map_or(SessionPhase::Tuple, |(_, phase)| *phase);
         // Only a single tuple pair is independent of the inner request.
         // Leave pools and request-dependent translations correlated.
         if matches!(self.active.as_deref(), Some(HeaderScope::Wireguard(_)))
@@ -656,15 +716,20 @@ impl FlowState {
                 let slot = (device.clone(), u32::try_from(i).expect("too many sessions"));
                 x == &s
                     && match self.bindings.get(&slot) {
-                        Some(b) => b.entry == self.writers && b.commit == self.writers,
-                        None => self.writers.is_empty(),
+                        Some(b) => {
+                            b.phase == phase && b.entry == self.writers && b.commit == self.writers
+                        }
+                        None => phase == SessionPhase::Tuple && self.writers.is_empty(),
                     }
             })
         {
             let idx = u32::try_from(pos).expect("too many sessions");
-            return (self.clone(), idx);
+            let mut next = self.clone();
+            next.pending = None;
+            return (next, idx);
         }
         let mut next = self.clone();
+        next.pending = None;
         let v = next.sessions.entry(device.clone()).or_default();
         v.push(s);
         let idx = u32::try_from(v.len() - 1).expect("too many sessions");
@@ -675,10 +740,11 @@ impl FlowState {
             }
             next.writers.insert(field, slot.clone());
         }
-        if !next.writers.is_empty() {
+        if !next.writers.is_empty() || phase != SessionPhase::Tuple {
             Arc::make_mut(&mut next.bindings).insert(
                 slot,
                 Binding {
+                    phase,
                     reversed: false,
                     entry: self.writers.clone(),
                     commit: next.writers.clone(),
@@ -766,6 +832,7 @@ impl FlowState {
                     .collect(),
             ),
             sessions,
+            pending: self.pending.clone(),
             writers: self.writers.clone(),
             bindings: Arc::clone(&self.bindings),
             rebound: Arc::new(
@@ -801,6 +868,7 @@ impl FlowState {
             inactive,
             active,
             sessions,
+            pending,
             inherited,
             pools,
             writers,
@@ -810,6 +878,7 @@ impl FlowState {
             deferred,
         } = self;
         selected_links == &other.selected_links
+            && pending == &other.pending
             && active == &other.active
             && inherited == &other.inherited
             && pools == &other.pools

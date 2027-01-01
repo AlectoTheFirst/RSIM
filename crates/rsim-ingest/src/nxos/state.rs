@@ -74,6 +74,7 @@ pub struct NvePeer {
 /// A VNI of `show nve vni`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NveVni {
+    pub interface: Option<String>,
     pub vni: u32,
     /// `None` if the state word is not `Up` or `Down`.
     pub up: Option<bool>,
@@ -100,13 +101,12 @@ struct ReplicationTable {
     partial: BTreeMap<u32, PartialIr>,
 }
 
-/// The table name of the rows of `show nve vni ingress-replication | json`
-/// without the prefixes `TABLE_` and `ROW_`. No Cisco reference gives the
-/// answer, so the key is not confirmed on a device.
+/// The NX-OS 10.3(x) show command reference names this table and the
+/// `vni` and `repl-ip` fields of `show nve vni ingress-replication`.
 const IR_TABLE: &str = "nve_vni_ingr_repl";
 
-/// Reads the section `nve_ir`. The rows are under the table [`IR_TABLE`].
-/// The keys `vni`, `TABLE_peer` and `repl-ip` are not confirmed on a device.
+/// The nested `TABLE_peer` and `ROW_peer` JSON layout still needs a
+/// capture from the applicable release.
 /// A missing table key is an error, never an empty list. A VNI with more
 /// than one row has no peer list.
 fn nve_ir(bytes: &[u8], file: &str) -> Result<ReplicationTable, String> {
@@ -247,6 +247,7 @@ pub struct State {
     /// The VNIs of the NVE interface, if the section was collected. An error
     /// names a row that is not read.
     pub nve_vnis: Option<Result<Vec<NveVni>, String>>,
+    pub nve_vni_problem: Option<SourceSpan>,
     /// The ingress replication peers of each VNI of the section `nve_ir`,
     /// if the section was collected. An error of the section is the reason
     /// why no VNI is read, and an error of a VNI the reason why its peers
@@ -362,7 +363,7 @@ fn top_rows<'a>(v: &'a Value, t: &str, section: &str) -> Result<&'a [Value], Str
     if !m.is_empty() && !m.contains_key(&format!("TABLE_{t}")) {
         return Err(format!("no TABLE_{t} in the {section} section"));
     }
-    Ok(rows(v, t))
+    rib_rows(v, t).ok_or_else(|| format!("invalid or absent ROW_{t} in the {section} section"))
 }
 
 /// The rows of `TABLE_<t>/ROW_<t>` at the top of a section.
@@ -1102,21 +1103,31 @@ pub(super) fn read_with_mst(
         });
         st.nve_peers = Some(peers);
     }
-    if let Some((v, file)) = json("nve_vnis") {
-        let vnis = top_rows(&v, "nve_vni", "NVE VNI").and_then(|rs| {
-            rs.iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    Ok(NveVni {
-                        vni: text(r, "vni")
-                            .and_then(|a| a.parse().ok())
-                            .ok_or_else(|| format!("row {} of the NVE VNIs has no VNI", i + 1))?,
-                        up: up(text(r, "vni-state")),
-                        span: line(file, i),
+    if let Some((bytes, file)) = sections.get("nve_vnis") {
+        let vnis = serde_json::from_slice::<Value>(bytes)
+            .map_err(|_| "the section nve_vnis is not JSON".to_string())
+            .and_then(|v| {
+                let rs = top_rows(&v, "nve_vni", "NVE VNI")?;
+                rs.iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        Ok(NveVni {
+                            interface: text(r, "if-name").map(str::to_owned),
+                            vni: text(r, "vni")
+                                .and_then(|a| a.parse().ok())
+                                .filter(|&v| v <= rsim_core::bits::VNI_MAX)
+                                .ok_or_else(|| {
+                                    format!("row {} of the NVE VNIs has no VNI", i + 1)
+                                })?,
+                            up: up(text(r, "vni-state")),
+                            span: line(file, i),
+                        })
                     })
-                })
-                .collect()
-        });
+                    .collect()
+            });
+        if vnis.is_err() {
+            st.nve_vni_problem = Some(SourceSpan::line(file, 1));
+        }
         st.nve_vnis = Some(vnis);
     }
     if let Some((bytes, file)) = sections.get("nve_ir") {

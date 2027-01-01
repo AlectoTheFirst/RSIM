@@ -1094,13 +1094,20 @@ async fn a_failed_refresh_keeps_the_module_with_its_first_time_as_stale() {
     };
     assert_ne!(hash(&before), hash(&after));
     let mut renamed = after.clone();
-    renamed["edge-branch"]["_freshness"] = json!({"modules":{"stale":true}});
+    let fresh = &mut renamed["edge-branch"]["_freshness"];
+    fresh.as_object_mut().unwrap().remove("stale");
+    fresh["modules"] = json!({"stale":true});
     assert_eq!(hash(&after), hash(&renamed));
     renamed["edge-branch"]["_freshness"]["modules"]["stale"] = json!(false);
     assert_eq!(hash(&before), hash(&renamed));
     let mut later = before.clone();
     later["edge-hub"]["_freshness"]["observed_at_ms"] = json!(T0 + 60000);
     assert_eq!(hash(&before), hash(&later));
+    for field in ["key", "signature"] {
+        let mut changed = before.clone();
+        changed["edge-hub"]["_freshness"][field] = json!("another identity");
+        assert_ne!(hash(&before), hash(&changed));
+    }
     later["edge-hub"]["WAN"] = json!({"data":{"links":[]}});
     assert_ne!(hash(&before), hash(&later));
     // A transport error is a failed refresh too.
@@ -1396,6 +1403,57 @@ async fn the_modules_of_the_stored_section_warm_a_new_memory() {
         let r = e.c.run_cycle().await.unwrap();
         assert!(r.failed.is_empty(), "{r:?}");
         assert_eq!(e.v.count(MODULES), 2, "{orch:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_modules_follow_the_listing_across_restart_and_signature_reversion() {
+    for restart in [false, true] {
+        let mut e = env(Vco::small(Duration::ZERO), orchestrator());
+        let device = e.v.dev(0);
+        let command = post(MODULES, modules_body(12, 101));
+        e.c.run_cycle().await.unwrap();
+        let first = e.json(&device, "edge_modules");
+        let address = e.v.ents[0].rows()[0]["links"][0]["ipAddress"].clone();
+        e.v.ents[0].rows_mut()[0]["links"][0]["ipAddress"] = json!("203.0.113.11");
+        e.v.load();
+        e.v.t.clear_log();
+        tokio::time::advance(MINUTE).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(e.v.count(MODULES), 1);
+        let second = e.json(&device, "edge_modules");
+        assert_eq!(first["edge-branch"]["WAN"], second["edge-branch"]["WAN"]);
+        assert_ne!(
+            first["edge-branch"]["_freshness"]["signature"],
+            second["edge-branch"]["_freshness"]["signature"]
+        );
+        if restart {
+            let memory = Arc::new(VelocloudMemory::new());
+            assert_eq!(memory.warm_from(e.c.store()), Ok(1));
+            let src: Arc<dyn Source> = source(&e.v, &memory, &e.clock, &orchestrator());
+            e.c.reconfigure(Box::new(e.v.devices()), vec![src], BTreeMap::new());
+        }
+        e.v.ents[0].rows_mut()[0]["links"][0]["ipAddress"] = address;
+        e.v.load();
+        e.v.t.reply_status(&device, &command, 503, "busy");
+        e.v.t.clear_log();
+        tokio::time::advance(MINUTE).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(e.v.count(MODULES), 1);
+        assert!(e.v.commands().contains(&command));
+        let last = e.json(&device, "edge_modules");
+        assert_eq!(
+            last["edge-branch"]["_capability"]["reason"],
+            "Observation refresh failed"
+        );
+        assert_eq!(last["edge-hub"], first["edge-hub"]);
+        e.v.load();
+        tokio::time::advance(MINUTE).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(
+            e.json(&device, "edge_modules")["edge-branch"]["_freshness"]["signature"],
+            first["edge-branch"]["_freshness"]["signature"]
+        );
     }
 }
 

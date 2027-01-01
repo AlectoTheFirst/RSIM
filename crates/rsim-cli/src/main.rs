@@ -1638,7 +1638,9 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
         };
         let value = match flag {
             "device" => {
-                devices = Some(v.split(',').map(str::to_string).collect::<Vec<_>>());
+                devices
+                    .get_or_insert_with(Vec::new)
+                    .extend(v.split(',').map(str::to_string));
                 continue;
             }
             "down" => {

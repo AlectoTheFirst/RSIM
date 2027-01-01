@@ -339,6 +339,7 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     let profile = generic_router();
     let wan1 = BTreeSet::from(["WAN1".to_string()]);
     let sel = OverlaySelect {
+        inventory_complete: true,
         stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
@@ -402,6 +403,7 @@ fn vxlan_packet(arena: &Arc<SetArena>, dst: &str) -> PacketSet {
 
 fn tenant_decap(profile: &rsim_functions::VendorProfile) -> VxlanDecap {
     VxlanDecap {
+        observations: Default::default(),
         meta: Meta::new("r1/vxlan-decap", "r1", profile),
         underlay: rsim_core::VrfId::new("default"),
         local_ends: Some(vec![ip("198.51.100.2")]),
@@ -549,6 +551,7 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
     let profile = generic_router();
     let tenant = rsim_core::VrfId::new("tenant");
     let encap = |peer: &str| rsim_functions::VxlanEncap {
+        observations: Default::default(),
         meta: Meta::new("r1/vxlan-encap", "r1", &profile),
         source: ip("198.51.100.2"),
         peer: rsim_functions::TunnelPeer::Fixed(ip(peer)),
@@ -620,6 +623,7 @@ fn the_encapsulation_clears_the_ingress_of_the_tenant() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let encap = rsim_functions::VxlanEncap {
+        observations: Default::default(),
         meta: Meta::new("r1/vxlan-encap", "r1", &profile),
         source: ip("198.51.100.2"),
         peer: rsim_functions::TunnelPeer::Fixed(ip("198.51.100.1")),
@@ -660,6 +664,7 @@ fn vxlan_decap_passes_wireguard_packets_to_plain() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let decap = VxlanDecap {
+        observations: Default::default(),
         meta: Meta::new("r1/vxlan-decap", "r1", &profile),
         underlay: rsim_core::VrfId::new("default"),
         local_ends: Some(vec![ip("198.51.100.2")]),
@@ -1032,6 +1037,7 @@ fn overlay_select_disambiguates_same_named_steering_rules() {
         spans: Vec::new(),
     };
     let sel = OverlaySelect {
+        inventory_complete: true,
         stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
@@ -1074,6 +1080,7 @@ fn vxlan_encap_falls_back_to_vrf_when_bridge_domain_has_no_vni() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let encap = rsim_functions::VxlanEncap {
+        observations: Default::default(),
         meta: Meta::new("leaf1/vxlan", "leaf1", &profile),
         source: "198.51.100.1".parse().unwrap(),
         peer: rsim_functions::TunnelPeer::Fixed("198.51.100.2".parse().unwrap()),
@@ -3278,10 +3285,13 @@ fn multicast_mac_admission_is_per_group_in_a_set() {
 #[test]
 fn a_reply_with_an_unknown_source_port_has_no_proven_mismatch() {
     use rsim_engine::{ReplyResult, ReturnTarget};
-    for (port, target) in [
-        (None, ReturnTarget::Sender),
-        (Some(FieldValue::Known(444)), ReturnTarget::Other),
-        (Some(FieldValue::Unknown), ReturnTarget::Unverified),
+    for (wrong_ip, port, target) in [
+        (false, None, ReturnTarget::Sender),
+        (false, Some(FieldValue::Known(444)), ReturnTarget::Other),
+        (false, Some(FieldValue::Unknown), ReturnTarget::Unverified),
+        (true, Some(FieldValue::Unknown), ReturnTarget::Other),
+        (true, Some(FieldValue::Known(444)), ReturnTarget::Other),
+        (true, None, ReturnTarget::Other),
     ] {
         let mut b = chain(2, 0, 0);
         b.replace(|f| {
@@ -3293,6 +3303,9 @@ fn a_reply_with_an_unknown_source_port_has_no_proven_mismatch() {
                 .unwrap()
                 .clone();
             out.rewrite.src_port = port;
+            if wrong_ip {
+                out.rewrite.src_ip = Some(FieldValue::Known(ip("10.255.0.11")));
+            }
             Some(Arc::new(out))
         });
         let t = b.build().unwrap();
@@ -3488,6 +3501,7 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
     let arena = SetArena::standalone();
     let input = single(&arena, udp("192.0.2.1", 40000, "198.51.100.1", 53));
     let mut sel = OverlaySelect {
+        inventory_complete: true,
         stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &generic_router()),
         far: "hub1".into(),

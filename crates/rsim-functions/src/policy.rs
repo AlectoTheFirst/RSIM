@@ -58,9 +58,26 @@ fn branches_of(
                             state,
                         )
                         .with_spans(spans),
-                    RuleAction::Deny => meta
-                        .drop(set, ReasonCode::Denied, format!("denied, {by}"), ctx, state)
-                        .with_spans(spans),
+                    RuleAction::Deny => {
+                        use crate::rules::RuleRef;
+                        let mut branch = meta
+                            .drop(set, ReasonCode::Denied, format!("denied, {by}"), ctx, state)
+                            .with_spans(spans);
+                        branch.reason.denied_by =
+                            Some(Box::new(rsim_core::outcome::PolicyDenial {
+                                policy: what.into(),
+                                rules: decided_by
+                                    .iter()
+                                    .filter_map(|r| match r {
+                                        RuleRef::Rule(i) => Some(rules[*i].name.clone()),
+                                        _ => None,
+                                    })
+                                    .collect(),
+                                default: decided_by.contains(&RuleRef::Default),
+                                aggregate: decided_by.contains(&RuleRef::Aggregate),
+                            }));
+                        branch
+                    }
                 }
             }
             Decision::Unknown { cause } => {
@@ -1147,10 +1164,10 @@ impl NetFunction for FirewallPolicy {
         ) {
             return self.untracked(input, ctx, state);
         }
-        let hairpin_forward = matches!(
+        let new_forward = matches!(
             &ctx.session,
             Attr::Known(SessionMatch::Forward { device, index })
-                if state
+                if state.phase(device, *index).awaiting_reply() || state
                     .sessions(device)
                     .get(*index as usize)
                     .and_then(|s| s.ingress_interface.as_ref())
@@ -1161,7 +1178,7 @@ impl NetFunction for FirewallPolicy {
                     })
         );
         let session = match &ctx.session {
-            Attr::Known(SessionMatch::Forward { .. }) if hairpin_forward => None,
+            Attr::Known(SessionMatch::Forward { .. }) if new_forward => None,
             Attr::Known(
                 SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
             ) => Some(format!("session {index}")),
@@ -1277,7 +1294,7 @@ impl NetFunction for FirewallPolicy {
             }
         }
         let parts = evaluate_flow(state, &self.rules, &self.default, input, &|i| {
-            if hairpin_forward {
+            if new_forward {
                 self.scopes[i].eval_as(ctx, Some(ConnState::New))
             } else {
                 self.scopes[i].eval(ctx)

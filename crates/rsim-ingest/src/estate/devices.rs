@@ -122,6 +122,7 @@ impl Local {
                     ChannelCost::Recomputed {
                         short: rate.path_cost(false),
                         long: rate.path_cost(true),
+                        original: None,
                         may_be_unchanged: false,
                     }
                 },
@@ -235,7 +236,7 @@ impl ScenarioPlan {
 #[derive(Default)]
 pub(super) struct Managed {
     pub sites: Vec<(String, Sections)>,
-    pub enterprises: Vec<(String, Sections)>,
+    pub enterprises: Vec<(String, Sections, crate::velocloud::reader::ModuleSource)>,
     pub accounts: Vec<(String, Sections)>,
     pub clusters: Vec<(String, Sections)>,
 }
@@ -456,7 +457,23 @@ impl DevicePass<'_> {
                     }
                     Input::Velocloud { name, sections } => {
                         e.vendors.insert(name.clone(), "velocloud".into());
-                        out.managed.enterprises.push((name, sections))
+                        out.managed.enterprises.push((
+                            name,
+                            sections,
+                            crate::velocloud::reader::ModuleSource::Provided,
+                        ))
+                    }
+                    Input::StoredVelocloud {
+                        name,
+                        sections,
+                        complete,
+                    } => {
+                        e.vendors.insert(name.clone(), "velocloud".into());
+                        out.managed.enterprises.push((
+                            name,
+                            sections,
+                            crate::velocloud::reader::ModuleSource::Snapshot { complete },
+                        ))
                     }
                     Input::Equinix { name, sections } => {
                         e.vendors.insert(name.clone(), "equinix".into());
@@ -667,7 +684,11 @@ impl DevicePass<'_> {
                 .get(&name)
                 .and_then(|s| s.get(rsim_store::transport::WIREGUARD))
         {
-            let notes = vyos::wireguard::apply(&mut cfg, observed.answer());
+            let stats = self
+                .sessions
+                .get(&name)
+                .and_then(|s| s.get(rsim_store::transport::WIREGUARD_STATS));
+            let notes = vyos::wireguard::apply(&mut cfg, observed, stats);
             e.notes.entry(name.clone()).or_default().extend(notes);
         }
         e.notes

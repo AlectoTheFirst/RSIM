@@ -952,6 +952,135 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
 }
 
 #[test]
+fn a_catalyst_9300_checks_the_directed_broadcast_before_arp() {
+    let lookup = |len, option: &str, host: &str, arp| {
+        let mask = match len {
+            22 => "255.255.252.0",
+            23 => "255.255.254.0",
+            31 => "255.255.255.254",
+            _ => unreachable!(),
+        };
+        let config = format!(
+            "hostname edge1
+ip routing
+interface GigabitEthernet1/0/1
+ no switchport
+ ip address 192.0.2.1 255.255.255.0
+ no shutdown
+!
+interface GigabitEthernet1/0/2
+ no switchport
+ ip address 198.18.0.1 {mask}
+ {option}
+ no shutdown
+!
+end
+"
+        );
+        let version = "Cisco IOS Software [IOSXE], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.14.1, RELEASE SOFTWARE (fc3)\nCisco C9300-24T (X86) processor with 4096K bytes of memory.\n";
+        let rib = format!(
+            "Gateway of last resort is not set\n\nC        192.0.2.0/24 is directly connected, GigabitEthernet1/0/1\nL        192.0.2.1/32 is directly connected, GigabitEthernet1/0/1\nC        198.18.0.0/{len} is directly connected, GigabitEthernet1/0/2\nL        198.18.0.1/32 is directly connected, GigabitEthernet1/0/2\n"
+        );
+        let mut interfaces = String::new();
+        for (port, addr) in [(1, "192.0.2.1/24".into()), (2, format!("198.18.0.1/{len}"))] {
+            interfaces += &format!(
+                "GigabitEthernet1/0/{port} is up, line protocol is up (connected)\n  Hardware is Gigabit Ethernet, address is 0000.5e00.531{port} (bia 0000.5e00.531{port})\n  Internet address is {addr}\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n"
+            );
+        }
+        let mut sections = Sections::from([
+            (
+                "version".into(),
+                (version.as_bytes().to_vec(), "edge1/version".into()),
+            ),
+            (
+                "interfaces".into(),
+                (interfaces.into_bytes(), "edge1/interfaces".into()),
+            ),
+            (
+                "rib_global".into(),
+                (rib.into_bytes(), "edge1/rib_global".into()),
+            ),
+        ]);
+        if arp {
+            sections.insert("arp".into(), (format!("Protocol  Address          Age (min)  Hardware Addr   Type   Interface\nInternet  {host}   1   0000.5e00.5380  ARPA   GigabitEthernet1/0/2\n").into_bytes(), "edge1/arp".into()));
+        }
+        let twin = assemble(vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: config.into_bytes(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        run(&twin, "GigabitEthernet1/0/1", "192.0.2.10", host, 443)
+    };
+    for arp in [false, true] {
+        let result = lookup(23, "", "198.18.1.255", arp);
+        assert_eq!(result.branch_count(), 1);
+        let branch = result.branches().next().unwrap();
+        assert_eq!(
+            branch.verdict.kind(),
+            VerdictKind::Drop,
+            "{:?}",
+            show(&result)
+        );
+        assert!(branch.steps.iter().any(|s| {
+            s.reason.detail.contains("directed broadcast")
+                && s.provenance
+                    .iter()
+                    .any(|span| span.file.as_ref() == "edge1/version")
+        }));
+    }
+    for (len, dst) in [
+        (22, "198.18.1.255"),
+        (23, "198.18.1.254"),
+        (31, "198.18.0.0"),
+    ] {
+        let result = lookup(len, "", dst, false);
+        assert_eq!(
+            result.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Unknown
+        );
+        assert!(
+            result
+                .branches()
+                .next()
+                .unwrap()
+                .steps
+                .iter()
+                .any(|s| s.reason.detail.contains("ARP table"))
+        );
+    }
+    let local = lookup(31, "", "198.18.0.1", false);
+    assert_eq!(local.verdict().unwrap().kind(), VerdictKind::Deliver);
+    let filtered = lookup(23, "ip directed-broadcast 10", "198.18.1.255", true);
+    assert_eq!(filtered.verdict().unwrap().kind(), VerdictKind::Unknown);
+    assert!(
+        filtered
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.reason.detail.contains("directed broadcast filter"))
+    );
+    let enabled = lookup(23, "ip directed-broadcast", "198.18.1.255", false);
+    assert!(
+        enabled
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.reason.detail.contains("physical broadcast")),
+        "{:?}",
+        show(&enabled)
+    );
+}
+
+#[test]
 fn a_next_hop_in_a_vrf_is_unknown_because_its_arp_table_is_not_collected() {
     let t = twin();
     for dst in ["203.0.113.60", "192.0.2.77"] {

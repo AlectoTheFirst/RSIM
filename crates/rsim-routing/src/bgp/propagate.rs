@@ -1626,6 +1626,7 @@ fn no_peer_id(p: &BgpPath) -> BgpPath {
     let mut q = p.clone();
     q.peer.address = None;
     q.peer.router_id = None;
+    q.peer_id_choices = None;
     q.spans.clear();
     q
 }

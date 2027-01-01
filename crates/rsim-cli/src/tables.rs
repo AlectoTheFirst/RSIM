@@ -405,6 +405,7 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                     }),
                     text(g.unknown.as_deref()),
                     Cell::List(&spans(&g.provenance)),
+                    Cell::List(&g.routed_destinations),
                 ]);
             }
         }

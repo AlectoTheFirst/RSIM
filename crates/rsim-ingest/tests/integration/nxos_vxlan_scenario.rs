@@ -371,14 +371,20 @@ fn the_underlay_route_with_2_uplinks_matches_its_computed_route_in_the_base() {
     );
 }
 
+/// The abbreviated configuration imports the remote FDB and peer table.
+/// This case only checks underlay rerouting with those observations.
 #[test]
-fn a_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
+fn an_imported_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
     let layers = [Layer::link_down("leaf1:Ethernet1/49").unwrap()];
     let e = assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
         .expect("the scenario builds");
     let t = e.builder.build().expect("the twin builds");
     spans::assert_spans(&t);
-    let branches = show(&run(&t));
+    rerouted(&t);
+}
+
+fn rerouted(t: &Twin) {
+    let branches = show(&run(t));
     assert_eq!(branches.len(), 1, "{branches:#?}");
     let (verdict, steps) = &branches[0];
     assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
@@ -394,6 +400,98 @@ fn a_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
         steps,
         "leaf2/mac-tunnel 00:00:5e:00:53:12 on port Ethernet1/5"
     ));
+}
+
+/// Supply the observed type 3 replication lists separately. The routing
+/// calculation can check type 2 MAC/IP advertisements on this fabric.
+fn reciprocal_evpn() -> Vec<Input> {
+    let mut devices = inputs();
+    for (i, input) in devices.iter_mut().enumerate() {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let local = i + 1;
+        let peer = 3 - local;
+        let text = std::str::from_utf8(config).unwrap().split_once("router bgp 65000").unwrap().0
+            .replace("feature ospf\n","feature ospf\nfeature bgp\nfeature interface-vlan\nfeature vn-segment-vlan-based\n")
+            .replace("    route-target import auto\n","    route-target import auto\n    route-target export auto\n")
+            .replace("  switchport access vlan 10\n","  switchport access vlan 10\n  spanning-tree port type edge\n");
+        *config = format!(
+            "{text}router bgp 65000
+  router-id 192.0.2.{local}
+  address-family l2vpn evpn
+  neighbor 192.0.2.{peer}
+    remote-as 65000
+    update-source loopback1
+    address-family l2vpn evpn
+      send-community extended
+"
+        )
+        .into_bytes();
+        let ir = serde_json::json!({"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{
+            "if-name":"nve1","vni":"10010","TABLE_peer":{"ROW_peer":[{"repl-ip":format!("192.0.2.{peer}"),"source":"BGP-IMET"}]}
+        }]}});
+        sections.insert(
+            "nve_ir".into(),
+            (ir.to_string().into_bytes(), format!("{name}/nve_ir")),
+        );
+    }
+    devices
+}
+
+#[test]
+fn reciprocal_evpn_sessions_advertise_the_remote_mac_across_an_uplink_change() {
+    let loss = Layer::link_down("leaf1:Ethernet1/49").unwrap();
+    let host_loss = Layer::link_down("leaf2:Ethernet1/5").unwrap();
+    for (layers, attached) in [
+        (vec![], true),
+        (vec![loss.clone()], true),
+        (vec![loss.clone(), host_loss], false),
+        (vec![loss], true),
+    ] {
+        let e = assemble_scenario(
+            reciprocal_evpn(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers,
+        )
+        .unwrap();
+        let bgp = e.bgp_routing.as_ref().unwrap();
+        assert_eq!(bgp.input.sessions.len(), 1, "{:?}", bgp.gaps);
+        let session = &bgp.input.sessions[0];
+        assert_eq!(
+            (&*session.a.device, session.a.neighbor),
+            ("leaf1", ip("192.0.2.2"))
+        );
+        assert_eq!(
+            (&*session.b.device, session.b.neighbor),
+            ("leaf2", ip("192.0.2.1"))
+        );
+        let result = bgp.result.as_deref().unwrap().as_ref().unwrap();
+        let macs = rsim_routing::bgp::remote_macs(result, &bgp.input.processes);
+        let rows: Vec<_> = macs
+            .get("leaf1")
+            .into_iter()
+            .flatten()
+            .filter(|row| row.mac == [0, 0, 0x5e, 0, 0x53, 0x12])
+            .collect();
+        assert_eq!(rows.len(), usize::from(attached), "{macs:?} {:?}", bgp.gaps);
+        if attached {
+            assert_eq!(rows[0].vni, 10010);
+            assert_eq!(rows[0].tunnel_end, Ok(ip("192.0.2.2")));
+            assert!(!rows[0].spans.is_empty());
+        }
+        let t = e.builder.build().unwrap();
+        if layers.len() == 1 {
+            rerouted(&t);
+        }
+    }
 }
 
 #[test]
@@ -421,6 +519,105 @@ fn a_layer_on_the_tunnel_end_of_one_leaf_makes_the_nve_peers_of_the_other_leaf_u
         "{steps:#?}"
     );
     assert!(!has(steps, "leaf2/mac-tunnel"), "{steps:#?}");
+}
+
+fn isolated_fabric() -> Vec<Input> {
+    let mut fabric = inputs();
+    let sections = [
+        ("interfaces",r#"{"TABLE_interface":{"ROW_interface":[{"interface":"nve1","state":"up","admin_state":"up"},{"interface":"loopback1","state":"up","admin_state":"up"}]}}"#),
+        ("version",r#"{"host_name":"leaf3"}"#),
+        ("nve_vnis",r#"{"TABLE_nve_vni":{"ROW_nve_vni":[{"if-name":"nve1","vni":"10030","vni-state":"Up","type":"L2 [30]"}]}}"#),
+        ("nve_peers",r#"{"TABLE_nve_peers":{"ROW_nve_peers":[]}}"#),
+        ("nve_ir",r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[]}}"#),
+    ].into_iter().map(|(name,data)|(name.into(),(data.as_bytes().to_vec(),format!("leaf3/{name}")))).collect();
+    fabric.push(Input::Nxos {
+        name: "leaf3".into(),
+        file: "leaf3/config".into(),
+        config: b"hostname leaf3
+feature nv overlay
+vlan 1,30
+vlan 30
+  vn-segment 10030
+interface nve1
+  no shutdown
+  source-interface loopback1
+  member vni 10030
+    ingress-replication protocol static
+interface loopback1
+  ip address 192.0.2.3/32
+"
+        .to_vec(),
+        collected: Collected {
+            routes: vec![route(
+                "leaf3",
+                0,
+                "192.0.2.3/32",
+                "local",
+                None,
+                "loopback1",
+            )],
+            ..Collected::default()
+        },
+        sections,
+    });
+    fabric
+}
+
+#[test]
+fn shutting_an_isolated_vtep_preserves_both_ends_of_the_working_tunnel() {
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "leaf3".into(),
+        section: "config".into(),
+        text: "interface nve1\n  shutdown\n".into(),
+    })];
+    let base = assemble(isolated_fabric()).builder.build().unwrap();
+    let (held, _) = delta::held_scenario(
+        isolated_fabric(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .unwrap();
+    let full = assemble_scenario(
+        isolated_fabric(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .unwrap();
+    let held = held.builder.build().unwrap();
+    let full = full.builder.build().unwrap();
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let host = |i| ip(&format!("198.51.100.1{i}"));
+        let h = Header::request(host(n), host(peer), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        for twin in [&base, &held, &full, &base] {
+            let a = Executor::new(twin).run(&Query::path(twin, &h)).unwrap();
+            let paths = show(&a);
+            assert!(!paths.is_empty());
+            for (i, (verdict, steps)) in paths.iter().enumerate() {
+                assert_eq!(*verdict, VerdictKind::Deliver, "{steps:?}");
+                assert!(has(
+                    steps,
+                    &format!("VXLAN VNI 10010 from 192.0.2.{n} to 192.0.2.{peer}")
+                ));
+                assert!(has(
+                    steps,
+                    &format!("leaf{peer}/mac-tunnel 00:00:5e:00:53:1{peer} on port Ethernet1/5")
+                ));
+                let reply = a.reply_of(i).expect("a delivery must start a reply");
+                assert_eq!(
+                    reply.verdict().map(rsim_core::Verdict::kind),
+                    Some(VerdictKind::Deliver)
+                );
+                assert!(show(reply).iter().all(|(_, steps)| has(
+                    steps,
+                    &format!("VXLAN VNI 10010 from 192.0.2.{peer} to 192.0.2.{n}")
+                )));
+            }
+        }
+    }
 }
 
 /// The verdict and the functions of each branch of the query from host1 to

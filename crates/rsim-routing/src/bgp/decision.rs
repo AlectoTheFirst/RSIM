@@ -106,19 +106,34 @@ fn router_id(p: &BgpPath) -> Option<std::net::Ipv4Addr> {
     }
 }
 
-/// True if the router-ID step of `a` and `b` has no known result: a router
-/// ID is not known, and the 2 paths do not come from the same peer or from
-/// local origination on the same process.
-fn router_id_unknown(a: &BgpPath, b: &BgpPath) -> bool {
+/// Two paths from one session use the same identifier. For independent
+/// sessions the extreme comparisons bound every feasible pair of IDs.
+fn router_id_order(a: &BgpPath, b: &BgpPath) -> Option<Ordering> {
     if !a.reflection().originator_id.resolved() || !b.reflection().originator_id.resolved() {
-        return true;
+        return None;
+    }
+    if let (Some(a), Some(b)) = (router_id(a), router_id(b)) {
+        return Some(b.cmp(&a));
     }
     let same_local = matches!(a.peer.kind, SessionKind::Local(_))
         && matches!(b.peer.kind, SessionKind::Local(_));
     let same_peer = a.originator_id.is_none()
         && b.originator_id.is_none()
         && (same_local || (a.peer.address.is_some() && a.peer.address == b.peer.address));
-    (router_id(a).is_none() || router_id(b).is_none()) && !same_peer
+    if same_peer {
+        return Some(Ordering::Equal);
+    }
+    let bounds = |p: &BgpPath| {
+        if let Some(id) = router_id(p) {
+            return Some((id, id));
+        }
+        let choices = p.peer_id_choices.as_deref()?;
+        Some((*choices.first()?, *choices.last()?))
+    };
+    let (a_min, a_max) = bounds(a)?;
+    let (b_min, b_max) = bounds(b)?;
+    let first = b_min.cmp(&a_max);
+    (first == b_max.cmp(&a_min)).then_some(first)
 }
 
 /// The reason of a decision that needs a router ID that is not known.
@@ -129,7 +144,10 @@ fn router_id_reason(c: &[BgpPath]) -> Unknown {
             .iter()
             .filter(|p| router_id(p).is_none())
             .map(|p| match p.peer.address {
-                Some(a) => format!("path from {a}"),
+                Some(a) => match &p.peer_id_choices {
+                    Some(ids) => format!("conflicting router IDs {ids:?} for {a}"),
+                    None => format!("path from {a}"),
+                },
                 None => "local path".to_string(),
             })
             .collect(),
@@ -145,7 +163,7 @@ fn late_reason(all: &[BgpPath], a: &BgpPath, b: &BgpPath) -> Unknown {
     let field =
         if !a.reflection().originator_id.resolved() || !b.reflection().originator_id.resolved() {
             "originator id"
-        } else if router_id_unknown(a, b) {
+        } else if router_id_order(a, b).is_none() {
             return router_id_reason(all);
         } else {
             "cluster list"
@@ -259,7 +277,7 @@ impl Comparator<'_> {
                 }
                 Ordering::Equal
             }
-            DecisionStep::RouterId => router_id(b).cmp(&router_id(a)),
+            DecisionStep::RouterId => router_id_order(a, b)?,
             DecisionStep::ClusterListLength => b.cluster_list.len().cmp(&a.cluster_list.len()),
             DecisionStep::NeighborAddress => b.peer.address.cmp(&a.peer.address),
         })
@@ -269,7 +287,7 @@ impl Comparator<'_> {
         let mut last = DecisionStep::NeighborAddress;
         for &step in self.profile.order {
             last = step;
-            if step == DecisionStep::RouterId && router_id_unknown(a, b) {
+            if step == DecisionStep::RouterId && router_id_order(a, b).is_none() {
                 return Rank::Unknown;
             }
             if step == DecisionStep::ClusterListLength
@@ -1153,6 +1171,34 @@ mod tests {
         p.med = Some(med);
         p.igp_cost = igp_cost;
         p
+    }
+
+    #[test]
+    fn a_conflicting_external_router_id_only_affects_comparisons_it_can_reverse() {
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let addr = |n| Ipv4Addr::new(192, 0, 2, n);
+        let id = |n| Ipv4Addr::new(198, 51, 100, n);
+        let path = |n, rid| make_path(SessionKind::Ebgp, addr(n), Some(id(rid)), 64502, 0, 0);
+        let mut paths = [path(1, 1), path(3, 50)];
+        let options = BgpOptions {
+            compare_routerid: true,
+            ..Default::default()
+        };
+        let choose = |paths: &[BgpPath]| decide(paths, &options, Some(&profile));
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
+        paths[0] = path(1, 99);
+        assert!(matches!(choose(&paths), Decision::Best { best: 1, .. }));
+        paths[0].set_peer_id_choices(BTreeSet::from([id(1), id(99)]));
+        for _ in 0..2 {
+            assert!(
+                matches!(choose(&paths), Decision::Unknown(u) if u.reason == Reason::RouterIdNotKnown && u.details.iter().any(|d| d.contains("198.51.100.99")))
+            );
+            paths.reverse();
+        }
+        paths[1].as_path = AsPath::sequence(&[64502, 64502]);
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
+        paths[1] = path(3, 100);
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub use table::{dynamic_vrfs, table};
 
 /// The text sections of a router or a switch that the lowering reads.
 pub const SECTIONS: &[&str] = &[
+    "version",
     "interfaces",
     "rib",
     "rib_global",

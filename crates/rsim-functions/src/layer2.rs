@@ -421,6 +421,13 @@ impl<T: HostOwners> HostAttachment<T> {
                 found.push((h.mac, self.hosts.evidence(prefix, h).to_vec(), packets));
                 continue;
             }
+            if field == AddrField::Src
+                && let Some(local) = self.hosts.source(prefix)
+                && let Some(h) = owners.iter().find(|h| h.mac == local)
+            {
+                found.push((h.mac, self.hosts.evidence(prefix, h).to_vec(), packets));
+                continue;
+            }
             let names = owners
                 .iter()
                 .map(|h| format!("{:?}", h.mac))

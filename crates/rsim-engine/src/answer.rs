@@ -170,6 +170,28 @@ pub enum ReturnTarget {
     Sender,
     Other,
     Unverified,
+    /// Verification of the mirrored tuple exceeded the scratch arena limit.
+    Budget {
+        nodes: usize,
+    },
+}
+
+/// A single terminal may cover a mixture of verified and mismatched tuples.
+/// Retain the partition only in that case, so a uniform check can release
+/// the entire scratch arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReturnCheck {
+    pub result: ReturnTarget,
+    pub parts: Vec<(ReturnTarget, PacketSet)>,
+}
+
+impl ReturnCheck {
+    pub fn uniform(result: ReturnTarget) -> Self {
+        Self {
+            result,
+            parts: Vec::new(),
+        }
+    }
 }
 
 /// One run of the executor: a part of the input with one ingress.
@@ -177,7 +199,7 @@ pub enum ReturnTarget {
 pub struct Run {
     pub ingress: Ingress,
     pub assumption: Option<String>,
-    pub(crate) targets: BTreeMap<(usize, usize), ReturnTarget>,
+    pub(crate) targets: BTreeMap<(usize, usize), ReturnCheck>,
     /// The packets of the run.
     pub input: PacketSet,
     pub body: RunBody,
@@ -185,8 +207,15 @@ pub struct Run {
 
 impl Run {
     pub fn return_target(&self, end: Option<(usize, usize)>) -> ReturnTarget {
-        end.and_then(|at| self.targets.get(&at).copied())
+        end.and_then(|at| self.targets.get(&at).map(|check| check.result))
             .unwrap_or(ReturnTarget::Unverified)
+    }
+
+    /// The disjoint reply regions of a mixed terminal. For a uniform
+    /// terminal, `return_target` applies to the whole branch.
+    pub fn return_regions(&self, end: Option<(usize, usize)>) -> &[(ReturnTarget, PacketSet)] {
+        end.and_then(|at| self.targets.get(&at))
+            .map_or(&[], |check| &check.parts)
     }
 
     /// The branches of the run in a fixed depth-first order, made one at a

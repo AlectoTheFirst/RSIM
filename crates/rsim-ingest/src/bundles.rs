@@ -710,20 +710,32 @@ pub(crate) enum ChannelCost {
     Recomputed {
         short: Option<u32>,
         long: Option<u32>,
+        /// Both methods at the measured rate and active count before loss.
+        original: Option<(u32, u32)>,
         may_be_unchanged: bool,
     },
 }
 
 impl ChannelCost {
-    pub fn resolve(&self, long_method: bool, observed: u32) -> Option<u32> {
+    pub fn resolve(&self, long_method: impl Into<Option<bool>>, observed: u32) -> Option<u32> {
         match *self {
             Self::Preserved => Some(observed),
             Self::Recomputed {
                 short,
                 long,
+                original,
                 may_be_unchanged,
             } => {
-                let cost = if long_method { long? } else { short? };
+                let method = long_method.into().or_else(|| {
+                    let (s, l) = original?;
+                    (s != l && (observed == s || observed == l)).then_some(observed == l)
+                });
+                let cost = match method {
+                    Some(true) => long?,
+                    Some(false) => short?,
+                    None if short == long => short?,
+                    None => return None,
+                };
                 (!may_be_unchanged || cost == observed).then_some(cost)
             }
         }

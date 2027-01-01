@@ -686,6 +686,31 @@ pub fn read(
     p: &Parsed,
     private_carriers: &[String],
 ) -> Enterprise {
+    read_from(
+        store_device,
+        enterprise,
+        p,
+        private_carriers,
+        ModuleSource::Provided,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ModuleSource {
+    /// An explicit import can supply settings directly without a collector cache.
+    Provided,
+    Snapshot {
+        complete: bool,
+    },
+}
+
+pub(crate) fn read_from(
+    store_device: &str,
+    enterprise: &str,
+    p: &Parsed,
+    private_carriers: &[String],
+    source: ModuleSource,
+) -> Enterprise {
     let mut notes = p.notes.clone();
     let carriers: BTreeSet<String> = private_carriers
         .iter()
@@ -707,6 +732,7 @@ pub fn read(
         .into_iter()
         .filter(|r| r.text("logicalId").is_some())
         .collect();
+    let membership = rsim_store::velocloud::Membership::new(listing.iter().map(|j| j.v));
     let rows = if listing.is_empty() {
         let v2: Vec<J<'_>> = p
             .root("edges_v2")
@@ -756,12 +782,23 @@ pub fn read(
     let pres: Vec<Pre<'_>> = by_id
         .into_iter()
         .map(|(id, row)| {
+            let mut disputed = None;
             let (modules, wan, control) = match module_rows.as_ref() {
                 None => (Modules::NotCollected, None, None),
                 Some(m) => match m.get(id.as_str()) {
                     None => (Modules::NotCollected, None, None),
                     Some(m) => match gap(*m) {
                         Some(reason) => (Modules::Gap(reason), None, None),
+                        None if match source {
+                            ModuleSource::Provided if m.v["_freshness"].get("key").is_none()
+                                && m.v["_freshness"].get("signature").is_none() => false,
+                            ModuleSource::Snapshot { complete: false } => true,
+                            _ => !membership.matches(&id, m.v),
+                        } => {
+                            notes.push(format!("edge {id}: module identity cannot be verified against this snapshot's listing"));
+                            disputed = Some(m.get("_freshness").unwrap_or(*m).span());
+                            (Modules::Read { stale: true }, None, None)
+                        }
                         None if stale_flag(*m).is_some() => {
                             (Modules::Read { stale: true }, None, None)
                         }
@@ -777,7 +814,7 @@ pub fn read(
                 module_span: module_rows
                     .as_ref()
                     .and_then(|rows| rows.get(id.as_str()))
-                    .and_then(|m| m.get("_capability").or_else(|| stale_flag(*m)).map(J::span)),
+                    .and_then(|m| m.get("_capability").or_else(|| stale_flag(*m)).map(J::span)).or(disputed),
                 state: states.get(&id).copied(),
                 settings: effective(row, profiles.as_ref(), "deviceSettings"),
                 qos: effective(row, profiles.as_ref(), "QOS"),
@@ -1074,8 +1111,7 @@ fn edge(e: &Pre<'_>, ctx: &Ctx<'_>, reply: Option<J<'_>>) -> Edge {
     let mut notes = Vec::new();
     if matches!(e.modules, Modules::Read { stale: true }) {
         notes.push(
-            "edge modules stale after failed refresh, WAN and control plane settings unavailable"
-                .into(),
+            "edge modules stale or unverified, WAN and control plane settings unavailable".into(),
         );
     }
     if let Some(state) = e.state.and_then(|s| s.str("edgeState"))

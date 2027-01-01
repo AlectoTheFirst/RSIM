@@ -767,7 +767,8 @@ pub fn igp_tables(
         ext.vpc_peer.as_ref(),
         &ext.tunnel_ends,
         added,
-        ext.tunnel_changed,
+        ext.local_tunnel_changed(),
+        &ext.changed_tunnel_peers,
         &mut l,
     );
     let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
@@ -883,7 +884,8 @@ pub fn lower_state(
         ext.vpc_peer.as_ref(),
         &ext.tunnel_ends,
         added,
-        ext.tunnel_changed,
+        ext.local_tunnel_changed(),
+        &ext.changed_tunnel_peers,
         &mut l,
     );
     if let super::vxlan::Plan::Exact(t) = &tunnel {

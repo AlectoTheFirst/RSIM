@@ -243,7 +243,11 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
         forwarding_groups: forwarding::groups(a, &listed, top, total)?,
         branches: listed
             .iter()
-            .map(|b| branch_json(b, shared))
+            .map(|b| {
+                let mut row = branch_json(b, shared)?;
+                record_return_stop(a, b, &mut row.verdict);
+                Ok(row)
+            })
             .collect::<Render<_>>()?,
         replies: listed_replies(a, &listed)
             .map(|(forward_branch, r)| {
@@ -281,6 +285,19 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
         branches_cut: branches_cut(total.unwrap_or(usize::MAX), &listed),
         branches_overflow: total.is_none().then_some(true),
     })
+}
+
+// Delivery is still conclusive if the separate check of the return tuple
+// stopped. Retain the endpoint and put the reason on that branch only.
+fn record_return_stop(a: &Answer, branch: &BranchView<'_>, verdict: &mut VerdictJson) {
+    if let rsim_engine::ReturnTarget::Budget { nodes } =
+        a.runs[branch.run].return_target(branch.end)
+    {
+        verdict.reason = Some(ReasonJson {
+            code: "return_budget".into(),
+            detail: crate::claims::return_limit(nodes),
+        });
+    }
 }
 
 fn round_trips<'a>(
@@ -980,7 +997,11 @@ fn brief_answer_json(
             .iter()
             .map(|b| BranchBriefJson {
                 index: b.index,
-                verdict: VerdictJson::new(b.verdict),
+                verdict: {
+                    let mut verdict = VerdictJson::new(b.verdict);
+                    record_return_stop(a, b, &mut verdict);
+                    verdict
+                },
                 delay: DelayJson::new(&b.delay),
                 step_count: b.steps.len(),
                 round_trip: None,

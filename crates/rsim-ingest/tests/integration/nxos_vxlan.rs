@@ -901,6 +901,138 @@ fn an_empty_vni_section_is_an_empty_table() {
     );
 }
 
+#[test]
+fn malformed_vni_rows_cannot_prove_that_a_segment_is_absent() {
+    for (bytes, why) in [
+        (r#"{"TABLE_nve_vni":{"ROW_nve_vni":7}}"#, "ROW_nve_vni"),
+        (r#"{"TABLE_nve_vni":{}}"#, "ROW_nve_vni"),
+        (
+            r#"{"TABLE_nve_vni":{"ROW_nve_vni":[{"vni-state":"Up"}]}}"#,
+            "has no VNI",
+        ),
+    ] {
+        let t = estate(&Opts {
+            leaf2_vnis: Some(bytes),
+            ..Opts::default()
+        })
+        .builder
+        .build()
+        .unwrap();
+        let b = decap_of(&t, "192.0.2.2", 10010);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].outcome, Outcome::Unknown, "{bytes}");
+        assert!(b[0].reason.detail.contains(why), "{:?}", b[0].reason);
+    }
+    let t = estate(&Opts {
+        leaf2_vnis: Some(r#"{"TABLE_nve_vni":{"ROW_nve_vni":[]}}"#),
+        ..Opts::default()
+    })
+    .builder
+    .build()
+    .unwrap();
+    let b = decap_of(&t, "192.0.2.2", 10010);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].outcome, Outcome::Drop);
+    assert_eq!(b[0].reason.code, rsim_core::ReasonCode::NoSegment);
+}
+
+fn two_vnis(rows: &str) -> Twin {
+    let opts = Opts {
+        member: "  member vni 10010\n    ingress-replication protocol bgp\n  member vni 10020\n    ingress-replication protocol bgp\n",
+        ..Opts::default()
+    };
+    assemble(
+        [1, 2]
+            .into_iter()
+            .map(|n| {
+                let mut sections = sections(n, &opts);
+                if n == 2 {
+                    sections.get_mut("nve_vnis").unwrap().0 =
+                        format!(r#"{{"TABLE_nve_vni":{{"ROW_nve_vni":[{rows}]}}}}"#).into_bytes();
+                }
+                Input::Nxos {
+                    name: format!("leaf{n}"),
+                    config: config(n, &opts)
+                        .replace("vlan 1,10\n", "vlan 1,10,20\nvlan 20\n  vn-segment 10020\n")
+                        .into_bytes(),
+                    file: format!("leaf{n}/config"),
+                    collected: collected(n, &opts),
+                    sections,
+                }
+            })
+            .collect(),
+    )
+    .builder
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn conflicting_and_unread_states_only_affect_their_own_vni() {
+    let up = r#"{"vni":"10010","vni-state":"Up"}"#;
+    let down = r#"{"vni":"10010","vni-state":"Down"}"#;
+    let other = r#"{"vni":"10020","vni-state":"Up"}"#;
+    for (a, b) in [(up, down), (down, up)] {
+        let t = two_vnis(&format!("{a},{b},{other}"));
+        let incoming = decap_of(&t, "192.0.2.2", 10010);
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].outcome, Outcome::Unknown);
+        let spans = &incoming[0].spans;
+        for row in [1, 2] {
+            assert!(
+                spans.contains(&rsim_core::SourceSpan::row("leaf2/nve_vnis", row)),
+                "{spans:?}"
+            );
+        }
+        assert!(!spans.contains(&rsim_core::SourceSpan::row("leaf2/nve_vnis", 3)));
+        assert!(
+            incoming[0]
+                .reason
+                .detail
+                .contains("conflicting Up and Down reports for VNI 10010")
+        );
+        assert!(matches!(
+            decap_of(&t, "192.0.2.2", 10020)[0].outcome,
+            Outcome::Forward(_)
+        ));
+        for (src, dst) in [
+            ("198.51.100.11", "198.51.100.12"),
+            ("198.51.100.12", "198.51.100.11"),
+        ] {
+            let path = show(&run(&t, src, dst));
+            assert_eq!(path.len(), 1);
+            assert_eq!(path[0].0, VerdictKind::Unknown, "{path:#?}");
+            assert!(
+                has(&path[0].1, "conflicting Up and Down reports for VNI 10010"),
+                "{path:#?}"
+            );
+        }
+    }
+    let t = two_vnis(&format!(r#"{up},{up},{{"vni":"10020"}}"#));
+    let incoming = decap_of(&t, "192.0.2.2", 10020);
+    assert_eq!(incoming[0].outcome, Outcome::Unknown);
+    assert!(
+        incoming[0]
+            .reason
+            .detail
+            .contains("state of VNI 10020 not known")
+    );
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let path = show(&a);
+    assert_eq!(path.len(), 1);
+    assert_eq!(path[0].0, VerdictKind::Deliver, "{path:#?}");
+    assert!(has(&path[0].1, "leaf2/vxlan-decap VXLAN VNI 10010"));
+    let reply = a.reply_of(0).expect("a reply for the clean VNI");
+    assert_eq!(
+        reply.verdict().map(rsim_core::Verdict::kind),
+        Some(VerdictKind::Deliver)
+    );
+    assert!(has(
+        &show(reply)[0].1,
+        "leaf2/vxlan/encap/192.0.2.1 VXLAN VNI 10010"
+    ));
+}
+
 /// The run of a packet that leaf2 routes into VLAN 10 from its uplink.
 fn routed_by_leaf2(t: &Twin) -> Vec<(VerdictKind, Vec<String>)> {
     let h = Header::request(ip("172.16.0.0"), ip("198.51.100.12"), PROTO_TCP)

@@ -309,9 +309,14 @@ fn a_path_count_of_the_hub_that_differs_from_the_links_that_are_up_makes_each_st
 }
 
 fn wan_sections(live: u32) -> Sections {
+    wan_counts(live, 0)
+}
+
+fn wan_counts(live: u32, dead: u32) -> Sections {
     let mut m = base();
     let peers = &mut m.get_mut("sdwan_peers").unwrap()["e-br"];
     peers[0]["pathStatusCount"]["stable"] = json!(live);
+    peers[0]["pathStatusCount"]["dead"] = json!(dead);
     peers[1]["pathStatusCount"] = json!({"stable":1,"total":1});
     let modules = &mut m.get_mut("edges").unwrap()[0]["configuration"]["enterprise"]["modules"];
     modules[0]["edgeSpecificData"]["routedInterfaces"]
@@ -366,8 +371,10 @@ fn wan_loss_preserves_peer_evidence() {
     let cols = ["interface", "state", "state_reason", "far_paths"];
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
-    for live in [1, 2] {
-        let s = wan_sections(live);
+    // Include the incomplete and contradictory inventories as well as each complete split.
+    for (live, dead) in [(1, 0), (1, 1), (2, 1), (0, 2), (2, 0)] {
+        let unresolved = live == 1 || live + dead != 2;
+        let s = wan_counts(live, dead);
         let inputs = vec![Input::Velocloud {
             name: STORE.into(),
             sections: s.clone(),
@@ -411,9 +418,9 @@ fn wan_loss_preserves_peer_evidence() {
             assert_eq!(rows.len(), 2);
             assert_eq!(reverse.len(), 2);
             for iface in ["GE1", "GE2"] {
-                let want = if iface == failed {
+                let want = if iface == failed || live == 0 {
                     json!([iface, "down", null, live])
-                } else if live == 1 {
+                } else if unresolved {
                     json!([iface, null, "paths_differ", live])
                 } else {
                     json!([iface, "up", null, live])
@@ -427,7 +434,11 @@ fn wan_loss_preserves_peer_evidence() {
                 assert!(reverse.contains(&back), "{back} missing from {reverse:?}");
             }
             let answer = path(&on, hub);
-            if live == 1 {
+            if live == 0 {
+                assert!(
+                    matches!(answer.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoNeighbour)
+                );
+            } else if unresolved {
                 assert!(matches!(answer.verdict(), Some(Verdict::Unknown(r))
                     if r.code == ReasonCode::NotCollected && r.detail.contains("tunnel state")));
             } else {

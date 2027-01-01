@@ -1674,11 +1674,6 @@ impl L<'_> {
             }
             _ => (String::new(), Vec::new()),
         };
-        let remote_peers: BTreeSet<IpAddr> = remote
-            .iter()
-            .filter_map(|r| r.tunnel_end.as_ref().ok().copied())
-            .collect();
-        let vx = self.vxlan_layer2(tunnel, col, &bdf, &remote_peers);
         let added = matches!(&ext.pass, Pass::Scenario(sc) if sc.added_device);
         sum.tunnel = super::vxlan::summary(cfg, st, active, col, tunnel, added);
         // A flood copy toward an SVI with no collected MAC gives `Unknown`.
@@ -1691,9 +1686,18 @@ impl L<'_> {
                 .or_default()
                 .push((PortId::new(format!("svi-no-mac/{name}")), self.id(&f)));
         }
-        egress.extend(vx.egress);
-        for (b, ports) in vx.flood {
-            flood.entry(b).or_default().extend(ports);
+        // With no local bridge input, an encapsulator would be an entry
+        // point with no bridge domain. Keep the receiving side independent.
+        if has_flood {
+            let remote_peers: BTreeSet<IpAddr> = remote
+                .iter()
+                .filter_map(|r| r.tunnel_end.as_ref().ok().copied())
+                .collect();
+            let vx = self.vxlan_layer2(tunnel, col, &bdf, &remote_peers);
+            egress.extend(vx.egress);
+            for (b, ports) in vx.flood {
+                flood.entry(b).or_default().extend(ports);
+            }
         }
 
         // The SVI ports and the hand-off to layer 3.

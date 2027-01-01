@@ -14,7 +14,7 @@ use rsim_contract::blast::{
     PathDiff, PathSide, ROW_LIMIT, ROW_LIMIT_MAX, ResultChange, SweepCompletion, SweepMember,
     SweepOut, SymmetryDiff,
 };
-use rsim_contract::claim::{ClaimResult, Evidence};
+use rsim_contract::claim::ClaimResult;
 use rsim_contract::json::{
     AnswerBriefJson, BranchBriefJson, OutcomeJson, ReasonJson, ReplyBriefJson, StepLineJson,
     SummaryResultJson, VERSION, VerdictJson,
@@ -228,43 +228,54 @@ fn changes_json(
     Ok((rows, changes.len()))
 }
 
-/// The stateful symmetry of the answer `before` and of the answer `after`.
-/// A regression is a refuted row of `after` that `before` does not have,
-/// with no regard to the branch number. The list holds `limit` rows at
-/// most.
-fn symmetry(before: &Answer, after: &Answer, limit: usize) -> SymmetryDiff {
-    let (rb, before_incomplete) = crate::claims::symmetry_report(before);
-    let (ra, after_incomplete) = crate::claims::symmetry_report(after);
-    let key = |e: &Evidence| {
-        let mut v = crate::diff::plain(e);
-        if let Value::Object(m) = &mut v {
-            m.remove("subject");
-        }
-        v
-    };
-    let mut incomplete = Vec::new();
-    let missing_before = rb.iter().any(|row| row.subject == "path evidence");
-    for (side, missing) in [("before", before_incomplete), ("after", after_incomplete)] {
-        if missing {
-            incomplete.push(format!("{side} symmetry"));
-        }
-    }
-    let have: BTreeSet<String> = rb.iter().map(|r| key(r).to_string()).collect();
-    let regressions: Vec<&Evidence> = ra
-        .iter()
-        .filter(|e| {
-            e.result == ClaimResult::Refuted
-                && !have.contains(&key(e).to_string())
-                && !missing_before
-        })
-        .collect();
-    SymmetryDiff {
-        incomplete,
+/// Compare failures within the same request and response region. A
+/// listing limit can hide examples without changing the count.
+fn symmetry(before: &Answer, after: &Answer, limit: usize, flags: Option<u8>) -> SymmetryDiff {
+    use crate::claims::replies::Failures;
+    let (rb, before_incomplete, before_stops) = crate::claims::symmetry_report(before);
+    let (ra, after_incomplete, after_stops) = crate::claims::symmetry_report(after);
+    let mut result = SymmetryDiff {
         before: crate::claims::symmetry_state(before, &rb).to_string(),
         after: crate::claims::symmetry_state(after, &ra).to_string(),
-        regressions_total: regressions.len(),
-        regressions: regressions.into_iter().take(limit).cloned().collect(),
+        incomplete: Vec::new(),
+        regressions_total: 0,
+        regressions: Vec::new(),
+    };
+    for (side, missing, stops) in [
+        ("before", before_incomplete, before_stops),
+        ("after", after_incomplete, after_stops),
+    ] {
+        if missing {
+            result.incomplete.push(format!("{side} symmetry"));
+        }
+        for stop in stops.iter().filter(|e| e.reason == "return_budget") {
+            result
+                .incomplete
+                .push(format!("{side} {}. {}", stop.subject, stop.detail));
+        }
     }
+    if !ra.iter().any(|e| e.result == ClaimResult::Refuted) {
+        return result;
+    }
+    let arena = after
+        .input
+        .arena()
+        .scratch(ExecOptions::default().node_budget);
+    let old = Failures::read(before, flags, &arena);
+    let new = Failures::read(after, flags, &arena);
+    if (!before_incomplete && old.incomplete()) || (!after_incomplete && new.incomplete()) {
+        result.incomplete.push("reply origins".to_owned());
+    }
+    let (total, rows) = new.added(&old, limit, &mut result.incomplete);
+    if let Some(reason) = arena.fault() {
+        result
+            .incomplete
+            .push(format!("reply comparison stopped ({reason})"));
+    } else {
+        result.regressions_total = total;
+        result.regressions = rows;
+    }
+    result
 }
 
 /// A branch of a brief answer with its reply.
@@ -602,14 +613,19 @@ fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
             .all(|(x, y)| step_key(x) == step_key(y))
 }
 
-const CAUSE_LIMIT: &str = "The forwarding causes exceed the comparison limit.";
+#[cfg(test)]
+const CAUSE_LIMIT: &str = "forward paths beyond the 4096 branch limit per twin";
 const MAX_FLOWS: usize = 4096;
 const MAX_PAIRS: usize = 1 << 20;
+
+fn cause_limit(reason: impl Into<String>) -> QueryError {
+    QueryError::new(ErrorCode::ResourceLimit, reason.into())
+}
 
 fn charge(left: &mut usize, amount: usize) -> Result<(), QueryError> {
     *left = left
         .checked_sub(amount)
-        .ok_or_else(|| invalid(CAUSE_LIMIT.into()))?;
+        .ok_or_else(|| cause_limit(format!("flow grouping beyond {MAX_PAIRS} work units")))?;
     Ok(())
 }
 
@@ -643,7 +659,7 @@ fn flood_parts(
             next.push((rest, vec![i]));
         }
         if next.len() > MAX_FLOWS {
-            return Err(invalid(CAUSE_LIMIT.into()));
+            return Err(cause_limit(format!("flood partitions beyond {MAX_FLOWS}")));
         }
         parts = next;
     }
@@ -799,7 +815,7 @@ fn collapse_answer(
                 });
                 out.push(flow);
                 if out.len() > MAX_FLOWS {
-                    return Err(invalid(CAUSE_LIMIT.into()));
+                    return Err(cause_limit(format!("logical flows beyond {MAX_FLOWS}")));
                 }
             }
         }
@@ -1126,13 +1142,19 @@ fn group_causes(
     arena: &Arc<SetArena>,
 ) -> Result<BTreeMap<CauseKey, CauseAcc>, QueryError> {
     if before.branch_count().max(after.branch_count()) > MAX_FLOWS {
-        return Err(invalid(CAUSE_LIMIT.into()));
+        return Err(cause_limit(format!(
+            "forward paths beyond the {MAX_FLOWS} branch limit per twin"
+        )));
     }
     let mut work = MAX_PAIRS;
     let b_all = collapse_answer(before, arena, &mut work)?;
     let a_all = collapse_answer(after, arena, &mut work)?;
     if b_all.len().saturating_mul(a_all.len()) > MAX_PAIRS {
-        return Err(invalid(CAUSE_LIMIT.into()));
+        return Err(cause_limit(format!(
+            "logical flow pairs beyond {MAX_PAIRS} ({} flows before, {} after)",
+            b_all.len(),
+            a_all.len()
+        )));
     }
 
     let mut by_ep: BTreeMap<String, (Vec<LogicalFlow>, Vec<LogicalFlow>)> = BTreeMap::new();
@@ -1246,16 +1268,43 @@ pub(crate) fn forwarding(
     after: &Answer,
     twin: &Loaded,
 ) -> Result<Option<Vec<ImpactKind>>, QueryError> {
-    match group_causes(before, after, &arena(twin)) {
-        Ok(groups) => {
-            // Impact is the leading field of the ordered CauseKey.
-            let mut kinds: Vec<_> = groups.keys().map(|k| k.impact).collect();
-            kinds.dedup();
-            Ok(Some(kinds))
-        }
-        Err(e) if e.detail == CAUSE_LIMIT => Ok(None),
-        Err(e) => Err(e),
+    match forwarding_kinds(before, after, twin) {
+        Err(e) if e.code == ErrorCode::ResourceLimit => Ok(None),
+        value => value.map(Some),
     }
+}
+
+fn forwarding_kinds(
+    before: &Answer,
+    after: &Answer,
+    twin: &Loaded,
+) -> Result<Vec<ImpactKind>, QueryError> {
+    let groups = group_causes(before, after, &arena(twin))?;
+    // Impact is the leading field of the ordered CauseKey.
+    let mut kinds: Vec<_> = groups.keys().map(|k| k.impact).collect();
+    kinds.dedup();
+    Ok(kinds)
+}
+
+fn missing_causes(
+    incomplete: &mut Vec<String>,
+    error: QueryError,
+    before: &Answer,
+    after: &Answer,
+) {
+    // Keep the exact v2 scope marker for existing readers.
+    incomplete.push(BlastRadiusOut::FORWARDING_CAUSES.into());
+    let branches = |answer: &Answer| {
+        answer
+            .checked_branch_count()
+            .map_or_else(|| "count overflow".to_string(), |n| n.to_string())
+    };
+    incomplete.push(format!(
+        "{} (branches before {}, after {})",
+        error.detail,
+        branches(before),
+        branches(after)
+    ));
 }
 
 /// Render the grouped causes of changes to the forwarding paths.
@@ -1362,8 +1411,8 @@ pub fn radius_on(
     let mut incomplete = Vec::new();
     let (causes, causes_total) = match causes(&before, &after, &shared_arena, limit) {
         Ok(rows) => rows,
-        Err(e) if e.detail == CAUSE_LIMIT => {
-            incomplete.push("forwarding causes".into());
+        Err(e) if e.code == ErrorCode::ResourceLimit => {
+            missing_causes(&mut incomplete, e, &before, &after);
             (Vec::new(), 0)
         }
         Err(e) => return Err(e),
@@ -1371,7 +1420,7 @@ pub fn radius_on(
     if let Some(fault) = shared_arena.fault() {
         return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
     }
-    let symmetry = symmetry(&before, &after, limit);
+    let symmetry = symmetry(&before, &after, limit, input.reply_mask());
     let paths = limited_paths(&brief(&before)?, &brief(&after)?, limit);
     incomplete.extend_from_slice(&paths.incomplete);
     incomplete.extend_from_slice(&symmetry.incomplete);
@@ -1859,17 +1908,19 @@ pub fn sweep_with_cap(
             let after = commands::run_set(input, &member)?;
             let (_, changed, total) = visible_changes(&answer, &after, &arena(&member), limit)?;
             let mut paths = limited_paths(&lines, &brief(&after)?, 0);
-            if let Some(changes) = forwarding(&answer, &after, &member)? {
-                row.forwarding = changes;
-            } else {
-                paths.incomplete.push("forwarding causes".into());
+            match forwarding_kinds(&answer, &after, &member) {
+                Ok(changes) => row.forwarding = changes,
+                Err(e) if e.code == ErrorCode::ResourceLimit => {
+                    missing_causes(&mut paths.incomplete, e, &answer, &after);
+                }
+                Err(e) => return Err(e),
             }
             let count_changed = answer.checked_branch_count() != after.checked_branch_count();
             Ok((
                 changed,
                 total,
                 paths,
-                symmetry(&answer, &after, limit),
+                symmetry(&answer, &after, limit, input.reply_mask()),
                 count_changed,
             ))
         });
@@ -2258,11 +2309,11 @@ mod tests {
         let run = |q| rsim_engine::Executor::new(&twin).run(&q).unwrap();
         let complete = run(rsim_engine::Query::path(&twin, &h));
         let omitted = run(rsim_engine::Query::path(&twin, &h).without_reply());
-        let both = symmetry(&complete, &complete, 1);
+        let both = symmetry(&complete, &complete, 1, None);
         assert!(both.incomplete.is_empty());
         assert_eq!(both.before, "symmetric");
         assert_eq!(both.after, "symmetric");
-        let one = symmetry(&complete, &omitted, 1);
+        let one = symmetry(&complete, &omitted, 1, None);
         assert_eq!(one.incomplete, ["after symmetry"]);
         assert_eq!(one.before, "symmetric");
         let rows = crate::claims::symmetry(&omitted);
@@ -2272,6 +2323,103 @@ mod tests {
             "the query has no reply"
         );
         assert_eq!(one.after, "unknown");
+    }
+
+    #[test]
+    fn cause_branch_and_pair_limits_allow_the_boundary() {
+        let t = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&t, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let one = rsim_engine::Executor::new(&t).run(&q).unwrap();
+        // Each run contributes one branch and one logical flow. No flood
+        // partition work or additional steps can exhaust the work budget.
+        let repeated = |n| {
+            let mut answer = one.clone();
+            answer.runs.resize(n, one.runs[0].clone());
+            // Distinct entry points isolate the global pair bound from
+            // the subsequent per-interface intersection work.
+            for (index, run) in answer.runs.iter_mut().enumerate() {
+                let rsim_engine::Ingress::Found { interface, .. } = &mut run.ingress else {
+                    panic!()
+                };
+                *interface = rsim_core::InterfaceId::new(format!("eth{index}"));
+            }
+            answer
+        };
+        for (before, after, count) in [
+            (4095, 1, 1),
+            (4096, 1, 1),
+            (1, 4096, 1),
+            (1024, 1023, 1),
+            (1024, 1024, 0),
+        ] {
+            let arena = t.arena(None);
+            let (rows, total) = causes(&repeated(before), &repeated(after), &arena, 0).unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(total, count, "{before} before, {after} after");
+            assert_eq!(arena.fault(), None);
+        }
+        for (before, after, which) in [
+            (4097, 1, "4096"),
+            (1, 4097, "4096"),
+            (1024, 1025, "1048576"),
+        ] {
+            let e = causes(&repeated(before), &repeated(after), &t.arena(None), 0).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ResourceLimit);
+            assert!(e.detail.contains(which), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn unavailable_causes_keep_the_reason_and_the_completed_results() {
+        let mut candidate = commands::load("edge-dnat").unwrap();
+        candidate.identity = rsim_contract::twin::TwinJson::builtin("fan").unwrap();
+        candidate.twin = rsim_topologies::fan_stages(13, 2).build().unwrap();
+        let mut base = commands::load("mini-enterprise").unwrap();
+        base.identity = rsim_contract::twin::TwinJson::builtin("blocked").unwrap();
+        let d = rsim_topologies::Dev::new("r1", rsim_topologies::generic_router());
+        let mut blocked = rsim_engine::TwinBuilder::new();
+        blocked.add(d.ingress("eth0", "vrf", 1));
+        blocked.add(d.vrf(&[("eth0", "default")], "route", 2));
+        blocked.add(d.routes(
+            "default",
+            &[("198.51.100.0/24", rsim_functions::RouteKind::Null, &[])],
+            3,
+        ));
+        base.twin = blocked.build().unwrap();
+        let query = json!({
+            "topology": "fan", "ingress": "r1/eth0", "source.ip": "192.0.2.1",
+            "destination.ip": "198.51.100.1", "network.transport": "tcp",
+            "source.port": "40000", "destination.port": "80", "reply": false
+        });
+        let input = crate::args::set_query(query.as_object().unwrap(), &[]).unwrap();
+        let raw = commands::run_set(&input, &candidate).unwrap();
+        assert_eq!(raw.branch_count(), 8192);
+        let out = radius(&input, &candidate, &base, None).unwrap();
+        assert_eq!(out.changed_total, 1);
+        assert_eq!(out.changed.len(), 1);
+        assert!(out.causes.is_empty());
+        assert_eq!(out.causes_total, 0);
+        assert_eq!(out.incomplete[0], "forwarding causes");
+        let mut saved: BlastRadiusOut =
+            serde_json::from_value(serde_json::to_value(&out).unwrap()).unwrap();
+        assert_eq!(saved.cause_count(), None);
+        saved.incomplete = vec!["forwarding causes".into()];
+        assert_eq!(saved.cause_count(), None);
+        saved.incomplete = vec!["after paths".into()];
+        assert_eq!(saved.cause_count(), Some(0));
+        let text = crate::text::blast_radius(&out);
+        assert!(text.contains("Cause count unavailable"), "{text}");
+        assert!(text.contains("4096") && text.contains("8192"));
+        assert!(text.contains("changed results 1"));
+        assert!(!text.contains("causes 0"));
+        let both = radius(&input, &candidate, &candidate, Some(0)).unwrap();
+        assert_eq!(both.changed_total, 0);
+        assert!(crate::text::blast_radius(&both).contains("Cause count unavailable"));
+        let complete = radius(&input, &base, &base, None).unwrap();
+        assert!(crate::text::blast_radius(&complete).contains("causes 0"));
     }
 
     #[test]
@@ -2286,7 +2434,7 @@ mod tests {
             CAUSE_LIMIT
         );
         assert_eq!(arena.local_nodes(), 0);
-        let comparison = symmetry(&answer, &answer, 0);
+        let comparison = symmetry(&answer, &answer, 0, None);
         assert_eq!(comparison.incomplete, ["before symmetry", "after symmetry"]);
         assert_eq!(
             member_result(

@@ -414,15 +414,112 @@ fn a_stopped_guest_drops_at_its_port() {
 }
 
 #[test]
-fn a_bgp_host_route_through_2_guests_delivers_at_both() {
-    let t = twin();
-    let a = run(&t, "192.0.2.50", "192.0.2.140", false);
-    assert_eq!(
-        delivered(&a),
-        BTreeSet::from(["vm-a-201-net0".to_string(), "vm-b-202-net0".to_string()]),
-        "{:?}",
-        a.branches().map(|b| b.verdict.clone()).collect::<Vec<_>>()
-    );
+fn a_bgp_host_route_only_delivers_at_guests_with_an_observed_vip() {
+    let vip = "192.0.2.140";
+    for ecmp in [false, true] {
+        for owners in [0, 1, 2, 0] {
+            let mut inputs = inputs_with(false);
+            if !ecmp {
+                let Input::Vyos { collected, .. } = &mut inputs[0] else {
+                    unreachable!()
+                };
+                collected.routes.remove(4);
+            }
+            let Input::Pve { sections, .. } = &mut inputs[2] else {
+                unreachable!()
+            };
+            let (bytes, _) = sections.get_mut("guest_interfaces").unwrap();
+            let mut agents: Value = serde_json::from_slice(bytes).unwrap();
+            let address = json!({"ip-address":vip,"ip-address-type":"ipv4","prefix":32});
+            if owners >= 1 {
+                agents["202"][0]["ip-addresses"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(address.clone());
+            }
+            if owners == 2 {
+                agents["201"] = json!([{"name":"ens18","hardware-address":G1,"ip-addresses":[
+                    {"ip-address":"192.0.2.30","ip-address-type":"ipv4","prefix":26},address]}]);
+            }
+            *bytes = serde_json::to_vec(&agents).unwrap();
+            let estate = assemble(inputs);
+            let t = estate.builder.build().unwrap();
+            assert_eq!(
+                t.attachments()
+                    .iter()
+                    .filter(|a| a.address == ip(vip))
+                    .count(),
+                owners
+            );
+            let h = Header::request(ip("192.0.2.50"), ip(vip), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(2);
+            let a = Executor::new(&t).run(&Query::path(&t, &h)).unwrap();
+            let mut checked = BTreeSet::new();
+            for b in a.branches() {
+                let next = b
+                    .steps
+                    .iter()
+                    .find(|s| {
+                        s.function.as_str().ends_with("/check")
+                            && s.function.as_str().starts_with(N)
+                    })
+                    .unwrap();
+                let (name, proven) = if next.function.as_str() == format!("{N}/tap202i0/check") {
+                    ("vm-b-202-net0", owners >= 1)
+                } else {
+                    assert_eq!(next.function.as_str(), format!("{N}/tap201i0/check"));
+                    assert!(ecmp);
+                    ("vm-a-201-net0", owners == 2)
+                };
+                assert!(checked.insert(name), "ecmp {ecmp} owners {owners} {name}");
+                let hop = if name == "vm-b-202-net0" {
+                    "192.0.2.31"
+                } else {
+                    "192.0.2.30"
+                };
+                assert!(b.steps.iter().any(|s| s.function.as_str() == "r1/route"
+                    && s.reason.detail
+                        == format!("{vip}/32 (bgp) in VRF default via {hop} on eth0.10")));
+                if proven {
+                    assert_eq!(
+                        b.verdict,
+                        &Verdict::Deliver(Destination::Endpoint(name.into()))
+                    );
+                    let reply = a.reply_of(b.index).expect("reply from the VIP owner");
+                    assert!(reply.branch_count() > 0);
+                    for r in reply.branches() {
+                        assert_eq!(r.verdict.kind(), VerdictKind::Deliver, "{:?}", r.verdict);
+                        assert_eq!(
+                            reply.runs[r.run].return_target(r.end),
+                            rsim_engine::ReturnTarget::Sender
+                        );
+                    }
+                } else {
+                    assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+                    assert_eq!(b.steps.last().unwrap().function, next.function);
+                    assert!(
+                        next.reason.detail.contains("192.0.2.140"),
+                        "{:?}",
+                        next.reason
+                    );
+                    assert!(
+                        next.reason.detail.contains("as a next hop"),
+                        "{:?}",
+                        next.reason
+                    );
+                    assert!(!next.provenance.is_empty());
+                    assert!(a.reply_of(b.index).is_none());
+                }
+            }
+            assert_eq!(checked.len(), if ecmp { 2 } else { 1 });
+            assert_eq!(
+                delivered(&run(&t, "192.0.2.50", "192.0.2.31", true)),
+                BTreeSet::from(["vm-b-202-net0".into()])
+            );
+        }
+    }
 }
 
 #[test]
@@ -968,44 +1065,32 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
         ));
         items
     };
-    let owners = |e: &Estate, addr: &str| {
+    let next_hops = |e: &Estate, addr: &str| {
         e.guests
             .iter()
-            .filter(|g| {
-                g.addresses
-                    .iter()
-                    .zip(&g.address_sources)
-                    .any(|(a, s)| a == addr && s == "bgp_route")
-            })
+            .filter(|g| g.routed_destinations.iter().any(|a| a == addr))
             .map(|g| g.name.clone())
             .collect::<BTreeSet<_>>()
     };
     let addr = "203.0.113.9";
     let one = assemble(inputs("RED", false, false));
-    assert_eq!(owners(&one, addr), BTreeSet::from(["vm-b".to_string()]));
+    assert_eq!(next_hops(&one, addr), BTreeSet::from(["vm-b".to_string()]));
     assert_eq!(
-        owners(&one, "2001:db8::9"),
+        next_hops(&one, "2001:db8::9"),
         BTreeSet::from(["vm-b".to_string()])
     );
     let t = one.builder.build().unwrap();
-    let proof = t
-        .attachments()
-        .iter()
-        .filter(|a| a.address == ip(addr))
-        .collect::<Vec<_>>();
-    assert_eq!(proof.len(), 1);
-    assert!(
-        proof[0]
-            .provenance
-            .contains(&row_span("r1", "routes", "b1", 8))
-    );
+    let hop = one.guests.iter().find(|g| g.name == "vm-b").unwrap();
+    assert!(hop.provenance.contains(&row_span("r1", "routes", "b1", 8)));
+    assert!(!t.attachments().iter().any(|a| a.address == ip(addr)));
     assert_eq!(
-        path(&run(&t, addr, "192.0.2.30", false), 0)[0],
-        format!("{N}/host/tap202i0")
+        run(&t, addr, "192.0.2.30", false)
+            .verdict()
+            .map(Verdict::kind),
+        Some(VerdictKind::Unknown)
     );
 
     let neighbour_span = row_span("r1", "neighbours", "b3", 1);
-    assert!(proof[0].provenance.contains(&neighbour_span));
     assert!(
         one.guests
             .iter()
@@ -1025,11 +1110,11 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
 
     let both = assemble(inputs("RED", false, true));
     assert_eq!(
-        owners(&both, addr),
+        next_hops(&both, addr),
         BTreeSet::from(["vm-a".to_string(), "vm-b".to_string()])
     );
     let wrong = assemble(inputs("BLUE", false, true));
-    assert!(owners(&wrong, addr).is_empty());
+    assert!(next_hops(&wrong, addr).is_empty());
     assert!(
         wrong.notes["r1"]
             .iter()
@@ -1042,14 +1127,14 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
     collected
         .neighbours
         .retain(|n| n.ip.value() != Some(ip("192.0.2.31")));
-    assert!(owners(&assemble(missing), addr).is_empty());
+    assert!(next_hops(&assemble(missing), addr).is_empty());
 
     let mut isolated_mac = inputs("RED", false, false);
     let Input::Vyos { collected, .. } = &mut isolated_mac[0] else {
         unreachable!()
     };
     collected.neighbours[1] = neighbour("eth0.10", "192.0.2.31", "00:00:5e:00:53:41", 1);
-    assert!(owners(&assemble(isolated_mac), addr).is_empty());
+    assert!(next_hops(&assemble(isolated_mac), addr).is_empty());
 
     let mut gone = assemble(inputs("RED", true, false));
     gone.builder.share(t.shared_functions());
@@ -1127,9 +1212,22 @@ fn cloud_init_alone_cannot_select_a_guest_or_a_bgp_next_hop() {
         }
         inputs
     };
-    let observed = assemble(inputs(true)).builder.build().unwrap();
+    let with_agent = assemble(inputs(true));
+    assert!(
+        with_agent
+            .guests
+            .iter()
+            .any(|g| g.guest == "201" && g.routed_destinations.iter().any(|a| a == "203.0.113.9"))
+    );
+    let observed = with_agent.builder.build().unwrap();
     let addresses = ["192.0.2.45", "2001:db8::45", "203.0.113.9"];
-    for addr in addresses {
+    assert!(
+        !observed
+            .attachments()
+            .iter()
+            .any(|a| a.address == ip(addresses[2]))
+    );
+    for &addr in &addresses[..2] {
         assert!(
             observed
                 .attachments()
@@ -1286,7 +1384,11 @@ fn a_unique_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
         collected.routes.push(route);
         let e = assemble(items);
         let guest = e.guests.iter().find(|g| g.guest == "202").unwrap();
-        assert_eq!(guest.addresses.iter().any(|a| a == "203.0.113.9"), expected);
+        assert_eq!(
+            guest.routed_destinations.iter().any(|a| a == "203.0.113.9"),
+            expected
+        );
+        assert!(!guest.addresses.iter().any(|a| a == "203.0.113.9"));
         if !expected {
             assert!(
                 e.notes["r1"]
@@ -1295,11 +1397,10 @@ fn a_unique_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
             );
         }
         let t = e.builder.build().unwrap();
-        assert_eq!(
-            t.attachments()
+        assert!(
+            !t.attachments()
                 .iter()
-                .any(|a| a.address == ip("203.0.113.9")),
-            expected
+                .any(|a| a.address == ip("203.0.113.9"))
         );
         assert!(
             t.attachments()

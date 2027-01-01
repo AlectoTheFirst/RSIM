@@ -4,10 +4,11 @@
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrField, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlagsCond, FlowState,
-    Fragment, FragmentCond, FunctionId, FunctionKind, HeaderField, MatchFields, NetFunction,
-    PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PacketSet, ReasonCode, Rewrite, RulePredicate, Session,
-    SessionDirection, SessionMatch, ValueCond,
+    AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency,
+    FieldValue, FlagsCond, FlowState, Fragment, FragmentCond, FunctionId, FunctionKind,
+    HeaderField, MatchFields, NetFunction, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PacketSet,
+    ReasonCode, Rewrite, RulePredicate, Session, SessionDirection, SessionMatch, SessionPhase,
+    ValueCond,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -67,9 +68,8 @@ pub enum FirstPacket {
     TcpSyn,
 }
 
-/// The action of each connection state. The packets of a session have the
-/// state established. A packet with no session has the state new, related
-/// or invalid by `first_packet`.
+/// The configured action follows classification. Netfilter checks the
+/// phase and direction before it grants an established exemption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateActions {
     pub established: StateAction,
@@ -294,6 +294,64 @@ const TCP_CONNTRACK_FLAGS: u8 = 0x37;
 /// session: SYN, SYN and URG, ACK, and ACK and URG.
 const TCP_NEW_FLAGS: [u8; 4] = [0x02, 0x22, 0x10, 0x30];
 
+/// Linux tcp_conntracks, after tcp_valid_flags. Sequence numbers and
+/// windows are assumed valid. A closing flow needs additional history.
+fn transitions(
+    phase: SessionPhase,
+    direction: SessionDirection,
+    packets: PacketSet,
+    invalid: &mut PacketSet,
+) -> Vec<(PacketSet, SessionPhase)> {
+    use SessionDirection::{Forward, Reply};
+    use SessionPhase::*;
+    if packets.is_empty() {
+        return Vec::new();
+    }
+    match phase {
+        Tuple => return vec![(packets, Tuple)],
+        UdpUnreplied => return vec![(packets, if direction == Reply { Tuple } else { phase })],
+        Closing => return vec![(packets, Closing)],
+        _ => {}
+    }
+    let mut parts = Vec::new();
+    let mut remaining = packets;
+    // RST, SYN-ACK, SYN and FIN are disjoint after the syntax check.
+    // The remaining packets carry ACK, possibly with URG.
+    for (mask, flags) in [(4, 4), (0x12, 0x12), (2, 2), (1, 1), (0, 0)] {
+        if remaining.is_empty() {
+            break;
+        }
+        let split = remaining.split(&RulePredicate::exact(tcp_flags(mask, flags)));
+        remaining = split.unmatched;
+        debug_assert!(split.uncertain.is_empty());
+        if split.matched.is_empty() {
+            continue;
+        }
+        let next = match (direction, phase, flags) {
+            (_, _, 4) => Closing,
+            (Reply, SynSent | SynSentReply | SimultaneousOpen, 0x12) => SynReceived,
+            (Forward, SimultaneousOpen | SynReceived, 0x12) => SynReceived,
+            (Forward, _, 0x12) => {
+                *invalid = invalid.union(&split.matched);
+                continue;
+            }
+            (Reply, SynSent | SynSentReply | SimultaneousOpen, 2) => SimultaneousOpen,
+            (Reply, _, 2)
+            | (_, SynSent | SynSentReply | SimultaneousOpen, 1)
+            | (Forward, SynSent | SynSentReply | SimultaneousOpen, 0) => {
+                *invalid = invalid.union(&split.matched);
+                continue;
+            }
+            (_, _, 1) => Closing,
+            (Forward, SynReceived, 0) | (Reply, LooseAck, _) => Established,
+            (Reply, SynSent, 0) => SynSentReply,
+            _ => phase,
+        };
+        parts.push((split.matched, next));
+    }
+    parts
+}
+
 /// Looks up the sessions of the device. A reply reverses the binding and
 /// a forward match reapplies it. With [`FirstPacket::Netfilter`], each NAT
 /// hook applies its side after recognition. The established action applies
@@ -333,6 +391,7 @@ impl SessionLookup {
         ctx: &Context,
         state: &FlowState,
         first: &mut FirstStates,
+        out: &mut Vec<Branch>,
     ) {
         if later.is_empty() {
             return;
@@ -352,11 +411,45 @@ impl SessionLookup {
             }
         }
         let mut uncertain = later.empty();
-        let tcp = take(&mut rest, &mut uncertain, proto(PROTO_TCP));
+        let mut tcp = take(&mut rest, &mut uncertain, proto(PROTO_TCP));
         let icmp = take(&mut rest, &mut uncertain, proto(PROTO_ICMP));
         let icmp6 = take(&mut rest, &mut uncertain, proto(PROTO_ICMPV6));
         if self.states.first_packet == FirstPacket::Netfilter {
             rest = rest.reassemble_later_udp();
+            if !tcp.is_empty() {
+                let whole = tcp.reassemble_later_tcp();
+                let states = FirstPacket::Netfilter.states(&whole);
+                let mut candidates = Vec::new();
+                self.classified(states, ctx, state, true, &mut candidates);
+                candidates.push(self.meta.drop(
+                    tcp.clone(),
+                    ReasonCode::Denied,
+                    "TCP reassembly failed",
+                    ctx,
+                    state,
+                ));
+                let count = u32::try_from(candidates.len()).expect("bounded TCP states");
+                for (index, b) in candidates.into_iter().enumerate() {
+                    let label = match b.ctx.session {
+                        Attr::Known(SessionMatch::Invalid) => {
+                            "Reassembled TCP packet is invalid".to_owned()
+                        }
+                        _ => b.reason.detail.clone(),
+                    };
+                    out.push(
+                        b.with_assumption(label.clone())
+                            .with_alternative(Alternative {
+                                choice: self.meta.id.clone(),
+                                kind: AlternativeKind::Candidate,
+                                key: "TCP fragment reassembly".into(),
+                                index: index as u32,
+                                count,
+                                label,
+                            }),
+                    );
+                }
+                tcp = tcp.empty();
+            }
         }
         first.new = first.new.union(&rest);
         for (set, reason) in [
@@ -607,10 +700,7 @@ impl NetFunction for SessionLookup {
         // Check before matching so no binding rewrites an invalid packet.
         let mut bad_flags = input.empty();
         let mut unknown_flags = input.empty();
-        if self.states.first_packet == FirstPacket::Netfilter
-            && kept.is_none()
-            && !sessions.is_empty()
-        {
+        if self.states.first_packet == FirstPacket::Netfilter && !sessions.is_empty() {
             let mut tcp = take(&mut rest, &mut unknown_flags, proto(PROTO_TCP));
             if !tcp.is_empty() {
                 for value in [0x02, 0x22, 0x12, 0x04, 0x14, 0x11, 0x31, 0x10, 0x30] {
@@ -666,43 +756,63 @@ impl NetFunction for SessionLookup {
                         .as_ref()
                         .zip(ctx.ingress_interface.known())
                         .is_some_and(|(created, current)| created != current);
-                let action = if returning_forward {
+                let phase = state.phase(dev, index);
+                let awaiting = dir == SessionDirection::Forward && phase.awaiting_reply();
+                let action = if returning_forward || awaiting {
                     StateAction::Continue
                 } else {
                     self.states.established
                 };
                 if !split.matched.is_empty() {
-                    let (outcome, code) = match action {
-                        StateAction::Accept | StateAction::Continue => {
-                            if action == StateAction::Continue {
-                                detail.push_str(if returning_forward {
-                                    ", forward packet on another ingress"
-                                } else {
-                                    ", no state policy action for established"
-                                });
+                    if phase == SessionPhase::Closing {
+                        out.push(self.meta.unknown(
+                            split.matched,
+                            ReasonCode::MatchUnknown,
+                            "closing TCP session needs further packet history",
+                            ctx,
+                            state,
+                        ));
+                    } else {
+                        let (outcome, code) = match action {
+                            StateAction::Accept | StateAction::Continue => {
+                                if action == StateAction::Continue {
+                                    detail.push_str(if awaiting {
+                                        ", no reply yet, new"
+                                    } else if returning_forward {
+                                        ", forward packet on another ingress"
+                                    } else {
+                                        ", no state policy action for established"
+                                    });
+                                }
+                                (
+                                    rsim_core::Outcome::Forward(self.next.clone()),
+                                    ReasonCode::SessionMatched,
+                                )
                             }
-                            (
-                                rsim_core::Outcome::Forward(self.next.clone()),
-                                ReasonCode::SessionMatched,
-                            )
+                            StateAction::Drop => {
+                                detail.push_str(", state policy drops established");
+                                (rsim_core::Outcome::Drop, ReasonCode::Denied)
+                            }
+                            StateAction::Unknown => {
+                                detail.push_str(", state policy action for established not known");
+                                (rsim_core::Outcome::Unknown, ReasonCode::MatchUnknown)
+                            }
+                        };
+                        for (packets, next) in
+                            transitions(phase, dir, split.matched, &mut bad_flags)
+                        {
+                            let mut updated = state.matched(dev, index, dir, defer);
+                            updated.advance_phase(dev, index, next);
+                            out.push(Branch::new(
+                                packets,
+                                outcome.clone(),
+                                rsim_core::Reason::new(code, detail.clone()),
+                                c.clone(),
+                                updated,
+                                self.meta.delay(),
+                            ));
                         }
-                        StateAction::Drop => {
-                            detail.push_str(", state policy drops established");
-                            (rsim_core::Outcome::Drop, ReasonCode::Denied)
-                        }
-                        StateAction::Unknown => {
-                            detail.push_str(", state policy action for established not known");
-                            (rsim_core::Outcome::Unknown, ReasonCode::MatchUnknown)
-                        }
-                    };
-                    out.push(Branch::new(
-                        split.matched,
-                        outcome,
-                        rsim_core::Reason::new(code, detail),
-                        c,
-                        state.matched(dev, index, dir, defer),
-                        self.meta.delay(),
-                    ));
+                    }
                 }
                 push_nonempty(
                     &mut out,
@@ -739,7 +849,10 @@ impl NetFunction for SessionLookup {
                     state,
                 ),
             );
-            return out;
+            if bad_flags.is_empty() && unknown_flags.is_empty() {
+                return out;
+            }
+            rest = input.empty();
         }
         let mut first = self.states.first_packet.states(&rest);
         first.invalid = first.invalid.union(&bad_flags);
@@ -751,22 +864,54 @@ impl NetFunction for SessionLookup {
                 .unknown
                 .push((parts.uncertain, "fragment state or ICMP type not known"));
         }
-        self.later_fragments(&parts.later, ctx, state, &mut first);
+        self.later_fragments(&parts.later, ctx, state, &mut first, &mut out);
         let invalid = self.related(&parts.errors, ctx, state, &mut out);
         first.invalid = first.invalid.union(&invalid);
-        if !first.new.is_empty() {
+        self.classified(first, ctx, state, false, &mut out);
+        out
+    }
+}
+
+impl SessionLookup {
+    fn classified(
+        &self,
+        first: FirstStates,
+        ctx: &Context,
+        state: &FlowState,
+        reassembled: bool,
+        out: &mut Vec<Branch>,
+    ) {
+        let new = |packets: PacketSet, phase| {
             let mut c = ctx.clone();
             c.session = Attr::Known(SessionMatch::New {
-                entry: first.new.clone(),
+                entry: packets.clone(),
             });
-            out.push(self.meta.forward(
-                first.new,
-                &self.next,
-                ReasonCode::Passed,
-                "no session, new",
-                c,
-                state,
-            ));
+            let detail = match phase {
+                SessionPhase::SynSent if reassembled => "Reassembled TCP packet starts with a SYN",
+                SessionPhase::LooseAck if reassembled => {
+                    "Reassembled TCP packet starts with an ACK"
+                }
+                _ => "no session, new",
+            };
+            let mut b =
+                self.meta
+                    .forward(packets, &self.next, ReasonCode::Passed, detail, c, state);
+            b.state.begin_session(&self.meta.device, phase);
+            b
+        };
+        let mut rest = first.new;
+        if !rest.is_empty() && self.states.first_packet == FirstPacket::Netfilter {
+            // The flow key omits flags. Separate these histories before that projection.
+            let tcp = rest.split(&RulePredicate::exact(proto(PROTO_TCP))).matched;
+            if !tcp.is_empty() {
+                rest = rest.difference(&tcp);
+                let split = tcp.split(&RulePredicate::exact(tcp_flags(TCP_SYN, TCP_SYN)));
+                push_nonempty(out, new(split.matched, SessionPhase::SynSent));
+                push_nonempty(out, new(split.unmatched, SessionPhase::LooseAck));
+            }
+        }
+        if !rest.is_empty() {
+            out.push(new(rest, SessionPhase::Tuple));
         }
         if !first.invalid.is_empty() {
             let mut c = ctx.clone();
@@ -802,7 +947,6 @@ impl NetFunction for SessionLookup {
                     .unknown(set, ReasonCode::MatchUnknown, reason, ctx, state),
             );
         }
-        out
     }
 }
 
@@ -1691,6 +1835,9 @@ mod tests {
         let session = commit
             .apply(&first.packets, &first.ctx, &first.state)
             .remove(0);
+        // A valid in-window SYN opens SYN_SENT. No ACK has completed the handshake.
+        let dev = DeviceId::new("fw");
+        assert_eq!(session.state.phase(&dev, 0), SessionPhase::SynSent);
         let reply = session.packets.reply();
         let parts = lookup.apply(&reply, &ctx(), &session.state);
         let dropped = parts
@@ -1708,11 +1855,120 @@ mod tests {
                 .split(&RulePredicate::exact(tcp_flags(255, flags)))
                 .matched;
             assert!(!one.is_empty());
-            assert_eq!(
-                one.is_subset(&accepted),
-                matches!(flags & 0x37, 2 | 34 | 18 | 4 | 20 | 17 | 49 | 16 | 48)
+            // Linux tcp_valid_flags and tcp_conntracks, REPLY / SYN_SENT.
+            // RST and RST+ACK close, a second SYN opens simultaneously,
+            // SYN+ACK advances, and an ACK is ignored by TCP tracking.
+            let (fin, syn, rst, ack, urg) = (
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 4 != 0,
+                flags & 16 != 0,
+                flags & 32 != 0,
+            );
+            let expected = match (fin, syn, rst, ack, urg) {
+                (false, false, true, _, false) => Some(SessionPhase::Closing),
+                (false, true, false, false, _) => Some(SessionPhase::SimultaneousOpen),
+                (false, true, false, true, false) => Some(SessionPhase::SynReceived),
+                (false, false, false, true, _) => Some(SessionPhase::SynSentReply),
+                _ => None,
+            };
+            assert_eq!(one.is_subset(&accepted), expected.is_some(), "{flags:#x}");
+            let single = lookup.apply(&one, &ctx(), &session.state);
+            assert_eq!(single.len(), 1);
+            let b = &single[0];
+            if let Some(phase) = expected {
+                assert_eq!(b.reason.code, ReasonCode::SessionMatched);
+                assert_eq!(b.state.phase(&dev, 0), phase);
+            } else {
+                assert_eq!(b.outcome, Outcome::Drop);
+                assert_eq!(b.ctx.session, Attr::Known(SessionMatch::Invalid));
+                assert_eq!(b.state, session.state);
+            }
+        }
+        let packet = |flags| {
+            reply
+                .split(&RulePredicate::exact(tcp_flags(255, flags)))
+                .matched
+        };
+        let syn_ack = lookup
+            .apply(&packet(0x12), &ctx(), &session.state)
+            .remove(0);
+        let ack = PacketSet::single(&arena, &tcp(Some(0x10)));
+        let ready = lookup.apply(&ack, &ctx(), &syn_ack.state).remove(0);
+        assert_eq!(ready.state.phase(&dev, 0), SessionPhase::Established);
+        assert!(!ready.state.same_shape(&session.state));
+        for flags in [0x11, 0x31] {
+            let fin = packet(flags);
+            let mut other = ctx();
+            other.vrf = Attr::Known("red".into());
+            for (context, state, accepted) in [
+                (ctx(), &ready.state, true),
+                (other, &ready.state, false),
+                (ctx(), &session.state, false),
+                (ctx(), &FlowState::new(), false),
+            ] {
+                let b = lookup.apply(&fin, &context, state).remove(0);
+                assert_eq!(b.reason.code == ReasonCode::SessionMatched, accepted);
+                assert_eq!(b.outcome == Outcome::Drop, !accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_fin_ack_cannot_use_the_inverse_of_a_translated_syn() {
+        let arena = SetArena::standalone();
+        let dev = DeviceId::new("fw");
+        let input = PacketSet::single(&arena, &tcp(Some(2)));
+        let mut policy = lookup(StateAction::Drop, FirstPacket::Netfilter);
+        let opening = policy.apply(&input, &ctx(), &FlowState::new()).remove(0);
+        let translated = opening.packets.rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Known("203.0.113.7".parse().unwrap())),
+            src_port: Some(FieldValue::Known(42000)),
+            ..Default::default()
+        });
+        let commit = SessionCommit {
+            meta: meta("commit"),
+            next: FunctionId::new("fw/out"),
+            keep_untranslated: false,
+        };
+        let mut state = commit
+            .apply(&translated, &opening.ctx, &opening.state)
+            .remove(0)
+            .state;
+        state.start_reply();
+        assert_eq!(state.phase(&dev, 0), SessionPhase::SynSent);
+        let fin = translated.trace_reply(Some(0x11));
+        for action in [
+            StateAction::Drop,
+            StateAction::Continue,
+            StateAction::Accept,
+        ] {
+            policy.states.invalid = action;
+            let results = policy.apply(&fin, &ctx(), &state);
+            assert_eq!(results.len(), 1);
+            let branch = &results[0];
+            assert_eq!(branch.ctx.session, Attr::Known(SessionMatch::Invalid));
+            assert_eq!(branch.outcome == Outcome::Drop, action == StateAction::Drop);
+            assert_eq!(branch.packets, fin);
+            assert_eq!(branch.state, state);
+            assert!(
+                branch
+                    .state
+                    .translate_at(&dev, 0, AddrField::Dst, &fin)
+                    .is_none()
             );
         }
+        let syn_ack = translated.trace_reply(Some(0x12));
+        let valid = policy.apply(&syn_ack, &ctx(), &state).remove(0);
+        assert_eq!(valid.reason.code, ReasonCode::SessionMatched);
+        assert_eq!(valid.packets, syn_ack);
+        let (original, _, changed) = valid
+            .state
+            .translate_at(&dev, 0, AddrField::Dst, &syn_ack)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(original, input.trace_reply(Some(0x12)));
+        assert!(arena.fault().is_none());
     }
 
     #[test]

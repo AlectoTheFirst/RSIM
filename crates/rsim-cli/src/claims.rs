@@ -1,6 +1,8 @@
 //! The claims of a loaded twin: the evidence rows of each claim on its
 //! scope.
 
+pub(crate) mod replies;
+
 use std::any::Any;
 use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -663,18 +665,24 @@ fn unfinished(a: &Answer) -> Vec<Evidence> {
         for (run, r) in answer.runs.iter().enumerate() {
             let mut check =
                 |end: &rsim_engine::End, edge: Option<(usize, usize, &rsim_core::TraceStep)>| {
-                    let Verdict::Unknown(why) = &end.verdict else {
-                        return;
-                    };
-                    let code = match why.code {
-                        ReasonCode::RoutingBudget => "routing_budget",
-                        ReasonCode::RoutingInternal => "routing_internal",
-                        ReasonCode::SetBudget => "set_budget",
-                        ReasonCode::StepBudget => "step_budget",
+                    let at = edge.map(|(n, e, _)| (n, e));
+                    let (code, detail) = match (&end.verdict, r.return_target(at)) {
+                        (_, rsim_engine::ReturnTarget::Budget { nodes }) => {
+                            ("return_budget", return_limit(nodes))
+                        }
+                        (Verdict::Unknown(why), _) => {
+                            let code = match why.code {
+                                ReasonCode::RoutingBudget => "routing_budget",
+                                ReasonCode::RoutingInternal => "routing_internal",
+                                ReasonCode::SetBudget => "set_budget",
+                                ReasonCode::StepBudget => "step_budget",
+                                _ => return,
+                            };
+                            (code, why.detail.clone())
+                        }
                         _ => return,
                     };
                     let leg = reply.map_or_else(|| "request".into(), |i| format!("reply {i}"));
-                    let at = edge.map(|(n, e, _)| (n, e));
                     let function = edge.map(|(_, _, step)| step.function.as_str());
                     let origins = reply.and_then(|_| owners.get(&std::ptr::from_ref(answer)));
                     out.push(Evidence {
@@ -687,7 +695,7 @@ fn unfinished(a: &Answer) -> Vec<Evidence> {
                         observed: Some(json!({"complete":false,"reply":reply,"owners":origins,
                         "run":run,"terminal":at,"function":function})),
                         reason: code.into(),
-                        detail: why.detail.clone(),
+                        detail,
                         provenance: edge
                             .map(|(_, _, step)| spans(&step.provenance))
                             .unwrap_or_default(),
@@ -876,10 +884,15 @@ fn symmetry_rows(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
 
 /// A reply that runs to a genuinely unresolved hop is still a completed
 /// calculation. Keep the missing-work flag independent of the claim result.
-pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
+pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool, Vec<Evidence>) {
     let mut incomplete = false;
     let rows = symmetry_rows(a, &mut incomplete);
-    (rows, incomplete || !unfinished(a).is_empty())
+    let stops = unfinished(a);
+    (rows, incomplete || !stops.is_empty(), stops)
+}
+
+pub(crate) fn return_limit(nodes: usize) -> String {
+    format!("Return verification exceeded the limit of {nodes} nodes.")
 }
 
 fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
@@ -1004,9 +1017,22 @@ fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
             if rb.verdict.kind() != VerdictKind::Deliver {
                 continue;
             }
-            match x.runs[rb.run].return_target(rb.end) {
+            let run = &x.runs[rb.run];
+            match run.return_target(rb.end) {
                 ReturnTarget::Sender => arrived.push(stateful_devices(&rb.steps)),
-                ReturnTarget::Unverified => unverified = true,
+                ReturnTarget::Unverified => {
+                    unverified = true;
+                    // This terminal may also contain verified replies.
+                    // An asymmetric one refutes even with an unresolved peer.
+                    if run
+                        .return_regions(rb.end)
+                        .iter()
+                        .any(|(target, _)| *target == ReturnTarget::Sender)
+                    {
+                        arrived.push(stateful_devices(&rb.steps));
+                    }
+                }
+                ReturnTarget::Budget { .. } => unverified = true,
                 ReturnTarget::Other => {
                     wrong = Some(
                         rb.steps
@@ -1895,6 +1921,53 @@ pub(crate) fn evaluate(
     evaluate_scope(topology, t, args, def, scope, supplied)
 }
 
+/// Claim scopes use exact twin keys. A search alias must never silently
+/// substitute another router for one that disappeared between snapshots.
+fn device_gaps(t: &Loaded, names: &BTreeSet<&str>) -> Vec<Evidence> {
+    let mut missing = names.clone();
+    missing.retain(|d| !t.facts.contains_key(*d));
+    if !missing.is_empty() {
+        for id in t.functions().filter_map(|f| f.device()) {
+            missing.remove(id.as_str());
+            if missing.is_empty() {
+                return Vec::new();
+            }
+        }
+    }
+    let mut aliases = BTreeMap::<&str, BTreeSet<&str>>::new();
+    if let Some(source) = &t.source {
+        for (id, device) in &source.snapshot.devices {
+            for name in &device.other_names {
+                if missing.contains(name.as_str()) {
+                    aliases.entry(name).or_default().insert(id);
+                }
+            }
+        }
+    }
+    missing
+        .into_iter()
+        .map(|name| {
+            let (reason, detail) = match aliases.get(name).map(BTreeSet::len) {
+                Some(2..) => ("ambiguous_device", "Several devices use this alias."),
+                Some(_) => (
+                    "not_in_twin",
+                    "This alias is not a device identifier in the twin.",
+                ),
+                None => ("not_in_twin", "The twin lacks this device."),
+            };
+            Evidence {
+                subject: name.into(),
+                result: ClaimResult::Unknown,
+                expected: Some(json!(name)),
+                observed: None,
+                reason: reason.into(),
+                detail: format!("{detail} Check the device identifiers in the snapshot inventory."),
+                provenance: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 fn evaluate_scope<'a>(
     topology: &str,
     t: &'a Loaded,
@@ -1908,6 +1981,37 @@ fn evaluate_scope<'a>(
         .devices
         .as_ref()
         .map(|d| d.iter().map(String::as_str).collect());
+    // The route guard already accounts for each named device, including
+    // devices without a route lookup.
+    let mut gaps = devices
+        .as_ref()
+        .filter(|_| def.name != "rib-fib-agree")
+        .map_or_else(Vec::new, |names| device_gaps(t, names));
+    if let Some(names) = &devices
+        && matches!(def.name, "bgp-peers-up" | "bgp-peers-agree")
+    {
+        for &name in names {
+            if gaps.iter().any(|e| e.subject == name) {
+                continue;
+            }
+            if let Some(source) = t.collection(name)
+                && let Some(section) = source
+                    .failed_sections
+                    .iter()
+                    .find(|s| s.section == "config")
+            {
+                gaps.push(Evidence {
+                    subject: name.into(),
+                    result: ClaimResult::Unknown,
+                    expected: Some(json!("configured peers")),
+                    observed: Some(json!({"section":"config","state":section.state})),
+                    reason: "not_collected".into(),
+                    detail: format!("The configuration of {name} is {}. Check the snapshot before approving its peer state.",section.state),
+                    provenance: Vec::new(),
+                });
+            }
+        }
+    }
     let functions = || -> Box<dyn Iterator<Item = &'a dyn NetFunction> + '_> {
         match path {
             Some(p) => Box::new(p.functions()),
@@ -1984,6 +2088,23 @@ fn evaluate_scope<'a>(
                 rib_fib_agree(&t.guard, &t.unguarded, &tables, devices.as_ref(), &in_scope);
         }
         _ => {}
+    }
+    if let Some(names) = &devices
+        && !gaps.is_empty()
+    {
+        let unresolved: BTreeSet<_> = gaps.iter().map(|row| row.subject.as_str()).collect();
+        let present: Vec<_> = names.difference(&unresolved).copied().collect();
+        if present.is_empty() {
+            detail = "None of the named devices could be checked.".into();
+        } else {
+            detail = format!(
+                "Devices in the twin include {}. {detail}",
+                present.join(", ")
+            )
+            .trim_end()
+            .to_owned();
+        }
+        evidence.extend(gaps);
     }
     let mut validation = path.map_or_else(Vec::new, |p| {
         p.incomplete.get_or_init(|| unfinished(p.answer)).clone()
@@ -2093,6 +2214,46 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_verified_asymmetric_reply_survives_an_unresolved_sender_on_the_same_terminal() {
+        use rsim_core::{PacketSet, ReasonCode};
+        use rsim_engine::{Endpoint, Executor, Query, ReturnTarget, RunBody};
+        let mut builder = rsim_topologies::fan_stages(0, 2);
+        builder.endpoint(Endpoint {
+            id: "host".into(),
+            addresses: vec!["192.0.2.1".parse().unwrap()],
+        });
+        let twin = builder.build().unwrap();
+        let arena = twin.arena(None);
+        let request =
+            |ip| PacketSet::single(&arena, &rsim_topologies::tcp(ip, 40000, "192.0.2.1", 80));
+        let packets = request("192.0.2.1").union(&request("192.0.2.3"));
+        let query = Query::set(packets).with_ingress("r1", "eth0");
+        let mut answer = Executor::new(&twin).run(&query).unwrap();
+        let ReplyResult::Ran(reply) = &answer.replies[0].result else {
+            panic!()
+        };
+        let branches = reply.branches().collect::<Vec<_>>();
+        let [branch] = branches.as_slice() else {
+            panic!()
+        };
+        let parts = reply.runs[branch.run].return_regions(branch.end);
+        assert_eq!(
+            parts.iter().map(|(target, _)| *target).collect::<Vec<_>>(),
+            [ReturnTarget::Unverified, ReturnTarget::Sender]
+        );
+        assert_eq!(symmetry(&answer)[0].result, ClaimResult::Unknown);
+
+        // Change just the session evidence on the forward path.
+        let RunBody::Walked(nodes) = &mut answer.runs[0].body else {
+            panic!()
+        };
+        nodes[0].edges[0].step.reason.code = ReasonCode::SessionCreated;
+        let rows = symmetry(&answer);
+        assert_eq!(rows[0].result, ClaimResult::Refuted);
+        assert_eq!(rows[0].reason, "asymmetric");
     }
 
     #[test]
@@ -2355,14 +2516,14 @@ mod tests {
         second.run = 1;
         both.replies.push(second);
         both.replies.reverse();
-        let (rows, incomplete) = symmetry_report(&both);
+        let (rows, incomplete, _) = symmetry_report(&both);
         assert!(!incomplete);
         assert_eq!(symmetry_state(&both, &rows), "no reply expected");
         assert_eq!(rows[0].observed.as_ref().unwrap()["forward_paths"], 16384);
         assert!(unfinished(&both).is_empty());
 
         let check = |a: &Answer| {
-            let (rows, incomplete) = symmetry_report(a);
+            let (rows, incomplete, _) = symmetry_report(a);
             assert!(incomplete, "{rows:?}");
             assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown, "{rows:?}");
             assert_eq!(symmetry_state(a, &rows), "unknown");
@@ -3123,7 +3284,206 @@ mod held;
 #[cfg(all(test, feature = "test-fixtures"))]
 mod reply_tests {
     use super::*;
-    use crate::json::{FromEngine, PacketSetJson};
+    use rsim_core::{Fragment, PROTO_TCP, PacketSet, Prefix, SetSpec};
+
+    fn alias_sender(octets: std::ops::RangeInclusive<u8>) -> rsim_engine::Twin {
+        use rsim_engine::TwinBuilder;
+        use rsim_functions::{EgressMode, RouteKind};
+        use rsim_topologies::{Dev, Target, add_host, endpoint, generic_router};
+
+        // The sender has a whole block of aliases behind one next hop.
+        // Forwarding both ways needs one route and one neighbour. The
+        // sender check has to resolve the owners of the individual IPs.
+        let edge = Dev::new("border", generic_router());
+        let mut builder = TwinBuilder::new();
+        let ports = ["clients", "servers"];
+        for port in ports {
+            builder.add(edge.ingress(port, "vrf", 1));
+            builder.add(edge.egress(port, EgressMode::Routed, None, 6));
+        }
+        builder.add(edge.vrf(&[], "route", 2));
+        builder.add(edge.routes(
+            "default",
+            &[
+                (
+                    "192.0.2.0/24",
+                    RouteKind::Connected,
+                    &[("clients", None, "nexthop")],
+                ),
+                (
+                    "10.254.0.0/16",
+                    RouteKind::Static,
+                    &[("clients", Some("192.0.2.10"), "nexthop")],
+                ),
+                (
+                    "198.18.0.0/22",
+                    RouteKind::Connected,
+                    &[("servers", None, "nexthop")],
+                ),
+            ],
+            3,
+        ));
+        builder.add(edge.nexthop(
+            &[
+                ("192.0.2.10", "clients", Target::Endpoint("sender")),
+                ("198.18.0.1", "servers", Target::Endpoint("service")),
+            ],
+            &ports,
+            7,
+        ));
+        let mut sender = endpoint("sender", "192.0.2.10", edge.id("in/clients"));
+        for third in octets {
+            for i in 0..=255 {
+                sender
+                    .endpoint
+                    .addresses
+                    .push(std::net::Ipv4Addr::new(10, 254, third, i).into());
+            }
+        }
+        add_host(&mut builder, sender);
+        add_host(
+            &mut builder,
+            endpoint("service", "198.18.0.1", edge.id("in/servers")),
+        );
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn the_default_set_execution_exposes_the_interrupted_return() {
+        use rsim_engine::ReturnTarget;
+        let twin = alias_sender(64..=127);
+        let fields = json!({
+            "topology":"edge","ingress":"border/clients","source.ip":"10.254.64.0/18",
+            "destination.ip":"198.18.0.1","network.transport":"tcp",
+            "source.port":"40000","destination.port":"443","tcp_flags":"syn","reply":true
+        });
+        let input = crate::args::set_query(fields.as_object().unwrap(), &[]).unwrap();
+        let answer = commands::run_set(&input, &twin).unwrap();
+        let response = answer.reply_of(0).expect("executed reply");
+        let mut branches = response.branches();
+        let reply = branches.next().unwrap();
+        assert!(branches.next().is_none());
+        assert_eq!(
+            response.runs[reply.run].return_target(reply.end),
+            ReturnTarget::Budget { nodes: 1_000_000 }
+        );
+        let failures = unfinished(&answer);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, "return_budget");
+        assert!(symmetry_report(&answer).1);
+        let mut model = commands::load("edge-dnat").unwrap();
+        model.twin = twin;
+        let output = crate::service::set_output(&input, &model, &answer).unwrap();
+        let full = &output.answer.replies[0].answer.as_ref().unwrap().branches[0];
+        assert_eq!(full.verdict.kind, "deliver");
+        assert_eq!(
+            full.verdict
+                .destination
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .as_deref(),
+            Some("sender")
+        );
+        assert_eq!(full.verdict.reason.as_ref().unwrap().code, "return_budget");
+        assert!(full.round_trip.is_none());
+        assert!(crate::text::set(&output).contains(&return_limit(1_000_000)));
+        for form in [
+            rsim_contract::args::Form::Summary,
+            rsim_contract::args::Form::Steps,
+        ] {
+            let brief = crate::json::try_brief_json(&answer, form).unwrap();
+            let branch = &brief.replies[0].answer.as_ref().unwrap().branches[0];
+            assert_eq!(
+                branch.verdict.reason.as_ref().unwrap().code,
+                "return_budget"
+            );
+            assert!(branch.round_trip.is_none());
+        }
+        let report = crate::blast::radius(&input, &model, &model, Some(0)).unwrap();
+        for side in ["before", "after"] {
+            assert!(
+                report
+                    .incomplete
+                    .iter()
+                    .any(|marker| marker.starts_with(side)
+                        && marker.contains("reply 0 run 0")
+                        && marker.contains(&return_limit(1_000_000))),
+                "{:?}",
+                report.incomplete
+            );
+        }
+    }
+
+    #[test]
+    fn a_completed_reply_can_exhaust_only_the_sender_check() {
+        use rsim_core::{Destination, Unstated, Verdict};
+        use rsim_engine::{ExecOptions, Executor, Query, ReturnTarget};
+        let twin = alias_sender(1..=1);
+        let run = |budget| {
+            let packets = PacketSet::from_query_spec(
+                &twin.arena(None),
+                &SetSpec {
+                    src_ip: Some(vec!["10.254.1.0/24".parse().unwrap()]),
+                    dst_ip: Some(vec!["198.18.0.1/32".parse().unwrap()]),
+                    protocol: Some(vec![(6, 6)]),
+                    src_port: Some(vec![(40000, 40000)]),
+                    dst_port: Some(vec![(443, 443)]),
+                    tcp_flags: Some(vec![(2, 2)]),
+                    ..Default::default()
+                },
+                Unstated::Defaults,
+            );
+            let q = Query::set(packets).with_ingress("border", "clients");
+            let answer = Executor::with_options(
+                &twin,
+                ExecOptions {
+                    node_budget: Some(budget),
+                    ..Default::default()
+                },
+            )
+            .run(&q)
+            .unwrap();
+            let response = answer.reply_of(0).expect("executed reply");
+            let mut replies = response.branches();
+            let rb = replies.next().unwrap();
+            assert!(replies.next().is_none());
+            assert!(
+                matches!(rb.verdict,Verdict::Deliver(Destination::Endpoint(e)) if e.as_str() == "sender"),
+                "{:?}",
+                rb.verdict
+            );
+            let target = response.runs[rb.run].return_target(rb.end);
+            (target, symmetry_report(&answer))
+        };
+        let (target, (rows, incomplete, failures)) = run(1_000_000);
+        assert_eq!(target, ReturnTarget::Sender);
+        assert!(failures.is_empty() && !incomplete);
+        assert_eq!(claim::combine(&rows).0, ClaimResult::Confirmed);
+        let (target, (rows, incomplete, failures)) = run(20_000);
+        assert_eq!(target, ReturnTarget::Budget { nodes: 20_000 });
+        assert!(incomplete);
+        assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, "return_budget");
+        assert_eq!(
+            crate::suites::validation_gate(&failures[0]),
+            Some(rsim_contract::suite::SuiteResult::Unknown)
+        );
+        let mut claim = out(
+            "edge",
+            TwinJson::builtin("edge").unwrap(),
+            "stateful-symmetry",
+            "query",
+            rows,
+            String::new(),
+        );
+        claim.validation = failures;
+        assert_eq!(
+            crate::suites::judge(ClaimResult::Unknown, &claim),
+            rsim_contract::suite::SuiteResult::Unknown
+        );
+    }
 
     #[test]
     fn reset_claims_distinguish_expected_absence_from_a_missing_reply() {
@@ -3154,12 +3514,84 @@ mod reply_tests {
             ("rst", true, 16),
         ] {
             let a = run(flags, explicit);
-            let rs = a.reply_of(0).expect("a reply");
-            let input = PacketSetJson::new(&rs.input);
-            assert_eq!(
-                json!(input.members[0].original.tcp_flags),
-                json!({"known":reply})
-            );
+            let arena = twin.arena(None);
+            let responses = |mask| {
+                PacketSet::from_query_spec(
+                    &arena,
+                    &SetSpec {
+                        src_ip: Some(vec![Prefix::host("10.2.0.10".parse().unwrap())]),
+                        dst_ip: Some(vec![Prefix::host("10.1.0.10".parse().unwrap())]),
+                        protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+                        fragment: Some(vec![Fragment::Unfragmented]),
+                        src_port: Some(vec![(22, 22)]),
+                        dst_port: Some(vec![(40000, 40000)]),
+                        tcp_flags: Some(vec![(mask, mask)]),
+                        dscp: Some(vec![(0, 63)]),
+                        ecn: Some(vec![(0, 3)]),
+                        ..Default::default()
+                    },
+                    rsim_core::Unstated::Defaults,
+                )
+            };
+            let expected = responses(reply);
+            let owners = a.reply_index();
+            let mut checked = 0;
+            for b in a.branches() {
+                assert_eq!(b.verdict.kind(), VerdictKind::Deliver);
+                let Some(ReplyResult::Ran(rs)) = owners.get(&b) else {
+                    panic!("missing response")
+                };
+                let actual = rs.input.copy_to(&arena);
+                assert_eq!(actual, expected, "{flags} {:?}", actual.describe());
+                let pairs = b
+                    .packets
+                    .copy_to(&arena)
+                    .reply_pairs(explicit.then_some(16), &actual);
+                let origins = if flags == "rst,syn" {
+                    run("syn", false).input.copy_to(&arena)
+                } else {
+                    a.input.copy_to(&arena)
+                };
+                assert_eq!(pairs.project_original(), origins);
+                if flags == "rst,syn" {
+                    assert!(
+                        pairs
+                            .filter_original(&run("rst", false).input.copy_to(&arena))
+                            .is_empty()
+                    );
+                }
+                let extra = responses(reply | 0x40);
+                let mut listed = crate::json::packet_json(&actual).unwrap();
+                listed
+                    .members
+                    .extend(crate::json::packet_json(&extra).unwrap().members);
+                // Reading the first member alone accepts the extra ECE response.
+                assert_eq!(
+                    json!(listed.members[0].original.tcp_flags),
+                    json!({"known":reply})
+                );
+                assert_ne!(actual.union(&extra), expected);
+                assert_ne!(actual.empty(), expected);
+                checked += 1;
+            }
+            assert!(checked > 0);
+            if flags == "rst,syn" {
+                let syn = run("syn", false);
+                let reset = run("rst", false);
+                assert_eq!(
+                    a.input.copy_to(&arena),
+                    syn.input
+                        .copy_to(&arena)
+                        .union(&reset.input.copy_to(&arena))
+                );
+                assert_eq!(syn.reply_of(0).unwrap().input.copy_to(&arena), expected);
+                assert!(reset.reply_of(0).is_none());
+                let reset_origin = reset.input.copy_to(&arena);
+                let exchanged = reset_origin.reply_pairs(Some(reply), &expected);
+                assert!(!exchanged.is_empty());
+                assert_ne!(exchanged.project_original(), syn.input.copy_to(&arena));
+            }
+            assert_eq!(arena.fault(), None);
             check(&a, ClaimResult::Confirmed);
         }
         let mut a = run("rst", false);
@@ -3169,5 +3601,10 @@ mod reply_tests {
         assert_eq!(symmetry_state(&a, &symmetry(&a)), "no reply expected");
         a.replies[0].result = ReplyResult::NotRun("reply run limit 1 reached".into());
         check(&a, ClaimResult::Unknown);
+        assert!(
+            unfinished(&a)
+                .iter()
+                .any(|e| crate::suites::validation_gate(e).is_some())
+        );
     }
 }

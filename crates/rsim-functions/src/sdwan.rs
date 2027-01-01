@@ -114,6 +114,8 @@ pub struct OverlaySelect {
     /// The segment of the packets.
     pub segment: u32,
     pub tunnels: Vec<OverlayTunnel>,
+    /// Whether all eligible local and remote link pairs are represented.
+    pub inventory_complete: bool,
     /// Retained module settings cannot establish a tunnel to these edges.
     pub stale_modules: BTreeMap<String, SourceSpan>,
     /// The steering rules, in rule order. The action of a rule is the set
@@ -238,7 +240,7 @@ impl OverlaySelect {
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                let result = if !kept.is_empty() && kept.iter().all(|t| t.state_reason.is_none()) {
+                let result = if self.inventory_complete && !kept.is_empty() {
                     self.meta.drop(
                         set,
                         ReasonCode::NoNeighbour,

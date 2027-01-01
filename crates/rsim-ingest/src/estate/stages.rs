@@ -158,7 +158,7 @@ pub(super) fn protocol_inputs(
             collected_at: coverage.collected_at,
         };
         observations.insert(device.clone(), coverage);
-        let router_ids = crate::bgp_neighbors::router_ids(vendor, device_sections);
+        let router_ids = crate::bgp_neighbors::evidence(vendor, device_sections);
         bgp_devices.insert(
             device,
             crate::bgp_build::DeviceInput {

@@ -164,6 +164,9 @@ pub(super) fn hosts(
     }
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
+        if t.unresolved(l2.vni).is_some() {
+            continue;
+        }
         let Some(evi) = cfg.evis.get(&l2.vni) else {
             continue;
         };
@@ -273,6 +276,9 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
     let own = t.local_ends();
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
+        if t.unresolved(l2.vni).is_some() {
+            continue;
+        }
         let Some(evi) = cfg.evis.get(&l2.vni) else {
             continue;
         };

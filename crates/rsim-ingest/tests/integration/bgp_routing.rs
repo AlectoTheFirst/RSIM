@@ -5508,6 +5508,385 @@ fn xr_enforcement_changes_reflected_sets_without_bypassing_a_deny() {
 }
 
 #[test]
+fn iosxe_conflicting_neighbor_ids_cannot_select_an_exit_by_row_order() {
+    use rsim_core::{SourceSpan, Verdict};
+    use rsim_routing::bgp::{Decision, Reason, RouteKey, RouteState, decide};
+    // IOS XE 17.9, one eBGP path. The peers share a connected /29.
+    // The local router has no external default or ARP for either peer.
+    let config = b"hostname edge
+interface GigabitEthernet1
+ ip address 192.0.2.2 255.255.255.248
+ no shutdown
+!
+interface GigabitEthernet2
+ ip address 198.51.100.1 255.255.255.0
+ no shutdown
+!
+router bgp 64501
+ bgp router-id 198.51.100.200
+ bgp bestpath compare-routerid
+ neighbor 192.0.2.1 remote-as 64502
+ neighbor 192.0.2.3 remote-as 64502
+!
+end
+";
+    let rib = b"Gateway of last resort is not set
+
+C    192.0.2.0/29 is directly connected, GigabitEthernet1
+L    192.0.2.2/32 is directly connected, GigabitEthernet1
+C    198.51.100.0/24 is directly connected, GigabitEthernet2
+L    198.51.100.1/32 is directly connected, GigabitEthernet2
+";
+    let devices = vec![Input::Iosxe {
+        name: "edge".into(),
+        file: "edge/config".into(),
+        config: config.to_vec(),
+        collected: Collected::default(),
+        sections: BTreeMap::from([(
+            "rib_global".into(),
+            (rib.to_vec(), "edge/rib_global".into()),
+        )]),
+    }];
+    let summary = b"BGP router identifier 198.51.100.200, local AS number 64501
+Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
+192.0.2.1       4        64502    1201    1199       12    0    0 1d02h           0
+192.0.2.3       4        64502    1201    1199       12    0    0 1d02h           0
+";
+    let block = |peer, id| {
+        format!(
+            "BGP neighbor is 192.0.2.{peer}, remote AS 64502, external link\n  BGP version 4, remote router ID 198.51.100.{id}\n"
+        )
+    };
+    let family = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+    for (ids, path, winner) in [
+        (&[1][..], "64502", Some("192.0.2.1")),
+        (&[99], "64502", Some("192.0.2.3")),
+        (&[1, 99], "64502", None),
+        (&[99, 1], "64502", None),
+        (&[99, 99], "64502", Some("192.0.2.3")),
+        (&[1, 99], "64502,64503", Some("192.0.2.3")),
+        (&[1], "64502", Some("192.0.2.1")),
+    ] {
+        let detail = ids.iter().map(|&id| block(1, id)).collect::<String>() + &block(3, 50);
+        let source = "edge/bgp_neighbors";
+        let tables = BTreeMap::from([(
+            "edge".into(),
+            BTreeMap::from([
+                (
+                    "bgp_sessions".into(),
+                    Section::Fresh(summary.to_vec(), "edge/bgp_sessions".into()),
+                ),
+                (
+                    "bgp_neighbors".into(),
+                    Section::Fresh(detail.into_bytes(), source.into()),
+                ),
+            ]),
+        )]);
+        let layers = [(1, path), (3, "64502")].map(|(peer, as_path)| {
+            Layer::parse(&format!(
+                "external-route inject edge default 192.0.2.{peer} 203.0.113.0/24 as-path {as_path}"
+            ))
+            .unwrap()
+        });
+        let e =
+            estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+        let computation = e.bgp_routing.as_ref().unwrap();
+        let seed = computation
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.neighbor == ip("192.0.2.1"))
+            .unwrap();
+        let reports: Vec<_> = seed
+            .path
+            .spans
+            .iter()
+            .filter(|s| s.file.as_ref() == source)
+            .cloned()
+            .collect();
+        let expected: BTreeSet<_> = (0..ids.len() as u32)
+            .map(|i| SourceSpan::new(source, i * 2 + 1, i * 2 + 2))
+            .collect();
+        assert_eq!(reports.len(), expected.len());
+        assert_eq!(reports.into_iter().collect::<BTreeSet<_>>(), expected);
+        let result = computation.result.as_deref().unwrap().as_ref().unwrap();
+        let selected = result.routes.route("edge", "default", &family).unwrap();
+        match (winner, &*selected) {
+            (Some(expected), RouteState::Selected(s)) => {
+                assert_eq!(s.best.peer.address, Some(ip(expected)))
+            }
+            (None, RouteState::Unknown(u)) => {
+                let process = &computation.input.processes[0];
+                let paths: Vec<_> = computation
+                    .input
+                    .seeds
+                    .iter()
+                    .map(|seed| seed.path.clone())
+                    .collect();
+                assert_eq!(paths.len(), 2);
+                let Decision::Unknown(cause) =
+                    decide(&paths, &process.options, process.profile().as_ref())
+                else {
+                    panic!("the IDs can reverse this decision")
+                };
+                assert_eq!(cause.reason, Reason::RouterIdNotKnown);
+                assert_eq!(
+                    cause.details,
+                    BTreeSet::from([
+                        "conflicting router IDs [198.51.100.1, 198.51.100.99] for 192.0.2.1".into()
+                    ])
+                );
+                // Convergence records the cause from each dependent decision.
+                assert_eq!(u.reason, Reason::ConvergenceNotDetermined);
+                assert_eq!(u.details, BTreeSet::from([cause.to_string()]));
+            }
+            _ => panic!("{ids:?} AS path {path}: {selected:?}"),
+        }
+        let twin = e.builder.build().unwrap();
+        let packet = Header::request(ip("198.51.100.5"), ip("203.0.113.9"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let answer = Executor::new(&twin)
+            .run(
+                &Query::path(&twin, &packet)
+                    .with_ingress("edge", "GigabitEthernet2")
+                    .without_reply(),
+            )
+            .unwrap();
+        assert_eq!(answer.branch_count(), 1);
+        let branch = answer.branches().next().unwrap();
+        let lookup = branch
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "edge/route")
+            .unwrap();
+        if let Some(next) = winner {
+            assert!(
+                lookup.reason.detail.contains(&format!("via {next}")),
+                "{:?}",
+                lookup.reason
+            );
+        } else {
+            assert!(
+                !lookup.reason.detail.contains("via 192.0.2."),
+                "{:?}",
+                lookup.reason
+            );
+            assert!(
+                matches!(branch.verdict, Verdict::Unknown(_)),
+                "{:?}",
+                branch.verdict
+            );
+        }
+    }
+}
+
+#[test]
+fn nxos_compares_current_peer_ids_after_an_external_injection() {
+    use rsim_ingest::collected::{LinkRow, NeighbourRow};
+    // NX-OS needs an observed main-table default for each external
+    // gateway. The injected /24 is more specific than either default.
+    let config = b"hostname n1
+feature bgp
+ip route 0.0.0.0/0 192.0.2.1
+ip route 0.0.0.0/0 192.0.2.3
+interface Ethernet1/1
+  no switchport
+  ip address 192.0.2.2/29
+  no shutdown
+interface Ethernet1/2
+  no switchport
+  ip address 198.51.100.1/24
+  no shutdown
+router bgp 64501
+  router-id 198.51.100.1
+  bestpath compare-routerid
+  address-family ipv4 unicast
+    maximum-paths 1
+  neighbor 192.0.2.1
+    remote-as 64502
+    address-family ipv4 unicast
+  neighbor 192.0.2.3
+    remote-as 64502
+    address-family ipv4 unicast
+";
+    let devices = vec![Input::Nxos {
+        name: "n1".into(),
+        file: "n1/config".into(),
+        config: config.to_vec(),
+        sections: BTreeMap::new(),
+        collected: Collected {
+            links: [1, 2]
+                .into_iter()
+                .map(|port| LinkRow {
+                    interface: format!("Ethernet1/{port}").into(),
+                    mac: Some(format!("00:00:5e:00:53:1{port}").into()),
+                    admin_up: None,
+                    oper_state: None,
+                    parent: None,
+                    vlan: None,
+                    span: row_span("n1", "links", "b2", port),
+                })
+                .collect(),
+            neighbours: [1, 3]
+                .into_iter()
+                .map(|host| NeighbourRow {
+                    interface: "Ethernet1/1".into(),
+                    ip: format!("192.0.2.{host}").into(),
+                    mac: Some(format!("00:00:5e:00:53:2{host}").into()),
+                    state: None,
+                    span: row_span("n1", "neighbours", "b3", host),
+                })
+                .collect(),
+            routes: [
+                ("192.0.2.0/29", "Ethernet1/1", None),
+                ("198.51.100.0/24", "Ethernet1/2", None),
+                ("0.0.0.0/0", "Ethernet1/1", Some("192.0.2.1")),
+                ("0.0.0.0/0", "Ethernet1/1", Some("192.0.2.3")),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, interface, gateway))| RouteRow {
+                vrf: "default".into(),
+                prefix: prefix.into(),
+                protocol: if gateway.is_some() {
+                    "static"
+                } else {
+                    "direct"
+                }
+                .into(),
+                selected: true,
+                next_hop: gateway.map(Into::into),
+                interface: Some(interface.into()),
+                kind: None,
+                active: None,
+                span: row_span("n1", "routes", "b1", i as u64),
+                distance: None,
+                metric: None,
+            })
+            .collect(),
+            ..Collected::default()
+        },
+    }];
+    let summary = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[
+        {"neighbor-id":"192.0.2.1","remoteas":"64502","state":"Established"},
+        {"neighbor-id":"192.0.2.3","remoteas":"64502","state":"Established"}
+    ]}}]}});
+    let layers = [1, 3].map(|peer| {
+        Layer::parse(&format!(
+            "external-route inject n1 default 192.0.2.{peer} 203.0.113.0/24 as-path 64502"
+        ))
+        .unwrap()
+    });
+    for (a, b, expected) in [
+        (20, 10, "192.0.2.3"),
+        (10, 20, "192.0.2.1"),
+        (20, 10, "192.0.2.3"),
+    ] {
+        let detail = serde_json::json!({"TABLE_neighbor":{"ROW_neighbor":[
+            {"vrf":"default","neighbor":"192.0.2.1","remote-id":format!("198.51.100.{a}")},
+            {"vrf":"default","neighbor":"192.0.2.3","remote-id":format!("198.51.100.{b}")}
+        ]}});
+        let tables = BTreeMap::from([(
+            "n1".to_string(),
+            BTreeMap::from([
+                (
+                    "bgp_sessions".to_string(),
+                    Section::Fresh(summary.to_string().into_bytes(), "n1/bgp_sessions".into()),
+                ),
+                (
+                    "bgp_neighbors".to_string(),
+                    Section::Fresh(detail.to_string().into_bytes(), "n1/bgp_neighbors".into()),
+                ),
+            ]),
+        )]);
+        for (changes, chosen, handoff) in [
+            (&layers[..], expected, false),
+            (&layers[..], expected, true),
+            (&layers[..1], "192.0.2.1", true),
+        ] {
+            let mut input = devices.clone();
+            if !handoff {
+                let Input::Nxos {
+                    config, collected, ..
+                } = &mut input[0]
+                else {
+                    unreachable!()
+                };
+                collected.routes.retain(|row| row.next_hop.is_none());
+                *config = std::str::from_utf8(config)
+                    .unwrap()
+                    .replace(
+                        "ip route 0.0.0.0/0 192.0.2.1\nip route 0.0.0.0/0 192.0.2.3\n",
+                        "",
+                    )
+                    .into_bytes();
+            }
+            let estate =
+                estate::assemble_scenario(input, &tables, &BTreeMap::new(), changes).unwrap();
+            let twin = estate.builder.build().unwrap();
+            let packet = Header::request(ip("198.51.100.200"), ip("203.0.113.5"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(2);
+            let a = Executor::new(&twin)
+                .run(
+                    &Query::path(&twin, &packet)
+                        .with_ingress("n1", "Ethernet1/2")
+                        .without_reply(),
+                )
+                .unwrap();
+            assert_eq!(a.branch_count(), 1);
+            let b = a.branches().next().unwrap();
+            let route = b
+                .steps
+                .iter()
+                .find(|step| step.function.as_str() == "n1/route")
+                .unwrap();
+            assert!(
+                route
+                    .reason
+                    .detail
+                    .contains(&format!("via {chosen} on Ethernet1/1")),
+                "{:?}",
+                route.reason
+            );
+            assert!(
+                route
+                    .provenance
+                    .iter()
+                    .any(|s| s.file.as_ref() == "n1/bgp_neighbors"),
+                "{:?}",
+                route.provenance
+            );
+            assert!(
+                b.steps.iter().any(
+                    |s| s.function.as_str() == "n1/nexthop" && s.reason.detail.contains(chosen)
+                ),
+                "{:?}",
+                b.verdict
+            );
+            if handoff {
+                assert!(
+                    matches!(b.verdict, rsim_core::Verdict::Exit(at)
+                    if at.device.as_str() == "n1" && at.interface.as_str() == "Ethernet1/1"),
+                    "{:?}",
+                    b.verdict
+                );
+            } else {
+                assert!(
+                    matches!(b.verdict, rsim_core::Verdict::Unknown(reason)
+                    if reason.code == rsim_core::ReasonCode::NoLink),
+                    "{:?}",
+                    b.verdict
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn outside_backup_edits_and_recovery_preserve_exact_peer_scope() {
     use rsim_core::{ReasonCode, Verdict, VerdictKind};
     #[derive(Debug, Clone, Copy)]

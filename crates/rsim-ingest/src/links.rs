@@ -353,6 +353,8 @@ pub struct Summary {
     /// True if a layer of the scenario changes a stanza of the tunnel end
     /// of the switch.
     pub tunnel_changed: bool,
+    /// Old and new transport addresses of a changed local tunnel end.
+    pub changed_tunnel_addresses: BTreeSet<IpAddr>,
     /// The BGP peers of the device: one fact for each configured neighbour,
     /// each listen range and each observed peer with no neighbour.
     pub bgp_peers: Vec<BgpPeerFact>,
@@ -694,6 +696,9 @@ pub struct TunnelSummary {
     pub address: Option<IpAddr>,
     /// The peer tunnel ends that the switch knows.
     pub peers: BTreeSet<IpAddr>,
+    /// Additional dependency addresses, including down peers and
+    /// replication targets. A reference does not prove reachability.
+    pub references: BTreeSet<IpAddr>,
     /// The segment identifier of each VLAN in the tunnel.
     pub segments: BTreeMap<u16, u32>,
     pub flood: BTreeMap<u16, (Flood, Vec<SourceSpan>)>,
@@ -870,9 +875,11 @@ pub struct External {
     /// when a device of an add-device layer has a tunnel end or a layer
     /// changes a tunnel end. Else empty.
     pub tunnel_ends: Arc<BTreeMap<IpAddr, TunnelEnd>>,
-    /// True if a layer of the scenario changes the tunnel end of a switch of
-    /// the twin.
+    /// True if a layer changes the local tunnel end or one of its peers.
     pub tunnel_changed: bool,
+    /// For a peer-only change, the exact remote ends that need a new
+    /// decision. A local change affects all peers and leaves this empty.
+    pub changed_tunnel_peers: BTreeSet<IpAddr>,
     /// The MAC of the far end of the link of each port with one peer, when
     /// the far end is a routed port: a port that is not a switch port and
     /// has layer 3 addresses.
@@ -985,6 +992,10 @@ impl Election {
 }
 
 impl External {
+    pub(crate) fn local_tunnel_changed(&self) -> bool {
+        self.tunnel_changed && self.changed_tunnel_peers.is_empty()
+    }
+
     /// The unique link of a declaration with no competing edge sighting.
     pub(crate) fn declared_peer(&self, port: &str, mac: Mac) -> Option<&Peer> {
         if self.seen_elsewhere.contains_key(&mac) {
@@ -1006,6 +1017,7 @@ impl External {
             vpc_peer,
             tunnel_ends,
             tunnel_changed,
+            changed_tunnel_peers,
             far_macs,
             far_addresses,
             ospf: _,
@@ -1024,6 +1036,7 @@ impl External {
             && *vpc_peer == other.vpc_peer
             && *tunnel_ends == other.tunnel_ends
             && *tunnel_changed == other.tunnel_changed
+            && *changed_tunnel_peers == other.changed_tunnel_peers
             && *far_macs == other.far_macs
             && *far_addresses == other.far_addresses
             && *declared == other.declared
@@ -2411,8 +2424,20 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     // The tunnel ends of the twin, when a device of an add-device layer has
     // one or a layer changes one. 2 tunnel ends with the same address and
     // different router MACs of a VNI make that router MAC not known.
-    let tunnel_changed = switches.values().any(|s| s.tunnel_changed);
-    if tunnel_changed
+    let mut changed = BTreeSet::new();
+    for s in switches.values() {
+        // A removed source can be known only to the base. A current
+        // source is also available on the live summary at this boundary.
+        changed.extend(s.changed_tunnel_addresses.iter().copied());
+        if s.tunnel_changed
+            && let Some(t) = &s.tunnel
+        {
+            changed.extend(t.address);
+            changed.extend(t.routed);
+        }
+    }
+    if !changed.is_empty()
+        || switches.values().any(|s| s.tunnel_changed)
         || switches
             .values()
             .any(|s| s.tunnel.as_ref().is_some_and(|t| t.added))
@@ -2460,11 +2485,27 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             })
             .collect();
         let ends = Arc::new(ends);
+        let additions = ends.values().any(|e| e.added);
         for (d, s) in switches {
-            if s.tunnel.is_some() || s.tunnel_changed {
-                let x = out.devices.entry(d.clone()).or_default();
-                x.tunnel_ends = ends.clone();
-                x.tunnel_changed = tunnel_changed;
+            let Some(t) = &s.tunnel else { continue };
+            let affected: BTreeSet<_> = changed
+                .intersection(&t.peers)
+                .chain(changed.intersection(&t.references))
+                .copied()
+                .collect();
+            let local = s.tunnel_changed
+                || t.address
+                    .into_iter()
+                    .chain(t.routed)
+                    .any(|a| changed.contains(&a));
+            if !local && !t.added && !additions && affected.is_empty() {
+                continue;
+            }
+            let x = out.devices.entry(d.clone()).or_default();
+            x.tunnel_ends = ends.clone();
+            x.tunnel_changed = local || !affected.is_empty();
+            if !local {
+                x.changed_tunnel_peers = affected;
             }
         }
     }
