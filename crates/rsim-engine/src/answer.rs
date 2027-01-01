@@ -662,27 +662,26 @@ pub fn combine_paths(paths: &[Summary]) -> Summary {
     }
 }
 
-/// Combines the results of the candidates of `choice`.
-/// A single candidate returns itself. Multiple candidates with one verdict
-/// return that verdict, multiple candidates with one verdict kind return that
-/// kind, and every other combination returns `Unknown(SelectionNotCollected)`.
+/// Keep the facts that do not depend on which candidate was selected.
+/// Equal multipath sets are themselves a definite result. Merging their
+/// paths into one ECMP group would lose the owner of each return.
 pub fn combine_candidates(choice: &FunctionId, paths: &[Summary]) -> Summary {
-    let Some(first) = paths.first() else {
-        unreachable!("a selection has at least one candidate")
-    };
-    if paths.len() == 1 {
-        return first.clone();
+    let (first, rest) = paths
+        .split_first()
+        .expect("a selection has at least one candidate");
+    let mode = CombineMode::Candidates(choice);
+    mode.finish(
+        rest.iter()
+            .fold(Acc::Sum(first.clone()), |acc, next| mode.step(&acc, next)),
+    )
+}
+
+pub(crate) fn agreement(a: &Summary, b: &Summary) -> Option<Summary> {
+    if a == b {
+        return Some(a.clone());
     }
-    if !matches!(first, Summary::DependsOnPath(_)) && paths.iter().all(|p| p == first) {
-        return first.clone();
-    }
-    match first.kind() {
-        Some(k) if paths.iter().all(|p| p.kind() == Some(k)) => Summary::SameKind(k),
-        _ => Summary::Same(Verdict::Unknown(Reason::new(
-            ReasonCode::SelectionNotCollected,
-            format!("the candidates of {choice} end differently"),
-        ))),
-    }
+    let kind = a.kind()?;
+    (b.kind() == Some(kind)).then_some(Summary::SameKind(kind))
 }
 
 fn flood_rank(k: VerdictKind) -> u8 {
@@ -865,41 +864,36 @@ enum Acc {
 enum CombineMode<'a> {
     Paths,
     Candidates(&'a FunctionId),
+    Membership(&'a str),
     Flood,
 }
 
 impl CombineMode<'_> {
     fn step(&self, cur: &Acc, next: &Summary) -> Acc {
+        if let Self::Membership(_) = self {
+            // Failure to evaluate an assignment is not evidence that
+            // two feasible states of the network disagree.
+            let incomplete = |s: &Summary| {
+                matches!(s,
+                Summary::Same(Verdict::Unknown(r)) if matches!(r.code,
+                    ReasonCode::StepBudget | ReasonCode::SetBudget | ReasonCode::RoutingBudget | ReasonCode::RoutingInternal))
+            };
+            if matches!(cur, Acc::Sum(s) if incomplete(s)) {
+                return cur.clone();
+            }
+            if incomplete(next) {
+                return Acc::Sum(next.clone());
+            }
+        }
+        let Acc::Sum(a) = cur else {
+            return cur.clone();
+        };
         match self {
-            CombineMode::Paths => match cur {
-                Acc::Sum(a) => Acc::Sum(combine_paths(&[a.clone(), next.clone()])),
-                Acc::CandForcedUnknown => unreachable!("paths mode uses Acc::Sum"),
-                Acc::Exhausted => Acc::Exhausted,
-            },
-            CombineMode::Flood => match cur {
-                Acc::Sum(a) => Acc::Sum(combine_flood(&[a.clone(), next.clone()])),
-                Acc::CandForcedUnknown => unreachable!("flood mode uses Acc::Sum"),
-                Acc::Exhausted => Acc::Exhausted,
-            },
-            CombineMode::Candidates(_) => match cur {
-                Acc::CandForcedUnknown => Acc::CandForcedUnknown,
-                Acc::Exhausted => Acc::Exhausted,
-                Acc::Sum(a) => {
-                    if matches!(a, Summary::DependsOnPath(_))
-                        || matches!(next, Summary::DependsOnPath(_))
-                    {
-                        Acc::CandForcedUnknown
-                    } else if a == next {
-                        Acc::Sum(a.clone())
-                    } else if let Some(k) = a.kind()
-                        && next.kind() == Some(k)
-                    {
-                        Acc::Sum(Summary::SameKind(k))
-                    } else {
-                        Acc::CandForcedUnknown
-                    }
-                }
-            },
+            Self::Paths => Acc::Sum(combine_paths(&[a.clone(), next.clone()])),
+            Self::Flood => Acc::Sum(combine_flood(&[a.clone(), next.clone()])),
+            Self::Candidates(_) | Self::Membership(_) => {
+                agreement(a, next).map_or(Acc::CandForcedUnknown, Acc::Sum)
+            }
         }
     }
 
@@ -916,9 +910,22 @@ impl CombineMode<'_> {
                     format!("the candidates of {choice} end differently"),
                 )))
             }
+            (CombineMode::Membership(detail), Acc::CandForcedUnknown) => {
+                Summary::Same(Verdict::Unknown(Reason::new(
+                    ReasonCode::SelectionNotCollected,
+                    format!("{detail}, feasible link assignments end differently"),
+                )))
+            }
             (_, Acc::CandForcedUnknown) => unreachable!("CandForcedUnknown is candidates-only"),
         }
     }
+}
+
+/// Each group covers the entire original query in the same arena.
+/// Limit intersections in the same way as an ordinary candidate step.
+pub(crate) fn topology_summary(groups: Vec<Vec<Part>>, cause: &str) -> Vec<Part> {
+    let mut room = SUMMARY_INTERSECTIONS;
+    refine(groups, CombineMode::Membership(cause), &mut room)
 }
 
 /// The parts of one alternative or one copy, combined incrementally with the

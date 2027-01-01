@@ -310,6 +310,10 @@ pub const MERGE: MergeRules = MergeRules {
             LineRule::Add,
         ),
         (
+            "interface */bundle maximum-active links ..",
+            LineRule::Replace(3),
+        ),
+        (
             "router hsrp/interface */address-family ipv4/hsrp */priority *",
             LineRule::Replace(1),
         ),
@@ -414,6 +418,7 @@ pub const IMPACT: &ImpactTable = &[
     ),
     ("interface */bundle id ..", &[L2Topology]),
     ("interface */bundle minimum-active links *", &[L2Topology]),
+    ("interface */bundle maximum-active links ..", &[L2Topology]),
     (
         "interface */bundle minimum-active bandwidth *",
         &[L2Topology],

@@ -27,6 +27,8 @@ pub struct LineMap {
     /// Interface headers whose address or attachment commands changed,
     /// including deletions. The two flags cover IPv4 and IPv6 respectively.
     pub addressing: BTreeMap<u32, [bool; 2]>,
+    /// Thresholds at capture, only for aggregates whose limits changed.
+    pub(crate) bundle_limits: BTreeMap<String, crate::bundles::Limits>,
 }
 
 /// The file of a config. With a line map, the file is a candidate config.
@@ -246,6 +248,11 @@ fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut LineMap) {
         return;
     }
     if cs.key.starts_with("interface ") {
+        let before = crate::bundles::Limits::of(bs);
+        if before != crate::bundles::Limits::of(cs) {
+            out.bundle_limits
+                .insert(cs.key["interface ".len()..].trim().to_owned(), before);
+        }
         let changed = addressing_changes(bs, cs);
         if changed != [false, false] {
             out.addressing.insert(cs.first_line, changed);

@@ -1036,14 +1036,10 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreEr
             out.push(Err(c.unread(None, i)));
             continue;
         };
-        let Some(up) = admin_up.get(i) else {
-            out.push(Err(c.unread(Some(w.get(n)), i)));
-            continue;
-        };
         let row = LinkRow {
             interface: w.get(n),
             mac: mac.get(i).map(|s| Typed::read(s, w)),
-            admin_up: Some(up),
+            admin_up: admin_up.get(i),
             oper_state: oper_state.get(i).map(|s| w.get(s)),
             parent: parent.get(i).map(|s| w.get(s)),
             vlan: vlan.get(i),
@@ -1202,9 +1198,40 @@ fn collect(
         link_rows(c, w)
     };
     for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, links)? {
+        let manifest = &snapshot.devices[&d];
         let col = out.entry(d).or_default();
         let mut links = Vec::new();
         split(v, &mut links, &mut col.unread_rows);
+        // NX-OS v1 filled an absent administrative field from the wire
+        // state. Recover only the explicit report in this very blob.
+        if manifest.vendor == "nxos"
+            && manifest
+                .tables
+                .get(LINKS.name)
+                .is_some_and(|t| t.version == 1)
+        {
+            let mut raw = crate::nxos::state::State::default();
+            let mut file = String::new();
+            if let Some(blob) = manifest
+                .section("interfaces")
+                .filter(|s| s.status == SectionStatus::Fresh)
+                .and_then(|s| s.blob)
+            {
+                file = format!("{}/links@{blob}", manifest.device);
+                let source = BTreeMap::from([(
+                    "interfaces".to_owned(),
+                    (store.read_blob(&blob)?, file.clone()),
+                )]);
+                raw = crate::nxos::state::read(&source, &Default::default());
+            }
+            for (row, _) in &mut links {
+                row.admin_up = raw
+                    .interfaces
+                    .get(row.interface.as_ref())
+                    .filter(|_| row.span.file.as_ref() == file)
+                    .and_then(|r| r.admin_up);
+            }
+        }
         add_links(col, links);
     }
     for (d, v) in rows(store, snapshot, &LINK_SPEEDS, only, &mut w, speed_rows)? {
@@ -1824,13 +1851,11 @@ mod tests {
             3,
         );
         let mut c = Cols::new(&b, "r1", LINKS.name).unwrap();
-        assert_eq!(
-            unread_cells(link_rows(&mut c, &mut w).unwrap()),
-            (
-                1,
-                vec![unread("links", None, 1), unread("links", Some("eth2"), 2)]
-            )
-        );
+        let links = link_rows(&mut c, &mut w).unwrap();
+        let missing_admin = &links[2].as_ref().unwrap().0;
+        assert_eq!(missing_admin.interface.as_ref(), "eth2");
+        assert_eq!(missing_admin.admin_up, None);
+        assert_eq!(unread_cells(links), (2, vec![unread("links", None, 1)]));
         let b = batch_of(vec![("interface", text(&[Some("eth0"), None]))], 2);
         let mut c = Cols::new(&b, "r1", LINK_SPEEDS.name).unwrap();
         assert_eq!(

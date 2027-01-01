@@ -19,6 +19,7 @@ use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch
 use rsim_test_support::delta;
 use rsim_test_support::spans;
 
+mod member_routes;
 mod ospf_agreement;
 mod source;
 mod sweep;
@@ -2064,7 +2065,19 @@ fn a_link_down_on_one_of_2_members_of_a_port_channel_keeps_the_channel_up_with_d
     // The .74 LAN has no final attachment and neither path proves delivery.
     let omitted = lag_scenario(&[1, 4], "r1:Ethernet1/4");
     let host = run(&omitted, "203.0.113.74");
-    assert_eq!(path(&host).1, VerdictKind::Unknown, "{:#?}", text(&host));
+    let mut exits = Vec::new();
+    for branch in host.branches() {
+        assert_eq!(
+            branch.verdict.kind(),
+            VerdictKind::Unknown,
+            "{:#?}",
+            text(&host)
+        );
+        assert_eq!(branch.steps.last().unwrap().reason.detail, LAN_EGRESS);
+        exits.push(member_routes::routers(&branch));
+    }
+    exits.sort();
+    assert_eq!(exits, [vec!["r1", "r2"], vec!["r1", "r3", "r2"]]);
     assert_eq!(path(&run(&omitted, "203.0.113.129")).0, ["r1", "r3"]);
 }
 

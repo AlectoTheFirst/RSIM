@@ -151,7 +151,7 @@ fn a_flood_with_a_delivered_copy_and_an_unknown_copy_has_the_kind_deliver() {
 }
 
 #[test]
-fn combine_candidates_single_is_idempotent_and_two_depends_on_path_are_unknown() {
+fn agreement_is_idempotent_for_every_nonempty_set_of_path_outcomes() {
     let dep_unk =
         Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]));
     assert_eq!(
@@ -159,7 +159,45 @@ fn combine_candidates_single_is_idempotent_and_two_depends_on_path_are_unknown()
         dep_unk
     );
 
-    let dep = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
-    let combined = combine_candidates(&select(), &[dep.clone(), dep]);
-    assert_eq!(combined.kind(), Some(VerdictKind::Unknown));
+    // Enumerate the legal terminals of each network independently. A
+    // permutation or a repeated report cannot create a new terminal kind.
+    let paths = |mask: u8| {
+        let all = [
+            VerdictKind::Deliver,
+            VerdictKind::Drop,
+            VerdictKind::Exit,
+            VerdictKind::Unknown,
+        ];
+        let kinds: BTreeSet<_> = all
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, k)| (mask & (1 << i) != 0).then_some(k))
+            .collect();
+        if kinds.len() == 1 {
+            Summary::SameKind(*kinds.first().unwrap())
+        } else {
+            Summary::DependsOnPath(kinds)
+        }
+    };
+    for left in 1..16 {
+        for right in 1..16 {
+            let a = paths(left);
+            let b = paths(right);
+            for group in [
+                vec![a.clone(), b.clone()],
+                vec![b.clone(), a.clone(), b.clone()],
+            ] {
+                let result = combine_candidates(&select(), &group);
+                if left == right {
+                    assert_eq!(result, a);
+                } else {
+                    assert!(
+                        matches!(result, Summary::Same(Verdict::Unknown(r))
+                        if r.code == ReasonCode::SelectionNotCollected),
+                        "{left} {right}"
+                    );
+                }
+            }
+        }
+    }
 }

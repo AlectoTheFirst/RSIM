@@ -274,6 +274,9 @@ pub struct Summary {
     pub names: Names,
     /// The port channel of each member port.
     pub channel: BTreeMap<String, String>,
+    /// Members excluded from logical forwarding by the current report.
+    /// Discovery can still identify their physical cables.
+    pub inactive_members: BTreeMap<String, String>,
     /// Configured `min-links` threshold of each port channel / bundle (default
     /// 1 when absent).
     pub min_links: BTreeMap<String, u32>,
@@ -720,6 +723,9 @@ pub struct TunnelEnd {
 /// The vPC facts of a switch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcSummary {
+    /// Proof that the peer link and this member forward the same VLAN,
+    /// keyed by the vPC ID and VLAN.
+    pub forwarding: BTreeMap<(u32, u16), Vec<SourceSpan>>,
     pub domain: u32,
     /// True if the domain is lowered: its config is read and its peer status
     /// is `peer-ok`.
@@ -741,6 +747,8 @@ pub struct VpcSummary {
 /// The vPC facts of the peer switch of a vPC pair.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcPeer {
+    /// The peer's forwarding member and peer-link evidence by vPC ID and VLAN.
+    pub forwarding: BTreeMap<(u32, u16), Vec<SourceSpan>>,
     /// The vPC ids whose member port channel is down on the peer.
     pub down: BTreeSet<u32>,
     /// The vPC ids whose member port channel is up on the peer.
@@ -752,6 +760,25 @@ pub struct VpcPeer {
 }
 
 impl Summary {
+    /// Partition the configured members once. A negative negotiation
+    /// report removes a data path, not the physical port identifier.
+    pub(crate) fn apply_members(&mut self, members: &crate::bundles::Members) -> Vec<String> {
+        let configured = self.channel.clone();
+        let notes = crate::bundles::keep_bundled(&mut self.channel, members);
+        self.inactive_members.extend(
+            configured
+                .into_iter()
+                .filter(|(p, _)| !self.channel.contains_key(p)),
+        );
+        notes
+    }
+
+    fn configured_channel(&self, port: &str) -> Option<&String> {
+        self.channel
+            .get(port)
+            .or_else(|| self.inactive_members.get(port))
+    }
+
     fn wire_protocol(&self, span: &SourceSpan) -> Option<&'static str> {
         self.discovery_via
             .get(span)
@@ -1274,6 +1301,14 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
             _ => None,
         }
     };
+    // A chassis identifier names a device even when several of its ports
+    // use that MAC. An anycast value shared across devices proves neither.
+    let mut chassis = BTreeMap::<Mac, rsim_store::transport::Observation<&str>>::new();
+    for (device, summary) in switches {
+        for mac in summary.port_macs.values().copied().chain(summary.chassis) {
+            chassis.entry(mac).or_default().record(device);
+        }
+    }
 
     let vpc_id = |e: &End| -> Option<(u32, u32)> {
         let v = switches[&e.0].vpc.as_ref().filter(|v| v.ok)?;
@@ -1316,62 +1351,88 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         }
                     })
                     .filter(|x| *x != d.as_str());
+                let chassis_device = n.chassis.and_then(|m| chassis.get(&m)?.value());
+                let mac_port = n.port_mac.and_then(port_of_mac);
+                let mut identity = rsim_store::transport::Observation::default();
+                for device in [
+                    sw,
+                    chassis_device,
+                    mac_port.as_ref().map(|(d, _)| d.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    identity.record(device);
+                }
                 // True when a name, a port MAC or a chassis MAC names a
                 // device of the twin, with or without its port.
                 let mut identified = sw.is_some();
-                let end = match sw {
-                    Some(other) => {
-                        // When the port name is no port of the named
-                        // device, the far end is the port of the port MAC on
-                        // that device.
-                        let o = &switches[other];
-                        let named = n.remote_port.as_deref().map(|rp| o.port(rp));
-                        match named {
-                            Some(p) if o.entries.contains_key(&p) => {
-                                Some(End(other.to_string(), p))
-                            }
-                            _ => n
-                                .port_mac
-                                .and_then(port_of_mac)
-                                .filter(|(dev, _)| dev == other)
-                                .map(|(dev, p)| End(dev, p))
-                                .or_else(|| named.map(|p| End(other.to_string(), p))),
-                        }
+                let end = match identity {
+                    rsim_store::transport::Observation::Conflict => {
+                        identified = true;
+                        router_notes
+                            .push(format!("{port}: conflicting neighbour identities, no link"));
+                        None
                     }
-                    None => {
-                        // The port of the port MAC, else the device of the
-                        // chassis MAC and its port of the port name. A
-                        // chassis MAC names the device, not the port.
-                        let by_port = n.port_mac.and_then(port_of_mac).filter(|(o, _)| o != d);
-                        let mut by_chassis = || {
-                            let (o, _) = n.chassis.and_then(port_of_mac)?;
-                            if o == *d {
-                                return None;
-                            }
-                            let os = &switches[&o];
-                            match n.remote_port.as_deref() {
-                                Some(rp) if os.entries.contains_key(&os.port(rp)) => {
-                                    Some(Some(End(o.clone(), os.port(rp))))
+                    _ => match sw {
+                        Some(other) => {
+                            // When the port name is no port of the named
+                            // device, the far end is the port of the port MAC on
+                            // that device.
+                            let o = &switches[other];
+                            let named = n.remote_port.as_deref().map(|rp| o.port(rp));
+                            match named {
+                                Some(p) if o.entries.contains_key(&p) => {
+                                    Some(End(other.to_string(), p))
                                 }
-                                _ => {
-                                    router_notes.push(format!(
+                                _ => n
+                                    .port_mac
+                                    .and_then(port_of_mac)
+                                    .filter(|(dev, _)| dev == other)
+                                    .map(|(dev, p)| End(dev, p))
+                                    .or_else(|| named.map(|p| End(other.to_string(), p))),
+                            }
+                        }
+                        None => {
+                            // The port of the port MAC, else the device of the
+                            // chassis MAC and its port of the port name. A
+                            // chassis MAC names the device, not the port.
+                            let by_port = mac_port.filter(|(o, _)| o != d);
+                            let mut by_chassis = || {
+                                let o = chassis_device?.to_owned();
+                                if o == *d {
+                                    return None;
+                                }
+                                let os = &switches[&o];
+                                match n.remote_port.as_deref() {
+                                    Some(rp)
+                                        if os.entries.contains_key(&os.port(rp))
+                                            || os
+                                                .configured_channel(&os.names.resolve(rp))
+                                                .is_some() =>
+                                    {
+                                        Some(Some(End(o.clone(), os.port(rp))))
+                                    }
+                                    _ => {
+                                        router_notes.push(format!(
                                         "{port}: neighbour {o} names no port of its own, no link"
                                     ));
-                                    Some(None)
+                                        Some(None)
+                                    }
                                 }
+                            };
+                            match by_port {
+                                Some((o, p)) => {
+                                    identified = true;
+                                    Some(End(o, p))
+                                }
+                                None => by_chassis().and_then(|e| {
+                                    identified = true;
+                                    e
+                                }),
                             }
-                        };
-                        match by_port {
-                            Some((o, p)) => {
-                                identified = true;
-                                Some(End(o, p))
-                            }
-                            None => by_chassis().and_then(|e| {
-                                identified = true;
-                                e
-                            }),
                         }
-                    }
+                    },
                 };
                 if identified
                     || ambiguous
@@ -1412,26 +1473,34 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
                         span: n.span.clone(),
                     });
                 }
-                if !s.channel.is_empty() {
+                if !s.channel.is_empty() || !s.inactive_members.is_empty() {
                     let local = s.names.resolve(&n.port);
-                    if s.channel.contains_key(&local) {
-                        let member = end.as_ref().and_then(|End(device, aggregate)| {
+                    if s.configured_channel(&local).is_some() {
+                        let member = end.as_ref().and_then(|End(device, _)| {
                             let remote = &switches[device];
                             let name = remote.names.resolve(n.remote_port.as_deref()?);
-                            (remote.channel.get(&name) == Some(aggregate))
-                                .then(|| End(device.clone(), name))
+                            remote
+                                .configured_channel(&name)
+                                .map(|_| End(device.clone(), name))
                         });
+                        let inactive = s.inactive_members.contains_key(&local);
                         member_rows
                             .entry(End(d.clone(), local))
                             .or_default()
                             .entry(member)
                             .or_default()
                             .push(n.span.clone());
+                        if inactive {
+                            continue;
+                        }
                     }
                 }
                 far.entry(end).or_default().push(n.span.clone());
             }
             out.notes.entry(d.clone()).or_default().extend(router_notes);
+            if far.is_empty() {
+                continue;
+            }
             let here = End(d.clone(), port.clone());
             with_rows.insert(here.clone());
             // The member ports of one vPC on the 2 switches of a vPC pair.
@@ -2185,14 +2254,24 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         if !confirmed {
             continue;
         }
-        let logical = |e: &End| End(e.0.clone(), switches[&e.0].channel[&e.1].clone());
+        let logical = |e: &End| {
+            End(
+                e.0.clone(),
+                switches[&e.0]
+                    .configured_channel(&e.1)
+                    .expect("configured member")
+                    .clone(),
+            )
+        };
         let (a, b) = (logical(here), logical(far));
         let shared = paired.get(&a).is_some_and(|ends| ends.contains(&b))
             || paired.get(&b).is_some_and(|ends| ends.contains(&a));
-        if (shared || (far_of.get(&a) == Some(&b) && far_of.get(&b) == Some(&a)))
-            && [&a, &b].into_iter().all(|e| {
-                !doubled.contains(e) && !differ.contains(e) && target(switches, e).is_some()
-            })
+        if (shared
+            || (far_of.get(&a).is_none_or(|peer| peer == &b)
+                && far_of.get(&b).is_none_or(|peer| peer == &a)))
+            && [&a, &b]
+                .into_iter()
+                .all(|e| !doubled.contains(e) && !differ.contains(e))
         {
             for (from, to) in [(here, far), (far, here)] {
                 out.member_links.insert(
@@ -2394,6 +2473,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     for (a, b) in &pairs {
         let v = switches[b].vpc.as_ref().expect("a domain");
         out.devices.entry(a.clone()).or_default().vpc_peer = Some(VpcPeer {
+            forwarding: v.forwarding.clone(),
             down: v.down.clone(),
             up: v.up.clone(),
             up_sources: v.up_sources.clone(),

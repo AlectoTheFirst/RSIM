@@ -15,13 +15,9 @@ impl ParsedConfig {
         match self {
             Self::Nxos(cfg, st) => {
                 nxos::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
-                    let row = st.interfaces.get(name);
-                    crate::bundles::Port {
-                        shut: is_down(down, name) || row.is_some_and(|s| s.admin_up == Some(false)),
-                        oper: row.and_then(|s| s.oper_up),
-                        span: row.and_then(|s| s.span.clone()),
-                        minimum: None,
-                    }
+                    let mut port = crate::bundles::Port::switch(st.interfaces.get(name));
+                    port.shut |= is_down(down, name);
+                    port
                 })
             }
             Self::Iosxe(cfg, st) => {
@@ -31,13 +27,10 @@ impl ParsedConfig {
                     st.l3.bundles.as_ref(),
                     &st.l3.bundle_coverage,
                     |name| {
-                        let row = states.and_then(|m| m.get(name));
-                        crate::bundles::Port {
-                            shut: is_down(down, name) || row.is_some_and(|s| s.admin_down),
-                            oper: row.and_then(|s| s.oper_up),
-                            span: row.map(|s| s.span.clone()),
-                            minimum: None,
-                        }
+                        let mut port =
+                            crate::bundles::Port::router(states.and_then(|m| m.get(name)));
+                        port.shut |= is_down(down, name);
+                        port
                     },
                 )
             }
@@ -45,21 +38,58 @@ impl ParsedConfig {
         }
     }
 
-    /// A reported alternate or conflicting state needs a new forwarding
-    /// decision. Retain the old row as evidence of that dependency.
-    pub(super) fn svi_alternate(&self, port: &str, vlan: u16) -> Option<&SourceSpan> {
+    /// An up line can be blocked. Keep its evidence separate from the
+    /// forwarding role, including rows that disagree on that role.
+    pub(super) fn svi_observation(&self, port: &str, vlan: u16) -> SviObservation {
         let key = (port.to_owned(), vlan);
+        let mut obs = SviObservation::default();
         match self {
             Self::Nxos(_, st) => {
-                let (state, span) = st.stp.as_ref()?.get(&key)?;
-                (*state != Some(true)).then_some(span)
+                if let Some(row) = st.interfaces.get(port) {
+                    obs.oper = row.oper_up;
+                    obs.spans.extend(row.span.clone());
+                }
+                if let Some(conflict) = st.stp_conflicts.get(&key) {
+                    obs.spans.extend_from_slice(conflict);
+                } else if let Some((state, span)) = st.stp.as_ref().and_then(|m| m.get(&key)) {
+                    obs.forwarding = *state;
+                    obs.spans.push(span.clone());
+                } else {
+                    obs.missing = st.stp_unread.is_none();
+                }
             }
             Self::Iosxe(_, st) => {
-                let (state, span) = st.stp.as_ref()?.as_ref().ok()?.get(&key)?;
-                (*state != iosxe::state::StpState::Forwarding).then_some(span)
+                use iosxe::state::StpState;
+                if let Some(row) = st
+                    .l3
+                    .interfaces
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|m| m.get(port))
+                {
+                    obs.oper = row.oper_up;
+                    obs.spans.push(row.span.clone());
+                }
+                if let Some((state, span)) = st
+                    .stp
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|m| m.get(&key))
+                {
+                    obs.spans.push(span.clone());
+                    match state {
+                        StpState::Forwarding => obs.forwarding = Some(true),
+                        StpState::NotForwarding => obs.forwarding = Some(false),
+                        StpState::Conflict(other) => obs.spans.push(other.clone()),
+                        StpState::Unknown(_) => {}
+                    }
+                } else {
+                    obs.missing = !matches!(st.stp, Some(Err(_)));
+                }
             }
-            _ => None,
+            _ => unreachable!("only NX-OS and IOS-XE use SVI autostate"),
         }
+        obs
     }
 }
 
@@ -76,6 +106,117 @@ pub(super) struct Local {
     /// The first lowering depends only on the parsed input for these
     /// devices. A source change, interface outage or added port invalidates it.
     pub pristine: BTreeSet<String>,
+}
+
+impl Local {
+    /// Preserve the observed automatic cost when a cable loss leaves
+    /// exactly the same active bandwidth. A one-ended cut with no local
+    /// member identity cannot justify that inference.
+    pub(super) fn channel_rate(
+        &self,
+        device: &str,
+        channel: &str,
+        bandwidths: &BTreeMap<String, Option<u64>>,
+        down: &BTreeSet<String>,
+    ) -> Option<nxos::state::ChannelRate> {
+        if let Some((cfg, ..)) = self.switches.get(device) {
+            return nxos::state::surviving_rate(
+                cfg,
+                &self.vendor_states.nxos[device],
+                bandwidths,
+                channel,
+                down,
+            );
+        }
+        let kbps = bandwidths.get(channel).copied().flatten()?;
+        let (state, ports, xe): (_, BTreeSet<_>, _) = if let Some((cfg, _)) = self.xe.get(device) {
+            let number = channel
+                .to_ascii_lowercase()
+                .strip_prefix("port-channel")?
+                .parse::<u32>()
+                .ok()?;
+            let ports = cfg
+                .interfaces
+                .iter()
+                .filter(|i| i.channel_group.is_some_and(|(n, _)| n == number))
+                .map(|i| &i.name)
+                .collect();
+            (&self.vendor_states.iosxe[device].l3, ports, true)
+        } else {
+            let (cfg, ..) = self.xr.get(device)?;
+            let number = channel.strip_prefix("Bundle-Ether")?.parse::<u32>().ok()?;
+            let ports = cfg
+                .interfaces
+                .iter()
+                .filter(|i| i.bundle.is_some_and(|(n, _)| n == number))
+                .map(|i| &i.name)
+                .collect();
+            (&self.vendor_states.iosxr[device], ports, false)
+        };
+        let group = state.bundle_coverage.groups.get(channel)?;
+        let rows = state.bundles.as_ref()?.as_ref().ok()?;
+        if group.conflict
+            || group.up == Some(false)
+            || rows
+                .iter()
+                .any(|(name, m)| m.aggregate == channel && !ports.contains(name))
+        {
+            return None;
+        }
+        let observations = state.interfaces.as_ref()?.as_ref().ok()?;
+        let mut spans = group.spans.clone();
+        let mut measured = crate::bundles::Rates::default();
+        for port in ports {
+            let member = rows.get(port).filter(|m| m.aggregate == channel)?;
+            if member.bundled == Some(false) && !member.standby() {
+                continue;
+            }
+            let status = observations.get(port)?;
+            if status.admin_down || status.oper_up != Some(true) {
+                return None;
+            }
+            spans.push(status.span.clone());
+            let (priority, rate) = group.rates.get(port).copied().unwrap_or_default();
+            if member.standby() {
+                measured.standby.insert(port.clone(), (priority, rate));
+            } else if member.bundled == Some(true) {
+                measured.active.insert(port.clone(), rate);
+            } else {
+                return None;
+            }
+        }
+        if xe {
+            // NCS 520 IOS XE 17, EtherChannel Guidelines. Every LAN
+            // port in a channel runs at the same speed. Compare occupied
+            // slots without treating configured bandwidth as wire speed.
+            let lost = measured.active.keys().filter(|p| down.contains(*p)).count();
+            let ready = measured
+                .standby
+                .keys()
+                .filter(|p| !down.contains(*p))
+                .count();
+            if measured.active.is_empty()
+                || lost > ready
+                || (lost == 0 && ready == measured.standby.len())
+            {
+                return None;
+            }
+        } else {
+            let before = measured
+                .active
+                .values()
+                .try_fold(0_u64, |sum, rate| sum.checked_add((*rate)?))?;
+            let (lower, upper) = measured.remaining(down)?;
+            if before == 0 || lower != before || upper != Some(before) {
+                return None;
+            }
+        }
+        Some(nxos::state::ChannelRate {
+            kbps,
+            unchanged: true,
+            spans,
+        })
+    }
 }
 
 impl ScenarioPlan {
@@ -288,7 +429,15 @@ impl DevicePass<'_> {
             let own = input
                 .device()
                 .filter(|d| !self.patches.contains_key(*d) && !self.plan.is_added_device(d));
+            // A completed membership is specific to this scenario pass.
+            // It must never enter a held parser or reuse a base lowering.
+            let assigned = match (&*self.plan, input.device()) {
+                (Plan::Scenario(sc), Some(d)) => sc.members.get(d).cloned(),
+                _ => None,
+            };
             let parsed = self.parser.parse(index, &input, self.patches, own);
+            let own = own.filter(|_| assigned.is_none());
+            let parsed = assigned.map(Ok).or(parsed);
             if let Some(Ok(p)) = &parsed {
                 parsed_of.insert(p.name.clone(), p.clone());
             }

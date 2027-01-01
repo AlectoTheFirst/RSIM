@@ -99,6 +99,8 @@ pub struct Interface {
     pub lacp: bool,
     /// Configured `lacp min-links <N>` on a port-channel interface.
     pub min_links: Option<u32>,
+    /// Maximum simultaneous active ports. Standby members occupy no slot.
+    pub max_links: Option<u32>,
     /// The HSRP and VRRP groups.
     pub fhrp: Vec<Fhrp>,
     /// The first-hop redundancy groups that the lowering does not read, by
@@ -1132,6 +1134,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             ["lacp", "min-links", n] => {
                 match n.parse::<u32>() {
                     Ok(n) if n > 0 => i.min_links = Some(n),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
+                true
+            }
+            ["lacp", "max-bundle", n] => {
+                match n.parse::<u32>() {
+                    Ok(n) if n > 0 => i.max_links = Some(n),
                     _ => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true

@@ -1619,6 +1619,98 @@ fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() 
 }
 
 #[test]
+fn the_new_tree_blocks_the_last_eligible_carrier_of_each_svi() {
+    // R is lost. A and C both cost 4 to B. C's lower bridge ID wins
+    // A-C, so A:5 changes from designated to alternate. A:4 still
+    // forwards, but an excluded port does not sustain an SVI.
+    for (mode, exclude_root, exclude_voice) in [
+        ("rapid-pvst", true, false),
+        ("rstp", true, true),
+        ("rstp", true, false),
+        ("rapid-pvst", false, false),
+    ] {
+        let mut inputs = snapshot(mode);
+        let Input::Iosxe {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        let mut cfg = String::from_utf8(config.clone()).unwrap();
+        for p in [1, 2, 4] {
+            let line = format!("interface {}\n", port(p));
+            let cancel = if (p == 4 && !exclude_root) || (p == 2 && !exclude_voice) {
+                " no switchport autostate exclude\n"
+            } else {
+                ""
+            };
+            cfg = cfg.replace(
+                &line,
+                &format!("{line} switchport autostate exclude\n{cancel}"),
+            );
+        }
+        let mut rib = String::from(
+            "Gateway of last resort is not set\n\nC        192.0.2.4/32 is directly connected, Loopback0\n",
+        );
+        cfg.push_str(
+            "interface Loopback0\n ip address 192.0.2.4 255.255.255.255\n no shutdown\n!\n",
+        );
+        let ifs = &mut sections.get_mut("interfaces").unwrap().0;
+        ifs.extend_from_slice(b"Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.4/32\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation LOOPBACK, loopback not set\n");
+        for (vlan, subnet) in [(10, "198.51.100"), (20, "203.0.113")] {
+            writeln!(cfg, "interface Vlan{vlan}\n ip address {subnet}.4 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!").unwrap();
+            ifs.extend_from_slice(format!("Vlan{vlan} is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.54{vlan} (bia 0000.5e00.54{vlan})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+            writeln!(rib,"C        {subnet}.0/24 is directly connected, Vlan{vlan}\nL        {subnet}.4/32 is directly connected, Vlan{vlan}").unwrap();
+        }
+        cfg.push_str("router ospf 1\n router-id 192.0.2.4\n!\n");
+        *config = cfg.into_bytes();
+        sections.insert(
+            "rib_global".into(),
+            (rib.into_bytes(), "a/rib_global".into()),
+        );
+        for end in [None, Some("a"), Some("r"), None] {
+            let loss: Vec<_> = end
+                .into_iter()
+                .map(|d| Layer::parse(&format!("link-down {d}:{}", port(3))).unwrap())
+                .collect();
+            let e =
+                delta::assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &loss)
+                    .unwrap();
+            if end.is_some() {
+                assert!(e.spanning_tree.calculated > 0, "{:?}", e.spanning_tree);
+                assert_eq!(e.spanning_tree.unresolved, 0, "{:?}", e.spanning_tree);
+            }
+            let t = e.builder.build().unwrap();
+            let f = t.function(&FunctionId::new("a/route")).unwrap();
+            let any: &dyn Any = f.as_ref();
+            let lookup = any.downcast_ref::<rsim_functions::RouteLookup>().unwrap();
+            let table = &lookup.tables[&rsim_core::VrfId::new("default")];
+            assert!(table.get(&"192.0.2.4/32".parse().unwrap()).is_some());
+            for (vlan, subnet, up) in [
+                (10, "198.51.100", end.is_none() || !exclude_root),
+                (20, "203.0.113", end.is_none() || !exclude_voice),
+            ] {
+                assert_eq!(
+                    e.ospf_active.contains(&("a".into(), format!("Vlan{vlan}"))),
+                    up,
+                    "{mode} {end:?} {vlan} {:?}",
+                    e.notes
+                );
+                for suffix in ["0/24", "4/32"] {
+                    let prefix = format!("{subnet}.{suffix}").parse().unwrap();
+                    assert_eq!(
+                        table.get(&prefix).is_some(),
+                        up,
+                        "{mode} {end:?} {prefix} {:?}",
+                        e.notes
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_only_iosxe_trunk_controls_svi_autostate_but_never_preserves_a_cut_peer() {
     use rsim_ingest::control::SessionState;
     for keep_up in [false, true] {

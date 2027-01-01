@@ -193,7 +193,12 @@ fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
         && a.selection == b.selection
         && a.discard == b.discard
-        && a.may_withdraw == b.may_withdraw
+        && a.withdrawal
+            .as_ref()
+            .map(|w| (&w.interface, w.description()))
+            == b.withdrawal
+                .as_ref()
+                .map(|w| (&w.interface, w.description()))
         && a.unknown == b.unknown
         && a.next_hops
             .iter()
@@ -212,7 +217,7 @@ fn side((kind, group): Forwarding<'_>) -> RouteSide {
                 None => h.interface.to_string(),
             })
             .chain(group.discard.then(|| "discard".to_string()))
-            .chain(group.may_withdraw.then(|| "no route".to_string()))
+            .chain(group.withdrawal.as_ref().map(|w| w.description()))
             .collect(),
         selection: group.selection.clone(),
         unknown: group.unknown.as_ref().map(|(_, text)| text.clone()),
@@ -1077,7 +1082,7 @@ mod tests {
             kind: RouteKind::Static,
             next_hops: vec![],
             discard: false,
-            may_withdraw: false,
+            withdrawal: None,
             unknown: None,
             selection: None,
         };

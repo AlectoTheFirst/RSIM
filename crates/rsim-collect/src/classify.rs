@@ -230,12 +230,16 @@ fn classify_sections<'a, E>(
                     && crate::vyos::needs_refresh(spec.name, b);
                 #[cfg(not(feature = "vyos"))]
                 let versioned = false;
-                let h = if versioned {
-                    keys.hash(format!("vyos:validated-extract-v2:{h}").as_bytes())
+                let version = if versioned {
+                    Some("vyos:validated-extract-v2")
+                } else if capture.device.vendor == crate::Vendor::Nxos && spec.name == "interfaces"
+                {
+                    Some("nxos:links-v2")
                 } else {
-                    h
+                    None
                 };
-                Ok((b, h, versioned))
+                let h = version.map_or(h, |v| keys.hash(format!("{v}:{h}").as_bytes()));
+                Ok((b, h, version.is_some()))
             })
             .and_then(|(b, h, versioned)| {
                 if old.is_some_and(|o| keeps(o, h)) {

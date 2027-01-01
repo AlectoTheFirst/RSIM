@@ -2179,7 +2179,11 @@ fn ring_with_mac_row(layers: &[&str], row: &str) -> Estate {
 /// to a MAC that the MAC table does not have: the port, the verdict, the
 /// reason of the last step and the files of its provenance.
 fn flood_copies(e: Estate) -> BTreeMap<String, (VerdictKind, String, Vec<String>)> {
-    let t = with_host_to(e, "00:00:5e:00:53:99");
+    flood_copies_to(e, "00:00:5e:00:53:99")
+}
+
+fn flood_copies_to(e: Estate, dst: &str) -> BTreeMap<String, (VerdictKind, String, Vec<String>)> {
+    let t = with_host_to(e, dst);
     let a = query(
         &t,
         "acc1",
@@ -2417,14 +2421,27 @@ fn losing_the_last_port_of_vlan_99_withdraws_the_route_to_the_gateway() {
 }
 
 #[test]
-fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
-    // VLAN 10 still has access ports. The frame reaches the learned MAC
-    // directly, without a route lookup through Vlan99.
-    let e = ring_with_mac_row(
-        &["link-down acc1:Port-channel1"],
-        "  10    0000.5e00.53a8    DYNAMIC     Po1\n",
+fn a_disabled_channel_flushes_a_learned_destination_but_keeps_a_static_binding() {
+    let down = ["link-down acc1:Port-channel1"];
+    let learned = "  10    0000.5e00.53a8    DYNAMIC     Po1\n";
+    let dst = "00:00:5e:00:53:a8";
+    let copies = flood_copies_to(ring_with_mac_row(&down, learned), dst);
+    assert_eq!(copies, flood_copies_to(ring(&down), dst));
+    assert_eq!(copies.len(), 3, "{copies:#?}");
+    for port in [
+        "GigabitEthernet1/0/1",
+        "svi/Vlan10",
+        "GigabitEthernet1/0/20",
+    ] {
+        assert!(copies.contains_key(port), "{copies:#?}");
+    }
+    assert!(
+        copies["GigabitEthernet1/0/20"]
+            .1
+            .contains(STP_AFTER_LINK_DOWN)
     );
-    let t = with_host_to(e, "00:00:5e:00:53:a8");
+    let e = ring_with_mac_row(&down, &learned.replace("DYNAMIC", "STATIC "));
+    let t = with_host_to(e, dst);
     let (verdict, steps) = only(&query(
         &t,
         "acc1",
@@ -2432,11 +2449,26 @@ fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
         "192.0.2.50",
         "198.51.100.1",
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(
-        says(&steps, "no egress function of port Port-channel1"),
+        has(&steps, "acc1/mac-static-down/Port-channel1"),
         "{steps:#?}"
     );
+    let t = with_host_to(ring_with_mac_row(&[], learned), dst);
+    let restored = show(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert!(
+        restored
+            .iter()
+            .all(|(_, steps)| has(steps, "acc1/port/Port-channel1/out")),
+        "{restored:#?}"
+    );
+    assert!(!restored.is_empty());
 }
 
 #[test]
@@ -2918,10 +2950,12 @@ fn a_proved_member_can_satisfy_the_minimum_despite_an_unread_peer() {
         assert_eq!(verdict, VerdictKind::Deliver, "{members}: {steps:#?}");
     }
     let notes = acc1_notes_with_bundles("% Invalid input detected at '^' marker.\n");
-    let want = "Port-channel1: section bundle_members not read: the answer is an error";
+    // The failed attempt remains visible. The interface itself
+    // reports a working channel before any member failure.
+    let want = "section bundle_members not read: the answer is an error";
     assert!(notes.iter().any(|n| n.starts_with(want)), "{notes:#?}");
     let (verdict, steps) = host_to_router_with_bundles("% Invalid input detected at '^' marker.\n");
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
 }
 
 /// The verdict and the steps of a packet of the host of [`with_host`] to
@@ -2944,33 +2978,37 @@ fn host_to_router_with_bundles(text: &str) -> (VerdictKind, Vec<String>) {
 }
 
 #[test]
-fn a_routed_bundle_whose_bundle_has_no_status_line_is_unknown() {
+fn an_xr_bundle_missing_its_status_uses_its_own_line_and_active_rows() {
     let text = "Bundle-Ether10
   Port                  Device           State        Port ID         B/W, kbps
   --------------------  ---------------  -----------  --------------  ----------
   Gi0/0/0/0             Local            Active       0x8000, 0x0001     1000000
   Gi0/0/0/1             Local            Active       0x8000, 0x0002     1000000
 ";
-    let t = twin_of(assemble(vec![
-        xe("edge1", EDGE1, fixtures("edge1", "")),
-        pe1_with_bundles(text),
-        pe3(),
-    ]));
-    let (verdict, steps) = only(&query(
-        &t,
-        "pe1",
-        "Bundle-Ether10",
-        "198.51.100.2",
-        "192.0.2.10",
-    ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        says(
-            &steps,
-            "member state Active of GigabitEthernet0/0/0/0 not known"
-        ),
-        "{steps:#?}"
-    );
+    for report in [
+        text.to_string(),
+        text.replace("Bundle-Ether10\n", "Bundle-Ether10\n  Status: Up\n"),
+        text.to_string(),
+    ] {
+        let t = twin_of(assemble(vec![
+            xe("edge1", EDGE1, fixtures("edge1", "")),
+            pe1_with_bundles(&report),
+            pe3(),
+        ]));
+        let ask = |dst| only(&query(&t, "pe1", "Bundle-Ether10", "198.51.100.2", dst));
+        // The default gateway is .254 (MAC ending in 5332). The far
+        // Ethernet endpoint is edge1 Gi0 (.10, MAC ending in 5331).
+        let (kind, steps) = ask("192.0.2.10");
+        assert!(says(&steps, "via 203.0.113.254"), "{steps:?}");
+        assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+        assert!(
+            says(&steps, "destination MAC not a MAC of the router"),
+            "{steps:?}"
+        );
+        let (kind, steps) = ask("203.0.113.10");
+        assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
+        assert!(has(&steps, "edge1/deliver"));
+    }
 }
 
 /// pe1 of [`pe1`] with the section `bundle_members` `text`.
@@ -2999,7 +3037,7 @@ fn pe1_with_bundles(text: &str) -> Input {
 }
 
 #[test]
-fn a_routed_bundle_with_a_bundle_section_that_is_not_read_is_unknown() {
+fn a_live_routed_bundle_survives_an_unread_member_section() {
     let t = twin_of(assemble(vec![
         xe("edge1", EDGE1, fixtures("edge1", "")),
         pe1_with_bundles("% Invalid input detected at '^' marker.\n"),
@@ -3012,11 +3050,24 @@ fn a_routed_bundle_with_a_bundle_section_that_is_not_read_is_unknown() {
         "198.51.100.2",
         "192.0.2.10",
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    // The aggregate line protocol and the selected connected route
+    // establish the ingress despite a failed member read. The far end
+    // is not the selected .254 gateway.
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(says(&steps, "via 203.0.113.254"), "{steps:#?}");
     assert!(
-        says(&steps, "section bundle_members not read"),
+        says(&steps, "destination MAC not a MAC of the router"),
         "{steps:#?}"
     );
+    let (kind, steps) = only(&query(
+        &t,
+        "pe1",
+        "Bundle-Ether10",
+        "198.51.100.2",
+        "203.0.113.10",
+    ));
+    assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
+    assert!(has(&steps, "edge1/deliver"));
 }
 
 #[test]
@@ -4884,6 +4935,320 @@ fn the_iosxe_lacp_minimum_withdraws_a_routed_channel_after_a_cable_loss() {
     }
 }
 
+#[test]
+fn an_xe_hot_standby_replaces_the_failed_active_link_and_preserves_the_reply() {
+    for (first, second, standby, survives) in [
+        ("P", "H", 1, true),
+        ("bndl", "hot-sby", 1, true),
+        ("H", "P", 0, true),
+        ("P", "susp", 1, false),
+        ("P", "H", 1, true),
+    ] {
+        let summary = format!("1 Po1(RU) LACP Gi0/0/0({first}) Gi0/0/1({second})");
+        let input = routed_channel("active", " lacp max-bundle 1\n", Some(&summary));
+        let active = 1 - standby;
+        for (cuts, live) in [
+            (vec![], true),
+            (vec![active], survives),
+            (vec![standby], true),
+            (vec![active, standby], false),
+            (vec![standby, active], false),
+            (vec![], true),
+        ] {
+            let layers: Vec<_> = cuts
+                .iter()
+                .map(|n| Layer::link_down(&format!("edge:GigabitEthernet0/0/{n}")).unwrap())
+                .collect();
+            let e = assemble_scenario(
+                vec![input.clone()],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            let t = twin_of(e);
+            let request = Header::request(ip("192.0.2.2"), ip("198.51.100.1"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(0x02);
+            let q = Query::path(&t, &request).with_ingress("edge", "GigabitEthernet0/0/2");
+            let answer = Executor::new(&t).run(&q).unwrap();
+            let (kind, steps) = only(&answer);
+            assert_eq!(
+                kind,
+                if live {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                },
+                "{summary} {cuts:?} {steps:?}"
+            );
+            assert_eq!(answer.replies.len(), usize::from(live));
+            if live {
+                let branch = answer.branches().next().unwrap();
+                let (_, steps) = only(answer.reply_of(branch.index).unwrap());
+                assert!(says(&steps, "GigabitEthernet0/0/2"), "{steps:?}");
+            }
+            assert_eq!(
+                only(&query(
+                    &t,
+                    "edge",
+                    "GigabitEthernet0/0/2",
+                    "192.0.2.2",
+                    "192.0.2.1"
+                ))
+                .0,
+                VerdictKind::Deliver
+            );
+        }
+    }
+}
+
+#[test]
+fn a_paired_hot_standby_preserves_the_single_gateway_on_either_end_of_the_cut() {
+    let mut inputs = gateway_pairs();
+    inputs.truncate(2);
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        *config = String::from_utf8_lossy(config)
+            .replace(
+                "interface Port-channel1\n",
+                "interface Port-channel1\n lacp max-bundle 1\n",
+            )
+            .into_bytes();
+        let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+        *interfaces = String::from_utf8_lossy(interfaces)
+            .replace("BW 2000000 Kbit/sec", "BW 1000000 Kbit/sec")
+            .into_bytes();
+        let state = if name == "acc1" {
+            "Standby 192.0.2.2 local"
+        } else {
+            "Active local 192.0.2.1"
+        };
+        let hsrp = format!(
+            "Interface Grp Pri P State Active Standby Virtual IP\nVl10 1 100   {state} 192.0.2.126\n"
+        );
+        // A single forwarding trunk links the two bridges. acc1 is
+        // root, while acc2 owns the virtual MAC. Only one gigabit
+        // member contributes to the short path cost of four.
+        let (bridge, root_path, role) = if name == "acc1" {
+            (
+                "0000.5e01.5381",
+                "             This bridge is the root",
+                "Desg",
+            )
+        } else {
+            (
+                "0000.5e02.5381",
+                "             Cost        4\n             Port        25 (Port-channel1)",
+                "Root",
+            )
+        };
+        let mut stp = String::new();
+        for vlan in [10, 20, 99] {
+            let priority = 32768 + vlan;
+            stp.push_str(&format!(
+                "VLAN{vlan:04}
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    {priority}
+             Address     0000.5e01.5381
+{root_path}
+  Bridge ID  Priority    {priority}  (priority 32768 sys-id-ext {vlan})
+             Address     {bridge}
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Po1                 {role} FWD 4         128.25   P2p\n"
+            ));
+            if vlan == 10 {
+                stp.push_str("Gi1/0/1             Desg FWD 4         128.1    P2p Edge\nGi1/0/2             Desg FWD 4         128.2    P2p Edge\n");
+            }
+        }
+        sections.extend(text_sections(
+            name,
+            &[
+                ("bundle_members", "1 Po1(SU) LACP Gi1/0/47(P) Gi1/0/48(H)\n"),
+                ("hsrp", &hsrp),
+                // The standby forwards to the virtual MAC over Po1.
+                // The active peer terminates it on Vlan10.
+                ("mac_table", if name=="acc1" {
+                    "Vlan    Mac Address       Type        Ports\n----    -----------       --------    -----\n  10    0000.5e00.53a9    DYNAMIC     Po1\nTotal Mac Addresses for this criterion: 1\n"
+                } else {
+                    "Vlan    Mac Address       Type        Ports\n----    -----------       --------    -----\n  10    0000.5e00.53a9    STATIC      Vl10\nTotal Mac Addresses for this criterion: 1\n"
+                }),
+                ("spanning_tree", &stp),
+            ],
+        ));
+    }
+    let end = |d: &str, port| (d.to_string(), format!("GigabitEthernet1/0/{port}"));
+    for layer in [
+        None,
+        Some(("acc1", 47)),
+        Some(("acc2", 47)),
+        Some(("acc1", 48)),
+        None,
+    ] {
+        let layers: Vec<_> = layer
+            .into_iter()
+            .map(|(d, port)| Layer::link_down(&format!("{d}:GigabitEthernet1/0/{port}")).unwrap())
+            .collect();
+        let e =
+            assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+        for port in [47, 48] {
+            for (here, far) in [("acc1", "acc2"), ("acc2", "acc1")] {
+                let cable = end(here, port);
+                let present = layer.is_none_or(|(_, p)| p != port);
+                assert_eq!(
+                    e.channels.contains_key(&cable),
+                    present,
+                    "{layer:?} {cable:?}"
+                );
+                assert_eq!(
+                    e.member_links.get(&cable).cloned(),
+                    present.then(|| end(far, port)),
+                    "{layer:?} {cable:?}"
+                );
+            }
+        }
+        let answer = frame(e, "acc1", 10, GROUP_MAC);
+        assert!(!owns_gateway(&answer, "acc1"), "{:?}", show(&answer));
+        assert!(owns_gateway(&answer, "acc2"), "{:?}", show(&answer));
+    }
+}
+
+#[test]
+fn xr_standby_only_contributes_bandwidth_when_it_takes_the_active_slot() {
+    for (role, n, survives) in [
+        ("Standby", 1, true),
+        ("Configured", 0, false),
+        ("Standby", 1, true),
+    ] {
+        let rows = format!(
+            "Bundle-Ether10
+  Status: Up
+  Local links <active/standby/configured>: 1 / {n} / 2
+  Minimum active links / bandwidth: 1 / 1000000 kbps
+  Maximum active links: 1
+  Gi0/0/0/0 Local Active 0x0001, 0x0001 1000000
+  Gi0/0/0/1 Local {role} 0x0002, 0x0002 1000000\n"
+        );
+        let mut router = pe1_with_bundles(&rows);
+        let Input::Iosxr {
+            config, sections, ..
+        } = &mut router
+        else {
+            unreachable!()
+        };
+        *config = b"hostname pe1
+interface Bundle-Ether10
+ ipv4 address 198.51.100.1 255.255.255.252
+ bundle minimum-active bandwidth 1000000
+ bundle maximum-active links 1 hot-standby
+!
+interface GigabitEthernet0/0/0/0
+ bundle id 10 mode active
+ bundle port-priority 1
+!
+interface GigabitEthernet0/0/0/1
+ bundle id 10 mode active
+ bundle port-priority 2
+!
+interface GigabitEthernet0/0/0/3
+ ipv4 address 203.0.113.2 255.255.255.0
+!
+end
+"
+        .to_vec();
+        sections.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "rib" | "interfaces" | "arp" | "bundle_members"
+            )
+        });
+        let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+        *interfaces = String::from_utf8_lossy(interfaces)
+            .split("\n\n")
+            .filter(|block| {
+                [
+                    "Bundle-Ether10",
+                    "GigabitEthernet0/0/0/0",
+                    "GigabitEthernet0/0/0/1",
+                    "GigabitEthernet0/0/0/3",
+                ]
+                .iter()
+                .any(|name| block.contains(&format!("{name} is up")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .replace("20000000 Kbit", "1000000 Kbit")
+            .replace("20000Mb/s", "1000Mb/s")
+            .into_bytes();
+        let rib = &mut sections.get_mut("rib").unwrap().0;
+        let original = std::str::from_utf8(rib).unwrap();
+        let mut local = original
+            .split_once("Gateway of last resort")
+            .unwrap()
+            .0
+            .to_string();
+        local.push_str("Gateway of last resort is not set\n\n");
+        for line in original.lines() {
+            if (line.starts_with("C ") || line.starts_with("L "))
+                && (line.ends_with("Bundle-Ether10") || line.ends_with("GigabitEthernet0/0/0/3"))
+            {
+                local.push_str(line);
+                local.push('\n');
+            }
+        }
+        *rib = local.into_bytes();
+        for (loss, live) in [
+            (None, true),
+            (Some(0), survives),
+            (Some(1), true),
+            (None, true),
+        ] {
+            let layers: Vec<_> = loss
+                .into_iter()
+                .map(|port| Layer::link_down(&format!("pe1:GigabitEthernet0/0/0/{port}")).unwrap())
+                .collect();
+            let e = assemble_scenario(
+                vec![router.clone()],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            let twin = twin_of(e);
+            let ask = |dst| {
+                only(&query(
+                    &twin,
+                    "pe1",
+                    "GigabitEthernet0/0/0/3",
+                    "203.0.113.10",
+                    dst,
+                ))
+            };
+            let (kind, steps) = ask("198.51.100.1");
+            assert_eq!(
+                kind,
+                if live {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                },
+                "{role} {loss:?} {steps:?}"
+            );
+            assert_eq!(ask("203.0.113.2").0, VerdictKind::Deliver);
+        }
+    }
+}
+
 /// The same carrier is up with either LACP result. Only the negotiated
 /// state of the second cable distinguishes the two possible completions.
 #[test]
@@ -4905,8 +5270,14 @@ fn the_surviving_member_decides_local_ownership_and_the_reply() {
             Unknown,
             false,
         ),
-        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(P)", Unknown, false),
-        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(P)", Unknown, false),
+        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(P)", Deliver, false),
+        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(D)", Drop, false),
+        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(x)", Unknown, false),
+        ("1 Po1(RX) LACP Gi0/0/0(P) Gi0/0/1(", Unknown, true),
+        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(P)", Deliver, false),
+        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(D)", Drop, false),
+        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(x)", Unknown, false),
+        ("1 Po1(RUD) LACP Gi0/0/0(P) Gi0/0/1(", Unknown, true),
         (
             "Number of channel-groups in use: 2\n2 Po2(RU) LACP Gi0/0/4(P)",
             Unknown,
@@ -4943,29 +5314,47 @@ fn the_surviving_member_decides_local_ownership_and_the_reply() {
                 .with_tcp_flags(0x02);
             let q = Query::path(&t, &request).with_ingress("edge", "GigabitEthernet0/0/2");
             let answer = Executor::new(&t).run(&q).unwrap();
-            let (verdict, trace) = only(&answer);
             let expected = if minimum == 1 { outcome } else { Drop };
-            assert_eq!(verdict, expected, "{summary} min {minimum}: {trace:?}");
-            if expected == Deliver {
-                let reply = answer.reply_of(0).expect("a reply on the client interface");
-                let (_, steps) = only(reply);
-                assert!(says(&steps, "GigabitEthernet0/0/2"), "{steps:?}");
-            } else {
-                assert!(answer.replies.is_empty(), "{summary}");
+            let paths = show(&answer);
+            assert_eq!(
+                answer.single_summary().unwrap().kind(),
+                Some(expected),
+                "{summary} min {minimum}: {paths:?}"
+            );
+            assert_eq!(
+                paths.len(),
+                if expected == Unknown { 2 } else { 1 },
+                "{paths:?}"
+            );
+            assert_eq!(
+                answer.replies.len(),
+                usize::from(expected != Drop),
+                "{paths:?}"
+            );
+            for b in answer.branches() {
+                if b.verdict.kind() == Deliver {
+                    let reply = answer
+                        .reply_of(b.index)
+                        .expect("a reply on the client interface");
+                    let (_, steps) = only(reply);
+                    assert!(says(&steps, "GigabitEthernet0/0/2"), "{steps:?}");
+                } else {
+                    assert_eq!(b.verdict.kind(), Drop);
+                    assert!(answer.reply_for(&b).is_none(), "{summary}");
+                }
             }
             if expected == Unknown {
-                assert!(says(&trace, "0 to 1 active members"), "{trace:?}");
-                assert!(
-                    answer
-                        .branches()
-                        .next()
-                        .unwrap()
-                        .steps
-                        .iter()
-                        .flat_map(|step| &step.provenance)
-                        .any(|span| span.file.contains("bundle_members")),
-                    "{trace:?}"
-                );
+                for b in answer.branches() {
+                    let trace = &paths[b.index].1;
+                    assert!(says(trace, "0 to 1 active members"), "{trace:?}");
+                    assert!(
+                        b.steps
+                            .iter()
+                            .flat_map(|step| &step.provenance)
+                            .any(|span| span.file.contains("bundle_members")),
+                        "{trace:?}"
+                    );
+                }
             }
             let control = query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", "192.0.2.1");
             assert_eq!(only(&control).0, Deliver);
@@ -5006,9 +5395,24 @@ fn etherchannel_detail_recovers_the_survivor_in_the_same_observation_only() {
         )
         .unwrap();
         let t = twin_of(e);
-        let ask = |dst| only(&query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst));
-        assert_eq!(ask("198.51.100.1").0, expected, "{status} {group}");
-        assert_eq!(ask("192.0.2.1").0, Deliver);
+        let ask = |dst| query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst);
+        let owner = ask("198.51.100.1");
+        assert_eq!(
+            owner.single_summary().unwrap().kind(),
+            Some(expected),
+            "{status} {group}"
+        );
+        if expected == Unknown {
+            let mut cases = show(&owner)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>();
+            cases.sort();
+            assert_eq!(cases, [Deliver, Drop]);
+        } else {
+            assert_eq!(only(&owner).0, expected);
+        }
+        assert_eq!(only(&ask("192.0.2.1")).0, Deliver);
     }
 }
 
@@ -5018,7 +5422,9 @@ fn xr_bundle_status_conflicts_only_affect_the_dependent_ingress() {
     for (status, expected) in [
         ("Up", VerdictKind::Deliver),
         ("Down", VerdictKind::Unknown),
-        ("Unread", VerdictKind::Unknown),
+        // The aggregate's own up line and both explicit Active rows
+        // supply the evidence missing from this status line.
+        ("Unread", VerdictKind::Deliver),
         ("Up", VerdictKind::Deliver),
     ] {
         let text = source.replacen(
@@ -5093,5 +5499,359 @@ fn iosxe_lldp_disabled_and_empty_differ_even_with_a_cdp_table() {
         assert!(sum.neighbour_protocols.contains("cdp"));
         assert_eq!(sum.neighbour_protocols.contains("lldp"), comparable);
         assert!(sum.neighbours.iter().all(|n| !n.span.file.contains("lldp")));
+    }
+}
+
+mod channel_edits {
+    use super::*;
+
+    const LAN: &str = "GigabitEthernet0/0/2";
+    const CLIENT: &str = "192.0.2.2";
+    const LOCAL: &str = "198.51.100.1";
+    const REMOTE: &str = "198.51.100.2";
+
+    fn interface(name: &str, mac: &str, address: &str, speed: u32, up: bool) -> String {
+        let state = if up {
+            "up, line protocol is up (connected)"
+        } else {
+            "down, line protocol is down (notconnect)"
+        };
+        let hardware = if name == "Port-channel1" {
+            "GEChannel"
+        } else {
+            "Gigabit Ethernet"
+        };
+        let numbered = if address.is_empty() {
+            String::new()
+        } else {
+            format!("  Internet address is {address}\n")
+        };
+        format!(
+            "{name} is {state}
+  Hardware is {hardware}, address is {mac} (bia {mac})
+{numbered}  MTU 1500 bytes, BW {speed}000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, {speed}Mb/s, link type is auto, media type is RJ45
+"
+        )
+    }
+
+    fn neighbour(port: usize, peer: &str, chassis: &str) -> String {
+        format!(
+            "------------------------------------------------
+Local Intf: Gi0/0/{port}
+Chassis id: {chassis}
+Port id: Gi0/0/{port}
+Port Description: link
+System Name: {peer}
+Time remaining: 110 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+"
+        )
+    }
+
+    // Independent captures after LACP converges. Both ends prefer the same
+    // cable. With one available slot the other compatible cable is hot standby.
+    // The client has a separate cable so its return path ends at a real owner.
+    fn capture(max: u8, min: u8, preferred: usize, lost: Option<usize>) -> Vec<Input> {
+        let arp_header = "Protocol  Address          Age (min)  Hardware Addr   Type   Interface\n";
+        let rib_header = "Gateway of last resort is not set\n\n";
+        let mut inputs = Vec::new();
+        for (device, id, peer, other) in [("edge", 1, "core", 2), ("core", 2, "edge", 1)] {
+            let mut config = format!(
+                "hostname {device}
+ip routing
+interface Port-channel1
+ lacp max-bundle {max}
+ lacp min-bundle {min}
+ ip address 198.51.100.{id} 255.255.255.252
+ no shutdown
+!
+"
+            );
+            let active = if lost.is_some() { 1 } else { max };
+            assert!(
+                active >= min,
+                "this capture describes an operational channel"
+            );
+            let mut interfaces = interface(
+                "Port-channel1",
+                &format!("0000.5e00.53{id}3"),
+                &format!("198.51.100.{id}/30"),
+                1000 * u32::from(active),
+                true,
+            );
+            let mut lldp = String::new();
+            let mut summary = String::from(
+                "Number of channel-groups in use: 1
+Number of aggregators: 1
+Group  Port-channel  Protocol    Ports
+------+-------------+-----------+-----------------------------------------------
+1      Po1(RU)         LACP     ",
+            );
+            for n in 0..2 {
+                let name = format!("GigabitEthernet0/0/{n}");
+                let priority = if n == preferred { 1 } else { 2 };
+                config.push_str(&format!(
+                    "interface {name}
+ no ip address
+ channel-group 1 mode active
+ lacp port-priority {priority}
+ no shutdown
+!
+"
+                ));
+                let up = lost != Some(n);
+                interfaces.push_str(&interface(
+                    &name,
+                    &format!("0000.5e00.53{id}{n}"),
+                    "",
+                    1000,
+                    up,
+                ));
+                if up {
+                    lldp.push_str(&neighbour(n, peer, &format!("0000.5e00.53{other}3")));
+                }
+                let flag = if !up {
+                    'D'
+                } else if max == 1 && n != preferred && lost.is_none() {
+                    'H'
+                } else {
+                    'P'
+                };
+                summary.push_str(&format!(" Gi0/0/{n}({flag})"));
+            }
+            summary.push('\n');
+            let mut rib = format!(
+                "{rib_header}C        198.51.100.0/30 is directly connected, Port-channel1
+L        198.51.100.{id}/32 is directly connected, Port-channel1
+"
+            );
+            let mut arp = format!(
+                "{arp_header}Internet  198.51.100.{other}            1   0000.5e00.53{other}3  ARPA   Port-channel1\n"
+            );
+            if device == "edge" {
+                config.push_str(&format!(
+                    "interface {LAN}\n ip address 192.0.2.1 255.255.255.0\n no shutdown\n!\n"
+                ));
+                interfaces.push_str(&interface(
+                    LAN,
+                    "0000.5e00.5312",
+                    "192.0.2.1/24",
+                    1000,
+                    true,
+                ));
+                lldp.push_str(&neighbour(2, "client", "0000.5e00.5332"));
+                rib.push_str(&format!("C        192.0.2.0/24 is directly connected, {LAN}\nL        192.0.2.1/32 is directly connected, {LAN}\n"));
+                arp.push_str(&format!(
+                    "Internet  192.0.2.2               0   0000.5e00.5332  ARPA   {LAN}\n"
+                ));
+            } else {
+                config.push_str("ip route 192.0.2.0 255.255.255.0 198.51.100.1\n");
+                rib.push_str("S        192.0.2.0/24 [1/0] via 198.51.100.1\n");
+            }
+            config.push_str("end\n");
+            let count = lldp.matches("Local Intf:").count();
+            lldp.push_str(&format!("Total entries displayed: {count}\n"));
+            inputs.push(xe(
+                device,
+                config.as_bytes(),
+                text_sections(
+                    device,
+                    &[
+                        ("interfaces", &interfaces),
+                        ("rib_global", &rib),
+                        ("arp", &arp),
+                        ("lldp", &lldp),
+                        ("bundle_members", &summary),
+                    ],
+                ),
+            ));
+        }
+        let config = format!(
+            "hostname client\nip routing\ninterface {LAN}\n ip address 192.0.2.2 255.255.255.0\n no shutdown\n!\nend\n"
+        );
+        inputs.push(xe("client", config.as_bytes(), text_sections("client", &[
+            ("interfaces", &interface(LAN,"0000.5e00.5332","192.0.2.2/24",1000,true)),
+            ("rib_global", &format!("{rib_header}C        192.0.2.0/24 is directly connected, {LAN}\nL        192.0.2.2/32 is directly connected, {LAN}\n")),
+            ("arp",&format!("{arp_header}Internet  192.0.2.1               0   0000.5e00.5312  ARPA   {LAN}\n")),
+            ("lldp",&format!("{}Total entries displayed: 1\n",neighbour(2,"edge","0000.5e00.5312"))),
+        ])));
+        inputs
+    }
+
+    fn edits(max: u8, min: u8) -> Vec<Layer> {
+        let settings = if max == 1 {
+            format!(" lacp min-bundle {min}\n lacp max-bundle {max}\n")
+        } else {
+            format!(" lacp max-bundle {max}\n lacp min-bundle {min}\n")
+        };
+        ["edge", "core"]
+            .into_iter()
+            .map(|device| {
+                Layer::Source(SourcePatch::MergeSnippet {
+                    device: device.into(),
+                    section: "config".into(),
+                    text: format!("interface Port-channel1\n{settings}"),
+                })
+            })
+            .collect()
+    }
+
+    fn cut(device: &str, member: usize) -> Layer {
+        Layer::link_down(&format!("{device}:GigabitEthernet0/0/{member}")).unwrap()
+    }
+
+    fn probe(twin: &Twin, dst: &str, live: bool) {
+        let request = Header::request(ip(CLIENT), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(0x02);
+        let q = Query::path(twin, &request).with_ingress("edge", LAN);
+        let answer = Executor::new(twin).run(&q).unwrap();
+        delta::assert_reply_coverage(&answer);
+        let (kind, steps) = only(&answer);
+        assert_eq!(
+            kind,
+            if live {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Drop
+            },
+            "{dst} {steps:?}"
+        );
+        assert_eq!(answer.replies.len(), usize::from(live));
+        let branch = answer.branches().next().unwrap();
+        if !live {
+            assert!(answer.reply_of(branch.index).is_none());
+            return;
+        }
+        let owner = if dst == REMOTE {
+            "core/deliver"
+        } else {
+            "edge/deliver"
+        };
+        assert!(has(&steps, owner), "{dst} {steps:?}");
+        let reply = answer.reply_of(branch.index).unwrap();
+        let (kind, back) = only(reply);
+        assert_eq!(kind, VerdictKind::Deliver, "{dst} {back:?}");
+        assert!(
+            has(&back, "edge/out/GigabitEthernet0/0/2") && has(&back, "client/deliver"),
+            "{dst} {back:?}"
+        );
+        if dst == REMOTE {
+            assert!(
+                has(&steps, "edge/out/Port-channel1") && has(&steps, "core/handoff/Port-channel1"),
+                "{steps:?}"
+            );
+            assert!(
+                has(&back, "core/out/Port-channel1") && has(&back, "edge/handoff/Port-channel1"),
+                "{back:?}"
+            );
+        }
+        let tuple = reply
+            .branches()
+            .next()
+            .unwrap()
+            .packets
+            .witness()
+            .unwrap()
+            .current;
+        assert_eq!(tuple.src_ip, FieldValue::Known(ip(dst)));
+        assert_eq!(tuple.dst_ip, FieldValue::Known(ip(CLIENT)));
+        assert_eq!(tuple.src_port, FieldValue::Known(443));
+        assert_eq!(tuple.dst_port, FieldValue::Known(40000));
+        assert_eq!(tuple.tcp_flags, FieldValue::Known(0x12));
+    }
+
+    fn check(e: Estate, live: bool, lost: Option<usize>) {
+        if live {
+            for n in 0..2 {
+                let port = format!("GigabitEthernet0/0/{n}");
+                let edge = ("edge".to_owned(), port.clone());
+                let core = ("core".to_owned(), port);
+                assert_eq!(
+                    e.member_links.get(&edge),
+                    (lost != Some(n)).then_some(&core)
+                );
+                assert_eq!(
+                    e.member_links.get(&core),
+                    (lost != Some(n)).then_some(&edge)
+                );
+            }
+        }
+        let twin = twin_of(e);
+        for endpoint in ["edge", "core"] {
+            let connected = twin.functions().find_map(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                let lookup = any.downcast_ref::<rsim_functions::RouteLookup>()?;
+                if lookup.meta.device.as_str() != endpoint {
+                    return None;
+                }
+                lookup
+                    .tables
+                    .get(&rsim_core::VrfId::new("default"))?
+                    .get(&"198.51.100.0/30".parse().unwrap())
+            });
+            assert_eq!(
+                connected.is_some(),
+                live,
+                "{endpoint}: connected channel prefix"
+            );
+        }
+        probe(&twin, "192.0.2.1", true);
+        probe(&twin, LOCAL, live);
+        probe(&twin, REMOTE, live);
+    }
+
+    fn scenario(base: &[Input], layers: &[Layer], live: bool, lost: Option<usize>) {
+        let e =
+            assemble_scenario(base.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
+        check(e, live, lost);
+    }
+
+    // IOS XE 17.x EtherChannel, 1:1 redundancy. Losing the preferred
+    // member activates the spare. Losing the spare preserves the active.
+    #[test]
+    fn lowering_the_cap_reselects_members_without_losing_the_routed_peer() {
+        for preferred in [0, 1] {
+            let base = capture(2, 1, preferred, None);
+            check(assemble(base.clone()), true, None);
+            let mut layers = edits(1, 1);
+            check(assemble(capture(1, 1, preferred, None)), true, None);
+            scenario(&base, &layers, true, None);
+            for (device, n) in [("edge", preferred), ("core", 1 - preferred)] {
+                check(assemble(capture(1, 1, preferred, Some(n))), true, Some(n));
+                let mut failed = layers.clone();
+                failed.push(cut(device, n));
+                scenario(&base, &failed, true, Some(n));
+                failed.push(cut(device, 1 - n));
+                scenario(&base, &failed, false, None);
+            }
+            layers.extend(edits(2, 1));
+            scenario(&base, &layers, true, None);
+        }
+    }
+
+    #[test]
+    fn raising_the_cap_reactivates_the_spare_before_checking_a_two_link_minimum() {
+        let base = capture(1, 1, 0, None);
+        check(assemble(base.clone()), true, None);
+        check(assemble(capture(2, 2, 0, None)), true, None);
+        let mut layers = edits(2, 2);
+        scenario(&base, &layers, true, None);
+        for (device, n) in [("edge", 0), ("core", 1)] {
+            let loss = cut(device, n);
+            scenario(&base, std::slice::from_ref(&loss), true, Some(n));
+            let mut failed = layers.clone();
+            failed.push(loss);
+            scenario(&base, &failed, false, Some(n));
+            failed.extend(edits(2, 1));
+            scenario(&base, &failed, true, Some(n));
+        }
+        layers.extend(edits(1, 1));
+        scenario(&base, &layers, true, None);
     }
 }

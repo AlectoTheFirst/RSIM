@@ -324,6 +324,7 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 2,
     last_line: None,
     lines: &[
+        ("interface */lacp max-bundle ..", LineRule::Replace(2)),
         ("interface */hsrp */priority *", LineRule::Replace(1)),
         ("interface */hsrp */preempt ..", LineRule::Replace(1)),
         ("interface */vrrp */priority *", LineRule::Replace(1)),
@@ -473,6 +474,7 @@ pub const IMPACT: &ImpactTable = &[
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
     ("interface */lacp min-links *", &[L2Topology]),
+    ("interface */lacp max-bundle ..", &[L2Topology]),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),
     ("interface */duplex ..", &[LinkAttributes]),

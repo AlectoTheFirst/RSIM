@@ -22,7 +22,7 @@ use super::lower::{L, iface_addr};
 use super::names::Names;
 use super::profile::{ACCESS_VLAN, DEFAULT_MODE_IS_ACCESS, NATIVE_VLAN, STATE_WORDS, VPC_GUIDE};
 use super::state::{self, State};
-use crate::collected::{Collected, Typed};
+use crate::collected::{Collected, MacRow, Typed};
 use crate::links::{External, PortVlans, Summary, VlanInfo, VpcSummary};
 use crate::scenario::Pass;
 
@@ -52,6 +52,21 @@ pub(crate) struct Gateway {
     pub sources: BTreeMap<(String, String, u32), Vec<SourceSpan>>,
     pub peers: BTreeMap<(String, String, u32), std::net::Ipv4Addr>,
     pub states: Vec<(&'static str, u32, crate::links::FhrpState)>,
+}
+
+pub(super) fn kind(r: &MacRow, name: &str) -> bool {
+    r.kind
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// Static forwarding survives a learning flush. Restrict the key to
+/// the same VLAN and address as the MAC lookup.
+pub(crate) fn fixed_destinations(rows: &[MacRow]) -> BTreeSet<(u16, Mac)> {
+    rows.iter()
+        .filter(|row| row.port.is_some() && kind(row, "static"))
+        .filter_map(|row| Some((u16::try_from(row.vlan).ok()?, row.mac.value()?)))
+        .collect()
 }
 
 /// The VLAN of an SVI name such as `Vlan10`.
@@ -112,8 +127,10 @@ pub(crate) fn channels(
         let mut port = state(name);
         if let Some(i) = cfg.interfaces.iter().find(|i| i.name == name) {
             port.shut |= i.admin_up == Some(false);
+            port.lacp = i.channel_group.map(|_| i.lacp);
             if lacp.contains(&i.name) {
                 port.minimum = i.min_links;
+                port.maximum = i.max_links;
             }
         }
         port
@@ -202,12 +219,11 @@ impl L<'_> {
         fhrp: &crate::links::Elections,
     ) -> BTreeMap<String, Gateway> {
         let mut out = BTreeMap::new();
+        let macs = super::lower::link_macs(col, names);
         for i in active {
             let mut g = Gateway {
-                svi_mac: col
-                    .links
-                    .iter()
-                    .find(|r| names.resolve(&r.interface) == i.name)
+                svi_mac: macs
+                    .get(&i.name)
                     .and_then(|r| Some((state::mac(&r.mac.as_ref()?.text())?, r.span.clone()))),
                 virtual_gateway: !i.fhrp.is_empty() || i.anycast_gateway,
                 ..Gateway::default()
@@ -533,10 +549,21 @@ impl L<'_> {
             .collect();
         let l3: BTreeSet<&str> = active.iter().map(|i| i.name.as_str()).collect();
 
-        let mut channel = config_channel(cfg);
+        sum.channel = config_channel(cfg);
         if let Some(m) = &st.bundles {
-            for n in crate::bundles::keep_bundled(&mut channel, m) {
+            for n in sum.apply_members(m) {
                 self.note(n);
+            }
+        }
+        let channel = sum.channel.clone();
+        for i in &cfg.interfaces {
+            if let Some(minimum) = i.min_links
+                && cfg
+                    .interfaces
+                    .iter()
+                    .any(|m| m.lacp && channel.get(&m.name) == Some(&i.name))
+            {
+                sum.min_links.insert(i.name.clone(), minimum);
             }
         }
         let port_of = |name: &str| -> String {
@@ -560,7 +587,6 @@ impl L<'_> {
             })
             .collect();
         sum.names = names.clone();
-        sum.channel = channel.clone();
         for i in &cfg.interfaces {
             let state = st.interfaces.get(&i.name);
             if i.channel_group.is_some()
@@ -624,7 +650,7 @@ impl L<'_> {
             let added = matches!(&ext.pass, Pass::Scenario(sc) if sc.added_device);
             let admin = i
                 .admin_up
-                .or(collected.and_then(|s| s.admin_up))
+                .or(collected.and_then(|s| s.enabled()))
                 .or_else(|| added.then_some(true));
             let oper = collected.and_then(|s| s.oper_up);
             // A port channel whose member state is not known stays when it is
@@ -1051,6 +1077,8 @@ impl L<'_> {
         let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+        let mut peer_vlans = BTreeMap::new();
+        let mut member_vlans = BTreeMap::new();
         let mac_id = self.id("mac");
 
         // The switch ports.
@@ -1360,10 +1388,14 @@ impl L<'_> {
                             _ => {
                                 // With no section, require forwarding evidence on
                                 // bridge links. A routed peer cannot relay a frame.
+                                // A learned destination cannot bypass an
+                                // incomplete vPC role observation. Gate the
+                                // same port and VLAN on ingress and egress.
+                                let partial = st.stp.is_some() || st.stp_unread.is_some();
                                 if self.profile.name == "iosxe"
-                                    && (st.stp.is_some()
-                                        || st.stp_unread.is_some()
-                                        || ext.bridge_links.contains(name))
+                                    && (partial || ext.bridge_links.contains(name))
+                                    || partial
+                                        && (members.contains_key(name) || peer_links.contains(name))
                                 {
                                     let reason = match &st.stp_unread {
                                         Some(why) => format!(
@@ -1385,6 +1417,34 @@ impl L<'_> {
                                     );
                                 }
                                 copies.push((v, false));
+                            }
+                        }
+                    }
+                    // A CFS move requires the particular VLAN to forward
+                    // across the peer link and out the matching member.
+                    // A known port-channel status alone cannot prove this.
+                    if peer_links.contains(name) || members.contains_key(name) {
+                        for &(v, known) in &copies {
+                            if !known {
+                                continue;
+                            }
+                            let mut proof = vec![span.clone()];
+                            if let Some(decision) = decisions.get(&self.bd(v)) {
+                                if decision.forwarding != Some(true) {
+                                    continue;
+                                }
+                                proof.extend_from_slice(&decision.spans);
+                            } else if let Some((_, row)) = st
+                                .stp
+                                .as_ref()
+                                .and_then(|ports| ports.get(&(name.clone(), v)))
+                            {
+                                proof.push(row.clone());
+                            }
+                            if let Some(&id) = members.get(name) {
+                                member_vlans.insert((id, v), proof);
+                            } else if peer_links.len() == 1 {
+                                peer_vlans.insert(v, proof);
                             }
                         }
                     }
@@ -1773,7 +1833,7 @@ impl L<'_> {
         // The collected MAC table.
         let mut missing: BTreeSet<u16> = BTreeSet::new();
         let mut own_rows: BTreeMap<(u16, Mac), (String, SourceSpan)> = BTreeMap::new();
-        let mut rows: BTreeMap<(u16, Mac), Vec<(String, SourceSpan)>> = BTreeMap::new();
+        let mut rows: BTreeMap<(u16, Mac), Vec<(String, &MacRow)>> = BTreeMap::new();
         for r in col.read_macs() {
             let (Ok(v), Some(m)) = (u16::try_from(r.vlan), state::mac(&r.mac.text())) else {
                 continue;
@@ -1782,19 +1842,23 @@ impl L<'_> {
                 missing.insert(v);
                 continue;
             }
+            let Some(port) = r.port.as_deref().map(port_of) else {
+                continue;
+            };
+            let dynamic = kind(r, "dynamic");
+            if dynamic
+                && !inactive.contains(port.as_str())
+                && matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.flushes(&port,v))
+            {
+                continue;
+            }
             if own.contains(&(v, m)) {
-                if let Some(port) = r.port.as_deref().map(port_of) {
+                if !dynamic || !inactive.contains(port.as_str()) {
                     own_rows.insert((v, m), (port, r.span.clone()));
                 }
                 continue;
             }
-            let Some(port) = r.port.as_deref().map(port_of) else {
-                continue;
-            };
-            if matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.flushes(&port,v)) {
-                continue;
-            }
-            rows.entry((v, m)).or_default().push((port, r.span.clone()));
+            rows.entry((v, m)).or_default().push((port, r));
         }
         // A vPC id, rather than the port-channel number, names the same
         // member on both switches. Keep only the proof for this member.
@@ -1807,29 +1871,20 @@ impl L<'_> {
                 member_sources.insert(i.name.clone(), spans);
             }
         }
-        let peer_link_for = |v: u16| -> Option<&String> {
-            let mut active_links = peer_links.iter().filter(|p| {
-                matches!(
-                    plans.get(*p),
-                    Some(Plan::Exact { native, tagged, .. })
-                        if *native == Some(v) || tagged.contains(&v)
-                )
-            });
-            let first = active_links.next()?;
-            active_links.next().is_none().then_some(first)
-        };
         let vpc_peer = ext.vpc_peer.as_ref();
         // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
         // gives `Unknown`.
         for ((v, m), mut list) in rows {
-            // A stale row on a disabled port cannot compete with a
-            // surviving attachment. Keep the existing missing-port result
-            // if there is no remaining observation.
-            if list.len() > 1 && list.iter().any(|(port, _)| plans.contains_key(port)) {
+            // A static binding takes precedence over learned rows. A stale
+            // learned row cannot compete with a surviving attachment.
+            let fixed = list.iter().any(|(_, r)| kind(r, "static"));
+            if fixed {
+                list.retain(|(_, r)| kind(r, "static"));
+            } else if list.len() > 1 && list.iter().any(|(port, _)| plans.contains_key(port)) {
                 list.retain(|(port, _)| !inactive.contains(port.as_str()));
             }
             let ports: BTreeSet<&String> = list.iter().map(|(p, _)| p).collect();
-            let mut spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
+            let mut spans: Vec<SourceSpan> = list.iter().map(|(_, row)| row.span.clone()).collect();
             let port = if ports.len() > 1 {
                 let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
                 let why = format!(
@@ -1843,18 +1898,24 @@ impl L<'_> {
                 egress.insert(PortId::new(&f), self.id(&f));
                 PortId::new(&f)
             } else {
-                let (port, span) = &list[0];
+                let (port, row) = &list[0];
+                let span = &row.span;
                 // When a scenario downs a local vPC member while the peer
                 // switch still carries the same vPC ID and the peer-link is
                 // up in this VLAN, NX-OS vPC CFS moves learned vPC MACs to
                 // the peer-link so orphan return traffic reaches the peer.
-                let failover = if matches!(&ext.pass, Pass::Scenario(_))
+                let disabled =
+                    matches!(&ext.pass, Pass::Scenario(_)) && inactive.contains(port.as_str());
+                let dynamic = list.iter().all(|(_, r)| kind(r, "dynamic"));
+                let failover = if disabled
+                    && dynamic
                     && vpc_ok
-                    && crate::scenario::is_down(&self.channels.down, port)
                     && let Some(&vpc_id) = members.get(port.as_str())
                     && let Some(peer) = vpc_peer
                     && peer.up.contains(&vpc_id)
-                    && let Some(pl) = peer_link_for(v)
+                    && let Some(remote_vlan) = peer.forwarding.get(&(vpc_id, v))
+                    && let Some(local_vlan) = peer_vlans.get(&v)
+                    && let Some(pl) = peer_links.first()
                 {
                     if let Some(src) = member_sources.get(port.as_str()) {
                         spans.extend_from_slice(src);
@@ -1862,14 +1923,50 @@ impl L<'_> {
                     if let Some(remote) = peer.up_sources.get(&vpc_id) {
                         spans.extend_from_slice(remote);
                     }
+                    spans.extend_from_slice(local_vlan);
+                    spans.extend_from_slice(remote_vlan);
                     spans.push(SourceSpan::line(VPC_GUIDE, 7));
                     Some(pl.clone())
+                } else if disabled && dynamic {
+                    // No learned destination survives. A lookup miss sends
+                    // a copy to each remaining eligible port of this VLAN.
+                    continue;
                 } else {
                     None
                 };
-                let target = failover.as_deref().unwrap_or(port.as_str());
-                sum.macs.insert((v, m), (target.to_string(), span.clone()));
-                PortId::new(target)
+                if disabled && fixed {
+                    let f = format!("mac-static-down/{port}");
+                    let id = PortId::new(&f);
+                    egress.entry(id.clone()).or_insert_with(|| {
+                        let mut cause = self.channels.spans(port).to_vec();
+                        if let Pass::Scenario(sc) = &ext.pass {
+                            cause.extend_from_slice(&sc.spans);
+                        }
+                        cause.extend(st.interfaces.get(port).and_then(|s| s.span.clone()));
+                        let rule = FRule::new(
+                            format!("static MAC bound to disabled port {port}"),
+                            RulePredicate::exact(Match::any()),
+                            RuleAction::Deny,
+                        )
+                        .with_span(cause.first().cloned().unwrap_or_else(|| self.first_line()));
+                        self.add(AclMatch {
+                            meta: self.meta(&f, cause),
+                            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+                            rules: vec![rule],
+                            default: RuleAction::Deny,
+                            next: self.id(&f),
+                            skips_local: false,
+                        });
+                        self.id(&f)
+                    });
+                    id
+                } else {
+                    let target = failover.as_deref().unwrap_or(port.as_str());
+                    if !disabled || failover.is_some() {
+                        sum.macs.insert((v, m), (target.to_string(), span.clone()));
+                    }
+                    PortId::new(target)
+                }
             };
             tables
                 .entry(self.bd(v))
@@ -1922,6 +2019,7 @@ impl L<'_> {
         // A frame from the peer link does not leave on a vPC member port,
         // unless the member port of that vPC is down on the peer: the vPC
         // loop avoidance rule. It has its own MAC lookup and flood.
+        let mut peer_forwarding = None;
         if peer_links
             .iter()
             .any(|p| matches!(plans.get(p), Some(Plan::Exact { .. })))
@@ -1973,19 +2071,6 @@ impl L<'_> {
                 self.add(s);
                 egress_peer.insert(PortId::new(p), self.id(&f));
             }
-            // A frame from the peer link that goes to layer 3 can leave on a
-            // vPC member port after the routing, where the rule applies too;
-            // the twin does not carry that fact across the hand-off.
-            for name in svis.keys() {
-                let f = format!("vpc/routed/{name}");
-                let s = self.sink(
-                    &f,
-                    format!("{name}: frame from the peer link to layer 3 not lowered"),
-                    SourceSpan::line(VPC_GUIDE, 7),
-                );
-                self.add(s);
-                egress_peer.insert(PortId::new(format!("svi/{name}")), self.id(&f));
-            }
             for p in &blocked {
                 let f = format!("vpc/loop/{p}");
                 let span = SourceSpan::line(VPC_GUIDE, 7);
@@ -2025,8 +2110,6 @@ impl L<'_> {
                             let name = p.to_string();
                             let to = if unsure.contains(&name) {
                                 self.id(&format!("vpc/unknown/{name}"))
-                            } else if let Some(svi) = name.strip_prefix("svi/") {
-                                self.id(&format!("vpc/routed/{svi}"))
                             } else {
                                 f.clone()
                             };
@@ -2042,11 +2125,20 @@ impl L<'_> {
                 self.id("flood-peer")
             };
             let meta = self.meta("mac-peer", vec![SourceSpan::line(VPC_GUIDE, 7)]);
+            peer_forwarding = Some(Arc::new(rsim_functions::layer2::PeerForwarding {
+                egress: egress_peer
+                    .iter()
+                    .filter(|(p, f)| egress.get(*p) != Some(*f))
+                    .map(|(p, f)| (p.clone(), f.clone()))
+                    .collect(),
+                flood: miss_peer.clone(),
+            }));
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
                 tables: rsim_functions::layer2::MacTables::from(&tables)
-                    .with_direct(direct.clone()),
+                    .with_direct(direct.clone())
+                    .with_peer_ingress(),
                 egress: egress_peer,
                 flood: miss_peer,
                 hairpin: BTreeSet::new(),
@@ -2082,7 +2174,8 @@ impl L<'_> {
                 stacked: Default::default(),
                 meta,
                 tables: rsim_functions::layer2::MacTables::from(tables_svi)
-                    .with_direct(direct.clone()),
+                    .with_direct(direct.clone())
+                    .with_peer_forwarding(peer_forwarding.clone()),
                 egress: egress.clone(),
                 flood: miss.clone(),
                 hairpin: BTreeSet::new(),
@@ -2098,11 +2191,18 @@ impl L<'_> {
                         && st
                             .interfaces
                             .get(*p)
-                            .is_some_and(|s| s.oper_up == Some(true) && s.admin_up == Some(true))
+                            .is_some_and(|s| s.oper_up == Some(true) && s.enabled() == Some(true))
                 })
                 .map(|(p, n)| (*n, member_sources[p].clone()))
                 .collect();
             sum.vpc = Some(VpcSummary {
+                forwarding: member_vlans
+                    .into_iter()
+                    .filter_map(|((id, v), mut proof)| {
+                        proof.extend_from_slice(peer_vlans.get(&v)?);
+                        Some(((id, v), proof))
+                    })
+                    .collect(),
                 domain: d.id,
                 ok: vpc_ok,
                 members: members
@@ -2135,7 +2235,9 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: rsim_functions::layer2::MacTables::from(tables).with_direct(direct),
+                tables: rsim_functions::layer2::MacTables::from(tables)
+                    .with_direct(direct)
+                    .with_peer_forwarding(peer_forwarding),
                 egress,
                 flood: miss,
                 hairpin: BTreeSet::new(),

@@ -168,6 +168,7 @@ fn added_interfaces(
         map.insert(
             i.name.clone(),
             crate::iosxr::state::IfState {
+                evidence: Default::default(),
                 ipv4: None,
                 oper_up: Some(true),
                 admin_down: false,
@@ -1054,15 +1055,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State, file: SourceFile<'_>) -> Vec<Port>
         l.cfg,
         st.l3.bundles.as_ref(),
         &st.l3.bundle_coverage,
-        |name| {
-            let observed = states.and_then(|m| m.get(name));
-            crate::bundles::Port {
-                shut: observed.is_some_and(|s| s.admin_down),
-                oper: observed.and_then(|s| s.oper_up),
-                span: observed.map(|s| s.span.clone()),
-                minimum: None,
-            }
-        },
+        |name| crate::bundles::Port::router(states.and_then(|m| m.get(name))),
     );
     let shut_parents: BTreeSet<&str> = cfg
         .interfaces
@@ -1090,6 +1083,12 @@ fn ports(l: &mut L, cfg: &Config, st: &State, file: SourceFile<'_>) -> Vec<Port>
         };
         if admin == Some(false) || crate::scenario::is_down(&l.channels.down, &i.name) {
             continue;
+        }
+        if let Some(row) = s
+            && i.channel_group.is_none()
+            && row.oper_up != Some(false)
+        {
+            l.channels.observe_port(&i.name, &row.evidence, &row.span);
         }
         if s.is_some_and(|s| s.admin_down) {
             l.note(format!(

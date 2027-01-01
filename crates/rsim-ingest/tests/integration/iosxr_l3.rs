@@ -635,10 +635,23 @@ fn without_sections_each_route_lookup_is_unknown() {
         80,
     ));
     assert_eq!(verdict, VerdictKind::Unknown);
-    assert!(has(
-        &steps,
-        "route 0.0.0.0/0 in VRF default, vrf route table not collected"
-    ));
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.contains("bundle_members") && s.contains("Bundle-Ether10")),
+        "{steps:?}"
+    );
+    // Start independently of the unobserved aggregate to check the
+    // missing route table, which the first lookup could not reach.
+    let (verdict, steps) = only(&run(&t, "Loopback0", "203.0.113.1", "203.0.113.10", 80));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+    assert!(
+        has(
+            &steps,
+            "route 0.0.0.0/0 in VRF default, vrf route table not collected"
+        ),
+        "{steps:?}"
+    );
 }
 
 #[test]

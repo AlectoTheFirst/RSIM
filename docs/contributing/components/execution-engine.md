@@ -27,12 +27,14 @@ Combine [summaries](../../../crates/rsim-engine/src/answer.rs) from the ends bac
 | Decision | Result for the same requests |
 |---|---|
 | Forwarding choice | Keep an identical summary. Different details of one kind give `SameKind`. Different kinds give `DependsOnPath`. |
-| Uncollected selection | Keep a single candidate's summary. Multiple candidates must agree on a verdict or kind. Otherwise return `Unknown` with `SelectionNotCollected`, even for two identical `DependsOnPath` summaries. |
+| Uncollected selection | Keep identical summaries, including the same set of ECMP verdict kinds. Different verdicts of one kind give `SameKind`. Different sets give `Unknown` with `SelectionNotCollected`. Each candidate keeps its paths and replies. |
 | Flood | For each possible combination of copy outcomes, take the highest kind under `Drop < Exit < Unknown < Deliver`. A guaranteed delivery alongside a possible unknown gives `SameKind(Deliver)`. |
 
 Set queries retain separate parts for different summaries. A nonempty path query has one part. When unstated fields give different summaries, preserve a budget reason first, then a common kind. If neither applies, return `Unknown` with `MatchUnknown`.
 
 If a later predicate distinguishes addresses from a NAT pool, restrict the bindings of each candidate. Make a shared allocation decision before the earliest flood that copies it. Keep independent allocations within their copies. Test [complementary multicast copies](../../../crates/rsim-engine/tests/integration/set_mode.rs) and [mixed outcomes](../../../crates/rsim-engine/tests/integration/candidates.rs).
+
+When an unread member can change dynamic routing after a cable failure, the scenario builder solves each feasible membership separately. Static channels can have different line states at the two ends. A request, its flood copies and its replies use one graph throughout. The executor shares the query budget across graphs. It compares complete answers, including return owners and evidence, before combining equal cases. A shared forward action alone cannot establish equal replies. The FIB table labels routes that exist only under particular assignments.
 
 ## Trace evidence
 

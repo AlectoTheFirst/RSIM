@@ -14,6 +14,8 @@ use rsim_core::{
 };
 use rsim_functions::RouteLookup;
 
+mod membership;
+
 use crate::answer::{
     Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult,
     ReturnTarget, Run, RunBody, Summary, aggregate, branch_ends,
@@ -364,6 +366,18 @@ impl<'t> Executor<'t> {
     }
 
     fn run_query(
+        &self,
+        q: &Query,
+        arenas: &mut Arenas,
+        count: &mut Count,
+    ) -> Result<Answer, ExecError> {
+        if self.twin.alternatives().is_empty() {
+            return self.run_graph(q, arenas, count);
+        }
+        membership::run(self, q, arenas, count)
+    }
+
+    fn run_graph(
         &self,
         q: &Query,
         arenas: &mut Arenas,
@@ -1409,6 +1423,13 @@ impl<'t> Executor<'t> {
                 narrow(&mut b.ctx, &mut b.state, &b.packets);
                 fault_of(&b.packets)?;
             }
+            if let Some(peer) = b.state.peer_ingress()
+                && let Outcome::Forward(next) = &b.outcome
+                && let Some(device) = self.twin.function(next).and_then(|f| f.device())
+                && peer != device
+            {
+                b.state.clear_peer_ingress();
+            }
             let ctx = share(&top.key.ctx, std::mem::take(&mut b.ctx));
             let state = share(&top.key.state, std::mem::take(&mut b.state));
             match &b.outcome {
@@ -1864,11 +1885,10 @@ fn assemble(
                             _ => None,
                         })
                         .or_else(|| {
-                            let k = parts.first()?.summary.kind()?;
-                            parts
-                                .iter()
-                                .all(|p| p.summary.kind() == Some(k))
-                                .then_some(Summary::SameKind(k))
+                            let (first, rest) = parts.split_first()?;
+                            rest.iter().try_fold(first.summary.clone(), |acc, p| {
+                                crate::answer::agreement(&acc, &p.summary)
+                            })
                         })
                         .unwrap_or_else(|| {
                             Summary::Same(Verdict::Unknown(Reason::new(
@@ -1901,7 +1921,10 @@ fn assemble(
 
 /// Retains the routing assumption even on a reply with no steps.
 fn assume_reply_start(run: &mut Run, a: &str) {
-    run.assumption = Some(a.to_owned());
+    run.assumption = Some(match run.assumption.take() {
+        Some(prior) if prior != a => format!("{a}. {prior}"),
+        _ => a.to_owned(),
+    });
     if let RunBody::Walked(nodes) = &mut run.body
         && let Some(root) = nodes.first_mut()
     {

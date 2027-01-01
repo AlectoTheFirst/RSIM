@@ -448,6 +448,27 @@ pub fn state_of(
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read_with_mst(sections, &names, cfg.mst.as_ref());
+    for row in &col.routes {
+        if row.selected
+            && row.active != Some(false)
+            && !null_path(row)
+            && matches!(
+                row.protocol,
+                RouteProtocol::Direct | RouteProtocol::Connected | RouteProtocol::Local
+            )
+            && row.prefix.value().is_some()
+            && let Some(port) = &row.interface
+        {
+            st.bundle_coverage.working(&names.resolve(port), &row.span);
+        }
+    }
+    if let Some(stp) = &st.stp {
+        for ((port, _), (forward, span)) in stp {
+            if *forward == Some(true) {
+                st.bundle_coverage.working(port, span);
+            }
+        }
+    }
     st.no_mac_table = !col.unread_macs().is_empty()
         || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st
@@ -478,6 +499,30 @@ fn added_links(l: &L, device: &str, cfg: &Config, col: &Collected) -> Collected 
     c
 }
 
+/// Every interface alias must agree on the address. A missing field
+/// on an additional row says nothing about the known address.
+pub(super) fn link_macs<'a>(
+    col: &'a Collected,
+    names: &super::names::Names,
+) -> BTreeMap<String, &'a crate::collected::LinkRow> {
+    let mut resolved = BTreeMap::new();
+    for row in &col.links {
+        let Some(mac) = row.mac.as_ref().and_then(|v| super::state::mac(&v.text())) else {
+            continue;
+        };
+        let found = resolved
+            .entry(names.resolve(&row.interface))
+            .or_insert(Some((mac, row)));
+        if found.is_some_and(|(previous, _)| previous != mac) {
+            *found = None;
+        }
+    }
+    resolved
+        .into_iter()
+        .filter_map(|(name, result)| Some((name, result?.1)))
+        .collect()
+}
+
 /// The collected state with a link row for each routed sub-interface with
 /// a dot1q VLAN on a port of `ports` that is not shut down and has no row
 /// and no `mac-address` line: the MAC and the span of the row of its port.
@@ -491,6 +536,7 @@ fn port_mac_rows(
 ) -> (Option<Collected>, BTreeSet<String>) {
     let mut out: Option<Collected> = None;
     let mut subs = BTreeSet::new();
+    let macs = std::cell::OnceCell::new();
     for i in &cfg.interfaces {
         let Some((port, _)) = i.name.split_once('.') else {
             continue;
@@ -506,11 +552,7 @@ fn port_mac_rows(
         {
             continue;
         }
-        let Some(row) = col
-            .links
-            .iter()
-            .find(|r| names.resolve(&r.interface) == port && r.mac.is_some())
-        else {
+        let Some(row) = macs.get_or_init(|| link_macs(col, names)).get(port) else {
             continue;
         };
         let row = crate::collected::LinkRow {
@@ -603,19 +645,21 @@ fn active_interfaces(
 ) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
     l.channels = super::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
-        let observed = st.interfaces.get(name);
-        crate::bundles::Port {
-            shut: observed.is_some_and(|s| s.admin_up == Some(false)),
-            oper: observed.and_then(|s| s.oper_up),
-            span: observed.and_then(|s| s.span.clone()),
-            minimum: None,
-        }
+        crate::bundles::Port::switch(st.interfaces.get(name))
     });
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
+        if let Some(row) = collected
+            && let Some(span) = &row.span
+            && i.channel_group.is_none()
+            && i.admin_up != Some(false)
+            && row.oper_up != Some(false)
+        {
+            l.channels.observe_port(&i.name, &row.evidence, span);
+        }
         let admin = i
             .admin_up
-            .or(collected.and_then(|s| s.admin_up))
+            .or(collected.and_then(|s| s.enabled()))
             .or_else(|| added.then_some(true));
         let oper = collected.and_then(|s| s.oper_up);
         // A port channel whose member state is not known stays when it is
@@ -952,12 +996,12 @@ pub fn lower_state(
             sum.arp.push((vlan, ip, m, n.span.clone()));
         }
     }
-    for r in &col.links {
-        let p = names.resolve(&r.interface);
-        if sum.entries.contains_key(&p)
+    let macs = link_macs(col, &names);
+    for (p, r) in &macs {
+        if sum.entries.contains_key(p)
             && let Some(m) = r.mac.as_ref().and_then(|m| super::state::mac(&m.text()))
         {
-            sum.port_macs.insert(p, m);
+            sum.port_macs.insert(p.clone(), m);
         }
     }
     // The MAC of each routed sub-interface with a dot1q VLAN: the MAC of its
@@ -968,10 +1012,8 @@ pub fn lower_state(
         if i.name == port || !sum.routed.contains(port) {
             continue;
         }
-        let collected = col
-            .links
-            .iter()
-            .find(|r| names.resolve(&r.interface) == i.name)
+        let collected = macs
+            .get(&i.name)
             .and_then(|r| Some((super::state::mac(&r.mac.as_ref()?.text())?, r.span.clone())));
         let configured = super::config::configured_mac(i).map(|m| (m, l.span(i.lines)));
         sum.sub_macs.insert(
@@ -2967,7 +3009,9 @@ impl L<'_> {
         };
         let pending_link = crate::bundles::reason(&self.channels.uncertain, &i.name).map(|why| {
             Box::new(rsim_functions::policy::PendingLink {
-                interface: InterfaceId::new(&i.name),
+                interface: InterfaceId::new(
+                    i.name.split_once('.').map_or(i.name.as_str(), |(p, _)| p),
+                ),
                 reason: why.clone(),
                 spans: self.channels.spans(&i.name).to_vec(),
             })
@@ -3805,10 +3849,12 @@ impl L<'_> {
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
+        self.channels.attach_svis(vx.pass);
         let withdrawals = if (collected || v6) && unread.is_empty() {
             self.guard(
                 &mut t,
                 locals,
+                &owners,
                 vrf,
                 active,
                 col,
@@ -3859,7 +3905,6 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
-        self.channels.attach_svis(vx.pass);
         self.channels.apply(&mut t, vx.pass, &owners, &withdrawals);
         t
     }
@@ -4008,6 +4053,7 @@ impl L<'_> {
         &mut self,
         t: &mut Fib,
         locals: Vec<(Prefix, Route)>,
+        owners: &[(Prefix, &str, SourceSpan)],
         vrf: &str,
         active: &[Interface],
         col: &Collected,
@@ -4251,7 +4297,7 @@ impl L<'_> {
         }
         crate::scenario::finish_imports(pass, bgp.as_ref(), t, &sides, PLATFORM);
         self.channels
-            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM)
+            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM, owners)
     }
 }
 

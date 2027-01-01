@@ -55,6 +55,8 @@ pub struct Interface {
     pub bundle: Option<(u32, Lines)>,
     /// Configured `bundle minimum-active links <N>` on a bundle interface.
     pub min_links: Option<u32>,
+    /// Maximum simultaneous active ports. Standby members occupy no slot.
+    pub max_links: Option<u32>,
     /// Minimum total bandwidth of locally active members, in kbps.
     pub min_bandwidth: Option<u64>,
     /// The layer 2 MTU of the `mtu` line.
@@ -578,6 +580,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             ["bundle", "minimum-active", "links", n] => {
                 match n.parse::<u32>() {
                     Ok(n) if n > 0 => i.min_links = Some(n),
+                    _ => unreadable = true,
+                }
+                true
+            }
+            ["bundle", "maximum-active", "links", n]
+            | ["bundle", "maximum-active", "links", n, "hot-standby"] => {
+                match n.parse::<u32>() {
+                    Ok(n) if n > 0 => i.max_links = Some(n),
                     _ => unreadable = true,
                 }
                 true

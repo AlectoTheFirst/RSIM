@@ -136,6 +136,8 @@ const ENTRIES: &[Entry] = &[
     ),
     e("interface */channel-group ..", Handled, Subtree),
     e("interface */lacp min-links *", Handled, Subtree),
+    e("interface */lacp max-bundle *", Handled, Subtree),
+    e("lacp system-priority *", Irrelevant, Subtree),
     e("interface */hsrp version *", Handled, Subtree),
     e("interface */hsrp *", Handled, Node),
     e("interface */hsrp */ip *", Handled, Subtree),

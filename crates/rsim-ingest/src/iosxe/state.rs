@@ -274,8 +274,9 @@ pub(crate) fn read_with_routes(
     let mut ipv6_routes = super::ipv6::Evidence::default();
     let ipv6 = super::ipv6::select(sections, names, &mut ipv6_routes);
     let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
-    let (bundles, bundle_coverage) =
+    let (bundles, mut bundle_coverage) =
         crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
+    bundle_coverage.connected(&rib);
     let mut processing = BTreeMap::<String, Processing>::new();
     if let Some(Ok(table)) = &rib {
         for route in &table.paths {
@@ -322,6 +323,17 @@ pub(crate) fn read_with_routes(
         )
     });
     let no_filters = matches!(bindings, Some(Ok((_, true))));
+    let stp = match mst {
+        Some(m) => sections.get("spanning_tree").map(|s| m.ports(s, names)),
+        None => section(sections, "spanning_tree", |p, text| stp(p, text, names)),
+    };
+    if let Some(Ok(ports)) = &stp {
+        for ((port, _), (state, span)) in ports {
+            if matches!(state, StpState::Forwarding) {
+                bundle_coverage.working(port, span);
+            }
+        }
+    }
     State {
         ipv6_routes,
         processing,
@@ -368,10 +380,7 @@ pub(crate) fn read_with_routes(
             groups(p, names, "VIRTUAL_IP_ADDRESS", "VIRTUAL_MAC_ADDRESS")
         }),
         mac_table: section(sections, "mac_table", |p, _| Ok(mac_table(p))),
-        stp: match mst {
-            Some(m) => sections.get("spanning_tree").map(|s| m.ports(s, names)),
-            None => section(sections, "spanning_tree", |p, text| stp(p, text, names)),
-        },
+        stp,
         vlans: section(sections, "vlans", |p, _| vlans(p)),
         arp_vrfs: sections.get("arp_vrfs").map(|(bytes, file)| {
             neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)
@@ -673,31 +682,39 @@ fn interfaces(
                 span.clone(),
             );
         }
-        out.insert(
-            interface,
-            IfState {
-                ipv4: crate::iosxr::state::interface_ipv4(address, p.text(r, "PREFIX_LENGTH")),
-                oper_up,
-                admin_down: link == STATE_ADMIN_DOWN,
-                mac: mac(p.text(r, "MAC_ADDRESS")),
-                speed_mbps: speed(p.text(r, "SPEED")),
-                full_duplex: if duplex.starts_with("full") {
-                    Some(true)
-                } else if duplex.starts_with("half") {
-                    Some(false)
-                } else {
-                    None
-                },
-                mtu: MTU_ENCAPSULATIONS
-                    .contains(&p.text(r, "ENCAPSULATION").trim())
-                    .then(|| p.text(r, "MTU").trim().parse().ok())
-                    .flatten()
-                    .filter(|m: &u64| *m > 0),
-                span,
-            },
+        let fields = crate::interface::Report::<crate::iosxr::state::InterfaceFields>::row(
+            &mut out, interface, span,
+        );
+        if matches!(link, STATE_ADMIN_DOWN | STATE_UP | STATE_DOWN) {
+            fields.admin.record(link != STATE_ADMIN_DOWN);
+        }
+        fields.oper.record_if_present(oper_up);
+        fields
+            .ipv4
+            .record_if_present(crate::iosxr::state::interface_ipv4(
+                address,
+                p.text(r, "PREFIX_LENGTH"),
+            ));
+        fields.mac.record_if_present(mac(p.text(r, "MAC_ADDRESS")));
+        fields.speed.record_if_present(speed(p.text(r, "SPEED")));
+        fields
+            .full
+            .record_if_present(if duplex.starts_with("full") {
+                Some(true)
+            } else if duplex.starts_with("half") {
+                Some(false)
+            } else {
+                None
+            });
+        fields.mtu.record_if_present(
+            MTU_ENCAPSULATIONS
+                .contains(&p.text(r, "ENCAPSULATION").trim())
+                .then(|| p.text(r, "MTU").trim().parse().ok())
+                .flatten()
+                .filter(|m: &u64| *m > 0),
         );
     }
-    out
+    crate::iosxr::state::resolve_interfaces(out)
 }
 
 fn arp(p: &Parsed, names: &Names) -> Vec<ArpRow> {

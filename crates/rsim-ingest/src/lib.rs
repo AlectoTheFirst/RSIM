@@ -19,6 +19,7 @@ pub mod facts;
 pub mod gate;
 pub mod guard;
 pub mod infrahub;
+pub mod interface;
 pub mod iosxe;
 pub mod iosxr;
 pub mod links;

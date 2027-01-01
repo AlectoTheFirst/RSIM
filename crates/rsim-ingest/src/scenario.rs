@@ -117,8 +117,19 @@ pub(crate) struct StpPorts {
 pub(crate) struct SviCarrier {
     pub(crate) reasons: Vec<String>,
     pub(crate) spans: Vec<SourceSpan>,
-    /// A new election can admit these fully negotiated alternate ports.
-    pub(crate) alternates: Vec<String>,
+    /// Old designated and alternate roles can both change in a new tree.
+    pub(crate) alternates: Vec<SviAlternative>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SviAlternative {
+    pub(crate) port: String,
+    /// A forwarding role alone cannot establish LACP or VLAN membership.
+    pub(crate) eligible: bool,
+    /// The group is the only unresolved eligibility predicate on this port.
+    pub(crate) eligible_if_active: bool,
+    pub(crate) observed: Option<bool>,
+    pub(crate) independent: bool,
 }
 
 impl StpChange {
@@ -1042,10 +1053,18 @@ pub(crate) fn finish<'a>(
                 }
                 None => fallback_for(t, &s.down, &s.spans, s.routing),
             };
-            let new = if s.uncertain.is_empty() {
+            // Bundle lowering still has both candidate tables. Let it
+            // resolve SVI autostate before losing the active route.
+            let unresolved: BTreeSet<_> = s
+                .uncertain
+                .iter()
+                .filter(|name| !s.stp.carriers().any(|(svi, _)| svi == *name))
+                .cloned()
+                .collect();
+            let new = if unresolved.is_empty() {
                 new
             } else {
-                through_uncertain(&new, &s.uncertain, &s.spans)
+                through_uncertain(&new, &unresolved, &s.spans)
             };
             if !new.same_routes(t) {
                 *t = new;
@@ -1352,6 +1371,32 @@ pub fn forward(
         None,
         None,
         &rsim_guard::Sides::default(),
+    )
+}
+
+/// Guard the inactive completion of a membership decision against the
+/// same pinned observation as the active completion.
+pub(crate) fn without_links(
+    change: &DeviceScenario,
+    base: &BaseVrf,
+    vrf: &str,
+    lost: &BTreeSet<String>,
+    computed: &Fib,
+    sides: &rsim_guard::Sides,
+) -> Fib {
+    let mut down = change.down.clone();
+    down.extend(lost.iter().cloned());
+    forward_with_attributes(
+        &base.collected,
+        base,
+        computed,
+        &down,
+        &change.spans,
+        true,
+        &base.ospf.in_areas(&change.ospf_differs, vrf),
+        change.ospf_cost_conflicts.get(vrf),
+        None,
+        sides,
     )
 }
 

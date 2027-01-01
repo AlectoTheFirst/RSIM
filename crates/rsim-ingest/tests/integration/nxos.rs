@@ -3411,7 +3411,18 @@ fn a_routed_port_channel_with_a_bundle_section_that_is_not_read_is_unknown() {
         low.functions.iter().map(|f| f.id().to_string()).collect()
     };
     let acl = "sw9/acl-in/port-channel2".to_string();
-    assert!(!ids(&BTreeMap::new()).contains(&acl));
+    // Neither omission nor a command error proves participation. A
+    // MAC-only link observation has no line protocol state.
+    assert!(ids(&BTreeMap::new()).contains(&acl));
+    let (verdict, steps) = only(&run(
+        &channels_twin(&BTreeMap::new()),
+        "port-channel2",
+        "192.0.2.10",
+        "192.0.2.9",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
     let sections = BTreeMap::from([(
         "bundle_members".to_string(),
         (

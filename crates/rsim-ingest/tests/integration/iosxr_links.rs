@@ -101,10 +101,21 @@ fn core1() -> Input {
             ],
             ..Collected::default()
         },
-        sections: BTreeMap::from([(
-            "lldp".to_string(),
-            (CORE1_LLDP.as_bytes().to_vec(), "core1/lldp".to_string()),
-        )]),
+        // A reciprocal discovery row identifies a cable. It does not
+        // establish that either port was selected by LACP.
+        sections: BTreeMap::from([
+            (
+                "lldp".to_string(),
+                (CORE1_LLDP.as_bytes().to_vec(), "core1/lldp".to_string()),
+            ),
+            (
+                "bundle_members".into(),
+                (
+                    b"10    Po10(RU)    Eth      LACP      Eth1/1(P)    Eth1/2(P)\n".to_vec(),
+                    "core1/bundle_members".into(),
+                ),
+            ),
+        ]),
     }
 }
 

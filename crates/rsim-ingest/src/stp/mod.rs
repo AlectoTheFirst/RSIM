@@ -4,6 +4,8 @@ mod cisco;
 mod mst;
 pub use mst::Mst;
 mod solver;
+mod vpc;
+pub(crate) use vpc::refresh_members;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -79,6 +81,7 @@ fn bridge_vectors(obs: &Observation) -> impl Iterator<Item = (&str, u16, u32, Ro
 
 #[derive(Default)]
 struct Node {
+    proxies: BTreeMap<String, vpc::Proxy>,
     links: BTreeMap<String, (SwitchPort, Vec<SourceSpan>)>,
     routed: BTreeMap<String, Vec<SourceSpan>>,
     gap: Option<Issue>,
@@ -229,60 +232,46 @@ impl Network {
                     if local.edge && peers.is_empty() {
                         continue;
                     }
-                    // A dual-homed vPC port-channel on a downstream switch has
-                    // 2 peers belonging to the same vPC domain and vPC id; pick
-                    // the deterministic logical vPC peer end so STP sees one
-                    // logical bundle link.
+                    // Both physical reports belong to one logical
+                    // downstream port. Preserve the secondary observation
+                    // to check and apply the primary's decision there too.
+                    let primary = |peers, receiving| {
+                        vpc::primary(peers, summaries, &self.observations, vlan, receiving)
+                    };
                     let peer = match peers {
                         [one] => one,
                         [] => {
                             node.gap = Some(gap(Kind::Missing, "bridge peer not established", &[]));
                             break;
                         }
-                        many => {
-                            let vpc_key = |p: &crate::links::Peer| {
-                                let vpc = summaries.get(&p.far.0)?.vpc.as_ref()?;
-                                if !vpc.ok {
-                                    return None;
-                                }
-                                let id = *vpc.members.get(&p.far.1)?;
-                                Some((vpc.domain, id))
-                            };
-                            let first_key = vpc_key(&many[0]);
-                            if first_key.is_some() && many.iter().all(|p| vpc_key(p) == first_key) {
-                                many.iter().min_by(|a, b| a.far.cmp(&b.far)).unwrap()
-                            } else {
-                                node.gap =
-                                    Some(gap(Kind::Unsupported, "shared bridge segment", &[]));
+                        many => match primary(many, (device.as_str(), port.as_str())) {
+                            Ok(p) => p,
+                            Err(issue) => {
+                                node.gap = Some(issue);
                                 break;
                             }
-                        }
+                        },
                     };
-                    // On the secondary peer of a dual-homed vPC member port,
-                    // skip adding the redundant second leg back to the
-                    // downstream switch so the logical bundle link is 1:1.
-                    if let Some(vpc) = summary.vpc.as_ref().filter(|v| v.ok)
-                        && let Some(&vpc_id) = vpc.members.get(port)
-                        && let Some(far_peers) = joined
+                    let mut proxy = None;
+                    if summary
+                        .vpc
+                        .as_ref()
+                        .is_some_and(|v| v.ok && v.members.contains_key(port))
+                        && let Some(back) = joined
                             .devices
                             .get(&peer.far.0)
                             .and_then(|e| e.peers.get(&peer.far.1))
-                        && far_peers.len() > 1
+                        && back.len() > 1
                     {
-                        let same_vpc = |p: &crate::links::Peer| {
-                            summaries
-                                .get(&p.far.0)
-                                .and_then(|s| s.vpc.as_ref())
-                                .is_some_and(|v| {
-                                    v.ok && v.domain == vpc.domain
-                                        && v.members.get(&p.far.1) == Some(&vpc_id)
-                                })
-                        };
-                        if far_peers.iter().all(same_vpc)
-                            && let Some(primary) = far_peers.iter().min_by(|a, b| a.far.cmp(&b.far))
-                            && (primary.far.0 != *device || primary.far.1 != *port)
-                        {
-                            continue;
+                        match primary(back, (peer.far.0.as_str(), peer.far.1.as_str())) {
+                            Ok(p) if p.far.0 != *device || p.far.1 != *port => {
+                                proxy = Some(p.far.clone())
+                            }
+                            Ok(_) => {}
+                            Err(issue) => {
+                                node.gap = Some(issue);
+                                break;
+                            }
                         }
                     }
                     let (far, remote) = &peer.far;
@@ -357,7 +346,29 @@ impl Network {
                             break;
                         }
                     }
-                    node.links.insert(port.clone(), (peer.far.clone(), spans));
+                    if let Some((_, span)) = &evidence.vpc_role {
+                        spans.push(span.clone());
+                    }
+                    if let Some(primary) = proxy {
+                        let Some(peer_link) =
+                            summary.vpc.as_ref().and_then(|v| v.peer_link.clone())
+                        else {
+                            node.gap =
+                                Some(gap(Kind::Missing, "vPC peer link not established", &spans));
+                            break;
+                        };
+                        node.proxies.insert(
+                            port.clone(),
+                            vpc::Proxy {
+                                primary,
+                                peer_link,
+                                spans,
+                                redirected: false,
+                            },
+                        );
+                    } else {
+                        node.links.insert(port.clone(), (peer.far.clone(), spans));
+                    }
                 }
             }
         }
@@ -500,8 +511,11 @@ impl Network {
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
-                    (!row.edge && !node.links.contains_key(name) && !node.routed.contains_key(name))
-                        .then_some(row)
+                    (!row.edge
+                        && !node.links.contains_key(name)
+                        && !node.routed.contains_key(name)
+                        && !node.proxies.contains_key(name))
+                    .then_some(row)
                 })
             {
                 return Err(gap(
@@ -526,6 +540,9 @@ impl Network {
                 {
                     let measured = self.reduced_rates.get(&(device.clone(), name.clone()));
                     let Some((rate, cost)) = measured.and_then(|rate| {
+                        if rate.unchanged {
+                            return Some((rate, row.cost));
+                        }
                         let cost = rate.path_cost(self.observations[device].long_cost)?;
                         (obs.mode == Mode::RapidPvst).then_some((rate, cost))
                     }) else {
@@ -584,6 +601,25 @@ impl Network {
             Failure::Limit => gap(Kind::Limit, "spanning tree work limit reached", &[]),
         })?;
         for key @ (vlan, device) in keys {
+            for (port, proxy) in &self.nodes[key].proxies {
+                let mut shared = if proxy.redirected {
+                    tree.ports.remove(&proxy.primary)
+                } else {
+                    tree.ports.get(&proxy.primary).cloned()
+                }
+                .ok_or_else(|| {
+                    gap(
+                        Kind::Missing,
+                        "vPC primary has no decision for this VLAN",
+                        &proxy.spans,
+                    )
+                })?;
+                shared.spans.extend_from_slice(&proxy.spans);
+                if let Some(row) = self.observation(key)?.ports.get(port) {
+                    shared.spans.extend_from_slice(&row.spans);
+                }
+                tree.ports.insert((device.clone(), port.clone()), shared);
+            }
             for (name, evidence) in &self.nodes[key].routed {
                 let mut spans = evidence.clone();
                 if let Some(change) = scenario.and_then(|d| d.get(device)) {
@@ -617,7 +653,9 @@ impl Network {
                     let Some(result) = tree.ports.get(&(device.clone(), port.clone())) else {
                         return Err(gap(Kind::Missing, "missing port decision", &row.spans));
                     };
-                    if result.role != row.role || result.forwarding != row.forwarding {
+                    if result.forwarding != row.forwarding
+                        || !self.nodes[key].proxies.contains_key(port) && result.role != row.role
+                    {
                         return Err(gap(
                             Kind::Contradiction,
                             "observed port role disagrees with election",
@@ -666,12 +704,13 @@ impl Network {
     /// Validate each old component once. A split inherits its parent's
     /// validation. A join requires successful validation on both sides.
     pub(crate) fn resolve(
-        &self,
+        &mut self,
         base: &Self,
         devices: &mut BTreeMap<String, DeviceScenario>,
         opaque: &BTreeSet<usize>,
         counts: &mut Counts,
     ) {
+        self.proxy_survivors(base, devices);
         let affected = |(v, d): &Key| devices.get(d).is_some_and(|s| s.stp.has(*v));
         let mut old = BTreeMap::new();
         let mut seen = BTreeSet::new();

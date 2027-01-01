@@ -154,7 +154,7 @@ A circuit can reach a Network Edge device whose interface has no binding. The tr
 |---|---|
 | Devices and interfaces | Match cable endpoints to devices and ports in the twin. |
 | Cables and patch panels | Follow a physical connection through the front and rear ports of patch panels. |
-| Port channels | Combine member cables into a logical link when the endpoints agree. |
+| Port channels | Combine member cables into a logical link when the endpoints agree. Check the surviving members against the minimum. Compare the active route with any backup after a member failure. |
 | Sites | Import site assignments to group devices in Inventory and [filter the topology map by site](/RSIM/rsim/browser-ui/#views). |
 
 Infrahub supplies inventory and cabling. It adds no forwarding device. The map uses current Inventory assignments even on a pinned snapshot. A site cannot serve as a [failure target](/RSIM/rsim/what-if/#limits).

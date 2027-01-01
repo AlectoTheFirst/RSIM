@@ -83,6 +83,8 @@ pub struct Interface {
     pub lacp: bool,
     /// Catalyst `port-channel min-links` or IOS XE router `lacp min-bundle`.
     pub min_links: Option<u32>,
+    /// Maximum simultaneous active ports. Standby members occupy no slot.
+    pub max_links: Option<u32>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
     /// `no switchport`, and `None` with neither.
     pub switchport: Option<bool>,
@@ -721,6 +723,7 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         // The scenario applies the effective SVI setting in Plan::svi_down.
         ["autostate"] | ["no", "autostate"] if crate::nxos::layer2::svi_vlan(&i.name).is_some() => {
         }
+        ["switchport", "autostate", "exclude"] | ["no", "switchport", "autostate", "exclude"] => {}
         ["shutdown"] => i.admin_up = Some(false),
         ["no", "shutdown"] => i.admin_up = Some(true),
         ["description", ..] => {
@@ -809,6 +812,10 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         },
         ["port-channel", "min-links", n] | ["lacp", "min-bundle", n] => match n.parse::<u32>() {
             Ok(n) if n > 0 => i.min_links = Some(n),
+            _ => return false,
+        },
+        ["lacp", "max-bundle", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => i.max_links = Some(n),
             _ => return false,
         },
         ["switchport"] => i.switchport = Some(true),

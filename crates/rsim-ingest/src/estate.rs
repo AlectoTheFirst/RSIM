@@ -428,6 +428,7 @@ struct OspfEdit {
 }
 
 /// A layer that sets the cost of the OSPF interfaces `end` of a device.
+#[derive(Clone)]
 struct CostEdit {
     /// The position of the layer in the scenario, from 0.
     index: usize,
@@ -453,76 +454,185 @@ struct OspfGap {
 
 /// Affected local VLANs and the ports that still have a possible carrier.
 /// Keep each port once even when a trunk carries many affected VLANs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SviPorts {
     vlans: BTreeSet<u16>,
     remaining: BTreeMap<String, Membership>,
+    lost: BTreeMap<String, Membership>,
+    edge: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct SviObservation {
+    oper: Option<bool>,
+    forwarding: Option<bool>,
+    missing: bool,
+    spans: Vec<SourceSpan>,
 }
 
 impl SviPorts {
+    /// An excluded switchport still participates in the bridge election.
+    fn exclusions(parsed: &Parsed) -> BTreeSet<String> {
+        let mut excluded = BTreeSet::new();
+        if matches!(parsed.config, ParsedConfig::Iosxe(..)) {
+            for stanza in parsed.doc.root.children() {
+                let Some(port) = stanza.key.strip_prefix("interface ") else {
+                    continue;
+                };
+                for line in stanza.children() {
+                    if line
+                        .key
+                        .eq_ignore_ascii_case("switchport autostate exclude")
+                    {
+                        excluded.insert(port.to_owned());
+                    } else if line
+                        .key
+                        .eq_ignore_ascii_case("no switchport autostate exclude")
+                    {
+                        excluded.remove(port);
+                    }
+                }
+            }
+        }
+        excluded
+    }
+
     /// A confirmed forwarding port suffices. Otherwise retain all possible
     /// local carriers, with an empty set proving withdrawal.
     fn unresolved(
         &self,
+        name: &str,
         vlan: u16,
         channels: &crate::bundles::Selection,
         config: &ParsedConfig,
+        excluded: &BTreeSet<String>,
+        election: bool,
     ) -> Option<crate::scenario::SviCarrier> {
         let mut carrier = crate::scenario::SviCarrier::default();
+        let candidate = |port: &str, member: &Membership| {
+            member.as_ref().is_none_or(|vlans| vlans.contains(&vlan)) && !excluded.contains(port)
+        };
+        // A live autostate SVI with a single original carrier proves that
+        // carrier was forwarding. A member loss leaves the logical link
+        // unchanged if the same group still negotiates successfully.
+        let sole = self
+            .remaining
+            .values()
+            .chain(self.lost.values())
+            .filter(|m| m.as_ref().is_none_or(|vs| vs.contains(&vlan)))
+            .take(2)
+            .count()
+            == 1
+            && config.svi_observation(name, vlan).oper == Some(true);
         for (port, member) in &self.remaining {
-            if member.as_ref().is_some_and(|vlans| !vlans.contains(&vlan))
-                || channels.down.contains(port)
-            {
+            if !candidate(port, member) || channels.down.contains(port) {
                 continue;
             }
-            if let Some(reason) = channels.uncertain.get(port) {
-                carrier.reasons.push(format!("{port}: {reason}"));
-            } else if member.is_none() {
-                carrier
-                    .reasons
-                    .push(format!("{port} membership in VLAN {vlan} not known"));
-            } else {
-                let span = config.svi_alternate(port, vlan)?;
-                carrier
-                    .reasons
-                    .push(format!("{port} forwarding in VLAN {vlan} after the change"));
-                carrier.spans.push(span.clone());
-                carrier.alternates.push(port.clone());
+            let obs = config.svi_observation(port, vlan);
+            let edge = self.edge.contains(port);
+            let eligible = member.is_some()
+                && !channels.uncertain.contains_key(port)
+                && obs.oper != Some(false);
+            let independent = (edge || sole) && obs.oper == Some(true);
+            let forwarding = obs
+                .forwarding
+                .or_else(|| (obs.missing && independent).then_some(true));
+            if !election || edge || sole {
+                if forwarding == Some(false) && (!election || edge) {
+                    continue;
+                }
+                if eligible && forwarding == Some(true) {
+                    return None;
+                }
             }
+            let reason = if let Some(reason) = channels.uncertain.get(port) {
+                format!("{port}: {reason}")
+            } else if member.is_none() {
+                format!("{port} membership in VLAN {vlan} not known")
+            } else {
+                format!("{port} forwarding in VLAN {vlan} after the change")
+            };
+            carrier.reasons.push(reason);
+            carrier.spans.extend(obs.spans);
             carrier.spans.extend_from_slice(channels.spans(port));
+            carrier.alternates.push(crate::scenario::SviAlternative {
+                port: port.clone(),
+                eligible,
+                eligible_if_active: member.is_some() && obs.oper != Some(false),
+                observed: forwarding,
+                independent,
+            });
         }
         Some(carrier)
     }
 
-    /// Old alternate ports may forward after a cut. Only a fresh tree
-    /// decision on a known usable port can settle that before routing.
-    fn resolve_alternates(device: &str, change: &mut DeviceScenario) {
-        let restored: Vec<_> = change
-            .stp
-            .carriers()
-            .filter_map(|(name, carrier)| {
-                let vlan = nxos::layer2::svi_vlan(name)?;
-                let tree = change.stp.tree(vlan)?.as_ref().ok()?;
-                carrier
-                    .alternates
-                    .iter()
-                    .any(|port| {
-                        tree.decision(device, port, vlan)
-                            .is_some_and(|p| p.forwarding == Some(true))
+    /// Resolve all SVIs against one immutable election before applying
+    /// withdrawals. Only a usable member can prove the SVI up. A tree
+    /// that blocks every possible member proves it down.
+    fn resolve_alternates(device: &str, change: &mut DeviceScenario) -> bool {
+        let mut settled = Vec::new();
+        let mut narrowed = Vec::new();
+        for (name, carrier) in change.stp.carriers() {
+            let Some(vlan) = nxos::layer2::svi_vlan(name) else {
+                continue;
+            };
+            let tree = change
+                .stp
+                .tree(vlan)
+                .and_then(|result| result.as_ref().ok());
+            let mut possible = crate::scenario::SviCarrier::default();
+            let mut up = false;
+            for (alt, reason) in carrier.alternates.iter().zip(&carrier.reasons) {
+                let forwarding = if change.stp.has(vlan) && !alt.independent {
+                    let decision = tree.and_then(|t| t.decision(device, &alt.port, vlan));
+                    decision.and_then(|row| {
+                        possible.spans.extend(row.spans);
+                        row.forwarding
                     })
-                    .then(|| name.clone())
-            })
-            .collect();
-        for name in restored {
+                } else {
+                    alt.observed
+                };
+                match forwarding {
+                    Some(true) if alt.eligible => {
+                        up = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    _ => {
+                        possible.reasons.push(reason.clone());
+                        possible.alternates.push(crate::scenario::SviAlternative {
+                            observed: forwarding,
+                            ..alt.clone()
+                        });
+                    }
+                }
+            }
+            if up || possible.reasons.is_empty() {
+                settled.push((name.clone(), up));
+            } else {
+                possible.spans.extend_from_slice(&carrier.spans);
+                narrowed.push((name.clone(), possible));
+            }
+        }
+        if !narrowed.is_empty() {
+            change.stp.ports_mut().carriers.extend(narrowed);
+        }
+        let changed = !settled.is_empty();
+        for (name, up) in settled {
             change.stp.ports_mut().carriers.remove(&name);
             change.uncertain.remove(&name);
+            if !up {
+                change.down.insert(name);
+            }
         }
+        changed
     }
 }
 
 /// The inputs of the pass of a scenario.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ScenarioPlan {
+    members: BTreeMap<String, std::sync::Arc<Parsed>>,
     tree_base: std::sync::Arc<crate::stp::Network>,
     gateways: std::sync::Arc<crate::scenario::fhrp::View>,
     opaque_topology: BTreeSet<usize>,
@@ -596,6 +706,7 @@ struct ScenarioPlan {
 }
 
 /// The link of a link-add layer.
+#[derive(Clone)]
 struct AddedLink {
     /// The position of the layer, from 0.
     layer: usize,
@@ -700,6 +811,8 @@ impl Plan {
         let Some(ports) = sc.svi_ports.get(&parsed.name) else {
             return;
         };
+        let election = !sc.stp.is_empty();
+        let excluded = SviPorts::exclusions(parsed);
         let Some(change) = sc.devices.get_mut(&parsed.name) else {
             return;
         };
@@ -741,7 +854,9 @@ impl Plan {
                 continue;
             }
             let channels = selection.get_or_init(|| parsed.config.svi_channels(&change.down));
-            if let Some(carrier) = ports.unresolved(vlan, channels, &parsed.config) {
+            if let Some(carrier) =
+                ports.unresolved(name, vlan, channels, &parsed.config, &excluded, election)
+            {
                 if carrier.reasons.is_empty() {
                     change.down.insert(name.clone());
                 } else {
@@ -897,7 +1012,13 @@ impl Plan {
 
     /// Re-evaluate the collected ports after scenario changes even when
     /// the device configuration and its initial summary were reusable.
-    fn attach_hosts(&self, device: &str, sum: &Summary, x: &mut crate::bgp_build::DeviceInput) {
+    fn attach_hosts(
+        &self,
+        device: &str,
+        sum: &Summary,
+        fixed: Option<&BTreeSet<(u16, rsim_core::Mac)>>,
+        x: &mut crate::bgp_build::DeviceInput,
+    ) {
         let Some(p) = x
             .bgp
             .processes
@@ -913,6 +1034,8 @@ impl Plan {
         let changes = sc.and_then(|s| s.devices.get(device));
         for binding in &sum.evpn_hosts {
             let mut route = binding.route.clone();
+            let pinned =
+                fixed.is_some_and(|keys| keys.contains(&(binding.vlan, rsim_core::Mac(route.mac))));
             let mut possible = false;
             let mut known = false;
             let mut flushed = false;
@@ -931,16 +1054,19 @@ impl Plan {
                     route.spans.extend_from_slice(&decision.spans);
                 }
                 let transit = changes.is_some_and(|s| s.stp.flushes(&port.port, binding.vlan));
-                flushed |= transit;
-                let stale = transit
+                flushed |= transit && !pinned;
+                let stale = (transit && !pinned)
                     || (port.forwarding == Some(false)
+                        && stable.is_none()
                         && changes.is_some_and(|s| s.stp.has(binding.vlan)));
-                if port.forwarding == Some(false) && !stale {
+                if port.forwarding == Some(false) && stable.is_none() && !stale {
                     continue;
                 }
                 possible = true;
+                // A fixed binding keeps its port. It needs independent
+                // forwarding evidence once the old tree is obsolete.
                 known |= !stale
-                    && port.forwarding == Some(true)
+                    && (stable.is_some() || !transit && port.forwarding == Some(true))
                     && !changes.is_some_and(|d| is_down(&d.uncertain, &port.port));
                 route.spans.push(port.span.clone());
                 route.spans.extend(port.tree.iter().cloned());
@@ -951,17 +1077,38 @@ impl Plan {
             if let Some(why) = &binding.unread {
                 p.uncertain_attachments.insert(route.nlri(), why.clone());
             } else if !known {
-                let cause = if flushed {
-                    if let Some(d) = changes {
-                        route
-                            .spans
-                            .extend(d.stp.causes(binding.vlan).map(|i| d.spans[i].clone()));
+                if let Some(d) = changes {
+                    route
+                        .spans
+                        .extend(d.stp.causes(binding.vlan).map(|i| d.spans[i].clone()));
+                    if let Some(Err(issue)) = d.stp.tree(binding.vlan) {
+                        route.spans.extend_from_slice(&issue.spans);
                     }
-                    "the bridge topology changed and the learned MAC was flushed"
+                }
+                let cause = if flushed {
+                    "the bridge topology changed and the learned MAC was flushed".to_owned()
+                } else if pinned {
+                    let ports = binding
+                        .ports
+                        .iter()
+                        .map(|p| p.port.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let reason = changes
+                        .and_then(|d| d.stp.tree(binding.vlan))
+                        .and_then(|tree| tree.as_ref().err())
+                        .map_or_else(
+                            || "no confirmed forwarding role".to_owned(),
+                            |issue| issue.description(),
+                        );
+                    format!(
+                        "{device} VLAN {} static MAC on {ports}: port state not known ({reason})",
+                        binding.vlan
+                    )
                 } else {
-                    "port state not known"
+                    "port state not known".to_owned()
                 };
-                p.uncertain_attachments.insert(route.nlri(), cause.into());
+                p.uncertain_attachments.insert(route.nlri(), cause);
             }
             x.evpn_hosts.push(route);
         }
@@ -1054,6 +1201,7 @@ struct Router {
 
 mod devices;
 mod lowering;
+mod member_routes;
 mod pass_inputs;
 mod stages;
 mod summaries;
@@ -2426,12 +2574,24 @@ fn assemble_layers(
     }
     for (end, member) in effective.bridge_ports.iter().chain(&effective.access_ports) {
         if let Some(ports) = svi_ports.get_mut(&end.0)
-            && !gone(end)
             && member
                 .as_ref()
                 .is_none_or(|vs| !vs.is_disjoint(&ports.vlans))
         {
-            ports.remaining.insert(end.1.clone(), member.clone());
+            if gone(end) {
+                ports.lost.insert(end.1.clone(), member.clone());
+            } else {
+                ports.remaining.insert(end.1.clone(), member.clone());
+                if effective.access_ports.contains_key(end)
+                    && !effective.bridge_ports.contains_key(end)
+                    && effective
+                        .links
+                        .get(end)
+                        .is_none_or(|peers| peers.iter().all(|far| membership(far).is_none()))
+                {
+                    ports.edge.insert(end.1.clone());
+                }
+            }
         }
     }
     svi_ports.retain(|d, ports| {
@@ -2824,10 +2984,65 @@ fn assemble_layers(
         }
     }
     plan.partial = partial;
+    let cases = member_routes::Cases::observe(&plan, base, &inputs, &patches, &reuse);
+    let mut alternatives = Vec::new();
+    let mut chosen = None;
+    if !cases.vars_empty() {
+        let n = cases
+            .len()
+            .filter(|n| *n <= rsim_routing::bgp::converge::SEARCH_STEP_LIMIT)
+            .ok_or_else(|| {
+                "routing work limit exceeded while enumerating bundle memberships".to_owned()
+            })?;
+        let mut remaining = rsim_routing::bgp::converge::SEARCH_STEP_LIMIT;
+        for code in 0..n {
+            rsim_core::work::tick();
+            let mut candidate = Box::new(plan.clone());
+            let Some(state) = cases.assign(code, &mut candidate) else {
+                continue;
+            };
+            if chosen.is_none() {
+                chosen = Some((state, candidate));
+                continue;
+            }
+            remaining = remaining.checked_sub(inputs.len()).ok_or_else(|| {
+                "routing work limit exceeded across bundle alternatives".to_owned()
+            })?;
+            let copy = inputs
+                .iter()
+                .map(|i| std::borrow::Cow::Borrowed(i.as_ref()))
+                .collect();
+            let (mut estate, missing) = assemble_pass(
+                PassInputs::Edited(copy),
+                sessions,
+                Plan::Scenario(candidate),
+                &patches,
+                reuse.clone(),
+            );
+            if !missing.is_empty() {
+                at.set(missing.iter().find_map(|m| m.0));
+                return Err(missing
+                    .into_iter()
+                    .map(|(_, m)| m)
+                    .collect::<Vec<_>>()
+                    .join("; "));
+            }
+            crate::mtu::attach(&mut estate.builder, |d, i| {
+                overrides
+                    .get(&(d.to_string(), i.to_string()))
+                    .map(|m| m.bytes)
+            });
+            alternatives.push((state, estate.builder, estate.control));
+        }
+    }
+    let (assignment, plan) = match chosen {
+        Some((state, plan)) => (Some(state), plan),
+        None => (None, Box::new(plan)),
+    };
     let (mut e, missing) = assemble_pass(
         PassInputs::Edited(inputs),
         sessions,
-        Plan::Scenario(Box::new(plan)),
+        Plan::Scenario(plan),
         &patches,
         reuse,
     );
@@ -2855,6 +3070,14 @@ fn assemble_layers(
             .get(&(d.to_string(), i.to_string()))
             .map(|m| m.bytes)
     });
+    if let Some(state) = assignment {
+        let mut graphs = Vec::new();
+        for (case, builder, control) in alternatives {
+            member_routes::reconcile(&mut e.control, &control, &state.reason);
+            graphs.push((case, builder));
+        }
+        e.builder.select_links(state, graphs);
+    }
     e.mtu.extend(overrides);
     for (device, note) in filter_notes {
         e.notes.entry(device).or_default().push(note);
@@ -3937,18 +4160,59 @@ fn mtu_gaps(
     out
 }
 
-/// Builds the twin of the inputs in a pass. Gives the interfaces of the
-/// layers that no config has.
+type Assembled = (Estate, Vec<(Option<usize>, String)>);
+
+/// A new election can change SVI ownership. The bridge graph needs the
+/// joined ports, but does not depend on the addresses of the SVIs. Borrow
+/// the same inputs for the first pass only where that dependency exists.
+/// If any provisional decision settles, discard all provisional routing
+/// inputs together and derive them once from the completed election.
 fn assemble_pass<'a>(
     inputs: impl Into<PassInputs<'a>>,
+    sessions: &BTreeMap<String, SessionSections>,
+    plan: Plan,
+    patches: &Patches,
+    reuse: Reuse,
+) -> Assembled {
+    let inputs = inputs.into();
+    let (plan, election) = if let PassInputs::Edited(rows) = &inputs
+        && matches!(&plan, Plan::Scenario(sc) if !sc.svi_ports.is_empty() && !sc.stp.is_empty())
+    {
+        match assemble_attempt(
+            PassInputs::Preview(rows),
+            sessions,
+            plan,
+            patches,
+            reuse.clone(),
+        ) {
+            Ok(done) => return done,
+            Err((sc, counts)) => (Plan::Scenario(sc), Some(counts)),
+        }
+    } else {
+        (plan, None)
+    };
+    let Ok((mut estate, missing)) = assemble_attempt(inputs, sessions, plan, patches, reuse) else {
+        unreachable!("SVI ownership can be settled only once by a bridge election")
+    };
+    if let Some(counts) = election {
+        estate.spanning_tree = counts;
+    }
+    (estate, missing)
+}
+
+fn assemble_attempt(
+    inputs: PassInputs<'_>,
     sessions: &BTreeMap<String, SessionSections>,
     mut plan: Plan,
     patches: &Patches,
     reuse: Reuse,
-) -> (Estate, Vec<(Option<usize>, String)>) {
+) -> Result<Assembled, (Box<ScenarioPlan>, crate::stp::Counts)> {
     #[cfg(feature = "routing-metrics")]
     let setup = crate::routing_metrics::phase("estate_inputs");
-    let inputs = inputs.into();
+    let initial_gaps = match &plan {
+        Plan::Scenario(sc) => sc.ospf_gaps.len(),
+        _ => 0,
+    };
     let mut e = empty_estate(reuse.builder);
     let mut tree = match &plan {
         Plan::Base(_) | Plan::Snapshot => Some(crate::stp::Network::read(
@@ -4052,14 +4316,10 @@ fn assemble_pass<'a>(
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
                 };
-                if let Some((cfg, ..)) = local.switches.get(device)
-                    && let Some(rate) = nxos::state::surviving_rate(
-                        cfg,
-                        &local.vendor_states.nxos[device],
-                        &input.bandwidths,
-                        channel,
-                        &sc.devices[device].down,
-                    )
+                if let Some(change) = sc.devices.get(device)
+                    && !change.uncertain.contains(channel)
+                    && let Some(rate) =
+                        local.channel_rate(device, channel, &input.bandwidths, &change.down)
                 {
                     // OSPF gives a configured bandwidth or cost priority
                     // over this reconstructed operational bandwidth.
@@ -4608,7 +4868,8 @@ fn assemble_pass<'a>(
                 let name = &found.devices.get(d)?.device;
                 let s = summaries.get(name)?;
                 let p = s.names.resolve(p);
-                s.channel.contains_key(&p).then(|| (name.clone(), p))
+                (s.channel.contains_key(&p) || s.inactive_members.contains_key(&p))
+                    .then(|| (name.clone(), p))
             };
             for cable in &link.cables {
                 if let Some(a) = member(&cable.a.device, &cable.a.interface)
@@ -4779,6 +5040,8 @@ fn assemble_pass<'a>(
             }
         }
     }
+    let mut fixed_macs = BTreeMap::new();
+    let mut refresh_vpc = false;
     if let Plan::Scenario(sc) = &mut plan {
         let membership =
             |end: &SwitchPort| e.bridge_ports.get(end).or_else(|| e.access_ports.get(end));
@@ -4813,6 +5076,7 @@ fn assemble_pass<'a>(
             else {
                 continue;
             };
+            refresh_vpc |= sum.vpc.is_some();
             for (p, membership) in &sum.ports {
                 let linked = joined
                     .devices
@@ -4822,8 +5086,27 @@ fn assemble_pass<'a>(
                     changes.ports_mut().transit.insert(p.clone());
                 }
             }
+            let rows = switches
+                .get(d)
+                .map(|(_, col, _)| col.macs.as_slice())
+                .or_else(|| {
+                    vendor_states
+                        .iosxe
+                        .get(d)?
+                        .mac_table
+                        .as_ref()?
+                        .as_ref()
+                        .ok()
+                        .map(Vec::as_slice)
+                })
+                .unwrap_or_default();
+            let fixed = nxos::layer2::fixed_destinations(rows);
             let before = sum.macs.len();
-            sum.macs.retain(|(v, _), (p, _)| !changes.flushes(p, *v));
+            sum.macs
+                .retain(|key, (p, _)| fixed.contains(key) || !changes.flushes(p, key.0));
+            if !fixed.is_empty() && !sum.evpn_hosts.is_empty() {
+                fixed_macs.insert(d.clone(), fixed);
+            }
             flushed |= before != sum.macs.len();
         }
         // Placement and link inference both read the learned MAC rows.
@@ -4850,8 +5133,19 @@ fn assemble_pass<'a>(
                 &sc.opaque_topology,
                 &mut e.spanning_tree,
             );
-            for (device, change) in &mut sc.devices {
-                SviPorts::resolve_alternates(device, change);
+            let mut settled = false;
+            for device in sc.svi_ports.keys() {
+                if let Some(change) = sc.devices.get_mut(device) {
+                    settled |= SviPorts::resolve_alternates(device, change);
+                }
+            }
+            if settled {
+                sc.ospf_gaps.truncate(initial_gaps);
+                sc.svi_ports.clear();
+                let Plan::Scenario(sc) = plan else {
+                    unreachable!()
+                };
+                return Err((sc, e.spanning_tree));
             }
         } else {
             network.validate_islands(&svis);
@@ -4862,6 +5156,9 @@ fn assemble_pass<'a>(
     // Project uncertain addresses only after the new tree is available.
     let mut uncertain_addresses = BTreeMap::new();
     if let Plan::Scenario(sc) = &plan {
+        if refresh_vpc {
+            crate::stp::refresh_members(&summaries, &mut joined, &sc.devices);
+        }
         for (device, ports) in &transport_interfaces {
             let Some(change) = sc.devices.get(device).filter(|c| !c.uncertain.is_empty()) else {
                 continue;
@@ -4968,7 +5265,7 @@ fn assemble_pass<'a>(
         if !sum.evpn_hosts.is_empty()
             && let Some(x) = bgp_devices.get_mut(d)
         {
-            plan.attach_hosts(d, sum, x);
+            plan.attach_hosts(d, sum, fixed_macs.get(d), x);
         }
     }
     let bridges = bridge_attachments(&plan, &e.tree_base, &summaries, &joined, &svis);
@@ -5192,8 +5489,9 @@ fn assemble_pass<'a>(
     for (d, notes) in std::mem::take(&mut joined.notes) {
         e.notes.entry(d).or_default().extend(notes);
     }
-    // Carry a cable through aggregation only when its logical link survived
-    // the guard. Reject conflicting member pairings even on the same bundle.
+    // A logical neighbour can disappear when a bundle stops forwarding.
+    // Keep an independently identified physical cable unless a cable guard
+    // contradicts it or a different neighbour claims the same port.
     let aggregate = |p: &SwitchPort| Some((p.0.clone(), e.channels.get(p)?.clone()));
     let rejected: BTreeSet<_> = joined
         .cable_guard
@@ -5208,7 +5506,7 @@ fn assemble_pass<'a>(
             };
             !rejected.contains(&a)
                 && !rejected.contains(&b)
-                && e.links.get(&a).is_some_and(|peers| peers.contains(&b))
+                && e.links.get(&a).is_none_or(|peers| peers.contains(&b))
         });
     }
     for (a, b) in std::mem::take(&mut joined.member_links) {
@@ -6237,7 +6535,7 @@ fn assemble_pass<'a>(
             .or_else(|| estate.map(|m| m.bytes))
     });
     e.mtu = mtu;
-    (e, missing)
+    Ok((e, missing))
 }
 
 struct GuestNic<'a> {
@@ -8097,6 +8395,7 @@ impl CoverageTables {
 
 /// The config and the sections of a device in the parsed form that each
 /// pass reads before its scenario edits.
+#[derive(Clone)]
 pub(crate) struct Parsed {
     name: String,
     doc: Document,
@@ -8114,6 +8413,7 @@ pub(crate) struct Parsed {
 
 /// The config of a vendor, and the sections of the lowering of the vendor.
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 enum ParsedConfig {
     Vyos(vyos::Config),
     Nxos(nxos::Config, nxos::state::State),
@@ -8248,12 +8548,15 @@ impl Parsed {
                 );
                 let table = rules.get(CoverageProfile::Nxos, tables);
                 let mut cfg = nxos::read(&doc, &table);
-                let st = nxos::lower::state_of(&cfg, col, sections);
+                let mut st = nxos::lower::state_of(&cfg, col, sections);
+                if let Some(map) = patches.get(name) {
+                    st.bundle_coverage.prior.clone_from(&map.bundle_limits);
+                }
                 // Running config omits defaults. Feed OSPF the same
                 // observed administrative state as interface lowering.
                 for i in &mut cfg.interfaces {
                     if i.admin_up.is_none() {
-                        i.admin_up = st.interfaces.get(&i.name).and_then(|s| s.admin_up);
+                        i.admin_up = st.interfaces.get(&i.name).and_then(|s| s.enabled());
                     }
                 }
                 let src = source(patches, name, file);
@@ -8308,7 +8611,10 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxr::state::read_with_routes(sections, &iosxr::names(&cfg), routes);
+                let mut st = iosxr::state::read_with_routes(sections, &iosxr::names(&cfg), routes);
+                if let Some(map) = patches.get(name) {
+                    st.bundle_coverage.prior.clone_from(&map.bundle_limits);
+                }
                 let collected_bgp = match &st.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),
@@ -8351,12 +8657,15 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxe::state::read_with_routes(
+                let mut st = iosxe::state::read_with_routes(
                     sections,
                     &iosxe::names(&cfg),
                     routes,
                     cfg.mst.as_ref(),
                 );
+                if let Some(map) = patches.get(name) {
+                    st.l3.bundle_coverage.prior.clone_from(&map.bundle_limits);
+                }
                 let collected_bgp = match &st.l3.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),

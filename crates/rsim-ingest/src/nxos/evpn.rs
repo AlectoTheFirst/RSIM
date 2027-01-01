@@ -146,10 +146,12 @@ pub(super) fn hosts(
     // Keep redundant attachments until the scenario has applied its
     // channel and spanning tree changes, including on a reused summary.
     let mut attached = BTreeMap::new();
+    let fixed = super::layer2::fixed_destinations(&col.macs);
     for m in &col.macs {
         if let Ok(vlan) = u16::try_from(m.vlan)
             && t.l2.contains_key(&vlan)
             && let Some(mac) = m.mac.value()
+            && (!fixed.contains(&(vlan, mac)) || super::layer2::kind(m, "static"))
             && let Some(port) = m.port.as_deref().and_then(|p| local(p, vlan, &m.span))
         {
             Arc::make_mut(

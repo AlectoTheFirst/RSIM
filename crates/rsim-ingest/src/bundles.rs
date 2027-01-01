@@ -37,11 +37,18 @@ pub struct Member {
     pub aggregate: String,
     /// The flag or the state word of the member.
     pub status: String,
-    /// True for a member that forwards in an aggregate that is up, false for
-    /// a known state of a member that does not, and `None` for a state word
-    /// that the reader does not know or a member of an aggregate whose state
-    /// the answer does not give.
+    /// The member's negotiated assignment, before checking the carrier
+    /// and whether the aggregate can forward. A damaged aggregate flag
+    /// cannot change an explicit inactive member into a possible one.
     pub bundled: Option<bool>,
+}
+
+impl Member {
+    /// A negotiated spare is a real cable, but does not carry traffic
+    /// until a selected member fails. Each profile must know the flag.
+    pub(crate) fn standby(&self) -> bool {
+        self.bundled == Some(false) && matches!(self.status.as_str(), "H" | "hot-sby" | "Standby")
+    }
 }
 
 /// Evidence for the whole section and each aggregate. An incomplete list can
@@ -51,12 +58,92 @@ pub struct Coverage {
     pub incomplete: bool,
     pub groups: BTreeMap<String, Group>,
     pub counts: Vec<SourceSpan>,
+    /// Original limits for a proposed change, separate from the report.
+    pub(crate) prior: BTreeMap<String, Limits>,
+    /// Evidence of a working aggregate at capture. This can establish
+    /// the original floor, never the identity of a particular member.
+    working: BTreeMap<String, SourceSpan>,
+}
+
+impl Coverage {
+    pub(crate) fn working(&mut self, port: &str, span: &SourceSpan) {
+        if port
+            .get(.."port-channel".len())
+            .is_some_and(|s| s.eq_ignore_ascii_case("port-channel"))
+            || port.starts_with("Bundle-Ether")
+        {
+            self.working
+                .entry(port.to_owned())
+                .or_insert_with(|| span.clone());
+        }
+    }
+
+    pub(crate) fn connected(
+        &mut self,
+        rib: &crate::iosxr::state::Section<crate::iosxr::state::Rib>,
+    ) {
+        if let Some(Ok(rib)) = rib {
+            for path in &rib.paths {
+                if !path.backup
+                    && path.gateway.is_none()
+                    && path.other_vrf.is_none()
+                    && matches!(path.protocol.split_whitespace().next(), Some("C" | "L"))
+                    && let Some(port) = &path.interface
+                {
+                    self.working(port, &path.span);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    minimum: Option<usize>,
+    maximum: Option<usize>,
+}
+
+impl Limits {
+    /// Compare the effective lines, including a deletion or a later undo.
+    /// Vendor readers still decide whether the commands apply to this port.
+    pub(crate) fn of(port: &crate::Stanza) -> Self {
+        let mut limits = Self::default();
+        for line in port.children() {
+            let mut words = line.key.split_whitespace();
+            let slot = match (words.next(), words.next()) {
+                (Some("lacp"), Some("min-links" | "min-bundle"))
+                | (Some("port-channel"), Some("min-links")) => &mut limits.minimum,
+                (Some("lacp"), Some("max-bundle")) => &mut limits.maximum,
+                (Some("bundle"), Some("minimum-active")) if words.next() == Some("links") => {
+                    &mut limits.minimum
+                }
+                (Some("bundle"), Some("maximum-active")) if words.next() == Some("links") => {
+                    &mut limits.maximum
+                }
+                _ => continue,
+            };
+            if let Some(n) = words
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n != 0)
+            {
+                *slot = Some(n as usize);
+            }
+        }
+        limits
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Group {
     pub up: Option<bool>,
     pub active: Option<usize>,
+    pub standby: Option<usize>,
+    pub configured: Option<usize>,
+    pub minimum: Option<usize>,
+    pub maximum: Option<usize>,
+    /// IOS XR operational port priority and measured kbps by local member.
+    pub rates: BTreeMap<String, (Option<u16>, Option<u64>)>,
     pub spans: Vec<SourceSpan>,
     pub conflict: bool,
 }
@@ -91,7 +178,7 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
     let mut aggregate: Option<String> = None;
     let mut heading = false;
     let mut counts = [None; 2];
-    let mut statuses = BTreeSet::new();
+    let mut statuses = BTreeMap::<String, rsim_store::transport::Observation<bool>>::new();
     for (index, line) in text.lines().enumerate() {
         let span = SourceSpan::line(file, u32::try_from(index + 1).unwrap_or(u32::MAX));
         let t = line.trim();
@@ -154,10 +241,10 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
         };
         if let Some((name, up)) = start {
             let group = coverage.groups.entry(name.clone()).or_default();
-            if !group.spans.is_empty() && group.up != up {
-                group.conflict = true;
-            }
-            group.up = up;
+            let status = statuses.entry(name.clone()).or_default();
+            status.record_if_present(up);
+            group.up = status.value();
+            group.conflict |= *status == rsim_store::transport::Observation::Conflict;
             aggregate = Some(name);
         }
         let Some(agg) = &aggregate else { continue };
@@ -169,10 +256,10 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
                     "Down" => Some(false),
                     _ => None,
                 };
-                if !statuses.insert(agg.clone()) && up != group.up {
-                    group.conflict = true;
-                }
-                group.up = up;
+                let status = statuses.entry(agg.clone()).or_default();
+                status.record_if_present(up);
+                group.up = status.value();
+                group.conflict |= *status == rsim_store::transport::Observation::Conflict;
             } else if t.starts_with("Local links")
                 && let Some((_, totals)) = t.split_once(':')
             {
@@ -182,19 +269,53 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
                     .collect::<Result<Vec<_>, _>>();
                 match counts.as_deref() {
                     Ok(&[active, standby, configured])
-                        if active.saturating_add(standby) <= configured =>
+                        if active.checked_add(standby).is_some_and(|n| n <= configured) =>
                     {
-                        if group.active.is_some_and(|n| n != active) {
-                            group.conflict = true;
-                        }
+                        group.conflict |= group.active.is_some_and(|n| n != active)
+                            || group.standby.is_some_and(|n| n != standby)
+                            || group.configured.is_some_and(|n| n != configured);
                         group.active = Some(active);
+                        group.standby = Some(standby);
+                        group.configured = Some(configured);
                     }
                     _ => coverage.incomplete = true,
                 }
-            } else if !t.starts_with("Bundle-")
-                && !t.starts_with("Minimum active links")
-                && found.is_empty()
+            } else if t.starts_with("Minimum active links") || t.starts_with("Maximum active links")
             {
+                let field = if t.starts_with("Minimum") {
+                    &mut group.minimum
+                } else {
+                    &mut group.maximum
+                };
+                if let Some(n) = t
+                    .split_once(':')
+                    .and_then(|(_, data)| data.split_whitespace().next()?.parse().ok())
+                    .filter(|&n| n > 0)
+                {
+                    group.conflict |= field.replace(n).is_some_and(|old| old != n);
+                }
+            } else if !found.is_empty() {
+                let words: Vec<_> = t.split_whitespace().collect();
+                if let [port, "Local", "Active" | "Standby", priority, _, kbps] = words.as_slice() {
+                    let rate = kbps.parse::<u64>().ok().filter(|x| *x > 0);
+                    let priority = priority
+                        .trim_end_matches(',')
+                        .strip_prefix("0x")
+                        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+                    group
+                        .rates
+                        .entry(names.resolve(port))
+                        .and_modify(|prior| {
+                            if prior.0 != priority {
+                                prior.0 = None;
+                            }
+                            if prior.1 != rate {
+                                prior.1 = None;
+                            }
+                        })
+                        .or_insert((priority, rate));
+                }
+            } else if !t.starts_with("Bundle-") {
                 continue;
             }
         }
@@ -203,13 +324,10 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
         }
         for (port, status) in found {
             coverage.incomplete |= status == "incomplete";
-            let eligible = status == rules.bundled;
-            let known = rules.known.contains(&status.as_str());
-            let bundled = if known {
-                group.up.map(|up| eligible && up)
-            } else {
-                None
-            };
+            let bundled = rules
+                .known
+                .contains(&status.as_str())
+                .then_some(status == rules.bundled || status == "bndl");
             out.entry(names.resolve(&port))
                 .and_modify(|previous: &mut Member| {
                     if previous.aggregate != *agg
@@ -230,6 +348,17 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
                 });
         }
     }
+    if rules.form == Form::Bundle {
+        let mut rows = BTreeMap::<&str, usize>::new();
+        for m in out.values() {
+            *rows.entry(&m.aggregate).or_default() += 1;
+        }
+        coverage.incomplete |= coverage.groups.iter().any(|(name, group)| {
+            group
+                .configured
+                .is_some_and(|n| n != rows.get(name.as_str()).copied().unwrap_or_default())
+        });
+    }
     let heads = coverage.groups.len();
     coverage.incomplete |= counts.into_iter().flatten().any(|n| n != heads);
     if heads == 0 && !(heading && counts == [Some(0), Some(0)]) {
@@ -237,15 +366,6 @@ pub(crate) fn observe(text: &str, file: &str, rules: &Rules, names: &Names) -> (
             coverage.counts.push(SourceSpan::line(file, 1));
         }
         return (Err("the answer has no port channel".into()), coverage);
-    }
-    for member in out.values_mut() {
-        if coverage
-            .groups
-            .get(&member.aggregate)
-            .is_some_and(|g| g.conflict)
-        {
-            member.bundled = None;
-        }
     }
     (Ok(out), coverage)
 }
@@ -274,8 +394,8 @@ fn corroborate(
         .and_modify(|previous| {
             if previous.aggregate != evidence.aggregate
                 || previous.bundled.is_some_and(|up| up != active)
+                || previous.standby()
                 || previous.status == "conflicting"
-                || group.up == Some(false) && active
             {
                 previous.bundled = None;
                 previous.status = "conflicting".into();
@@ -462,10 +582,43 @@ fn xr_member_name(token: &str) -> bool {
 /// A live carrier alone cannot establish successful negotiation.
 #[derive(Default)]
 pub(crate) struct Port {
+    pub evidence: crate::interface::Evidence,
     pub shut: bool,
     pub oper: Option<bool>,
     pub span: Option<SourceSpan>,
     pub minimum: Option<u32>,
+    pub maximum: Option<u32>,
+    /// Only LACP provides hot standby on IOS-XE and NX-OS.
+    /// IOS-XR can protect bundles with or without LACP.
+    pub lacp: Option<bool>,
+}
+
+impl Port {
+    pub(crate) fn switch(row: Option<&crate::nxos::state::IfState>) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        Self {
+            evidence: row.evidence.clone(),
+            shut: row.admin_up == Some(false),
+            oper: row.oper_up,
+            span: row.span.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn router(row: Option<&crate::iosxr::state::IfState>) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        Self {
+            evidence: row.evidence.clone(),
+            shut: row.admin_down,
+            oper: row.oper_up,
+            span: Some(row.span.clone()),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -474,25 +627,148 @@ pub(crate) struct Selection {
     /// Survivor bounds admit both an operational group and a withdrawal.
     /// Conflicts and unsupported administrative states are separate.
     conditional: BTreeSet<String>,
+    unread_roles: BTreeMap<String, Vec<(String, Option<bool>)>>,
     pub down: BTreeSet<String>,
     spans: BTreeMap<String, Vec<SourceSpan>>,
 }
 
 #[derive(Default)]
 struct Count {
+    active: usize,
+    standby: usize,
+    unread: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Bounds {
     definite: usize,
     possible: usize,
 }
 
-/// Apply a total reported for the original group to the survivors. The
-/// members lost can have accounted for any part of their own interval.
-fn constrain(remaining: &mut Count, lost: &Count, active: usize) -> bool {
-    if active < remaining.definite + lost.definite || active > remaining.possible + lost.possible {
-        return false;
+/// In the converged group, every surviving active port keeps its slot.
+/// One eligible spare can replace one lost active port. Equivalently,
+/// the new count is min(original active, surviving active plus standby).
+/// Both totals constrain the same unread members, even when the only
+/// missing row belongs to a failed cable.
+fn survivors(
+    remaining: &Count,
+    lost: &Count,
+    group: Option<&Group>,
+    maximum: usize,
+    active_floor: usize,
+    new_cap: Option<usize>,
+) -> Option<Bounds> {
+    let active = remaining.active + lost.active;
+    let standby = remaining.standby + lost.standby;
+    let unread = remaining.unread + lost.unread;
+    let reported_active = group.and_then(|g| g.active);
+    let reported_standby = group.and_then(|g| g.standby);
+    let required_active = reported_active.unwrap_or(active.max(active_floor));
+    let required_standby = reported_standby.unwrap_or(standby);
+    let extra_active = required_active.checked_sub(active)?;
+    let extra_standby = required_standby.checked_sub(standby)?;
+    let extra = extra_active.checked_add(extra_standby)?;
+    if !(active_floor..=maximum).contains(&required_active) || extra > unread {
+        return None;
     }
-    remaining.definite = remaining.definite.max(active.saturating_sub(lost.possible));
-    remaining.possible = remaining.possible.min(active - lost.definite);
-    true
+    let ready = remaining.active + remaining.standby;
+    // To minimize surviving capacity, assign missing active or standby
+    // roles to the failed ports first. To maximize it, fill live ports
+    // first while retaining room for every reported standby.
+    let at_least = ready + extra.saturating_sub(lost.unread);
+    let most_active = reported_active
+        .unwrap_or(active + unread - extra_standby)
+        .min(maximum);
+    let extra_ready = if reported_standby.is_some() {
+        most_active - active + extra_standby
+    } else {
+        unread
+    };
+    let at_most = ready + remaining.unread.min(extra_ready);
+    // A changed cap reselects from the surviving negotiated pool.
+    // The historical cap and totals constrain the original assignments.
+    // Otherwise an idle spare only fills a vacated slot.
+    Some(Bounds {
+        definite: new_cap.unwrap_or(required_active).min(at_least),
+        possible: new_cap.unwrap_or(most_active).min(at_most),
+    })
+}
+
+/// Measured rates use the same replacement rule as the link count.
+/// An unread speed still leaves a known contribution from other links.
+#[derive(Clone, Default)]
+pub(crate) struct Rates {
+    pub active: BTreeMap<String, Option<u64>>,
+    pub standby: BTreeMap<String, (Option<u16>, Option<u64>)>,
+}
+
+impl Rates {
+    /// Lower and upper bounds in kbps. A cut at the other end without
+    /// a known local member gives no local sum. In a tied priority
+    /// class consider both orders, independent of how the rows arrived.
+    pub fn remaining(&self, down: &BTreeSet<String>) -> Option<(u64, Option<u64>)> {
+        let lost = self.active.keys().filter(|p| down.contains(*p)).count();
+        if lost == 0 && !self.standby.keys().any(|p| down.contains(p)) {
+            return None;
+        }
+        let mut ranked = Vec::new();
+        let mut unrated = Vec::new();
+        for (port, &(priority, speed)) in &self.standby {
+            if down.contains(port) {
+                continue;
+            }
+            if let Some(priority) = priority {
+                ranked.push((priority, speed));
+            } else {
+                unrated.push(speed);
+            }
+        }
+        let slots = lost.min(ranked.len() + unrated.len());
+        let mut bound = |upper: bool| {
+            let key = |rate: Option<u64>| {
+                if upper {
+                    !rate.unwrap_or(u64::MAX)
+                } else {
+                    rate.unwrap_or_default()
+                }
+            };
+            let add = |sum: u64, rate: Option<u64>| {
+                sum.checked_add(if upper {
+                    rate?
+                } else {
+                    rate.unwrap_or_default()
+                })
+            };
+            let kept = self
+                .active
+                .iter()
+                .filter(|(p, _)| !down.contains(*p))
+                .map(|(_, rate)| *rate)
+                .try_fold(0, add)?;
+            ranked.sort_unstable_by_key(|&(priority, speed)| (priority, key(speed)));
+            unrated.sort_unstable_by_key(|&speed| key(speed));
+            // An unread priority can fall before or after a ranked
+            // port. It cannot reverse two known, unequal priorities.
+            let prefix = |speeds: &[Option<u64>]| {
+                let mut sums = vec![0_u64];
+                for &speed in speeds.iter().take(slots) {
+                    sums.push(add(*sums.last()?, speed)?);
+                }
+                Some(sums)
+            };
+            let known = prefix(&ranked.iter().map(|&(_, speed)| speed).collect::<Vec<_>>())?;
+            let free = prefix(&unrated)?;
+            let mut possible = (slots.saturating_sub(unrated.len())..=slots.min(ranked.len()))
+                .map(|n| known[n].checked_add(free[slots - n]));
+            let replacement = if upper {
+                possible.try_fold(0, |best, n| Some(best.max(n?)))?
+            } else {
+                possible.flatten().min()?
+            };
+            kept.checked_add(replacement)
+        };
+        Some((bound(false)?, bound(true)))
+    }
 }
 
 pub(crate) fn select(
@@ -512,20 +788,45 @@ pub(crate) fn select(
             result.down.insert(name.into());
             continue;
         }
-        let required = interface.minimum.unwrap_or(1) as usize;
-        let group = coverage.groups.get(name);
-        let mut spans = group.map(|g| g.spans.clone()).unwrap_or_default();
+        let report = coverage.groups.get(name);
+        let group = report.filter(|g| !g.conflict);
+        let proposed = Limits {
+            minimum: interface.minimum.map(|n| n as usize),
+            maximum: interface.maximum.map(|n| n as usize),
+        };
+        let original = coverage.prior.get(name).copied().unwrap_or(proposed);
+        let observed_min = original
+            .minimum
+            .or_else(|| group.and_then(|g| g.minimum))
+            .unwrap_or(1);
+        let observed_max = original
+            .maximum
+            .or_else(|| group.and_then(|g| g.maximum))
+            .unwrap_or(ports.len());
+        let required = if proposed.minimum != original.minimum {
+            proposed.minimum.unwrap_or(1)
+        } else {
+            observed_min
+        };
+        let new_cap = (proposed.maximum != original.maximum)
+            .then_some(proposed.maximum.unwrap_or(ports.len()));
+        let mut spans = report.map(|g| g.spans.clone()).unwrap_or_default();
         spans.extend_from_slice(&coverage.counts);
         spans.extend(interface.span);
+        spans.extend(interface.evidence.other_rows.iter().cloned());
         let mut lost = Count::default();
         let mut remaining = Count::default();
         let mut why = None;
-        let mut changed = false;
+        let mut changed = proposed != original;
+        let mut standalone = false;
+        let mut incompatible = interface.evidence.disputed();
         let configured = ports.len();
         let mut disabled = 0;
+        let mut unread_roles = Vec::new();
         for member in ports {
             let state = port(member);
             spans.extend(state.span);
+            spans.extend(state.evidence.other_rows.iter().cloned());
             let row = members.and_then(|m| m.as_ref().ok()?.get(member));
             let eligible = match row {
                 Some(r) if !r.aggregate.is_empty() && !r.aggregate.eq_ignore_ascii_case(name) => {
@@ -534,11 +835,16 @@ pub(crate) fn select(
                 Some(r) => r.bundled,
                 None => None,
             };
+            if eligible.is_none() {
+                unread_roles.push((member.to_owned(), state.lacp));
+            }
             disabled += usize::from(state.shut);
+            let disputed = state.evidence.disputed() && !state.shut && state.oper != Some(false);
             let count = if state.shut || state.oper == Some(false) {
                 changed |= state.shut && state.oper != Some(false);
                 &mut lost
             } else {
+                standalone |= row.is_some_and(|m| m.status == "I");
                 if eligible.is_none() {
                     why.get_or_insert_with(|| match (members, row) {
                         (Some(Err(e)), _) => format!("section bundle_members not read: {e}"),
@@ -548,36 +854,69 @@ pub(crate) fn select(
                 }
                 &mut remaining
             };
-            count.definite += usize::from(eligible == Some(true));
-            count.possible += usize::from(eligible != Some(false));
+            if disputed && (eligible != Some(false) || row.is_some_and(Member::standby)) {
+                why.get_or_insert_with(|| {
+                    format!("conflicting interface observations of {member}")
+                });
+                count.unread += 1;
+            } else if row.is_some_and(|r| r.standby() && r.aggregate.eq_ignore_ascii_case(name)) {
+                incompatible |= state.lacp == Some(false);
+                count.standby += 1;
+            } else {
+                count.active += usize::from(eligible == Some(true));
+                count.unread += usize::from(eligible.is_none());
+            }
         }
-        let up = group.and_then(|g| g.up);
+        let reported = group.and_then(|g| g.up);
+        // The channel's own line protocol can recover an unread status.
+        // A live member's carrier alone says nothing about negotiation.
+        let up = reported.or(interface.oper).or_else(|| {
+            let span = coverage.working.get(name)?;
+            spans.push(span.clone());
+            Some(true)
+        });
         // An observed up aggregate with too few eligible members is a
         // contradiction in the base. A subsequent administrative cut can
         // still prove withdrawal independently of every conflicting flag.
-        if configured - disabled < required {
+        if (configured - disabled).min(new_cap.unwrap_or(observed_max)) < required {
             result.down.insert(name.to_string());
             result.spans.insert(name.to_string(), spans);
             continue;
         }
-        let conflict = (!changed && up == Some(true) && remaining.possible < required)
-            || group.is_some_and(|g| g.conflict)
-            || up.zip(interface.oper).is_some_and(|(a, b)| a != b)
-            || group
-                .and_then(|g| g.active)
-                .is_some_and(|n| !constrain(&mut remaining, &lost, n));
+        // An up channel had the required number of occupied slots
+        // before the failure. A known hot spare can therefore take
+        // over even if the failed member's row was lost in collection.
+        let floor = if changed && up == Some(true) {
+            observed_min
+        } else {
+            0
+        };
+        let bounds = survivors(&remaining, &lost, group, observed_max, floor, new_cap);
+        let conflict = incompatible
+            || bounds.is_none()
+            || report.is_some_and(|g| {
+                g.conflict
+                    || g.configured.is_some_and(|n| n != configured)
+                    || g.maximum.is_some_and(|n| n != observed_max)
+                    || g.minimum.is_some_and(|n| n != observed_min)
+            })
+            || reported.zip(interface.oper).is_some_and(|(a, b)| a != b);
+        let remaining = bounds.unwrap_or(Bounds {
+            definite: 0,
+            possible: 0,
+        });
+        let conflict = conflict || (!changed && up == Some(true) && remaining.possible < required);
         let reason = if conflict {
             Some(format!("{name}: conflicting bundle and interface states"))
-        } else if remaining.possible < required {
+        } else if remaining.possible < required || (up == Some(false) && !standalone) {
             result.down.insert(name.to_string());
             None
-        } else if remaining.definite >= required
-            || (!changed && up == Some(true) && interface.oper == Some(true))
-            || (!changed && members.is_none())
+        } else if (up == Some(true) && remaining.definite >= required)
+            || (!changed && up == Some(true))
         {
             None
         } else {
-            let cause = why.unwrap_or_else(|| format!("{name}: bundle state not known"));
+            let cause = why.unwrap_or_else(|| format!("{name}: aggregate status not known"));
             Some(format!(
                 "{cause}, {} to {} active members of {name}, {required} required",
                 remaining.definite, remaining.possible
@@ -590,6 +929,9 @@ pub(crate) fn select(
                 && remaining.possible >= required
             {
                 result.conditional.insert(name.to_string());
+                if !unread_roles.is_empty() {
+                    result.unread_roles.insert(name.to_string(), unread_roles);
+                }
             }
             result.uncertain.insert(name.to_string(), why);
         }
@@ -599,10 +941,38 @@ pub(crate) fn select(
 }
 
 impl Selection {
-    /// Recompute recursive resolution without the uncertain interface.
-    /// An inactive candidate may miss only when every covering route
-    /// disappears, including less specific routes and backup candidates.
-    /// Keep a dynamic routing change separate from this local proof.
+    pub(crate) fn unresolved_members(&self, port: &str) -> Option<&[(String, Option<bool>)]> {
+        self.unread_roles.get(port).map(Vec::as_slice)
+    }
+
+    /// Keep a carrier disagreement on the affected interface, including
+    /// both sources. A known shutdown or a failed member cannot forward
+    /// regardless of competing line-protocol reports.
+    pub(crate) fn observe_port(
+        &mut self,
+        port: &str,
+        evidence: &crate::interface::Evidence,
+        first: &SourceSpan,
+    ) {
+        if !evidence.disputed() || self.down.contains(port) || self.uncertain.contains_key(port) {
+            return;
+        }
+        self.uncertain.insert(
+            port.into(),
+            format!("{port}: conflicting interface observations"),
+        );
+        self.conditional.insert(port.into());
+        self.spans.insert(
+            port.into(),
+            std::iter::once(first.clone())
+                .chain(evidence.other_rows.iter().cloned())
+                .collect(),
+        );
+    }
+
+    /// Reinstall the candidates without the interface, its addresses
+    /// and its subinterfaces. Reuse the scenario guard for recursive
+    /// resolution, floating routes and non-selected observations.
     pub fn withdrawals(
         &self,
         pass: &crate::scenario::Pass,
@@ -610,73 +980,30 @@ impl Selection {
         candidates: &[rsim_routing::Candidate],
         rules: rsim_routing::DefaultRules,
         platform: rsim_routing::Platform,
+        locals: &[(rsim_core::Prefix, &str, SourceSpan)],
     ) -> Withdrawals {
-        use rsim_functions::RouteKind;
-        let mut out = Withdrawals::default();
         let crate::scenario::Pass::Scenario(edit) = pass else {
-            return out;
+            return Withdrawals::default();
         };
-        let Some(base) = edit.base.get(vrf) else {
-            return out;
-        };
-        if self.conditional.is_empty() {
-            return out;
-        }
-        let complex: BTreeSet<rsim_core::Prefix> = candidates
-            .iter()
-            .filter(|c| {
-                matches!(c.route.kind, RouteKind::Learned(_))
-                    || c.route.unknown_reason().is_some()
-                    || c.route.next_hops().len() > 1
-            })
-            .map(|c| c.prefix)
-            .collect();
-        let has_covering = |p: rsim_core::Prefix, check: &dyn Fn(rsim_core::Prefix) -> bool| {
-            let addr = p.addr();
-            (0..=p.len())
-                .rev()
-                .any(|len| check(rsim_core::Prefix::new(addr, len)))
-        };
-        for port in &self.conditional {
-            let on_link = |iface: &str| {
-                iface == port || iface.strip_prefix(port).is_some_and(|s| s.starts_with('.'))
-            };
-            if !candidates.iter().any(|c| {
-                c.route
-                    .next_hops()
-                    .iter()
-                    .any(|h| on_link(h.interface.as_str()))
-            }) {
-                continue;
-            }
-            let surviving = candidates
-                .iter()
-                .filter(|c| {
-                    !c.route
+        let depends = |name: &str| crate::scenario::is_down(&self.conditional, name);
+        if self.conditional.is_empty()
+            || !edit.base.contains_key(vrf)
+            || !(locals.iter().any(|(_, name, _)| depends(name))
+                || candidates.iter().any(|c| {
+                    c.route
                         .next_hops()
                         .iter()
-                        .any(|h| on_link(h.interface.as_str()))
-                })
-                .cloned()
-                .collect();
-            let other = rsim_routing::install::install_with_profile(surviving, rules, platform);
-            for entry in base.collected.ordered() {
-                let p = entry.prefix;
-                let [hop] = entry.group.next_hops.as_slice() else {
-                    continue;
-                };
-                if !on_link(hop.interface.as_str())
-                    || !matches!(entry.kind, RouteKind::Connected | RouteKind::Static)
-                    || has_covering(p, &|q| complex.contains(&q))
-                    || has_covering(p, &|q| base.backups.contains_key(&q))
-                    || has_covering(p, &|q| other.get_ref(&q).is_some())
-                {
-                    continue;
-                }
-                out.0.insert(p, hop.interface.clone());
-            }
+                        .any(|h| depends(h.interface.as_str()))
+                }))
+        {
+            return Withdrawals::default();
         }
-        out
+        Withdrawals(Some(Installation {
+            vrf: vrf.to_owned(),
+            candidates: candidates.to_vec(),
+            rules,
+            platform,
+        }))
     }
 
     /// Each VRF can request this projection. An SVI has one carrier
@@ -687,6 +1014,7 @@ impl Selection {
         };
         for (name, carrier) in change.stp.carriers() {
             if !self.uncertain.contains_key(name) {
+                self.conditional.insert(name.clone());
                 self.uncertain.insert(
                     name.clone(),
                     format!("{name} autostate depends on {}", carrier.reasons.join(", ")),
@@ -710,7 +1038,6 @@ impl Selection {
         locals: &[(rsim_core::Prefix, &str, SourceSpan)],
         withdrawals: &Withdrawals,
     ) {
-        use rsim_functions::{Route, RouteKind};
         let sc = match pass {
             crate::scenario::Pass::Scenario(s) => Some(s),
             _ => None,
@@ -718,66 +1045,249 @@ impl Selection {
         if self.uncertain.is_empty() && sc.is_none_or(|s| s.uncertain.is_empty()) {
             return;
         }
-        let doubt = |name: &str| {
-            if let Some(reason) = reason(&self.uncertain, name) {
-                Some(reason.as_str())
-            } else if sc.is_some_and(|s| crate::scenario::is_down(&s.uncertain, name)) {
-                Some(crate::scenario::CHANNEL_NOT_KNOWN)
-            } else {
-                None
-            }
+        let mut projection = Projection {
+            selection: self,
+            scenario: sc,
+            install: withdrawals.0.as_ref(),
+            owners: BTreeMap::new(),
+            tables: BTreeMap::new(),
         };
-        let unknown = |name: &str, why: &str, kind, mut spans: Vec<SourceSpan>| {
-            spans.extend_from_slice(self.spans(name));
-            if let Some(s) = sc {
-                spans.extend_from_slice(&s.spans);
-            }
-            Route::unknown_with(kind, rsim_core::ReasonCode::NotCollected, why, spans)
-        };
-        for (prefix, name, span) in locals {
-            if let Some(why) = doubt(name) {
-                table.insert(
-                    *prefix,
-                    unknown(name, why, RouteKind::Local, vec![span.clone()]),
-                );
-            }
+        for &(prefix, name, _) in locals {
+            projection.owners.entry(prefix).or_default().insert(name);
         }
-        // Retain distinct forwarding alternatives. A route with multiple
-        // hops meets the same gate on the affected interface only.
+        let initial = BTreeSet::new();
         for (prefix, route) in table.entries() {
-            if let [hop] = route.next_hops()
-                && let Some(why) = doubt(hop.interface.as_str())
-            {
-                if withdrawals.0.get(&prefix) == Some(&hop.interface)
-                    && !route.has_discard()
-                    && route.selection().is_none()
-                    && matches!(route.kind, RouteKind::Connected | RouteKind::Static)
-                {
-                    let mut conditional = route.clone().with_withdrawal(why);
-                    conditional
-                        .spans
-                        .extend_from_slice(self.spans(hop.interface.as_str()));
-                    if let Some(s) = sc {
-                        conditional.spans.extend_from_slice(&s.spans);
-                    }
-                    let flag = table.guard(&prefix);
-                    table.insert(prefix, conditional);
-                    if let Some(flag) = flag {
-                        table.set_guard(&prefix, flag);
-                    }
-                    continue;
+            if let Some(selected) = projection.decide(prefix, &route, &initial) {
+                let flag = table.guard(&prefix);
+                table.insert(prefix, selected);
+                if let Some(flag) = flag {
+                    table.set_guard(&prefix, flag);
                 }
-                table.insert(
-                    prefix,
-                    unknown(hop.interface.as_str(), why, route.kind, route.spans.clone()),
-                );
             }
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Withdrawals(BTreeMap<rsim_core::Prefix, rsim_core::InterfaceId>);
+pub(crate) struct Withdrawals(Option<Installation>);
+
+struct Installation {
+    vrf: String,
+    candidates: Vec<rsim_routing::Candidate>,
+    rules: rsim_routing::DefaultRules,
+    platform: rsim_routing::Platform,
+}
+
+type Owners<'a> = BTreeMap<rsim_core::Prefix, BTreeSet<&'a str>>;
+
+impl Installation {
+    fn without(
+        &self,
+        edit: &crate::scenario::DeviceScenario,
+        down: &BTreeSet<String>,
+        owners: &Owners<'_>,
+    ) -> rsim_functions::Fib {
+        use rsim_functions::{Route, RouteKind};
+        let lost = |name: &str| crate::scenario::is_down(down, name);
+        let surviving = self
+            .candidates
+            .iter()
+            .filter_map(|c| {
+                if c.route.kind == RouteKind::Local
+                    && owners
+                        .get(&c.prefix)
+                        .is_some_and(|names| names.iter().all(|n| lost(n)))
+                {
+                    return None;
+                }
+                let mut candidate = c.clone();
+                if c.route
+                    .next_hops()
+                    .iter()
+                    .any(|h| lost(h.interface.as_str()))
+                {
+                    let hops: Vec<_> = c
+                        .route
+                        .next_hops()
+                        .iter()
+                        .filter(|h| !lost(h.interface.as_str()))
+                        .cloned()
+                        .collect();
+                    if hops.is_empty() && c.gateways.is_empty() && !c.route.has_discard() {
+                        return None;
+                    }
+                    let kind = if hops.is_empty() && c.gateways.is_empty() {
+                        RouteKind::Null
+                    } else {
+                        c.route.kind
+                    };
+                    candidate.route = Route::new(kind, hops, c.route.spans.clone())
+                        .with_discard(c.route.has_discard());
+                    if let Some(why) = c.route.selection() {
+                        candidate.route = candidate.route.with_selection(why);
+                    }
+                }
+                Some(candidate)
+            })
+            .collect();
+        let (computed, sides) = crate::guard::install_for_guard(
+            surviving,
+            self.rules,
+            self.platform,
+            std::iter::empty(),
+        );
+        crate::scenario::without_links(
+            edit,
+            &edit.base[&self.vrf],
+            &self.vrf,
+            down,
+            &computed,
+            &sides,
+        )
+    }
+}
+
+/// One VRF and one observation. Only follow losses that can change an
+/// installed group. Independent ECMP members are filtered at lookup time,
+/// so no power set of candidate tables is needed for a wide group.
+struct Projection<'a> {
+    selection: &'a Selection,
+    scenario: Option<&'a crate::scenario::DeviceScenario>,
+    install: Option<&'a Installation>,
+    owners: Owners<'a>,
+    tables: BTreeMap<BTreeSet<String>, rsim_functions::Fib>,
+}
+
+impl Projection<'_> {
+    fn decide(
+        &mut self,
+        prefix: rsim_core::Prefix,
+        route: &rsim_functions::Route,
+        down: &BTreeSet<String>,
+    ) -> Option<rsim_functions::Route> {
+        use rsim_functions::{Route, RouteKind};
+        let why = |name: &str| {
+            reason(&self.selection.uncertain, name)
+                .map(String::as_str)
+                .or_else(|| {
+                    self.scenario
+                        .filter(|sc| crate::scenario::is_down(&sc.uncertain, name))
+                        .map(|_| crate::scenario::CHANNEL_NOT_KNOWN)
+                })
+        };
+        let local = self.owners.get(&prefix);
+        if route.kind == RouteKind::Local
+            && local.is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|n| !crate::scenario::is_down(down, n) && why(n).is_none())
+            })
+        {
+            // Any independent owner on this device proves local delivery.
+            return None;
+        }
+        let names = route
+            .next_hops()
+            .iter()
+            .map(|hop| hop.interface.as_str())
+            .chain(
+                local
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|_| route.kind == RouteKind::Local),
+            );
+        let links: BTreeMap<_, _> = names
+            .filter(|name| !crate::scenario::is_down(down, name))
+            .filter_map(|name| {
+                let parent = name.split_once('.').map_or(name, |(p, _)| p);
+                Some((parent.to_owned(), why(name)?))
+            })
+            .collect();
+        if links.is_empty() || route.unknown_reason().is_some() {
+            return None;
+        }
+        let mut route = route.clone();
+        let cause = links.values().copied().collect::<Vec<_>>().join(", ");
+        for span in links
+            .keys()
+            .flat_map(|name| self.selection.spans(name))
+            .chain(self.scenario.into_iter().flat_map(|sc| &sc.spans))
+        {
+            if !route.spans.contains(span) {
+                route.spans.push(span.clone());
+            }
+        }
+        if let (Some(install), Some(sc)) = (self.install, self.scenario)
+            && route.selection().is_none()
+            && matches!(
+                route.kind,
+                RouteKind::Connected | RouteKind::Static | RouteKind::Local
+            )
+            && links
+                .keys()
+                .all(|link| self.selection.conditional.contains(link))
+        {
+            let mut lost = down.clone();
+            lost.extend(links.keys().cloned());
+            let mut interfaces = links.keys().map(rsim_core::InterfaceId::new);
+            let first = interfaces.next().expect("a conditional interface");
+            let additional = interfaces.collect();
+            let owners = &self.owners;
+            let other = self
+                .tables
+                .entry(lost.clone())
+                .or_insert_with(|| install.without(sc, &lost, owners));
+            let mut replacement = (0..=prefix.len()).rev().find_map(|len| {
+                let p = rsim_core::Prefix::new(prefix.addr(), len);
+                other.get(&p).map(|r| (p, r))
+            });
+            if let Some((p, r)) = &mut replacement
+                && let Some(nested) = self.decide(*p, r, &lost)
+            {
+                *r = nested;
+            }
+            let mut autostate = Vec::new();
+            for (svi, carrier) in sc
+                .stp
+                .carriers()
+                .filter(|(svi, _)| links.contains_key(*svi))
+            {
+                let mut ports = rsim_functions::routing::SviCarriers {
+                    interface: rsim_core::InterfaceId::new(svi),
+                    forwarding: Vec::new(),
+                    possible: Vec::new(),
+                    independent: false,
+                };
+                for alt in &carrier.alternates {
+                    if !self.selection.conditional.contains(&alt.port) {
+                        ports.independent = true;
+                    } else if alt.eligible_if_active && alt.observed == Some(true) {
+                        ports
+                            .forwarding
+                            .push(rsim_core::InterfaceId::new(&alt.port));
+                    } else {
+                        ports.possible.push(rsim_core::InterfaceId::new(&alt.port));
+                    }
+                }
+                if !ports.forwarding.is_empty() || !ports.possible.is_empty() {
+                    autostate.push(ports);
+                }
+            }
+            return Some(
+                route
+                    .with_link_choices(first, additional, cause, replacement)
+                    .with_svi_carriers(autostate),
+            );
+        }
+        Some(Route::unknown_with(
+            route.kind,
+            rsim_core::ReasonCode::NotCollected,
+            cause,
+            route.spans,
+        ))
+    }
+}
 
 /// The reason of each port channel or bundle of `channel`, the port channel
 /// of each member port of the config, whose state `members` does not give:
@@ -820,7 +1330,7 @@ pub fn reason<'a>(unknown: &'a BTreeMap<String, String>, name: &str) -> Option<&
         .map(|(_, why)| why)
 }
 
-/// Only a definitely inactive member leaves the possible member map.
+/// Retain active, standby and unresolved members in the physical map.
 /// A missing or unreadable token cannot sever the physical connection.
 /// Gives a note for each removed member and for each member
 /// whose state the reader does not know. An answer that is not read keeps
@@ -847,10 +1357,9 @@ pub fn keep_bundled(
             ));
             false
         }
-        Some(Member {
-            bundled: Some(true),
-            ..
-        }) => true,
+        // Preserve the physical pairing for a later member failure.
+        // Selection and cost use only the occupied active slots.
+        Some(m) if m.bundled == Some(true) || m.standby() => true,
         Some(Member {
             bundled: None,
             status,
@@ -885,6 +1394,93 @@ mod tests {
     const BUNDLE: Rules = crate::iosxr::profile::BUNDLE;
 
     #[test]
+    fn conditional_floating_routes_remove_every_prior_loser_and_keep_duplicate_owners() {
+        use crate::scenario::{BaseVrf, DeviceScenario, Pass};
+        use rsim_core::Prefix;
+        use rsim_functions::{Route, RouteKind, RouteNextHop};
+        use rsim_routing::{Candidate, Platform};
+        let target: Prefix = "10.9.9.0/24".parse().unwrap();
+        let host: Prefix = "192.0.2.1/32".parse().unwrap();
+        let platform = Platform::Nxos;
+        let span = |name| SourceSpan::line(name, 1);
+        let candidates: Vec<_> = [(1, "Po1.5"), (10, "Po2.9"), (200, "Eth1")]
+            .into_iter()
+            .map(|(distance, name)| {
+                Candidate::new(
+                    target,
+                    distance,
+                    Route::new(
+                        RouteKind::Static,
+                        vec![RouteNextHop {
+                            interface: name.into(),
+                            gateway: None,
+                            next: name.into(),
+                        }],
+                        vec![span(name)],
+                    ),
+                )
+            })
+            .collect();
+        let (installed, _) = crate::guard::install_for_guard(
+            candidates.clone(),
+            Default::default(),
+            platform,
+            std::iter::empty(),
+        );
+        let base = BaseVrf {
+            computed: installed.clone(),
+            collected: installed.clone(),
+            rows: Vec::new(),
+            routes: BTreeMap::new(),
+            ospf: crate::ospf::routes::OspfRoutes::of(None, "default", platform),
+            recursive_seeded: BTreeSet::new(),
+            observed_rules: Default::default(),
+            backups: BTreeMap::new(),
+        };
+        let pass = Pass::Scenario(DeviceScenario {
+            base: std::sync::Arc::new(BTreeMap::from([("default".into(), base)])),
+            ..Default::default()
+        });
+        let mut selection = Selection::default();
+        for port in ["Po1", "Po2"] {
+            selection.conditional.insert(port.into());
+            selection
+                .uncertain
+                .insert(port.into(), format!("{port} survivor unread"));
+        }
+        let mut owners = [(host, "Po1.5", span("Po1")), (host, "Eth2", span("Eth2"))];
+        for _ in 0..2 {
+            let mut table = installed.clone();
+            table.insert(
+                host,
+                Route::new(RouteKind::Local, Vec::new(), vec![span("local")]),
+            );
+            let loss = selection.withdrawals(
+                &pass,
+                "default",
+                &candidates,
+                Default::default(),
+                platform,
+                &owners,
+            );
+            selection.apply(&mut table, &pass, &owners, &loss);
+            let active = table.get(&target).unwrap();
+            let w = active.withdrawal().unwrap();
+            assert_eq!(w.interface.as_str(), "Po1");
+            let choices: Vec<_> = w
+                .replacements()
+                .map(|(p, r)| (*p, r.next_hops()[0].interface.as_str()))
+                .collect();
+            assert_eq!(choices, [(target, "Po2.9"), (target, "Eth1")]);
+            assert!(table.has_source_prefix("Eth1"));
+            let owner = table.get(&host).unwrap();
+            assert_eq!(owner.kind, RouteKind::Local);
+            assert!(owner.unknown_reason().is_none() && !owner.may_withdraw());
+            owners.reverse();
+        }
+    }
+
+    #[test]
     fn a_member_of_a_port_channel_summary_is_bundled_with_the_flag_p_in_a_channel_that_is_up() {
         let text = "\
 Group Port-       Type     Protocol  Member Ports
@@ -910,7 +1506,7 @@ Group Port-       Type     Protocol  Member Ports
     }
 
     #[test]
-    fn a_member_of_show_bundle_is_bundled_when_active_in_a_bundle_that_is_up() {
+    fn the_router_reports_member_assignment_separately_from_aggregate_status() {
         let text = "\
 Bundle-Ether1
   Status:                                    Up
@@ -927,12 +1523,18 @@ Bundle-Ether2
         assert_eq!(m["Gi0/0/0/0"].bundled, Some(true));
         assert_eq!(m["Gi0/0/0/1"].bundled, Some(false));
         assert_eq!(m["Gi0/0/0/2"].bundled, None);
-        assert_eq!(m["Gi0/0/0/3"].bundled, Some(false));
+        assert_eq!(m["Gi0/0/0/3"].bundled, Some(true));
+        let (_, coverage) = observe(text, "r/bundle_members", &BUNDLE, &Names::default());
+        let channel = BTreeMap::from([("Gi0/0/0/3".into(), "Bundle-Ether2".into())]);
+        let selection = select(&channel, Some(&Ok(m.clone())), &coverage, |_| {
+            Port::default()
+        });
+        assert!(selection.down.contains("Bundle-Ether2"));
         assert_eq!(m["Gi0/0/0/3"].aggregate, "Bundle-Ether2");
     }
 
     #[test]
-    fn a_member_of_show_bundle_with_no_status_line_has_a_state_that_is_not_known() {
+    fn absent_aggregate_status_preserves_the_active_and_standby_assignments() {
         let text = "\
 Bundle-Ether1
   Port                  Device           State        Port ID         B/W, kbps
@@ -940,8 +1542,32 @@ Bundle-Ether1
   Gi0/0/0/1             Local            Standby      0x8000, 0x0002     1000000
 ";
         let m = read(text, &BUNDLE, &Names::default()).unwrap();
-        assert_eq!(m["Gi0/0/0/0"].bundled, None);
-        assert_eq!(m["Gi0/0/0/1"].bundled, None);
+        assert_eq!(m["Gi0/0/0/0"].bundled, Some(true));
+        assert_eq!(m["Gi0/0/0/1"].bundled, Some(false));
+        let (_, coverage) = observe(text, "r/bundle_members", &BUNDLE, &Names::default());
+        let channel = m
+            .iter()
+            .map(|(p, member)| (p.clone(), member.aggregate.clone()))
+            .collect();
+        let members = Ok(m);
+        for oper in [None, Some(true), Some(false), None] {
+            let selection = select(&channel, Some(&members), &coverage, |name| Port {
+                oper: if name == "Bundle-Ether1" {
+                    oper
+                } else {
+                    Some(true)
+                },
+                ..Port::default()
+            });
+            assert_eq!(
+                selection.uncertain.contains_key("Bundle-Ether1"),
+                oper.is_none()
+            );
+            assert_eq!(
+                selection.down.contains("Bundle-Ether1"),
+                oper == Some(false)
+            );
+        }
     }
 
     #[test]
@@ -1052,6 +1678,43 @@ Bundle-Ether1
     }
 
     #[test]
+    fn a_damaged_group_flag_cannot_erase_the_survivors_negotiated_state() {
+        let channel = BTreeMap::from([("Gi1".into(), "Po1".into()), ("Gi2".into(), "Po1".into())]);
+        for flags in ["RU", "RX", "RUD", "RU"] {
+            for (status, assignment) in [
+                ("P", Some(true)),
+                ("D", Some(false)),
+                ("x", None),
+                ("P", Some(true)),
+            ] {
+                for (survivor, cut) in [("Gi1", "Gi2"), ("Gi2", "Gi1")] {
+                    let text = format!("1 Po1({flags}) LACP {cut}(P) {survivor}({status})");
+                    let (members, coverage) =
+                        observe(&text, "switch/bundle_members", &SUMMARY, &Names::default());
+                    assert_eq!(members.as_ref().unwrap()[survivor].bundled, assignment);
+                    for loss in [false, true, false] {
+                        let selection = select(&channel, Some(&members), &coverage, |name| Port {
+                            shut: loss && name == cut,
+                            oper: Some(true),
+                            ..Port::default()
+                        });
+                        assert_eq!(
+                            selection.down.contains("Po1"),
+                            loss && assignment == Some(false),
+                            "{text}"
+                        );
+                        assert_eq!(
+                            selection.uncertain.contains_key("Po1"),
+                            loss && assignment.is_none(),
+                            "{text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_flag_or_repeated_row_is_not_a_second_active_member() {
         let channel = BTreeMap::from([("Gi1".into(), "Po1".into()), ("Gi2".into(), "Po1".into())]);
         for token in ["Gi2(x)", "Gi2(", "Gi2(P) Gi2(D)", "Gi2(D) Gi2(P)", ""] {
@@ -1076,6 +1739,144 @@ Bundle-Ether1
                 );
             }
         }
+    }
+
+    #[test]
+    fn surviving_slots_match_every_completion_of_three_cables() {
+        // Each cable can be inactive, active or hot standby. The fourth
+        // symbol denotes a row whose role could not be recovered.
+        let roles = |mut code: usize, radix: usize| {
+            [(); 3].map(|_| {
+                let role = code % radix;
+                code /= radix;
+                role
+            })
+        };
+        for observation in 0..4_usize.pow(3) {
+            let seen = roles(observation, 4);
+            for cuts in 0..8_usize {
+                let failed = |i: usize| cuts & (1usize << i) != 0;
+                let (mut live, mut lost) = (Count::default(), Count::default());
+                for (i, role) in seen.into_iter().enumerate() {
+                    let part = if failed(i) { &mut lost } else { &mut live };
+                    match role {
+                        1 => part.active += 1,
+                        2 => part.standby += 1,
+                        3 => part.unread += 1,
+                        _ => {}
+                    }
+                }
+                let legal: Vec<_> = (0..3_usize.pow(3))
+                    .filter_map(|combination| {
+                        let state = roles(combination, 3);
+                        if (0..3).any(|i| seen[i] != 3 && seen[i] != state[i]) {
+                            return None;
+                        }
+                        let n = |role: usize, cut: bool| {
+                            (0..3)
+                                .filter(|&i| state[i] == role && failed(i) == cut)
+                                .count()
+                        };
+                        let (active, vacancies) = (n(1, false), n(1, true));
+                        let spares = n(2, false);
+                        Some((
+                            active + vacancies,
+                            spares + n(2, true),
+                            active + vacancies.min(spares),
+                        ))
+                    })
+                    .collect();
+                for (active, standby) in [
+                    (None, None),
+                    (Some(1), None),
+                    (Some(1), Some(1)),
+                    (Some(2), Some(0)),
+                    (Some(0), Some(2)),
+                ] {
+                    let group = Group {
+                        active,
+                        standby,
+                        ..Group::default()
+                    };
+                    for (floor, maximum) in [(0, 3), (0, 1), (1, 2), (2, 3)] {
+                        let mut values: Vec<_> = legal
+                            .iter()
+                            .filter_map(|&(a, s, count)| {
+                                ((floor..=maximum).contains(&a)
+                                    && active.is_none_or(|n| n == a)
+                                    && standby.is_none_or(|n| n == s))
+                                .then_some(count)
+                            })
+                            .collect();
+                        values.sort_unstable();
+                        let expected = values.first().map(|&definite| Bounds {
+                            definite,
+                            possible: *values.last().unwrap(),
+                        });
+                        assert_eq!(
+                            survivors(&live, &lost, Some(&group), maximum, floor, None),
+                            expected,
+                            "{seen:?} cuts {cuts} {group:?} slots {floor}..={maximum}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_negotiated_spare_can_fill_a_lost_active_slot() {
+        let map = BTreeMap::from([("Gi1".into(), "Po1".into()), ("Gi2".into(), "Po1".into())]);
+        for (row, lacp, conflict, down) in [
+            ("Gi1(P) Gi2(H)", true, false, false),
+            ("Gi1(x) Gi2(H)", true, false, false),
+            ("Gi1(P) Gi2(H)", false, true, false),
+            ("Gi1(P) Gi2(P)", true, true, false),
+            ("Gi1(P) Gi2(s)", true, false, true),
+            ("Gi1(P) Gi2(H)", true, false, false),
+        ] {
+            let text = format!("1 Po1(RU) LACP {row}");
+            let (members, coverage) = observe(&text, "members", &SUMMARY, &Names::default());
+            let result = select(&map, Some(&members), &coverage, |name| Port {
+                shut: name == "Gi1",
+                oper: Some(true),
+                lacp: Some(lacp),
+                maximum: Some(1),
+                ..Port::default()
+            });
+            assert_eq!(result.uncertain.contains_key("Po1"), conflict, "{row}");
+            assert_eq!(result.down.contains("Po1"), down, "{row}");
+        }
+    }
+
+    #[test]
+    fn spare_selection_respects_priority_and_bounds_tied_or_unread_speeds() {
+        let mut rates = Rates::default();
+        rates.active.insert("a".into(), Some(100));
+        rates.active.insert("b".into(), Some(100));
+        rates.standby.insert("slow".into(), (Some(3), Some(10)));
+        rates.standby.insert("fast".into(), (Some(2), Some(100)));
+        let cut = |names: &[&str]| names.iter().map(|&p| p.to_string()).collect();
+        assert_eq!(rates.remaining(&cut(&["other"])), None);
+        assert_eq!(rates.remaining(&cut(&["fast"])), Some((200, Some(200))));
+        assert_eq!(rates.remaining(&cut(&["a"])), Some((200, Some(200))));
+        assert_eq!(
+            rates.remaining(&cut(&["a", "fast"])),
+            Some((110, Some(110)))
+        );
+        assert_eq!(rates.remaining(&cut(&["a", "b"])), Some((110, Some(110))));
+        rates.standby.insert("fast".into(), (Some(3), Some(100)));
+        assert_eq!(rates.remaining(&cut(&["a"])), Some((110, Some(200))));
+        rates.standby.insert("fast".into(), (Some(2), Some(100)));
+        rates.standby.insert("other".into(), (None, Some(50)));
+        assert_eq!(rates.remaining(&cut(&["a"])), Some((150, Some(200))));
+        rates.standby.remove("other");
+        rates.standby.insert("slow".into(), (None, None));
+        assert_eq!(rates.remaining(&cut(&["a"])), Some((100, None)));
+        assert_eq!(
+            rates.remaining(&cut(&["a", "slow"])),
+            Some((200, Some(200)))
+        );
     }
 
     #[test]

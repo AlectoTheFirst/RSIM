@@ -2793,9 +2793,9 @@ fn disjoint_host_evidence_cannot_change_tenant_coverage_or_the_packet() {
 // Preserve the MAC observation on the member. Attachment follows the
 // effective bundle and must not infer the forwarding state from STP alone.
 #[test]
-fn an_unread_bundle_or_peer_link_cannot_certify_a_local_type_two_route() {
+fn type_two_requires_a_working_local_attachment_and_excludes_the_peer_link() {
     use rsim_routing::bgp::RouteState;
-    for peer in [false, true] {
+    for (peer, observed) in [(false, true), (false, false), (true, true), (false, true)] {
         let mut inputs = attachment_inputs("FWD");
         let Input::Nxos {
             config, sections, ..
@@ -2820,6 +2820,17 @@ fn an_unread_bundle_or_peer_link_cannot_certify_a_local_type_two_route() {
             .unwrap()
             .replace("Eth1/5", "Po5")
             .into_bytes();
+        // Both forwarding on Po5 and its own line state prove operation
+        // independently of the member command. Remove both for the
+        // incomplete capture.
+        if !observed {
+            sections.remove("spanning_tree");
+            state["TABLE_interface"]["ROW_interface"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            sections.get_mut("interfaces").unwrap().0 = state.to_string().into_bytes();
+        }
         sections.insert(
             "bundle_members".into(),
             (
@@ -2845,13 +2856,18 @@ fn an_unread_bundle_or_peer_link_cannot_certify_a_local_type_two_route() {
                 .nlri();
             let r = b.result.as_deref().unwrap().as_ref().unwrap();
             let local = r.routes.route("leaf2", "default", &key).unwrap();
-            assert!(matches!(&*local, RouteState::Unknown(_)), "{local:?}");
             let remote = rsim_routing::bgp::remote_macs(r, &b.input.processes);
             let m = remote["leaf1"]
                 .iter()
                 .find(|m| m.mac == mac_bytes(HOST2))
                 .unwrap();
-            assert!(m.tunnel_end.is_err(), "{m:?}");
+            if observed {
+                assert!(matches!(&*local, RouteState::Selected(_)), "{local:?}");
+                assert_eq!(m.tunnel_end, Ok(ip("192.0.2.2")), "{m:?}");
+            } else {
+                assert!(matches!(&*local, RouteState::Unknown(_)), "{local:?}");
+                assert!(m.tunnel_end.is_err(), "{m:?}");
+            }
         }
     }
 }
@@ -3316,10 +3332,7 @@ fn type_two_with_a_missing_vlan_has_no_usable_mac_table() {
     unread_binding("mac_table", None);
 }
 
-#[test]
-fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
-    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
-    use rsim_test_support::delta::{same, same_path};
+fn transit_attachment_inputs() -> Vec<Input> {
     let mut inputs = attachment_inputs("FWD");
     let Input::Nxos {
         config, sections, ..
@@ -3377,6 +3390,14 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
         config:format!("hostname edge\nvlan 20\ninterface Ethernet1/5\n  switchport\n{trunk}  no shutdown\ninterface Ethernet1/6\n  switchport\n{trunk}  no shutdown\ninterface Ethernet1/7\n  switchport\n  switchport access vlan 20\n  no shutdown\n").into_bytes(),
         collected:Collected{macs:vec![mac_row("edge",20,HOST2,"Eth1/7",0),mac_row("edge",20,"00:00:5e:00:53:00","Eth1/5",1)],..Default::default()}
     });
+    inputs
+}
+
+#[test]
+fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    use rsim_test_support::delta::{same, same_path};
+    let inputs = transit_attachment_inputs();
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
@@ -3424,6 +3445,115 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
             answer
         });
         same_path(&answers[0], &answers[1]);
+    }
+}
+
+#[test]
+fn the_static_mac_survives_a_topology_change_but_still_requires_a_forwarding_port() {
+    use rsim_test_support::delta;
+    for (fixed, complete) in [(true, true), (false, true), (true, false)] {
+        let mut inputs = transit_attachment_inputs();
+        for input in &mut inputs[1..] {
+            let Input::Nxos {
+                name,
+                config,
+                sections,
+                collected,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            if fixed && name == "leaf2" {
+                let host = collected.macs.iter_mut().find(|m| m.mac == HOST2).unwrap();
+                host.kind = Some("STATIC".into());
+            }
+            if !complete {
+                continue;
+            }
+            // Leaf2 is the root. Edge sees the same cost on both links
+            // and prefers the lower sender port ID. Only the unused
+            // alternate fails. The fixed destination on Eth1/5 survives.
+            let (id, peer, root, first, second) = if name == "leaf2" {
+                (1, "edge", "This bridge is the root", "Desg FWD", "Desg FWD")
+            } else {
+                (
+                    2,
+                    "leaf2",
+                    "Cost        2\n             Port        177 (Ethernet1/5)",
+                    "Root FWD",
+                    "Altn BLK",
+                )
+            };
+            config.extend_from_slice(b"spanning-tree mode rapid-pvst\n");
+            let bytes = &mut sections.get_mut("lldp").unwrap().0;
+            let mut rows: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            rows["TABLE_nbor_detail"]["ROW_nbor_detail"].as_array_mut().unwrap().push(
+                serde_json::json!({"l_port_id":"Eth1/6","sys_name":peer,"port_id":"Ethernet1/6"})
+            );
+            *bytes = rows.to_string().into_bytes();
+            sections.get_mut("spanning_tree").unwrap().0 = format!(
+                "VLAN0020
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32788
+             Address     0000.5e00.5310
+             {root}
+  Bridge ID  Priority    32788  (priority 32768 sys-id-ext 20)
+             Address     0000.5e00.53{id}0
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Eth1/5              {first} 2         128.177    P2p
+Eth1/6              {second} 2         128.178    P2p
+"
+            )
+            .into_bytes();
+        }
+        let edit = if complete {
+            "link-down edge:Ethernet1/6"
+        } else {
+            "link-add leaf2:Ethernet1/6 edge:Ethernet1/6"
+        };
+        let loss = [Layer::parse(edit).unwrap()];
+        for layers in [&[][..], &loss[..], &[][..]] {
+            let e = delta::assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                layers,
+            )
+            .unwrap();
+            let changed = !layers.is_empty();
+            if changed && complete {
+                assert!(e.spanning_tree.calculated > 0, "{:?}", e.spanning_tree);
+                assert_eq!(e.spanning_tree.unresolved, 0, "{:?}", e.spanning_tree);
+            }
+            let gap = changed && (!fixed || !complete);
+            let cause = if fixed {
+                "port state not known"
+            } else {
+                "flushed"
+            };
+            check_binding(&e, gap.then_some((cause, &loss[0].span(1))));
+            let t = e.builder.build().unwrap();
+            let answer = run(&t);
+            let paths = show(&answer);
+            assert!(!paths.is_empty());
+            if gap {
+                assert!(
+                    paths.iter().all(|(k, _)| *k == VerdictKind::Unknown),
+                    "{paths:?}"
+                );
+                assert!(answer.replies.is_empty());
+            } else {
+                assert_eq!(paths.len(), 1, "{paths:?}");
+                assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+                assert!(
+                    has(&paths[0].1, "deliver to edge/vlan20/00:00:5e:00:53:12"),
+                    "{paths:?}"
+                );
+                assert_eq!(show(answer.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+            }
+        }
     }
 }
 

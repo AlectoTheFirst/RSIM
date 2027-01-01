@@ -9,7 +9,7 @@ use rsim_core::{
     SourceSpan, TriePrefixTable,
 };
 
-use crate::routing::{Route, RouteKind, RouteNextHop, RouteProtocol};
+use crate::routing::{Route, RouteKind, RouteNextHop, RouteProtocol, Withdrawal};
 
 /// The forwarding result of a route: its forwarding kind, its next hops in
 /// the fixed order of the alternatives, and for a route with no next hop
@@ -23,11 +23,24 @@ pub struct NextHopGroup {
     pub next_hops: Vec<RouteNextHop>,
     /// True if the forwarding group also has a discard alternative.
     pub discard: bool,
-    /// If this egress is unavailable there is no matching route.
-    pub may_withdraw: bool,
+    /// Selection of this group depends on an aggregate or SVI.
+    pub withdrawal: Option<Arc<Withdrawal>>,
     pub unknown: Option<(ReasonCode, String)>,
     /// The assumption of a selection of the next hops that is not collected.
     pub selection: Option<String>,
+}
+
+impl From<&Route> for NextHopGroup {
+    fn from(route: &Route) -> Self {
+        Self {
+            kind: route.kind.forwarding(),
+            next_hops: route.next_hops().to_vec(),
+            discard: route.has_discard(),
+            withdrawal: route.withdrawal.clone(),
+            unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
+            selection: route.selection().map(str::to_string),
+        }
+    }
 }
 
 const NONE: u32 = u32::MAX;
@@ -273,14 +286,7 @@ impl Fib {
     pub fn insert(&mut self, prefix: Prefix, route: Route) {
         self.summary = OnceLock::new();
         self.guard_index = OnceLock::new();
-        let group = self.intern_group(NextHopGroup {
-            kind: route.kind.forwarding(),
-            next_hops: route.next_hops().to_vec(),
-            discard: route.has_discard(),
-            may_withdraw: route.may_withdraw(),
-            unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
-            selection: route.selection().map(str::to_string),
-        });
+        let group = self.intern_group(NextHopGroup::from(&route));
         let protocol = route.kind.protocol();
         let mut spans = route.spans.into_iter().peekable();
         let span = match spans.next_if(|s| s.first_line == s.last_line) {
@@ -464,6 +470,15 @@ impl Fib {
                 .values()
                 .flatten()
                 .any(|s| s.file.starts_with(prefix))
+            || self.replacement_spans().any(|s| s.file.starts_with(prefix))
+    }
+
+    fn replacement_spans(&self) -> impl Iterator<Item = &SourceSpan> {
+        self.entries
+            .iter()
+            .filter_map(|e| self.groups[e.group as usize].withdrawal.as_deref())
+            .flat_map(Withdrawal::replacements)
+            .flat_map(|(_, r)| &r.spans)
     }
 
     /// Calls `f` with the provenance of each route.
@@ -476,6 +491,7 @@ impl Fib {
         for s in self.extra_spans.values().flatten() {
             f(s);
         }
+        self.replacement_spans().for_each(f);
     }
 
     fn first_span(&self, s: Span) -> SourceSpan {
@@ -527,13 +543,11 @@ impl Fib {
         match &g.unknown {
             Some((code, why)) => Route::unknown_with(kind, *code, why.clone(), self.spans_of(id)),
             None => {
-                let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id))
+                let mut r = Route::new(kind, g.next_hops.clone(), self.spans_of(id))
                     .with_discard(g.discard);
-                match &g.selection {
-                    Some(why) if g.may_withdraw => r.with_withdrawal(why.clone()),
-                    Some(why) => r.with_selection(why.clone()),
-                    None => r,
-                }
+                r.selection = g.selection.clone();
+                r.withdrawal = g.withdrawal.clone();
+                r
             }
         }
     }
@@ -613,7 +627,10 @@ impl Fib {
             + self
                 .groups
                 .iter()
-                .map(|g| g.next_hops.capacity() * std::mem::size_of::<RouteNextHop>())
+                .map(|g| {
+                    g.next_hops.capacity() * std::mem::size_of::<RouteNextHop>()
+                        + g.withdrawal.as_ref().map_or(0, |w| w.retained_bytes())
+                })
                 .sum::<usize>()
             + self.files.capacity() * std::mem::size_of::<Arc<str>>()
             + self
@@ -1013,8 +1030,42 @@ mod tests {
             table.shrink_to_fit();
             assert_eq!(table.get(&p).as_ref(), Some(r));
             let (_, g) = table.lookup(p.addr()).unwrap();
-            assert_eq!(g.may_withdraw, *r == conditional);
+            assert_eq!(g.withdrawal.is_some(), *r == conditional);
             assert_eq!(g.discard, *r == discard);
+        }
+    }
+
+    #[test]
+    fn a_conditional_group_retains_the_backup_and_its_own_evidence() {
+        let p: Prefix = "198.51.100.0/24".parse().unwrap();
+        let ordinary: Prefix = "203.0.113.0/24".parse().unwrap();
+        let mut table = Fib::new();
+        let mut learned = route("Ethernet1/7");
+        learned.kind = RouteKind::Learned(RouteProtocol::Ospf);
+        table.insert(ordinary, learned.clone());
+        for port in ["Ethernet1/8", "Ethernet1/9", "Ethernet1/8"] {
+            let mut backup = route(port);
+            backup.spans = vec![SourceSpan::line(port, 3)];
+            let r = route("Po3.10").with_link_choice(
+                InterfaceId::new("Po3"),
+                "unread membership",
+                Some((p, backup)),
+            );
+            table.insert(p, r.clone());
+            table.shrink_to_fit();
+            assert_eq!(table.get(&ordinary), Some(learned.clone()));
+            assert_eq!(table.get(&p), Some(r));
+            let (_, group) = table.lookup(p.addr()).unwrap();
+            assert_eq!(group.next_hops.len(), 1);
+            assert_eq!(group.next_hops[0].interface.as_str(), "Po3.10");
+            let w = group.withdrawal.as_ref().unwrap();
+            assert_eq!(w.interface.as_str(), "Po3");
+            assert!(w.description().contains(port));
+            assert!(table.has_source_prefix(port));
+            let mut evidence = Vec::new();
+            table.each_span(&mut |s| evidence.push(s.clone()));
+            assert_eq!(evidence.iter().filter(|s| s.first_line == 3).count(), 1);
+            assert!(evidence.contains(&SourceSpan::line(port, 3)));
         }
     }
 

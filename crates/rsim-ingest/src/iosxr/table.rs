@@ -90,6 +90,20 @@ const ENTRIES: &[Entry] = &[
     // The snapshot supplies operational state. A member loss requires
     // checking the thresholds again against the remaining capacity.
     e(
+        "interface */bundle maximum-active links *",
+        Handled,
+        Subtree,
+    ),
+    e(
+        "interface */bundle maximum-active links * hot-standby",
+        Handled,
+        Subtree,
+    ),
+    // Port priority determines the selected member. The snapshot reports
+    // this selection and the operational port identifiers.
+    e("interface */bundle port-priority *", Irrelevant, Subtree),
+    e("interface */lacp fast-switchover", Irrelevant, Subtree),
+    e(
         "interface */bundle minimum-active links *",
         Handled,
         Subtree,
