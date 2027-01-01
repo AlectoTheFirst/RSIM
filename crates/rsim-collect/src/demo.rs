@@ -18,17 +18,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use rsim_store::{SectionStatus, Store};
+use rsim_store::{Hash, Keys, SectionStatus, Store};
 
-use crate::fake::FakeTransport;
 use crate::iosxe::IosxeSource;
 use crate::iosxr::IosxrSource;
 use crate::nxos::NxosSource;
 use crate::{
-    CaptureBgp, Clock, Collector, CycleReport, DEFAULT_INTERVAL, Device, Limits, Schedule,
-    TransportError, Vendor,
+    BoxFuture, CaptureBgp, Clock, Collector, CycleReport, DEFAULT_INTERVAL, Device, Limits,
+    Schedule, Ssh, TransportError, Vendor,
 };
 
 /// The time of the first cycle: 2026-11-02 08:00:00 UTC, in milliseconds
@@ -118,9 +116,44 @@ fn cycles(folder: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Adds the files of the device folders of a cycle to `files`, by device
-/// and file name.
-fn overlay(cycle: &Path, files: &mut BTreeMap<(String, String), Vec<u8>>) -> Result<(), String> {
+// Keep short replies in the index. Large routing tables otherwise remain
+// resident for the entire replay, even while another device is collected.
+const INLINE_BYTES: usize = 64 * 1024;
+
+enum Reply {
+    Inline(Vec<u8>),
+    File(PathBuf, Hash),
+}
+
+impl Reply {
+    fn index(path: PathBuf, keys: &Keys) -> Result<Self, String> {
+        let bytes = read(&path)?;
+        if bytes.len() <= INLINE_BYTES {
+            Ok(Self::Inline(bytes))
+        } else {
+            Ok(Self::File(path, keys.hash(&bytes)))
+        }
+    }
+
+    fn bytes(&self, keys: &Keys) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.clone()),
+            Self::File(path, hash) => {
+                let bytes = read(path)?;
+                if keys.hash(&bytes) != *hash {
+                    return Err(format!("{} changed during replay", path.display()));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+type Files = BTreeMap<(String, String), Arc<Reply>>;
+
+/// File names only resolve through the directory entries of the current
+/// and preceding cycles. A command cannot select an arbitrary path.
+fn overlay(cycle: &Path, files: &mut Files, keys: &Keys) -> Result<(), String> {
     let entries = std::fs::read_dir(cycle).map_err(|e| format!("{}: {e}", cycle.display()))?;
     for d in entries {
         let d = d.map_err(|e| format!("{}: {e}", cycle.display()))?;
@@ -133,23 +166,52 @@ fn overlay(cycle: &Path, files: &mut BTreeMap<(String, String), Vec<u8>>) -> Res
         for f in inner {
             let f = f.map_err(|e| format!("{}: {e}", d.path().display()))?;
             let name = f.file_name().to_string_lossy().into_owned();
-            files.insert((device.clone(), name), read(&f.path())?);
+            files.insert(
+                (device.clone(), name),
+                Arc::new(Reply::index(f.path(), keys)?),
+            );
         }
     }
     Ok(())
 }
 
-/// Sets the replies of a device from its files.
-fn load(
-    fake: &FakeTransport,
-    device: &str,
-    files: &BTreeMap<(String, String), Vec<u8>>,
-) -> Result<(), String> {
+/// A cycle owns its command index. The file overlay may advance only
+/// after the collector has finished using these replies.
+struct Replay {
+    keys: Arc<Keys>,
+    devices: BTreeMap<String, BTreeMap<String, Arc<Reply>>>,
+}
+
+impl Ssh for Replay {
+    fn run<'a>(
+        &'a self,
+        device: &'a Device,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        Box::pin(async move {
+            let Some(reply) = self.devices.get(&device.id).and_then(|d| d.get(command)) else {
+                return Err(TransportError::NotFound("no reply is recorded".into()));
+            };
+            if let Reply::Inline(bytes) = reply.as_ref() {
+                return Ok(bytes.clone());
+            }
+            let keys = self.keys.clone();
+            let reply = reply.clone();
+            tokio::task::spawn_blocking(move || reply.bytes(&keys))
+                .await
+                .map_err(|e| TransportError::Command(e.to_string()))?
+                .map_err(TransportError::Command)
+        })
+    }
+}
+
+fn load(device: &str, files: &Files, keys: &Keys) -> Result<BTreeMap<String, Arc<Reply>>, String> {
     let commands = files
         .get(&(device.to_string(), COMMANDS.to_string()))
         .ok_or_else(|| format!("{device}: no {COMMANDS}"))?;
-    let text = String::from_utf8_lossy(commands);
-    fake.clear(device);
+    let commands = commands.bytes(keys)?;
+    let text = String::from_utf8_lossy(&commands);
+    let mut replies = BTreeMap::new();
     for line in text.lines().filter(|l| !l.is_empty()) {
         let (file, command) = line
             .split_once('\t')
@@ -157,9 +219,9 @@ fn load(
         let bytes = files
             .get(&(device.to_string(), file.to_string()))
             .ok_or_else(|| format!("{device}: no file {file}"))?;
-        fake.reply(device, command, Ok(bytes.clone()));
+        replies.insert(command.to_string(), bytes.clone());
     }
-    Ok(())
+    Ok(replies)
 }
 
 /// Writes the cycles of a demo folder into a store that has no snapshot.
@@ -174,8 +236,7 @@ pub async fn seed(store: Store, folder: &Path) -> Result<Vec<CycleReport>, Strin
     }
     let devices = devices(folder)?;
     let cycles = cycles(folder)?;
-    let fake = Arc::new(FakeTransport::new(Duration::ZERO));
-    fake.reply_else(TransportError::NotFound("no reply is recorded".into()));
+    let keys = Arc::new(store.keys().clone());
     let clock = Arc::new(SetClock::default());
     let mut collector = Collector::new(
         store,
@@ -187,17 +248,22 @@ pub async fn seed(store: Store, folder: &Path) -> Result<Vec<CycleReport>, Strin
         Limits::default(),
         clock.clone(),
     )
-    .map_err(|e| e.to_string())?
-    .with_source(Arc::new(NxosSource::new(fake.clone())))
-    .with_source(Arc::new(IosxeSource::new(fake.clone())))
-    .with_source(Arc::new(IosxrSource::new(fake.clone())));
+    .map_err(|e| e.to_string())?;
     let mut files = BTreeMap::new();
     let mut reports = Vec::new();
     for (i, cycle) in cycles.iter().enumerate() {
-        overlay(cycle, &mut files)?;
-        for d in &devices {
-            load(&fake, &d.id, &files)?;
-        }
+        overlay(cycle, &mut files, &keys)?;
+        let replay = Arc::new(Replay {
+            keys: keys.clone(),
+            devices: devices
+                .iter()
+                .map(|d| Ok((d.id.clone(), load(&d.id, &files, &keys)?)))
+                .collect::<Result<_, String>>()?,
+        });
+        collector = collector
+            .with_source(Arc::new(NxosSource::new(replay.clone())))
+            .with_source(Arc::new(IosxeSource::new(replay.clone())))
+            .with_source(Arc::new(IosxrSource::new(replay)));
         let step = u64::try_from(i).unwrap_or(u64::MAX);
         clock.0.store(START_MS + step * CYCLE_MS, Ordering::SeqCst);
         let r = collector.run_cycle().await.map_err(|e| e.to_string())?;
@@ -226,4 +292,75 @@ pub async fn seed(store: Store, folder: &Path) -> Result<Vec<CycleReport>, Strin
         reports.push(r);
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn recorded_replies_are_shared_and_pinned_to_the_cycle_that_supplied_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(DEVICES), "r1 iosxe 192.0.2.1\n").unwrap();
+        let device = devices(root).unwrap().remove(0);
+        let keys = Arc::new(Keys::new([1; 32], [2; 32]));
+        let first = root.join(cycle_dir(1));
+        let next = root.join(cycle_dir(2));
+        for cycle in [&first, &next] {
+            fs::create_dir_all(cycle.join("r1")).unwrap();
+        }
+        let path = first.join("r1/routes");
+        let body = vec![b'1'; INLINE_BYTES + 1];
+        fs::write(&path, &body).unwrap();
+        fs::write(first.join("r1/ports"), "active").unwrap();
+        fs::write(
+            first.join("r1").join(COMMANDS),
+            "routes\tshow ip route\nroutes\tshow ip route vrf default\nports\tshow interfaces\n",
+        )
+        .unwrap();
+        let mut files = Files::new();
+        let run = |files: &Files| Replay {
+            keys: keys.clone(),
+            devices: BTreeMap::from([(device.id.clone(), load(&device.id, files, &keys).unwrap())]),
+        };
+        overlay(&first, &mut files, &keys).unwrap();
+        let base = run(&files);
+        let routes = &base.devices["r1"]["show ip route"];
+        assert!(matches!(routes.as_ref(), Reply::File(..)));
+        assert!(Arc::ptr_eq(
+            routes,
+            &base.devices["r1"]["show ip route vrf default"]
+        ));
+        assert!(Arc::ptr_eq(
+            &base.devices["r1"]["show interfaces"],
+            &files[&("r1".into(), "ports".into())]
+        ));
+        assert_eq!(base.run(&device, "show ip route").await.unwrap(), body);
+        assert!(matches!(
+            base.run(&device, "no command").await,
+            Err(TransportError::NotFound(_))
+        ));
+        // Replacing a recorded file behind the index cannot supply a new
+        // answer to an old command, even when the length is unchanged.
+        fs::write(&path, vec![b'2'; body.len()]).unwrap();
+        assert!(matches!(
+            base.run(&device, "show ip route").await,
+            Err(TransportError::Command(_))
+        ));
+        fs::write(&path, &body).unwrap();
+        fs::write(next.join("r1/routes"), "no routes").unwrap();
+        overlay(&next, &mut files, &keys).unwrap();
+        let later = run(&files);
+        assert_eq!(
+            later.run(&device, "show ip route").await.unwrap(),
+            b"no routes"
+        );
+        assert_eq!(
+            later.run(&device, "show interfaces").await.unwrap(),
+            b"active"
+        );
+        assert_eq!(base.run(&device, "show ip route").await.unwrap(), body);
+    }
 }
