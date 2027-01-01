@@ -6,6 +6,7 @@ import { ApiProblem, traceComparison, stepUrl } from "../api/client";
 import type { Answer, PathAnswer, SetAnswer, SourceText, Span } from "../api/types";
 import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
+import { Icon } from "../page/Icon";
 import { Panel } from "../page/Panel";
 import { traceSites } from "./sites";
 import { LEVELS, QueryBar } from "../page/Parts";
@@ -94,6 +95,19 @@ function saveRecent(list: RecentQuery[]): void {
   } catch {
     // Session storage is unavailable.
   }
+}
+
+function recentOutcomeText(text: string): string {
+  return text.replaceAll("_", " ");
+}
+
+function recentOutcomeTone(text: string): PillTone {
+  const lower = text.toLowerCase();
+  if (lower.includes("drop") || lower.includes("denied")) return "drop";
+  if (lower.includes("unknown")) return "unknown";
+  if (lower.includes("exit")) return "exit";
+  if (lower.includes("deliver")) return "deliver";
+  return "muted";
 }
 
 function formatRecent(f: Fields): { src: string; dst: string; proto: string } {
@@ -332,7 +346,7 @@ export function TraceView(props: {
   timing: string | null;
   /** The row height of the preferences, in px. */
   row: number;
-  onRun: () => void;
+  onRun: (fields?: Fields) => void;
   /** Opens the Topology view with the paths of the answer. */
   onTopology?: (qid: string, branch: number) => void;
   copy: (text: string, what: string) => void;
@@ -368,6 +382,7 @@ export function TraceView(props: {
   }>({ key: "", out: null, err: null, busy: false });
   const firstInput = useRef<HTMLInputElement | null>(null);
   const autoOpen = useRef(false);
+  const scrollSelected = useRef(false);
   const returnFocus = useRef<HTMLElement | null>(null);
 
   const out = result?.out ?? null;
@@ -488,7 +503,7 @@ export function TraceView(props: {
   const current: StepRow | null = at >= 0 ? rows[at]! : null;
 
   /** Selects the deciding step of a path and opens its panel. */
-  function openStep(s: DecidingStep) {
+  function openStep(s: DecidingStep, scroll = true) {
     if (!shown) return;
     setDetail(null);
 
@@ -502,6 +517,7 @@ export function TraceView(props: {
     }
     const key = rowKeyOfStep(ladder(shown, level, s.path, setMode).rows, s.path, s.step.index);
     if (!key) return;
+    scrollSelected.current = scroll;
     setSelected(key);
     setOpen(true);
   }
@@ -525,6 +541,7 @@ export function TraceView(props: {
     if (b.first_step !== null && b.first_step !== undefined) {
       const key = rowKeyOfStep(ladder(targetAnswer, level, ref, false).rows, ref, b.first_step);
       if (key) {
+        scrollSelected.current = true;
         setSelected(key);
         setOpen(true);
         return;
@@ -533,16 +550,20 @@ export function TraceView(props: {
     resetRow();
   }
 
-  // A path query opens its deciding step. A set query starts at the top of the selected path.
+  // A path query opens its deciding step without scrolling the outcome card off screen.
+  // A set query starts at the top of the selected path.
   useEffect(() => {
     if (!autoOpen.current || !shown) return;
     autoOpen.current = false;
     const s = autoStep(shown);
-    if (s) openStep(s);
+    if (s) openStep(s, false);
   }, [shown]);
 
   useEffect(() => {
-    if (selected) document.getElementById(rowId(selected))?.scrollIntoView({ block: "nearest" });
+    if (selected && scrollSelected.current) {
+      scrollSelected.current = false;
+      document.getElementById(rowId(selected))?.scrollIntoView({ block: "nearest" });
+    }
   }, [selected]);
 
   function resetRow() {
@@ -618,6 +639,7 @@ export function TraceView(props: {
         case "k":
           if (rows.length) {
             const next = e.key === "j" ? Math.min(rows.length - 1, at + 1) : Math.max(0, at - 1);
+            scrollSelected.current = true;
             setSelected(rows[next]!.key);
           }
           break;
@@ -663,8 +685,8 @@ export function TraceView(props: {
         key={JSON.stringify([result?.twin, result?.qid, result?.down])}
         row={current}
         actions={{ copyExplain, copyUrl, sourceLines: props.sourceLines }}
-        onPrevious={at > 0 ? () => setSelected(rows[at - 1]!.key) : null}
-        onNext={at < rows.length - 1 ? () => setSelected(rows[at + 1]!.key) : null}
+        onPrevious={at > 0 ? () => { scrollSelected.current = true; setSelected(rows[at - 1]!.key); } : null}
+        onNext={at < rows.length - 1 ? () => { scrollSelected.current = true; setSelected(rows[at + 1]!.key); } : null}
         onClose={() => setOpen(false)}
         returnFocus={returnFocus}
       />
@@ -782,6 +804,14 @@ export function TraceView(props: {
       ) : null}
       {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
       <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
+      {result ? (
+        <button type="button" onClick={copyCommand}>
+          <span class="with-icon">
+            <Icon name="copy" size={SIZE.iconSmall} />
+            Copy command
+          </span>
+        </button>
+      ) : null}
       {result && props.onTopology && fwd ? (
         <button type="button" onClick={() => props.onTopology!(result.qid, fwd.branch)}>
           {setMode ? `Show path ${fwd.branch + 1} in topology` : "Show in topology"}
@@ -831,6 +861,7 @@ export function TraceView(props: {
           found={answer && !props.busy ? ingressHint(answer, answer.branches.find((b) => b.index === fwd?.branch) ?? null) : null}
           askIngress={askIngress}
           row={props.row}
+          busy={props.busy}
           onFields={props.onFields}
           onRun={props.onRun}
           firstInput={firstInput}
@@ -851,7 +882,7 @@ export function TraceView(props: {
           </div>
           {warnings}
           {partsShown.length ? (
-            <PartList answer={activeAnswer} parts={partsShown} selected={partSel} onSelect={selectPart} row={props.row} />
+            <PartList answer={activeAnswer} parts={partsShown} selected={partSel} onSelect={selectPart} row={props.row} expanded={!model?.rows.length} />
           ) : headline}
         </Card>
       ) : props.busy || props.problem || answer ? (
@@ -896,7 +927,24 @@ export function TraceView(props: {
           {strip && pathDevices.length > 1 && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
         </Card>
       ) : recent.length > 0 ? (
-        <Card title="Recent queries" flush>
+        <Card
+          title="Recent queries"
+          head={
+            <span class="page-actions">
+              <button
+                type="button"
+                class="ghost"
+                onClick={() => {
+                  setRecent([]);
+                  saveRecent([]);
+                }}
+              >
+                Clear
+              </button>
+            </span>
+          }
+          flush
+        >
           <div class="recent-list">
             {recent.map((r) => {
               const { src, dst, proto } = formatRecent(r.fields);
@@ -914,7 +962,11 @@ export function TraceView(props: {
                   <span class="t-label">to</span>
                   <span class="t-value">{dst}</span>
                   {proto ? <span class="t-label">{proto}</span> : null}
-                  {r.outcome ? <span class="t-label">{r.outcome}</span> : null}
+                  {r.outcome ? (
+                    <span class="recent-outcome">
+                      <Pill tone={recentOutcomeTone(r.outcome)}>{recentOutcomeText(r.outcome)}</Pill>
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
@@ -1025,7 +1077,17 @@ export function TraceView(props: {
                 </thead>
                 <tbody>
                   {visibleCollapsedDiff.map((row, i) => (
-                    <tr key={i} onClick={() => selectDiffBranch(row.raw, row.branchIndex)}>
+                    <tr
+                      key={i}
+                      tabIndex={row.change === "removed" ? undefined : 0}
+                      onClick={() => selectDiffBranch(row.raw, row.branchIndex)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          selectDiffBranch(row.raw, row.branchIndex);
+                        }
+                      }}
+                    >
                       <td>
                         <Pill tone={diffChangeTone(row.change)}>{row.change}</Pill>
                       </td>
@@ -1073,7 +1135,17 @@ export function TraceView(props: {
                           : `step ${b.first_step}`
                         : "none";
                     return (
-                      <tr key={i} onClick={() => selectDiffBranch(b)}>
+                      <tr
+                        key={i}
+                        tabIndex={b.change === "removed" ? undefined : 0}
+                        onClick={() => selectDiffBranch(b)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            selectDiffBranch(b);
+                          }
+                        }}
+                      >
                         <td>
                           <Pill tone={diffChangeTone(b.change)}>{b.change}</Pill>
                         </td>

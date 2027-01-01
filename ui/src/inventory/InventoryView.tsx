@@ -582,7 +582,11 @@ export function InventoryView(props: {
           <span title={loadProblem.detail}>{loadProblem.title}</span>
         </Empty>
       </Card>
-    ) : null;
+    ) : (
+      <Card>
+        <Empty>Loading inventory</Empty>
+      </Card>
+    );
   }
 
   const open = (o: Opened) => {

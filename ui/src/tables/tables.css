@@ -228,7 +228,7 @@ button.table-name[aria-current="page"] {
 }
 
 .thead-cell button.head {
-  height: var(--chip-button);
+  height: var(--target-min);
   padding: 0;
   border: 0;
   background: transparent;
@@ -287,6 +287,23 @@ button.table-name[aria-current="page"] {
   align-items: start;
 }
 
+.row-fact-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--button-gap);
+  min-width: 0;
+}
+
+.row-fact-value > .row-copy {
+  opacity: 0;
+  flex: none;
+}
+
+.row-fact-value:hover > .row-copy,
+.row-fact-value:focus-within > .row-copy {
+  opacity: 1;
+}
+
 .row-unknown {
   display: flex;
   flex-wrap: wrap;
@@ -306,7 +323,10 @@ button.table-name[aria-current="page"] {
 }
 
 button.span-button {
+  display: inline-flex;
+  align-items: center;
   height: auto;
+  min-height: var(--target-min);
   padding: 0;
   border: 0;
   background: transparent;

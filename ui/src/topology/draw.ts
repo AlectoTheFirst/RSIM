@@ -4,11 +4,12 @@
 // panel, the requests of the Device field and of Export, and the keys and
 // the wheel of the map.
 import { SIZE, TYPE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, type Pair, adjacencyState, downWords, natural, pairState, sessionState, speedText } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, adjacencyState, downWords, groupId, natural, pairState, sessionState, speedText, speedsOf } from "./graph";
 import type { Line, LineEnd, MapLayout } from "./layout";
 import { linksOf } from "./select";
 import type { Scope } from "./scope";
 import { type MapView, ZOOM_STEP, fitView, showsText } from "./view";
+import type { TopologyOverlay } from "../whatif/model";
 
 /** The places after which a long name wraps: after `/`, `-`, `.`, `_` or `:`. */
 const BREAK = /[/\-._:]/;
@@ -369,17 +370,246 @@ export function pathData(pts: readonly number[]): string {
 
 /** The fact names of the panel by the column of the table `devices`. */
 export const FACT_LABELS: Record<string, string> = {
-  vendor: "vendor",
-  platform: "platform",
+  vendor: "Vendor",
+  platform: "Platform",
   os_version: "OS version",
-  serial: "serial",
-  management_address: "address",
-  collected_at: "manifest time",
-  store_device: "store device",
+  serial: "Serial",
+  management_address: "Address",
+  collected_at: "Collected",
+  store_device: "Store device",
 };
 
 /** The smallest zoom at which a card shows its text. */
 export const TEXT_ZOOM = SIZE.mapTextMin / TYPE.value.size;
+
+/** The progressive level-of-detail tier for a zoom factor. */
+export type MapLod = "overview" | "mid" | "detail";
+
+/** The smallest zoom at which mid-level single-line device names render. */
+export const MID_ZOOM = 0.42;
+
+export function mapLod(zoom: number): MapLod {
+  if (showsText(zoom)) return "detail";
+  if (zoom >= MID_ZOOM) return "mid";
+  return "overview";
+}
+
+/** Display label for a tier band in the screen-space rail. */
+export function tierDisplayName(label: string): string {
+  switch (label) {
+    case "wan":
+      return "External";
+    case "edge":
+      return "Edge";
+    case "core":
+      return "Core";
+    case "access":
+      return "Access";
+    case "endpoints":
+      return "Endpoints";
+    default:
+      return label ? label[0]!.toUpperCase() + label.slice(1) : "";
+  }
+}
+
+/** Role glyph kind for a card, derived strictly from topology node attributes. */
+export type CardRole = "external" | "edge" | "router" | "switch" | "host" | "network" | "endpoint" | "endpoints";
+
+export function cardRole(node: MapNode, hosts?: ReadonlySet<string>): CardRole {
+  if (node.kind === "outside" || node.kind === "peer") return "external";
+  if (node.kind === "network") return "network";
+  if (node.kind === "endpoint") return "endpoint";
+  if (node.kind === "endpoints") return "endpoints";
+  if (node.device !== null && hosts?.has(node.device)) return "host";
+  if (node.edge) return "edge";
+  if (node.router) return "router";
+  return "switch";
+}
+
+/** Compact link speed text for card subtitles (`10G`, `1G`, `2.5G`, `100M`). */
+export function compactSpeed(mbps: number): string {
+  if (mbps >= 1000) {
+    const g = mbps / 1000;
+    return `${Number.isInteger(g) ? g : g.toFixed(1)}G`;
+  }
+  return `${mbps}M`;
+}
+
+/** Truncated single-line label for mid-zoom cards. */
+export function cardMidLabel(node: MapNode, maxChars: number): string {
+  const raw = node.kind === "endpoints" ? `${node.count ?? 0} ep` : node.label;
+  if (raw.length <= maxChars) return raw;
+  return maxChars <= 1 ? raw.slice(0, 1) : `${raw.slice(0, maxChars - 1)}…`;
+}
+
+/** Collected network state mark for a card (no collection health or telemetry). */
+export type CardNetworkState = "up" | "down" | "unknown" | "warn" | "tunnel" | null;
+
+export interface CardNetworkSummary {
+  subtitle: string | null;
+  state: CardNetworkState;
+  peekFacts: string[];
+}
+
+function hasLinkMismatch(p: Pair): boolean {
+  if (p.claim !== null && p.claim !== "pass" && p.claim !== "ok" && p.claim !== "unknown") return true;
+  for (const l of p.links) {
+    if (l.a.speedMbps !== null && l.b.speedMbps !== null && l.a.speedMbps !== l.b.speedMbps) return true;
+    if (l.a.fullDuplex !== null && l.b.fullDuplex !== null && l.a.fullDuplex !== l.b.fullDuplex) return true;
+  }
+  return false;
+}
+
+/**
+ * Collected network summary for a card on the active layer: subtitle for detail
+ * zoom, state mark strictly from collected network state (links, speeds,
+ * speed/duplex claims, BGP/OSPF sessions, tunnels, What-If), and quick-peek facts.
+ */
+export function cardNetworkSummary(
+  graph: MapGraph,
+  id: string,
+  layer: Layer,
+  vendor: string | null,
+  whatIf?: TopologyOverlay | null,
+): CardNetworkSummary {
+  const node = graph.node.get(id);
+  if (!node) return { subtitle: vendor, state: null, peekFacts: [] };
+  if (node.kind === "endpoints") {
+    const n = node.count ?? 0;
+    return { subtitle: null, state: null, peekFacts: [`${n} ${n === 1 ? "endpoint" : "endpoints"} on ${node.device ?? "device"}`] };
+  }
+  if (node.kind === "endpoint") {
+    return { subtitle: null, state: null, peekFacts: node.device ? [`Attached to ${node.device}`] : [] };
+  }
+
+  const peekFacts: string[] = [];
+  const devName = node.kind === "device" ? node.device : null;
+  const downDevice = devName !== null && Boolean(whatIf?.downDevices.has(devName));
+  const editedDevice = devName !== null && Boolean(whatIf?.editedDevices.has(devName));
+
+  // Count physical links and speeds (excluding synthetic endpoint group attachments).
+  let physLinks = 0;
+  let physMismatch = false;
+  const speeds = new Set<number>();
+  for (const key of graph.pairsOf.get(id) ?? []) {
+    const p = graph.pair.get(key);
+    if (!p || p.layer !== "physical") continue;
+    const far = p.a === id ? p.b : p.a;
+    const farNode = graph.node.get(far);
+    if (farNode?.kind === "endpoints" || farNode?.kind === "endpoint") continue;
+    physLinks += Math.max(1, p.links.length);
+    for (const s of speedsOf(p)) speeds.add(s);
+    if (hasLinkMismatch(p)) physMismatch = true;
+  }
+  const maxSpeed = speeds.size > 0 ? Math.max(...speeds) : null;
+  const endpointsNode = devName !== null ? graph.node.get(groupId(devName)) : undefined;
+  const endpointCount = endpointsNode?.count ?? 0;
+
+  if (layer === "underlay") {
+    let bgpUp = 0;
+    let bgpDown = 0;
+    let bgpUnk = 0;
+    let ospfUp = 0;
+    let ospfDown = 0;
+    let ospfUnk = 0;
+    for (const key of graph.pairsOf.get(id) ?? []) {
+      const p = graph.pair.get(key);
+      if (!p || p.layer !== "underlay") continue;
+      for (const s of p.sessions) {
+        const st = sessionState(s);
+        if (st === "up") bgpUp++;
+        else if (st === "down") bgpDown++;
+        else bgpUnk++;
+      }
+      for (const j of p.adjacencies) {
+        const st = adjacencyState(j);
+        if (st === "up") ospfUp++;
+        else if (st === "down") ospfDown++;
+        else ospfUnk++;
+      }
+    }
+    const bgpTotal = bgpUp + bgpDown + bgpUnk;
+    const ospfTotal = ospfUp + ospfDown + ospfUnk;
+    const total = bgpTotal + ospfTotal;
+    let state: CardNetworkState = null;
+    if (downDevice || bgpDown + ospfDown > 0) state = "down";
+    else if (editedDevice) state = "warn";
+    else if (bgpUnk + ospfUnk > 0) state = "unknown";
+    else if (total > 0) state = "up";
+
+    if (bgpTotal > 0) {
+      const parts: string[] = [];
+      if (bgpUp > 0) parts.push(`${bgpUp} up`);
+      if (bgpDown > 0) parts.push(`${bgpDown} down`);
+      if (bgpUnk > 0) parts.push(`${bgpUnk} unknown`);
+      peekFacts.push(`BGP ${parts.join(", ")}`);
+    }
+    if (ospfTotal > 0) {
+      const parts: string[] = [];
+      if (ospfUp > 0) parts.push(`${ospfUp} up`);
+      if (ospfDown > 0) parts.push(`${ospfDown} down`);
+      if (ospfUnk > 0) parts.push(`${ospfUnk} unknown`);
+      peekFacts.push(`OSPF ${parts.join(", ")}`);
+    }
+    if (total === 0) peekFacts.push("No underlay sessions");
+    const subParts: string[] = [];
+    if (bgpTotal > 0) subParts.push(bgpDown > 0 ? `BGP ${bgpDown} down` : `BGP ${bgpTotal}`);
+    if (ospfTotal > 0) subParts.push(ospfDown > 0 ? `OSPF ${ospfDown} down` : `OSPF ${ospfTotal}`);
+    const subtitle = subParts.length > 0 ? subParts.join(" · ") : vendor;
+    return { subtitle, state, peekFacts };
+  }
+
+  if (layer === "overlay") {
+    let tunnels = 0;
+    const encaps = new Set<string>();
+    for (const key of graph.pairsOf.get(id) ?? []) {
+      const p = graph.pair.get(key);
+      if (!p || p.layer !== "overlay") continue;
+      tunnels += p.tunnels.length;
+      for (const t of p.tunnels) {
+        const enc = t.encap.split("/").pop() ?? t.encap;
+        if (enc) encaps.add(enc);
+      }
+    }
+    let state: CardNetworkState = null;
+    if (downDevice) state = "down";
+    else if (editedDevice) state = "warn";
+    else if (tunnels > 0) state = "tunnel";
+
+    if (tunnels > 0) {
+      const encText = encaps.size > 0 && encaps.size <= 2 ? ` · ${[...encaps].join(", ")}` : "";
+      peekFacts.push(`${tunnels} ${tunnels === 1 ? "tunnel" : "tunnels"}${encText}`);
+    } else {
+      peekFacts.push("No overlay tunnels");
+    }
+    if (physLinks > 0) peekFacts.push(`${physLinks} physical ${physLinks === 1 ? "link" : "links"}`);
+    const subtitle = tunnels > 0 ? `${tunnels} ${tunnels === 1 ? "tunnel" : "tunnels"}` : vendor;
+    return { subtitle, state, peekFacts };
+  }
+
+  // Physical layer
+  let state: CardNetworkState = null;
+  if (downDevice) state = "down";
+  else if (editedDevice || physMismatch) state = "warn";
+
+  if (physLinks > 0) {
+    const speedList = [...speeds].sort((a, b) => b - a).map(speedText);
+    const speedSummary = speedList.length > 0 ? ` · ${speedList.slice(0, 2).join(", ")}` : "";
+    peekFacts.push(`${physLinks} ${physLinks === 1 ? "link" : "links"}${speedSummary}`);
+  } else {
+    peekFacts.push("No physical links");
+  }
+  if (endpointCount > 0) peekFacts.push(`${endpointCount} ${endpointCount === 1 ? "endpoint" : "endpoints"}`);
+  if (physMismatch) peekFacts.push("Speed or duplex mismatch");
+  if (downDevice) peekFacts.push("What-If: device down");
+  else if (editedDevice) peekFacts.push("What-If: edited");
+
+  const subParts: string[] = [];
+  if (vendor) subParts.push(vendor);
+  if (maxSpeed !== null) subParts.push(compactSpeed(maxSpeed));
+  else if (physLinks > 0) subParts.push(`${physLinks} ${physLinks === 1 ? "link" : "links"}`);
+  return { subtitle: subParts.length > 0 ? subParts.join(" · ") : null, state, peekFacts };
+}
 
 /**
  * Focus path fits the marked cards. Otherwise show the whole map when its text shows at

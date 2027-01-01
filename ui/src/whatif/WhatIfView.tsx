@@ -668,8 +668,10 @@ export function WhatIfView(props: WhatIfProps) {
             canWrite ? (
               <span class="group">
                 <button type="button" onClick={() => openForm("new")} disabled={busy} aria-pressed={form === "new"}>
-                  <Icon name="add" size={SIZE.iconSmall} />
-                  New
+                  <span class="with-icon">
+                    <Icon name="add" size={SIZE.iconSmall} />
+                    New
+                  </span>
                 </button>
                 <button type="button" onClick={() => openForm("import")} disabled={busy} aria-pressed={form === "import"}>
                   Import JSON
@@ -898,7 +900,17 @@ export function WhatIfView(props: WhatIfProps) {
                       <div
                         key={layer.layer}
                         class={`whatif-layer${layer.enabled ? "" : " disabled"}${selected ? " selected" : ""}`}
+                        tabIndex={0}
+                        role="button"
+                        aria-pressed={selected}
                         onClick={() => setDetail({ kind: "layer", layer, previews })}
+                        onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setDetail({ kind: "layer", layer, previews });
+                          }
+                        }}
                       >
                         <div class="whatif-layer-head">
                           {editable ? (
@@ -986,8 +998,10 @@ export function WhatIfView(props: WhatIfProps) {
               />
             ) : (
               <button type="button" class="ghost" disabled={busy} onClick={() => setEditorOpen(true)}>
-                <Icon name="add" size={SIZE.iconSmall} />
-                Add change
+                <span class="with-icon">
+                  <Icon name="add" size={SIZE.iconSmall} />
+                  Add change
+                </span>
               </button>
             )}
           </div>
@@ -1088,8 +1102,6 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-title">{counts.confirmedTotal}</span>
                       <span class="t-label">confirmed</span>
                     </button>
-                    {impact?.candidate ? <span class="t-value">Candidate {impact.candidate}</span> : null}
-                    {impact?.regression ? <span class="t-value">Regression gate {impact.regression}</span> : null}
                     {counts.regressions > 0 ? (
                       <span class="group">
                         <span class="t-value strong c-drop">{counts.regressions}</span>
@@ -1104,6 +1116,16 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-title">{counts.unchangedDevices}</span>
                       <span class="t-label">unchanged devices</span>
                     </button>
+                    {impact?.candidate || impact?.regression ? (
+                      <span class="group whatif-gates">
+                        {impact.candidate ? (
+                          <Pill tone={suiteTone(impact.candidate)}>Candidate {impact.candidate}</Pill>
+                        ) : null}
+                        {impact.regression ? (
+                          <Pill tone={suiteTone(impact.regression)}>Regression gate {impact.regression}</Pill>
+                        ) : null}
+                      </span>
+                    ) : null}
                   </div>
                   {(["before", "after"] as const).map((side) =>
                     impact?.acl_validation?.[side].map((check) => (
@@ -1343,15 +1365,28 @@ function ConfirmedTable(props: {
           <tbody>
             {props.routes.map((r, i) => {
               const sel = props.detail?.kind === "route" && props.detail.item === r;
+              const open = () => props.onSelect({ kind: "route", item: r });
               return (
-                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "route", item: r })}>
+                <tr
+                  key={i}
+                  tabIndex={0}
+                  aria-selected={sel}
+                  class={sel ? "selected" : undefined}
+                  onClick={open}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      open();
+                    }
+                  }}
+                >
                   <td>
                     <Pill tone={changeTone(r.change)}>{r.change}</Pill>
                   </td>
-                  <td class="t-value">{r.device}</td>
-                  <td class="t-value muted">{r.vrf}</td>
-                  <td class="t-value" title={r.function}>{routeTable(r)}</td>
-                  <td class="t-value strong">{r.prefix}</td>
+                  <td class="t-value whatif-id">{r.device}</td>
+                  <td class="t-value muted whatif-id">{r.vrf}</td>
+                  <td class="t-value whatif-id" title={r.function}>{routeTable(r)}</td>
+                  <td class="t-value strong whatif-id">{r.prefix}</td>
                   <td class="t-value muted">{routeSideText(r.before)}</td>
                   <td class="t-value">{r.after?.unknown ? <Pill tone="unknown">{r.after.unknown}</Pill> : routeSideText(r.after)}</td>
                 </tr>
@@ -1381,14 +1416,27 @@ function ConfirmedTable(props: {
           <tbody>
             {props.sessions.map((s, i) => {
               const sel = props.detail?.kind === "session" && props.detail.item === s;
+              const open = () => props.onSelect({ kind: "session", item: s });
               return (
-                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "session", item: s })}>
+                <tr
+                  key={i}
+                  tabIndex={0}
+                  aria-selected={sel}
+                  class={sel ? "selected" : undefined}
+                  onClick={open}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      open();
+                    }
+                  }}
+                >
                   <td>
                     <Pill tone={changeTone(s.change)}>{s.change}</Pill>
                   </td>
-                  <td class="t-value">{sessionProtocol(s)}</td>
-                  <td class="t-value">{s.device}</td>
-                  <td class="t-value muted">{s.vrf}</td>
+                  <td class="t-value whatif-id">{sessionProtocol(s)}</td>
+                  <td class="t-value whatif-id">{s.device}</td>
+                  <td class="t-value muted whatif-id">{s.vrf}</td>
                   <td class="t-value">{s.far ? `${s.peer} (${s.far})` : s.peer}</td>
                   <td class="t-value muted">{s.before?.state ?? "none"}</td>
                   <td class="t-value">{s.after?.state ?? "none"}</td>
@@ -1417,8 +1465,21 @@ function ConfirmedTable(props: {
           <tbody>
             {props.convergence.map((c, i) => {
               const sel = props.detail?.kind === "convergence" && props.detail.item === c;
+              const open = () => props.onSelect({ kind: "convergence", item: c });
               return (
-                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "convergence", item: c })}>
+                <tr
+                  key={i}
+                  tabIndex={0}
+                  aria-selected={sel}
+                  class={sel ? "selected" : undefined}
+                  onClick={open}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      open();
+                    }
+                  }}
+                >
                   <td>
                     <Pill tone={changeTone(c.change)}>{c.change}</Pill>
                   </td>
@@ -1452,8 +1513,21 @@ function ConfirmedTable(props: {
           <tbody>
             {props.assertions.map((a, i) => {
               const sel = props.detail?.kind === "assertion" && props.detail.item === a;
+              const open = () => props.onSelect({ kind: "assertion", item: a });
               return (
-                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "assertion", item: a })}>
+                <tr
+                  key={i}
+                  tabIndex={0}
+                  aria-selected={sel}
+                  class={sel ? "selected" : undefined}
+                  onClick={open}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      open();
+                    }
+                  }}
+                >
                   <td class="t-value muted">{a.suite}</td>
                   <td class="t-value strong">{a.assertion}</td>
                   <td class="t-value">{a.claim}</td>
@@ -1491,8 +1565,21 @@ function ConfirmedTable(props: {
         <tbody>
           {props.symmetry.map((s, i) => {
             const sel = props.detail?.kind === "symmetry" && props.detail.item === s;
+            const open = () => props.onSelect({ kind: "symmetry", item: s });
             return (
-              <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "symmetry", item: s })}>
+              <tr
+                key={i}
+                tabIndex={0}
+                aria-selected={sel}
+                class={sel ? "selected" : undefined}
+                onClick={open}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    open();
+                  }
+                }}
+              >
                 <td class="t-value muted">{s.suite}</td>
                 <td class="t-value strong">{s.assertion}</td>
                 <td class="t-value muted">{s.before}</td>
@@ -1563,11 +1650,21 @@ function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]
                 </thead>
                 <tbody>
                   {u.routes.slice(0, 50).map((r, j) => (
-                    <tr key={j} onClick={() => props.onSelectRoute(r)}>
-                      <td class="t-value">{r.device}</td>
-                      <td class="t-value muted">{r.vrf}</td>
-                      <td class="t-value" title={r.function}>{routeTable(r)}</td>
-                      <td class="t-value strong">{r.prefix}</td>
+                    <tr
+                      key={j}
+                      tabIndex={0}
+                      onClick={() => props.onSelectRoute(r)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          props.onSelectRoute(r);
+                        }
+                      }}
+                    >
+                      <td class="t-value whatif-id">{r.device}</td>
+                      <td class="t-value muted whatif-id">{r.vrf}</td>
+                      <td class="t-value whatif-id" title={r.function}>{routeTable(r)}</td>
+                      <td class="t-value strong whatif-id">{r.prefix}</td>
                       <td class="t-value muted">{routeSideText(r.before)}</td>
                       <td class="t-body muted">{r.after?.unknown ?? u.reason}</td>
                     </tr>

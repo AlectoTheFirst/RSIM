@@ -9,6 +9,20 @@ import { type Layer, type MapGraph, type MapNode, type Pair, natural, pairKey } 
 /** The most cards of one row; a longer rank wraps. */
 export const ROW_MAX = 32;
 
+/**
+ * Target cards per row for interactive viewing: keeps medium estates compact
+ * and balanced on a widescreen canvas while letting very large fabrics pack
+ * tightly.
+ */
+export function adaptiveRowMax(g: MapGraph): number {
+  let devices = 0;
+  for (const n of g.nodes) if (n.kind === "device" || n.kind === "network") devices++;
+  if (devices <= 12) return ROW_MAX;
+  if (devices <= 64) return 10;
+  if (devices <= 160) return 14;
+  return ROW_MAX;
+}
+
 export type Side = "top" | "bottom" | "left" | "right";
 
 export interface Card {
@@ -83,13 +97,15 @@ const isStack = (n: MapNode) => n.kind === "endpoint" || n.kind === "endpoints";
 /** Whether a pair places its cards: a physical pair, or a pair with a tunnel peer card. */
 const places = (p: Pair) => p.layer === "physical" || p.a.startsWith("p:") || p.b.startsWith("p:");
 
-/** The card width for a layout: fits the longest non-endpoints label up to `mapCardMax`. */
+/** The card width for a layout: fits the longest non-endpoints label with glyph and state mark up to `mapCardMax`. */
 function cardWidth(nodes: readonly MapNode[]): number {
   let need: number = W;
+  const chrome = SIZE.mapGlyph + SIZE.mapGlyphGap + SIZE.mapStateMark + SIZE.mapGlyphGap;
   for (const n of nodes) {
     if (n.kind === "endpoints") continue;
     const inset = SIZE.mapCardPad + (n.hatch ? SIZE.hatchSquare : 0);
-    const w = Math.ceil(n.label.length * SIZE.valueChar) + inset + SIZE.mapCardPad;
+    const extra = n.kind === "endpoint" ? 0 : chrome;
+    const w = Math.ceil(n.label.length * SIZE.valueChar) + inset + SIZE.mapCardPad + extra;
     if (w > need) need = w;
   }
   return Math.min(W_MAX, need);
@@ -359,7 +375,7 @@ function tierLabels(order: string[][], g: MapGraph): string[] {
  * line of the physical pair of its 2 cards, and a route of its own with no
  * such pair. `hosts` holds the hypervisor devices.
  */
-export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer): MapLayout {
+export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer, rowMax: number = ROW_MAX): MapLayout {
   const g = graphForLayer(input, layer);
   const { rank, ranks } = ranksOf(g, hosts, edgeDevicesOf(input));
   const order = orderRanks(g, rank, ranks);
@@ -376,7 +392,9 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
   for (const s of stacks.values()) {
     s.sort((x, y) => (x.kind === y.kind ? natural(x.label, y.label) : x.kind === "endpoint" ? -1 : 1));
   }
-  const widest = Math.min(ROW_MAX, Math.max(1, ...order.map((r) => r.length)));
+  const maxRow = Math.max(1, rowMax);
+  const chunkStep = (len: number) => (maxRow < ROW_MAX && len > maxRow ? Math.ceil(len / Math.ceil(len / maxRow)) : maxRow);
+  const widest = Math.max(1, ...order.map((r) => Math.min(chunkStep(r.length), r.length)));
   const cards: Card[] = [];
   const card = new Map<string, Card>();
   const rowLabels: string[] = [];
@@ -432,7 +450,7 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
         col = owner.col;
         usedCols.add(col);
       } else {
-        if (nextCol >= ROW_MAX) {
+        if (nextCol >= maxRow) {
           if (deepest > 0) {
             rowLabels[row] = "endpoints";
             y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
@@ -453,9 +471,10 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
   };
   for (let r = 0; r < ranks; r++) {
     const ids = order[r]!;
-    const wrappedBottom = r === ranks - 1 && ids.length > ROW_MAX;
-    for (let start = 0; start < ids.length; start += ROW_MAX) {
-      const chunk = ids.slice(start, start + ROW_MAX);
+    const step = chunkStep(ids.length);
+    const wrappedBottom = r === ranks - 1 && ids.length > step;
+    for (let start = 0; start < ids.length; start += step) {
+      const chunk = ids.slice(start, start + step);
       const cols = hostRow(chunk) ? underUp(chunk) : null;
       const offset = Math.floor((widest - chunk.length) / 2);
       chunk.forEach((id, i) => {

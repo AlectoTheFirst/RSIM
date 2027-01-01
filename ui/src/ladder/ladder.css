@@ -21,12 +21,20 @@
   flex-grow: 1;
 }
 
-.query > button[type="submit"],
+.query-actions {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap);
+}
+
+.query-actions > button[type="submit"],
 .query > button.swap {
   height: var(--input);
 }
 
-.query > button[type="submit"] {
+.query-actions > button[type="submit"] {
   padding: 0 calc(2 * var(--button-pad));
 }
 
@@ -95,14 +103,21 @@ button.icon.swap {
 
 .recent-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--card-pad);
-  min-height: var(--row);
+  gap: var(--button-gap) var(--card-pad);
+  min-height: var(--button);
+  height: auto;
   padding: var(--button-gap) var(--card-pad);
   border: none;
   border-radius: 0;
   background: transparent;
   text-align: left;
+  white-space: normal;
+}
+
+.recent-outcome {
+  margin-left: auto;
 }
 
 .recent-row + .recent-row {
@@ -284,10 +299,10 @@ button.tally {
   display: inline-flex;
   align-items: center;
   gap: var(--mark-gap);
-  height: var(--pill);
+  height: var(--target-min);
   padding: 0 var(--pill-pad);
   border-color: var(--rule);
-  border-radius: var(--pill-radius);
+  border-radius: calc(var(--target-min) / 2);
   font-weight: var(--weight-regular);
 }
 
@@ -671,8 +686,10 @@ button.tally .hatch-text {
 }
 
 .span-label {
-  display: block;
+  display: inline-flex;
+  align-items: center;
   height: auto;
+  min-height: var(--target-min);
   padding: 0;
   text-align: left;
   white-space: normal;
@@ -756,8 +773,7 @@ button.span-label {
   column-gap: var(--group-gap);
 }
 
-.trace-set .query > button[type="submit"] {
-  margin-left: auto;
+.trace-set .query-actions > button[type="submit"] {
   padding-inline: var(--button-pad);
 }
 
@@ -796,7 +812,11 @@ button.span-label {
 }
 
 .trace-decisions {
-  max-height: min(calc(var(--row) * 7), calc(100dvh / 4));
+  max-height: min(calc(var(--row) * 10), calc(100dvh / 3));
+}
+
+.trace-decisions.expanded {
+  max-height: calc(100dvh / 2);
 }
 
 .trace-decision {

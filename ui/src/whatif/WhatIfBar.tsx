@@ -93,7 +93,7 @@ export function WhatIfBar(props: {
   };
 
   return (
-    <div class="whatif-bar" role="region" aria-label="What-If layer">
+    <div class={props.mode === "base" && sc.base_state !== "stale" ? "whatif-bar base-mode" : "whatif-bar"} role="region" aria-label="What-If layer">
       <span class="whatif-bar-title">
         <Icon name="layers" size={SIZE.icon} />
         <span class="strong">What-If</span>
@@ -172,8 +172,10 @@ export function WhatIfBar(props: {
         </button>
         {command ? (
           <button type="button" onClick={() => props.onCopy(command, "rsim command")}>
-            <Icon name="copy" size={SIZE.iconSmall} />
-            Copy command
+            <span class="with-icon">
+              <Icon name="copy" size={SIZE.iconSmall} />
+              Copy command
+            </span>
           </button>
         ) : null}
         {props.showOpenWhatIf ? (

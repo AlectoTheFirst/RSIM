@@ -547,10 +547,20 @@ export function BlastReportView(props: {
                         return (
                           <Fragment key={g.key}>
                             <tr
+                              tabIndex={0}
+                              aria-selected={sel}
                               class={sel ? "selected" : undefined}
                               onClick={() => {
                                 if (singleItem) props.onSelectResult(singleItem);
                                 else toggleGroup(g.key);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  if (singleItem) props.onSelectResult(singleItem);
+                                  else toggleGroup(g.key);
+                                }
                               }}
                             >
                               <td class="whatif-verdict">
@@ -587,8 +597,16 @@ export function BlastReportView(props: {
                                   return (
                                     <tr
                                       key={`${g.key}:${idx}`}
+                                      tabIndex={0}
+                                      aria-selected={childSel}
                                       class={`whatif-group-child${childSel ? " selected" : ""}`}
                                       onClick={() => props.onSelectResult(r)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter" || e.key === " ") {
+                                          e.preventDefault();
+                                          props.onSelectResult(r);
+                                        }
+                                      }}
                                     >
                                       <td class="t-index muted">{idx + 1}</td>
                                       <td class="whatif-verdict">
@@ -630,7 +648,19 @@ export function BlastReportView(props: {
                   {changedRows.map((r, i) => {
                     const sel = props.selectedResult === r;
                     return (
-                      <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectResult(r)}>
+                      <tr
+                        key={i}
+                        tabIndex={0}
+                        aria-selected={sel}
+                        class={sel ? "selected" : undefined}
+                        onClick={() => props.onSelectResult(r)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            props.onSelectResult(r);
+                          }
+                        }}
+                      >
                         <td class="whatif-verdict">
                           <Pill tone={verdictTone(summaryResultKind(r.before))}>{summaryResultText(r.before)}</Pill>
                         </td>
@@ -676,7 +706,19 @@ export function BlastReportView(props: {
                         : "";
                     const reasonText = p.path.verdict.reason?.detail || p.path.step?.reason.detail || "";
                     return (
-                      <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectPath(p)}>
+                      <tr
+                        key={i}
+                        tabIndex={0}
+                        aria-selected={sel}
+                        class={sel ? "selected" : undefined}
+                        onClick={() => props.onSelectPath(p)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            props.onSelectPath(p);
+                          }
+                        }}
+                      >
                         <td>
                           <Pill tone={changeTone(p.change)}>{p.change}</Pill>
                         </td>
@@ -864,7 +906,20 @@ export function SweepReportView(props: {
                       ? "none"
                       : `${m.paths.changed} chg, ${m.paths.added} add, ${m.paths.removed} rem`;
                   return (
-                    <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectMember(m)}>
+                    <tr
+                      key={i}
+                      tabIndex={0}
+                      aria-selected={sel}
+                      class={sel ? "selected" : undefined}
+                      onClick={() => props.onSelectMember(m)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          props.onSelectMember(m);
+                        }
+                      }}
+                    >
                       <td>
                         <Pill tone={sweepResultTone(m.result)}>{m.result}</Pill>
                         {m.forwarding?.map((change) => <Pill key={change} tone={impactTone(change)}>{change.replaceAll("_", " ")}</Pill>)}

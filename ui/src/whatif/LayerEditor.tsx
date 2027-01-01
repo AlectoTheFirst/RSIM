@@ -2,7 +2,8 @@
 // `EDIT_GROUPS` and multi-edit bundles. With `initialLayer`, it changes the
 // edits and the title of that layer.
 import { NO_FILL } from "../page/nofill";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { allRows } from "../api/client";
 import { Icon } from "../page/Icon";
 import { SIZE } from "../theme";
 import { ConfigDialog } from "./ConfigDialog";
@@ -19,6 +20,8 @@ import {
   editSummary,
   emptyDraft,
 } from "./model";
+
+let deviceLists = 0;
 
 /** The form slot of a layer: the last edit when it has a form, else none. */
 function initialSlot(edits: readonly EditIn[]): { slot: number | null; form: EditDraft | null } {
@@ -67,6 +70,29 @@ export function LayerEditor(props: {
   );
   const [error, setError] = useState<string | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
+  const [deviceListId] = useState(() => `whatif-devices-${++deviceLists}`);
+  const [deviceNames, setDeviceNames] = useState<string[]>([]);
+
+  useEffect(() => {
+    const twin = props.twin;
+    if (!twin) {
+      setDeviceNames([]);
+      return;
+    }
+    const controller = new AbortController();
+    allRows(twin, "devices", { columns: "device", limit: "500" }, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const idx = res.columns.indexOf("device");
+        if (idx < 0) return;
+        const names = [...new Set(res.rows.map((r) => String(r[idx] ?? "")).filter(Boolean))].sort();
+        setDeviceNames(names);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDeviceNames([]);
+      });
+    return () => controller.abort();
+  }, [props.twin]);
 
   const patch = (next: Partial<EditDraft>) => {
     setDraft((d) => ({ ...d, ...next }));
@@ -173,6 +199,7 @@ export function LayerEditor(props: {
             <input {...NO_FILL}
               type="text"
               class="t-value"
+              list={deviceNames.length ? deviceListId : undefined}
               value={draft.device}
               placeholder="core1"
               onInput={(e) => patch({ device: e.currentTarget.value })}
@@ -199,6 +226,7 @@ export function LayerEditor(props: {
             <input {...NO_FILL}
               type="text"
               class="t-value"
+              list={deviceNames.length ? deviceListId : undefined}
               value={draft.farDevice}
               placeholder="core2"
               onInput={(e) => patch({ farDevice: e.currentTarget.value })}
@@ -405,13 +433,22 @@ export function LayerEditor(props: {
             {props.initialLayer ? "Save layer" : "Add layer"}
           </button>
           <button type="button" onClick={addAnother} disabled={props.busy}>
-            <Icon name="add" size={SIZE.iconSmall} />
-            Bundle edit
+            <span class="with-icon">
+              <Icon name="add" size={SIZE.iconSmall} />
+              Bundle edit
+            </span>
           </button>
           <button type="button" onClick={props.onCancel} disabled={props.busy}>
             Cancel
           </button>
         </div>
+        {deviceNames.length ? (
+          <datalist id={deviceListId}>
+            {deviceNames.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
+        ) : null}
       </form>
       {configOpen && canBrowseConfig && props.twin ? (
         <ConfigDialog
