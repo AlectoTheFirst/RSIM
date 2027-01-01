@@ -2,7 +2,7 @@
 // page buttons of a table.
 import { NO_FILL } from "./nofill";
 import { type ComponentChildren, Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Level } from "../ladder/layout";
 import {
   BASE_FIELDS,
@@ -62,6 +62,7 @@ function QueryValue(props: {
   onInput: (v: string) => void;
   onRun: () => void;
   onBlur: () => void;
+  closeSeq: number;
   inputRef?: { current: HTMLInputElement | null };
 }) {
   const endpoints = PICKED.has(props.name);
@@ -72,12 +73,18 @@ function QueryValue(props: {
   const [edited, setEdited] = useState(false);
   const [state, setState] = useState<PickerState>(PICKER_CLOSED);
   const [pages, onMore] = usePages(JSON.stringify([props.twin, props.value, state.open]));
-  const found = useEndpoints(props.twin, props.value, endpoints && edited, pages);
+  const found = useEndpoints(props.twin, props.value, endpoints && edited && state.open, pages);
   const entries = useEntryList(props.twin, props.value, entry && state.open, entry ? (props.found ?? null) : null, pages);
-  const named = names.length ? filterValues(names, valueToken(props.name, props.value)) : [];
-  const count = endpoints ? found.list.length : entry ? entries.list.length : named.length;
+  const token = valueToken(props.name, props.value);
+  const named = names.length ? filterValues(names, token) : [];
+  const exactNamed = named.length === 1 && token.length > 0 && named[0]!.toLowerCase() === token.toLowerCase();
+  const count = endpoints ? found.list.length : entry ? entries.list.length : exactNamed ? 0 : named.length;
   const open = state.open && count > 0;
   const id = `pick-${props.name.replace(/\./g, "-")}`;
+  useEffect(() => {
+    setState(PICKER_CLOSED);
+    setEdited(false);
+  }, [props.closeSeq]);
   useEffect(() => {
     setState((s) => (s.active >= count ? { ...s, active: count - 1 } : s));
   }, [count]);
@@ -203,6 +210,7 @@ function QueryValue(props: {
               if (entry && !state.open) setState({ open: true, active: -1 });
             }}
             onBlur={() => {
+              setEdited(false);
               setState(PICKER_CLOSED);
               props.onBlur();
             }}
@@ -308,13 +316,17 @@ export function QueryBar(props: {
   /** The row height of the preferences, in px. */
   row: number;
   onFields: (f: Fields) => void;
-  onRun: () => void;
+  onRun: (f?: Fields) => void;
+  busy?: boolean;
   firstInput: { current: HTMLInputElement | null };
   applied?: string;
 }) {
   const [added, setAdded] = useState<ReadonlySet<QueryField>>(new Set());
   const [checked, setChecked] = useState<ReadonlySet<QueryField>>(new Set());
   const [focusNext, setFocusNext] = useState<QueryField | null>(null);
+  const [closeSeq, setCloseSeq] = useState(0);
+  const fieldsRef = useRef(props.fields);
+  fieldsRef.current = props.fields;
   useAsk(props.askIngress, () => {
     setAdded((a) => new Set(a).add("ingress"));
     setFocusNext("ingress");
@@ -326,6 +338,7 @@ export function QueryBar(props: {
   }, [focusNext]);
   const value = (k: QueryField) => props.fields[k] ?? "";
   const defaults = hasDefaults(props.fields);
+  const hasAnyValue = Object.entries(props.fields).some(([k, v]) => k !== "unstated" && Boolean(v?.trim())) || !defaults;
   const assumptions = QUERY_FIELDS.flatMap((k) => {
     const assumed = !value(k).trim() && connectionPlaceholder(props.fields, k);
     return assumed ? [k + " " + assumed] : [];
@@ -336,21 +349,37 @@ export function QueryBar(props: {
   const hidden = ofMode.filter((k) => !shown.includes(k));
   const errorOf = (k: QueryField) => (checked.has(k) ? (checkValue(k, value(k)) ?? checkRequired(k, value(k))) : null);
   const mark = (k: QueryField) => setChecked((c) => (c.has(k) ? c : new Set(c).add(k)));
+  const updateField = (k: QueryField, v: string) => {
+    const next = { ...fieldsRef.current, [k]: v };
+    fieldsRef.current = next;
+    props.onFields(next);
+  };
+  const clearAll = () => {
+    setCloseSeq((n) => n + 1);
+    setAdded(new Set());
+    setChecked(new Set());
+    fieldsRef.current = {};
+    props.onFields({});
+    props.firstInput.current?.focus();
+  };
   // A value with a wrong form stops the run: its field gets the focus and
   // its message shows below it.
   const run = () => {
-    const bad = firstError(props.fields);
+    if (props.busy) return;
+    setCloseSeq((n) => n + 1);
+    const bad = firstError(fieldsRef.current);
     if (bad) {
       mark(bad.field);
       setFocusNext(bad.field);
       return;
     }
-    props.onRun();
+    props.onRun(fieldsRef.current);
   };
   return (
     <form
       class="query"
       aria-label="Query"
+      aria-busy={props.busy || undefined}
       onSubmit={(e) => {
         e.preventDefault();
         run();
@@ -359,7 +388,17 @@ export function QueryBar(props: {
       {shown.map((k, i) => (
         <Fragment key={k}>
           {k === "destination.ip" ? (
-            <button type="button" class="icon swap" aria-label="Swap source and destination" onClick={() => props.onFields(swapped(props.fields))}>
+            <button
+              type="button"
+              class="icon swap"
+              aria-label="Swap source and destination"
+              onClick={() => {
+                setCloseSeq((n) => n + 1);
+                const next = swapped(fieldsRef.current);
+                fieldsRef.current = next;
+                props.onFields(next);
+              }}
+            >
               <Icon name="swap" />
             </button>
           ) : null}
@@ -371,7 +410,8 @@ export function QueryBar(props: {
             found={k === "ingress" ? props.found : null}
             error={errorOf(k)}
             row={props.row}
-            onInput={(v) => props.onFields({ ...props.fields, [k]: v })}
+            closeSeq={closeSeq}
+            onInput={(v) => updateField(k, v)}
             onRun={run}
             onBlur={() => {
               if (value(k).trim() !== "") mark(k);
@@ -390,15 +430,31 @@ export function QueryBar(props: {
           }}
         />
       ) : null}
-      <label class="qfield-row t-label">
-        Packet assumptions
-        <select class="t-body" value={defaults ? "defaults" : "all"} onChange={() => props.onFields(toggleDefaults(props.fields))}>
-          <option value="defaults">New connection</option>
-          <option value="all">All packet combinations</option>
-        </select>
-      </label>
-      <span class="grow" />
-      <button type="submit">Run</button>
+      <span class="query-actions">
+        <label class="qfield-row t-label">
+          Packet assumptions
+          <select
+            class="t-body"
+            value={defaults ? "defaults" : "all"}
+            onChange={() => {
+              const next = toggleDefaults(fieldsRef.current);
+              fieldsRef.current = next;
+              props.onFields(next);
+            }}
+          >
+            <option value="defaults">New connection</option>
+            <option value="all">All packet combinations</option>
+          </select>
+        </label>
+        {hasAnyValue ? (
+          <button type="button" class="ghost" disabled={props.busy} onClick={clearAll}>
+            Clear
+          </button>
+        ) : null}
+        <button type="submit" disabled={props.busy}>
+          {props.busy ? "Running" : "Run"}
+        </button>
+      </span>
       {assumptions.length || props.applied ? (
         <details class="query-assumptions t-label muted">
           <summary>Applied defaults</summary>

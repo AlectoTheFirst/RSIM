@@ -253,9 +253,34 @@ input[aria-invalid="true"] {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
+a:focus-visible,
+summary:focus-visible,
 .ladder-row:focus-visible {
   outline: var(--focus-ring) solid var(--action-ink);
   outline-offset: var(--focus-offset);
+}
+
+.content:focus {
+  outline: none;
+}
+
+.skip-link {
+  position: absolute;
+  left: var(--margin);
+  top: var(--group-gap);
+  z-index: 5;
+  padding: var(--button-gap) var(--button-pad);
+  background: var(--action);
+  color: var(--on-action);
+  border-radius: var(--button-radius);
+  font-weight: var(--weight-strong);
+  text-decoration: none;
+  box-shadow: var(--shadow-panel);
+  transform: translateY(-200%);
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
 }
 
 .group {
@@ -264,18 +289,22 @@ select:focus-visible,
   gap: var(--group-gap);
 }
 
+.group.wrap {
+  flex-wrap: wrap;
+}
+
 /* A segmented control: a choice of 2 to 4 values. */
 .seg {
   display: inline-flex;
   align-items: center;
-  padding: var(--focus-ring);
+  padding: var(--hairline);
   background: var(--ground);
   border: var(--hairline) solid var(--rule);
   border-radius: var(--button-radius);
 }
 
 .seg > button {
-  height: calc(var(--button) - 2 * var(--focus-ring) - 2 * var(--hairline));
+  height: var(--target-min);
   border: 0;
   border-radius: calc(var(--button-radius) - var(--focus-ring));
   background: transparent;
@@ -969,8 +998,8 @@ button.tab[aria-selected="true"] {
   display: inline-flex;
   align-items: center;
   gap: var(--mark-gap);
-  height: var(--chip);
-  padding: 0 var(--button-gap) 0 var(--cell-pad);
+  min-height: var(--chip);
+  padding: 0 var(--hairline) 0 var(--cell-pad);
   border: var(--hairline) solid var(--rule);
   border-radius: calc(var(--chip) / 2);
   background: var(--ground);
@@ -1150,11 +1179,13 @@ dialog.dialog.prefs-dialog::backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .panel,
-  .overlay,
-  .dialog-box,
-  .toast {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

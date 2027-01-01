@@ -141,7 +141,7 @@ export const SIZE = {
   cardGap: 12,
   cardPad: 12,
   cardRadius: 8,
-  panel: 352,
+  panel: 408,
   dialog: 1120,
   button: 28,
   buttonRadius: 6,
@@ -155,8 +155,9 @@ export const SIZE = {
   icon: 16,
   iconSmall: 12,
   iconStroke: 1.5,
-  chip: 22,
-  chipButton: 18,
+  targetMin: 24,
+  chip: 26,
+  chipButton: 24,
   pill: 18,
   pillRadius: 9,
   pillPad: 8,
@@ -251,13 +252,13 @@ export const SIZE = {
   adminField: 280,
   adminTextarea: 96,
   // Topology
-  mapCard: 144,
-  mapCardMax: 220,
-  mapCardHeight: 48,
+  mapCard: 160,
+  mapCardMax: 224,
+  mapCardHeight: 52,
   mapBandPad: 14,
-  mapBandLabel: 72,
-  mapColGap: 128,
-  mapRowGap: 80,
+  mapBandLabel: 104,
+  mapColGap: 72,
+  mapRowGap: 72,
   mapStackGap: 16,
   mapMargin: 48,
   mapTrack: 4,
@@ -265,6 +266,20 @@ export const SIZE = {
   mapHit: 6,
   mapCardPad: 10,
   mapCardLine: 14,
+  mapCardMidSize: 13,
+  mapGlyph: 14,
+  mapGlyphGap: 7,
+  mapStateMark: 8,
+  mapGridStep: 24,
+  mapGridDotSize: 1,
+  mapTierRail: 84,
+  mapTierPad: 6,
+  mapMinimapW: 184,
+  mapMinimapH: 112,
+  mapMinimapPad: 8,
+  mapPeekMin: 188,
+  mapPeekMax: 272,
+  mapZoomReadout: 48,
   mapTag: 18,
   mapTagPad: 4,
   mapTagGap: 4,
@@ -272,8 +287,9 @@ export const SIZE = {
   mapRing: 4,
   mapPanStep: 64,
   mapDrag: 4,
-  mapPanelList: 240,
-  mapFactLabel: 112,
+  mapPanelList: 264,
+  mapFactLabel: 92,
+  mapLinkRow: 48,
   mapLine: 1,
   mapPathLine: 2,
   mapDash: 6,
@@ -514,6 +530,9 @@ export function properties(s: Scheme, p: Prefs): Record<string, string> {
   out["--danger-line"] = `color-mix(in srgb, var(--drop) ${DANGER_LINE_SHARE}, var(--surface))`;
   out["--auth-grid-dot"] = `color-mix(in srgb, var(--control) 28%, transparent)`;
   out["--auth-glow"] = `color-mix(in srgb, var(--action) 9%, transparent)`;
+  out["--map-grid-dot"] = `color-mix(in srgb, var(--map-colour-band-border) 62%, transparent)`;
+  out["--map-rail-bg"] = `color-mix(in srgb, var(--surface) 88%, transparent)`;
+  out["--map-minimap-view"] = `color-mix(in srgb, var(--action) 14%, transparent)`;
   for (const [k, v] of Object.entries(SHADOWS)) out[`--shadow-${k}`] = v;
   out["--motion"] = MOTION;
   out["--row"] = `${p.row}px`;

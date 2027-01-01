@@ -12,7 +12,7 @@ import { saveFile } from "../page/save";
 import { DeviceField, SiteField } from "./DeviceField";
 import { EXPORTS, exportParams, vendorsOf } from "./draw";
 import { LAYERS, PROTOCOLS, type Layer, type PathEndpoint, type OutsideNeighbour, type Protocol, type TopologyOut, buildGraph, filterUnderlay, guestsOf } from "./graph";
-import { type MapLayout, layoutMap } from "./layout";
+import { type MapLayout, adaptiveRowMax, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
 import { type MapPath, overlayOf, pathGraphInput, visiblePathMarks, pathListing, pathsOf, queryText, withPeers } from "./paths";
@@ -255,7 +255,7 @@ export function TopologyView(props: TopologyProps) {
   const shownLayer: Layer = drawn && !drawn.layers.includes(layer) ? (drawn.layers[0] ?? "physical") : layer;
   const placed = useMemo<{ layout: MapLayout; index: MapIndex } | null>(() => {
     if (!drawn || !map) return null;
-    const layout = layoutMap(map, drawn.hosts, shownLayer);
+    const layout = layoutMap(map, drawn.hosts, shownLayer, adaptiveRowMax(map));
     return { layout, index: indexLayout(layout) };
   }, [drawn, map, shownLayer]);
 
@@ -381,8 +381,13 @@ export function TopologyView(props: TopologyProps) {
     ) : null;
 
   let body;
-  if (!current) body = null;
-  else if (current.state === "too-many") {
+  if (!current) {
+    body = (
+      <div class="map-state">
+        <Empty>Loading topology</Empty>
+      </div>
+    );
+  } else if (current.state === "too-many") {
     body = <div class="map-state">{current.count ?? "Too many"} devices. Select a smaller scope. {deviceField}</div>;
   } else if (current.state === "none") {
     body = (
@@ -408,6 +413,7 @@ export function TopologyView(props: TopologyProps) {
         selected={selected}
         onSelect={setSelected}
         vendors={current.vendors}
+        hosts={current.hosts}
         ports={shownLayer === "physical" && ports}
         speeds={shownLayer === "physical" && speeds}
         centre={centre}

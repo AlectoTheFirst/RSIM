@@ -560,6 +560,11 @@ export function TablesView(props: {
         {st.filters.map((f) => (
           <Chip column={f.column} value={chipValue(f)} onRemove={() => go({ filters: withoutFilter(st.filters, f) })} />
         ))}
+        {st.filters.length > 1 && editing === null ? (
+          <button type="button" class="ghost" onClick={() => go({ filters: [] })}>
+            Clear filters
+          </button>
+        ) : null}
         {editing !== null ? (
           <FilterEditor
             columns={names}
@@ -658,7 +663,8 @@ export function TablesView(props: {
         onClose={() => setOpen(false)}
         onPrevious={prev === null ? null : () => setSelected(prev)}
         onNext={after === null ? null : () => setSelected(after)}
-        load={canReadSources ? (s) => getSourceLines(twin, s) : undefined}
+        load={canReadSources ? (s, signal) => getSourceLines(twin, s, signal) : undefined}
+        onCopy={copy}
         returnFocus={rowsRef}
         actions={
           <>

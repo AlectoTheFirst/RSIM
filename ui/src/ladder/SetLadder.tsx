@@ -6,7 +6,7 @@ import { MenuButton } from "../page/Menu";
 import { NO_FILL } from "../page/nofill";
 import { VirtualRows } from "../page/VirtualRows";
 import { SIZE } from "../theme";
-import { OutcomeWord, VerdictText } from "./Ladder";
+import { BrokenName, OutcomeWord, VerdictText } from "./Ladder";
 import type { PathItem } from "./paths";
 import { type PartRow, includesSource, packetColumns, packetScope, unknownLabel } from "./setLayout";
 
@@ -17,6 +17,7 @@ export function PartList(props: {
   selected: number | null;
   onSelect: (branch: number) => void;
   row: number;
+  expanded?: boolean;
 }) {
   const { parts, selected, onSelect, answer } = props;
   const at = parts.findIndex((p) => p.branch === selected || (selected !== null && p.branches?.includes(selected)));
@@ -25,7 +26,7 @@ export function PartList(props: {
     <VirtualRows
       id="part"
       label="Forward paths by decision"
-      class="trace-decisions"
+      class={props.expanded ? "trace-decisions expanded" : "trace-decisions"}
       count={parts.length}
       estimate={props.row}
       current={at < 0 ? null : at}
@@ -46,7 +47,13 @@ export function PartList(props: {
           <div class="trace-decision">
             <span>
               <OutcomeWord kind={p.kind} />
-              {p.place ? <span class="t-value"> {p.kind === "deliver" ? "to " : ""}{p.place}</span> : null}
+              {p.place ? (
+                <span class="t-value">
+                  {" "}
+                  {p.kind === "deliver" ? "to " : ""}
+                  <BrokenName name={p.place} width={SIZE.colFunction} />
+                </span>
+              ) : null}
               {p.at?.step.device && p.kind !== "exit" ? <span class="t-value"> at {p.at.step.device}</span> : null}
               {p.tunnel ? <span class="t-value"> {p.tunnel}</span> : null}
             </span>

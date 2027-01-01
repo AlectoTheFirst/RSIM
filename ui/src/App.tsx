@@ -390,16 +390,17 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     return () => window.removeEventListener("popstate", onPop);
   }, [canQuery, canTopology]);
 
-  async function run() {
+  async function run(submitted?: Fields) {
     if (!canQuery) return;
     const targetTwin = evalTwin || twin;
     if (!targetTwin) return;
+    const activeFields = submitted ?? fields;
     const current = requests.start(targetTwin);
     setBusy(true);
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await runQuery(targetTwin, requestBody(traceFields(fields)), canTopology, [], comparisonBase(targetTwin));
+      const made = await runQuery(targetTwin, requestBody(traceFields(activeFields)), canTopology, [], comparisonBase(targetTwin));
       if (!current()) return;
       if (targetTwin !== made.out.twin.id) void refreshTwins();
       // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
@@ -636,7 +637,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         busy={busy}
         timing={timing}
         row={prefs.row}
-        onRun={() => void run()}
+        onRun={(f) => void run(f)}
         expiredTrace={expiredTrace}
         previousTime={traceTime === null ? null : clockText(traceTime)}
         onLatest={() => {
@@ -657,6 +658,9 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   return (
     <div class="frame">
+      <a class="skip-link" href="#content">
+        Skip to content
+      </a>
       <TopBar
         view={view}
         views={navViews}
@@ -728,7 +732,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           suites={whatIfSuites}
         />
       ) : null}
-      <main class="content" id="content">
+      <main class="content" id="content" tabIndex={-1}>
         {content}
       </main>
       <ToastHost />

@@ -31,11 +31,20 @@
   border-bottom: var(--hairline) solid var(--parameter);
 }
 
+.whatif-bar.base-mode {
+  background: var(--raise);
+  border-bottom-color: var(--control);
+}
+
 .whatif-bar-title {
   display: inline-flex;
   align-items: center;
   gap: var(--mark-gap);
   color: var(--parameter);
+}
+
+.whatif-bar.base-mode .whatif-bar-title {
+  color: var(--ink-muted);
 }
 
 .whatif-bar-name {
@@ -214,6 +223,11 @@
   border-color: var(--control);
 }
 
+.whatif-layer:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: var(--focus-offset);
+}
+
 .whatif-layer.selected {
   border-color: var(--action-ink);
   background: var(--selected);
@@ -328,6 +342,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--group-gap);
+  min-height: var(--target-min);
   cursor: pointer;
 }
 
@@ -335,6 +350,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--mark-gap);
+  min-height: var(--target-min);
   min-width: 0;
 }
 
@@ -480,8 +496,22 @@
   background: var(--raise);
 }
 
+.whatif-table tbody tr:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: calc(-1 * var(--focus-ring));
+}
+
 .whatif-table tbody tr.selected {
   background: var(--selected);
+}
+
+.whatif-id {
+  white-space: nowrap;
+}
+
+.whatif-gates {
+  margin-left: auto;
+  flex-wrap: wrap;
 }
 
 /* Uncertain causes list */
@@ -801,6 +831,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--button-gap);
+}
+
+.trace-diff-part-row .pill {
+  height: auto;
+  min-height: var(--pill);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .trace-diff-packets {

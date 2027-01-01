@@ -99,10 +99,12 @@ function SourceLines(props: { steps: readonly TraceStep[]; load: StepActions["so
   const [open, setOpen] = useState<string | null>(openSpan(sources)?.key ?? null);
   const [text, setText] = useState<Record<string, SourceText | null>>({});
   const [unavailable, setUnavailable] = useState<Record<string, string>>({});
+  const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const asked = useRef(new Set<string>());
   useEffect(() => {
     setText({});
     setUnavailable({});
+    setLoadingKey(null);
     asked.current = new Set();
   }, [load]);
   useEffect(() => {
@@ -110,14 +112,19 @@ function SourceLines(props: { steps: readonly TraceStep[]; load: StepActions["so
     if (!load || !s || asked.current.has(s.key)) return;
     const controller = new AbortController();
     const { signal } = controller;
+    setLoadingKey(s.key);
     load(s.span, signal).then(
       (t) => {
         if (signal.aborted) return;
         asked.current.add(s.key);
+        setLoadingKey((cur) => (cur === s.key ? null : cur));
         setText((m) => ({ ...m, [s.key]: t }));
       },
       (e: unknown) => {
-        if (!signal.aborted) setUnavailable((m) => ({ ...m, [s.key]: e instanceof Error ? e.message : String(e) }));
+        if (!signal.aborted) {
+          setLoadingKey((cur) => (cur === s.key ? null : cur));
+          setUnavailable((m) => ({ ...m, [s.key]: e instanceof Error ? e.message : String(e) }));
+        }
       },
     );
     return () => controller.abort();
@@ -126,7 +133,8 @@ function SourceLines(props: { steps: readonly TraceStep[]; load: StepActions["so
   return (
     <section class="step-part">
       <h3 class="t-section">Source</h3>
-      {open && !text[open] && unavailable[open] && <span role="alert">Source unavailable. {unavailable[open]}</span>}
+      {open && !text[open] && loadingKey === open ? <span class="muted">Loading source lines</span> : null}
+      {open && !text[open] && unavailable[open] && <span class="c-drop" role="alert">Source unavailable. {unavailable[open]}</span>}
       {files.map(([file, spans]) => (
         <>
           <span class="t-value muted file">{file}</span>
