@@ -56,6 +56,8 @@ Preserve [route-map and RPL order](../../../crates/rsim-routing/src/bgp/policy.r
 
 For [session transfers](../../../crates/rsim-routing/src/bgp/session.rs), distinguish received seeds from accepted seeds. Only received seeds still need import policy. Preserve AS, originator and cluster loop checks. Apply export filters to reflected paths even when attribute changes are disabled. FRR requires `allow_reflected_policy` for reflected changes. IOS-XR requires `ibgp_policy_out_enforce_modifications`. Check [propagation](../../../crates/rsim-routing/tests/integration/bgp_propagation.rs) with a deny, a permitted edit and a local advertisement.
 
+For multihop peers, count physical forwarding hops to the remote TCP endpoint. Resolving a gateway through another prefix on the same router consumes no TTL. Two gateways can share a completed resolution. Only a dependency back to an active ancestor forms a recursive loop. A discard route can resolve a BGP next hop for blackholing, but it cannot carry the session. Preserve the alternatives when some paths discard and others forward.
+
 ## BGP selection
 
 Keep [candidate sources](../../../crates/rsim-routing/src/bgp/propagate.rs) in decision order. An unreachable next hop excludes the candidate. Uncertain reachability produces an unknown offer. In the [decision](../../../crates/rsim-routing/src/bgp/decision.rs), require evidence only when the comparison needs it. A missing attribute on a path eliminated by an earlier step cannot change the winner. Check router IDs when a multipath limit cuts a tie.

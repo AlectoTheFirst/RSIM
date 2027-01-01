@@ -270,9 +270,22 @@ impl IgpTable {
 
     fn resolve_with(
         &self,
+        addr: IpAddr,
+        default: rsim_routing::ThroughDefault,
+        shared: Option<&BTreeMap<Prefix, Route>>,
+    ) -> Resolution {
+        self.resolve_paths(addr, default, shared, |_, _| {})
+    }
+
+    /// Report each terminal lookup while proving a recursive resolution.
+    /// A completed subtree contributes the same egresses wherever reused.
+    /// Callers must discard partial observations if the proof fails.
+    fn resolve_paths(
+        &self,
         mut addr: IpAddr,
         mut default: rsim_routing::ThroughDefault,
         shared: Option<&BTreeMap<Prefix, Route>>,
+        mut terminal: impl FnMut(IpAddr, &Route),
     ) -> Resolution {
         use std::collections::btree_map::Entry;
         use std::ops::ControlFlow::{Break, Continue};
@@ -287,7 +300,8 @@ impl IgpTable {
         // None is an active ancestor. Only completed prefixes have a cost.
         let mut seen = BTreeMap::<Prefix, Option<u32>>::new();
         'lookup: loop {
-            let cost = match self.resolve_step(addr, default, shared) {
+            let cost = match self.resolve_step(addr, default, shared, |route| terminal(addr, route))
+            {
                 Break(Resolution::Resolved { cost }) => cost,
                 Break(Resolution::Unresolved) => {
                     return match stack.last() {
@@ -357,6 +371,7 @@ impl IgpTable {
         addr: IpAddr,
         default: rsim_routing::ThroughDefault,
         shared: Option<&BTreeMap<Prefix, Route>>,
+        terminal: impl FnOnce(&Route),
     ) -> std::ops::ControlFlow<Resolution, (Prefix, &BTreeSet<IpAddr>, u32)> {
         use std::ops::ControlFlow::{Break, Continue};
         let found = self.lookup_with(addr, shared);
@@ -365,6 +380,7 @@ impl IgpTable {
             && matches!(r.kind, RouteKind::Connected | RouteKind::Local)
             && !unknown_route(r)
         {
+            terminal(r);
             return Break(Resolution::Resolved { cost: 0 });
         }
         if let Some(why) = self.incomplete.get(&addr.is_ipv4()) {
@@ -405,6 +421,7 @@ impl IgpTable {
             let why = r.unknown_reason().unwrap_or("a route with no next hop");
             return Break(Resolution::Unknown(format!("route {p} unknown: {why}")));
         }
+        terminal(r);
         Break(match r.kind {
             RouteKind::Static | RouteKind::Connected | RouteKind::Local => {
                 Resolution::Resolved { cost: 0 }
@@ -460,87 +477,53 @@ impl IgpTable {
             && self.import_gap(addr, 0).is_none()
     }
 
-    /// Resolve `address` to concrete egress `(interface, gateway)` pairs,
-    /// following converged `bgp_hops` when the longest match is a BGP route.
-    /// Returns `Ok(None)` for a null discard, `Ok(Some(hops))` when every path
-    /// resolves to concrete forwarding hops, or `Err(())` when any path is
-    /// unproven, cyclic, or partially discarding.
-    fn transport_hops(&self, address: IpAddr) -> Result<Option<Vec<(String, IpAddr)>>, ()> {
-        let Some((_, route)) = self.lookup(address) else {
-            return Err(());
-        };
-        if route.kind == RouteKind::Null {
-            return Ok(None);
-        }
-        if !matches!(
-            self.resolve_from(address, rsim_routing::ThroughDefault::Resolves),
-            Resolution::Resolved { .. }
-        ) {
-            return Err(());
-        }
-        if route.kind != BGP {
-            if route.has_discard() || unknown_route(route) {
-                return Err(());
-            }
-            let hops = route
-                .next_hops()
-                .iter()
-                .map(|hop| {
-                    (
-                        hop.interface.as_str().to_owned(),
-                        hop.gateway.unwrap_or(address),
-                    )
-                })
-                .collect();
-            return Ok(Some(hops));
-        }
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut work = vec![address];
+    /// The TCP destination uses ordinary forwarding. Each recursive
+    /// next hop must still satisfy the platform's default-route rule.
+    fn transport_route(
+        &self,
+        peer: IpAddr,
+        mut forward: impl FnMut(IpAddr, &Route),
+    ) -> TransportRoute {
         let mut discarded = false;
-        while let Some(target) = work.pop() {
-            let Some((prefix, route)) = self.lookup(target) else {
-                return Err(());
-            };
-            if route.kind == RouteKind::Null {
-                discarded = true;
-                continue;
-            }
-            if route.kind == BGP {
-                if !seen.insert(prefix) {
-                    return Err(());
+        let mut forwarded = false;
+        let resolution = self.resolve_paths(
+            peer,
+            rsim_routing::ThroughDefault::Resolves,
+            None,
+            |gateway, route| {
+                discarded |= route.kind == RouteKind::Null || route.has_discard();
+                if route.kind != RouteKind::Null {
+                    forwarded = true;
+                    forward(gateway, route);
                 }
-                let Some((nhops, _)) = self.bgp_hops.get(&prefix) else {
-                    return Err(());
-                };
-                if nhops.is_empty() {
-                    return Err(());
-                }
-                for &nh in nhops {
-                    work.push(nh);
-                }
-                continue;
-            }
-            if route.has_discard() || unknown_route(route) {
-                return Err(());
-            }
+            },
+        );
+        match resolution {
+            Resolution::Unknown(why) => TransportRoute::Unknown(why),
+            Resolution::Unresolved => TransportRoute::Discard,
+            Resolution::Resolved { .. } if discarded && forwarded => TransportRoute::Mixed,
+            Resolution::Resolved { .. } if discarded => TransportRoute::Discard,
+            Resolution::Resolved { .. } => TransportRoute::Forward,
+        }
+    }
+
+    /// A pure discard cannot carry TCP. Do not lose one leg of a mixed
+    /// result or treat a partly resolved set of next hops as complete.
+    fn transport_hops(&self, address: IpAddr) -> Result<Option<Vec<(String, IpAddr)>>, ()> {
+        let mut hops = BTreeSet::new();
+        let route = self.transport_route(address, |target, route| {
             for hop in route.next_hops() {
-                let entry = (
+                hops.insert((
                     hop.interface.as_str().to_owned(),
                     hop.gateway.unwrap_or(target),
-                );
-                if !out.contains(&entry) {
-                    out.push(entry);
-                }
+                ));
             }
+        });
+        match route {
+            TransportRoute::Discard => Ok(None),
+            TransportRoute::Forward if !hops.is_empty() => Ok(Some(hops.into_iter().collect())),
+            _ => Err(()),
         }
-        if discarded {
-            return if out.is_empty() { Ok(None) } else { Err(()) };
-        }
-        if out.is_empty() {
-            return Err(());
-        }
-        Ok(Some(out))
     }
 
     /// Whether the routes of the candidates alone hold a route of `prefix`.
@@ -1150,6 +1133,13 @@ enum Transport {
     Unknown(String),
 }
 
+enum TransportRoute {
+    Forward,
+    Discard,
+    Mixed,
+    Unknown(String),
+}
+
 type BridgeInterfaces = BTreeMap<(String, String, IpAddr), Option<BridgeInterface>>;
 
 pub(crate) type GatewayPaths = BTreeMap<(Node, IpAddr), Node>;
@@ -1517,8 +1507,8 @@ fn same_transport(base: &IgpTable, now: &IgpTable, peer: IpAddr) -> bool {
             return false;
         }
         match (
-            base.resolve_step(addr, old_default, None),
-            now.resolve_step(addr, new_default, None),
+            base.resolve_step(addr, old_default, None, |_| {}),
+            now.resolve_step(addr, new_default, None, |_| {}),
         ) {
             (Break(old), Break(new)) if old == new => {}
             (Continue((p, hops, m)), Continue((q, current, n))) if p == q && m == n => {
@@ -1583,32 +1573,21 @@ fn transport(
             Transport::Down
         };
     }
-    if now.lookup(peer).is_some_and(|(_, r)| r.has_discard()) {
-        return Transport::Unknown("peer route has forwarding and discard paths".into());
-    }
     let connected = |t: &IgpTable| {
         t.lookup(peer)
             .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
     };
-    // The TCP destination uses ordinary forwarding. BGP suppression
-    // applies when resolving the next hops of a learned route.
-    match now.resolve_from(peer, rsim_routing::ThroughDefault::Resolves) {
-        Resolution::Unknown(why)
+    match now.transport_route(peer, |_, _| {}) {
+        TransportRoute::Unknown(why)
             if !was_up || !base.is_some_and(|b| same_transport(b, now, peer)) =>
         {
             Transport::Unknown(why)
         }
-        // A discard can resolve a blackhole NLRI but cannot carry TCP.
-        Resolution::Resolved { .. }
-            if now
-                .lookup(peer)
-                .is_some_and(|(_, r)| r.kind == RouteKind::Null) =>
-        {
-            Transport::Down
+        TransportRoute::Mixed => {
+            Transport::Unknown("peer route has forwarding and discard paths".into())
         }
-        Resolution::Resolved { .. }
-            if outside && base.is_some_and(connected) && !connected(now) =>
-        {
+        TransportRoute::Discard => Transport::Down,
+        TransportRoute::Forward if outside && base.is_some_and(connected) && !connected(now) => {
             Transport::Unknown("the connected route of the peer is not in the scenario".into())
         }
         _ => Transport::Up,
@@ -7270,6 +7249,98 @@ mod tests {
             table.bgp_hops.get_mut(&first).unwrap().0.insert(root);
             assert!(
                 matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("resolves through itself"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_recursively_discarded_bgp_route_cannot_keep_a_peer_up() {
+        let peer = ip("198.51.100.42");
+        let primary = "198.51.100.0/24";
+        let null = Candidate::new(
+            pfx("192.0.2.0/26"),
+            1,
+            Route::new(RouteKind::Null, vec![], vec![]),
+        );
+        let make = |gateways: &[&str]| {
+            view_over(
+                vec![null.clone(), connected("192.0.2.128/26", "up")],
+                &[(primary, gateways, Some(0))],
+            )
+        };
+        let up = make(&["192.0.2.129"]);
+        let lost = make(&["192.0.2.1"]);
+        let mixed = make(&["192.0.2.1", "192.0.2.129"]);
+        let check = |table: &IgpTable| {
+            assert_eq!(table.resolve(peer), Resolution::Resolved { cost: 0 });
+            transport(Some(&up), Some(table), peer, true, true)
+        };
+        assert_eq!(check(&up), Transport::Up);
+        assert_eq!(check(&lost), Transport::Down);
+        assert!(matches!(check(&mixed), Transport::Unknown(_)));
+        assert_eq!(check(&up), Transport::Up);
+    }
+
+    #[test]
+    fn recursive_transport_keeps_reconverging_gateways_and_rejects_a_real_cycle() {
+        for v6 in [false, true] {
+            // Both recursive addresses match the same route at each level.
+            // The final two addresses are separate connected neighbours.
+            let mut table = recursive_diamond(v6, 3);
+            let root = recursive_hop(v6, 3, 1);
+            let first = table.lookup(recursive_hop(v6, 1, 1)).unwrap().0;
+            let expected = vec![
+                ("uplink".to_owned(), recursive_hop(v6, 0, 1)),
+                ("uplink".to_owned(), recursive_hop(v6, 0, 2)),
+            ];
+            let check = |table: &IgpTable| {
+                let mut actual = table.transport_hops(root).unwrap().unwrap();
+                actual.sort();
+                assert_eq!(actual, expected);
+            };
+            check(&table);
+            table.bgp_hops.get_mut(&first).unwrap().0.insert(root);
+            assert!(table.transport_hops(root).is_err());
+            table.bgp_hops.get_mut(&first).unwrap().0.remove(&root);
+            check(&table);
+
+            let peer = session("r1", "red", root, "r2", "red", recursive_hop(v6, 0, 3));
+            let mut destination = IgpTable::new(vec![], false, bgp_distance(Platform::Nxos));
+            destination.routes.insert(
+                Prefix::host(root),
+                Route::new(RouteKind::Local, vec![], vec![]),
+            );
+            let tables = BTreeMap::from([
+                (("r1".into(), "red".into()), table),
+                (("r2".into(), "red".into()), destination),
+            ]);
+            let links = BTreeMap::from([(
+                ("r1".into(), "uplink".into()),
+                vec![("r2".into(), "lan".into())],
+            )]);
+            let addresses = BTreeMap::from([(
+                "r2".into(),
+                BTreeMap::from([(
+                    "lan".into(),
+                    ("red".into(), expected.iter().map(|(_, ip)| *ip).collect()),
+                )]),
+            )]);
+            let paths = TransportPaths {
+                links: &links,
+                reciprocal: &BTreeMap::new(),
+                attachments: &BTreeMap::new(),
+                owners: &BTreeMap::new(),
+                interfaces: &addresses,
+                bridges: &BTreeMap::new(),
+            };
+            // Recursive lookups cost no TTL. The cable costs one.
+            assert_eq!(
+                paths.routed(&peer.a, &peer.b, &tables, Some(1)),
+                Transport::Up
+            );
+            assert_eq!(
+                paths.routed(&peer.a, &peer.b, &tables, Some(0)),
+                Transport::Down
             );
         }
     }
